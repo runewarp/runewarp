@@ -203,7 +203,15 @@ impl RelayCertificateController {
             .as_ref()
             .is_none_or(|current| current.fingerprint() != snapshot.fingerprint())
         {
-            tracing::info!("server_hostname" = %self.inner.options.validation.hostname, fingerprint = snapshot.fingerprint(), expires_at = ?snapshot.expires_at(), "Server serving certificate validated");
+            tracing::info!(
+                target: "runewarp::server_certificate::controller",
+                {
+                    "server_hostname" = %self.inner.options.validation.hostname,
+                    fingerprint = snapshot.fingerprint(),
+                    expires_at = ?snapshot.expires_at(),
+                },
+                "Server serving certificate validated"
+            );
             self.record(crate::metrics::AcmeMetricEvent::CertificateInstalled);
         }
         if let Some(metrics) = self.inner.metrics.get() {
@@ -399,7 +407,11 @@ impl RelayCertificateController {
                 .expect("certificate controller mutex poisoned")
                 .owner = true;
             self.record(crate::metrics::AcmeMetricEvent::OwnershipAcquired);
-            tracing::info!("server_hostname" = %self.inner.options.validation.hostname, "Server certificate ownership acquired");
+            tracing::info!(
+                target: "runewarp::server_certificate::controller",
+                { "server_hostname" = %self.inner.options.validation.hostname },
+                "Server certificate ownership acquired"
+            );
         }
         let owner = owner.as_ref().expect("owner was acquired").clone();
         let policy = self.inner.options.validation.clone();
@@ -579,7 +591,11 @@ impl RelayCertificateController {
         state.challenge = None;
         state.driving = false;
         state.failure = Some(reason);
-        tracing::warn!("server_hostname" = %self.inner.options.validation.hostname, reason, "Server certificate maintenance started");
+        tracing::warn!(
+            target: "runewarp::server_certificate::controller",
+            { "server_hostname" = %self.inner.options.validation.hostname, reason },
+            "Server certificate maintenance started"
+        );
         drop(state);
         self.record(crate::metrics::AcmeMetricEvent::MaintenanceStarted);
         self.inner.ready.send_replace(false);

@@ -480,7 +480,7 @@ type HyperClient = hyper_util::client::legacy::Client<
 /// request runs as a Tokio task and the exporter thread only waits for it.
 struct TokioHttpClient {
     runtime: tokio::runtime::Handle,
-    endpoint: HyperClient,
+    client: HyperClient,
 }
 
 impl fmt::Debug for TokioHttpClient {
@@ -510,10 +510,10 @@ impl TokioHttpClient {
             .https_or_http()
             .enable_http1()
             .build();
-        let endpoint =
+        let client =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build(connector);
-        Ok(Self { runtime, endpoint })
+        Ok(Self { runtime, client })
     }
 }
 
@@ -528,12 +528,12 @@ fn system_roots() -> rustls::RootCertStore {
 #[async_trait::async_trait]
 impl HttpClient for TokioHttpClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        let endpoint = self.endpoint.clone();
+        let client = self.client.clone();
         let task = self.runtime.spawn(async move {
             let (parts, body) = request.into_parts();
             let request = Request::from_parts(parts, Full::new(body));
             let send = async {
-                let response = endpoint.request(request).await?;
+                let response = client.request(request).await?;
                 let (parts, body) = response.into_parts();
                 let body = Limited::new(body, MAX_RESPONSE_BODY_BYTES)
                     .collect()

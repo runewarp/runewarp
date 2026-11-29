@@ -200,7 +200,7 @@ impl EndpointTunnel {
         .await?;
         let visitor_queue_limit =
             std::num::NonZeroUsize::new(MAX_IDLE_VISITOR_CREDIT).expect("nonzero idle credit");
-        let (mut driver, mut endpoint) = h3_webtransport::client::new(
+        let (mut driver, mut wt_client) = h3_webtransport::client::new(
             driver,
             send_request,
             h3_webtransport::client::Limits {
@@ -211,7 +211,7 @@ impl EndpointTunnel {
                 streams_per_session: visitor_queue_limit,
             },
         );
-        let mut send_request = endpoint.send_request();
+        let mut send_request = wt_client.send_request();
         let driver = OwnedTask::spawn(async move {
             let _ = driver.wait_idle().await;
         });
@@ -249,7 +249,7 @@ impl EndpointTunnel {
             .body(())
             .expect("a Server hostname forms a valid WebTransport session URI");
         // Apply the same duration policy separately to the event gate and WebTransport CONNECT.
-        let session = match timeout(timing.initial_state_deadline, endpoint.connect(request)).await
+        let session = match timeout(timing.initial_state_deadline, wt_client.connect(request)).await
         {
             Ok(Ok(session)) => session,
             Ok(Err(error)) => {

@@ -40,6 +40,20 @@ mod tunnel_id;
 pub use client_hello::{
     CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, read_client_hello,
 };
+pub use config::{
+    ConfigFileError, ControlConfig, ControlTrust, EndpointConfig, EndpointTlsMode, LogFormat,
+    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
+    RelayConfigResolutionError, RelayIdentityConfig, RelayRuntimeArgs, RelayTunnelConfig,
+    SelectedTerminatingHostnames, ServiceCertConfig, ServiceConfig, is_managed_endpoint_config,
+    is_managed_selected_endpoint_config, load_endpoint_config, load_relay_config,
+    resolve_endpoint_identity_key_path, resolve_endpoint_identity_key_path_from_config,
+    resolve_relay_cert_hostname, resolve_relay_cert_material_dir,
+    resolve_relay_cert_material_dir_from_config, resolve_relay_config_from_cli,
+    resolve_relay_hostname_from_config, resolve_relay_hostname_runtime_override,
+    resolve_selected_terminating_hostnames, resolve_service_cert_material_dir,
+    resolve_service_cert_material_dir_from_config, resolve_terminating_hostnames_from_config,
+};
+pub use control_address::{ControlAddress, ControlAddressError};
 pub use endpoint::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerBackoff,
     AddressWorkerControl, AddressWorkerDial, AddressWorkerFactory, AddressWorkerHooks, Endpoint,
@@ -58,20 +72,6 @@ pub use service_cert::{
     rotate_manual_service_cert_authority, service_cert_leaf_dir,
 };
 // Stable role-runtime seams used by the CLI/process adapters.
-pub use config::{
-    ConfigFileError, ControlConfig, ControlTrust, EndpointConfig, EndpointTlsMode, LogFormat,
-    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
-    RelayConfigResolutionError, RelayIdentityConfig, RelayRuntimeArgs, RelayTunnelConfig,
-    SelectedTerminatingHostnames, ServiceCertConfig, ServiceConfig, is_managed_endpoint_config,
-    is_managed_selected_endpoint_config, load_endpoint_config, load_relay_config,
-    resolve_endpoint_identity_key_path, resolve_endpoint_identity_key_path_from_config,
-    resolve_relay_cert_hostname, resolve_relay_cert_material_dir,
-    resolve_relay_cert_material_dir_from_config, resolve_relay_config_from_cli,
-    resolve_relay_hostname_from_config, resolve_relay_hostname_runtime_override,
-    resolve_selected_terminating_hostnames, resolve_service_cert_material_dir,
-    resolve_service_cert_material_dir_from_config, resolve_terminating_hostnames_from_config,
-};
-pub use control_address::{ControlAddress, ControlAddressError};
 pub use endpoint_runtime::EndpointRuntime;
 pub use hostname::{PublicHostname, PublicHostnameError, RelayHostname, RelayHostnameError};
 pub use identity::{
@@ -111,6 +111,7 @@ pub use relay_cert::{
 };
 pub use relay_certificate::CertificateOwner;
 pub use relay_identity::{ParseRelayIdentityError, RelayIdentity, read_relay_identity};
+// Stable role-runtime seam used by the CLI/process adapter.
 pub use relay_runtime::RelayRuntime;
 pub use shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 pub use startup::{

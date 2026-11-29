@@ -116,7 +116,7 @@ impl TunnelEventError {
 }
 
 impl TunnelEventState {
-    /// Snapshot of a Server running `server_generation` with no replacement hint.
+    /// Snapshot of a Server running `relay_generation` with no replacement hint.
     pub(crate) fn current(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
             relay_generation,
@@ -174,7 +174,7 @@ pub struct RelayTunnelEvents {
 }
 
 impl RelayTunnelEvents {
-    /// Source for a Server running `server_generation`, starting with no replacement hint.
+    /// Source for a Server running `relay_generation`, starting with no replacement hint.
     pub fn new(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
             snapshot: Arc::new(watch::Sender::new(TunnelEventState::current(

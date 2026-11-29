@@ -236,12 +236,74 @@ async fn unwritable_state_directory_logs_the_permission_cause() {
     relay.controller.request_ownership();
 
     let lines = wait_for_failures(hostname, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let repeated = failures(hostname).len();
+    let status = relay.controller.status().failure;
+    // Restore the mode before asserting, so a failure still lets the tempdir clean up.
+    fs::set_permissions(path.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         lines[0].starts_with("certificate ownership unavailable: Permission denied"),
         "{}",
         lines[0]
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(failures(hostname).len(), 1, "{:?}", failures(hostname));
-    fs::set_permissions(path.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(repeated, 1, "{:?}", failures(hostname));
+    assert_eq!(status, Some("certificate ownership unavailable"));
+}
+
+/// Replaces the committed directory with a symlink to it, which storage refuses.
+fn break_storage(path: &Path) {
+    fs::rename(
+        path.join("state/committed"),
+        path.join("state/committed-real"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("committed-real", path.join("state/committed")).unwrap();
+}
+
+fn repair_storage(path: &Path) {
+    fs::remove_file(path.join("state/committed")).unwrap();
+    fs::rename(
+        path.join("state/committed-real"),
+        path.join("state/committed"),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_cause_logs_again_after_a_certificate_is_stored() {
+    // The fake CA only issues for this hostname, and stalls its first order, so a failing
+    // order consumes that first order.
+    let hostname = "edge.example.test";
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path();
+    let authority = ca::Authority::new();
+    let ingress = ca::Ingress::new().await;
+    let root_pem = authority.pem.clone();
+    let fake = ca::FakeCa::new(authority, ingress.address).await;
+    fake.fail_orders(true);
+    let relay = relay(path, hostname, &root_pem, &fake.directory, &ingress).await;
+    relay.controller.request_ownership();
+    wait_for_failures(hostname, 1).await;
+
+    break_storage(path);
+    wait_for_failures(hostname, 2).await;
+    repair_storage(path);
+    fake.fail_orders(false);
+    timeout(Duration::from_secs(10), async {
+        while !relay.controller.status().serving {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Relay issues a certificate once storage recovers");
+
+    // The same storage cause after a stored certificate starts a new episode and logs again.
+    break_storage(path);
+    relay.controller.challenge_route_lost();
+    let lines = wait_for_failures(hostname, 3).await;
+    assert_eq!(lines[1], lines[2]);
+    assert_eq!(
+        lines[2],
+        "certificate storage unavailable: certificate directory is not a directory"
+    );
 }

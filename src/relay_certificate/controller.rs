@@ -383,8 +383,9 @@ impl RelayCertificateController {
                     .state
                     .lock()
                     .expect("certificate controller mutex poisoned");
-                // A cleared recovery start means a certificate was stored since the last failure.
-                if state.recovery_started.is_none() {
+                // A clean return, or a recovery start cleared by a stored certificate, ends the
+                // episode, so the next failure logs even if its cause repeats.
+                if cause.is_none() || state.recovery_started.is_none() {
                     logged = None;
                 }
                 state.challenge = None;
@@ -419,7 +420,7 @@ impl RelayCertificateController {
             *owner = tokio::task::spawn_blocking(move || CertificateOwner::try_acquire(&directory))
                 .await
                 .map_err(io::Error::other)?
-                .map_err(|error| stage_error("certificate ownership unavailable", &error))?;
+                .map_err(|error| self.fail("certificate ownership unavailable", &error))?;
             if owner.is_none() {
                 self.failure("certificate owner is still running");
                 return Err(io::Error::other("certificate owner is still running"));
@@ -547,10 +548,7 @@ impl RelayCertificateController {
                     return Err(self.fail("ACME acquisition or persistence failed", &error));
                 }
                 None => {
-                    self.failure("ACME acquisition or persistence failed");
-                    return Err(io::Error::other(
-                        "ACME acquisition or persistence failed: certificate manager stopped",
-                    ));
+                    return Err(self.fail("ACME acquisition or persistence failed", &stopped()));
                 }
             }
         }
@@ -589,7 +587,7 @@ impl RelayCertificateController {
                     },
                     Some(Ok(_)) => {},
                     Some(Err(error)) => return Err(self.fail("ACME renewal or persistence failed", &error)),
-                    None => { self.failure("ACME renewal or persistence failed"); return Err(io::Error::other("ACME renewal or persistence failed: certificate manager stopped")); }
+                    None => return Err(self.fail("ACME renewal or persistence failed", &stopped())),
                 },
             }
         }
@@ -643,6 +641,10 @@ impl Drop for Running {
         state.challenge = None;
         state.driving = false;
     }
+}
+
+fn stopped() -> io::Error {
+    io::Error::other("certificate manager stopped")
 }
 
 /// An activation error naming its stage, with the cause and its source chain.

@@ -530,8 +530,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
         let config_path = tempdir.path().join("config.toml");
-        let identity_key = tempdir.path().join("xdg-data/endpoint/identity.key");
-        let acme_state_dir = tempdir.path().join("xdg-state/endpoint/acme");
+        let identity_key = tempdir.path().join("xdg-data/runewarp/identity.key");
+        let acme_state_dir = tempdir.path().join("xdg-state/runewarp/acme");
 
         let prepared = super::prepare_raw_endpoint_config_with_defaults(
             Some(config_path),

@@ -290,7 +290,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
 fn relay_does_not_create_default_acme_state_dir_when_validation_fails() {
     let tempdir = tempdir().unwrap();
     let xdg_state_home = tempdir.path().join("xdg-state");
-    let default_state_dir = xdg_state_home.join("runewarp/relay/acme");
+    let default_state_dir = xdg_state_home.join("runewarp/acme");
 
     fs::write(
         tempdir.path().join("relay.toml"),
@@ -327,7 +327,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
 fn relay_rejects_dual_mode_acme_and_manual_cert_files() {
     let tempdir = tempdir().unwrap();
     let xdg_state_home = tempdir.path().join("xdg-state");
-    let default_state_dir = xdg_state_home.join("runewarp/relay/acme");
+    let default_state_dir = xdg_state_home.join("runewarp/acme");
 
     Command::cargo_bin("runewarp")
         .unwrap()
@@ -593,13 +593,13 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
     // Legacy v0.2 path runewarp/server/identity.key is not read.
     common::write_relay_identity_key(&xdg_data_home.join("runewarp/server/identity.key"));
     let legacy = run();
-    common::write_relay_identity_key(&xdg_data_home.join("runewarp/relay/identity.key"));
+    common::write_relay_identity_key(&xdg_data_home.join("runewarp/relay-identity.key"));
     let current = run();
 
     assert!(
         legacy.contains(&format!(
             "identity-key file not found: {}",
-            xdg_data_home.join("runewarp/relay/identity.key").display()
+            xdg_data_home.join("runewarp/relay-identity.key").display()
         )),
         "{legacy}"
     );

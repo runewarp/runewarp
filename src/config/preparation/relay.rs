@@ -644,9 +644,9 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
         let config_path = tempdir.path().join("relay.toml");
-        let default_cert_file = tempdir.path().join("xdg-data/relay/relay.crt");
-        let default_key_file = tempdir.path().join("xdg-data/relay/relay.key");
-        let default_acme_state_dir = tempdir.path().join("xdg-state/relay/acme");
+        let default_cert_file = tempdir.path().join("xdg-data/runewarp/relay.crt");
+        let default_key_file = tempdir.path().join("xdg-data/runewarp/relay.key");
+        let default_acme_state_dir = tempdir.path().join("xdg-state/runewarp/acme");
 
         let manual = super::prepare_raw_relay_config_with_defaults(
             &config_path,

@@ -42,6 +42,10 @@ pub(crate) enum TlsMaterialError {
         cert_file: PathBuf,
         hostname: String,
     },
+    MismatchedPrivateKey {
+        cert_file: PathBuf,
+        key_file: PathBuf,
+    },
     InvalidConfiguration(QuicConfigError),
 }
 
@@ -78,6 +82,15 @@ impl fmt::Display for TlsMaterialError {
                 "certificate {} is not valid for hostname `{hostname}`",
                 cert_file.display()
             ),
+            Self::MismatchedPrivateKey {
+                cert_file,
+                key_file,
+            } => write!(
+                formatter,
+                "key-file {} does not match cert-file {}",
+                key_file.display(),
+                cert_file.display()
+            ),
             Self::InvalidConfiguration(source) => write!(formatter, "{source}"),
         }
     }
@@ -93,7 +106,8 @@ impl std::error::Error for TlsMaterialError {
             Self::MissingCertificate { .. }
             | Self::MissingPrivateKey { .. }
             | Self::ParseX509 { .. }
-            | Self::InvalidCertificateHostname { .. } => None,
+            | Self::InvalidCertificateHostname { .. }
+            | Self::MismatchedPrivateKey { .. } => None,
         }
     }
 }
@@ -179,8 +193,13 @@ pub(crate) fn validate_leaf_tls_material(
     rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain.clone(), private_key.clone_key())
-        .map_err(QuicConfigError::from)
-        .map_err(TlsMaterialError::InvalidConfiguration)?;
+        .map_err(|source| match source {
+            rustls::Error::InconsistentKeys(_) => TlsMaterialError::MismatchedPrivateKey {
+                cert_file: cert_file.to_path_buf(),
+                key_file: key_file.to_path_buf(),
+            },
+            other => TlsMaterialError::InvalidConfiguration(QuicConfigError::from(other)),
+        })?;
 
     let (remainder, parsed_leaf) =
         parse_x509_certificate(cert_chain[0].as_ref()).map_err(|_| {
@@ -342,10 +361,22 @@ mod tests {
         let (cert_a, _) = write_self_signed(dir.path(), "a", &["a.example.com"]);
         let (_, key_b) = write_self_signed(dir.path(), "b", &["b.example.com"]);
 
+        let mismatch_err =
+            validate_leaf_tls_material(&cert_a, &key_b, &["a.example.com"]).unwrap_err();
         assert!(matches!(
-            validate_leaf_tls_material(&cert_a, &key_b, &["a.example.com"]),
-            Err(TlsMaterialError::InvalidConfiguration(_))
+            mismatch_err,
+            TlsMaterialError::MismatchedPrivateKey { .. }
         ));
+        let rendered = mismatch_err.to_string();
+        assert!(rendered.contains("does not match cert-file"), "{rendered}");
+        assert!(
+            rendered.contains(&key_b.display().to_string()),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&cert_a.display().to_string()),
+            "{rendered}"
+        );
 
         let (cert_single, key_single) =
             write_self_signed(dir.path(), "single", &["app.example.com"]);

@@ -377,7 +377,10 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
     .unwrap();
     let mismatch = load_relay_config(&path).unwrap_err().to_string();
     assert!(
-        mismatch.contains("Relay TLS material is invalid"),
+        mismatch.contains("Relay TLS material is invalid")
+            && mismatch.contains("wrong.key")
+            && mismatch.contains("relay.crt")
+            && mismatch.contains("does not match cert-file"),
         "{mismatch}"
     );
 

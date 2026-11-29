@@ -457,6 +457,31 @@ key-file = "only-app.key"
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(err.contains("missing-san.example.test"), "{err}");
 
+    // Mismatched key-file names both files clearly.
+    write_service_cert(tempdir.path(), "wrong", &["other.example.test"]);
+    fs::write(
+        &path,
+        r#"
+relays = ["tunnel.example.test"]
+identity-key = "endpoint-identity/identity.key"
+
+[[serve]]
+hostnames = ["app.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+cert-file = "only-app.crt"
+key-file = "wrong.key"
+"#,
+    )
+    .unwrap();
+    let err = load_endpoint_config(&path).unwrap_err().to_string();
+    assert!(
+        err.contains("wrong.key")
+            && err.contains("only-app.crt")
+            && err.contains("does not match cert-file"),
+        "{err}"
+    );
+
     // Terminate on catch-all is rejected.
     fs::write(
         &path,

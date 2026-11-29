@@ -21,6 +21,7 @@ const NO_EXPIRY_YEAR: i32 = 9999;
 pub enum RelayCertError {
     AlreadyExists { path: PathBuf },
     SameOutputPath { path: PathBuf },
+    InspectFile { path: PathBuf, source: io::Error },
     CreateDirectory { path: PathBuf, source: io::Error },
     WriteFile { path: PathBuf, source: io::Error },
     Generate(rcgen::Error),
@@ -39,6 +40,9 @@ impl fmt::Display for RelayCertError {
                 "certificate and key output paths must be distinct (got {})",
                 path.display()
             ),
+            Self::InspectFile { path, .. } => {
+                write!(formatter, "failed to inspect {}", path.display())
+            }
             Self::CreateDirectory { path, .. } => {
                 write!(formatter, "failed to create {}", path.display())
             }
@@ -53,7 +57,9 @@ impl fmt::Display for RelayCertError {
 impl std::error::Error for RelayCertError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::CreateDirectory { source, .. } | Self::WriteFile { source, .. } => Some(source),
+            Self::InspectFile { source, .. }
+            | Self::CreateDirectory { source, .. }
+            | Self::WriteFile { source, .. } => Some(source),
             Self::Generate(source) => Some(source),
             Self::AlreadyExists { .. } | Self::SameOutputPath { .. } => None,
         }
@@ -117,7 +123,7 @@ fn no_expiry_time() -> OffsetDateTime {
     Date::from_calendar_date(NO_EXPIRY_YEAR, Month::December, 31)
         .and_then(|date| date.with_hms(23, 59, 59))
         .map(|date_time| date_time.assume_utc())
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        .expect("RFC 5280 no-expiry timestamp 9999-12-31T23:59:59Z is valid by construction")
 }
 
 fn ensure_absent(path: &Path) -> Result<(), RelayCertError> {
@@ -126,7 +132,7 @@ fn ensure_absent(path: &Path) -> Result<(), RelayCertError> {
             path: path.to_path_buf(),
         }),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(RelayCertError::WriteFile {
+        Err(source) => Err(RelayCertError::InspectFile {
             path: path.to_path_buf(),
             source,
         }),

@@ -805,7 +805,8 @@ impl From<TlsMaterialError> for RelayStartupError {
             TlsMaterialError::ParsePem { path, source } => Self::ParsePem { path, source },
             TlsMaterialError::ParseX509 { .. }
             | TlsMaterialError::AddRootCertificate { .. }
-            | TlsMaterialError::InvalidCertificateHostname { .. } => {
+            | TlsMaterialError::InvalidCertificateHostname { .. }
+            | TlsMaterialError::MismatchedPrivateKey { .. } => {
                 Self::InvalidTlsMaterial(error.to_string())
             }
             TlsMaterialError::InvalidConfiguration(source) => Self::QuicConfig(source),

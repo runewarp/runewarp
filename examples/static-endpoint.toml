@@ -3,9 +3,9 @@
 # Initialize the Endpoint identity key once with: runewarp identity init
 
 relays = ["relay.example.com"]
-# Trust a self-signed Relay certificate from `runewarp relay cert` (or a private Relay CA).
-# Omit `ca-file` to use system roots (for example, when the Relay uses `[acme]`).
-ca-file = "relay.crt"
+# Uses system roots by default, matching the ACME-backed `static-relay.toml` example.
+# Set `ca-file` to trust a self-signed Relay certificate from `runewarp relay cert` (or a private Relay CA):
+# ca-file = "relay.crt"
 
 # Optional settings:
 # log-level = "info"

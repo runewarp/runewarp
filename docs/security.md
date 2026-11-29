@@ -164,7 +164,7 @@ Both roles follow one rule for private keys and ACME state: Runewarp writes them
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
 | TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[serve]]`) | `0600` | warn once; keep running |
 
-Runewarp sets these modes whatever the umask. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
+Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state at startup. The Relay checks its ACME state when it takes ACME ownership, which in the default CLI mode is at startup; a Relay that only serves an existing snapshot warns once it becomes the owner. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
 
 Warning instead of refusing is deliberate. Common deployments make these paths loose on purpose: Kubernetes Secret mounts default to `0644`, and `fsGroup` volumes are group-writable with the setgid bit. An operator-supplied key that others can read is the worst exposure in the table, and Runewarp has only ever warned about it, so refusing over a less sensitive ACME directory would be inconsistent.
 

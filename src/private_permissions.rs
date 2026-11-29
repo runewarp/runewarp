@@ -51,9 +51,11 @@ pub(crate) fn warn_if_loose(role: &str, kind: PrivatePath, path: &Path) {
 /// Log one warning for the ACME state directory and for each directory and regular file
 /// beneath it that group or others can access.
 ///
-/// Symlinks are not followed. The walk is best effort: an unreadable entry logs nothing.
+/// The state directory itself is followed when it is a symlink, so the mode of its target is
+/// checked. Symlinks beneath it are not followed. The walk is best effort: an unreadable entry
+/// logs nothing.
 pub(crate) fn warn_about_loose_acme_state(role: &str, state_directory: &Path) {
-    if let Ok(metadata) = fs::symlink_metadata(state_directory)
+    if let Ok(metadata) = fs::metadata(state_directory)
         && metadata.is_dir()
     {
         warn_about_loose_directory_tree(role, state_directory, &metadata);
@@ -350,6 +352,26 @@ mod tests {
             [format!(
                 "endpoint warning: ACME state directory {} is accessible by group or others (mode 0755); restrict it with `chmod 700`",
                 generations.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_symlinked_state_directory_is_checked_through_its_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o755);
+        let link = directory.path().join("acme");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let ((), warnings) = captured_warnings(|| warn_about_loose_acme_state("endpoint", &link));
+
+        assert_eq!(
+            warnings,
+            [format!(
+                "endpoint warning: ACME state directory {} is accessible by group or others (mode 0755); restrict it with `chmod 700`",
+                link.display()
             )]
         );
     }

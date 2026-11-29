@@ -88,7 +88,7 @@ impl AdmissionLimit {
             Self::ActiveRoutedStreams => "active_routed_stream",
             Self::TunnelConnectionsGlobal => "tunnel_connection_global",
             Self::TunnelConnectionsPerTunnel => "tunnel_connection_per_tunnel",
-            Self::TunnelConnectionsPerIdentity => "tunnel_connection_per_client_identity",
+            Self::TunnelConnectionsPerIdentity => "tunnel_connection_per_endpoint_identity",
         }
     }
 
@@ -101,7 +101,7 @@ impl AdmissionLimit {
             Self::ActiveRoutedStreams => "active-routed-stream",
             Self::TunnelConnectionsGlobal => "tunnel-connection-global",
             Self::TunnelConnectionsPerTunnel => "tunnel-connection-per-tunnel",
-            Self::TunnelConnectionsPerIdentity => "tunnel-connection-per-client-identity",
+            Self::TunnelConnectionsPerIdentity => "tunnel-connection-per-endpoint-identity",
         }
     }
 }
@@ -596,7 +596,7 @@ mod tests {
             .expect("connection permit");
         let text = metrics.render();
         assert_eq!(
-            label_values(&text, "runewarp_server_admission_limit", "limit"),
+            label_values(&text, "runewarp_relay_admission_limit", "limit"),
             [
                 "visitor_global",
                 "visitor_source",
@@ -605,11 +605,11 @@ mod tests {
                 "active_routed_stream",
                 "tunnel_connection_global",
                 "tunnel_connection_per_tunnel",
-                "tunnel_connection_per_client_identity",
+                "tunnel_connection_per_endpoint_identity",
             ]
         );
         assert_eq!(
-            label_values(&text, "runewarp_server_admission_in_use", "limit"),
+            label_values(&text, "runewarp_relay_admission_in_use", "limit"),
             [
                 "visitor_global",
                 "quic_handshake_global",
@@ -621,7 +621,7 @@ mod tests {
         let in_use = |limit: &str| {
             sample(
                 &text,
-                &format!(r#"runewarp_server_admission_in_use{{limit="{limit}"}}"#),
+                &format!(r#"runewarp_relay_admission_in_use{{limit="{limit}"}}"#),
             )
         };
         assert_eq!(in_use("quic_handshake_global"), Some(1.0));
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_admission_limit{limit="active_routed_stream"}"#
+                r#"runewarp_relay_admission_limit{limit="active_routed_stream"}"#
             ),
             Some(65_536.0)
         );

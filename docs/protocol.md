@@ -33,13 +33,13 @@ For each inbound TCP connection on any configured `visitor-listeners` listener:
 At `log-level = "debug"`, stderr may include:
 
 - the normalized **Public hostname**
-- stable key=value fields such as `public-hostname`, `backend-address`, and `reason`, plus `server-generation` and `connection-id` on Server route and Tunnel connection diagnostics
-- `server acme challenge handled` with `server-hostname=...` for `acme-tls/1` traffic on the **Server hostname**
-- separate Client ACME challenge handling lines for terminating **Public hostnames**
+- stable key=value fields such as `public-hostname`, `backend-address`, and `reason`, plus `relay-generation` and `connection-id` on Relay route and Tunnel connection diagnostics
+- `relay acme challenge handled` with `relay-hostname=...` for `acme-tls/1` traffic on the **Relay hostname**
+- separate Endpoint ACME challenge handling lines for terminating **Public hostnames**
 
 It must not include HTTP headers, bodies, decrypted application plaintext, or the raw buffered ClientHello.
 
-Runtime Tunnel failures keep full detail at debug level while operator-facing warning lines remain concise. The [operator guide](usage.md#runtime-logs) specifies the INFO `server runtime started: server-generation=<uuid>` contract, connection correlation and existing event levels. Log correlation changes no Tunnel or Managed-session wire fields.
+Runtime Tunnel failures keep full detail at debug level while operator-facing warning lines remain concise. The [operator guide](usage.md#runtime-logs) specifies the INFO `relay runtime started: relay-generation=<uuid>` contract, connection correlation and existing event levels. Log correlation changes no Tunnel or Managed-session wire fields.
 
 Server ACME uses independent ordinary-serving and challenge resolvers from initial bind. Ordinary Tunnel handshakes require a validated serving certificate; its snapshot never answers `acme-tls/1`. The challenge path serves only the process-held owner, including its fresh route-observation proof before ACME polling begins. First boot without a usable certificate stays unready. Certificate maintenance stops new handshakes and Visitor placement when finite recovery or certificate safety is exhausted. This adds no Tunnel or Managed wire fields and preserves customer TLS passthrough. See [Server certificate ownership](server-certificates.md).
 
@@ -209,7 +209,7 @@ A **Candidate Tunnel connection** moves one Server address to another Server run
 
 Unvalidated candidates never count for Static Client readiness or Managed Client assignment convergence, which stay per Server address. A restarted runtime has a new generation, so candidates toward the old hint keep failing on the wrong generation until the hint changes or is withdrawn.
 
-At `info`, the Client logs `client tunnel candidate starting`, `joined` and `aborted` with the `server-address`, plus the generation or abort `reason`, and `client tunnel handed over` when a second connection takes over from the primary. Rejected (`reason=wrong-generation`) and failed candidates log a warning with `next-retry-delay`.
+At `info`, the Endpoint logs `endpoint tunnel candidate starting`, `joined` and `aborted` with the `relay-address`, plus the generation (`replacement-generation` or `relay-generation`) or abort `reason`, and `endpoint tunnel handed over` when a second connection takes over from the primary. Rejected (`reason=wrong-generation`) and failed candidates log a warning with `next-retry-delay`.
 
 ## Client-side Service selection
 

@@ -1,4 +1,4 @@
-//! Opt-in Prometheus/OpenMetrics instrumentation for one Server or Client runtime.
+//! Opt-in Prometheus/OpenMetrics instrumentation for one Relay or Endpoint runtime.
 //!
 //! Each runtime owns its own metric handles, so embedders and tests can run several runtimes in
 //! one process without merging series. Every value is an atomic updated where state changes;
@@ -260,7 +260,7 @@ fn set_flag(gauge: &Gauge, value: bool) {
 #[cfg(test)]
 pub(crate) mod test_support {
     /// Value of the first sample whose name and labels match `series` exactly, e.g.
-    /// `runewarp_server_tunnel_connections_closed_total{reason="closed"}`.
+    /// `runewarp_relay_tunnel_connections_closed_total{reason="closed"}`.
     pub(crate) fn sample(text: &str, series: &str) -> Option<f64> {
         text.lines()
             .filter(|line| !line.starts_with('#'))

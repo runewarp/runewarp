@@ -227,11 +227,11 @@ pub async fn shutdown_trace_export() {
 pub fn emit(level: EventLevel, message: &str) {
     let correlated;
     let message = if let Some(context) =
-        crate::relay_connection_log::current().filter(|_| message.starts_with("server "))
+        crate::relay_connection_log::current().filter(|_| message.starts_with("relay "))
     {
         let separator = if message.contains(':') { " " } else { ": " };
         correlated = format!(
-            "{message}{separator}server-generation={} connection-id={}",
+            "{message}{separator}relay-generation={} connection-id={}",
             context.generation, context.connection_id
         );
         correlated.as_str()
@@ -253,12 +253,12 @@ pub fn relay_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) 
         tracing::debug!(
             reason,
             code,
-            "server Visitor stream open failed: server-generation={} connection-id={}",
+            "relay Visitor stream open failed: relay-generation={} connection-id={}",
             context.generation,
             context.connection_id
         );
     } else {
-        tracing::debug!(reason, code, "server Visitor stream open failed");
+        tracing::debug!(reason, code, "relay Visitor stream open failed");
     }
 }
 
@@ -310,7 +310,7 @@ pub fn relay_admission_saturated(scope: &str, active_work: usize, limit: usize) 
     emit(
         EventLevel::Warn,
         &event_line(
-            "server admission saturated",
+            "relay admission saturated",
             [
                 ("scope", Cow::Borrowed(scope)),
                 ("active-work", Cow::Owned(active_work.to_string())),
@@ -324,7 +324,7 @@ pub fn relay_admission_recovered(scope: &str) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server admission recovered",
+            "relay admission recovered",
             [("scope", Cow::Borrowed(scope))],
         ),
     );
@@ -334,7 +334,7 @@ pub fn endpoint_stream_handler_saturated(active_work: usize, limit: usize) {
     emit(
         EventLevel::Warn,
         &event_line(
-            "client stream handlers saturated",
+            "endpoint stream handlers saturated",
             [
                 ("active-work", Cow::Owned(active_work.to_string())),
                 ("limit", Cow::Owned(limit.to_string())),
@@ -346,7 +346,7 @@ pub fn endpoint_stream_handler_saturated(active_work: usize, limit: usize) {
 pub fn endpoint_stream_handler_recovered() {
     emit(
         EventLevel::Info,
-        &event_line("client stream handlers recovered", []),
+        &event_line("endpoint stream handlers recovered", []),
     );
 }
 
@@ -354,7 +354,7 @@ pub fn relay_visitor_listener_accept_retry(error: &io::Error, delay: Duration) {
     emit(
         EventLevel::Warn,
         &event_line_with_summary(
-            "server public listener accept retrying",
+            "relay visitor listener accept retrying",
             [("next-retry-delay", Cow::Owned(format_duration(delay)))],
             &error.to_string(),
         ),
@@ -362,14 +362,14 @@ pub fn relay_visitor_listener_accept_retry(error: &io::Error, delay: Duration) {
 }
 
 pub fn relay_visitor_listener_accept_recovered() {
-    emit(EventLevel::Info, "server public listener accept recovered");
+    emit(EventLevel::Info, "relay visitor listener accept recovered");
 }
 
 pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     emit(
         EventLevel::Info,
         &format!(
-            "client Visitor capacity: max-visitor-streams={effective} configured={configured}"
+            "endpoint Visitor capacity: max-visitor-streams={effective} configured={configured}"
         ),
     );
 }
@@ -552,8 +552,8 @@ pub fn relay_runtime_started(generation: crate::tunnel::RelayRuntimeGeneration) 
     emit(
         EventLevel::Info,
         &event_line(
-            "server runtime started",
-            [("server-generation", Cow::Owned(generation.to_string()))],
+            "relay runtime started",
+            [("relay-generation", Cow::Owned(generation.to_string()))],
         ),
     );
 }
@@ -562,7 +562,7 @@ pub fn relay_visitor_listener_ready(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server public listener ready",
+            "relay visitor listener ready",
             [("bind-address", Cow::Owned(bind_address.to_string()))],
         ),
     );
@@ -572,7 +572,7 @@ pub fn relay_tunnel_listener_ready(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server tunnel listener ready",
+            "relay tunnel listener ready",
             [("bind-address", Cow::Owned(bind_address.to_string()))],
         ),
     );
@@ -582,7 +582,7 @@ pub fn relay_readiness_listener_enabled(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server readiness listener enabled",
+            "relay readiness listener enabled",
             [
                 ("bind-address", Cow::Owned(bind_address.to_string())),
                 ("kind", Cow::Borrowed("tcp-probe-only")),
@@ -595,7 +595,7 @@ pub fn relay_readiness_gained(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server readiness gained",
+            "relay readiness gained",
             [("bind-address", Cow::Owned(bind_address.to_string()))],
         ),
     );
@@ -605,13 +605,13 @@ pub fn relay_readiness_lost(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server readiness lost",
+            "relay readiness lost",
             [("bind-address", Cow::Owned(bind_address.to_string()))],
         ),
     );
 }
 
-/// `role` is `server` or `client`.
+/// `role` is `relay` or `endpoint`.
 pub fn metrics_listener_enabled(role: &str, bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
@@ -642,16 +642,16 @@ pub fn metrics_listener_bind_failed(
     );
 }
 
-/// Control requested a Managed drain; the Server runs its bounded graceful drain and keeps running.
+/// Control requested a Managed drain; the Relay runs its bounded graceful drain and keeps running.
 pub fn relay_drain_started() {
-    emit(EventLevel::Info, &event_line("server drain started", []));
+    emit(EventLevel::Info, &event_line("relay drain started", []));
 }
 
 pub fn relay_orderly_shutdown_started(mode: ShutdownMode, effective_graceful_duration: Duration) {
     emit(
         EventLevel::Info,
         &event_line(
-            "server orderly shutdown started",
+            "relay orderly shutdown started",
             [
                 ("mode", Cow::Borrowed(shutdown_mode_label(mode))),
                 (
@@ -666,7 +666,7 @@ pub fn relay_orderly_shutdown_started(mode: ShutdownMode, effective_graceful_dur
 pub fn relay_orderly_shutdown_escalated() {
     emit(
         EventLevel::Warn,
-        "server orderly shutdown escalated: mode=fast",
+        "relay orderly shutdown escalated: mode=fast",
     );
 }
 
@@ -674,7 +674,7 @@ pub fn relay_graceful_shutdown_deadline_expired(active_connections: usize) {
     emit(
         EventLevel::Warn,
         &event_line(
-            "server graceful shutdown deadline expired",
+            "relay graceful shutdown deadline expired",
             [(
                 "active-tunnel-connections",
                 Cow::Owned(active_connections.to_string()),
@@ -690,7 +690,7 @@ pub fn relay_orderly_shutdown_closing_tunnel_connections(
     emit(
         EventLevel::Info,
         &event_line(
-            "server orderly shutdown closing tunnel connections",
+            "relay orderly shutdown closing tunnel connections",
             [
                 ("mode", Cow::Borrowed(shutdown_mode_label(mode))),
                 (
@@ -705,21 +705,21 @@ pub fn relay_orderly_shutdown_closing_tunnel_connections(
 pub fn endpoint_graceful_shutdown_started() {
     emit(
         EventLevel::Info,
-        "client instance graceful shutdown started",
+        "endpoint instance graceful shutdown started",
     );
 }
 
 pub fn endpoint_graceful_shutdown_closing_tunnel_connection() {
     emit(
         EventLevel::Info,
-        "client instance graceful shutdown closing tunnel connection",
+        "endpoint instance graceful shutdown closing tunnel connection",
     );
 }
 
 pub fn endpoint_orderly_shutdown_escalated() {
     emit(
         EventLevel::Warn,
-        "client instance orderly shutdown escalated: mode=fast",
+        "endpoint instance orderly shutdown escalated: mode=fast",
     );
 }
 
@@ -727,8 +727,8 @@ pub fn endpoint_tunnel_withdrawal_confirmed(configured_relay_addr: &str) {
     emit(
         EventLevel::Info,
         &event_line(
-            "client tunnel withdrawal confirmed",
-            [("server-address", Cow::Borrowed(configured_relay_addr))],
+            "endpoint tunnel withdrawal confirmed",
+            [("relay-address", Cow::Borrowed(configured_relay_addr))],
         ),
     );
 }
@@ -741,9 +741,9 @@ pub fn endpoint_tunnel_withdrawal_unconfirmed(
     emit(
         EventLevel::Warn,
         &event_line(
-            "client tunnel withdrawal unconfirmed",
+            "endpoint tunnel withdrawal unconfirmed",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Owned(reason.to_string())),
             ],
         ),
@@ -757,16 +757,16 @@ pub fn endpoint_tunnel_withdrawal_failed(
     emit(
         EventLevel::Error,
         &event_line(
-            "client tunnel withdrawal failed",
+            "endpoint tunnel withdrawal failed",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Owned(failure.to_string())),
             ],
         ),
     );
 }
 
-/// A candidate attempt starts toward the hinted Server runtime generation.
+/// A candidate attempt starts toward the hinted Relay runtime generation.
 pub fn endpoint_tunnel_candidate_starting(
     configured_relay_addr: &str,
     replacement_generation: &str,
@@ -774,9 +774,9 @@ pub fn endpoint_tunnel_candidate_starting(
     emit(
         EventLevel::Info,
         &event_line(
-            "client tunnel candidate starting",
+            "endpoint tunnel candidate starting",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
                 (
                     "replacement-generation",
                     Cow::Borrowed(replacement_generation),
@@ -786,14 +786,14 @@ pub fn endpoint_tunnel_candidate_starting(
     );
 }
 
-/// A candidate reached another Server runtime generation and was closed.
+/// A candidate reached another Relay runtime generation and was closed.
 pub fn endpoint_tunnel_candidate_rejected(configured_relay_addr: &str, next_retry_delay_secs: u64) {
     emit(
         EventLevel::Warn,
         &event_line(
-            "client tunnel candidate rejected",
+            "endpoint tunnel candidate rejected",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Borrowed("wrong-generation")),
             ]
             .into_iter()
@@ -808,18 +808,18 @@ pub fn endpoint_tunnel_candidate_failed(
     error: &str,
 ) {
     let fields = || {
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs))
     };
     emit_runtime_failure_with_debug_detail(
         EventLevel::Warn,
         &event_line_with_summary(
-            "client tunnel candidate failed",
+            "endpoint tunnel candidate failed",
             fields(),
             summarize_error(error),
         ),
-        event_line_with_summary("client tunnel candidate failed detail", fields(), error),
+        event_line_with_summary("endpoint tunnel candidate failed detail", fields(), error),
         error,
     );
 }
@@ -829,10 +829,10 @@ pub fn endpoint_tunnel_candidate_joined(configured_relay_addr: &str, relay_gener
     emit(
         EventLevel::Info,
         &event_line(
-            "client tunnel candidate joined",
+            "endpoint tunnel candidate joined",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
-                ("server-generation", Cow::Borrowed(relay_generation)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-generation", Cow::Borrowed(relay_generation)),
             ],
         ),
     );
@@ -843,8 +843,8 @@ pub fn endpoint_tunnel_handed_over(configured_relay_addr: &str) {
     emit(
         EventLevel::Info,
         &event_line(
-            "client tunnel handed over",
-            [("server-address", Cow::Borrowed(configured_relay_addr))],
+            "endpoint tunnel handed over",
+            [("relay-address", Cow::Borrowed(configured_relay_addr))],
         ),
     );
 }
@@ -853,9 +853,9 @@ pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &s
     emit(
         EventLevel::Info,
         &event_line(
-            "client tunnel candidate aborted",
+            "endpoint tunnel candidate aborted",
             [
-                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("relay-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Borrowed(reason)),
             ],
         ),
@@ -864,8 +864,8 @@ pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &s
 
 pub fn managed_session_event(role: ManagedSessionRole, event: &ManagedSessionEvent) {
     let role = match role {
-        ManagedSessionRole::Relay => "server",
-        ManagedSessionRole::Endpoint => "client",
+        ManagedSessionRole::Relay => "relay",
+        ManagedSessionRole::Endpoint => "endpoint",
     };
     match event {
         ManagedSessionEvent::Snapshot { revision: _ } => emit(
@@ -1154,24 +1154,24 @@ fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (Even
         RelayRouteOutcome::Forwarded => (
             EventLevel::Debug,
             event_line(
-                "server route forwarded",
+                "relay route forwarded",
                 [("public-hostname", Cow::Borrowed(public_hostname))],
             ),
         ),
         RelayRouteOutcome::RejectedRelayHostname => (
             EventLevel::Debug,
             event_line(
-                "server route rejected",
+                "relay route rejected",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
-                    ("reason", Cow::Borrowed("non-acme-server-hostname")),
+                    ("reason", Cow::Borrowed("non-acme-relay-hostname")),
                 ],
             ),
         ),
         RelayRouteOutcome::RejectedUnauthorized => (
             EventLevel::Debug,
             event_line(
-                "server route rejected",
+                "relay route rejected",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("unauthorized-public-hostname")),
@@ -1181,7 +1181,7 @@ fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (Even
         RelayRouteOutcome::NoActiveTunnelConnection => (
             EventLevel::Warn,
             event_line(
-                "server route unavailable",
+                "relay route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("no-active-tunnel-connection")),
@@ -1191,14 +1191,14 @@ fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (Even
         RelayRouteOutcome::AcmeChallenge => (
             EventLevel::Debug,
             event_line(
-                "server route acme-challenge",
+                "relay route acme-challenge",
                 [("public-hostname", Cow::Borrowed(public_hostname))],
             ),
         ),
         RelayRouteOutcome::MissingAcmeTlsConfig => (
             EventLevel::Warn,
             event_line(
-                "server route unavailable",
+                "relay route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("acme-tls-config-missing")),
@@ -1221,7 +1221,7 @@ fn relay_route_rejected_client_hello_event(error: &ClientHelloError) -> (EventLe
     };
     (
         EventLevel::Debug,
-        event_line("server route rejected", [("reason", Cow::Borrowed(reason))]),
+        event_line("relay route rejected", [("reason", Cow::Borrowed(reason))]),
     )
 }
 
@@ -1233,7 +1233,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::Passthrough { backend_address } => (
             EventLevel::Debug,
             event_line(
-                "client route passthrough",
+                "endpoint route passthrough",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("backend-address", Cow::Borrowed(backend_address)),
@@ -1243,7 +1243,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::Terminated { backend_address } => (
             EventLevel::Debug,
             event_line(
-                "client route terminate",
+                "endpoint route terminate",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("backend-address", Cow::Borrowed(backend_address)),
@@ -1253,7 +1253,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::RejectedNoMatchingService => (
             EventLevel::Warn,
             event_line(
-                "client route unavailable",
+                "endpoint route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("no-matching-service")),
@@ -1263,7 +1263,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::BackendConnectFailed { backend_address } => (
             EventLevel::Warn,
             event_line(
-                "client route unavailable",
+                "endpoint route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("backend-address", Cow::Borrowed(backend_address)),
@@ -1274,7 +1274,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::BackendWriteFailed { backend_address } => (
             EventLevel::Warn,
             event_line(
-                "client route unavailable",
+                "endpoint route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("backend-address", Cow::Borrowed(backend_address)),
@@ -1285,7 +1285,7 @@ fn endpoint_route_event(
         EndpointRouteOutcome::MissingTlsConfig => (
             EventLevel::Warn,
             event_line(
-                "client route unavailable",
+                "endpoint route unavailable",
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("tls-config-missing")),
@@ -1299,12 +1299,12 @@ fn endpoint_route_event(
 fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) {
     let (event_name_prefix, hostname_field, hostname_value) = match role {
         AcmeRole::Relay { relay_hostname } => (
-            "server acme",
-            "server-hostname",
+            "relay acme",
+            "relay-hostname",
             Cow::Borrowed(relay_hostname),
         ),
         AcmeRole::Endpoint { public_hostname } => (
-            "client acme",
+            "endpoint acme",
             "public-hostname",
             Cow::Borrowed(public_hostname),
         ),
@@ -1397,7 +1397,7 @@ fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) 
         AcmeEvent::NonStandardVisitorBind { bind_address } => (
             EventLevel::Warn,
             event_line_with_summary(
-                "server acme challenge reachability",
+                "relay acme challenge reachability",
                 [("bind-address", Cow::Owned(bind_address.to_string()))],
                 "TLS-ALPN-01 still requires public TCP 443 reachability; non-443 internal binds can still work behind NAT or container port mapping",
             ),
@@ -1410,23 +1410,26 @@ fn warning_line(role: &str, message: &str) -> String {
 }
 
 fn relay_tunnel_connection_accepted_line(endpoint_identity: &EndpointIdentity) -> String {
-    format!("server tunnel connection accepted: client-identity={endpoint_identity}")
+    format!("relay tunnel connection accepted: endpoint-identity={endpoint_identity}")
 }
 
 fn relay_tunnel_connection_closed_line(endpoint_identity: &EndpointIdentity) -> String {
-    format!("server tunnel connection closed: client-identity={endpoint_identity}")
+    format!("relay tunnel connection closed: endpoint-identity={endpoint_identity}")
 }
 
 fn relay_tunnel_connection_unauthorized_line(endpoint_identity: &EndpointIdentity) -> String {
     event_line(
-        "server tunnel connection unauthorized",
-        [("client-identity", Cow::Owned(endpoint_identity.to_string()))],
+        "relay tunnel connection unauthorized",
+        [(
+            "endpoint-identity",
+            Cow::Owned(endpoint_identity.to_string()),
+        )],
     )
 }
 
 fn relay_tunnel_connection_failed_line(error: &str) -> String {
     format!(
-        "server tunnel connection failed: {}",
+        "relay tunnel connection failed: {}",
         summarize_live_connection_error(error)
     )
 }
@@ -1445,7 +1448,7 @@ fn relay_tunnel_connection_dropped_line(
     error: &str,
 ) -> String {
     format!(
-        "server tunnel connection dropped: client-identity={endpoint_identity}: {}",
+        "relay tunnel connection dropped: endpoint-identity={endpoint_identity}: {}",
         summarize_live_connection_error(error)
     )
 }
@@ -1454,7 +1457,9 @@ fn relay_tunnel_connection_dropped_detail_line(
     endpoint_identity: &EndpointIdentity,
     error: &str,
 ) -> String {
-    format!("server tunnel connection dropped detail: client-identity={endpoint_identity}: {error}")
+    format!(
+        "relay tunnel connection dropped detail: endpoint-identity={endpoint_identity}: {error}"
+    )
 }
 
 fn endpoint_tunnel_connecting_line(
@@ -1465,18 +1470,18 @@ fn endpoint_tunnel_connecting_line(
 ) -> String {
     let event = match (phase, attempt_kind) {
         (EndpointTunnelPhase::Establishing, EndpointTunnelAttemptKind::Initial) => {
-            "client tunnel connection connecting"
+            "endpoint tunnel connection connecting"
         }
         (EndpointTunnelPhase::Reconnecting, EndpointTunnelAttemptKind::Initial) => {
-            "client tunnel connection reconnecting"
+            "endpoint tunnel connection reconnecting"
         }
-        (_, EndpointTunnelAttemptKind::Retry) => "client tunnel connection retrying",
+        (_, EndpointTunnelAttemptKind::Retry) => "endpoint tunnel connection retrying",
     };
     let retry = endpoint_tunnel_retry_field(attempt_kind);
     event_line(
         event,
         [
-            ("server-address", Cow::Borrowed(configured_relay_addr)),
+            ("relay-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
                 Cow::Owned(resolved_relay_addr.to_string()),
@@ -1496,9 +1501,9 @@ fn endpoint_tunnel_connect_failed_line(
     error: &str,
 ) -> String {
     event_line_with_summary(
-        "client tunnel connection failed",
+        "endpoint tunnel connection failed",
         [
-            ("server-address", Cow::Borrowed(configured_relay_addr)),
+            ("relay-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
                 Cow::Owned(resolved_relay_addr.to_string()),
@@ -1519,8 +1524,8 @@ fn endpoint_tunnel_resolution_failed_line(
     error: &str,
 ) -> String {
     event_line_with_summary(
-        "client tunnel resolution failed",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel resolution failed",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
@@ -1536,8 +1541,8 @@ fn endpoint_tunnel_connected_line(
     let _ = phase;
     let _ = resolved_relay_addr;
     event_line(
-        "client tunnel connection connected",
-        [("server-address", Cow::Borrowed(configured_relay_addr))],
+        "endpoint tunnel connection connected",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
@@ -1549,8 +1554,8 @@ fn endpoint_tunnel_disconnected_line(
 ) -> String {
     let _ = resolved_relay_addr;
     event_line_with_summary(
-        "client tunnel connection dropped",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel connection dropped",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs)),
         summarize_live_connection_error(error),
@@ -1564,8 +1569,8 @@ fn endpoint_tunnel_closed_line(
 ) -> String {
     let _ = resolved_relay_addr;
     event_line(
-        "client tunnel connection closed",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel connection closed",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs)),
     )
@@ -1573,15 +1578,15 @@ fn endpoint_tunnel_closed_line(
 
 fn endpoint_tunnel_retiring_line(configured_relay_addr: &str) -> String {
     event_line(
-        "client tunnel connection retiring",
-        [("server-address", Cow::Borrowed(configured_relay_addr))],
+        "endpoint tunnel connection retiring",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
 fn endpoint_ready_line(configured_relay_addr: &str) -> String {
     event_line(
-        "client ready",
-        [("server-address", Cow::Borrowed(configured_relay_addr))],
+        "endpoint ready",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
@@ -1592,7 +1597,7 @@ fn endpoint_assignment_convergence_line(status: crate::EndpointAssignmentConverg
         crate::EndpointAssignmentConvergence::Converged => "converged",
     };
     event_line(
-        "client assignment convergence",
+        "endpoint assignment convergence",
         [("status", Cow::Borrowed(status))],
     )
 }
@@ -1604,8 +1609,8 @@ fn endpoint_tunnel_disconnected_detail_line(
 ) -> String {
     let _ = resolved_relay_addr;
     event_line_with_summary(
-        "client tunnel connection dropped detail",
-        [("server-address", Cow::Borrowed(configured_relay_addr))],
+        "endpoint tunnel connection dropped detail",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))],
         error,
     )
 }
@@ -1616,8 +1621,8 @@ fn endpoint_tunnel_unauthorized_line(
     next_retry_delay_secs: u64,
 ) -> String {
     event_line(
-        "client tunnel connection unauthorized",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel connection unauthorized",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
@@ -1631,8 +1636,8 @@ fn endpoint_tunnel_unauthorized_detail_line(
     error: &str,
 ) -> String {
     event_line_with_summary(
-        "client tunnel connection unauthorized detail",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel connection unauthorized detail",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
@@ -1660,9 +1665,9 @@ fn endpoint_tunnel_connect_failed_detail_line(
     error: &str,
 ) -> String {
     event_line_with_summary(
-        "client tunnel connection failed detail",
+        "endpoint tunnel connection failed detail",
         [
-            ("server-address", Cow::Borrowed(configured_relay_addr)),
+            ("relay-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
                 Cow::Owned(resolved_relay_addr.to_string()),
@@ -1681,8 +1686,8 @@ fn endpoint_tunnel_resolution_failed_detail_line(
     error: &str,
 ) -> String {
     event_line_with_summary(
-        "client tunnel resolution failed detail",
-        [("server-address", Cow::Borrowed(configured_relay_addr))]
+        "endpoint tunnel resolution failed detail",
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(endpoint_tunnel_attempt_field(attempt_kind)),
         error,
@@ -1992,7 +1997,7 @@ mod tests {
         let lines = output.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 1, "{output}");
         assert!(
-            lines[0].contains("DEBUG server trace export failed:")
+            lines[0].contains("DEBUG relay trace export failed:")
                 && lines[0].ends_with("suppressed=0"),
             "{output}"
         );
@@ -2027,7 +2032,7 @@ mod tests {
         let text = plain;
         assert_eq!(
             text[0],
-            "DEBUG server route forwarded: public-hostname=app.example.test"
+            "DEBUG relay route forwarded: public-hostname=app.example.test"
         );
         // Spans from other targets keep their place in log lines.
         assert_eq!(text[2], " WARN dependency{peer=\"kept\"}: dependency event");
@@ -2043,7 +2048,7 @@ mod tests {
         }
         let emit_logs = || {
             emit_inside_trace_spans();
-            emit(EventLevel::Info, "server outside spans");
+            emit(EventLevel::Info, "relay outside spans");
         };
         let parse = |lines: Vec<String>| {
             lines
@@ -2208,7 +2213,7 @@ mod tests {
     fn default_text_format_keeps_the_exact_envelope() {
         let output = capture(LogLevel::Info, || {
             relay_admission_saturated("visitor-global", 4_096, 4_096);
-            emit(EventLevel::Error, "server failed");
+            emit(EventLevel::Error, "relay failed");
         });
         let lines = output.lines().collect::<Vec<_>>();
 
@@ -2217,10 +2222,10 @@ mod tests {
         assert!(OffsetDateTime::parse(timestamp, &Rfc3339).is_ok());
         assert_eq!(
             rest,
-            " WARN server admission saturated: scope=visitor-global active-work=4096 limit=4096"
+            " WARN relay admission saturated: scope=visitor-global active-work=4096 limit=4096"
         );
         let (_, rest) = lines[1].split_once(' ').expect("timestamp separator");
-        assert_eq!(rest, "ERROR server failed");
+        assert_eq!(rest, "ERROR relay failed");
         assert!(output.ends_with('\n'));
     }
 
@@ -2248,12 +2253,12 @@ mod tests {
         assert_eq!(lines[0]["level"], "WARN");
         assert_eq!(
             lines[0]["message"],
-            "server admission saturated: scope=visitor-global active-work=4096 limit=4096"
+            "relay admission saturated: scope=visitor-global active-work=4096 limit=4096"
         );
         assert_eq!(lines[1]["level"], "WARN");
         assert_eq!(
             lines[1]["message"],
-            "client route unavailable: public-hostname=app.example.test reason=no-matching-service"
+            "endpoint route unavailable: public-hostname=app.example.test reason=no-matching-service"
         );
     }
 
@@ -2281,9 +2286,9 @@ mod tests {
         let output = capture(LogLevel::Off, || {
             emit(
                 EventLevel::Info,
-                "server route app.example.test -> forwarded",
+                "relay route app.example.test -> forwarded",
             );
-            warning("client", "tunnel connection lost");
+            warning("endpoint", "tunnel connection lost");
         });
 
         assert!(output.is_empty());
@@ -2296,7 +2301,7 @@ mod tests {
         });
 
         assert!(output.contains(
-            "WARN server admission saturated: scope=visitor-global active-work=4096 limit=4096"
+            "WARN relay admission saturated: scope=visitor-global active-work=4096 limit=4096"
         ));
     }
 
@@ -2314,17 +2319,17 @@ mod tests {
                 "api.example.test",
                 EndpointRouteOutcome::RejectedNoMatchingService,
             );
-            warning("client", "tunnel connection lost");
+            warning("endpoint", "tunnel connection lost");
         });
 
         assert!(!output.contains("debug detail"));
         assert!(!output.contains(
-            "client route passthrough: public-hostname=app.example.test backend-address=127.0.0.1:8443"
+            "endpoint route passthrough: public-hostname=app.example.test backend-address=127.0.0.1:8443"
         ));
         assert!(output.contains(
-            "WARN client route unavailable: public-hostname=api.example.test reason=no-matching-service"
+            "WARN endpoint route unavailable: public-hostname=api.example.test reason=no-matching-service"
         ));
-        assert!(output.contains("client warning: tunnel connection lost"));
+        assert!(output.contains("endpoint warning: tunnel connection lost"));
     }
 
     #[test]
@@ -2345,15 +2350,15 @@ mod tests {
 
         for line in [
             format!(
-                "INFO client tunnel candidate starting: server-address=a.example.test:443 replacement-generation={generation}"
+                "INFO endpoint tunnel candidate starting: relay-address=a.example.test:443 replacement-generation={generation}"
             ),
-            "WARN client tunnel candidate rejected: server-address=a.example.test:443 reason=wrong-generation next-retry-delay=2s".to_owned(),
-            "WARN client tunnel candidate failed: server-address=a.example.test:443 next-retry-delay=3s: failed to connect".to_owned(),
+            "WARN endpoint tunnel candidate rejected: relay-address=a.example.test:443 reason=wrong-generation next-retry-delay=2s".to_owned(),
+            "WARN endpoint tunnel candidate failed: relay-address=a.example.test:443 next-retry-delay=3s: failed to connect".to_owned(),
             format!(
-                "INFO client tunnel candidate joined: server-address=a.example.test:443 server-generation={generation}"
+                "INFO endpoint tunnel candidate joined: relay-address=a.example.test:443 relay-generation={generation}"
             ),
-            "INFO client tunnel candidate aborted: server-address=a.example.test:443 reason=hint-withdrawn".to_owned(),
-            "INFO client tunnel handed over: server-address=a.example.test:443".to_owned(),
+            "INFO endpoint tunnel candidate aborted: relay-address=a.example.test:443 reason=hint-withdrawn".to_owned(),
+            "INFO endpoint tunnel handed over: relay-address=a.example.test:443".to_owned(),
         ] {
             assert!(output.contains(&line), "{line}\n{output}");
         }
@@ -2398,26 +2403,26 @@ mod tests {
                 super::relay_tunnel_stream_open_failed("session-stream-error", Some(256));
             })
         };
-        let fields = format!("server-generation={generation} connection-id=42");
+        let fields = format!("relay-generation={generation} connection-id=42");
         let info = capture(LogLevel::Info, events);
         for expected in [
-            format!("INFO server tunnel connection accepted: client-identity={identity} {fields}"),
-            format!("INFO server tunnel connection closed: client-identity={identity} {fields}"),
+            format!("INFO relay tunnel connection accepted: endpoint-identity={identity} {fields}"),
+            format!("INFO relay tunnel connection closed: endpoint-identity={identity} {fields}"),
             format!(
-                "WARN server tunnel connection unauthorized: client-identity={identity} {fields}"
+                "WARN relay tunnel connection unauthorized: endpoint-identity={identity} {fields}"
             ),
-            format!("WARN server tunnel connection failed: handshake timed out {fields}"),
+            format!("WARN relay tunnel connection failed: handshake timed out {fields}"),
             format!(
-                "WARN server tunnel connection dropped: client-identity={identity}: timed out {fields}"
+                "WARN relay tunnel connection dropped: endpoint-identity={identity}: timed out {fields}"
             ),
             format!(
-                "WARN server route unavailable: public-hostname=app.example.test reason=no-active-tunnel-connection {fields}"
+                "WARN relay route unavailable: public-hostname=app.example.test reason=no-active-tunnel-connection {fields}"
             ),
         ] {
             assert!(info.contains(&expected), "{expected}\n{info}");
         }
-        assert!(!info.contains("server route forwarded"));
-        assert!(!info.contains("server route rejected"));
+        assert!(!info.contains("relay route forwarded"));
+        assert!(!info.contains("relay route rejected"));
         assert!(!info.contains("dropped detail"));
         assert!(!info.contains("stream open failed"));
         let debug = capture(LogLevel::Debug, events);
@@ -2428,15 +2433,16 @@ mod tests {
             );
         }
         assert!(debug.contains(&format!(
-            "DEBUG server route forwarded: public-hostname=app.example.test {fields}"
+            "DEBUG relay route forwarded: public-hostname=app.example.test {fields}"
         )));
         assert!(debug.contains(&format!(
-            "DEBUG server route rejected: reason=non-tls-client-hello {fields}"
+            "DEBUG relay route rejected: public-hostname=app.example.test reason=non-acme-relay-hostname {fields}"
         )));
-        assert!(debug.contains(&format!("DEBUG server tunnel connection dropped detail: client-identity={identity}: aborted by peer: transport error: timed out {fields}")));
         assert!(debug.contains(&format!(
-            "DEBUG server Visitor stream open failed: {fields}"
+            "DEBUG relay route rejected: reason=non-tls-client-hello {fields}"
         )));
+        assert!(debug.contains(&format!("DEBUG relay tunnel connection dropped detail: endpoint-identity={identity}: aborted by peer: transport error: timed out {fields}")));
+        assert!(debug.contains(&format!("DEBUG relay Visitor stream open failed: {fields}")));
         assert!(debug.contains("reason=\"session-stream-error\""));
         assert!(debug.contains("code=256"));
     }
@@ -2449,7 +2455,7 @@ mod tests {
         });
 
         assert!(output.contains("debug detail"));
-        assert!(output.contains("server route forwarded: public-hostname=app.example.test"));
+        assert!(output.contains("relay route forwarded: public-hostname=app.example.test"));
     }
 
     #[test]
@@ -2463,7 +2469,7 @@ mod tests {
             );
         });
 
-        assert!(output.contains("INFO managed session snapshot received: role=client"));
+        assert!(output.contains("INFO managed session snapshot received: role=endpoint"));
         assert!(!output.contains("control-supplied-secret"));
         assert!(!output.contains("revision="));
     }
@@ -2475,8 +2481,8 @@ mod tests {
             relay_route_rejected_client_hello(&ClientHelloError::MissingSni);
         });
 
-        assert!(output.contains("DEBUG server route rejected: reason=non-tls-client-hello"));
-        assert!(output.contains("DEBUG server route rejected: reason=missing-sni-client-hello"));
+        assert!(output.contains("DEBUG relay route rejected: reason=non-tls-client-hello"));
+        assert!(output.contains("DEBUG relay route rejected: reason=missing-sni-client-hello"));
     }
 
     #[test]
@@ -2498,13 +2504,13 @@ mod tests {
         });
 
         assert!(output.contains(
-            "WARN client route unavailable: public-hostname=app.example.test backend-address=127.0.0.1:8443 reason=backend-connect-failed"
+            "WARN endpoint route unavailable: public-hostname=app.example.test backend-address=127.0.0.1:8443 reason=backend-connect-failed"
         ));
         assert!(output.contains(
-            "WARN client route unavailable: public-hostname=app.example.test backend-address=127.0.0.1:8443 reason=backend-write-failed"
+            "WARN endpoint route unavailable: public-hostname=app.example.test backend-address=127.0.0.1:8443 reason=backend-write-failed"
         ));
         assert!(output.contains(
-            "WARN client route unavailable: public-hostname=app.example.test reason=tls-config-missing"
+            "WARN endpoint route unavailable: public-hostname=app.example.test reason=tls-config-missing"
         ));
     }
 
@@ -2537,7 +2543,7 @@ mod tests {
         assert_eq!(parts[1], "WARN");
         assert_eq!(
             parts[2..].join(" "),
-            "client route unavailable: public-hostname=app.example.test reason=no-matching-service"
+            "endpoint route unavailable: public-hostname=app.example.test reason=no-matching-service"
         );
     }
 
@@ -2546,7 +2552,7 @@ mod tests {
         let output = capture_with_ansi(LogLevel::Warn, false, || {
             emit(
                 EventLevel::Warn,
-                "client route: public-hostname=app.example.test",
+                "endpoint route: public-hostname=app.example.test",
             );
         });
 
@@ -2558,7 +2564,7 @@ mod tests {
         let output = capture_with_ansi(LogLevel::Warn, true, || {
             emit(
                 EventLevel::Warn,
-                "client route: public-hostname=app.example.test",
+                "endpoint route: public-hostname=app.example.test",
             );
         });
 
@@ -2625,35 +2631,35 @@ mod tests {
         });
 
         assert!(output.contains(
-            "INFO client tunnel connection connecting: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
+            "INFO endpoint tunnel connection connecting: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
         ));
         assert!(output.contains(
-            "ERROR client tunnel connection failed: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: DNS timeout"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: DNS timeout"
         ));
         assert!(output.contains(
-            "INFO client tunnel connection retrying: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=retry"
+            "INFO endpoint tunnel connection retrying: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=retry"
         ));
         assert!(output.contains(
-            "INFO client tunnel connection connected: server-address=tunnel.example.test:443"
+            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443"
         ));
         assert!(output.contains(
-            "INFO client tunnel connection retiring: server-address=tunnel.example.test:443"
+            "INFO endpoint tunnel connection retiring: relay-address=tunnel.example.test:443"
         ));
-        assert!(output.contains("INFO client ready: server-address=tunnel.example.test:443"));
+        assert!(output.contains("INFO endpoint ready: relay-address=tunnel.example.test:443"));
         assert!(output.contains(
-            "INFO client tunnel connection closed: server-address=tunnel.example.test:443 next-retry-delay=5s"
+            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 next-retry-delay=5s"
         ));
         assert!(output.contains(
-            "WARN client tunnel connection dropped: server-address=tunnel.example.test:443 next-retry-delay=5s: connection reset by peer"
+            "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 next-retry-delay=5s: connection reset by peer"
         ));
         assert!(!output.contains(
-            "INFO client tunnel connection connected: server-address=tunnel.example.test:443 resolved-address="
+            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443 resolved-address="
         ));
         assert!(!output.contains(
-            "INFO client tunnel connection closed: server-address=tunnel.example.test:443 resolved-address="
+            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 resolved-address="
         ));
         assert!(!output.contains(
-            "WARN client tunnel connection dropped: server-address=tunnel.example.test:443 resolved-address="
+            "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 resolved-address="
         ));
         assert!(output.contains(
             "WARN 2 system trust-store certificate(s) could not be loaded; continuing with the successfully loaded trust anchors"
@@ -2667,8 +2673,8 @@ mod tests {
             relay_tunnel_listener_ready("127.0.0.1:443".parse().unwrap());
         });
 
-        assert!(output.contains("INFO server public listener ready: bind-address=127.0.0.1:443"));
-        assert!(output.contains("INFO server tunnel listener ready: bind-address=127.0.0.1:443"));
+        assert!(output.contains("INFO relay visitor listener ready: bind-address=127.0.0.1:443"));
+        assert!(output.contains("INFO relay tunnel listener ready: bind-address=127.0.0.1:443"));
     }
 
     #[test]
@@ -2686,23 +2692,23 @@ mod tests {
         });
 
         assert!(output.contains(
-            "INFO server readiness listener enabled: bind-address=127.0.0.1:9000 kind=tcp-probe-only"
+            "INFO relay readiness listener enabled: bind-address=127.0.0.1:9000 kind=tcp-probe-only"
         ));
-        assert!(output.contains("INFO server readiness gained: bind-address=127.0.0.1:9000"));
+        assert!(output.contains("INFO relay readiness gained: bind-address=127.0.0.1:9000"));
         assert!(output.contains(
-            "INFO server orderly shutdown started: mode=graceful effective-graceful-duration=60s"
+            "INFO relay orderly shutdown started: mode=graceful effective-graceful-duration=60s"
         ));
-        assert!(output.contains("WARN server orderly shutdown escalated: mode=fast"));
-        assert!(output.contains("INFO server readiness lost: bind-address=127.0.0.1:9000"));
+        assert!(output.contains("WARN relay orderly shutdown escalated: mode=fast"));
+        assert!(output.contains("INFO relay readiness lost: bind-address=127.0.0.1:9000"));
         assert!(output.contains(
-            "WARN server graceful shutdown deadline expired: active-tunnel-connections=2"
+            "WARN relay graceful shutdown deadline expired: active-tunnel-connections=2"
         ));
         assert!(output.contains(
-            "INFO server orderly shutdown closing tunnel connections: mode=fast active-tunnel-connections=2"
+            "INFO relay orderly shutdown closing tunnel connections: mode=fast active-tunnel-connections=2"
         ));
-        assert!(output.contains("INFO client instance graceful shutdown started"));
+        assert!(output.contains("INFO endpoint instance graceful shutdown started"));
         assert!(
-            output.contains("INFO client instance graceful shutdown closing tunnel connection")
+            output.contains("INFO endpoint instance graceful shutdown closing tunnel connection")
         );
     }
 
@@ -2765,26 +2771,27 @@ mod tests {
         });
 
         assert!(output.contains(
-            "INFO server acme cached certificate ready: server-hostname=tunnel.example.test remaining-validity=89d renewal=not-due"
+            "INFO relay acme cached certificate ready: relay-hostname=tunnel.example.test remaining-validity=89d renewal=not-due"
         ));
         assert!(output.contains(
-            "INFO client acme first issuance starting: public-hostname=app.example.test reason=no-ready-cached-certificate"
+            "INFO endpoint acme first issuance starting: public-hostname=app.example.test reason=no-ready-cached-certificate"
         ));
         assert!(output.contains(
-            "INFO client acme renewal starting: public-hostname=api.example.test reason=expired-cached-certificate"
+            "INFO endpoint acme renewal starting: public-hostname=api.example.test reason=expired-cached-certificate"
         ));
         assert!(output.contains(
-            "WARN client acme failed: public-hostname=app.example.test: order: authorization for app.example.test failed too many times"
+            "WARN endpoint acme failed: public-hostname=app.example.test: order: authorization for app.example.test failed too many times"
         ));
         assert!(output.contains(
-            "ERROR server acme stopped: server-hostname=tunnel.example.test: automatic certificate management stopped unexpectedly"
+            "ERROR relay acme stopped: relay-hostname=tunnel.example.test: automatic certificate management stopped unexpectedly"
         ));
         assert!(output.contains(
-            "WARN server acme challenge reachability: bind-address=127.0.0.1:8443: TLS-ALPN-01 still requires public TCP 443 reachability; non-443 internal binds can still work behind NAT or container port mapping"
+            "WARN relay acme challenge reachability: bind-address=127.0.0.1:8443: TLS-ALPN-01 still requires public TCP 443 reachability; non-443 internal binds can still work behind NAT or container port mapping"
         ));
         assert!(
-            output
-                .contains("DEBUG client acme challenge handled: public-hostname=app.example.test")
+            output.contains(
+                "DEBUG endpoint acme challenge handled: public-hostname=app.example.test"
+            )
         );
     }
 
@@ -2798,7 +2805,7 @@ mod tests {
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
                 5,
-                "failed to resolve the Server hostname: failed to lookup address information: nodename nor servname provided, or not known",
+                "failed to resolve the Relay hostname: failed to lookup address information: nodename nor servname provided, or not known",
             );
             endpoint_tunnel_connect_failed(
                 EndpointTunnelPhase::Establishing,
@@ -2813,18 +2820,18 @@ mod tests {
                 EndpointTunnelAttemptKind::Retry,
                 configured_relay_addr,
                 5,
-                "failed to resolve the Server hostname: temporary failure in name resolution",
+                "failed to resolve the Relay hostname: temporary failure in name resolution",
             );
         });
 
         assert!(output.contains(
-            "ERROR client tunnel resolution failed: server-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Server hostname"
+            "ERROR endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Relay hostname"
         ));
         assert!(output.contains(
-            "ERROR client tunnel connection failed: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
         ));
         assert!(output.contains(
-            "WARN client tunnel resolution failed: server-address=tunnel.example.test:443 retry=retry next-retry-delay=5s: failed to resolve the Server hostname"
+            "WARN endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=retry next-retry-delay=5s: failed to resolve the Relay hostname"
         ));
         assert!(!output.contains("after waiting 5s"));
         assert!(!output.contains("timed out"));
@@ -2841,7 +2848,7 @@ mod tests {
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
                 5,
-                "failed to resolve the Server hostname: failed to lookup address information: nodename nor servname provided, or not known",
+                "failed to resolve the Relay hostname: failed to lookup address information: nodename nor servname provided, or not known",
             );
             endpoint_tunnel_connect_failed(
                 EndpointTunnelPhase::Establishing,
@@ -2854,16 +2861,16 @@ mod tests {
         });
 
         assert!(output.contains(
-            "ERROR client tunnel resolution failed: server-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Server hostname"
+            "ERROR endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Relay hostname"
         ));
         assert!(output.contains(
-            "DEBUG client tunnel resolution failed detail: server-address=tunnel.example.test:443 retry=initial: failed to resolve the Server hostname: failed to lookup address information: nodename nor servname provided, or not known"
+            "DEBUG endpoint tunnel resolution failed detail: relay-address=tunnel.example.test:443 retry=initial: failed to resolve the Relay hostname: failed to lookup address information: nodename nor servname provided, or not known"
         ));
         assert!(output.contains(
-            "ERROR client tunnel connection failed: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
         ));
         assert!(output.contains(
-            "DEBUG client tunnel connection failed detail: server-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial: client QUIC handshake failed: timed out"
+            "DEBUG endpoint tunnel connection failed detail: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial: client QUIC handshake failed: timed out"
         ));
     }
 
@@ -2891,10 +2898,10 @@ mod tests {
         });
 
         assert!(info_output.contains(
-            "WARN client tunnel connection dropped: server-address=tunnel.example.test:443 next-retry-delay=5s: timed out"
+            "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 next-retry-delay=5s: timed out"
         ));
         assert!(info_output.contains(format!(
-            "WARN server tunnel connection dropped: client-identity={endpoint_identity}: peer sent malformed frame"
+            "WARN relay tunnel connection dropped: endpoint-identity={endpoint_identity}: peer sent malformed frame"
         ).as_str()));
         assert!(!info_output.contains("closed by peer: transport error: timed out"));
         assert!(
@@ -2915,10 +2922,10 @@ mod tests {
         });
 
         assert!(debug_output.contains(
-            "DEBUG client tunnel connection dropped detail: server-address=tunnel.example.test:443: closed by peer: transport error: timed out"
+            "DEBUG endpoint tunnel connection dropped detail: relay-address=tunnel.example.test:443: closed by peer: transport error: timed out"
         ));
         assert!(debug_output.contains(format!(
-            "DEBUG server tunnel connection dropped detail: client-identity={endpoint_identity}: aborted by peer: transport error: peer sent malformed frame"
+            "DEBUG relay tunnel connection dropped detail: endpoint-identity={endpoint_identity}: aborted by peer: transport error: peer sent malformed frame"
         ).as_str()));
         assert!(!debug_output.contains(remote_addr.to_string().as_str()));
     }
@@ -2939,15 +2946,15 @@ mod tests {
         assert!(
             output.contains(
                 format!(
-                    "INFO server tunnel connection accepted: client-identity={endpoint_identity}"
+                    "INFO relay tunnel connection accepted: endpoint-identity={endpoint_identity}"
                 )
                 .as_str()
             )
         );
         assert!(output.contains(format!(
-            "WARN server tunnel connection dropped: client-identity={endpoint_identity}: timed out"
+            "WARN relay tunnel connection dropped: endpoint-identity={endpoint_identity}: timed out"
         ).as_str()));
-        assert!(output.contains("WARN server tunnel connection failed: handshake timed out"));
+        assert!(output.contains("WARN relay tunnel connection failed: handshake timed out"));
         assert!(!output.contains(first_remote_addr.to_string().as_str()));
     }
 
@@ -2970,12 +2977,12 @@ mod tests {
         });
 
         assert!(info_output.contains(
-            "WARN client tunnel connection unauthorized: server-address=tunnel.example.test:443 retry=initial next-retry-delay=1s"
+            "WARN endpoint tunnel connection unauthorized: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=1s"
         ));
         assert!(
             info_output.contains(
                 format!(
-                    "WARN server tunnel connection unauthorized: client-identity={endpoint_identity}"
+                    "WARN relay tunnel connection unauthorized: endpoint-identity={endpoint_identity}"
                 )
                 .as_str()
             )
@@ -2992,7 +2999,7 @@ mod tests {
         });
 
         assert!(debug_output.contains(
-            "DEBUG client tunnel connection unauthorized detail: server-address=tunnel.example.test:443 retry=initial next-retry-delay=1s: client QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure"
+            "DEBUG endpoint tunnel connection unauthorized detail: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=1s: client QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure"
         ));
     }
 }

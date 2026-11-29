@@ -24,13 +24,13 @@ use crate::trace_export::TracedStage;
 use crate::tunnel_framing::read_tunnel_stream;
 use crate::{EndpointTlsMode, PublicHostname, ServiceConfig, proxy::proxy_tcp_over_tunnel};
 
-/// Start the `client.visitor` span. It ends when the backend TCP connection is established or
+/// Start the `endpoint.visitor` span. It ends when the backend TCP connection is established or
 /// the stream is rejected, not at stream close.
 pub(crate) fn endpoint_visitor_span() -> TracedStage {
     TracedStage::new(tracing::info_span!(
         target: crate::trace_export::TARGET,
         parent: None,
-        "client.visitor",
+        "endpoint.visitor",
         runewarp.outcome = tracing::field::Empty,
     ))
 }
@@ -68,7 +68,7 @@ impl TunnelConnectionStreamHandler {
         self.handle_traced(stream, endpoint_visitor_span()).await
     }
 
-    /// Handle a stream whose `client.visitor` span started when the stream was accepted.
+    /// Handle a stream whose `endpoint.visitor` span started when the stream was accepted.
     pub(crate) async fn handle_traced(
         &self,
         stream: EndpointTunnelStream,
@@ -83,7 +83,7 @@ impl TunnelConnectionStreamHandler {
         }
     }
 
-    /// Run a stream until its `client.visitor` span ends. Returns the work left after it, or
+    /// Run a stream until its `endpoint.visitor` span ends. Returns the work left after it, or
     /// `None` for a rejection that is not an error.
     async fn connect_visitor(
         &self,
@@ -103,14 +103,14 @@ impl TunnelConnectionStreamHandler {
                     "Tunnel stream intake did not complete within {:?}",
                     self.stream_limits.client_hello_timeout
                 );
-                runtime_log::warning("client", &format!("rejected stream: {error}"));
+                runtime_log::warning("endpoint", &format!("rejected stream: {error}"));
                 drop(stream);
                 visitor.reject(EndpointVisitorRejectReason::IntakeTimeout);
                 trace.finish("rejected");
                 return Err(io::Error::new(io::ErrorKind::TimedOut, error));
             }
             Ok(Err(error)) => {
-                runtime_log::warning("client", &format!("rejected stream: {error}"));
+                runtime_log::warning("endpoint", &format!("rejected stream: {error}"));
                 drop(stream);
                 visitor.reject(EndpointVisitorRejectReason::ParseFailed);
                 trace.finish("rejected");
@@ -353,7 +353,7 @@ impl TunnelConnectionStreamHandler {
     }
 }
 
-/// A stream's work after its `client.visitor` span ends, run outside the span. Each variant
+/// A stream's work after its `endpoint.visitor` span ends, run outside the span. Each variant
 /// holds the Visitor's metrics guard, so the Visitor stays active until the work ends.
 enum AfterEndpointVisitorSpan<'a> {
     Passthrough(Passthrough<'a>),
@@ -712,9 +712,9 @@ mod tests {
         assert_series(
             &metrics,
             &[
-                ("runewarp_client_backend_connect_failures_total", 1.0),
+                ("runewarp_endpoint_backend_connect_failures_total", 1.0),
                 (
-                    "runewarp_client_backend_connect_duration_seconds_count",
+                    "runewarp_endpoint_backend_connect_duration_seconds_count",
                     0.0,
                 ),
             ],
@@ -769,11 +769,11 @@ mod tests {
             &metrics,
             &[
                 (
-                    r#"runewarp_client_visitors_rejected_total{reason="intake_timeout"}"#,
+                    r#"runewarp_endpoint_visitors_rejected_total{reason="intake_timeout"}"#,
                     1.0,
                 ),
-                ("runewarp_client_visitors_handled_total", 1.0),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_visitors_handled_total", 1.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
             ],
         );
         Ok(())
@@ -816,7 +816,7 @@ mod tests {
         assert_series(
             &metrics,
             &[(
-                r#"runewarp_client_visitors_rejected_total{reason="parse_failed"}"#,
+                r#"runewarp_endpoint_visitors_rejected_total{reason="parse_failed"}"#,
                 1.0,
             )],
         );
@@ -852,11 +852,11 @@ mod tests {
             |result: io::Result<()>| assert!(result.is_ok()),
             &[
                 (
-                    r#"runewarp_client_visitors_rejected_total{reason="no_service"}"#,
+                    r#"runewarp_endpoint_visitors_rejected_total{reason="no_service"}"#,
                     1.0,
                 ),
-                ("runewarp_client_visitors_handled_total", 1.0),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_visitors_handled_total", 1.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
             ],
         )
         .await
@@ -890,8 +890,8 @@ mod tests {
         )
         .await?;
 
-        let span = captured.span("client.visitor").expect("span exported");
-        let lines = logs.containing("client route unavailable");
+        let span = captured.span("endpoint.visitor").expect("span exported");
+        let lines = logs.containing("endpoint route unavailable");
         assert_eq!(lines.len(), 1, "{:?}", logs.lines());
         assert_eq!(
             ids(&lines[0]),
@@ -914,10 +914,10 @@ mod tests {
             |result: io::Result<()>| assert!(result.is_err()),
             &[
                 (
-                    r#"runewarp_client_visitors_rejected_total{reason="tls_termination_failed"}"#,
+                    r#"runewarp_endpoint_visitors_rejected_total{reason="tls_termination_failed"}"#,
                     1.0,
                 ),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
             ],
         )
         .await
@@ -938,8 +938,8 @@ mod tests {
             "app.example.test",
             |result: io::Result<()>| assert!(result.is_err()),
             &[
-                ("runewarp_client_backend_connect_failures_total", 1.0),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_backend_connect_failures_total", 1.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
             ],
         )
         .await
@@ -970,7 +970,7 @@ mod tests {
             "app.example.test",
             |result: io::Result<()>| assert!(result.is_err()),
             // A reset backend can fail the connect or the first write, depending on the OS.
-            &[("runewarp_client_visitors_active", 0.0)],
+            &[("runewarp_endpoint_visitors_active", 0.0)],
         )
         .await?;
 
@@ -984,7 +984,7 @@ mod tests {
     async fn routing_logs_include_backend_selection_at_debug_and_warn_failures() -> io::Result<()> {
         let debug_output = capture_logs_with_wait(
             LogLevel::Debug,
-            "DEBUG client route passthrough: public-hostname=app.example.test backend-address=",
+            "DEBUG endpoint route passthrough: public-hostname=app.example.test backend-address=",
             async {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
@@ -1004,13 +1004,13 @@ mod tests {
         assert!(!debug_output.contains("ping"));
         assert!(!debug_output.contains("pong"));
         assert!(debug_output.contains(
-            "DEBUG client route passthrough: public-hostname=app.example.test backend-address="
+            "DEBUG endpoint route passthrough: public-hostname=app.example.test backend-address="
         ));
         assert!(!debug_output.contains(backend_placeholder().as_str()));
 
         let info_output = capture_logs_with_wait(
             LogLevel::Info,
-            "WARN client route unavailable: public-hostname=app.example.test reason=tls-config-missing",
+            "WARN endpoint route unavailable: public-hostname=app.example.test reason=tls-config-missing",
             async {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
@@ -1071,13 +1071,13 @@ mod tests {
 
         assert!(!info_output.contains("passthrough to 127.0.0.1:"));
         assert!(info_output.contains(
-            "WARN client route unavailable: public-hostname=api.example.test reason=no-matching-service"
+            "WARN endpoint route unavailable: public-hostname=api.example.test reason=no-matching-service"
         ));
         assert!(info_output.contains(
-            "WARN client route unavailable: public-hostname=app.example.test backend-address="
+            "WARN endpoint route unavailable: public-hostname=app.example.test backend-address="
         ));
         assert!(info_output.contains(
-            "WARN client route unavailable: public-hostname=app.example.test reason=tls-config-missing"
+            "WARN endpoint route unavailable: public-hostname=app.example.test reason=tls-config-missing"
         ));
 
         Ok(())
@@ -1728,14 +1728,14 @@ mod tests {
             &metrics,
             &[
                 (
-                    r#"runewarp_client_backend_bytes_total{direction="to_backend"}"#,
+                    r#"runewarp_endpoint_backend_bytes_total{direction="to_backend"}"#,
                     (proxy_header_len + 4) as f64,
                 ),
                 (
-                    r#"runewarp_client_backend_bytes_total{direction="from_backend"}"#,
+                    r#"runewarp_endpoint_backend_bytes_total{direction="from_backend"}"#,
                     4.0,
                 ),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
             ],
         );
         Ok(())
@@ -1814,19 +1814,19 @@ mod tests {
                 &metrics,
                 &[
                     (
-                        r#"runewarp_client_backend_bytes_total{direction="to_backend"}"#,
+                        r#"runewarp_endpoint_backend_bytes_total{direction="to_backend"}"#,
                         received as f64,
                     ),
                     (
-                        r#"runewarp_client_backend_bytes_total{direction="from_backend"}"#,
+                        r#"runewarp_endpoint_backend_bytes_total{direction="from_backend"}"#,
                         14.0,
                     ),
                     (
-                        "runewarp_client_backend_connect_duration_seconds_count",
+                        "runewarp_endpoint_backend_connect_duration_seconds_count",
                         1.0,
                     ),
-                    ("runewarp_client_visitors_handled_total", 1.0),
-                    ("runewarp_client_visitors_active", 0.0),
+                    ("runewarp_endpoint_visitors_handled_total", 1.0),
+                    ("runewarp_endpoint_visitors_active", 0.0),
                 ],
             );
         }
@@ -1869,7 +1869,7 @@ mod tests {
             },
         );
         let output =
-            capture_logs_with_wait(LogLevel::Debug, "client acme challenge handled", async {
+            capture_logs_with_wait(LogLevel::Debug, "endpoint acme challenge handled", async {
                 let fixture = TunnelConnectionFixture::connect().await?;
                 let (mut send, recv) = fixture.relay_connection.open_stream().await?;
                 send.write_all(&internal_stream_bytes(&[])).await?;
@@ -1916,7 +1916,10 @@ mod tests {
                 Ok(())
             })
             .await?;
-        assert!(!output.contains("client acme challenge failed"), "{output}");
+        assert!(
+            !output.contains("endpoint acme challenge failed"),
+            "{output}"
+        );
         Ok(())
     }
 
@@ -1988,7 +1991,7 @@ mod tests {
 
         let output = capture_logs_with_wait(
             LogLevel::Debug,
-            "DEBUG client acme challenge handled: public-hostname=app.example.test",
+            "DEBUG endpoint acme challenge handled: public-hostname=app.example.test",
             async {
                 let fixture = TunnelConnectionFixture::connect().await?;
                 let relay_connection = fixture.relay_connection.clone();
@@ -2062,18 +2065,18 @@ mod tests {
         .await?;
 
         assert!(output.contains(
-            "DEBUG client route terminate: public-hostname=app.example.test backend-address="
+            "DEBUG endpoint route terminate: public-hostname=app.example.test backend-address="
         ));
         assert_eq!(
             output
                 .lines()
                 .filter(|line| {
-                    line.contains("client route terminate: public-hostname=app.example.test")
+                    line.contains("endpoint route terminate: public-hostname=app.example.test")
                 })
                 .count(),
             1
         );
-        assert!(!output.contains("client route unavailable"));
+        assert!(!output.contains("endpoint route unavailable"));
         backend_task.abort();
         let _ = backend_task.await;
         Ok(())

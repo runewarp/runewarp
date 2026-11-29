@@ -66,7 +66,7 @@ async fn serve(config: runewarp::EndpointConfig) -> CommandResult {
                         Ok(_) => {}
                         Err(error) => {
                             runewarp::runtime_log::warning(
-                                "client",
+                                "endpoint",
                                 &format!(
                                     "fast shutdown escalation signal handling unavailable; continuing graceful shutdown: {error}"
                                 ),

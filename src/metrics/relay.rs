@@ -1,4 +1,4 @@
-//! Server runtime metrics: `runewarp_server_*`, ACME events, build and target info.
+//! Relay runtime metrics: `runewarp_relay_*`, ACME events, build and target info.
 
 use std::fmt;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ label_enum!(VisitorRejectReason, "reason", {
     AdmissionActiveRoutedStream => "admission_active_routed_stream",
     IntakeTimeout => "intake_timeout",
     ParseFailed => "parse_failed",
-    UnknownRelayHostname => "unknown_server_hostname",
+    UnknownRelayHostname => "unknown_relay_hostname",
     UnauthorizedHostname => "unauthorized_hostname",
     NoTunnelConnection => "no_tunnel_connection",
     StreamOpenFailed => "stream_open_failed",
@@ -178,9 +178,9 @@ impl RelayMetrics {
     ) -> Self {
         Self(Arc::new(Inner {
             identity: RuntimeIdentity {
-                role: "server",
+                role: "relay",
                 mode: super::admission_mode(managed),
-                service_name: "runewarp-server",
+                service_name: "runewarp-relay",
                 instance_id: generation.to_string(),
             },
             managed,
@@ -385,98 +385,98 @@ impl Collector for Inner {
         self.identity.encode(e)?;
         encode_gauge(
             e,
-            "runewarp_server_ready",
-            "1 while the Server admits new ingress.",
+            "runewarp_relay_ready",
+            "1 while the Relay admits new ingress.",
             None,
             self.ready.get(),
         )?;
         encode_gauge(
             e,
-            "runewarp_server_draining",
+            "runewarp_relay_draining",
             "1 once orderly shutdown or a Managed drain has started.",
             None,
             self.draining.get(),
         )?;
         encode_gauge(
             e,
-            "runewarp_server_tunnel_connections",
+            "runewarp_relay_tunnel_connections",
             "Live accepted Tunnel connections.",
             None,
             self.tunnel_connections.get(),
         )?;
         encode_gauge(
             e,
-            "runewarp_server_tunnels_connected",
+            "runewarp_relay_tunnels_connected",
             "Tunnels with at least one live Tunnel connection.",
             None,
             self.tunnels_connected.get(),
         )?;
         encode_counter(
             e,
-            "runewarp_server_tunnel_connections_accepted",
+            "runewarp_relay_tunnel_connections_accepted",
             "Tunnel connections registered in a Tunnel pool.",
             &self.tunnel_connections_accepted,
         )?;
         self.tunnel_connections_rejected.encode(
             e,
-            "runewarp_server_tunnel_connections_rejected",
+            "runewarp_relay_tunnel_connections_rejected",
             "Tunnel connections refused before registration, by reason.",
         )?;
         self.tunnel_connections_closed.encode(
             e,
-            "runewarp_server_tunnel_connections_closed",
+            "runewarp_relay_tunnel_connections_closed",
             "Accepted Tunnel connections that ended, by reason.",
         )?;
         self.tunnel_connection_duration.encode(
             e,
-            "runewarp_server_tunnel_connection_duration",
+            "runewarp_relay_tunnel_connection_duration",
             "Lifetime of accepted Tunnel connections.",
             &Unit::Seconds,
         )?;
         encode_counter(
             e,
-            "runewarp_server_visitors_accepted",
-            "Visitor connections accepted from a public listener.",
+            "runewarp_relay_visitors_accepted",
+            "Visitor connections accepted from a Visitor listener.",
             &self.visitors_accepted,
         )?;
         self.visitors_rejected.encode(
             e,
-            "runewarp_server_visitors_rejected",
+            "runewarp_relay_visitors_rejected",
             "Visitors dropped before placement, by reason.",
         )?;
         encode_counter(
             e,
-            "runewarp_server_visitors_placed",
+            "runewarp_relay_visitors_placed",
             "Visitors placed on a Tunnel stream.",
             &self.visitors_placed,
         )?;
         self.visitors_closed.encode(
             e,
-            "runewarp_server_visitors_closed",
+            "runewarp_relay_visitors_closed",
             "Placed Visitors that ended, by outcome.",
         )?;
         encode_gauge(
             e,
-            "runewarp_server_visitors_active",
+            "runewarp_relay_visitors_active",
             "Placed Visitors that have not ended.",
             None,
             self.visitors_active.get(),
         )?;
         self.visitor_duration.encode(
             e,
-            "runewarp_server_visitor_duration",
+            "runewarp_relay_visitor_duration",
             "Lifetime of placed Visitors, from accept to close.",
             &Unit::Seconds,
         )?;
         self.visitor_stream_open_duration.encode(
             e,
-            "runewarp_server_visitor_stream_open_duration",
+            "runewarp_relay_visitor_stream_open_duration",
             "Time to open the Tunnel stream for a placed Visitor.",
             &Unit::Seconds,
         )?;
         self.visitor_bytes.encode(
             e,
-            "runewarp_server_visitor_bytes",
+            "runewarp_relay_visitor_bytes",
             "Visitor stream bytes accepted by the destination writer, by direction.",
         )?;
         let in_use: Vec<_> = self
@@ -487,7 +487,7 @@ impl Collector for Inner {
             .collect();
         encode_gauge_family(
             e,
-            "runewarp_server_admission_in_use",
+            "runewarp_relay_admission_in_use",
             "Work currently holding an aggregate admission limit.",
             "limit",
             &in_use,
@@ -500,7 +500,7 @@ impl Collector for Inner {
             .collect();
         encode_gauge_family(
             e,
-            "runewarp_server_admission_limit",
+            "runewarp_relay_admission_limit",
             "Effective admission limits.",
             "limit",
             &limits,
@@ -508,14 +508,14 @@ impl Collector for Inner {
         if self.managed {
             encode_gauge(
                 e,
-                "runewarp_server_managed_session_connected",
+                "runewarp_relay_managed_session_connected",
                 "1 while the Managed session has an active downlink.",
                 None,
                 self.managed_session_connected.get(),
             )?;
             self.managed_session_events.encode(
                 e,
-                "runewarp_server_managed_session_events",
+                "runewarp_relay_managed_session_events",
                 "Managed-session events, by event.",
             )?;
         }
@@ -523,8 +523,8 @@ impl Collector for Inner {
         if expiry != UNKNOWN_EXPIRY {
             encode_gauge(
                 e,
-                "runewarp_server_certificate_expiry_timestamp",
-                "Expiry of the serving Server certificate, as a Unix timestamp.",
+                "runewarp_relay_certificate_expiry_timestamp",
+                "Expiry of the serving Relay certificate, as a Unix timestamp.",
                 Some(&Unit::Seconds),
                 expiry,
             )?;
@@ -532,7 +532,7 @@ impl Collector for Inner {
         self.acme_events.encode(
             e,
             "runewarp_acme_events",
-            "Server certificate ACME events, by event.",
+            "Relay certificate ACME events, by event.",
         )
     }
 }
@@ -553,10 +553,47 @@ mod tests {
     fn labelled_series_expose_exactly_their_code_enumerated_values() {
         let metrics = RelayMetrics::new("generation", true, RelayAdmissionGauges::default());
         let text = metrics.render();
+        let families: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            families,
+            [
+                "runewarp_build",
+                "target",
+                "runewarp_relay_ready",
+                "runewarp_relay_draining",
+                "runewarp_relay_tunnel_connections",
+                "runewarp_relay_tunnels_connected",
+                "runewarp_relay_tunnel_connections_accepted",
+                "runewarp_relay_tunnel_connections_rejected",
+                "runewarp_relay_tunnel_connections_closed",
+                "runewarp_relay_tunnel_connection_duration_seconds",
+                "runewarp_relay_visitors_accepted",
+                "runewarp_relay_visitors_rejected",
+                "runewarp_relay_visitors_placed",
+                "runewarp_relay_visitors_closed",
+                "runewarp_relay_visitors_active",
+                "runewarp_relay_visitor_duration_seconds",
+                "runewarp_relay_visitor_stream_open_duration_seconds",
+                "runewarp_relay_visitor_bytes",
+                "runewarp_relay_admission_in_use",
+                "runewarp_relay_admission_limit",
+                "runewarp_relay_managed_session_connected",
+                "runewarp_relay_managed_session_events",
+                "runewarp_acme_events",
+            ]
+        );
+        assert!(
+            text.contains("# HELP runewarp_acme_events Relay certificate ACME events, by event."),
+            "{text}"
+        );
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_tunnel_connections_rejected_total",
+                "runewarp_relay_tunnel_connections_rejected_total",
                 "reason"
             ),
             ["unauthorized", "handshake_failed", "pool_full", "shutdown"]
@@ -564,7 +601,7 @@ mod tests {
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_tunnel_connections_closed_total",
+                "runewarp_relay_tunnel_connections_closed_total",
                 "reason"
             ),
             ["closed", "dropped", "replaced", "shutdown"]
@@ -572,7 +609,7 @@ mod tests {
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_managed_session_events_total",
+                "runewarp_relay_managed_session_events_total",
                 "event"
             ),
             [
@@ -598,7 +635,7 @@ mod tests {
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_tunnel_connection_duration_seconds_bucket",
+                "runewarp_relay_tunnel_connection_duration_seconds_bucket",
                 "le"
             ),
             [
@@ -612,7 +649,7 @@ mod tests {
     fn visitor_series_expose_exactly_their_code_enumerated_values() {
         let text = RelayMetrics::for_test().render();
         assert_eq!(
-            label_values(&text, "runewarp_server_visitors_rejected_total", "reason"),
+            label_values(&text, "runewarp_relay_visitors_rejected_total", "reason"),
             [
                 "admission_visitor_global",
                 "admission_visitor_source",
@@ -620,7 +657,7 @@ mod tests {
                 "admission_active_routed_stream",
                 "intake_timeout",
                 "parse_failed",
-                "unknown_server_hostname",
+                "unknown_relay_hostname",
                 "unauthorized_hostname",
                 "no_tunnel_connection",
                 "stream_open_failed",
@@ -629,17 +666,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            label_values(&text, "runewarp_server_visitors_closed_total", "outcome"),
+            label_values(&text, "runewarp_relay_visitors_closed_total", "outcome"),
             ["ok", "error", "cancelled"]
         );
         assert_eq!(
-            label_values(&text, "runewarp_server_visitor_bytes_total", "direction"),
+            label_values(&text, "runewarp_relay_visitor_bytes_total", "direction"),
             ["from_visitor", "to_visitor"]
         );
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_visitor_stream_open_duration_seconds_bucket",
+                "runewarp_relay_visitor_stream_open_duration_seconds_bucket",
                 "le"
             ),
             [
@@ -650,7 +687,7 @@ mod tests {
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_server_visitor_duration_seconds_bucket",
+                "runewarp_relay_visitor_duration_seconds_bucket",
                 "le"
             ),
             [
@@ -669,40 +706,40 @@ mod tests {
         placed.placed(Duration::from_millis(2));
         let text = metrics.render();
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_accepted_total"),
+            sample(&text, "runewarp_relay_visitors_accepted_total"),
             Some(2.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_rejected_total{reason="parse_failed"}"#
+                r#"runewarp_relay_visitors_rejected_total{reason="parse_failed"}"#
             ),
             Some(1.0)
         );
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_placed_total"),
+            sample(&text, "runewarp_relay_visitors_placed_total"),
             Some(1.0)
         );
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(1.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(1.0));
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_stream_open_duration_seconds_bucket{le="0.0025"}"#
+                r#"runewarp_relay_visitor_stream_open_duration_seconds_bucket{le="0.0025"}"#
             ),
             Some(1.0)
         );
         placed.closed(VisitorCloseOutcome::Error);
         let text = metrics.render();
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(0.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(0.0));
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_closed_total{outcome="error"}"#
+                r#"runewarp_relay_visitors_closed_total{outcome="error"}"#
             ),
             Some(1.0)
         );
         assert_eq!(
-            sample(&text, "runewarp_server_visitor_duration_seconds_count"),
+            sample(&text, "runewarp_relay_visitor_duration_seconds_count"),
             Some(1.0)
         );
     }
@@ -720,20 +757,20 @@ mod tests {
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_rejected_total{reason="shutdown"}"#
+                r#"runewarp_relay_visitors_rejected_total{reason="shutdown"}"#
             ),
             Some(1.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_closed_total{outcome="cancelled"}"#
+                r#"runewarp_relay_visitors_closed_total{outcome="cancelled"}"#
             ),
             Some(1.0)
         );
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(0.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(0.0));
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_accepted_total"),
+            sample(&text, "runewarp_relay_visitors_accepted_total"),
             Some(3.0)
         );
     }
@@ -747,7 +784,7 @@ mod tests {
         assert_eq!(
             sample(
                 &metrics.render(),
-                r#"runewarp_server_visitor_bytes_total{direction="to_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="to_visitor"}"#
             ),
             Some(42.0)
         );
@@ -763,12 +800,12 @@ mod tests {
         assert_eq!(
             build,
             format!(
-                r#"runewarp_build_info{{version="{}",revision="{}",role="server",mode="managed"}} 1"#,
+                r#"runewarp_build_info{{version="{}",revision="{}",role="relay",mode="managed"}} 1"#,
                 env!("CARGO_PKG_VERSION"),
                 env!("RUNEWARP_BUILD_REVISION")
             )
         );
-        assert!(build.contains(r#"role="server""#), "{build}");
+        assert!(build.contains(r#"role="relay""#), "{build}");
         assert!(build.contains(r#"mode="managed""#), "{build}");
         assert!(
             build.contains(&format!(r#"version="{}""#, env!("CARGO_PKG_VERSION"))),
@@ -779,7 +816,7 @@ mod tests {
             .find(|line| line.starts_with("target_info{"))
             .expect("target info");
         assert!(
-            target.contains(r#"service_name="runewarp-server""#),
+            target.contains(r#"service_name="runewarp-relay""#),
             "{target}"
         );
         assert!(
@@ -805,7 +842,7 @@ mod tests {
     #[test]
     fn managed_session_connected_follows_snapshot_and_reconnect() {
         let metrics = RelayMetrics::new("generation", true, RelayAdmissionGauges::default());
-        let connected = "runewarp_server_managed_session_connected";
+        let connected = "runewarp_relay_managed_session_connected";
         assert_eq!(sample(&metrics.render(), connected), Some(0.0));
         metrics.managed_session_event(&ManagedSessionEvent::Snapshot {
             revision: "r1".to_owned(),
@@ -818,7 +855,7 @@ mod tests {
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_managed_session_events_total{event="applied"}"#
+                r#"runewarp_relay_managed_session_events_total{event="applied"}"#
             ),
             Some(1.0)
         );
@@ -831,7 +868,7 @@ mod tests {
     #[test]
     fn tunnels_connected_counts_pools_with_live_members() {
         let metrics = RelayMetrics::for_test();
-        let series = "runewarp_server_tunnels_connected";
+        let series = "runewarp_relay_tunnels_connected";
         metrics.tunnel_pool_resized(0, 1);
         metrics.tunnel_pool_resized(1, 2);
         metrics.tunnel_pool_resized(0, 1);
@@ -843,7 +880,7 @@ mod tests {
     #[test]
     fn certificate_expiry_appears_once_known() {
         let metrics = RelayMetrics::for_test();
-        let series = "runewarp_server_certificate_expiry_timestamp_seconds";
+        let series = "runewarp_relay_certificate_expiry_timestamp_seconds";
         assert_eq!(sample(&metrics.render(), series), None);
         metrics.set_certificate_expiry(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
         assert_eq!(sample(&metrics.render(), series), Some(1_800_000_000.0));
@@ -877,23 +914,20 @@ mod tests {
         count.store(2, Ordering::Relaxed);
         let text = metrics.render();
         assert_eq!(
-            sample(
-                &text,
-                r#"runewarp_server_admission_in_use{limit="pending"}"#
-            ),
+            sample(&text, r#"runewarp_relay_admission_in_use{limit="pending"}"#),
             Some(3.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_admission_in_use{limit="connections"}"#
+                r#"runewarp_relay_admission_in_use{limit="connections"}"#
             ),
             Some(2.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_admission_limit{limit="connections"}"#
+                r#"runewarp_relay_admission_limit{limit="connections"}"#
             ),
             Some(9.0)
         );

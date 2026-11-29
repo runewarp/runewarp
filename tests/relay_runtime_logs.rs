@@ -84,13 +84,13 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         let starts: Vec<_> = lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| line.contains("server runtime started"))
+            .filter(|(_, line)| line.contains("relay runtime started"))
             .collect();
         assert_eq!(starts.len(), 1, "one startup per runtime: {lines:?}");
         let (start_index, line) = starts[0];
         let generation = line
-            .strip_prefix(" INFO server runtime started: server-generation=")
-            .or_else(|| line.strip_prefix("INFO server runtime started: server-generation="))
+            .strip_prefix(" INFO relay runtime started: relay-generation=")
+            .or_else(|| line.strip_prefix("INFO relay runtime started: relay-generation="))
             .expect("stable INFO startup contract");
         let parsed = uuid::Uuid::parse_str(generation)?;
         assert_eq!(parsed.get_version_num(), 7);
@@ -99,14 +99,14 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         assert_eq!(
             lines
                 .iter()
-                .filter(|line| line.contains("server public listener ready"))
+                .filter(|line| line.contains("relay visitor listener ready"))
                 .count(),
             2
         );
         assert_eq!(
             lines
                 .iter()
-                .filter(|line| line.contains("server tunnel listener ready"))
+                .filter(|line| line.contains("relay tunnel listener ready"))
                 .count(),
             2
         );
@@ -117,8 +117,8 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         {
             assert!(start_index < index, "startup must precede {line}");
         }
-        let unavailable = lines.iter().find(|line| line.contains("WARN server route unavailable: public-hostname=app.example.test reason=no-active-tunnel-connection")).expect("unavailable route at INFO level");
-        assert!(unavailable.contains(&format!("server-generation={generation}")));
+        let unavailable = lines.iter().find(|line| line.contains("WARN relay route unavailable: public-hostname=app.example.test reason=no-active-tunnel-connection")).expect("unavailable route at INFO level");
+        assert!(unavailable.contains(&format!("relay-generation={generation}")));
         let connection_id: u64 = unavailable
             .split("connection-id=")
             .nth(1)

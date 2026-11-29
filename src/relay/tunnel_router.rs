@@ -1655,9 +1655,9 @@ mod tests {
         eventually(
             &router,
             &[
-                ("runewarp_server_tunnel_connections_accepted_total", 2.0),
-                ("runewarp_server_tunnel_connections", 2.0),
-                ("runewarp_server_tunnels_connected", 2.0),
+                ("runewarp_relay_tunnel_connections_accepted_total", 2.0),
+                ("runewarp_relay_tunnel_connections", 2.0),
+                ("runewarp_relay_tunnels_connected", 2.0),
             ],
         )
         .await;
@@ -1673,11 +1673,11 @@ mod tests {
             &router,
             &[
                 (
-                    r#"runewarp_server_tunnel_connections_closed_total{reason="replaced"}"#,
+                    r#"runewarp_relay_tunnel_connections_closed_total{reason="replaced"}"#,
                     1.0,
                 ),
-                ("runewarp_server_tunnel_connections", 1.0),
-                ("runewarp_server_tunnels_connected", 1.0),
+                ("runewarp_relay_tunnel_connections", 1.0),
+                ("runewarp_relay_tunnels_connected", 1.0),
             ],
         )
         .await;
@@ -1687,17 +1687,17 @@ mod tests {
             &router,
             &[
                 (
-                    r#"runewarp_server_tunnel_connections_closed_total{reason="shutdown"}"#,
+                    r#"runewarp_relay_tunnel_connections_closed_total{reason="shutdown"}"#,
                     1.0,
                 ),
                 (
-                    r#"runewarp_server_tunnel_connections_closed_total{reason="replaced"}"#,
+                    r#"runewarp_relay_tunnel_connections_closed_total{reason="replaced"}"#,
                     1.0,
                 ),
-                ("runewarp_server_tunnel_connections", 0.0),
-                ("runewarp_server_tunnels_connected", 0.0),
+                ("runewarp_relay_tunnel_connections", 0.0),
+                ("runewarp_relay_tunnels_connected", 0.0),
                 (
-                    "runewarp_server_tunnel_connection_duration_seconds_count",
+                    "runewarp_relay_tunnel_connection_duration_seconds_count",
                     2.0,
                 ),
             ],

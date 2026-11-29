@@ -736,12 +736,12 @@ async fn exhausted_budget_counts_a_saturated_rejection() {
     assert_eq!(
         sample(
             &text,
-            r#"runewarp_client_visitors_rejected_total{reason="saturated"}"#
+            r#"runewarp_endpoint_visitors_rejected_total{reason="saturated"}"#
         ),
         Some(1.0)
     );
     assert_eq!(
-        sample(&text, "runewarp_client_visitors_handled_total"),
+        sample(&text, "runewarp_endpoint_visitors_handled_total"),
         Some(1.0)
     );
 }

@@ -97,7 +97,7 @@ pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
             warning = Some(message)
         });
         if let Some(message) = warning.or(problem) {
-            crate::runtime_log::warning("client", &message);
+            crate::runtime_log::warning("endpoint", &message);
         }
         effective
     }
@@ -116,7 +116,7 @@ pub(crate) fn relay(configured: [usize; 3]) -> [usize; 3] {
             warning = Some(message)
         });
         if let Some(message) = warning.or(problem) {
-            crate::runtime_log::warning("server", &message);
+            crate::runtime_log::warning("relay", &message);
         }
         effective
     }

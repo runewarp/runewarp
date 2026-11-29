@@ -204,10 +204,10 @@ impl RelayCertificateController {
             .is_none_or(|current| current.fingerprint() != snapshot.fingerprint())
         {
             tracing::info!(
-                "server_hostname" = %self.inner.options.validation.hostname,
+                "relay_hostname" = %self.inner.options.validation.hostname,
                 fingerprint = snapshot.fingerprint(),
                 expires_at = ?snapshot.expires_at(),
-                "Server serving certificate validated"
+                "Relay serving certificate validated"
             );
             self.record(crate::metrics::AcmeMetricEvent::CertificateInstalled);
         }
@@ -405,8 +405,8 @@ impl RelayCertificateController {
                 .owner = true;
             self.record(crate::metrics::AcmeMetricEvent::OwnershipAcquired);
             tracing::info!(
-                "server_hostname" = %self.inner.options.validation.hostname,
-                "Server certificate ownership acquired"
+                "relay_hostname" = %self.inner.options.validation.hostname,
+                "Relay certificate ownership acquired"
             );
         }
         let owner = owner.as_ref().expect("owner was acquired").clone();
@@ -588,9 +588,9 @@ impl RelayCertificateController {
         state.driving = false;
         state.failure = Some(reason);
         tracing::warn!(
-            "server_hostname" = %self.inner.options.validation.hostname,
+            "relay_hostname" = %self.inner.options.validation.hostname,
             reason,
-            "Server certificate maintenance started"
+            "Relay certificate maintenance started"
         );
         drop(state);
         self.record(crate::metrics::AcmeMetricEvent::MaintenanceStarted);

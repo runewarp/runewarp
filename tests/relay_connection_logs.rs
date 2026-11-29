@@ -178,8 +178,8 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
     timeout(Duration::from_secs(2), async {
         loop {
             let output = logs.read();
-            if output.matches("server tunnel connection closed:").count() == 2
-                && output.contains("server tunnel connection failed:")
+            if output.matches("relay tunnel connection closed:").count() == 2
+                && output.contains("relay tunnel connection failed:")
             {
                 break;
             }
@@ -200,18 +200,18 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
     let lines: Vec<_> = output.lines().collect();
     let accepted: Vec<_> = lines
         .iter()
-        .filter(|line| line.contains("server tunnel connection accepted:"))
+        .filter(|line| line.contains("relay tunnel connection accepted:"))
         .collect();
     assert_eq!(accepted.len(), 2, "{output}");
     let mut ids = HashSet::new();
     for line in &accepted {
-        assert_eq!(field(line, "server-generation"), generation);
+        assert_eq!(field(line, "relay-generation"), generation);
         let id: u64 = field(line, "connection-id").parse()?;
         assert!(ids.insert(id));
         assert_eq!(
             lines
                 .iter()
-                .filter(|closed| closed.contains("server tunnel connection closed:")
+                .filter(|closed| closed.contains("relay tunnel connection closed:")
                     && field(closed, "connection-id") == id.to_string())
                 .count(),
             1,
@@ -219,14 +219,14 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
         );
     }
     let mut previous_id = *ids.iter().max().expect("two accepted Tunnels");
-    for line in lines.iter().filter(|line| line.contains("server route ")) {
+    for line in lines.iter().filter(|line| line.contains("relay route ")) {
         let id: u64 = field(line, "connection-id").parse()?;
         assert!(
             id > previous_id,
             "one increasing sequence across TCP and QUIC: {output}"
         );
         previous_id = id;
-        assert_eq!(field(line, "server-generation"), generation);
+        assert_eq!(field(line, "relay-generation"), generation);
         assert!(
             ids.insert(field(line, "connection-id").parse::<u64>()?),
             "one ID per distinct Visitor: {output}"
@@ -238,18 +238,18 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
         "two Tunnel connections and three Visitors: {output}"
     );
     assert!(output.contains(&format!(
-        "server runtime started: server-generation={generation}"
+        "relay runtime started: relay-generation={generation}"
     )));
     let unauthorized_line = lines
         .iter()
-        .find(|line| line.contains("server tunnel connection unauthorized:"))
+        .find(|line| line.contains("relay tunnel connection unauthorized:"))
         .expect("unauthorized event");
     let failed_line = lines
         .iter()
-        .find(|line| line.contains("server tunnel connection failed:"))
+        .find(|line| line.contains("relay tunnel connection failed:"))
         .expect("handshake failure event");
     for line in [unauthorized_line, failed_line] {
-        assert_eq!(field(line, "server-generation"), generation);
+        assert_eq!(field(line, "relay-generation"), generation);
     }
     assert_eq!(
         field(unauthorized_line, "connection-id"),
@@ -260,7 +260,7 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
     assert!(ids.insert(failed_id));
     for line in lines
         .iter()
-        .filter(|line| line.contains("server route ") || line.contains("server tunnel connection "))
+        .filter(|line| line.contains("relay route ") || line.contains("relay tunnel connection "))
     {
         assert!(!line.contains("remote-address="));
         assert!(!line.contains("127.0.0.1"));

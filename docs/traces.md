@@ -1,6 +1,6 @@
 # Traces
 
-Server and Client runtimes can export spans over OTLP/HTTP with protobuf encoding. Export is off by default and opts in with one top-level key:
+Relay and Endpoint runtimes can export spans over OTLP/HTTP with protobuf encoding. Export is off by default and opts in with one top-level key:
 
 ```toml
 otlp-traces-endpoint = "http://127.0.0.1:4318"
@@ -16,7 +16,7 @@ Nothing leaves the process while `otlp-traces-endpoint` is unset. Any collector 
 - Sampling is parent-based ratio sampling. Every Runewarp root span takes the ratio decision, and its child spans follow it.
 - The first runtime in a process fixes trace export, like `log-format`.
 - The standard `OTEL_EXPORTER_OTLP_TRACES_HEADERS` or `OTEL_EXPORTER_OTLP_HEADERS` environment variable adds request headers, such as a collector API key. The config keys set the endpoint, and each HTTP attempt times out after 10 seconds, whatever the other `OTEL_EXPORTER_OTLP_*` variables say.
-- A successful start logs `INFO <role> trace export enabled: endpoint=<endpoint> sample-ratio=<ratio>`. The logged endpoint omits any query.
+- A successful start logs `INFO <role> trace export enabled: endpoint=<endpoint> sample-ratio=<ratio>` (where `<role>` is `relay` or `endpoint`). The logged endpoint omits any query.
 
 ## Export
 
@@ -29,36 +29,36 @@ Nothing leaves the process while `otlp-traces-endpoint` is unset. Any collector 
 
 ## Spans
 
-Every span has the `service.name` resource attribute `runewarp-server` or `runewarp-client`, and `service.version` matching `runewarp --version`. Every Server span also has the `service.instance.id` resource attribute set to the Server runtime generation, the same value as `service_instance_id` on the `target_info` metric, so spans from overlapping generations stay distinct during a rollout. Client spans have no `service.instance.id`.
+Every span has the `service.name` resource attribute `runewarp-relay` or `runewarp-endpoint`, and `service.version` matching `runewarp --version`. Every Relay span also has the `service.instance.id` resource attribute set to the Relay runtime generation, the same value as `service_instance_id` on the `target_info` metric, so spans from overlapping generations stay distinct during a rollout. Endpoint spans have no `service.instance.id`.
 
 | Span | Role | Starts | Ends | Attributes |
 | --- | --- | --- | --- | --- |
-| `visitor` | Server | A public TCP connection is accepted. | At placement on a Tunnel stream or at rejection, not when the Visitor stream closes. | `runewarp.outcome`, `runewarp.server_generation` |
-| `intake` | Server | Child of `visitor`: PROXY v2 and ClientHello intake. | Intake completes, fails or times out. | |
-| `route` | Server | Child of `visitor`: Tunnel selection for the Public hostname. | A Tunnel connection is selected or the route is refused. | |
-| `stream_open` | Server | Child of `visitor`: waiting for Visitor stream credit. | The stream opens, or the open fails or times out. | |
-| `tunnel_connection.handshake` | Server | A Tunnel connection's QUIC handshake is admitted. | The connection is registered in a Tunnel pool or rejected. | `runewarp.outcome`, `runewarp.server_generation` |
-| `client.tunnel_connect` | Client | A primary or candidate Tunnel connection attempt starts. | The connection is established or the attempt fails. | `runewarp.outcome`, `runewarp.candidate` |
-| `client.visitor` | Client | A Visitor stream is accepted. | The backend is connected or the stream is rejected. | `runewarp.outcome` |
-| `managed.apply` | Both | A validated Managed snapshot starts applying. | The apply succeeds or is rejected. A rejected apply ends with ERROR status. | `runewarp.outcome`, `runewarp.role`, `runewarp.revision` |
+| `visitor` | Relay | A Visitor TCP connection is accepted. | At placement on a Tunnel stream or at rejection, not when the Visitor stream closes. | `runewarp.outcome`, `runewarp.relay_generation` |
+| `intake` | Relay | Child of `visitor`: PROXY v2 and ClientHello intake. | Intake completes, fails or times out. | |
+| `route` | Relay | Child of `visitor`: Tunnel selection for the Public hostname. | A Tunnel connection is selected or the route is refused. | |
+| `stream_open` | Relay | Child of `visitor`: waiting for Visitor stream credit. | The stream opens, or the open fails or times out. | |
+| `tunnel_connection.handshake` | Relay | A Tunnel connection's QUIC handshake is admitted. | The connection is registered in a Tunnel pool or rejected. | `runewarp.outcome`, `runewarp.relay_generation` |
+| `endpoint.tunnel_connect` | Endpoint | A primary or candidate Tunnel connection attempt starts. | The connection is established or the attempt fails. | `runewarp.outcome`, `runewarp.candidate` |
+| `endpoint.visitor` | Endpoint | A Visitor stream is accepted. | The backend is connected or the stream is rejected. | `runewarp.outcome` |
+| `managed.apply` | Both | A validated Managed snapshot starts applying. | The apply succeeds or is rejected. A rejected apply ends with ERROR status. | `runewarp.outcome`, `runewarp.role` (`relay` or `endpoint`), `runewarp.revision` |
 
 `runewarp.outcome` values:
 
 - `visitor`: `placed`, `rejected`, `acme_challenge`, `shutdown`, `cancelled`.
-- `tunnel_connection.handshake`: `accepted`, or a rejection reason from `runewarp_server_tunnel_connections_rejected_total`: `unauthorized`, `handshake_failed`, `pool_full`, `shutdown`, or `cancelled`.
-- `client.tunnel_connect`: the outcome from `runewarp_client_tunnel_connection_attempts_total`: `connected`, `resolution_failed`, `unauthorized`, `wrong_generation`, `failed`, or `cancelled`.
-- `client.visitor`: `connected`, `rejected`, `acme_challenge`, `cancelled`.
+- `tunnel_connection.handshake`: `accepted`, or a rejection reason from `runewarp_relay_tunnel_connections_rejected_total`: `unauthorized`, `handshake_failed`, `pool_full`, `shutdown`, or `cancelled`.
+- `endpoint.tunnel_connect`: the outcome from `runewarp_endpoint_tunnel_connection_attempts_total`: `connected`, `resolution_failed`, `unauthorized`, `wrong_generation`, `failed`, or `cancelled`.
+- `endpoint.visitor`: `connected`, `rejected`, `acme_challenge`, `cancelled`.
 - `managed.apply`: `applied`, `rejected`, `cancelled`.
 
 `cancelled` means the work ended without an outcome, for example when its task stopped.
 
-Only a rejected `managed.apply` sets a span status: ERROR, with no description, so Server and Client error ratios count rejected applies. Every other span leaves its status unset.
+Only a rejected `managed.apply` sets a span status: ERROR, with no description, so Relay and Endpoint error ratios count rejected applies. Every other span leaves its status unset.
 
 ## Privacy
 
-- Span attributes come only from code-enumerated values, the Server runtime generation, Control revisions and the Client candidate flag. They never carry hostnames, IP addresses, ports, Client identities or Tunnel IDs.
+- Span attributes come only from code-enumerated values, the Relay runtime generation, Control revisions and the Endpoint candidate flag. They never carry hostnames, IP addresses, ports, Endpoint identities or Tunnel IDs.
 - Log events are never attached to spans, so log message fields do not reach the collector. JSON log lines carry only the trace and span IDs, described under [Logs](#logs).
-- Runewarp does not propagate trace context over the Tunnel. Correlate Server and Control activity by Server generation, revision and time.
+- Runewarp does not propagate trace context over the Tunnel. Correlate Relay and Control activity by Relay generation, revision and time.
 - Spans from dependencies are never exported.
 
 ## Logs
@@ -72,10 +72,10 @@ With `log-format = "json"` and trace export on, a line emitted inside a sampled 
 
 The IDs come from the nearest enclosing Runewarp span, skipping spans from dependencies, so a dependency's line logged during a span's work carries that span's IDs too. Each span covers these lines:
 
-- `visitor`: Server lines from accept to placement or rejection, including admission saturation at accept, `rejected Visitor stream` warnings, route rejections and `server route forwarded`. A line logged during `intake`, `route` or `stream_open`, such as `server Visitor stream open failed`, carries that child's IDs.
-- `tunnel_connection.handshake`: lines from handshake admission to registration or rejection, including handshake failures and `server tunnel connection accepted`. The `server tunnel connection unauthorized` warning comes from the QUIC connection driver, which runs outside the span because it outlives it, so that warning carries no IDs. The handshake failure line that follows it does.
-- `client.tunnel_connect`: lines from the start of an attempt to its result, including `client tunnel connection connecting` and `client tunnel connection connected`. QUIC socket and connection setup runs outside the span, because its drivers outlive it, so dependency diagnostics from that setup carry no IDs.
-- `client.visitor`: Client lines from stream accept to backend connect or rejection, including `rejected stream` warnings and route rejections.
+- `visitor`: Relay lines from accept to placement or rejection, including admission saturation at accept, `rejected Visitor stream` warnings, route rejections and `relay route forwarded`. A line logged during `intake`, `route` or `stream_open`, such as `relay Visitor stream open failed`, carries that child's IDs.
+- `tunnel_connection.handshake`: lines from handshake admission to registration or rejection, including handshake failures and `relay tunnel connection accepted`. The `relay tunnel connection unauthorized` warning comes from the QUIC connection driver, which runs outside the span because it outlives it, so that warning carries no IDs. The handshake failure line that follows it does.
+- `endpoint.tunnel_connect`: lines from the start of an attempt to its result, including `endpoint tunnel connection connecting` and `endpoint tunnel connection connected`. QUIC socket and connection setup runs outside the span, because its drivers outlive it, so dependency diagnostics from that setup carry no IDs.
+- `endpoint.visitor`: Endpoint lines from stream accept to backend connect or rejection, including `rejected stream` warnings and route rejections.
 - `managed.apply`: a rejected apply's rejection lines.
 
-Work after a span ends logs outside it: a placed Visitor's proxied traffic, ACME TLS-ALPN-01 challenge handshakes, the Client's passthrough and termination lines after backend connect, an established Tunnel connection's later lines, and the address worker's report of a failed attempt. Lines outside every Runewarp span, lines inside a sampled-out span, and every line without trace export carry neither key.
+Work after a span ends logs outside it: a placed Visitor's proxied traffic, ACME TLS-ALPN-01 challenge handshakes, the Endpoint's passthrough and termination lines after backend connect, an established Tunnel connection's later lines, and the address worker's report of a failed attempt. Lines outside every Runewarp span, lines inside a sampled-out span, and every line without trace export carry neither key.

@@ -1,6 +1,6 @@
 # Runewarp Endpoint (Managed mode)
 # Copy to ~/.config/runewarp/config.toml or pass with: runewarp serve -c managed-endpoint.toml
-# Provision the Endpoint identity key registered with Control at ~/.local/share/runewarp/endpoint/identity.key
+# Provision the Endpoint identity key registered with Control at ~/.local/share/runewarp/identity.key
 # (or set `identity-key`).
 
 control = "control.example.com"

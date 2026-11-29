@@ -70,12 +70,12 @@ class DockerExampleTest < Minitest::Test
         File.open(commands_file, "a", encoding: "utf-8") { |handle| handle.puts(args.join(" ")) } unless commands_file.nil?
 
         RELAY_FILES = {
-          "/tmp/runewarp-data/runewarp/relay/relay.crt" => "relay cert\\n",
-          "/tmp/runewarp-data/runewarp/relay/relay.key" => "relay key\\n"
+          "/tmp/runewarp-data/runewarp/relay.crt" => "relay cert\\n",
+          "/tmp/runewarp-data/runewarp/relay.key" => "relay key\\n"
         }.freeze
 
         ENDPOINT_FILES = {
-          "/tmp/runewarp-data/runewarp/endpoint/identity.key" => #{ENDPOINT_KEY_PEM.inspect}
+          "/tmp/runewarp-data/runewarp/identity.key" => #{ENDPOINT_KEY_PEM.inspect}
         }.freeze
 
         def container_state_path(example_dir)
@@ -194,9 +194,9 @@ class DockerExampleTest < Minitest::Test
         ENV.delete("TEST_EXAMPLE_DIR")
       end
 
-      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay", "relay.crt"))
-      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay", "relay.key"))
-      endpoint_data_dir = File.join(example_dir, "generated", "endpoint", "data", "runewarp", "endpoint")
+      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay.crt"))
+      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay.key"))
+      endpoint_data_dir = File.join(example_dir, "generated", "endpoint", "data", "runewarp")
       assert_equal(["identity.key", "relay.crt"], Dir.children(endpoint_data_dir).sort)
       relay_config = File.read(File.join(example_dir, "generated", "relay", "config", "runewarp", "relay.toml"), encoding: "utf-8")
       assert_equal("authorized-identities = [\"#{ENDPOINT_IDENTITY}\"]\n", relay_config)

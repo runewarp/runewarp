@@ -158,7 +158,7 @@ Control should enforce the same P-256 and uncompressed-SPKI rules when it admits
 Runewarp Core does not run a certificate authority ([ADR 0011](adr/0011-core-issues-no-ca-signed-certificates.md)). It supports two mutually exclusive Relay-certificate paths in `relay.toml`:
 
 - Relay ACME (`[acme]`) for `hostname`
-- File-based certificate and key (`cert-file` and `key-file`, defaulting to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`), either generated self-signed with `runewarp relay cert` (ECDSA P-256, no CA `basicConstraints`, `notAfter = 99991231235959Z`, refuses overwrite) or supplied from any operator CA
+- File-based certificate and key (`cert-file` and `key-file`, defaulting to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`), either generated self-signed with `runewarp relay cert` (ECDSA P-256, no CA `basicConstraints`, `notAfter = 99991231235959Z`, refuses overwrite) or supplied from any operator CA
 
 At startup, `runewarp relay` checks only that `key-file` matches the leaf in `cert-file` and that the leaf's SAN covers `hostname`. It performs no chain or issuer check and never renews or rewrites file-based certificates.
 
@@ -181,7 +181,7 @@ Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configura
 
 `[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/relay/acme/` and is created at startup
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay rejects a state directory that group or other users can read
 - Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 
@@ -197,7 +197,7 @@ For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** r
 
 The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime and does not block on certificate readiness. Independent Relay-address workers and Tunnel-connection reconnects reuse that shared state; process shutdown stops and awaits the ACME tasks. Terminating hostnames without a ready ACME certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
-- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/endpoint/acme/` and is created at startup when omitted
+- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Relay, and is created with mode `0700` at startup when omitted
 - Endpoint ACME depends on the same public TCP 443 reachability at the Relay edge because TLS-ALPN-01 challenge traffic still enters through the Relay's Visitor listener before it reaches the Endpoint
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 

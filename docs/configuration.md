@@ -91,14 +91,15 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | --- | --- |
 | Endpoint config | `$XDG_CONFIG_HOME/runewarp/config.toml` or `~/.config/runewarp/config.toml` |
 | Relay config | `$XDG_CONFIG_HOME/runewarp/relay.toml` or `~/.config/runewarp/relay.toml` |
-| Relay certificate | `$XDG_DATA_HOME/runewarp/relay/relay.crt` or `~/.local/share/runewarp/relay/relay.crt` |
-| Relay certificate key | `$XDG_DATA_HOME/runewarp/relay/relay.key` or `~/.local/share/runewarp/relay/relay.key` |
-| Relay identity key (Managed mode) | `$XDG_DATA_HOME/runewarp/relay/identity.key` or `~/.local/share/runewarp/relay/identity.key` |
-| Relay ACME state | `$XDG_STATE_HOME/runewarp/relay/acme/` or `~/.local/state/runewarp/relay/acme/` |
-| Endpoint identity key | `$XDG_DATA_HOME/runewarp/endpoint/identity.key` or `~/.local/share/runewarp/endpoint/identity.key` |
-| Endpoint ACME state | `$XDG_STATE_HOME/runewarp/endpoint/acme/` or `~/.local/state/runewarp/endpoint/acme/` |
+| Relay certificate | `$XDG_DATA_HOME/runewarp/relay.crt` or `~/.local/share/runewarp/relay.crt` |
+| Relay certificate key | `$XDG_DATA_HOME/runewarp/relay.key` or `~/.local/share/runewarp/relay.key` |
+| Relay identity key (Managed mode) | `$XDG_DATA_HOME/runewarp/relay-identity.key` or `~/.local/share/runewarp/relay-identity.key` |
+| Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
+| ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
 
 There are no implicit default paths for `ca-file` or for Terminate-mode `serve[].cert-file` and `serve[].key-file`.
+
+Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. With the same `email`, both roles share one Let's Encrypt account. Each role creates a defaulted directory with mode `0700`. The Relay rejects a state directory that group or other users can read, so a shared `state-dir` you create by hand must be `0700`.
 
 ## Examples
 
@@ -126,7 +127,7 @@ authorized-identities = [
 ]
 ```
 
-Omit `[acme]` to use the default self-signed files written by `runewarp relay cert` (`$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`), or set `cert-file` and `key-file` explicitly.
+Omit `[acme]` to use the default self-signed files written by `runewarp relay cert` (`$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`), or set `cert-file` and `key-file` explicitly.
 
 ### Managed Relay (`relay.toml`)
 
@@ -202,9 +203,9 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | Key | Required | Notes |
 | --- | --- | --- |
 | `hostname` | yes (unless overridden) | **Relay hostname** identifying this Relay itself. Used for TLS SAN validation and Relay ACME. Overridden by `relay --hostname` (or `relay cert --hostname`) and `RUNEWARP_RELAY_HOSTNAME`. Must not appear in `tunnel[].hostnames`. |
-| `cert-file` | no | Path to the Relay TLS certificate PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay/relay.crt` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
-| `key-file` | no | Path to the Relay TLS private key PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay/relay.key` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
-| `identity-key` | managed only | Path to the Relay identity private key used to authenticate to Control. Rejected in Static mode. Defaults to `$XDG_DATA_HOME/runewarp/relay/identity.key` in Managed mode. |
+| `cert-file` | no | Path to the Relay TLS certificate PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay.crt` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
+| `key-file` | no | Path to the Relay TLS private key PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay.key` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
+| `identity-key` | managed only | Path to the Relay identity private key used to authenticate to Control. Rejected in Static mode. Defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key` in Managed mode. |
 | `visitor-listeners` | no | Array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for Visitor TLS and Relay ACME challenges. Defaults to `["0.0.0.0:443"]`. Empty array rejected. |
 | `tunnel-listeners` | no | Array of 1 to 8 distinct literal UDP socket addresses (`ip:port`) for Endpoint Tunnel connections (HTTP/3, ALPN `h3`). Defaults to `["0.0.0.0:443"]`. Empty array rejected. |
 | `readiness-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for probe-only Relay readiness listeners. Off when unset. Empty array rejected. Bind failure is fatal and releases earlier reservations; all readiness listeners share the same readiness state. |
@@ -213,7 +214,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-protocol` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
 | `visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
-| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/relay/acme/` and is created at startup after validation. |
+| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Must not be readable by group or others. |
 | `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of exact **Public hostnames** routed through this Tunnel. Unique across all Tunnels after normalization; must not include `hostname`. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
 | `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
 
@@ -230,12 +231,12 @@ tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 | Key | Required | Notes |
 | --- | --- | --- |
 | `relays` | static mode (config or `--relay`) | Array of 1 to 256 distinct normalized `hostname[:port]` Relay addresses (UDP 443 implied; IP literals and empty list rejected). Mutually exclusive with `control`. Overridden by repeatable `serve --relay`. |
-| `identity-key` | no | Path to the Endpoint identity private key file. Defaults to `$XDG_DATA_HOME/runewarp/endpoint/identity.key`. Any readable path works, including a mounted Kubernetes Secret. |
+| `identity-key` | no | Path to the Endpoint identity private key file. Defaults to `$XDG_DATA_HOME/runewarp/identity.key`. Any readable path works, including a mounted Kubernetes Secret. |
 | `max-visitor-streams` | no | Integer in `256..=1048576`, default `16384`. Shared idle-credit and active-Visitor budget across all Tunnel connections; clamped at Unix startup if the fd limit cannot support it. |
 | `graceful-shutdown-duration` | no | Endpoint-instance-wide deadline for graceful shutdown (placement withdrawal and in-flight Visitor completion). Defaults to `"60s"`. Non-negative duration with `ms`, `s`, `m`, or `h` suffix; `"0s"` behaves as fast shutdown. |
 | `metrics-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) serving Prometheus metrics on `GET /metrics`. Off when unset. Empty array rejected. A bind failure logs an error (`config-key=metrics-listeners`) and disables only that listener, leaving remaining metrics listeners and the Endpoint running. See [metrics](metrics.md). |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email for Terminate-mode Service certificates. Mutually exclusive with any `serve[].cert-file` or `serve[].key-file`. Rejected if no `[[serve]]` uses `tls-mode = "terminate"`. |
-| `acme.state-dir` | no | Writable directory for durable Endpoint ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/endpoint/acme/` and is created at startup after validation. |
+| `acme.state-dir` | no | Writable directory for durable Endpoint ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Relay) and is created with mode `0700` at startup after validation. |
 | `serve[].hostnames` | exact-match or Terminate | Non-empty array of exact **Public hostnames** accepted by this Service. Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Unique across all `[[serve]]` blocks after normalization. |
 | `serve[].backend` | yes, per `[[serve]]` | TCP target (`ip:port` or `host:port`) for the Local backend. Bare hostnames without a port are rejected. Under `passthrough`, the backend terminates TLS; under `terminate`, it receives plaintext. `serve --backend` synthesizes a sole Catch-all Service only when the selected `config.toml` has zero `[[serve]]` blocks. |
 | `serve[].tls-mode` | no | `"passthrough"` (default) or `"terminate"`. Catch-all Services must use `"passthrough"`. |
@@ -249,7 +250,7 @@ tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 
 ### Relay certificate material
 
-Runewarp Core does not run a certificate authority. Without `[acme]`, `runewarp relay` loads `cert-file` and `key-file` (defaulting to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`) and checks only that:
+Runewarp Core does not run a certificate authority. Without `[acme]`, `runewarp relay` loads `cert-file` and `key-file` (defaulting to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`) and checks only that:
 
 - the private key matches the leaf certificate
 - the leaf certificate's SAN covers the Relay `hostname`
@@ -278,7 +279,7 @@ An Endpoint or Managed Relay identity is one private key file (`identity-key`). 
 The file must be an unencrypted PKCS#8 PEM file with exactly one `PRIVATE KEY` block holding an ECDSA P-256 key with an uncompressed public point (OpenSSL's default). Runewarp rejects:
 
 - SEC1 keys (`EC PRIVATE KEY`): convert without changing the fingerprint using `openssl pkcs8 -topk8 -nocrypt -in old.key -out identity.key`
-- Ed25519 keys: replace an Endpoint key with `runewarp identity rotate --key <path>` (`--key` is required when `control` is configured); replace a Relay key by provisioning a new P-256 key at `identity-key`
+- Ed25519 keys: replace an Endpoint key with `runewarp identity rotate --key <path>` (`--key` is required when `control` is configured); replace a Relay key with `runewarp identity rotate --key <identity-key path>`
 - encrypted keys, other algorithms (such as P-384 or RSA), and multi-block PEM files
 
 A key readable by group or others logs one warning at startup and still runs (Kubernetes Secret mounts default to `0644`).
@@ -291,7 +292,18 @@ openssl pkey -in identity.key -pubout -outform DER -out spki.der && openssl dgst
 
 Runewarp builds a self-signed certificate in memory from the key on each connection attempt. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
 
-For Managed Relays, `identity-key` authenticates the Relay to Control and is completely separate from the Relay certificate (`cert-file` / `key-file` or `[acme]`). Relay identity keys are provisioned outside Runewarp.
+For Managed Relays, `identity-key` authenticates the Relay to Control and is completely separate from the Relay certificate (`cert-file` / `key-file` or `[acme]`).
+
+### Managed Relay setup
+
+A Managed Relay reads `identity-key` from `relay.toml`, or `$XDG_DATA_HOME/runewarp/relay-identity.key` when it is omitted. There is no `relay identity` command, and `runewarp identity` without `--key` manages the Endpoint key, so create and inspect the Relay key with an explicit path:
+
+```sh
+runewarp identity init --key ~/.local/share/runewarp/relay-identity.key
+runewarp identity show --key ~/.local/share/runewarp/relay-identity.key
+```
+
+Register the printed fingerprint with Control. If `relay.toml` sets `identity-key`, pass that path to `--key` instead. Passing `--key` skips `config.toml` lookup, so these commands work on a host that also runs a Managed Endpoint.
 
 ### Terminate-mode Service certificates
 
@@ -310,7 +322,7 @@ When one or more `[[serve]]` blocks set `tls-mode = "terminate"`, the Endpoint n
 - In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relay`, `--control`). Static `serve` requires 1 to 256 distinct Relay addresses and at least one `[[serve]]` (or `--backend` when zero `[[serve]]` blocks exist).
 - `identity-key` must name a readable, valid ECDSA P-256 PKCS#8 key.
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
-- In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/relay/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
+- In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
 - Whenever `ca-file` or `--ca-file` is set, the PEM bundle is validated at startup (including Static `relay`) and fails closed if missing, unreadable, empty, or invalid.
 - Every `tunnel[].authorized-identities` entry must be 64 lowercase hex characters without colons and unique across all `[[tunnel]]` blocks.
 - `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, and `metrics-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.

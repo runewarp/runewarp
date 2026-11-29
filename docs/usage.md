@@ -8,7 +8,7 @@ Use this guide to install Runewarp, prepare certificates and identity keys, star
 | --- | --- | --- |
 | Docker example | Proving the shipped topology end to end before adapting it | Follow [Evaluate with the Docker example](#evaluate-with-the-docker-example) |
 | Recommended static deployment | Public Relay ACME plus TLS passthrough to a TLS backend | Follow [Operate a static deployment](#operate-a-static-deployment) |
-| Managed mode | Relay or Endpoint driven by Control instead of static Tunnel / Relay lists | Configure root `control` per [`configuration.md`](configuration.md), copy [`examples/managed-relay.toml`](../examples/managed-relay.toml) or [`examples/managed-endpoint.toml`](../examples/managed-endpoint.toml), and follow [`managed.md`](managed.md) |
+| Managed mode | Relay or Endpoint driven by Control instead of static Tunnel / Relay lists | Configure root `control` per [`configuration.md`](configuration.md), copy [`examples/managed-relay.toml`](../examples/managed-relay.toml) or [`examples/managed-endpoint.toml`](../examples/managed-endpoint.toml), create the Relay key per [Managed Relay setup](#managed-relay-setup), and follow [`managed.md`](managed.md) |
 
 ## Before you start
 
@@ -66,9 +66,9 @@ Generate a self-signed Relay certificate and key (ECDSA P-256, mode `0644`/`0600
 runewarp relay cert --hostname relay.example.com
 ```
 
-This writes `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key` by default (override with `--cert-file` and `--key-file`, or root `cert-file`/`key-file` in `relay.toml`). When `hostname` is already in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set, `--hostname` can be omitted. `runewarp relay cert` refuses to overwrite existing files; to rotate, delete both files, rerun `runewarp relay cert`, and distribute the new `relay.crt` to Endpoints.
+This writes `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key` by default (override with `--cert-file` and `--key-file`, or root `cert-file`/`key-file` in `relay.toml`). When `hostname` is already in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set, `--hostname` can be omitted. `runewarp relay cert` refuses to overwrite existing files; to rotate, delete both files, rerun `runewarp relay cert`, and distribute the new `relay.crt` to Endpoints.
 
-Relay ACME first boot stays unready until one exclusive owner has working Relay-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
+Relay ACME first boot stays unready until one exclusive owner has working Relay-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. The Relay and an Endpoint on the same host share the default `$XDG_STATE_HOME/runewarp/acme/`, so a shared `state-dir` you create by hand must also be `0700`. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
 
 ### 3. Create the Endpoint identity
 
@@ -78,7 +78,7 @@ Create the Endpoint identity key:
 runewarp identity init
 ```
 
-This writes `$XDG_DATA_HOME/runewarp/endpoint/identity.key` with mode `0600` and prints its 64-character hex fingerprint. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid file.
+This writes `$XDG_DATA_HOME/runewarp/identity.key` with mode `0600` and prints its 64-character hex fingerprint. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid file.
 
 Add the fingerprint to the Relay's `[[tunnel]]` block under `authorized-identities`.
 
@@ -91,7 +91,7 @@ runewarp identity show
 The fingerprint is the SHA-256 of the key's DER SubjectPublicKeyInfo, so you can compute it without Runewarp:
 
 ```bash
-key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint/identity.key"
+key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
 openssl pkey -in "$key" -pubout -outform DER -out spki.der && openssl dgst -sha256 spki.der
 ```
 
@@ -198,7 +198,7 @@ runewarp serve \
   --backend 127.0.0.1:8443
 ```
 
-CLI-only startup uses the default Endpoint identity key path (`$XDG_DATA_HOME/runewarp/endpoint/identity.key`) and system trust unless `--ca-file` is passed. Use `config.toml` for custom identity paths, explicit Services, or Terminate mode.
+CLI-only startup uses the default Endpoint identity key path (`$XDG_DATA_HOME/runewarp/identity.key`) and system trust unless `--ca-file` is passed. Use `config.toml` for custom identity paths, explicit Services, or Terminate mode.
 
 ### 8. Verify traffic
 
@@ -209,6 +209,19 @@ CLI-only startup uses the default Endpoint identity key path (`$XDG_DATA_HOME/ru
 Under **TLS passthrough**, the backend's own certificate appears. In **Terminate mode**, the Endpoint-presented Service certificate appears and the backend receives plaintext.
 
 With Endpoint ACME, an immediate Terminate-mode handshake failure can mean issuance is still pending. Confirm that the Public hostname reaches the Relay on TCP 443 and is authorized and routed to the Endpoint; there is no temporary passthrough fallback.
+
+## Managed Relay setup
+
+A Managed Relay authenticates to Control with its own identity key, separate from any Endpoint key on the same host. It reads `identity-key` from `relay.toml`, or `$XDG_DATA_HOME/runewarp/relay-identity.key` when that key is omitted.
+
+There is no `relay identity` command. `runewarp identity` without `--key` manages the Endpoint key (`identity.key`), so pass the Relay path explicitly:
+
+```bash
+runewarp identity init --key ~/.local/share/runewarp/relay-identity.key
+runewarp identity show --key ~/.local/share/runewarp/relay-identity.key
+```
+
+`init` writes the key with mode `0600` and prints its fingerprint; `show` prints the fingerprint again. Register that fingerprint with Control. If `relay.toml` sets `identity-key`, pass the same path to `--key`. `runewarp identity rotate --key <path>` replaces the key; Control must accept the new fingerprint before the Relay's next connection attempt.
 
 ## Metrics
 

@@ -1,4 +1,4 @@
-//! Black-box integration tests for managed Client assignment reconciliation (#157).
+//! Black-box integration tests for managed Endpoint assignment reconciliation (#157).
 
 mod common;
 mod udp_forwarder;
@@ -167,7 +167,7 @@ impl QuicRelayInstance {
             .expect("hint applies");
     }
 
-    /// Close Tunnel connections from the Server side (remote closure for Retiring Clients).
+    /// Close Tunnel connections from the Relay side (remote closure for Retiring Endpoints).
     async fn close_remotely(self) {
         let _ = self.shutdown.begin_fast();
         let _ = timeout(Duration::from_secs(2), self.task).await;
@@ -190,21 +190,25 @@ struct ManagedEndpointHarness {
 impl ManagedEndpointHarness {
     async fn start(backend_addr: SocketAddr, backend_cert: CertificateDer<'static>) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
-        let material = generate_control_mtls_material("runewarp-client-a");
+        let material = generate_control_mtls_material("runewarp-endpoint-a");
         let control = ControlFixture::start(&material).await;
         let control_paths =
             write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
 
         let endpoint_identity = identity_from_key_pem(&material.endpoint_key_pem);
-        let identity_dir = tempdir.path().join("client-identity");
+        let identity_dir = tempdir.path().join("endpoint-identity");
         fs::create_dir_all(&identity_dir).unwrap();
-        fs::write(identity_dir.join("client.key"), &material.endpoint_key_pem).unwrap();
+        fs::write(
+            identity_dir.join("endpoint.key"),
+            &material.endpoint_key_pem,
+        )
+        .unwrap();
 
         let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let relay_cert_pem = certified.cert.pem();
         let relay_cert = CertificateDer::from(certified.cert);
         let relay_key = certified.signing_key.serialize_der();
-        fs::write(tempdir.path().join("server-ca.pem"), &relay_cert_pem).unwrap();
+        fs::write(tempdir.path().join("relay-ca.pem"), &relay_cert_pem).unwrap();
 
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
@@ -216,8 +220,8 @@ impl ManagedEndpointHarness {
             log_level: LogLevel::Off,
             log_format: runewarp::LogFormat::Text,
             trace_export: None,
-            relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-            identity_key: identity_dir.join("client.key"),
+            relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+            identity_key: identity_dir.join("endpoint.key"),
             services: vec![ServiceConfig {
                 public_hostnames: None,
                 backend_address: backend_addr.to_string(),
@@ -238,14 +242,14 @@ impl ManagedEndpointHarness {
 
         let instance = EndpointInstancePrep::prepare(settings.as_ref())
             .await
-            .expect("client instance should prepare");
+            .expect("Endpoint instance should prepare");
         instance.start_acme_once();
         let endpoint_bind_addr = first_localhost_address(0).await;
 
         let session_material = SessionMaterial {
             control_hostname: "localhost".to_owned(),
             trust: ControlTrust::CaFile(control_paths.ca_cert),
-            identity: ControlRoleIdentityMaterial::endpoint(identity_dir.join("client.key")),
+            identity: ControlRoleIdentityMaterial::endpoint(identity_dir.join("endpoint.key")),
         };
         let mut session = ManagedSession::new(
             ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
@@ -328,7 +332,7 @@ impl ManagedEndpointHarness {
         self.spawn_relay_instance_with(RelayAdmission::Static).await
     }
 
-    /// A Managed Server whose authorization a test applies directly, hints included.
+    /// A Managed Relay whose authorization a test applies directly, hints included.
     async fn spawn_managed_relay_instance(&self) -> QuicRelayInstance {
         let node = self
             .spawn_relay_instance_with(RelayAdmission::Managed)
@@ -388,7 +392,7 @@ impl ManagedEndpointHarness {
     }
 
     fn push_assignment(&self, revision: &str, addresses: &[&str]) {
-        let input = json!({ "server_addresses": addresses });
+        let input = json!({ "relays": addresses });
         self.control
             .push_snapshot(snapshot_sse(revision, &input.to_string()));
     }
@@ -424,7 +428,7 @@ async fn managed_endpoint_reconciles_assignments_across_real_relays() {
         port
     };
 
-    // 1. Fresh managed Client maintains no workers until the first apply.
+    // 1. Fresh managed Endpoint maintains no workers until the first apply.
     sleep(Duration::from_millis(100)).await;
     assert_eq!(harness.worker_count(), 0);
 
@@ -452,7 +456,7 @@ async fn managed_endpoint_reconciles_assignments_across_real_relays() {
     wait_until(|| harness.worker_count() <= 1).await;
     wait_until(|| harness.convergence() == EndpointAssignmentConvergence::Converged).await;
 
-    // 4. Add a second healthy Server; both serve during convergence.
+    // 4. Add a second healthy Relay; both serve during convergence.
     let addr_b = format!("localhost:{}", relay_b.tunnel_addr.port());
     harness.push_assignment("rev-2", &[&addr_a, &addr_b]);
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -504,7 +508,7 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
     wait_for_applied(&mut harness.event_rx, "cli-7").await;
     let expected = json!({
         "revision": "cli-7",
-        "servers": {addr_a.clone(): [generation_a], addr_fail.clone(): []},
+        "relays": {addr_a.clone(): [generation_a], addr_fail.clone(): []},
     });
     wait_until(|| {
         harness
@@ -523,7 +527,7 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
     relay_a.close_remotely().await;
     let disconnected = json!({
         "revision": "cli-7",
-        "servers": {addr_a.clone(): [], addr_fail.clone(): []},
+        "relays": {addr_a.clone(): [], addr_fail.clone(): []},
     });
     wait_until(|| {
         harness
@@ -557,7 +561,7 @@ async fn managed_endpoint_retires_re_adopts_and_preserves_assignment_through_con
     wait_until(|| harness.convergence() == EndpointAssignmentConvergence::Converged).await;
     assert_eq!(harness.worker_count(), 1);
 
-    // Remove the connected address: Retiring leaves remote Server closure in charge.
+    // Remove the connected address: Retiring leaves remote Relay closure in charge.
     harness.push_assignment("rev-retire", &[]);
     wait_for_applied(&mut harness.event_rx, "rev-retire").await;
     wait_for_state_revision(&harness.control.metrics, "rev-retire").await;
@@ -606,7 +610,7 @@ async fn managed_endpoint_retires_re_adopts_and_preserves_assignment_through_con
                     );
                     // The first document on the new session carries the full current facts.
                     assert_eq!(
-                        last["servers"][addr_a.as_str()].as_array().map(Vec::len),
+                        last["relays"][addr_a.as_str()].as_array().map(Vec::len),
                         Some(1),
                         "{last}"
                     );
@@ -634,7 +638,7 @@ async fn managed_endpoint_retires_re_adopts_and_preserves_assignment_through_con
     );
     wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
 
-    // Retire again, then remote Server closure ends the worker without reconnect.
+    // Retire again, then remote Relay closure ends the worker without reconnect.
     harness.push_assignment("rev-retire-2", &[]);
     wait_for_applied(&mut harness.event_rx, "rev-retire-2").await;
     wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
@@ -721,7 +725,7 @@ async fn managed_endpoint_isolates_per_address_failures() {
             harness.convergence(),
             EndpointAssignmentConvergence::PartiallyConverged
         ),
-        "partial failure must not withdraw the whole Client assignment"
+        "partial failure must not withdraw the whole Endpoint assignment"
     );
 
     relay_ok.close_remotely().await;
@@ -732,13 +736,17 @@ async fn managed_endpoint_isolates_per_address_failures() {
 #[tokio::test]
 async fn managed_endpoint_fatal_worker_exits_the_runtime() {
     let tempdir = tempfile::tempdir().unwrap();
-    let material = generate_control_mtls_material("runewarp-client-fatal");
+    let material = generate_control_mtls_material("runewarp-endpoint-fatal");
     let control = ControlFixture::start(&material).await;
     let control_paths =
         write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
-    let identity_dir = tempdir.path().join("client-identity");
+    let identity_dir = tempdir.path().join("endpoint-identity");
     fs::create_dir_all(&identity_dir).unwrap();
-    fs::write(identity_dir.join("client.key"), &material.endpoint_key_pem).unwrap();
+    fs::write(
+        identity_dir.join("endpoint.key"),
+        &material.endpoint_key_pem,
+    )
+    .unwrap();
 
     let factory: runewarp::AddressWorkerFactory =
         Arc::new(|_address, _control| async { Err("worker exploded".to_owned()) }.boxed());
@@ -751,7 +759,7 @@ async fn managed_endpoint_fatal_worker_exits_the_runtime() {
         SessionMaterial {
             control_hostname: "localhost".to_owned(),
             trust: ControlTrust::CaFile(control_paths.ca_cert),
-            identity: ControlRoleIdentityMaterial::endpoint(identity_dir.join("client.key")),
+            identity: ControlRoleIdentityMaterial::endpoint(identity_dir.join("endpoint.key")),
         },
     )
     .unwrap();
@@ -777,7 +785,7 @@ async fn managed_endpoint_fatal_worker_exits_the_runtime() {
 
     control.push_snapshot(snapshot_sse(
         "rev-fatal",
-        &json!({ "server_addresses": ["localhost:9"] }).to_string(),
+        &json!({ "relays": ["localhost:9"] }).to_string(),
     ));
     wait_for_applied(&mut event_rx, "rev-fatal").await;
     let result = timeout(Duration::from_secs(5), controller_task)

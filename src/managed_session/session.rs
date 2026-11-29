@@ -15,7 +15,7 @@ use crate::reconnect_policy::ReconnectPolicy;
 
 /// Events emitted by the Managed-session engine for local observability.
 ///
-/// Server reconciliation surfaces as Received (`Snapshot`), `Applying`,
+/// Relay reconciliation surfaces as Received (`Snapshot`), `Applying`,
 /// `Applied`, `Rejected`, and `Superseded` without a separate status endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedSessionEvent {

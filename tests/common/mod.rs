@@ -23,27 +23,36 @@ use x509_parser::oid_registry::{OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_S
 #[allow(dead_code)]
 pub const CONTROL_ALPN_H2: &[u8] = b"h2";
 
-/// Exact Client SSE downlink path from the Managed-session wire contract.
+/// Exact Endpoint SSE downlink path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const ENDPOINT_EVENTS_PATH: &str = "/v1/client/events";
+pub const ENDPOINT_EVENTS_PATH: &str = "/v1/endpoint/events";
 
-/// Exact Server SSE downlink path from the Managed-session wire contract.
+/// Exact Relay SSE downlink path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const RELAY_EVENTS_PATH: &str = "/v1/server/events";
+pub const RELAY_EVENTS_PATH: &str = "/v1/relay/events";
 
-/// Exact Client applied-state path from the Managed-session wire contract.
+/// Exact Endpoint applied-state path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const ENDPOINT_STATE_PATH: &str = "/v1/client/state";
+pub const ENDPOINT_STATE_PATH: &str = "/v1/endpoint/state";
 
-/// Exact Server applied-state path from the Managed-session wire contract.
+/// Exact Relay applied-state path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const RELAY_STATE_PATH: &str = "/v1/server/state";
+pub const RELAY_STATE_PATH: &str = "/v1/relay/state";
+
+/// Text of one v0.3 Managed wire fixture under `tests/fixtures/v0.3-managed/`.
+#[allow(dead_code)]
+pub fn managed_fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/v0.3-managed")
+        .join(name);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
 
 /// Documented Managed-session silence window (bytes inactivity).
 #[allow(dead_code)]
 pub const MANAGED_SESSION_SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Accepting Client role adapter for Managed-session protocol tests.
+/// Accepting Endpoint role adapter for Managed-session protocol tests.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
 pub struct AcceptingEndpointAdapter;
@@ -63,7 +72,7 @@ impl RoleAdapter for AcceptingEndpointAdapter {
     }
 }
 
-/// Accepting Server role adapter for Managed-session protocol tests.
+/// Accepting Relay role adapter for Managed-session protocol tests.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
 pub struct AcceptingRelayAdapter;
@@ -253,7 +262,7 @@ fn control_ca_params(not_before: OffsetDateTime) -> CertificateParams {
     ca_params
 }
 
-/// Write Control CA, server, and client PEM files under `directory`.
+/// Write Control CA, Control server, and participant identity PEM files under `directory`.
 #[allow(dead_code)]
 pub fn write_control_ca_and_certs(
     directory: &Path,
@@ -264,7 +273,7 @@ pub fn write_control_ca_and_certs(
         ca_cert: directory.join("ca.crt"),
         relay_cert: directory.join("server.crt"),
         relay_key: directory.join("server.key"),
-        endpoint_key: directory.join("client.key"),
+        endpoint_key: directory.join("endpoint.key"),
     };
     fs::write(&paths.ca_cert, &material.ca_cert_pem).unwrap();
     fs::write(&paths.relay_cert, &material.relay_cert_pem).unwrap();
@@ -290,7 +299,7 @@ fn control_relay_leaf_params(hostname: &str, not_before: OffsetDateTime) -> Cert
     params
 }
 
-/// Test fixture: a generated identity key with its in-memory Client certificate as PEM.
+/// Test fixture: a generated identity key with its in-memory Endpoint identity certificate as PEM.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct GeneratedEndpointIdentity {
@@ -357,7 +366,7 @@ fn pem_encode(label: &str, der: &[u8]) -> String {
 #[allow(dead_code)]
 pub fn assert_generated_endpoint_identity_certificate_profile(certificate_der: &[u8]) {
     let (_, parsed) = x509_parser::parse_x509_certificate(certificate_der)
-        .expect("parse generated Client identity certificate");
+        .expect("parse generated Endpoint identity certificate");
 
     assert_eq!(
         parsed.signature_algorithm.algorithm, OID_SIG_ECDSA_WITH_SHA256,
@@ -403,7 +412,7 @@ pub fn assert_generated_endpoint_identity_certificate_profile(certificate_der: &
     );
 }
 
-/// Builds a deliberately expired self-signed Client identity certificate for the same key.
+/// Builds a deliberately expired self-signed Endpoint identity certificate for the same key.
 ///
 /// Validity is backdated so `not_after` is already in the past. Callers that claim to exercise
 /// expired material should assert that before relying on the fixture.
@@ -412,7 +421,7 @@ pub fn expired_endpoint_identity_material() -> (EndpointIdentity, String, String
     let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let not_before = OffsetDateTime::now_utc() - Duration::days(120);
     let mut certificate_params =
-        CertificateParams::new(vec!["runewarp-client".to_owned()]).unwrap();
+        CertificateParams::new(vec!["runewarp-endpoint".to_owned()]).unwrap();
     certificate_params.not_before = not_before;
     certificate_params.not_after = not_before + Duration::days(90);
     let certificate = certificate_params.self_signed(&signing_key).unwrap();
@@ -426,7 +435,7 @@ pub fn expired_endpoint_identity_material() -> (EndpointIdentity, String, String
     )
 }
 
-/// Builds a legacy ECDSA P-256 self-signed Client identity certificate without key usage or EKU.
+/// Builds a legacy ECDSA P-256 self-signed Endpoint identity certificate without key usage or EKU.
 ///
 /// This locks pin-only Tunnel authentication: purpose metadata is emitted for new identities but
 /// is not required for exact-SPKI authorization of existing material.
@@ -435,7 +444,7 @@ pub fn legacy_p256_endpoint_identity_without_eku() -> GeneratedEndpointIdentity 
     let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let not_before = OffsetDateTime::now_utc() - Duration::minutes(1);
     let mut certificate_params =
-        CertificateParams::new(vec!["runewarp-client".to_owned()]).unwrap();
+        CertificateParams::new(vec!["runewarp-endpoint".to_owned()]).unwrap();
     certificate_params.not_before = not_before;
     certificate_params.not_after = not_before + Duration::days(36_500);
     let certificate = certificate_params.self_signed(&signing_key).unwrap();
@@ -449,7 +458,7 @@ pub fn legacy_p256_endpoint_identity_without_eku() -> GeneratedEndpointIdentity 
     }
 }
 
-/// Write a freshly generated Server identity key to `path` and return its identity.
+/// Write a freshly generated Relay identity key to `path` and return its identity.
 #[allow(dead_code)]
 pub fn write_relay_identity_key(path: &Path) -> RelayIdentity {
     if let Some(parent) = path.parent() {
@@ -460,7 +469,7 @@ pub fn write_relay_identity_key(path: &Path) -> RelayIdentity {
     key.relay_identity()
 }
 
-/// Write the Control fixture's participant key as a Server identity key at `path`.
+/// Write the Control fixture's participant key as a Relay identity key at `path`.
 #[allow(dead_code)]
 pub fn write_control_endpoint_as_relay_identity(
     path: &Path,

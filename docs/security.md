@@ -104,7 +104,7 @@ The Server and Client bound work at each public or authenticated trust boundary 
 - existing healthy connections remain accounted for when managed pool continuity changes
 - repetitive saturation and authentication warnings are rate-limited and exclude buffered ClientHello bytes and remote Tunnel socket addresses
 
-[`protocol.md`](protocol.md#server-admission-and-overload) is canonical for exact limits, deadlines, accounting lifetimes, and failure behavior.
+[`protocol.md`](protocol.md#relay-admission-and-overload) is canonical for exact limits, deadlines, accounting lifetimes, and failure behavior.
 
 ## Tunnel authentication
 

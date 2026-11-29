@@ -3,7 +3,7 @@
 Runewarp uses one Server-Sent Events profile on both of its event links:
 
 - the Tunnel event stream, `GET /v1/tunnel/events` over HTTP/3 on each **Tunnel connection** ([`protocol.md`](protocol.md#tunnel-events));
-- the Managed-session downlink, `GET /v1/server/events` or `GET /v1/client/events` over HTTP/2 to Control ([`managed.md`](managed.md#sse-framing)).
+- the Managed-session downlink, `GET /v1/relay/events` or `GET /v1/endpoint/events` over HTTP/2 to Control ([`managed.md`](managed.md#sse-framing)).
 
 This document owns the rules the two links share. Each link document states only its own data cap, payload, deadline start points, and failure handling. The profile uses standard SSE framing. It does not follow the browser EventSource connection lifecycle.
 
@@ -38,7 +38,7 @@ Exceeding a limit fails the subscription.
 | --- | --- | --- |
 | First-event deadline | **60 s** | Ends when the first valid `snapshot` arrives. Each link defines when it starts. |
 | Silence timeout | **60 s** | Any received bytes reset it, including comments |
-| Keepalive comments | Every **20 s** on a quiet stream | Core's Tunnel Server sends `: keepalive` at this cadence. Control must keep silence under 60 s; 20 s is recommended. |
+| Keepalive comments | Every **20 s** on a quiet stream | A Relay sends `: keepalive` on each Tunnel event stream at this cadence. Control must keep silence under 60 s; 20 s is recommended. |
 
 ## Delivery
 

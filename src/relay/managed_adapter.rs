@@ -1,6 +1,6 @@
-//! Server role adapter for Managed-session authorization applies.
+//! Relay role adapter for Managed-session authorization applies.
 //!
-//! Supplies validated Server input to one Authorization replacement operation
+//! Supplies validated Relay input to one Authorization replacement operation
 //! and observes success or failure. Prepare, commit, pool realignment,
 //! selective revocation, and first-success readiness live behind that seam.
 //! A successful apply then publishes the input's replacement hint to every
@@ -23,7 +23,7 @@ use crate::{RelayHostname, RelayTunnelConfig};
 use super::drain::RelayDrain;
 use super::tunnel_router::TunnelRouter;
 
-/// Applies validated Server Managed-session input onto live authorization state.
+/// Applies validated Relay Managed-session input onto live authorization state.
 #[derive(Clone)]
 pub struct RelayAuthorizationAdapter {
     relay_hostname: RelayHostname,
@@ -47,7 +47,7 @@ impl RelayAuthorizationAdapter {
         }
     }
 
-    /// Runtime generation this Server reports in its state documents.
+    /// Runtime generation this Relay reports in its state documents.
     pub fn relay_generation(&self) -> crate::tunnel::RelayRuntimeGeneration {
         self.tunnel_events.relay_generation()
     }
@@ -97,7 +97,7 @@ impl RoleAdapter for RelayAuthorizationAdapter {
     }
 }
 
-/// Facts a Managed Server reports: its generation, whether it drains, open Tunnel connections per
+/// Facts a Managed Relay reports: its generation, whether it drains, open Tunnel connections per
 /// Tunnel ID, and in-flight Visitors. Quiescence is `draining` with zero `visitors`.
 struct RelayReportedState {
     generation: String,

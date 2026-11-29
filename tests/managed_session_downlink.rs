@@ -43,10 +43,10 @@ use common::{
 };
 
 const ENDPOINT_SNAPSHOT_SSE: &str =
-    "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"server_addresses\":[]}}\n\n";
+    "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"relays\":[]}}\n\n";
 const RELAY_SNAPSHOT_SSE: &str =
     "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"tunnels\":[]}}\n\n";
-const REDIRECT_TARGET: &str = "/v1/client/events/redirect-target";
+const REDIRECT_TARGET: &str = "/v1/endpoint/events/redirect-target";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SseBehavior {
@@ -602,7 +602,7 @@ fn invalid_initial_tls_material_fails_session_construction() {
     let material = session_material(
         "localhost",
         &dir.path().join("missing-ca.crt"),
-        &dir.path().join("missing-client.key"),
+        &dir.path().join("missing-endpoint.key"),
     );
     let address = ControlAddress::parse("localhost:443").unwrap();
 
@@ -614,7 +614,7 @@ fn invalid_initial_tls_material_fails_session_construction() {
 
 #[tokio::test]
 async fn session_returns_shutdown_result_to_runtime() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
@@ -633,7 +633,7 @@ async fn session_returns_shutdown_result_to_runtime() {
 
 #[tokio::test]
 async fn mtls_peer_identity_is_observed_by_control_fixture() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -660,7 +660,7 @@ async fn mtls_peer_identity_is_observed_by_control_fixture() {
 
 #[tokio::test]
 async fn http2_alpn_is_negotiated_on_fixture_and_endpoint() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -686,7 +686,7 @@ async fn http2_alpn_is_negotiated_on_fixture_and_endpoint() {
 
 #[tokio::test]
 async fn endpoint_role_uses_exact_events_path_without_selectors() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -730,7 +730,7 @@ async fn endpoint_role_uses_exact_events_path_without_selectors() {
 
 #[tokio::test]
 async fn relay_role_uses_exact_events_path_without_selectors() {
-    let material = generate_control_mtls_material("runewarp-server-a");
+    let material = generate_control_mtls_material("runewarp-relay-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -774,7 +774,7 @@ async fn relay_role_uses_exact_events_path_without_selectors() {
 
 #[tokio::test]
 async fn exactly_one_sse_downlink_opens_per_connection() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -797,7 +797,7 @@ async fn exactly_one_sse_downlink_opens_per_connection() {
 
 #[tokio::test]
 async fn redirects_are_not_followed_and_fail_the_session() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::Redirect).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -826,7 +826,7 @@ async fn redirects_are_not_followed_and_fail_the_session() {
 
 #[tokio::test]
 async fn sse_failure_establishes_a_new_tls_connection() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::CloseAfterFirstByte).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -853,7 +853,7 @@ async fn sse_failure_establishes_a_new_tls_connection() {
 
 #[tokio::test(start_paused = true)]
 async fn response_header_stall_reconnects_after_first_snapshot_deadline() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::NeverRespond).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -893,7 +893,7 @@ async fn response_header_stall_reconnects_after_first_snapshot_deadline() {
 
 #[tokio::test]
 async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::DelayedHeadersThenSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -962,7 +962,7 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshot_ready_at_first_snapshot_deadline_loses_to_timeout() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SnapshotAtDeadline).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -1013,7 +1013,7 @@ async fn snapshot_ready_at_first_snapshot_deadline_loses_to_timeout() {
 
 #[tokio::test]
 async fn silence_after_snapshot_reconnects_the_session() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     // SuccessSnapshot sends one valid snapshot, then holds the SSE body open with
     // no further bytes (including no keepalive comments).
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
@@ -1065,7 +1065,7 @@ async fn silence_after_snapshot_reconnects_the_session() {
 
 #[tokio::test]
 async fn wrong_content_type_is_treated_as_session_failure() {
-    let material = generate_control_mtls_material("runewarp-client-a");
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(&material, SseBehavior::WrongContentType).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -1085,7 +1085,7 @@ async fn wrong_content_type_is_treated_as_session_failure() {
 
 #[tokio::test]
 async fn replaced_identity_key_reaches_control_after_reconnect() {
-    let material_a = generate_control_mtls_material("runewarp-client-a");
+    let material_a = generate_control_mtls_material("runewarp-endpoint-a");
     let endpoint_b_key_pem = generate_control_endpoint_identity();
     let fixture = ControlFixture::start(&material_a, SseBehavior::SuccessSnapshot).await;
     fixture.admission.pin_key(&endpoint_b_key_pem);

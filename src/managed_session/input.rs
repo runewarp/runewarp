@@ -1,7 +1,7 @@
 //! Role-specific Managed-session snapshot input validation.
 //!
 //! Protocol JSON uses snake_case plural fields only. Validation reuses the same
-//! Public-hostname, Client-identity, and Server-address normalization rules as
+//! Public-hostname, Endpoint-identity, and Relay-address normalization rules as
 //! static configuration, while permitting an empty overall collection.
 
 use std::collections::HashSet;
@@ -16,26 +16,26 @@ use crate::config::RelayTunnelConfig;
 use crate::tunnel::RelayRuntimeGeneration;
 use crate::{EndpointIdentity, PublicHostname, RelayAddress, TunnelId};
 
-/// Validated Server role input from a Managed-session snapshot.
+/// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayManagedInput {
     pub tunnels: Vec<RelayTunnelConfig>,
     /// Replacement hint to advertise on Tunnel event streams; `None` clears it.
     pub replacement_generation: Option<RelayRuntimeGeneration>,
-    /// Start the one-way drain. `false` or absent leaves the Server as it is.
+    /// Start the one-way drain. `false` or absent leaves the Relay as it is.
     pub drain: bool,
 }
 
-/// Validated Client role input from a Managed-session snapshot.
+/// Validated Endpoint role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointManagedInput {
-    pub relay_addresses: Vec<RelayAddress>,
+    pub relays: Vec<RelayAddress>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InputError {
     MissingTunnels,
-    MissingRelayAddresses,
+    MissingRelays,
     InvalidShape(String),
     LimitExceeded {
         limit: ManagedSessionLimitKind,
@@ -47,10 +47,8 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingTunnels => formatter.write_str("server input omitted tunnels"),
-            Self::MissingRelayAddresses => {
-                formatter.write_str("client input omitted server_addresses")
-            }
+            Self::MissingTunnels => formatter.write_str("relay input omitted tunnels"),
+            Self::MissingRelays => formatter.write_str("endpoint input omitted relays"),
             Self::InvalidShape(message) => formatter.write_str(message),
             Self::LimitExceeded { limit, value, max } => write!(
                 formatter,
@@ -71,22 +69,20 @@ struct RawRelayInput {
 #[derive(Debug, Deserialize)]
 struct RawRelayTunnel {
     id: Option<String>,
-    public_hostnames: Option<Vec<String>>,
-    #[serde(rename = "client_identities")]
-    endpoint_identities: Option<Vec<String>>,
+    hostnames: Option<Vec<String>>,
+    authorized_identities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawEndpointInput {
-    #[serde(rename = "server_addresses")]
-    relay_addresses: Option<Vec<String>>,
+    relays: Option<Vec<String>>,
 }
 
 fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> InputError {
     InputError::LimitExceeded { limit, value, max }
 }
 
-/// Parse and validate Server snapshot `input`.
+/// Parse and validate Relay snapshot `input`.
 pub fn parse_relay_input(
     input: Value,
     limits: &ManagedSessionLimits,
@@ -103,7 +99,7 @@ pub fn parse_relay_input(
         Some(Value::Array(_)) => {}
         Some(_) => {
             return Err(InputError::InvalidShape(
-                "server input was not a JSON object with tunnel entries".into(),
+                "relay input was not a JSON object with tunnel entries".into(),
             ));
         }
     }
@@ -116,7 +112,7 @@ pub fn parse_relay_input(
                 .and_then(RelayRuntimeGeneration::parse)
                 .ok_or_else(|| {
                     InputError::InvalidShape(
-                        "server input replacement_generation was not a canonical lowercase \
+                        "relay input replacement_generation was not a canonical lowercase \
                          UUIDv7"
                             .into(),
                     )
@@ -129,13 +125,13 @@ pub fn parse_relay_input(
         Some(Value::Bool(drain)) => *drain,
         Some(_) => {
             return Err(InputError::InvalidShape(
-                "server input drain was not a boolean".into(),
+                "relay input drain was not a boolean".into(),
             ));
         }
     };
 
     let raw: RawRelayInput = serde_json::from_value(input).map_err(|_| {
-        InputError::InvalidShape("server input was not a JSON object with tunnel entries".into())
+        InputError::InvalidShape("relay input was not a JSON object with tunnel entries".into())
     })?;
     let Some(raw_tunnels) = raw.tunnels else {
         return Err(InputError::MissingTunnels);
@@ -165,13 +161,13 @@ pub fn parse_relay_input(
     })
 }
 
-/// Parse and validate Client snapshot `input`.
+/// Parse and validate Endpoint snapshot `input`.
 pub fn parse_endpoint_input(
     input: Value,
     limits: &ManagedSessionLimits,
 ) -> Result<EndpointManagedInput, InputError> {
-    match input.get("server_addresses") {
-        None => return Err(InputError::MissingRelayAddresses),
+    match input.get("relays") {
+        None => return Err(InputError::MissingRelays),
         Some(Value::Array(addresses)) if addresses.len() > limits.max_relay_addresses => {
             return Err(limit_exceeded(
                 ManagedSessionLimitKind::RelayAddresses,
@@ -182,30 +178,28 @@ pub fn parse_endpoint_input(
         Some(Value::Array(_)) => {}
         Some(_) => {
             return Err(InputError::InvalidShape(
-                "client input was not a JSON object with server_addresses".into(),
+                "endpoint input was not a JSON object with relays".into(),
             ));
         }
     }
 
     let raw: RawEndpointInput = serde_json::from_value(input).map_err(|_| {
-        InputError::InvalidShape("client input was not a JSON object with server_addresses".into())
+        InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
     })?;
-    let Some(raw_addresses) = raw.relay_addresses else {
-        return Err(InputError::MissingRelayAddresses);
+    let Some(raw_addresses) = raw.relays else {
+        return Err(InputError::MissingRelays);
     };
 
-    let mut relay_addresses = Vec::with_capacity(raw_addresses.len());
+    let mut relays = Vec::with_capacity(raw_addresses.len());
     for (index, address) in raw_addresses.into_iter().enumerate() {
         let parsed = RelayAddress::parse(&address).map_err(|error| {
-            InputError::InvalidShape(format!(
-                "server_addresses[{index}] is invalid `{address}`: {error}"
-            ))
+            InputError::InvalidShape(format!("relays[{index}] is invalid `{address}`: {error}"))
         })?;
-        relay_addresses.push(parsed);
+        relays.push(parsed);
     }
 
-    validate_unique_relay_addresses(&relay_addresses)?;
-    Ok(EndpointManagedInput { relay_addresses })
+    validate_unique_relays(&relays)?;
+    Ok(EndpointManagedInput { relays })
 }
 
 fn parse_relay_tunnel(
@@ -226,25 +220,25 @@ fn parse_relay_tunnel(
         ))
     })?;
 
-    let Some(raw_hostnames) = tunnel.public_hostnames else {
+    let Some(raw_hostnames) = tunnel.hostnames else {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}] omitted public_hostnames"
+            "tunnels[{index}] omitted hostnames"
         )));
     };
     if raw_hostnames.is_empty() {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}].public_hostnames must not be empty"
+            "tunnels[{index}].hostnames must not be empty"
         )));
     }
 
-    let Some(raw_identities) = tunnel.endpoint_identities else {
+    let Some(raw_identities) = tunnel.authorized_identities else {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}] omitted client_identities"
+            "tunnels[{index}] omitted authorized_identities"
         )));
     };
     if raw_identities.is_empty() {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}].client_identities must not be empty"
+            "tunnels[{index}].authorized_identities must not be empty"
         )));
     }
 
@@ -285,7 +279,7 @@ fn parse_relay_tunnel(
     for hostname in raw_hostnames {
         let parsed = PublicHostname::try_from(hostname.as_str()).map_err(|error| {
             InputError::InvalidShape(format!(
-                "tunnels[{index}].public_hostnames contains invalid hostname `{hostname}`: {error}"
+                "tunnels[{index}].hostnames contains invalid hostname `{hostname}`: {error}"
             ))
         })?;
         public_hostnames.push(parsed);
@@ -295,7 +289,7 @@ fn parse_relay_tunnel(
     for identity in raw_identities {
         let parsed = identity.parse::<EndpointIdentity>().map_err(|error| {
             InputError::InvalidShape(format!(
-                "tunnels[{index}].client_identities contains invalid identity `{identity}`: {error}"
+                "tunnels[{index}].authorized_identities contains invalid identity `{identity}`: {error}"
             ))
         })?;
         authorized_endpoint_identities.push(parsed);
@@ -334,7 +328,7 @@ fn validate_unique_public_hostnames(tunnels: &[RelayTunnelConfig]) -> Result<(),
         for hostname in &tunnel.public_hostnames {
             if !seen.insert(hostname.clone()) {
                 return Err(InputError::InvalidShape(format!(
-                    "public_hostnames must be unique after normalization: {hostname}"
+                    "hostnames must be unique after normalization: {hostname}"
                 )));
             }
         }
@@ -349,7 +343,7 @@ fn validate_unique_endpoint_identities(tunnels: &[RelayTunnelConfig]) -> Result<
             let rendered = identity.to_string();
             if !seen.insert(rendered.clone()) {
                 return Err(InputError::InvalidShape(format!(
-                    "client_identities must be unique across all tunnels: {rendered}"
+                    "authorized_identities must be unique across all tunnels: {rendered}"
                 )));
             }
         }
@@ -357,13 +351,13 @@ fn validate_unique_endpoint_identities(tunnels: &[RelayTunnelConfig]) -> Result<
     Ok(())
 }
 
-fn validate_unique_relay_addresses(addresses: &[RelayAddress]) -> Result<(), InputError> {
+fn validate_unique_relays(addresses: &[RelayAddress]) -> Result<(), InputError> {
     let mut seen = HashSet::new();
     for address in addresses {
         let rendered = format!("{}:{}", address.hostname().as_str(), address.port());
         if !seen.insert(rendered.clone()) {
             return Err(InputError::InvalidShape(format!(
-                "server_addresses contains duplicate Server address `{rendered}`"
+                "relays contains duplicate Relay address `{rendered}`"
             )));
         }
     }
@@ -393,13 +387,13 @@ mod tests {
             "tunnels": [
                 {
                     "id": "t1",
-                    "public_hostnames": ["app.example.test"],
-                    "client_identities": [IDENTITY_A],
+                    "hostnames": ["app.example.test"],
+                    "authorized_identities": [IDENTITY_A],
                 },
                 {
                     "id": "t2",
-                    "public_hostnames": ["api.example.test"],
-                    "client_identities": [IDENTITY_B],
+                    "hostnames": ["api.example.test"],
+                    "authorized_identities": [IDENTITY_B],
                 },
             ]
         })
@@ -477,8 +471,8 @@ mod tests {
             json!({
                 "tunnels": [{
                     "id": "tunnel-a",
-                    "public_hostnames": ["App.Example.Test."],
-                    "client_identities": [IDENTITY_A],
+                    "hostnames": ["App.Example.Test."],
+                    "authorized_identities": [IDENTITY_A],
                     "ignored": true
                 }]
             }),
@@ -510,7 +504,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"public_hostnames": ["app.example.test"], "client_identities": [IDENTITY_A]}]
+                    "tunnels": [{"hostnames": ["app.example.test"], "authorized_identities": [IDENTITY_A]}]
                 }),
                 &default_limits(),
             )
@@ -520,42 +514,42 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "client_identities": [IDENTITY_A]}]
+                    "tunnels": [{"id": "t1", "authorized_identities": [IDENTITY_A]}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("public_hostnames")
+            InputError::InvalidShape(message) if message.contains("hostnames")
         ));
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "public_hostnames": ["app.example.test"]}]
+                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"]}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("client_identities")
+            InputError::InvalidShape(message) if message.contains("authorized_identities")
         ));
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "public_hostnames": [], "client_identities": [IDENTITY_A]}]
+                    "tunnels": [{"id": "t1", "hostnames": [], "authorized_identities": [IDENTITY_A]}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("public_hostnames must not be empty")
+            InputError::InvalidShape(message) if message.contains("hostnames must not be empty")
         ));
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "public_hostnames": ["app.example.test"], "client_identities": []}]
+                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"], "authorized_identities": []}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("client_identities must not be empty")
+            InputError::InvalidShape(message) if message.contains("authorized_identities must not be empty")
         ));
     }
 
@@ -566,8 +560,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "bad id",
-                        "public_hostnames": ["app.example.test"],
-                        "client_identities": [IDENTITY_A]
+                        "hostnames": ["app.example.test"],
+                        "authorized_identities": [IDENTITY_A]
                     }]
                 }),
                 &default_limits(),
@@ -581,13 +575,13 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "same",
-                            "public_hostnames": ["app.example.test"],
-                            "client_identities": [IDENTITY_A]
+                            "hostnames": ["app.example.test"],
+                            "authorized_identities": [IDENTITY_A]
                         },
                         {
                             "id": "same",
-                            "public_hostnames": ["api.example.test"],
-                            "client_identities": [IDENTITY_B]
+                            "hostnames": ["api.example.test"],
+                            "authorized_identities": [IDENTITY_B]
                         }
                     ]
                 }),
@@ -606,20 +600,20 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "t1",
-                            "public_hostnames": ["app.example.test"],
-                            "client_identities": [IDENTITY_A]
+                            "hostnames": ["app.example.test"],
+                            "authorized_identities": [IDENTITY_A]
                         },
                         {
                             "id": "t2",
-                            "public_hostnames": ["App.Example.Test."],
-                            "client_identities": [IDENTITY_B]
+                            "hostnames": ["App.Example.Test."],
+                            "authorized_identities": [IDENTITY_B]
                         }
                     ]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("public_hostnames must be unique")
+            InputError::InvalidShape(message) if message.contains("hostnames must be unique")
         ));
         assert!(matches!(
             parse_relay_input(
@@ -627,20 +621,20 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "t1",
-                            "public_hostnames": ["app.example.test"],
-                            "client_identities": [IDENTITY_A]
+                            "hostnames": ["app.example.test"],
+                            "authorized_identities": [IDENTITY_A]
                         },
                         {
                             "id": "t2",
-                            "public_hostnames": ["api.example.test"],
-                            "client_identities": [IDENTITY_A]
+                            "hostnames": ["api.example.test"],
+                            "authorized_identities": [IDENTITY_A]
                         }
                     ]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("client_identities must be unique")
+            InputError::InvalidShape(message) if message.contains("authorized_identities must be unique")
         ));
     }
 
@@ -652,14 +646,14 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "t1",
-                        "public_hostname": "app.example.test",
-                        "client_identity": IDENTITY_A
+                        "hostname": "app.example.test",
+                        "authorized_identity": IDENTITY_A
                     }]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("public_hostnames")
+            InputError::InvalidShape(message) if message.contains("hostnames")
         ));
     }
 
@@ -690,8 +684,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "t1",
-                        "public_hostnames": ["app.example.test", "api.example.test"],
-                        "client_identities": [IDENTITY_A],
+                        "hostnames": ["app.example.test", "api.example.test"],
+                        "authorized_identities": [IDENTITY_A],
                     }]
                 }),
                 &limits,
@@ -716,8 +710,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "t1",
-                        "public_hostnames": ["app.example.test"],
-                        "client_identities": [IDENTITY_A, IDENTITY_B],
+                        "hostnames": ["app.example.test"],
+                        "authorized_identities": [IDENTITY_A, IDENTITY_B],
                     }]
                 }),
                 &limits,
@@ -764,47 +758,41 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_input_accepts_empty_relay_addresses() {
-        let input =
-            parse_endpoint_input(json!({"server_addresses": []}), &default_limits()).unwrap();
-        assert_eq!(
-            input,
-            EndpointManagedInput {
-                relay_addresses: vec![]
-            }
-        );
+    fn endpoint_input_accepts_empty_relays() {
+        let input = parse_endpoint_input(json!({"relays": []}), &default_limits()).unwrap();
+        assert_eq!(input, EndpointManagedInput { relays: vec![] });
     }
 
     #[test]
     fn endpoint_input_parses_dns_optional_port_and_defaults_to_443() {
         let input = parse_endpoint_input(
             json!({
-                "server_addresses": ["Tunnel.Example.Test.", "other.example.test:8443"],
+                "relays": ["Tunnel.Example.Test.", "other.example.test:8443"],
                 "ignored": 1
             }),
             &default_limits(),
         )
         .unwrap();
         assert_eq!(
-            input.relay_addresses,
+            input.relays,
             vec![
                 RelayAddress::parse("tunnel.example.test").unwrap(),
                 RelayAddress::parse("other.example.test:8443").unwrap(),
             ]
         );
-        assert_eq!(input.relay_addresses[0].port(), 443);
+        assert_eq!(input.relays[0].port(), 443);
     }
 
     #[test]
     fn endpoint_input_rejects_missing_duplicates_and_invalid_values() {
         assert_eq!(
             parse_endpoint_input(json!({}), &default_limits()).unwrap_err(),
-            InputError::MissingRelayAddresses
+            InputError::MissingRelays
         );
         assert!(matches!(
             parse_endpoint_input(
                 json!({
-                    "server_addresses": ["tunnel.example.test", "Tunnel.Example.Test."]
+                    "relays": ["tunnel.example.test", "Tunnel.Example.Test."]
                 }),
                 &default_limits(),
             )
@@ -812,16 +800,12 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("duplicate")
         ));
         assert!(matches!(
-            parse_endpoint_input(
-                json!({"server_addresses": ["127.0.0.1"]}),
-                &default_limits()
-            )
-            .unwrap_err(),
+            parse_endpoint_input(json!({"relays": ["127.0.0.1"]}), &default_limits()).unwrap_err(),
             InputError::InvalidShape(_)
         ));
         assert!(matches!(
             parse_endpoint_input(
-                json!({"server_addresses": ["https://tunnel.example.test"]}),
+                json!({"relays": ["https://tunnel.example.test"]}),
                 &default_limits(),
             )
             .unwrap_err(),
@@ -832,12 +816,9 @@ mod tests {
     #[test]
     fn endpoint_input_does_not_accept_singular_alias_as_required_field() {
         assert_eq!(
-            parse_endpoint_input(
-                json!({"server_address": "tunnel.example.test"}),
-                &default_limits(),
-            )
-            .unwrap_err(),
-            InputError::MissingRelayAddresses
+            parse_endpoint_input(json!({"relay": "tunnel.example.test"}), &default_limits())
+                .unwrap_err(),
+            InputError::MissingRelays
         );
     }
 
@@ -849,7 +830,7 @@ mod tests {
         };
         let error = parse_endpoint_input(
             json!({
-                "server_addresses": ["a.example.test", "b.example.test"]
+                "relays": ["a.example.test", "b.example.test"]
             }),
             &limits,
         )

@@ -1,9 +1,9 @@
-//! Client **Address controller** owning the complete assigned **Server address**
+//! Endpoint **Address controller** owning the complete assigned **Relay address**
 //! lifecycle: maintenance intent, address workers, **Retiring**, **Assignment
 //! convergence**, managed apply acknowledgment, fatal worker completion, static
-//! **Client-ready** policy, and shutdown draining.
+//! **Endpoint readiness** policy, and shutdown draining.
 //!
-//! Static Client startup seeds the controller from configured **Server addresses**
+//! Static Endpoint startup seeds the controller from configured **Relay addresses**
 //! via [`AddressController::for_static`] and [`AddressController::seed_configured`].
 //! Managed-session reconciliation drives the same seam through
 //! [`AddressController::for_managed`], which returns a
@@ -25,7 +25,7 @@ use super::managed_adapter::EndpointAssignmentApply;
 use crate::RelayAddress;
 use crate::shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 
-/// Spawns one address worker for a normalized **Server address**.
+/// Spawns one address worker for a normalized **Relay address**.
 pub type AddressWorkerFactory = Arc<
     dyn Fn(RelayAddress, AddressWorkerControl) -> BoxFuture<'static, Result<(), String>>
         + Send
@@ -54,7 +54,7 @@ pub struct AddressWorkerControl {
 }
 
 impl AddressWorkerControl {
-    /// Client-instance shutdown mode and graceful deadline shared by every worker. It starts
+    /// Endpoint-instance shutdown mode and graceful deadline shared by every worker. It starts
     /// before [`Self::shutdown_requested`] becomes true.
     pub fn orderly_shutdown(&self) -> OrderlyShutdown {
         self.orderly.clone()
@@ -85,15 +85,15 @@ impl AddressWorkerControl {
         shutdown
     }
 
-    /// Returns true exactly once across all workers for the one-shot Client-ready log.
+    /// Returns true exactly once across all workers for the one-shot Endpoint-ready log.
     ///
-    /// Managed mode disables this so **Client assignment convergence** replaces the static
-    /// one-shot Client-ready event.
+    /// Managed mode disables this so **Endpoint assignment convergence** replaces the static
+    /// one-shot Endpoint-ready event.
     pub fn claim_endpoint_ready_log(&self) -> bool {
         self.endpoint_ready_enabled && !self.ready_logged.swap(true, Ordering::SeqCst)
     }
 
-    /// Record that this worker reached Connected. Returns the new **Client assignment
+    /// Record that this worker reached Connected. Returns the new **Endpoint assignment
     /// convergence** when it changed. No-op in static mode (no tracker).
     pub fn observe_connected(
         &self,
@@ -116,7 +116,7 @@ impl AddressWorkerControl {
             .map(|tracker| tracker.carrying_credit(address, generation))
     }
 
-    /// Record that this worker lost Connected. Returns the new **Client assignment
+    /// Record that this worker lost Connected. Returns the new **Endpoint assignment
     /// convergence** when it changed. No-op in static mode (no tracker).
     pub fn observe_disconnected(
         &self,
@@ -143,11 +143,11 @@ enum ControllerMode {
         endpoint_ready_enabled: bool,
         convergence: Option<EndpointAssignmentConvergenceTracker>,
     },
-    /// Static Client startup via [`AddressController::for_static`]: factory-driven seeding,
-    /// **Client-ready** enabled, no managed apply loop.
+    /// Static Endpoint startup via [`AddressController::for_static`]: factory-driven seeding,
+    /// **Endpoint readiness** enabled, no managed apply loop.
     Static { factory: AddressWorkerFactory },
     /// Managed-session reconciliation via [`AddressController::for_managed`]: factory,
-    /// apply channel, and **Client assignment convergence**; **Client-ready** disabled.
+    /// apply channel, and **Endpoint assignment convergence**; **Endpoint readiness** disabled.
     Managed {
         factory: AddressWorkerFactory,
         apply_rx: Option<mpsc::UnboundedReceiver<EndpointAssignmentApply>>,
@@ -155,7 +155,7 @@ enum ControllerMode {
     },
 }
 
-/// Owns address-worker lifecycle keyed by normalized **Server address**.
+/// Owns address-worker lifecycle keyed by normalized **Relay address**.
 pub struct AddressController {
     workers: HashMap<RelayAddress, WorkerSlot>,
     running: FuturesUnordered<RunningWorker>,
@@ -176,7 +176,7 @@ pub struct AddressControllerView {
 }
 
 impl AddressControllerView {
-    /// Current **Client assignment convergence**. Static mode without a tracker is always
+    /// Current **Endpoint assignment convergence**. Static mode without a tracker is always
     /// [`EndpointAssignmentConvergence::Converged`].
     pub fn assignment_convergence(&self) -> EndpointAssignmentConvergence {
         self.convergence
@@ -204,7 +204,7 @@ impl AddressControllerShutdown {
         request_shutdown(&self.shutdown_tx, &self.orderly);
     }
 
-    /// Start or escalate Client shutdown in `mode`. Graceful withdraws every live Tunnel
+    /// Start or escalate Endpoint shutdown in `mode`. Graceful withdraws every live Tunnel
     /// connection under one deadline; Fast closes at once and supersedes Graceful.
     pub fn begin(&self, mode: ShutdownMode) -> ShutdownTransition {
         let transition = match mode {
@@ -257,13 +257,13 @@ impl AddressController {
         })
     }
 
-    /// Static Client controller with **Client-ready** enabled and no managed apply loop.
+    /// Static Endpoint controller with **Endpoint readiness** enabled and no managed apply loop.
     pub fn for_static(factory: AddressWorkerFactory) -> Self {
         Self::new_with_mode(ControllerMode::Static { factory })
     }
 
-    /// Managed Client controller with **Client assignment convergence** tracking and an apply
-    /// channel owned by [`Self::run`]. Disables the static one-shot **Client-ready** log.
+    /// Managed Endpoint controller with **Endpoint assignment convergence** tracking and an apply
+    /// channel owned by [`Self::run`]. Disables the static one-shot **Endpoint readiness** log.
     ///
     /// Production obtains [`crate::EndpointAssignmentAdapter`] only through this constructor.
     pub fn for_managed(factory: AddressWorkerFactory) -> (Self, crate::EndpointAssignmentAdapter) {
@@ -278,7 +278,7 @@ impl AddressController {
         (controller, adapter)
     }
 
-    /// Set the Client-instance graceful withdrawal window. Call before seeding workers.
+    /// Set the Endpoint-instance graceful withdrawal window. Call before seeding workers.
     pub fn with_graceful_shutdown_duration(mut self, duration: std::time::Duration) -> Self {
         self.orderly = OrderlyShutdown::new(duration, crate::relay::QUIC_CLOSE_FLUSH_DURATION);
         self
@@ -312,7 +312,7 @@ impl AddressController {
         }
     }
 
-    /// Clone a read-only view for observing worker count and **Client assignment convergence**
+    /// Clone a read-only view for observing worker count and **Endpoint assignment convergence**
     /// from another task (for example integration-test harnesses).
     pub fn view(&self) -> AddressControllerView {
         AddressControllerView {
@@ -325,7 +325,7 @@ impl AddressController {
         self.workers.len()
     }
 
-    /// Current **Client assignment convergence**. Static mode without a tracker is always
+    /// Current **Endpoint assignment convergence**. Static mode without a tracker is always
     /// [`EndpointAssignmentConvergence::Converged`].
     pub fn assignment_convergence(&self) -> EndpointAssignmentConvergence {
         self.convergence_tracker()
@@ -348,7 +348,7 @@ impl AddressController {
             .map(|slot| *slot.maintenance_tx.borrow())
     }
 
-    /// Seed workers from the configured **Server address** set using the stored factory.
+    /// Seed workers from the configured **Relay address** set using the stored factory.
     ///
     /// No-op when no factory was configured (for example outside [`Self::for_static`]).
     pub fn seed_configured(&mut self, addresses: impl IntoIterator<Item = RelayAddress>) {
@@ -361,7 +361,7 @@ impl AddressController {
         }
     }
 
-    /// Seed workers from the static configured Server address set.
+    /// Seed workers from the static configured Relay address set.
     pub fn seed_static<F, Fut>(
         &mut self,
         addresses: impl IntoIterator<Item = RelayAddress>,
@@ -672,7 +672,7 @@ mod tests {
     use crate::managed_session::{ManagedSessionLimits, RoleAdapter};
 
     fn address(value: &str) -> RelayAddress {
-        RelayAddress::parse(value).expect("test server address should parse")
+        RelayAddress::parse(value).expect("test Relay address should parse")
     }
 
     async fn wait_until_or(label: &'static str, mut predicate: impl FnMut() -> bool) {
@@ -871,27 +871,27 @@ mod tests {
         tx
     }
 
-    async fn parse_relay_addresses(addresses: &[RelayAddress]) -> Vec<RelayAddress> {
+    async fn parse_relays(addresses: &[RelayAddress]) -> Vec<RelayAddress> {
         let json_addresses: Vec<String> = addresses
             .iter()
             .map(|address| format!("{}:{}", address.hostname(), address.port()))
             .collect();
         crate::EndpointAssignmentAdapter::parse_input(
-            serde_json::json!({ "server_addresses": json_addresses }),
+            serde_json::json!({ "relays": json_addresses }),
             &ManagedSessionLimits::default(),
         )
         .expect("input should parse")
-        .relay_addresses
+        .relays
     }
 
-    async fn apply_relay_addresses(
+    async fn apply_relays(
         adapter: &mut crate::EndpointAssignmentAdapter,
         addresses: &[RelayAddress],
     ) -> Vec<RelayAddress> {
-        let applied = parse_relay_addresses(addresses).await;
+        let applied = parse_relays(addresses).await;
         adapter
             .apply(crate::managed_session::EndpointManagedInput {
-                relay_addresses: applied.clone(),
+                relays: applied.clone(),
             })
             .await
             .expect("apply ok");
@@ -1375,7 +1375,7 @@ mod tests {
         );
 
         let runtime = tokio::spawn(async move { controller.run().await });
-        apply_relay_addresses(&mut adapter, &[address("a.example.test")]).await;
+        apply_relays(&mut adapter, &[address("a.example.test")]).await;
         wait_until(|| view.worker_count() == 1).await;
         assert_eq!(ready_claims.load(Ordering::SeqCst), 0);
 
@@ -1416,7 +1416,7 @@ mod tests {
             adapter
                 .apply(
                     crate::EndpointAssignmentAdapter::parse_input(
-                        serde_json::json!({ "server_addresses": ["tunnel.example.test"] }),
+                        serde_json::json!({ "relays": ["tunnel.example.test"] }),
                         &ManagedSessionLimits::default(),
                     )
                     .expect("input should parse"),
@@ -1474,12 +1474,12 @@ mod tests {
             EndpointAssignmentConvergence::Converged
         );
 
-        let ab = parse_relay_addresses(&[a.clone(), b.clone()]).await;
+        let ab = parse_relays(&[a.clone(), b.clone()]).await;
         let (connect_a, _) =
             register_convergence_gates(&connect_gates, &disconnect_gates, ab[0].clone()).await;
         let (connect_b, _) =
             register_convergence_gates(&connect_gates, &disconnect_gates, ab[1].clone()).await;
-        apply_relay_addresses(&mut adapter, &[a.clone(), b.clone()]).await;
+        apply_relays(&mut adapter, &[a.clone(), b.clone()]).await;
         assert_eq!(
             view.assignment_convergence(),
             EndpointAssignmentConvergence::Unconverged
@@ -1500,18 +1500,18 @@ mod tests {
 
         // Retiring: remove a connected address from assignment; convergence stays
         // Converged for the remaining connected Maintain worker.
-        apply_relay_addresses(&mut adapter, std::slice::from_ref(&b)).await;
+        apply_relays(&mut adapter, std::slice::from_ref(&b)).await;
         assert_eq!(
             view.assignment_convergence(),
             EndpointAssignmentConvergence::Converged
         );
 
-        let cd = parse_relay_addresses(&[c.clone(), d.clone()]).await;
+        let cd = parse_relays(&[c.clone(), d.clone()]).await;
         let (connect_c, disconnect_c) =
             register_convergence_gates(&connect_gates, &disconnect_gates, cd[0].clone()).await;
         let (connect_d, disconnect_d) =
             register_convergence_gates(&connect_gates, &disconnect_gates, cd[1].clone()).await;
-        apply_relay_addresses(&mut adapter, &[c.clone(), d.clone()]).await;
+        apply_relays(&mut adapter, &[c.clone(), d.clone()]).await;
         assert_eq!(
             view.assignment_convergence(),
             EndpointAssignmentConvergence::Unconverged
@@ -1607,7 +1607,7 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    serde_json::json!({ "server_addresses": ["tunnel.example.test"] }),
+                    serde_json::json!({ "relays": ["tunnel.example.test"] }),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),
@@ -1634,7 +1634,7 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    serde_json::json!({ "server_addresses": ["a.example.test", "b.example.test"] }),
+                    serde_json::json!({ "relays": ["a.example.test", "b.example.test"] }),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),
@@ -1661,7 +1661,7 @@ mod tests {
         let shutdown = controller.shutdown_handle();
         let runtime = tokio::spawn(async move { controller.run().await });
 
-        apply_relay_addresses(&mut adapter, &[address("tunnel.example.test")]).await;
+        apply_relays(&mut adapter, &[address("tunnel.example.test")]).await;
         wait_until(|| view.worker_count() == 1 && starts.load(Ordering::SeqCst) == 1).await;
         assert_eq!(intent_rx.recv().await, Some(MaintenanceIntent::Maintain));
 

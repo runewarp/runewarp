@@ -1,6 +1,6 @@
 //! Fixed Managed-session input and reporting limits.
 //!
-//! Production defaults are safe powers-of-two aligned with Server admission
+//! Production defaults are safe powers-of-two aligned with Relay admission
 //! scale. Tests inject smaller values through [`ManagedSessionLimits`]; there is
 //! no operator configuration or wire-level negotiation.
 
@@ -25,17 +25,17 @@ pub struct ManagedSessionLimits {
     pub max_decoded_allocation_bytes: usize,
     /// Maximum opaque revision length in Unicode scalars.
     pub max_revision_chars: usize,
-    /// Maximum tunnels in one Server snapshot.
+    /// Maximum tunnels in one Relay snapshot.
     pub max_tunnels: usize,
     /// Maximum Public hostnames across all tunnels.
     pub max_public_hostnames_total: usize,
     /// Maximum Public hostnames on one tunnel.
     pub max_public_hostnames_per_tunnel: usize,
-    /// Maximum Client identities across all tunnels.
+    /// Maximum Endpoint identities across all tunnels.
     pub max_endpoint_identities_total: usize,
-    /// Maximum Client identities on one tunnel.
+    /// Maximum Endpoint identities on one tunnel.
     pub max_endpoint_identities_per_tunnel: usize,
-    /// Maximum Server addresses in one Client snapshot.
+    /// Maximum Relay addresses in one Endpoint snapshot.
     pub max_relay_addresses: usize,
     /// Deadline for an applied-state request through response headers.
     pub state_request_deadline: Duration,

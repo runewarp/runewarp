@@ -98,7 +98,7 @@ impl AcmeLifecycle {
     }
 
     fn handle_error(&self, error: &EventError<io::Error, io::Error>) {
-        let error = error.to_string();
+        let error = runtime_log::error_chain(error);
         self.emit(AcmeEvent::RecoverableFailure { error: &error });
     }
 

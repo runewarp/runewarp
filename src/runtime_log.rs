@@ -946,6 +946,22 @@ pub fn acme(role: AcmeRole<'_>, event: AcmeEvent<'_>) {
     emit(level, &message);
 }
 
+/// An error and its `source()` chain on one line, `outer: inner: root`. A source whose text
+/// the line already holds is skipped, since many errors print their source themselves.
+pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !line.contains(&text) {
+            line.push_str(": ");
+            line.push_str(&text);
+        }
+        source = cause.source();
+    }
+    line
+}
+
 #[cfg(test)]
 pub(crate) fn installed_level() -> Option<LogLevel> {
     LOGGER
@@ -3001,5 +3017,36 @@ mod tests {
         assert!(debug_output.contains(
             "DEBUG endpoint tunnel connection unauthorized detail: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=1s: QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure"
         ));
+    }
+
+    #[test]
+    fn error_chain_appends_sources_the_message_does_not_already_show() {
+        #[derive(Debug)]
+        struct Wrapped {
+            message: &'static str,
+            source: Option<Box<dyn std::error::Error + 'static>>,
+        }
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(self.message)
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+        let error = Wrapped {
+            message: "certificate storage unavailable",
+            source: Some(Box::new(Wrapped {
+                message: "committed: permission denied",
+                source: Some(Box::new(io::Error::from(io::ErrorKind::PermissionDenied))),
+            })),
+        };
+
+        assert_eq!(
+            super::error_chain(&error),
+            "certificate storage unavailable: committed: permission denied"
+        );
     }
 }

@@ -52,6 +52,7 @@ Runtime diagnostics follow the same boundary.
 - Managed-session role and reconnect outcome
 - `relay acme challenge handled` with `relay-hostname=...` for `acme-tls/1` traffic on the **Relay hostname**
 - distinct Endpoint ACME challenge-handling lines for terminating **Public hostnames**
+- `relay acme failed` and `endpoint acme failed` lines with the failure cause: state-directory and file errors, challenge-route errors, and ACME errors including the CA's problem response, never key or account material
 
 **Must not be logged**
 

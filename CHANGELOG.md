@@ -80,7 +80,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Relay certificate activation failures now log a WARN `relay acme failed: relay-hostname=<host>: <stage>: <cause>` line, the same shape as `endpoint acme failed`, instead of failing silently. The cause tells a symlinked, non-directory or unwritable `acme.state-dir` apart from a CA error or a network failure, and each cause logs once per recovery rather than on every retry. `status().failure` is unchanged. See [Relay certificates](docs/relay-certificates.md#drain-and-failure-recovery). ([#338](https://github.com/runewarp/runewarp/pull/338))
+- Relay certificate activation failures now log a WARN `relay acme failed: relay-hostname=<host>: <stage>: <cause>` line, the same shape as `endpoint acme failed`, instead of failing silently. The cause tells a symlinked or non-directory state entry (`certificate directory is not a directory`) and an unwritable `acme.state-dir` (`Permission denied`) apart from a CA error or a network failure, and each cause logs once per recovery rather than on every retry. `status().failure` is unchanged. See [Relay certificates](docs/relay-certificates.md#drain-and-failure-recovery). ([#338](https://github.com/runewarp/runewarp/pull/338))
 - Fixed a two-pass least-active placement race that could reject a Visitor despite a live Tunnel pool. (#266)
 
 - Preserved response tails when the opposite proxy direction fails, kept successful Client ACME challenges successful during teardown, and suppressed repeated Client stream-handler recovery logs under saturation. (#250)

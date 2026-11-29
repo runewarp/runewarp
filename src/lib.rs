@@ -1,12 +1,11 @@
 mod acme;
 mod cert_file_ops;
-mod client;
-mod client_admission;
 mod client_hello;
-mod client_public_cert;
-mod client_runtime;
 pub mod config;
 mod control_address;
+mod endpoint;
+mod endpoint_admission;
+mod endpoint_runtime;
 mod fd_capacity;
 mod hostname;
 mod identity;
@@ -18,15 +17,16 @@ mod proxy;
 mod proxy_protocol;
 mod quic;
 pub mod reconnect_policy;
+mod relay;
+mod relay_address;
+mod relay_admission;
+mod relay_cert;
+pub mod relay_certificate;
+mod relay_connection_log;
+mod relay_identity;
+mod relay_runtime;
 pub mod runtime_log;
-mod server;
-mod server_address;
-mod server_admission;
-mod server_cert;
-pub mod server_certificate;
-mod server_connection_log;
-mod server_identity;
-mod server_runtime;
+mod service_cert;
 mod shutdown;
 mod sse;
 mod startup;
@@ -37,92 +37,92 @@ pub mod tunnel;
 mod tunnel_framing;
 mod tunnel_id;
 
-pub use client::{
-    AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerBackoff,
-    AddressWorkerControl, AddressWorkerDial, AddressWorkerFactory, AddressWorkerHooks, Client,
-    ClientAssignmentAdapter, ClientAssignmentConvergence, ClientConfigResolutionDefaults,
-    ClientConfigResolutionError, ClientConnectConfig, ClientConnectError, ClientRuntimeArgs,
-    ClientTunnelAttempt, FixedBackoff, MaintenanceIntent, SelectedClientConfig,
-    SilentAddressWorkerHooks, TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd,
-    TunnelConnectionRun, resolve_client_config_from_cli, resolve_selected_client_config,
-    run_address_worker, select_client_config,
-};
-pub use client_admission::ClientAdmission;
 pub use client_hello::{
     CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, read_client_hello,
 };
-pub use client_public_cert::{
-    CLIENT_PUBLIC_CA_FILENAME, CLIENT_PUBLIC_CA_LIFETIME_DAYS, CLIENT_PUBLIC_CERT_FILENAME,
-    CLIENT_PUBLIC_CERT_LIFETIME_DAYS, CLIENT_PUBLIC_KEY_FILENAME, ClientPublicCertError,
-    client_public_cert_leaf_dir, initialize_manual_client_public_cert,
-    renew_manual_client_public_cert, rotate_manual_client_public_cert_authority,
-};
-// Stable role-runtime seams used by the CLI/process adapters.
-pub use client_runtime::ClientRuntime;
 pub use config::{
-    ClientConfig, ClientPublicCertConfig, ClientTlsMode, ConfigFileError, ControlConfig,
-    ControlTrust, LogFormat, LogLevel, MaterialDirectoryError, SelectedTerminatingHostnames,
-    ServerCertHostnameError, ServerCertificateConfig, ServerConfig, ServerConfigResolutionError,
-    ServerIdentityConfig, ServerRuntimeArgs, ServerTunnelConfig, ServiceConfig,
-    is_managed_client_config, is_managed_selected_client_config, load_client_config,
-    load_server_config, resolve_client_identity_key_path,
-    resolve_client_identity_key_path_from_config, resolve_client_public_cert_material_dir,
-    resolve_client_public_cert_material_dir_from_config, resolve_selected_terminating_hostnames,
-    resolve_server_cert_hostname, resolve_server_cert_material_dir,
-    resolve_server_cert_material_dir_from_config, resolve_server_config_from_cli,
-    resolve_server_hostname_from_config, resolve_server_hostname_runtime_override,
-    resolve_terminating_hostnames_from_config,
+    ConfigFileError, ControlConfig, ControlTrust, EndpointConfig, EndpointTlsMode, LogFormat,
+    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
+    RelayConfigResolutionError, RelayIdentityConfig, RelayRuntimeArgs, RelayTunnelConfig,
+    SelectedTerminatingHostnames, ServiceCertConfig, ServiceConfig, is_managed_endpoint_config,
+    is_managed_selected_endpoint_config, load_endpoint_config, load_relay_config,
+    resolve_endpoint_identity_key_path, resolve_endpoint_identity_key_path_from_config,
+    resolve_relay_cert_hostname, resolve_relay_cert_material_dir,
+    resolve_relay_cert_material_dir_from_config, resolve_relay_config_from_cli,
+    resolve_relay_hostname_from_config, resolve_relay_hostname_runtime_override,
+    resolve_selected_terminating_hostnames, resolve_service_cert_material_dir,
+    resolve_service_cert_material_dir_from_config, resolve_terminating_hostnames_from_config,
 };
 pub use control_address::{ControlAddress, ControlAddressError};
-pub use hostname::{PublicHostname, PublicHostnameError, ServerHostname, ServerHostnameError};
+pub use endpoint::{
+    AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerBackoff,
+    AddressWorkerControl, AddressWorkerDial, AddressWorkerFactory, AddressWorkerHooks, Endpoint,
+    EndpointAssignmentAdapter, EndpointAssignmentConvergence, EndpointConfigResolutionDefaults,
+    EndpointConfigResolutionError, EndpointConnectConfig, EndpointConnectError,
+    EndpointRuntimeArgs, EndpointTunnelAttempt, FixedBackoff, MaintenanceIntent,
+    SelectedEndpointConfig, SilentAddressWorkerHooks, TunnelAttemptFailure, TunnelAttemptOutcome,
+    TunnelConnectionEnd, TunnelConnectionRun, resolve_endpoint_config_from_cli,
+    resolve_selected_endpoint_config, run_address_worker, select_endpoint_config,
+};
+pub use endpoint_admission::EndpointAdmission;
+pub use service_cert::{
+    SERVICE_CA_FILENAME, SERVICE_CA_LIFETIME_DAYS, SERVICE_CERT_FILENAME,
+    SERVICE_CERT_LIFETIME_DAYS, SERVICE_KEY_FILENAME, ServiceCertError,
+    initialize_manual_service_cert, renew_manual_service_cert,
+    rotate_manual_service_cert_authority, service_cert_leaf_dir,
+};
+// Stable role-runtime seams used by the CLI/process adapters.
+pub use endpoint_runtime::EndpointRuntime;
+pub use hostname::{PublicHostname, PublicHostnameError, RelayHostname, RelayHostnameError};
 pub use identity::{
-    ClientIdentity, IDENTITY_KEY_FILENAME, IdentityKey, IdentityKeyError, IdentityKeyFileError,
-    IdentityKeyInit, IdentityRole, IdentityTlsCredentials, ParseClientIdentityError,
-    PeerIdentityError, client_identity_from_certificate_der,
+    EndpointIdentity, IDENTITY_KEY_FILENAME, IdentityKey, IdentityKeyError, IdentityKeyFileError,
+    IdentityKeyInit, IdentityRole, IdentityTlsCredentials, ParseEndpointIdentityError,
+    PeerIdentityError, endpoint_identity_from_certificate_der,
     identity_key_is_group_or_world_readable, init_identity_key, rotate_identity_key,
 };
 #[cfg(test)]
-pub(crate) use identity::{GeneratedClientIdentity, generate_client_identity};
+pub(crate) use identity::{GeneratedEndpointIdentity, generate_endpoint_identity};
 pub use managed_session::{
-    ApplyError, ClientManagedInput, ControlRoleIdentityMaterial, ControlTlsMaterialError,
+    ApplyError, ControlRoleIdentityMaterial, ControlTlsMaterialError, EndpointManagedInput,
     InputError, ManagedSession, ManagedSessionEvent, ManagedSessionLimitKind, ManagedSessionLimits,
-    ManagedSessionRole, RoleAdapter, RoleState, ServerManagedInput, SessionMaterial, StateFields,
-    TrustLoadError, parse_client_input, parse_server_input,
+    ManagedSessionRole, RelayManagedInput, RoleAdapter, RoleState, SessionMaterial, StateFields,
+    TrustLoadError, parse_endpoint_input, parse_relay_input,
 };
 pub use opaque_control_token::OpaqueControlTokenError;
 pub use paths::{
-    XdgPathError, default_client_acme_state_dir, default_client_identity_key_path,
-    default_client_public_cert_material_dir, default_client_server_ca_path, default_config_path,
-    default_control_ca_path, default_server_acme_state_dir, default_server_cert_material_dir,
-    default_server_identity_key_path,
+    XdgPathError, default_config_path, default_control_ca_path, default_endpoint_acme_state_dir,
+    default_endpoint_identity_key_path, default_endpoint_relay_ca_path,
+    default_relay_acme_state_dir, default_relay_cert_material_dir, default_relay_identity_key_path,
+    default_service_cert_material_dir,
 };
 pub use proxy_protocol::{ProxyProtocolVersion, TrustedNetwork, VisitorTcpAddresses};
 pub use quic::{
-    ClientIdentityAdmission, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, QuicConfigError,
+    EndpointIdentityAdmission, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, QuicConfigError,
 };
-pub use server::{
-    AuthorizationSnapshot, QUIC_CLOSE_FLUSH_DURATION, Server, ServerAuthorization,
-    ServerAuthorizationAdapter, ServerBindConfig,
+pub use relay::{
+    AuthorizationSnapshot, QUIC_CLOSE_FLUSH_DURATION, Relay, RelayAuthorization,
+    RelayAuthorizationAdapter, RelayBindConfig,
 };
-pub use server_address::{ServerAddress, ServerAddressError};
-pub use server_admission::ServerAdmission;
-pub use server_cert::{
-    SERVER_CA_FILENAME, initialize_manual_server_certificate, inspect_manual_server_certificate,
-    renew_manual_server_certificate, rotate_manual_server_certificate_authority,
+pub use relay_address::{RelayAddress, RelayAddressError};
+pub use relay_admission::RelayAdmission;
+pub use relay_cert::{
+    RELAY_CA_FILENAME, initialize_manual_relay_certificate, inspect_manual_relay_certificate,
+    renew_manual_relay_certificate, rotate_manual_relay_certificate_authority,
 };
-pub use server_certificate::CertificateOwner;
-pub use server_identity::{ParseServerIdentityError, ServerIdentity, read_server_identity};
-pub use server_runtime::ServerRuntime;
+pub use relay_certificate::CertificateOwner;
+pub use relay_identity::{ParseRelayIdentityError, RelayIdentity, read_relay_identity};
+// Stable role-runtime seam used by the CLI/process adapter.
+pub use relay_runtime::RelayRuntime;
 pub use shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 pub use startup::{
-    ClientInstancePrep, ClientStartupError, PreparedClient, PreparedServer, ServerStartupError,
+    EndpointInstancePrep, EndpointStartupError, PreparedEndpoint, PreparedRelay, RelayStartupError,
 };
 pub use trace_export::{TraceExportConfig, TraceRole};
-pub use trust::ClientServerTrust;
+pub use trust::RelayTrust;
 pub use tunnel::{
-    ProtocolFailure, ReplacementHint, ServerRuntimeGeneration, UnconfirmedDrain, WithdrawalOutcome,
-    make_client_tunnel_h3_config, make_server_tunnel_h3_config,
-    make_server_tunnel_h3_config_with_resolver,
+    ProtocolFailure, RelayRuntimeGeneration, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
+    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
+    make_relay_tunnel_h3_config_with_resolver,
 };
 pub use tunnel_id::TunnelId;
 

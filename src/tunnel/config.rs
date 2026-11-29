@@ -8,8 +8,8 @@ use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::quic::{
-    ClientIdentityAdmission, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, QuicConfigError,
-    pinned_client_auth_server_builder, pinned_client_auth_server_crypto,
+    EndpointIdentityAdmission, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, QuicConfigError,
+    pinned_endpoint_auth_tls_builder, pinned_endpoint_auth_tls_crypto,
 };
 
 use super::TUNNEL_H3_ALPN;
@@ -40,40 +40,40 @@ const MAX_H3_UNI_STREAMS: u32 = 8;
 ///
 /// Requires a Client certificate whose pinned identity `admission` authorizes, negotiates ALPN
 /// `h3`, and never accepts application early data.
-pub fn make_server_tunnel_h3_config(
+pub fn make_relay_tunnel_h3_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
-    admission: Arc<dyn ClientIdentityAdmission>,
+    admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<quinn::ServerConfig, QuicConfigError> {
-    let server_crypto = pinned_client_auth_server_crypto(cert_chain, private_key, admission)?;
-    server_config(server_crypto)
+    let server_crypto = pinned_endpoint_auth_tls_crypto(cert_chain, private_key, admission)?;
+    relay_config(server_crypto)
 }
 
 /// Server HTTP/3 configuration with a live certificate resolver, including ACME.
-pub fn make_server_tunnel_h3_config_with_resolver(
+pub fn make_relay_tunnel_h3_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
-    admission: Arc<dyn ClientIdentityAdmission>,
+    admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<quinn::ServerConfig, QuicConfigError> {
-    server_config(pinned_client_auth_server_builder(admission)?.with_cert_resolver(resolver))
+    relay_config(pinned_endpoint_auth_tls_builder(admission)?.with_cert_resolver(resolver))
 }
 
-fn server_config(
+fn relay_config(
     mut server_crypto: rustls::ServerConfig,
 ) -> Result<quinn::ServerConfig, QuicConfigError> {
     server_crypto.alpn_protocols = vec![TUNNEL_H3_ALPN.to_vec()];
     server_crypto.max_early_data_size = 0;
 
-    let mut server_config =
+    let mut relay_config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
-    server_config.transport_config(Arc::new(server_transport_config()));
-    Ok(server_config)
+    relay_config.transport_config(Arc::new(server_transport_config()));
+    Ok(relay_config)
 }
 
 /// Client QUIC configuration for HTTP/3 Tunnel connections.
 ///
 /// Presents the Client identity certificate, negotiates ALPN `h3`, and never sends application
 /// early data. Session resumption may remain; every connection still waits for a fresh handshake.
-pub fn make_client_tunnel_h3_config(
+pub fn make_endpoint_tunnel_h3_config(
     roots: RootCertStore,
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
@@ -84,10 +84,10 @@ pub fn make_client_tunnel_h3_config(
     client_crypto.alpn_protocols = vec![TUNNEL_H3_ALPN.to_vec()];
     client_crypto.enable_early_data = false;
 
-    let mut client_config =
+    let mut endpoint_config =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
-    client_config.transport_config(Arc::new(client_transport_config()));
-    Ok(client_config)
+    endpoint_config.transport_config(Arc::new(client_transport_config()));
+    Ok(endpoint_config)
 }
 
 fn server_transport_config() -> TransportConfig {
@@ -136,24 +136,21 @@ mod tests {
     }
 
     #[test]
-    fn transport_admits_client_requests_only_and_keeps_alive_from_the_client() {
-        let server = format!("{:?}", server_transport_config());
-        let client = format!("{:?}", client_transport_config());
+    fn transport_admits_endpoint_requests_only_and_keeps_alive_from_the_endpoint() {
+        let relay = format!("{:?}", server_transport_config());
+        let endpoint = format!("{:?}", client_transport_config());
 
+        assert!(relay.contains("max_concurrent_bidi_streams: 8"), "{relay}");
+        assert!(relay.contains("keep_alive_interval: None"), "{relay}");
         assert!(
-            server.contains("max_concurrent_bidi_streams: 8"),
-            "{server}"
-        );
-        assert!(server.contains("keep_alive_interval: None"), "{server}");
-        assert!(
-            client.contains("max_concurrent_bidi_streams: 0"),
-            "{client}"
+            endpoint.contains("max_concurrent_bidi_streams: 0"),
+            "{endpoint}"
         );
         assert!(
-            client.contains("keep_alive_interval: Some(20s)"),
-            "{client}"
+            endpoint.contains("keep_alive_interval: Some(20s)"),
+            "{endpoint}"
         );
-        for config in [&server, &client] {
+        for config in [&relay, &endpoint] {
             assert!(config.contains("max_concurrent_uni_streams: 8"), "{config}");
             assert!(config.contains("max_idle_timeout: Some(60000)"), "{config}");
         }

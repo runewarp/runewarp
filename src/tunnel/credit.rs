@@ -6,7 +6,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::MAX_IDLE_VISITOR_CREDIT;
 use super::stream::StreamResource;
-use crate::metrics::{ClientVisitorRejectReason, CreditGauges};
+use crate::metrics::{CreditGauges, EndpointVisitorRejectReason};
 
 struct State {
     idle: Vec<OwnedSemaphorePermit>,
@@ -131,7 +131,7 @@ impl VisitorCredits {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(state);
                     self.gauges
-                        .reject_unassigned(ClientVisitorRejectReason::Saturated);
+                        .reject_unassigned(EndpointVisitorRejectReason::Saturated);
                     self.note_budget(false);
                     return None;
                 }

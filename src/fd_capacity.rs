@@ -1,13 +1,13 @@
 //! Startup sizing for Visitor-owned TCP sockets.
 
 #[cfg(any(unix, test))]
-pub(crate) fn client_capacity(configured: usize, nofile: u64, reserve: u64) -> usize {
+pub(crate) fn endpoint_capacity(configured: usize, nofile: u64, reserve: u64) -> usize {
     configured.min(usize::try_from(nofile.saturating_sub(reserve)).unwrap_or(usize::MAX))
 }
 
 /// Pending ClientHellos, pending opens and active proxies each retain a distinct TCP socket.
 #[cfg(any(unix, test))]
-pub(crate) fn server_capacity(configured: [usize; 3], nofile: u64, reserve: u64) -> [usize; 3] {
+pub(crate) fn relay_capacity(configured: [usize; 3], nofile: u64, reserve: u64) -> [usize; 3] {
     let available = u128::from(nofile.saturating_sub(reserve));
     let total = configured.into_iter().map(|v| v as u128).sum::<u128>();
     if total <= available {
@@ -31,7 +31,7 @@ pub(crate) fn server_capacity(configured: [usize; 3], nofile: u64, reserve: u64)
 const FD_RESERVE: u64 = 512;
 
 #[cfg(any(unix, test))]
-fn apply_client(
+fn apply_endpoint(
     configured: usize,
     nofile: Option<u64>,
     reserve: u64,
@@ -40,7 +40,7 @@ fn apply_client(
     let Some(nofile) = nofile else {
         return configured;
     };
-    let effective = client_capacity(configured, nofile, reserve);
+    let effective = endpoint_capacity(configured, nofile, reserve);
     if effective != configured {
         warn(format!(
             "RLIMIT_NOFILE={nofile} reserve={reserve}: max-visitor-streams configured={configured} effective={effective}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart"
@@ -50,7 +50,7 @@ fn apply_client(
 }
 
 #[cfg(any(unix, test))]
-fn apply_server(
+fn apply_relay(
     configured: [usize; 3],
     nofile: Option<u64>,
     reserve: u64,
@@ -59,7 +59,7 @@ fn apply_server(
     let Some(nofile) = nofile else {
         return configured;
     };
-    let effective = server_capacity(configured, nofile, reserve);
+    let effective = relay_capacity(configured, nofile, reserve);
     if effective != configured {
         warn(format!(
             "RLIMIT_NOFILE={nofile} reserve={reserve}: pending-visitors/pending-stream-opens/active-routed-streams configured={configured:?} effective={effective:?}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart"
@@ -82,18 +82,18 @@ fn raise_nofile() -> (Option<u64>, Option<String>) {
     }
 }
 
-pub(crate) fn client(config: &crate::ClientConfig) -> usize {
+pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
     #[cfg(unix)]
     {
-        let addresses = if config.admission == crate::ClientAdmission::Managed {
-            crate::ManagedSessionLimits::default().max_server_addresses
+        let addresses = if config.admission == crate::EndpointAdmission::Managed {
+            crate::ManagedSessionLimits::default().max_relay_addresses
         } else {
-            config.server_addresses.len()
+            config.relay_addresses.len()
         };
         let reserve = FD_RESERVE.saturating_add(addresses as u64);
         let (nofile, problem) = raise_nofile();
         let mut warning = None;
-        let effective = apply_client(config.max_visitor_streams, nofile, reserve, |message| {
+        let effective = apply_endpoint(config.max_visitor_streams, nofile, reserve, |message| {
             warning = Some(message)
         });
         if let Some(message) = warning.or(problem) {
@@ -107,12 +107,12 @@ pub(crate) fn client(config: &crate::ClientConfig) -> usize {
     }
 }
 
-pub(crate) fn server(configured: [usize; 3]) -> [usize; 3] {
+pub(crate) fn relay(configured: [usize; 3]) -> [usize; 3] {
     #[cfg(unix)]
     {
         let (nofile, problem) = raise_nofile();
         let mut warning = None;
-        let effective = apply_server(configured, nofile, FD_RESERVE, |message| {
+        let effective = apply_relay(configured, nofile, FD_RESERVE, |message| {
             warning = Some(message)
         });
         if let Some(message) = warning.or(problem) {
@@ -131,34 +131,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_clamps_even_below_idle_credit_and_reserve() {
-        assert_eq!(client_capacity(16_384, 1_024, 512), 512);
-        assert_eq!(client_capacity(256, 600, 512), 88);
-        assert_eq!(client_capacity(256, 512, 512), 0);
-        assert_eq!(client_capacity(256, 1, 512), 0);
-        assert_eq!(client_capacity(256, u64::MAX, 512), 256);
+    fn endpoint_clamps_even_below_idle_credit_and_reserve() {
+        assert_eq!(endpoint_capacity(16_384, 1_024, 512), 512);
+        assert_eq!(endpoint_capacity(256, 600, 512), 88);
+        assert_eq!(endpoint_capacity(256, 512, 512), 0);
+        assert_eq!(endpoint_capacity(256, 1, 512), 0);
+        assert_eq!(endpoint_capacity(256, u64::MAX, 512), 256);
     }
 
     #[test]
-    fn server_clamps_all_socket_owners_without_overflow_or_raising_limits() {
-        assert_eq!(server_capacity([10, 20, 30], 542, 512), [5, 10, 15]);
-        assert_eq!(server_capacity([4096, 4096, 65536], 512, 512), [0, 0, 0]);
-        assert_eq!(server_capacity([4096, 4096, 65536], 1, 512), [0, 0, 0]);
+    fn relay_clamps_all_socket_owners_without_overflow_or_raising_limits() {
+        assert_eq!(relay_capacity([10, 20, 30], 542, 512), [5, 10, 15]);
+        assert_eq!(relay_capacity([4096, 4096, 65536], 512, 512), [0, 0, 0]);
+        assert_eq!(relay_capacity([4096, 4096, 65536], 1, 512), [0, 0, 0]);
         for nofile in [0, 1, 513, 514, 515, 1024, u64::MAX] {
-            let result = server_capacity([usize::MAX; 3], nofile, 512);
+            let result = relay_capacity([usize::MAX; 3], nofile, 512);
             assert!(
                 result.into_iter().map(|v| v as u128).sum::<u128>()
                     <= u128::from(nofile.saturating_sub(512))
             );
         }
-        assert_eq!(server_capacity([0, 0, 0], u64::MAX, 512), [0, 0, 0]);
-        assert_eq!(server_capacity([10, 20, 30], u64::MAX, 512), [10, 20, 30]);
+        assert_eq!(relay_capacity([0, 0, 0], u64::MAX, 512), [0, 0, 0]);
+        assert_eq!(relay_capacity([10, 20, 30], u64::MAX, 512), [10, 20, 30]);
     }
 
     #[test]
-    fn clamped_startup_warns_once_for_all_server_capacities() {
+    fn clamped_startup_warns_once_for_all_relay_capacities() {
         let mut warnings = Vec::new();
-        let result = apply_server([4096, 4096, 65536], Some(1024), 512, |message| {
+        let result = apply_relay([4096, 4096, 65536], Some(1024), 512, |message| {
             warnings.push(message)
         });
         assert!(result.into_iter().sum::<usize>() <= 512);
@@ -177,29 +177,29 @@ mod tests {
         }
         warnings.clear();
         assert_eq!(
-            apply_client(512, Some(1024), 512, |message| warnings.push(message)),
+            apply_endpoint(512, Some(1024), 512, |message| warnings.push(message)),
             512
         );
         assert!(warnings.is_empty());
         assert_eq!(
-            apply_client(256, Some(600), 512, |message| warnings.push(message)),
+            apply_endpoint(256, Some(600), 512, |message| warnings.push(message)),
             88
         );
         assert_eq!(warnings.len(), 1);
     }
 
     #[test]
-    fn server_fit_counts_pending_opens_as_distinct_socket_owners() {
+    fn relay_fit_counts_pending_opens_as_distinct_socket_owners() {
         assert_eq!(
-            server_capacity([4096, 4096, 65536], 74240, 512),
+            relay_capacity([4096, 4096, 65536], 74240, 512),
             [4096, 4096, 65536]
         );
-        assert_eq!(server_capacity([10, 20, 30], 1000, 512), [10, 20, 30]);
+        assert_eq!(relay_capacity([10, 20, 30], 1000, 512), [10, 20, 30]);
     }
 
     #[test]
-    fn client_fit_keeps_a_smaller_configured_budget() {
-        assert_eq!(client_capacity(256, 10_000, 512), 256);
-        assert_eq!(client_capacity(16_384, 16_896, 512), 16_384);
+    fn endpoint_fit_keeps_a_smaller_configured_budget() {
+        assert_eq!(endpoint_capacity(256, 10_000, 512), 256);
+        assert_eq!(endpoint_capacity(16_384, 16_896, 512), 16_384);
     }
 }

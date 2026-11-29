@@ -21,7 +21,7 @@ use tracing_subscriber::{fmt as tracing_fmt, reload};
 
 use crate::client_hello::ClientHelloError;
 use crate::shutdown::ShutdownMode;
-use crate::{ClientIdentity, LogFormat, LogLevel, ManagedSessionEvent, ManagedSessionRole};
+use crate::{EndpointIdentity, LogFormat, LogLevel, ManagedSessionEvent, ManagedSessionRole};
 
 static LOGGER: OnceLock<InstalledLogger> = OnceLock::new();
 
@@ -45,13 +45,13 @@ pub enum EventLevel {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClientTunnelAttemptKind {
+pub enum EndpointTunnelAttemptKind {
     Initial,
     Retry,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClientTunnelPhase {
+pub enum EndpointTunnelPhase {
     Establishing,
     Reconnecting,
 }
@@ -63,9 +63,9 @@ pub enum InstallOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ServerRouteOutcome {
+pub enum RelayRouteOutcome {
     Forwarded,
-    RejectedServerHostname,
+    RejectedRelayHostname,
     RejectedUnauthorized,
     NoActiveTunnelConnection,
     AcmeChallenge,
@@ -73,7 +73,7 @@ pub enum ServerRouteOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClientRouteOutcome<'a> {
+pub enum EndpointRouteOutcome<'a> {
     Passthrough { backend_address: &'a str },
     Terminated { backend_address: &'a str },
     RejectedNoMatchingService,
@@ -84,8 +84,8 @@ pub enum ClientRouteOutcome<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcmeRole<'a> {
-    Server { server_hostname: &'a str },
-    Client { public_hostname: &'a str },
+    Relay { relay_hostname: &'a str },
+    Endpoint { public_hostname: &'a str },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,7 +110,7 @@ pub enum AcmeEvent<'a> {
         error: &'a str,
     },
     ManagerStopped,
-    NonStandardPublicBind {
+    NonStandardVisitorBind {
         bind_address: SocketAddr,
     },
 }
@@ -153,7 +153,7 @@ impl InstalledLogger {
 /// update only the level.
 pub fn install(level: LogLevel, format: LogFormat) -> Result<InstallOutcome, InstallError> {
     // Without trace export the role and its generation are never used.
-    let role = crate::TraceRole::Server(crate::ServerRuntimeGeneration::generate());
+    let role = crate::TraceRole::Relay(crate::RelayRuntimeGeneration::generate());
     install_with_trace_export(level, format, None, role)
 }
 
@@ -227,7 +227,7 @@ pub async fn shutdown_trace_export() {
 pub fn emit(level: EventLevel, message: &str) {
     let correlated;
     let message = if let Some(context) =
-        crate::server_connection_log::current().filter(|_| message.starts_with("server "))
+        crate::relay_connection_log::current().filter(|_| message.starts_with("server "))
     {
         let separator = if message.contains(':') { " " } else { ": " };
         correlated = format!(
@@ -248,8 +248,8 @@ pub fn emit(level: EventLevel, message: &str) {
 }
 
 /// Stream-open diagnostics exclude peer-provided reason strings and transport internals.
-pub fn server_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) {
-    if let Some(context) = crate::server_connection_log::current() {
+pub fn relay_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) {
+    if let Some(context) = crate::relay_connection_log::current() {
         tracing::debug!(
             reason,
             code,
@@ -262,30 +262,30 @@ pub fn server_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>)
     }
 }
 
-pub fn server_route(public_hostname: &str, outcome: ServerRouteOutcome) {
-    let (level, message) = server_route_event(public_hostname, outcome);
+pub fn relay_route(public_hostname: &str, outcome: RelayRouteOutcome) {
+    let (level, message) = relay_route_event(public_hostname, outcome);
     emit(level, &message);
 }
 
-pub fn server_route_rejected_client_hello(error: &ClientHelloError) {
-    let (level, message) = server_route_rejected_client_hello_event(error);
+pub fn relay_route_rejected_client_hello(error: &ClientHelloError) {
+    let (level, message) = relay_route_rejected_client_hello_event(error);
     emit(level, &message);
 }
 
-pub fn client_route(public_hostname: &str, outcome: ClientRouteOutcome<'_>) {
-    let (level, message) = client_route_event(public_hostname, outcome);
+pub fn endpoint_route(public_hostname: &str, outcome: EndpointRouteOutcome<'_>) {
+    let (level, message) = endpoint_route_event(public_hostname, outcome);
     emit(level, &message);
 }
 
-pub fn server_tunnel_connection_accepted(client_identity: &ClientIdentity) {
+pub fn relay_tunnel_connection_accepted(endpoint_identity: &EndpointIdentity) {
     emit(
         EventLevel::Info,
-        &server_tunnel_connection_accepted_line(client_identity),
+        &relay_tunnel_connection_accepted_line(endpoint_identity),
     );
 }
 
-pub fn server_tunnel_connection_terminated(
-    client_identity: &ClientIdentity,
+pub fn relay_tunnel_connection_terminated(
+    endpoint_identity: &EndpointIdentity,
     error: &ConnectionError,
 ) {
     match error {
@@ -293,20 +293,20 @@ pub fn server_tunnel_connection_terminated(
         | ConnectionError::ConnectionClosed(_)
         | ConnectionError::LocallyClosed => emit(
             EventLevel::Info,
-            &server_tunnel_connection_closed_line(client_identity),
+            &relay_tunnel_connection_closed_line(endpoint_identity),
         ),
-        _ => emit_server_tunnel_connection_dropped(client_identity, &error.to_string()),
+        _ => emit_relay_tunnel_connection_dropped(endpoint_identity, &error.to_string()),
     }
 }
 
-pub fn server_tunnel_connection_failed(error: &str) {
+pub fn relay_tunnel_connection_failed(error: &str) {
     emit(
         EventLevel::Warn,
-        &server_tunnel_connection_failed_line(error),
+        &relay_tunnel_connection_failed_line(error),
     );
 }
 
-pub fn server_admission_saturated(scope: &str, active_work: usize, limit: usize) {
+pub fn relay_admission_saturated(scope: &str, active_work: usize, limit: usize) {
     emit(
         EventLevel::Warn,
         &event_line(
@@ -320,7 +320,7 @@ pub fn server_admission_saturated(scope: &str, active_work: usize, limit: usize)
     );
 }
 
-pub fn server_admission_recovered(scope: &str) {
+pub fn relay_admission_recovered(scope: &str) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -330,7 +330,7 @@ pub fn server_admission_recovered(scope: &str) {
     );
 }
 
-pub fn client_stream_handler_saturated(active_work: usize, limit: usize) {
+pub fn endpoint_stream_handler_saturated(active_work: usize, limit: usize) {
     emit(
         EventLevel::Warn,
         &event_line(
@@ -343,14 +343,14 @@ pub fn client_stream_handler_saturated(active_work: usize, limit: usize) {
     );
 }
 
-pub fn client_stream_handler_recovered() {
+pub fn endpoint_stream_handler_recovered() {
     emit(
         EventLevel::Info,
         &event_line("client stream handlers recovered", []),
     );
 }
 
-pub fn server_public_listener_accept_retry(error: &io::Error, delay: Duration) {
+pub fn relay_visitor_listener_accept_retry(error: &io::Error, delay: Duration) {
     emit(
         EventLevel::Warn,
         &event_line_with_summary(
@@ -361,11 +361,11 @@ pub fn server_public_listener_accept_retry(error: &io::Error, delay: Duration) {
     );
 }
 
-pub fn server_public_listener_accept_recovered() {
+pub fn relay_visitor_listener_accept_recovered() {
     emit(EventLevel::Info, "server public listener accept recovered");
 }
 
-pub(crate) fn client_visitor_capacity(configured: usize, effective: usize) {
+pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     emit(
         EventLevel::Info,
         &format!(
@@ -378,157 +378,160 @@ pub fn warning(role: &str, message: &str) {
     emit(EventLevel::Warn, &warning_line(role, message));
 }
 
-pub fn client_tunnel_connecting(
-    phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+pub fn endpoint_tunnel_connecting(
+    phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
 ) {
     emit(
         EventLevel::Info,
-        &client_tunnel_connecting_line(
+        &endpoint_tunnel_connecting_line(
             phase,
             attempt_kind,
-            configured_server_addr,
-            resolved_server_addr,
+            configured_relay_addr,
+            resolved_relay_addr,
         ),
     );
 }
 
-pub fn client_tunnel_connect_failed(
-    phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+pub fn endpoint_tunnel_connect_failed(
+    phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     next_retry_delay_secs: u64,
     error: &str,
 ) {
     emit_runtime_failure_with_debug_detail(
-        client_tunnel_startup_failure_level(phase, attempt_kind),
-        &client_tunnel_connect_failed_line(
+        endpoint_tunnel_startup_failure_level(phase, attempt_kind),
+        &endpoint_tunnel_connect_failed_line(
             phase,
             attempt_kind,
-            configured_server_addr,
-            resolved_server_addr,
+            configured_relay_addr,
+            resolved_relay_addr,
             next_retry_delay_secs,
             error,
         ),
-        client_tunnel_connect_failed_detail_line(
+        endpoint_tunnel_connect_failed_detail_line(
             phase,
             attempt_kind,
-            configured_server_addr,
-            resolved_server_addr,
+            configured_relay_addr,
+            resolved_relay_addr,
             error,
         ),
         error,
     );
 }
 
-pub fn client_tunnel_resolution_failed(
-    phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_resolution_failed(
+    phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
     next_retry_delay_secs: u64,
     error: &str,
 ) {
     emit_runtime_failure_with_debug_detail(
-        client_tunnel_startup_failure_level(phase, attempt_kind),
-        &client_tunnel_resolution_failed_line(
+        endpoint_tunnel_startup_failure_level(phase, attempt_kind),
+        &endpoint_tunnel_resolution_failed_line(
             phase,
             attempt_kind,
-            configured_server_addr,
+            configured_relay_addr,
             next_retry_delay_secs,
             error,
         ),
-        client_tunnel_resolution_failed_detail_line(
+        endpoint_tunnel_resolution_failed_detail_line(
             phase,
             attempt_kind,
-            configured_server_addr,
+            configured_relay_addr,
             error,
         ),
         error,
     );
 }
 
-pub fn client_tunnel_connected(
-    phase: ClientTunnelPhase,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+pub fn endpoint_tunnel_connected(
+    phase: EndpointTunnelPhase,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
 ) {
     emit(
         EventLevel::Info,
-        &client_tunnel_connected_line(phase, configured_server_addr, resolved_server_addr),
+        &endpoint_tunnel_connected_line(phase, configured_relay_addr, resolved_relay_addr),
     );
 }
 
-pub fn client_ready(configured_server_addr: &str) {
-    emit(EventLevel::Info, &client_ready_line(configured_server_addr));
-}
-
-pub fn client_assignment_convergence(status: crate::ClientAssignmentConvergence) {
+pub fn endpoint_ready(configured_relay_addr: &str) {
     emit(
         EventLevel::Info,
-        &client_assignment_convergence_line(status),
+        &endpoint_ready_line(configured_relay_addr),
     );
 }
 
-pub fn client_tunnel_disconnected(
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
-    next_retry_delay_secs: u64,
-    error: &str,
-) {
-    emit_runtime_failure_with_debug_detail(
-        EventLevel::Warn,
-        &client_tunnel_disconnected_line(
-            configured_server_addr,
-            resolved_server_addr,
-            next_retry_delay_secs,
-            error,
-        ),
-        client_tunnel_disconnected_detail_line(configured_server_addr, resolved_server_addr, error),
-        error,
-    );
-}
-
-pub fn client_tunnel_closed(
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
-    next_retry_delay_secs: u64,
-) {
+pub fn endpoint_assignment_convergence(status: crate::EndpointAssignmentConvergence) {
     emit(
         EventLevel::Info,
-        &client_tunnel_closed_line(
-            configured_server_addr,
-            resolved_server_addr,
-            next_retry_delay_secs,
-        ),
+        &endpoint_assignment_convergence_line(status),
     );
 }
 
-pub fn client_tunnel_retiring(configured_server_addr: &str) {
-    emit(
-        EventLevel::Info,
-        &client_tunnel_retiring_line(configured_server_addr),
-    );
-}
-
-pub fn client_tunnel_unauthorized(
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_disconnected(
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     next_retry_delay_secs: u64,
     error: &str,
 ) {
     emit_runtime_failure_with_debug_detail(
         EventLevel::Warn,
-        &client_tunnel_unauthorized_line(
-            attempt_kind,
-            configured_server_addr,
+        &endpoint_tunnel_disconnected_line(
+            configured_relay_addr,
+            resolved_relay_addr,
+            next_retry_delay_secs,
+            error,
+        ),
+        endpoint_tunnel_disconnected_detail_line(configured_relay_addr, resolved_relay_addr, error),
+        error,
+    );
+}
+
+pub fn endpoint_tunnel_closed(
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
+    next_retry_delay_secs: u64,
+) {
+    emit(
+        EventLevel::Info,
+        &endpoint_tunnel_closed_line(
+            configured_relay_addr,
+            resolved_relay_addr,
             next_retry_delay_secs,
         ),
-        client_tunnel_unauthorized_detail_line(
+    );
+}
+
+pub fn endpoint_tunnel_retiring(configured_relay_addr: &str) {
+    emit(
+        EventLevel::Info,
+        &endpoint_tunnel_retiring_line(configured_relay_addr),
+    );
+}
+
+pub fn endpoint_tunnel_unauthorized(
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    next_retry_delay_secs: u64,
+    error: &str,
+) {
+    emit_runtime_failure_with_debug_detail(
+        EventLevel::Warn,
+        &endpoint_tunnel_unauthorized_line(
             attempt_kind,
-            configured_server_addr,
+            configured_relay_addr,
+            next_retry_delay_secs,
+        ),
+        endpoint_tunnel_unauthorized_detail_line(
+            attempt_kind,
+            configured_relay_addr,
             next_retry_delay_secs,
             error,
         ),
@@ -536,7 +539,7 @@ pub fn client_tunnel_unauthorized(
     );
 }
 
-pub fn client_trust_store_warning(errors: usize) {
+pub fn endpoint_trust_store_warning(errors: usize) {
     emit(
         EventLevel::Warn,
         &format!(
@@ -545,7 +548,7 @@ pub fn client_trust_store_warning(errors: usize) {
     );
 }
 
-pub fn server_runtime_started(generation: crate::tunnel::ServerRuntimeGeneration) {
+pub fn relay_runtime_started(generation: crate::tunnel::RelayRuntimeGeneration) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -555,7 +558,7 @@ pub fn server_runtime_started(generation: crate::tunnel::ServerRuntimeGeneration
     );
 }
 
-pub fn server_public_listener_ready(bind_address: SocketAddr) {
+pub fn relay_visitor_listener_ready(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -565,7 +568,7 @@ pub fn server_public_listener_ready(bind_address: SocketAddr) {
     );
 }
 
-pub fn server_tunnel_listener_ready(bind_address: SocketAddr) {
+pub fn relay_tunnel_listener_ready(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -575,7 +578,7 @@ pub fn server_tunnel_listener_ready(bind_address: SocketAddr) {
     );
 }
 
-pub fn server_readiness_listener_enabled(bind_address: SocketAddr) {
+pub fn relay_readiness_listener_enabled(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -588,7 +591,7 @@ pub fn server_readiness_listener_enabled(bind_address: SocketAddr) {
     );
 }
 
-pub fn server_readiness_gained(bind_address: SocketAddr) {
+pub fn relay_readiness_gained(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -598,7 +601,7 @@ pub fn server_readiness_gained(bind_address: SocketAddr) {
     );
 }
 
-pub fn server_readiness_lost(bind_address: SocketAddr) {
+pub fn relay_readiness_lost(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -640,11 +643,11 @@ pub fn metrics_listener_bind_failed(
 }
 
 /// Control requested a Managed drain; the Server runs its bounded graceful drain and keeps running.
-pub fn server_drain_started() {
+pub fn relay_drain_started() {
     emit(EventLevel::Info, &event_line("server drain started", []));
 }
 
-pub fn server_orderly_shutdown_started(mode: ShutdownMode, effective_graceful_duration: Duration) {
+pub fn relay_orderly_shutdown_started(mode: ShutdownMode, effective_graceful_duration: Duration) {
     emit(
         EventLevel::Info,
         &event_line(
@@ -660,14 +663,14 @@ pub fn server_orderly_shutdown_started(mode: ShutdownMode, effective_graceful_du
     );
 }
 
-pub fn server_orderly_shutdown_escalated() {
+pub fn relay_orderly_shutdown_escalated() {
     emit(
         EventLevel::Warn,
         "server orderly shutdown escalated: mode=fast",
     );
 }
 
-pub fn server_graceful_shutdown_deadline_expired(active_connections: usize) {
+pub fn relay_graceful_shutdown_deadline_expired(active_connections: usize) {
     emit(
         EventLevel::Warn,
         &event_line(
@@ -680,7 +683,7 @@ pub fn server_graceful_shutdown_deadline_expired(active_connections: usize) {
     );
 }
 
-pub fn server_orderly_shutdown_closing_tunnel_connections(
+pub fn relay_orderly_shutdown_closing_tunnel_connections(
     mode: ShutdownMode,
     active_connections: usize,
 ) {
@@ -699,40 +702,40 @@ pub fn server_orderly_shutdown_closing_tunnel_connections(
     );
 }
 
-pub fn client_graceful_shutdown_started() {
+pub fn endpoint_graceful_shutdown_started() {
     emit(
         EventLevel::Info,
         "client instance graceful shutdown started",
     );
 }
 
-pub fn client_graceful_shutdown_closing_tunnel_connection() {
+pub fn endpoint_graceful_shutdown_closing_tunnel_connection() {
     emit(
         EventLevel::Info,
         "client instance graceful shutdown closing tunnel connection",
     );
 }
 
-pub fn client_orderly_shutdown_escalated() {
+pub fn endpoint_orderly_shutdown_escalated() {
     emit(
         EventLevel::Warn,
         "client instance orderly shutdown escalated: mode=fast",
     );
 }
 
-pub fn client_tunnel_withdrawal_confirmed(configured_server_addr: &str) {
+pub fn endpoint_tunnel_withdrawal_confirmed(configured_relay_addr: &str) {
     emit(
         EventLevel::Info,
         &event_line(
             "client tunnel withdrawal confirmed",
-            [("server-address", Cow::Borrowed(configured_server_addr))],
+            [("server-address", Cow::Borrowed(configured_relay_addr))],
         ),
     );
 }
 
 /// Quiescence was not confirmed, so active Visitors may have been terminated.
-pub fn client_tunnel_withdrawal_unconfirmed(
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_withdrawal_unconfirmed(
+    configured_relay_addr: &str,
     reason: crate::tunnel::UnconfirmedDrain,
 ) {
     emit(
@@ -740,15 +743,15 @@ pub fn client_tunnel_withdrawal_unconfirmed(
         &event_line(
             "client tunnel withdrawal unconfirmed",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Owned(reason.to_string())),
             ],
         ),
     );
 }
 
-pub fn client_tunnel_withdrawal_failed(
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_withdrawal_failed(
+    configured_relay_addr: &str,
     failure: crate::tunnel::ProtocolFailure,
 ) {
     emit(
@@ -756,7 +759,7 @@ pub fn client_tunnel_withdrawal_failed(
         &event_line(
             "client tunnel withdrawal failed",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Owned(failure.to_string())),
             ],
         ),
@@ -764,8 +767,8 @@ pub fn client_tunnel_withdrawal_failed(
 }
 
 /// A candidate attempt starts toward the hinted Server runtime generation.
-pub fn client_tunnel_candidate_starting(
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_candidate_starting(
+    configured_relay_addr: &str,
     replacement_generation: &str,
 ) {
     emit(
@@ -773,7 +776,7 @@ pub fn client_tunnel_candidate_starting(
         &event_line(
             "client tunnel candidate starting",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
                 (
                     "replacement-generation",
                     Cow::Borrowed(replacement_generation),
@@ -784,13 +787,13 @@ pub fn client_tunnel_candidate_starting(
 }
 
 /// A candidate reached another Server runtime generation and was closed.
-pub fn client_tunnel_candidate_rejected(configured_server_addr: &str, next_retry_delay_secs: u64) {
+pub fn endpoint_tunnel_candidate_rejected(configured_relay_addr: &str, next_retry_delay_secs: u64) {
     emit(
         EventLevel::Warn,
         &event_line(
             "client tunnel candidate rejected",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Borrowed("wrong-generation")),
             ]
             .into_iter()
@@ -799,13 +802,13 @@ pub fn client_tunnel_candidate_rejected(configured_server_addr: &str, next_retry
     );
 }
 
-pub fn client_tunnel_candidate_failed(
-    configured_server_addr: &str,
+pub fn endpoint_tunnel_candidate_failed(
+    configured_relay_addr: &str,
     next_retry_delay_secs: u64,
     error: &str,
 ) {
     let fields = || {
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs))
     };
@@ -822,37 +825,37 @@ pub fn client_tunnel_candidate_failed(
 }
 
 /// A validated candidate joined the address as a second active connection.
-pub fn client_tunnel_candidate_joined(configured_server_addr: &str, server_generation: &str) {
+pub fn endpoint_tunnel_candidate_joined(configured_relay_addr: &str, relay_generation: &str) {
     emit(
         EventLevel::Info,
         &event_line(
             "client tunnel candidate joined",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
-                ("server-generation", Cow::Borrowed(server_generation)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
+                ("server-generation", Cow::Borrowed(relay_generation)),
             ],
         ),
     );
 }
 
 /// The primary ended and the address's other active connection took over without reconnecting.
-pub fn client_tunnel_handed_over(configured_server_addr: &str) {
+pub fn endpoint_tunnel_handed_over(configured_relay_addr: &str) {
     emit(
         EventLevel::Info,
         &event_line(
             "client tunnel handed over",
-            [("server-address", Cow::Borrowed(configured_server_addr))],
+            [("server-address", Cow::Borrowed(configured_relay_addr))],
         ),
     );
 }
 
-pub fn client_tunnel_candidate_aborted(configured_server_addr: &str, reason: &str) {
+pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &str) {
     emit(
         EventLevel::Info,
         &event_line(
             "client tunnel candidate aborted",
             [
-                ("server-address", Cow::Borrowed(configured_server_addr)),
+                ("server-address", Cow::Borrowed(configured_relay_addr)),
                 ("reason", Cow::Borrowed(reason)),
             ],
         ),
@@ -861,8 +864,8 @@ pub fn client_tunnel_candidate_aborted(configured_server_addr: &str, reason: &st
 
 pub fn managed_session_event(role: ManagedSessionRole, event: &ManagedSessionEvent) {
     let role = match role {
-        ManagedSessionRole::Server => "server",
-        ManagedSessionRole::Client => "client",
+        ManagedSessionRole::Relay => "server",
+        ManagedSessionRole::Endpoint => "client",
     };
     match event {
         ManagedSessionEvent::Snapshot { revision: _ } => emit(
@@ -931,10 +934,10 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-pub fn server_tunnel_connection_unauthorized(client_identity: &ClientIdentity) {
+pub fn relay_tunnel_connection_unauthorized(endpoint_identity: &EndpointIdentity) {
     emit(
         EventLevel::Warn,
-        &server_tunnel_connection_unauthorized_line(client_identity),
+        &relay_tunnel_connection_unauthorized_line(endpoint_identity),
     );
 }
 
@@ -1146,16 +1149,16 @@ where
     line
 }
 
-fn server_route_event(public_hostname: &str, outcome: ServerRouteOutcome) -> (EventLevel, String) {
+fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (EventLevel, String) {
     let (level, line) = match outcome {
-        ServerRouteOutcome::Forwarded => (
+        RelayRouteOutcome::Forwarded => (
             EventLevel::Debug,
             event_line(
                 "server route forwarded",
                 [("public-hostname", Cow::Borrowed(public_hostname))],
             ),
         ),
-        ServerRouteOutcome::RejectedServerHostname => (
+        RelayRouteOutcome::RejectedRelayHostname => (
             EventLevel::Debug,
             event_line(
                 "server route rejected",
@@ -1165,7 +1168,7 @@ fn server_route_event(public_hostname: &str, outcome: ServerRouteOutcome) -> (Ev
                 ],
             ),
         ),
-        ServerRouteOutcome::RejectedUnauthorized => (
+        RelayRouteOutcome::RejectedUnauthorized => (
             EventLevel::Debug,
             event_line(
                 "server route rejected",
@@ -1175,7 +1178,7 @@ fn server_route_event(public_hostname: &str, outcome: ServerRouteOutcome) -> (Ev
                 ],
             ),
         ),
-        ServerRouteOutcome::NoActiveTunnelConnection => (
+        RelayRouteOutcome::NoActiveTunnelConnection => (
             EventLevel::Warn,
             event_line(
                 "server route unavailable",
@@ -1185,14 +1188,14 @@ fn server_route_event(public_hostname: &str, outcome: ServerRouteOutcome) -> (Ev
                 ],
             ),
         ),
-        ServerRouteOutcome::AcmeChallenge => (
+        RelayRouteOutcome::AcmeChallenge => (
             EventLevel::Debug,
             event_line(
                 "server route acme-challenge",
                 [("public-hostname", Cow::Borrowed(public_hostname))],
             ),
         ),
-        ServerRouteOutcome::MissingAcmeTlsConfig => (
+        RelayRouteOutcome::MissingAcmeTlsConfig => (
             EventLevel::Warn,
             event_line(
                 "server route unavailable",
@@ -1206,7 +1209,7 @@ fn server_route_event(public_hostname: &str, outcome: ServerRouteOutcome) -> (Ev
     (level, line)
 }
 
-fn server_route_rejected_client_hello_event(error: &ClientHelloError) -> (EventLevel, String) {
+fn relay_route_rejected_client_hello_event(error: &ClientHelloError) -> (EventLevel, String) {
     let reason = match error {
         ClientHelloError::InvalidTls => "non-tls-client-hello",
         ClientHelloError::MissingSni => "missing-sni-client-hello",
@@ -1222,12 +1225,12 @@ fn server_route_rejected_client_hello_event(error: &ClientHelloError) -> (EventL
     )
 }
 
-fn client_route_event(
+fn endpoint_route_event(
     public_hostname: &str,
-    outcome: ClientRouteOutcome<'_>,
+    outcome: EndpointRouteOutcome<'_>,
 ) -> (EventLevel, String) {
     let (level, line) = match outcome {
-        ClientRouteOutcome::Passthrough { backend_address } => (
+        EndpointRouteOutcome::Passthrough { backend_address } => (
             EventLevel::Debug,
             event_line(
                 "client route passthrough",
@@ -1237,7 +1240,7 @@ fn client_route_event(
                 ],
             ),
         ),
-        ClientRouteOutcome::Terminated { backend_address } => (
+        EndpointRouteOutcome::Terminated { backend_address } => (
             EventLevel::Debug,
             event_line(
                 "client route terminate",
@@ -1247,7 +1250,7 @@ fn client_route_event(
                 ],
             ),
         ),
-        ClientRouteOutcome::RejectedNoMatchingService => (
+        EndpointRouteOutcome::RejectedNoMatchingService => (
             EventLevel::Warn,
             event_line(
                 "client route unavailable",
@@ -1257,7 +1260,7 @@ fn client_route_event(
                 ],
             ),
         ),
-        ClientRouteOutcome::BackendConnectFailed { backend_address } => (
+        EndpointRouteOutcome::BackendConnectFailed { backend_address } => (
             EventLevel::Warn,
             event_line(
                 "client route unavailable",
@@ -1268,7 +1271,7 @@ fn client_route_event(
                 ],
             ),
         ),
-        ClientRouteOutcome::BackendWriteFailed { backend_address } => (
+        EndpointRouteOutcome::BackendWriteFailed { backend_address } => (
             EventLevel::Warn,
             event_line(
                 "client route unavailable",
@@ -1279,7 +1282,7 @@ fn client_route_event(
                 ],
             ),
         ),
-        ClientRouteOutcome::MissingTlsConfig => (
+        EndpointRouteOutcome::MissingTlsConfig => (
             EventLevel::Warn,
             event_line(
                 "client route unavailable",
@@ -1295,12 +1298,12 @@ fn client_route_event(
 
 fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) {
     let (event_name_prefix, hostname_field, hostname_value) = match role {
-        AcmeRole::Server { server_hostname } => (
+        AcmeRole::Relay { relay_hostname } => (
             "server acme",
             "server-hostname",
-            Cow::Borrowed(server_hostname),
+            Cow::Borrowed(relay_hostname),
         ),
-        AcmeRole::Client { public_hostname } => (
+        AcmeRole::Endpoint { public_hostname } => (
             "client acme",
             "public-hostname",
             Cow::Borrowed(public_hostname),
@@ -1391,7 +1394,7 @@ fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) 
                 "automatic certificate management stopped unexpectedly",
             ),
         ),
-        AcmeEvent::NonStandardPublicBind { bind_address } => (
+        AcmeEvent::NonStandardVisitorBind { bind_address } => (
             EventLevel::Warn,
             event_line_with_summary(
                 "server acme challenge reachability",
@@ -1406,74 +1409,77 @@ fn warning_line(role: &str, message: &str) -> String {
     format!("{role} warning: {message}")
 }
 
-fn server_tunnel_connection_accepted_line(client_identity: &ClientIdentity) -> String {
-    format!("server tunnel connection accepted: client-identity={client_identity}")
+fn relay_tunnel_connection_accepted_line(endpoint_identity: &EndpointIdentity) -> String {
+    format!("server tunnel connection accepted: client-identity={endpoint_identity}")
 }
 
-fn server_tunnel_connection_closed_line(client_identity: &ClientIdentity) -> String {
-    format!("server tunnel connection closed: client-identity={client_identity}")
+fn relay_tunnel_connection_closed_line(endpoint_identity: &EndpointIdentity) -> String {
+    format!("server tunnel connection closed: client-identity={endpoint_identity}")
 }
 
-fn server_tunnel_connection_unauthorized_line(client_identity: &ClientIdentity) -> String {
+fn relay_tunnel_connection_unauthorized_line(endpoint_identity: &EndpointIdentity) -> String {
     event_line(
         "server tunnel connection unauthorized",
-        [("client-identity", Cow::Owned(client_identity.to_string()))],
+        [("client-identity", Cow::Owned(endpoint_identity.to_string()))],
     )
 }
 
-fn server_tunnel_connection_failed_line(error: &str) -> String {
+fn relay_tunnel_connection_failed_line(error: &str) -> String {
     format!(
         "server tunnel connection failed: {}",
         summarize_live_connection_error(error)
     )
 }
 
-fn emit_server_tunnel_connection_dropped(client_identity: &ClientIdentity, error: &str) {
+fn emit_relay_tunnel_connection_dropped(endpoint_identity: &EndpointIdentity, error: &str) {
     emit_runtime_failure_with_debug_detail(
         EventLevel::Warn,
-        &server_tunnel_connection_dropped_line(client_identity, error),
-        server_tunnel_connection_dropped_detail_line(client_identity, error),
+        &relay_tunnel_connection_dropped_line(endpoint_identity, error),
+        relay_tunnel_connection_dropped_detail_line(endpoint_identity, error),
         error,
     );
 }
 
-fn server_tunnel_connection_dropped_line(client_identity: &ClientIdentity, error: &str) -> String {
+fn relay_tunnel_connection_dropped_line(
+    endpoint_identity: &EndpointIdentity,
+    error: &str,
+) -> String {
     format!(
-        "server tunnel connection dropped: client-identity={client_identity}: {}",
+        "server tunnel connection dropped: client-identity={endpoint_identity}: {}",
         summarize_live_connection_error(error)
     )
 }
 
-fn server_tunnel_connection_dropped_detail_line(
-    client_identity: &ClientIdentity,
+fn relay_tunnel_connection_dropped_detail_line(
+    endpoint_identity: &EndpointIdentity,
     error: &str,
 ) -> String {
-    format!("server tunnel connection dropped detail: client-identity={client_identity}: {error}")
+    format!("server tunnel connection dropped detail: client-identity={endpoint_identity}: {error}")
 }
 
-fn client_tunnel_connecting_line(
-    phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_connecting_line(
+    phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
 ) -> String {
     let event = match (phase, attempt_kind) {
-        (ClientTunnelPhase::Establishing, ClientTunnelAttemptKind::Initial) => {
+        (EndpointTunnelPhase::Establishing, EndpointTunnelAttemptKind::Initial) => {
             "client tunnel connection connecting"
         }
-        (ClientTunnelPhase::Reconnecting, ClientTunnelAttemptKind::Initial) => {
+        (EndpointTunnelPhase::Reconnecting, EndpointTunnelAttemptKind::Initial) => {
             "client tunnel connection reconnecting"
         }
-        (_, ClientTunnelAttemptKind::Retry) => "client tunnel connection retrying",
+        (_, EndpointTunnelAttemptKind::Retry) => "client tunnel connection retrying",
     };
-    let retry = client_tunnel_retry_field(attempt_kind);
+    let retry = endpoint_tunnel_retry_field(attempt_kind);
     event_line(
         event,
         [
-            ("server-address", Cow::Borrowed(configured_server_addr)),
+            ("server-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
-                Cow::Owned(resolved_server_addr.to_string()),
+                Cow::Owned(resolved_relay_addr.to_string()),
             ),
         ]
         .into_iter()
@@ -1481,109 +1487,109 @@ fn client_tunnel_connecting_line(
     )
 }
 
-fn client_tunnel_connect_failed_line(
-    _phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_connect_failed_line(
+    _phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "client tunnel connection failed",
         [
-            ("server-address", Cow::Borrowed(configured_server_addr)),
+            ("server-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
-                Cow::Owned(resolved_server_addr.to_string()),
+                Cow::Owned(resolved_relay_addr.to_string()),
             ),
         ]
         .into_iter()
-        .chain(client_tunnel_attempt_field(attempt_kind))
+        .chain(endpoint_tunnel_attempt_field(attempt_kind))
         .chain(next_retry_delay_field(next_retry_delay_secs)),
         summarize_error(error),
     )
 }
 
-fn client_tunnel_resolution_failed_line(
-    _phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+fn endpoint_tunnel_resolution_failed_line(
+    _phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "client tunnel resolution failed",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
-            .chain(client_tunnel_attempt_field(attempt_kind))
+            .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
         summarize_error(error),
     )
 }
 
-fn client_tunnel_connected_line(
-    phase: ClientTunnelPhase,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_connected_line(
+    phase: EndpointTunnelPhase,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
 ) -> String {
     let _ = phase;
-    let _ = resolved_server_addr;
+    let _ = resolved_relay_addr;
     event_line(
         "client tunnel connection connected",
-        [("server-address", Cow::Borrowed(configured_server_addr))],
+        [("server-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
-fn client_tunnel_disconnected_line(
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_disconnected_line(
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
-    let _ = resolved_server_addr;
+    let _ = resolved_relay_addr;
     event_line_with_summary(
         "client tunnel connection dropped",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs)),
         summarize_live_connection_error(error),
     )
 }
 
-fn client_tunnel_closed_line(
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_closed_line(
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     next_retry_delay_secs: u64,
 ) -> String {
-    let _ = resolved_server_addr;
+    let _ = resolved_relay_addr;
     event_line(
         "client tunnel connection closed",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
             .chain(next_retry_delay_field(next_retry_delay_secs)),
     )
 }
 
-fn client_tunnel_retiring_line(configured_server_addr: &str) -> String {
+fn endpoint_tunnel_retiring_line(configured_relay_addr: &str) -> String {
     event_line(
         "client tunnel connection retiring",
-        [("server-address", Cow::Borrowed(configured_server_addr))],
+        [("server-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
-fn client_ready_line(configured_server_addr: &str) -> String {
+fn endpoint_ready_line(configured_relay_addr: &str) -> String {
     event_line(
         "client ready",
-        [("server-address", Cow::Borrowed(configured_server_addr))],
+        [("server-address", Cow::Borrowed(configured_relay_addr))],
     )
 }
 
-fn client_assignment_convergence_line(status: crate::ClientAssignmentConvergence) -> String {
+fn endpoint_assignment_convergence_line(status: crate::EndpointAssignmentConvergence) -> String {
     let status = match status {
-        crate::ClientAssignmentConvergence::Unconverged => "unconverged",
-        crate::ClientAssignmentConvergence::PartiallyConverged => "partially-converged",
-        crate::ClientAssignmentConvergence::Converged => "converged",
+        crate::EndpointAssignmentConvergence::Unconverged => "unconverged",
+        crate::EndpointAssignmentConvergence::PartiallyConverged => "partially-converged",
+        crate::EndpointAssignmentConvergence::Converged => "converged",
     };
     event_line(
         "client assignment convergence",
@@ -1591,44 +1597,44 @@ fn client_assignment_convergence_line(status: crate::ClientAssignmentConvergence
     )
 }
 
-fn client_tunnel_disconnected_detail_line(
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_disconnected_detail_line(
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     error: &str,
 ) -> String {
-    let _ = resolved_server_addr;
+    let _ = resolved_relay_addr;
     event_line_with_summary(
         "client tunnel connection dropped detail",
-        [("server-address", Cow::Borrowed(configured_server_addr))],
+        [("server-address", Cow::Borrowed(configured_relay_addr))],
         error,
     )
 }
 
-fn client_tunnel_unauthorized_line(
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+fn endpoint_tunnel_unauthorized_line(
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
     next_retry_delay_secs: u64,
 ) -> String {
     event_line(
         "client tunnel connection unauthorized",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
-            .chain(client_tunnel_attempt_field(attempt_kind))
+            .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
     )
 }
 
-fn client_tunnel_unauthorized_detail_line(
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+fn endpoint_tunnel_unauthorized_detail_line(
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "client tunnel connection unauthorized detail",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
-            .chain(client_tunnel_attempt_field(attempt_kind))
+            .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
         error,
     )
@@ -1646,58 +1652,58 @@ fn emit_runtime_failure_with_debug_detail(
     }
 }
 
-fn client_tunnel_connect_failed_detail_line(
-    _phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
-    resolved_server_addr: SocketAddr,
+fn endpoint_tunnel_connect_failed_detail_line(
+    _phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
+    resolved_relay_addr: SocketAddr,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "client tunnel connection failed detail",
         [
-            ("server-address", Cow::Borrowed(configured_server_addr)),
+            ("server-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
-                Cow::Owned(resolved_server_addr.to_string()),
+                Cow::Owned(resolved_relay_addr.to_string()),
             ),
         ]
         .into_iter()
-        .chain(client_tunnel_attempt_field(attempt_kind)),
+        .chain(endpoint_tunnel_attempt_field(attempt_kind)),
         error,
     )
 }
 
-fn client_tunnel_resolution_failed_detail_line(
-    _phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
-    configured_server_addr: &str,
+fn endpoint_tunnel_resolution_failed_detail_line(
+    _phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
+    configured_relay_addr: &str,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "client tunnel resolution failed detail",
-        [("server-address", Cow::Borrowed(configured_server_addr))]
+        [("server-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
-            .chain(client_tunnel_attempt_field(attempt_kind)),
+            .chain(endpoint_tunnel_attempt_field(attempt_kind)),
         error,
     )
 }
 
-fn client_tunnel_retry_field(
-    attempt_kind: ClientTunnelAttemptKind,
+fn endpoint_tunnel_retry_field(
+    attempt_kind: EndpointTunnelAttemptKind,
 ) -> Option<(&'static str, Cow<'static, str>)> {
     match attempt_kind {
-        ClientTunnelAttemptKind::Initial => None,
-        ClientTunnelAttemptKind::Retry => Some(("retry", Cow::Borrowed("retry"))),
+        EndpointTunnelAttemptKind::Initial => None,
+        EndpointTunnelAttemptKind::Retry => Some(("retry", Cow::Borrowed("retry"))),
     }
 }
 
-fn client_tunnel_startup_failure_level(
-    phase: ClientTunnelPhase,
-    attempt_kind: ClientTunnelAttemptKind,
+fn endpoint_tunnel_startup_failure_level(
+    phase: EndpointTunnelPhase,
+    attempt_kind: EndpointTunnelAttemptKind,
 ) -> EventLevel {
-    if matches!(phase, ClientTunnelPhase::Establishing)
-        && matches!(attempt_kind, ClientTunnelAttemptKind::Initial)
+    if matches!(phase, EndpointTunnelPhase::Establishing)
+        && matches!(attempt_kind, EndpointTunnelAttemptKind::Initial)
     {
         EventLevel::Error
     } else {
@@ -1705,12 +1711,12 @@ fn client_tunnel_startup_failure_level(
     }
 }
 
-fn client_tunnel_attempt_field(
-    attempt_kind: ClientTunnelAttemptKind,
+fn endpoint_tunnel_attempt_field(
+    attempt_kind: EndpointTunnelAttemptKind,
 ) -> Option<(&'static str, Cow<'static, str>)> {
     match attempt_kind {
-        ClientTunnelAttemptKind::Initial => Some(("retry", Cow::Borrowed("initial"))),
-        ClientTunnelAttemptKind::Retry => Some(("retry", Cow::Borrowed("retry"))),
+        EndpointTunnelAttemptKind::Initial => Some(("retry", Cow::Borrowed("initial"))),
+        EndpointTunnelAttemptKind::Retry => Some(("retry", Cow::Borrowed("retry"))),
     }
 }
 
@@ -1808,26 +1814,27 @@ mod tests {
     use tracing_subscriber::fmt::writer::MakeWriter;
 
     use super::{
-        AcmeEvent, AcmeRole, ClientRouteOutcome, ClientTunnelAttemptKind, ClientTunnelPhase,
-        EventLevel, InstallOutcome, LogFormat, ServerRouteOutcome, acme, build_subscriber,
-        client_graceful_shutdown_closing_tunnel_connection, client_graceful_shutdown_started,
-        client_ready, client_route, client_trust_store_warning, client_tunnel_candidate_aborted,
-        client_tunnel_candidate_failed, client_tunnel_candidate_joined,
-        client_tunnel_candidate_rejected, client_tunnel_candidate_starting, client_tunnel_closed,
-        client_tunnel_connect_failed, client_tunnel_connected, client_tunnel_connecting,
-        client_tunnel_disconnected, client_tunnel_handed_over, client_tunnel_resolution_failed,
-        client_tunnel_retiring, client_tunnel_unauthorized, emit,
-        emit_server_tunnel_connection_dropped, install, installed_level, managed_session_event,
-        server_admission_saturated, server_graceful_shutdown_deadline_expired,
-        server_orderly_shutdown_closing_tunnel_connections, server_orderly_shutdown_escalated,
-        server_orderly_shutdown_started, server_public_listener_ready, server_readiness_gained,
-        server_readiness_listener_enabled, server_readiness_lost, server_route,
-        server_route_rejected_client_hello, server_tunnel_connection_accepted,
-        server_tunnel_connection_failed, server_tunnel_connection_terminated,
-        server_tunnel_connection_unauthorized, server_tunnel_listener_ready, warning,
+        AcmeEvent, AcmeRole, EndpointRouteOutcome, EndpointTunnelAttemptKind, EndpointTunnelPhase,
+        EventLevel, InstallOutcome, LogFormat, RelayRouteOutcome, acme, build_subscriber, emit,
+        emit_relay_tunnel_connection_dropped, endpoint_graceful_shutdown_closing_tunnel_connection,
+        endpoint_graceful_shutdown_started, endpoint_ready, endpoint_route,
+        endpoint_trust_store_warning, endpoint_tunnel_candidate_aborted,
+        endpoint_tunnel_candidate_failed, endpoint_tunnel_candidate_joined,
+        endpoint_tunnel_candidate_rejected, endpoint_tunnel_candidate_starting,
+        endpoint_tunnel_closed, endpoint_tunnel_connect_failed, endpoint_tunnel_connected,
+        endpoint_tunnel_connecting, endpoint_tunnel_disconnected, endpoint_tunnel_handed_over,
+        endpoint_tunnel_resolution_failed, endpoint_tunnel_retiring, endpoint_tunnel_unauthorized,
+        install, installed_level, managed_session_event, relay_admission_saturated,
+        relay_graceful_shutdown_deadline_expired,
+        relay_orderly_shutdown_closing_tunnel_connections, relay_orderly_shutdown_escalated,
+        relay_orderly_shutdown_started, relay_readiness_gained, relay_readiness_listener_enabled,
+        relay_readiness_lost, relay_route, relay_route_rejected_client_hello,
+        relay_tunnel_connection_accepted, relay_tunnel_connection_failed,
+        relay_tunnel_connection_terminated, relay_tunnel_connection_unauthorized,
+        relay_tunnel_listener_ready, relay_visitor_listener_ready, warning,
     };
     use crate::{
-        ClientHelloError, ClientIdentity, LogLevel, ManagedSessionEvent, ManagedSessionRole,
+        ClientHelloError, EndpointIdentity, LogLevel, ManagedSessionEvent, ManagedSessionRole,
         ShutdownMode,
     };
 
@@ -1905,8 +1912,8 @@ mod tests {
         let _visitor = visitor.enter();
         tracing::info_span!(target: crate::trace_export::TARGET, parent: &visitor, "route")
             .in_scope(|| {
-                server_route("app.example.test", ServerRouteOutcome::Forwarded);
-                server_admission_saturated("visitor-global", 4_096, 4_096);
+                relay_route("app.example.test", RelayRouteOutcome::Forwarded);
+                relay_admission_saturated("visitor-global", 4_096, 4_096);
             });
         tracing::info_span!("dependency", peer = "kept").in_scope(|| {
             tracing::warn!("dependency event");
@@ -1961,7 +1968,7 @@ mod tests {
         let config = TraceExportConfig::new(&endpoint, None).expect("config");
         let provider = crate::trace_export::otlp_provider(
             &config,
-            TraceRole::Server(crate::ServerRuntimeGeneration::generate()),
+            TraceRole::Relay(crate::RelayRuntimeGeneration::generate()),
             runtime.handle().clone(),
         )
         .expect("provider");
@@ -2200,7 +2207,7 @@ mod tests {
     #[test]
     fn default_text_format_keeps_the_exact_envelope() {
         let output = capture(LogLevel::Info, || {
-            server_admission_saturated("visitor-global", 4_096, 4_096);
+            relay_admission_saturated("visitor-global", 4_096, 4_096);
             emit(EventLevel::Error, "server failed");
         });
         let lines = output.lines().collect::<Vec<_>>();
@@ -2221,10 +2228,10 @@ mod tests {
     fn json_format_writes_text_envelope_fields_as_one_object_per_line() {
         let lines = capture_json(LogLevel::Info, || {
             emit(EventLevel::Debug, "filtered detail");
-            server_admission_saturated("visitor-global", 4_096, 4_096);
-            client_route(
+            relay_admission_saturated("visitor-global", 4_096, 4_096);
+            endpoint_route(
                 "app.example.test",
-                ClientRouteOutcome::RejectedNoMatchingService,
+                EndpointRouteOutcome::RejectedNoMatchingService,
             );
         });
 
@@ -2285,7 +2292,7 @@ mod tests {
     #[test]
     fn admission_saturation_exposes_active_work_and_limit() {
         let output = capture(LogLevel::Info, || {
-            server_admission_saturated("visitor-global", 4_096, 4_096);
+            relay_admission_saturated("visitor-global", 4_096, 4_096);
         });
 
         assert!(output.contains(
@@ -2297,15 +2304,15 @@ mod tests {
     fn info_level_filters_out_debug_routing_events_but_keeps_warn_routes() {
         let output = capture(LogLevel::Info, || {
             emit(EventLevel::Debug, "debug detail");
-            client_route(
+            endpoint_route(
                 "app.example.test",
-                ClientRouteOutcome::Passthrough {
+                EndpointRouteOutcome::Passthrough {
                     backend_address: "127.0.0.1:8443",
                 },
             );
-            client_route(
+            endpoint_route(
                 "api.example.test",
-                ClientRouteOutcome::RejectedNoMatchingService,
+                EndpointRouteOutcome::RejectedNoMatchingService,
             );
             warning("client", "tunnel connection lost");
         });
@@ -2322,18 +2329,18 @@ mod tests {
 
     #[test]
     fn candidate_lifecycle_lines_are_concise() {
-        let generation = crate::tunnel::ServerRuntimeGeneration::generate().to_string();
+        let generation = crate::tunnel::RelayRuntimeGeneration::generate().to_string();
         let output = capture(LogLevel::Info, || {
-            client_tunnel_candidate_starting("a.example.test:443", &generation);
-            client_tunnel_candidate_rejected("a.example.test:443", 2);
-            client_tunnel_candidate_failed(
+            endpoint_tunnel_candidate_starting("a.example.test:443", &generation);
+            endpoint_tunnel_candidate_rejected("a.example.test:443", 2);
+            endpoint_tunnel_candidate_failed(
                 "a.example.test:443",
                 3,
                 "failed to connect: connection refused",
             );
-            client_tunnel_candidate_joined("a.example.test:443", &generation);
-            client_tunnel_candidate_aborted("a.example.test:443", "hint-withdrawn");
-            client_tunnel_handed_over("a.example.test:443");
+            endpoint_tunnel_candidate_joined("a.example.test:443", &generation);
+            endpoint_tunnel_candidate_aborted("a.example.test:443", "hint-withdrawn");
+            endpoint_tunnel_handed_over("a.example.test:443");
         });
 
         for line in [
@@ -2354,41 +2361,41 @@ mod tests {
     }
 
     #[test]
-    fn server_connection_fields_preserve_event_text_levels_and_debug_details() {
-        use crate::server_connection_log::{CONNECTION_LOG, ConnectionLogContext};
+    fn relay_connection_fields_preserve_event_text_levels_and_debug_details() {
+        use crate::relay_connection_log::{CONNECTION_LOG, ConnectionLogContext};
         let generation =
-            crate::tunnel::ServerRuntimeGeneration::parse("01928f3e-7b6a-7c3d-8e4f-0123456789ab")
+            crate::tunnel::RelayRuntimeGeneration::parse("01928f3e-7b6a-7c3d-8e4f-0123456789ab")
                 .expect("canonical UUIDv7 literal");
         let context = ConnectionLogContext {
             generation,
             connection_id: 42,
         };
-        let identity: ClientIdentity =
+        let identity: EndpointIdentity =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .parse()
                 .unwrap();
         let events = || {
             CONNECTION_LOG.sync_scope(context, || {
                 for outcome in [
-                    ServerRouteOutcome::Forwarded,
-                    ServerRouteOutcome::RejectedServerHostname,
-                    ServerRouteOutcome::RejectedUnauthorized,
-                    ServerRouteOutcome::NoActiveTunnelConnection,
-                    ServerRouteOutcome::AcmeChallenge,
-                    ServerRouteOutcome::MissingAcmeTlsConfig,
+                    RelayRouteOutcome::Forwarded,
+                    RelayRouteOutcome::RejectedRelayHostname,
+                    RelayRouteOutcome::RejectedUnauthorized,
+                    RelayRouteOutcome::NoActiveTunnelConnection,
+                    RelayRouteOutcome::AcmeChallenge,
+                    RelayRouteOutcome::MissingAcmeTlsConfig,
                 ] {
-                    server_route("app.example.test", outcome);
+                    relay_route("app.example.test", outcome);
                 }
-                server_route_rejected_client_hello(&ClientHelloError::InvalidTls);
-                server_tunnel_connection_accepted(&identity);
-                server_tunnel_connection_terminated(&identity, &ConnectionError::LocallyClosed);
-                server_tunnel_connection_unauthorized(&identity);
-                server_tunnel_connection_failed("handshake timed out");
-                emit_server_tunnel_connection_dropped(
+                relay_route_rejected_client_hello(&ClientHelloError::InvalidTls);
+                relay_tunnel_connection_accepted(&identity);
+                relay_tunnel_connection_terminated(&identity, &ConnectionError::LocallyClosed);
+                relay_tunnel_connection_unauthorized(&identity);
+                relay_tunnel_connection_failed("handshake timed out");
+                emit_relay_tunnel_connection_dropped(
                     &identity,
                     "aborted by peer: transport error: timed out",
                 );
-                super::server_tunnel_stream_open_failed("session-stream-error", Some(256));
+                super::relay_tunnel_stream_open_failed("session-stream-error", Some(256));
             })
         };
         let fields = format!("server-generation={generation} connection-id=42");
@@ -2438,7 +2445,7 @@ mod tests {
     fn debug_level_keeps_debug_routing_events() {
         let output = capture(LogLevel::Debug, || {
             emit(EventLevel::Debug, "debug detail");
-            server_route("app.example.test", ServerRouteOutcome::Forwarded);
+            relay_route("app.example.test", RelayRouteOutcome::Forwarded);
         });
 
         assert!(output.contains("debug detail"));
@@ -2449,7 +2456,7 @@ mod tests {
     fn managed_session_snapshot_logs_role_without_opaque_revision() {
         let output = capture(LogLevel::Info, || {
             managed_session_event(
-                ManagedSessionRole::Client,
+                ManagedSessionRole::Endpoint,
                 &ManagedSessionEvent::Snapshot {
                     revision: "control-supplied-secret".to_owned(),
                 },
@@ -2464,8 +2471,8 @@ mod tests {
     #[test]
     fn debug_level_emits_client_hello_reject_reasons() {
         let output = capture(LogLevel::Debug, || {
-            server_route_rejected_client_hello(&ClientHelloError::InvalidTls);
-            server_route_rejected_client_hello(&ClientHelloError::MissingSni);
+            relay_route_rejected_client_hello(&ClientHelloError::InvalidTls);
+            relay_route_rejected_client_hello(&ClientHelloError::MissingSni);
         });
 
         assert!(output.contains("DEBUG server route rejected: reason=non-tls-client-hello"));
@@ -2473,21 +2480,21 @@ mod tests {
     }
 
     #[test]
-    fn warn_level_keeps_client_routing_availability_failures() {
+    fn warn_level_keeps_endpoint_routing_availability_failures() {
         let output = capture(LogLevel::Warn, || {
-            client_route(
+            endpoint_route(
                 "app.example.test",
-                ClientRouteOutcome::BackendConnectFailed {
+                EndpointRouteOutcome::BackendConnectFailed {
                     backend_address: "127.0.0.1:8443",
                 },
             );
-            client_route(
+            endpoint_route(
                 "app.example.test",
-                ClientRouteOutcome::BackendWriteFailed {
+                EndpointRouteOutcome::BackendWriteFailed {
                     backend_address: "127.0.0.1:8443",
                 },
             );
-            client_route("app.example.test", ClientRouteOutcome::MissingTlsConfig);
+            endpoint_route("app.example.test", EndpointRouteOutcome::MissingTlsConfig);
         });
 
         assert!(output.contains(
@@ -2504,9 +2511,9 @@ mod tests {
     #[test]
     fn formatter_includes_fixed_width_utc_rfc3339_timestamp_level_and_message() {
         let output = capture(LogLevel::Warn, || {
-            client_route(
+            endpoint_route(
                 "app.example.test",
-                ClientRouteOutcome::RejectedNoMatchingService,
+                EndpointRouteOutcome::RejectedNoMatchingService,
             );
         });
         let line = output
@@ -2576,45 +2583,45 @@ mod tests {
     }
 
     #[test]
-    fn client_tunnel_lifecycle_logs_use_shared_field_style_and_trim_resolved_addresses() {
-        let configured_server_addr = "tunnel.example.test:443";
-        let resolved_server_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+    fn endpoint_tunnel_lifecycle_logs_use_shared_field_style_and_trim_resolved_addresses() {
+        let configured_relay_addr = "tunnel.example.test:443";
+        let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let output = capture(LogLevel::Info, || {
-            client_tunnel_connecting(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connecting(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
+                resolved_relay_addr,
             );
-            client_tunnel_connect_failed(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connect_failed(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "DNS timeout",
             );
-            client_tunnel_connecting(
-                ClientTunnelPhase::Reconnecting,
-                ClientTunnelAttemptKind::Retry,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connecting(
+                EndpointTunnelPhase::Reconnecting,
+                EndpointTunnelAttemptKind::Retry,
+                configured_relay_addr,
+                resolved_relay_addr,
             );
-            client_tunnel_connected(
-                ClientTunnelPhase::Reconnecting,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connected(
+                EndpointTunnelPhase::Reconnecting,
+                configured_relay_addr,
+                resolved_relay_addr,
             );
-            client_tunnel_retiring(configured_server_addr);
-            client_ready(configured_server_addr);
-            client_tunnel_closed(configured_server_addr, resolved_server_addr, 5);
-            client_tunnel_disconnected(
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_retiring(configured_relay_addr);
+            endpoint_ready(configured_relay_addr);
+            endpoint_tunnel_closed(configured_relay_addr, resolved_relay_addr, 5);
+            endpoint_tunnel_disconnected(
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "connection reset by peer",
             );
-            client_trust_store_warning(2);
+            endpoint_trust_store_warning(2);
         });
 
         assert!(output.contains(
@@ -2654,10 +2661,10 @@ mod tests {
     }
 
     #[test]
-    fn server_listener_ready_logs_render_distinct_lines() {
+    fn relay_listener_ready_logs_render_distinct_lines() {
         let output = capture(LogLevel::Info, || {
-            server_public_listener_ready("127.0.0.1:443".parse().unwrap());
-            server_tunnel_listener_ready("127.0.0.1:443".parse().unwrap());
+            relay_visitor_listener_ready("127.0.0.1:443".parse().unwrap());
+            relay_tunnel_listener_ready("127.0.0.1:443".parse().unwrap());
         });
 
         assert!(output.contains("INFO server public listener ready: bind-address=127.0.0.1:443"));
@@ -2667,15 +2674,15 @@ mod tests {
     #[test]
     fn orderly_shutdown_and_readiness_logs_render_explicit_runtime_lines() {
         let output = capture(LogLevel::Info, || {
-            server_readiness_listener_enabled("127.0.0.1:9000".parse().unwrap());
-            server_readiness_gained("127.0.0.1:9000".parse().unwrap());
-            server_orderly_shutdown_started(ShutdownMode::Graceful, Duration::from_secs(60));
-            server_orderly_shutdown_escalated();
-            server_readiness_lost("127.0.0.1:9000".parse().unwrap());
-            server_graceful_shutdown_deadline_expired(2);
-            server_orderly_shutdown_closing_tunnel_connections(ShutdownMode::Fast, 2);
-            client_graceful_shutdown_started();
-            client_graceful_shutdown_closing_tunnel_connection();
+            relay_readiness_listener_enabled("127.0.0.1:9000".parse().unwrap());
+            relay_readiness_gained("127.0.0.1:9000".parse().unwrap());
+            relay_orderly_shutdown_started(ShutdownMode::Graceful, Duration::from_secs(60));
+            relay_orderly_shutdown_escalated();
+            relay_readiness_lost("127.0.0.1:9000".parse().unwrap());
+            relay_graceful_shutdown_deadline_expired(2);
+            relay_orderly_shutdown_closing_tunnel_connections(ShutdownMode::Fast, 2);
+            endpoint_graceful_shutdown_started();
+            endpoint_graceful_shutdown_closing_tunnel_connection();
         });
 
         assert!(output.contains(
@@ -2703,8 +2710,8 @@ mod tests {
     fn acme_lifecycle_logs_use_role_specific_wording_and_levels() {
         let output = capture(LogLevel::Debug, || {
             acme(
-                AcmeRole::Server {
-                    server_hostname: "tunnel.example.test",
+                AcmeRole::Relay {
+                    relay_hostname: "tunnel.example.test",
                 },
                 AcmeEvent::CachedCertificateReady {
                     remaining_validity: "89d",
@@ -2712,7 +2719,7 @@ mod tests {
                 },
             );
             acme(
-                AcmeRole::Client {
+                AcmeRole::Endpoint {
                     public_hostname: "app.example.test",
                 },
                 AcmeEvent::FirstIssuanceStarting {
@@ -2720,7 +2727,7 @@ mod tests {
                 },
             );
             acme(
-                AcmeRole::Client {
+                AcmeRole::Endpoint {
                     public_hostname: "api.example.test",
                 },
                 AcmeEvent::RenewalStarting {
@@ -2728,7 +2735,7 @@ mod tests {
                 },
             );
             acme(
-                AcmeRole::Client {
+                AcmeRole::Endpoint {
                     public_hostname: "app.example.test",
                 },
                 AcmeEvent::RecoverableFailure {
@@ -2736,21 +2743,21 @@ mod tests {
                 },
             );
             acme(
-                AcmeRole::Server {
-                    server_hostname: "tunnel.example.test",
+                AcmeRole::Relay {
+                    relay_hostname: "tunnel.example.test",
                 },
                 AcmeEvent::ManagerStopped,
             );
             acme(
-                AcmeRole::Server {
-                    server_hostname: "tunnel.example.test",
+                AcmeRole::Relay {
+                    relay_hostname: "tunnel.example.test",
                 },
-                AcmeEvent::NonStandardPublicBind {
+                AcmeEvent::NonStandardVisitorBind {
                     bind_address: "127.0.0.1:8443".parse().unwrap(),
                 },
             );
             acme(
-                AcmeRole::Client {
+                AcmeRole::Endpoint {
                     public_hostname: "app.example.test",
                 },
                 AcmeEvent::ChallengeHandled,
@@ -2782,29 +2789,29 @@ mod tests {
     }
 
     #[test]
-    fn client_tunnel_failure_logs_drop_nested_error_detail() {
-        let configured_server_addr = "tunnel.example.test:443";
-        let resolved_server_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+    fn endpoint_tunnel_failure_logs_drop_nested_error_detail() {
+        let configured_relay_addr = "tunnel.example.test:443";
+        let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let output = capture(LogLevel::Info, || {
-            client_tunnel_resolution_failed(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
+            endpoint_tunnel_resolution_failed(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
                 5,
                 "failed to resolve the Server hostname: failed to lookup address information: nodename nor servname provided, or not known",
             );
-            client_tunnel_connect_failed(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connect_failed(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "client QUIC handshake failed: timed out",
             );
-            client_tunnel_resolution_failed(
-                ClientTunnelPhase::Reconnecting,
-                ClientTunnelAttemptKind::Retry,
-                configured_server_addr,
+            endpoint_tunnel_resolution_failed(
+                EndpointTunnelPhase::Reconnecting,
+                EndpointTunnelAttemptKind::Retry,
+                configured_relay_addr,
                 5,
                 "failed to resolve the Server hostname: temporary failure in name resolution",
             );
@@ -2825,22 +2832,22 @@ mod tests {
     }
 
     #[test]
-    fn debug_level_keeps_full_client_tunnel_failure_detail_on_separate_lines() {
-        let configured_server_addr = "tunnel.example.test:443";
-        let resolved_server_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+    fn debug_level_keeps_full_endpoint_tunnel_failure_detail_on_separate_lines() {
+        let configured_relay_addr = "tunnel.example.test:443";
+        let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let output = capture(LogLevel::Debug, || {
-            client_tunnel_resolution_failed(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
+            endpoint_tunnel_resolution_failed(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
                 5,
                 "failed to resolve the Server hostname: failed to lookup address information: nodename nor servname provided, or not known",
             );
-            client_tunnel_connect_failed(
-                ClientTunnelPhase::Establishing,
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_connect_failed(
+                EndpointTunnelPhase::Establishing,
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "client QUIC handshake failed: timed out",
             );
@@ -2862,23 +2869,23 @@ mod tests {
 
     #[test]
     fn live_tunnel_failure_logs_keep_short_causes_and_debug_detail() {
-        let configured_server_addr = "tunnel.example.test:443";
-        let resolved_server_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
-        let client_identity = ClientIdentity::from_str(
+        let configured_relay_addr = "tunnel.example.test:443";
+        let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let endpoint_identity = EndpointIdentity::from_str(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
         let remote_addr: SocketAddr = "203.0.113.11:443".parse().unwrap();
 
         let info_output = capture(LogLevel::Info, || {
-            client_tunnel_disconnected(
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_disconnected(
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "closed by peer: transport error: timed out",
             );
-            emit_server_tunnel_connection_dropped(
-                &client_identity,
+            emit_relay_tunnel_connection_dropped(
+                &endpoint_identity,
                 "aborted by peer: transport error: peer sent malformed frame",
             );
         });
@@ -2887,7 +2894,7 @@ mod tests {
             "WARN client tunnel connection dropped: server-address=tunnel.example.test:443 next-retry-delay=5s: timed out"
         ));
         assert!(info_output.contains(format!(
-            "WARN server tunnel connection dropped: client-identity={client_identity}: peer sent malformed frame"
+            "WARN server tunnel connection dropped: client-identity={endpoint_identity}: peer sent malformed frame"
         ).as_str()));
         assert!(!info_output.contains("closed by peer: transport error: timed out"));
         assert!(
@@ -2895,14 +2902,14 @@ mod tests {
         );
 
         let debug_output = capture(LogLevel::Debug, || {
-            client_tunnel_disconnected(
-                configured_server_addr,
-                resolved_server_addr,
+            endpoint_tunnel_disconnected(
+                configured_relay_addr,
+                resolved_relay_addr,
                 5,
                 "closed by peer: transport error: timed out",
             );
-            emit_server_tunnel_connection_dropped(
-                &client_identity,
+            emit_relay_tunnel_connection_dropped(
+                &endpoint_identity,
                 "aborted by peer: transport error: peer sent malformed frame",
             );
         });
@@ -2911,34 +2918,34 @@ mod tests {
             "DEBUG client tunnel connection dropped detail: server-address=tunnel.example.test:443: closed by peer: transport error: timed out"
         ));
         assert!(debug_output.contains(format!(
-            "DEBUG server tunnel connection dropped detail: client-identity={client_identity}: aborted by peer: transport error: peer sent malformed frame"
+            "DEBUG server tunnel connection dropped detail: client-identity={endpoint_identity}: aborted by peer: transport error: peer sent malformed frame"
         ).as_str()));
         assert!(!debug_output.contains(remote_addr.to_string().as_str()));
     }
 
     #[test]
-    fn server_tunnel_lifecycle_logs_keep_remote_addresses_out_of_info_and_warn_lines() {
-        let client_identity = ClientIdentity::from_str(
+    fn relay_tunnel_lifecycle_logs_keep_remote_addresses_out_of_info_and_warn_lines() {
+        let endpoint_identity = EndpointIdentity::from_str(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
         let first_remote_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let output = capture(LogLevel::Info, || {
-            server_tunnel_connection_accepted(&client_identity);
-            server_tunnel_connection_terminated(&client_identity, &ConnectionError::TimedOut);
-            server_tunnel_connection_failed("handshake timed out");
+            relay_tunnel_connection_accepted(&endpoint_identity);
+            relay_tunnel_connection_terminated(&endpoint_identity, &ConnectionError::TimedOut);
+            relay_tunnel_connection_failed("handshake timed out");
         });
 
         assert!(
             output.contains(
                 format!(
-                    "INFO server tunnel connection accepted: client-identity={client_identity}"
+                    "INFO server tunnel connection accepted: client-identity={endpoint_identity}"
                 )
                 .as_str()
             )
         );
         assert!(output.contains(format!(
-            "WARN server tunnel connection dropped: client-identity={client_identity}: timed out"
+            "WARN server tunnel connection dropped: client-identity={endpoint_identity}: timed out"
         ).as_str()));
         assert!(output.contains("WARN server tunnel connection failed: handshake timed out"));
         assert!(!output.contains(first_remote_addr.to_string().as_str()));
@@ -2946,20 +2953,20 @@ mod tests {
 
     #[test]
     fn unauthorized_tunnel_diagnostics_stay_concise_at_warn_and_keep_debug_detail() {
-        let configured_server_addr = "tunnel.example.test:443";
-        let client_identity = ClientIdentity::from_str(
+        let configured_relay_addr = "tunnel.example.test:443";
+        let endpoint_identity = EndpointIdentity::from_str(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
 
         let info_output = capture(LogLevel::Info, || {
-            client_tunnel_unauthorized(
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
+            endpoint_tunnel_unauthorized(
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
                 1,
                 "client QUIC handshake failed: peer doesn't support any known protocol",
             );
-            server_tunnel_connection_unauthorized(&client_identity);
+            relay_tunnel_connection_unauthorized(&endpoint_identity);
         });
 
         assert!(info_output.contains(
@@ -2968,7 +2975,7 @@ mod tests {
         assert!(
             info_output.contains(
                 format!(
-                    "WARN server tunnel connection unauthorized: client-identity={client_identity}"
+                    "WARN server tunnel connection unauthorized: client-identity={endpoint_identity}"
                 )
                 .as_str()
             )
@@ -2976,9 +2983,9 @@ mod tests {
         assert!(!info_output.contains("peer doesn't support any known protocol"));
 
         let debug_output = capture(LogLevel::Debug, || {
-            client_tunnel_unauthorized(
-                ClientTunnelAttemptKind::Initial,
-                configured_server_addr,
+            endpoint_tunnel_unauthorized(
+                EndpointTunnelAttemptKind::Initial,
+                configured_relay_addr,
                 1,
                 "client QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure",
             );

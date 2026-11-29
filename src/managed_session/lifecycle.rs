@@ -177,8 +177,8 @@ impl<I> ConnectionLifecycle<I> {
                 "managed.apply",
                 runewarp.outcome = tracing::field::Empty,
                 runewarp.role = match self.role {
-                    ManagedSessionRole::Server => "server",
-                    ManagedSessionRole::Client => "client",
+                    ManagedSessionRole::Relay => "server",
+                    ManagedSessionRole::Endpoint => "client",
                 },
                 runewarp.revision = tracing::field::display(&revision),
             ));

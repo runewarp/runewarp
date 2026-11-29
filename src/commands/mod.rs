@@ -8,8 +8,8 @@ use crate::error_handling::{RunError, classify_runtime_error};
 use runewarp::ShutdownMode;
 
 mod certs;
-mod client;
-mod server;
+mod endpoint;
+mod relay;
 
 pub(crate) async fn run(args: impl Iterator<Item = String>) -> Result<(), RunError> {
     let argv = std::iter::once(env!("CARGO_PKG_NAME").to_owned())
@@ -26,11 +26,11 @@ pub(crate) async fn run(args: impl Iterator<Item = String>) -> Result<(), RunErr
 
     let cli = cli::Cli::try_parse_from(argv).map_err(RunError::Cli)?;
     match cli.command {
-        Some(cli::TopLevelCommand::Server(command)) => {
-            server::run(command).await.map_err(classify_runtime_error)
+        Some(cli::TopLevelCommand::Relay(command)) => {
+            relay::run(command).await.map_err(classify_runtime_error)
         }
-        Some(cli::TopLevelCommand::Client(command)) => {
-            client::run(command).await.map_err(classify_runtime_error)
+        Some(cli::TopLevelCommand::Endpoint(command)) => {
+            endpoint::run(command).await.map_err(classify_runtime_error)
         }
         None => Ok(()),
     }

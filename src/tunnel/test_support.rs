@@ -1,42 +1,40 @@
 //! Shared H3 peers for runtime tests. Every fixture uses the production gate and WebTransport Visitor carrier.
 
 use super::{
-    ClientTunnel, ClientTunnelStream, ServerRuntimeGeneration, ServerTunnel, TunnelReadHalf,
+    EndpointTunnel, EndpointTunnelStream, RelayRuntimeGeneration, RelayTunnel, TunnelReadHalf,
     TunnelWriteHalf,
 };
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 
-pub(crate) type ServerRead = TunnelReadHalf<super::stream::VisitorRecv>;
-pub(crate) type ServerWrite = TunnelWriteHalf<super::stream::VisitorSend>;
-pub(crate) type ClientRead = ServerRead;
-pub(crate) type ClientWrite = ServerWrite;
+pub(crate) type RelayRead = TunnelReadHalf<super::stream::VisitorRecv>;
+pub(crate) type RelayWrite = TunnelWriteHalf<super::stream::VisitorSend>;
+pub(crate) type EndpointRead = RelayRead;
+pub(crate) type EndpointWrite = RelayWrite;
 
-pub(crate) fn test_server_h3_config(
+pub(crate) fn test_relay_h3_config(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
-    identities: &[crate::ClientIdentity],
+    identities: &[crate::EndpointIdentity],
 ) -> Result<quinn::ServerConfig, crate::QuicConfigError> {
-    super::make_server_tunnel_h3_config(
+    super::make_relay_tunnel_h3_config(
         chain,
         key,
-        Arc::new(crate::quic::StaticClientIdentityAdmission::from_identities(
-            identities,
-        )),
+        Arc::new(crate::quic::StaticEndpointIdentityAdmission::from_identities(identities)),
     )
 }
 
 #[derive(Clone)]
-pub(crate) struct ClientPeer {
-    client: Arc<Mutex<ClientTunnel>>,
+pub(crate) struct EndpointPeer {
+    endpoint: Arc<Mutex<EndpointTunnel>>,
     // Hold a Server peer for tests that return only the Client peer from their setup.
-    _server: Arc<ServerTunnel>,
+    _relay: Arc<RelayTunnel>,
 }
 
-impl ClientPeer {
-    pub(crate) async fn accept_stream(&self) -> io::Result<(ClientWrite, ClientRead)> {
+impl EndpointPeer {
+    pub(crate) async fn accept_stream(&self) -> io::Result<(EndpointWrite, EndpointRead)> {
         let stream = self
-            .client
+            .endpoint
             .lock()
             .await
             .accept_tunnel_stream()
@@ -49,7 +47,7 @@ impl ClientPeer {
     /// Send one bodyless placement withdrawal without waiting for its delayed `204`. Hold the
     /// returned request stream to keep waiting for that response.
     pub(crate) async fn send_withdrawal(&self) -> io::Result<impl Sized + use<>> {
-        let mut sender = self.client.lock().await.send_request_for_test();
+        let mut sender = self.endpoint.lock().await.send_request_for_test();
         let request = http::Request::put(format!(
             "https://tunnel.example.test{}",
             super::TUNNEL_WITHDRAWAL_PATH
@@ -66,40 +64,36 @@ impl ClientPeer {
 }
 
 pub(crate) async fn establish_peers(
-    server: quinn::Connection,
-    client: quinn::Connection,
+    relay: quinn::Connection,
+    endpoint: quinn::Connection,
     permits: usize,
-) -> io::Result<(Arc<ServerTunnel>, ClientPeer)> {
-    let hostname = crate::ServerHostname::try_from("tunnel.example.test").expect("test hostname");
-    let (server, client) = tokio::time::timeout(Duration::from_secs(2), async {
+) -> io::Result<(Arc<RelayTunnel>, EndpointPeer)> {
+    let hostname = crate::RelayHostname::try_from("tunnel.example.test").expect("test hostname");
+    let (relay, endpoint) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
-            ServerTunnel::establish(
-                server,
-                hostname.clone(),
-                ServerRuntimeGeneration::generate()
-            ),
-            ClientTunnel::establish(client, &hostname, Arc::new(Semaphore::new(permits))),
+            RelayTunnel::establish(relay, hostname.clone(), RelayRuntimeGeneration::generate()),
+            EndpointTunnel::establish(endpoint, &hostname, Arc::new(Semaphore::new(permits))),
         )
     })
     .await
     .map_err(|_| io::Error::other("H3 peers timed out"))?;
-    let server = Arc::new(server.map_err(io::Error::other)?);
-    let client = client.map_err(io::Error::other)?;
+    let relay = Arc::new(relay.map_err(io::Error::other)?);
+    let endpoint = endpoint.map_err(io::Error::other)?;
     Ok((
-        server.clone(),
-        ClientPeer {
-            client: Arc::new(Mutex::new(client)),
-            _server: server,
+        relay.clone(),
+        EndpointPeer {
+            endpoint: Arc::new(Mutex::new(endpoint)),
+            _relay: relay,
         },
     ))
 }
 
-pub(crate) trait ServerStreams {
-    async fn open_stream(&self) -> io::Result<(ServerWrite, ServerRead)>;
+pub(crate) trait RelayStreams {
+    async fn open_stream(&self) -> io::Result<(RelayWrite, RelayRead)>;
 }
 
-impl ServerStreams for Arc<ServerTunnel> {
-    async fn open_stream(&self) -> io::Result<(ServerWrite, ServerRead)> {
+impl RelayStreams for Arc<RelayTunnel> {
+    async fn open_stream(&self) -> io::Result<(RelayWrite, RelayRead)> {
         let (recv, send) = self
             .open_tunnel_stream(Duration::from_secs(1))
             .await
@@ -109,8 +103,8 @@ impl ServerStreams for Arc<ServerTunnel> {
     }
 }
 
-pub(crate) fn client_stream(send: ClientWrite, recv: ClientRead) -> ClientTunnelStream {
-    ClientTunnelStream::from_split(recv, send)
+pub(crate) fn endpoint_stream(send: EndpointWrite, recv: EndpointRead) -> EndpointTunnelStream {
+    EndpointTunnelStream::from_split(recv, send)
 }
 
 pub(crate) async fn read_to_end<R: tokio::io::AsyncRead + Unpin>(

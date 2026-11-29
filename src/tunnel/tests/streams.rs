@@ -9,87 +9,84 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
-use super::{Fixture, STEP, establish_pair, fast_timing, server_hostname};
-use crate::tunnel::events::ServerRuntimeGeneration;
-use crate::tunnel::{ClientTunnel, OpenTunnelStreamError, ServerTunnel};
+use super::{Fixture, STEP, establish_pair, fast_timing, relay_hostname};
+use crate::tunnel::events::RelayRuntimeGeneration;
+use crate::tunnel::{EndpointTunnel, OpenTunnelStreamError, RelayTunnel};
 
 fn budget(permits: usize) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(permits))
 }
 
-async fn stream_pair(permits: usize) -> (Fixture, ServerTunnel, ClientTunnel) {
+async fn stream_pair(permits: usize) -> (Fixture, RelayTunnel, EndpointTunnel) {
     let fixture = Fixture::new().expect("fixture");
-    let (server, client) = establish_pair(
+    let (relay, endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         budget(permits),
     )
     .await;
-    (fixture, server, client)
+    (fixture, relay, endpoint)
 }
 
 #[tokio::test]
-async fn assignment_delivers_initial_bytes_without_a_client_round_trip_and_half_closes() {
-    let (_fixture, server, mut client) = stream_pair(4).await;
+async fn assignment_delivers_initial_bytes_without_an_endpoint_round_trip_and_half_closes() {
+    let (_fixture, relay, mut endpoint) = stream_pair(4).await;
 
-    let mut server_stream = server
+    let mut relay_stream = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("a stream is assigned");
-    server_stream
+    relay_stream
         .write_all(b"framing+client-hello")
         .await
         .expect("initial bytes sent");
-    server_stream.flush().await.expect("initial bytes flushed");
-    let mut client_stream = timeout(STEP, client.accept_tunnel_stream())
+    relay_stream.flush().await.expect("initial bytes flushed");
+    let mut endpoint_stream = timeout(STEP, endpoint.accept_tunnel_stream())
         .await
         .expect("assignment arrives")
         .expect("connection open");
 
     let mut initial = [0_u8; 20];
-    client_stream
+    endpoint_stream
         .read_exact(&mut initial)
         .await
         .expect("initial bytes arrive");
     assert_eq!(&initial, b"framing+client-hello");
 
-    client_stream
+    endpoint_stream
         .write_all(b"server-hello")
         .await
         .expect("Client bytes sent");
-    client_stream.shutdown().await.expect("Client FIN");
-    let mut from_client = Vec::new();
-    server_stream
-        .read_to_end(&mut from_client)
+    endpoint_stream.shutdown().await.expect("Client FIN");
+    let mut from_endpoint = Vec::new();
+    relay_stream
+        .read_to_end(&mut from_endpoint)
         .await
         .expect("Server reads to Client FIN");
-    assert_eq!(from_client, b"server-hello");
+    assert_eq!(from_endpoint, b"server-hello");
 
     // The Server direction stays open after the Client's FIN.
-    server_stream
+    relay_stream
         .write_all(b"late")
         .await
         .expect("Server bytes after half-close");
-    server_stream.shutdown().await.expect("Server FIN");
-    let mut from_server = Vec::new();
-    client_stream
-        .read_to_end(&mut from_server)
+    relay_stream.shutdown().await.expect("Server FIN");
+    let mut from_relay = Vec::new();
+    endpoint_stream
+        .read_to_end(&mut from_relay)
         .await
         .expect("Client reads to Server FIN");
-    assert_eq!(from_server, b"late");
+    assert_eq!(from_relay, b"late");
 }
 
 #[tokio::test]
-async fn the_client_budget_bounds_streams_and_released_streams_are_replenished() {
-    let (_fixture, server, mut client) = stream_pair(2).await;
+async fn the_endpoint_budget_bounds_streams_and_released_streams_are_replenished() {
+    let (_fixture, relay, mut endpoint) = stream_pair(2).await;
 
-    let first = server.open_tunnel_stream(STEP).await.expect("first stream");
-    let _second = server
-        .open_tunnel_stream(STEP)
-        .await
-        .expect("second stream");
+    let first = relay.open_tunnel_stream(STEP).await.expect("first stream");
+    let _second = relay.open_tunnel_stream(STEP).await.expect("second stream");
     assert_eq!(
-        server
+        relay
             .open_tunnel_stream(Duration::from_millis(200))
             .await
             .err(),
@@ -97,10 +94,10 @@ async fn the_client_budget_bounds_streams_and_released_streams_are_replenished()
     );
 
     // Releasing one Tunnel stream on both sides returns its permit to the budget.
-    let client_first = client.accept_tunnel_stream().await.expect("first stream");
-    drop((first, client_first));
+    let endpoint_first = endpoint.accept_tunnel_stream().await.expect("first stream");
+    drop((first, endpoint_first));
 
-    server
+    relay
         .open_tunnel_stream(STEP)
         .await
         .expect("a replenished stream is assigned");
@@ -108,17 +105,17 @@ async fn the_client_budget_bounds_streams_and_released_streams_are_replenished()
 
 #[tokio::test]
 async fn dropping_a_half_without_shutdown_resets_only_that_stream() {
-    let (_fixture, server, mut client) = stream_pair(4).await;
+    let (_fixture, relay, mut endpoint) = stream_pair(4).await;
 
-    let server_stream = server.open_tunnel_stream(STEP).await.expect("first stream");
-    let mut client_stream = client.accept_tunnel_stream().await.expect("first stream");
-    let (_server_read, mut server_write) = server_stream.into_split();
-    server_write.write_all(b"partial").await.expect("sent");
-    server_write.flush().await.expect("flushed");
-    drop(server_write);
+    let relay_stream = relay.open_tunnel_stream(STEP).await.expect("first stream");
+    let mut endpoint_stream = endpoint.accept_tunnel_stream().await.expect("first stream");
+    let (_relay_read, mut relay_write) = relay_stream.into_split();
+    relay_write.write_all(b"partial").await.expect("sent");
+    relay_write.flush().await.expect("flushed");
+    drop(relay_write);
 
     let mut received = Vec::new();
-    let result = timeout(STEP, client_stream.read_to_end(&mut received))
+    let result = timeout(STEP, endpoint_stream.read_to_end(&mut received))
         .await
         .expect("the Client observes the end");
     assert!(
@@ -127,49 +124,49 @@ async fn dropping_a_half_without_shutdown_resets_only_that_stream() {
     );
 
     // Other streams and the connection are unaffected.
-    let mut other = server.open_tunnel_stream(STEP).await.expect("next stream");
+    let mut other = relay.open_tunnel_stream(STEP).await.expect("next stream");
     other.write_all(b"ok").await.expect("sent");
     other.flush().await.expect("flushed");
-    let mut other_client = client.accept_tunnel_stream().await.expect("next stream");
+    let mut other_endpoint = endpoint.accept_tunnel_stream().await.expect("next stream");
     let mut ok = [0_u8; 2];
-    other_client.read_exact(&mut ok).await.expect("received");
+    other_endpoint.read_exact(&mut ok).await.expect("received");
     assert_eq!(&ok, b"ok");
 }
 
 #[tokio::test]
 async fn large_transfers_survive_a_slow_reader_in_both_directions() {
     const SIZE: usize = 8 * 1024 * 1024;
-    let (_fixture, server, mut client) = stream_pair(4).await;
+    let (_fixture, relay, mut endpoint) = stream_pair(4).await;
     let payload: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
     let expected = Sha256::digest(&payload);
 
-    let server_stream = server.open_tunnel_stream(STEP).await.expect("stream");
-    let client_stream = client.accept_tunnel_stream().await.expect("stream");
-    let (mut server_read, mut server_write) = server_stream.into_split();
-    let (mut client_read, mut client_write) = client_stream.into_split();
+    let relay_stream = relay.open_tunnel_stream(STEP).await.expect("stream");
+    let endpoint_stream = endpoint.accept_tunnel_stream().await.expect("stream");
+    let (mut relay_read, mut relay_write) = relay_stream.into_split();
+    let (mut endpoint_read, mut endpoint_write) = endpoint_stream.into_split();
 
-    let to_client = payload.clone();
-    let server_sends = tokio::spawn(async move {
-        server_write
-            .write_all(&to_client)
+    let to_endpoint = payload.clone();
+    let relay_sends = tokio::spawn(async move {
+        relay_write
+            .write_all(&to_endpoint)
             .await
             .expect("Server sends");
-        server_write.shutdown().await.expect("Server FIN");
+        relay_write.shutdown().await.expect("Server FIN");
     });
-    let to_server = payload.clone();
-    let client_sends = tokio::spawn(async move {
-        client_write
-            .write_all(&to_server)
+    let to_relay = payload.clone();
+    let endpoint_sends = tokio::spawn(async move {
+        endpoint_write
+            .write_all(&to_relay)
             .await
             .expect("Client sends");
-        client_write.shutdown().await.expect("Client FIN");
+        endpoint_write.shutdown().await.expect("Client FIN");
     });
     // The Client reads slowly, in small pieces.
-    let client_reads = tokio::spawn(async move {
+    let endpoint_reads = tokio::spawn(async move {
         let mut received = Vec::with_capacity(SIZE);
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let read = client_read.read(&mut buffer).await.expect("Client reads");
+            let read = endpoint_read.read(&mut buffer).await.expect("Client reads");
             if read == 0 {
                 return received;
             }
@@ -179,44 +176,44 @@ async fn large_transfers_survive_a_slow_reader_in_both_directions() {
             }
         }
     });
-    let mut server_received = Vec::with_capacity(SIZE);
+    let mut relay_received = Vec::with_capacity(SIZE);
     timeout(
         Duration::from_secs(30),
-        server_read.read_to_end(&mut server_received),
+        relay_read.read_to_end(&mut relay_received),
     )
     .await
     .expect("Server receives everything")
     .expect("Server reads");
 
-    let client_received = timeout(Duration::from_secs(30), client_reads)
+    let endpoint_received = timeout(Duration::from_secs(30), endpoint_reads)
         .await
         .expect("Client receives everything")
         .expect("Client reader task");
-    timeout(STEP, server_sends)
+    timeout(STEP, relay_sends)
         .await
         .expect("Server send finishes")
         .expect("Server send task");
-    timeout(STEP, client_sends)
+    timeout(STEP, endpoint_sends)
         .await
         .expect("Client send finishes")
         .expect("Client send task");
-    assert_eq!(Sha256::digest(&client_received), expected);
-    assert_eq!(Sha256::digest(&server_received), expected);
+    assert_eq!(Sha256::digest(&endpoint_received), expected);
+    assert_eq!(Sha256::digest(&relay_received), expected);
 }
 
 #[tokio::test]
 async fn shutdown_seals_placement_and_lets_open_tunnel_streams_finish() {
-    let (_fixture, server, mut client) = stream_pair(8).await;
-    let server = Arc::new(server);
-    let mut server_stream = server.open_tunnel_stream(STEP).await.expect("stream");
-    let mut client_stream = client.accept_tunnel_stream().await.expect("stream");
+    let (_fixture, relay, mut endpoint) = stream_pair(8).await;
+    let relay = Arc::new(relay);
+    let mut relay_stream = relay.open_tunnel_stream(STEP).await.expect("stream");
+    let mut endpoint_stream = endpoint.accept_tunnel_stream().await.expect("stream");
 
     let shutdown = tokio::spawn({
-        let server = server.clone();
-        async move { server.shutdown(STEP).await }
+        let relay = relay.clone();
+        async move { relay.shutdown(STEP).await }
     });
     timeout(STEP, async {
-        while server.open_tunnel_stream(STEP).await.err() != Some(OpenTunnelStreamError::Closed) {
+        while relay.open_tunnel_stream(STEP).await.err() != Some(OpenTunnelStreamError::Closed) {
             tokio::task::yield_now().await;
         }
     })
@@ -224,21 +221,21 @@ async fn shutdown_seals_placement_and_lets_open_tunnel_streams_finish() {
     .expect("GOAWAY seals new Visitor opens");
 
     // The already-placed Visitor still completes in both directions.
-    client_stream.write_all(b"still").await.expect("sent");
-    client_stream.shutdown().await.expect("Client FIN");
+    endpoint_stream.write_all(b"still").await.expect("sent");
+    endpoint_stream.shutdown().await.expect("Client FIN");
     let mut received = Vec::new();
-    server_stream
+    relay_stream
         .read_to_end(&mut received)
         .await
         .expect("Server reads");
     assert_eq!(received, b"still");
-    server_stream.shutdown().await.expect("Server FIN");
+    relay_stream.shutdown().await.expect("Server FIN");
     let mut tail = Vec::new();
-    client_stream
+    endpoint_stream
         .read_to_end(&mut tail)
         .await
         .expect("Client reads");
-    drop((server_stream, client_stream));
+    drop((relay_stream, endpoint_stream));
 
     timeout(STEP, shutdown)
         .await
@@ -247,10 +244,10 @@ async fn shutdown_seals_placement_and_lets_open_tunnel_streams_finish() {
 }
 
 #[tokio::test]
-async fn graceful_shutdown_waits_for_the_client_to_consume_the_final_tail() {
-    let (_fixture, server, mut client) = stream_pair(1).await;
-    let mut remote = server.open_tunnel_stream(STEP).await.expect("Visitor");
-    let mut local = client.accept_tunnel_stream().await.expect("handoff");
+async fn graceful_shutdown_waits_for_the_endpoint_to_consume_the_final_tail() {
+    let (_fixture, relay, mut endpoint) = stream_pair(1).await;
+    let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
+    let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
     local.shutdown().await.expect("Client half-close");
     remote
         .read_to_end(&mut Vec::new())
@@ -259,7 +256,7 @@ async fn graceful_shutdown_waits_for_the_client_to_consume_the_final_tail() {
     remote.write_all(b"tail").await.expect("final bytes");
     remote.shutdown().await.expect("Server FIN enqueued");
     drop(remote);
-    let shutdown = server.shutdown(STEP);
+    let shutdown = relay.shutdown(STEP);
     tokio::pin!(shutdown);
     assert!(
         timeout(Duration::from_millis(20), &mut shutdown)
@@ -281,15 +278,15 @@ async fn graceful_shutdown_waits_for_the_client_to_consume_the_final_tail() {
 
 #[tokio::test]
 async fn graceful_shutdown_retains_visitors_queued_for_application_acceptance() {
-    let (_fixture, server, mut client) = stream_pair(8).await;
+    let (_fixture, relay, mut endpoint) = stream_pair(8).await;
     for index in 0..8 {
-        let mut remote = server.open_tunnel_stream(STEP).await.expect("Visitor");
+        let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
         remote.write_all(&[index]).await.expect("tail");
         remote.shutdown().await.expect("Server FIN");
     }
     // The intake task has reserved every handler, but the application has accepted none.
-    wait_for_credit(&client, 8, 0).await;
-    let shutdown = server.shutdown(STEP);
+    wait_for_credit(&endpoint, 8, 0).await;
+    let shutdown = relay.shutdown(STEP);
     tokio::pin!(shutdown);
     assert!(
         timeout(Duration::from_millis(20), &mut shutdown)
@@ -298,7 +295,10 @@ async fn graceful_shutdown_retains_visitors_queued_for_application_acceptance() 
     );
     let mut received = Vec::new();
     for _ in 0..8 {
-        let mut stream = client.accept_tunnel_stream().await.expect("queued Visitor");
+        let mut stream = endpoint
+            .accept_tunnel_stream()
+            .await
+            .expect("queued Visitor");
         let mut tail = Vec::new();
         stream.read_to_end(&mut tail).await.expect("tail and FIN");
         assert_eq!(tail.len(), 1);
@@ -312,7 +312,7 @@ async fn graceful_shutdown_retains_visitors_queued_for_application_acceptance() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its_tail() {
+async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_its_tail() {
     use crate::tunnel::MAX_IDLE_VISITOR_CREDIT;
 
     timeout(Duration::from_secs(15), async {
@@ -326,16 +326,16 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
             let permits = budget(total);
             let refill =
                 race_refill.then(|| permits.clone().try_acquire_owned().expect("held refill"));
-            let (server, mut client) = establish_pair(
+            let (relay, mut endpoint) = establish_pair(
                 &fixture,
-                ServerRuntimeGeneration::generate(),
+                RelayRuntimeGeneration::generate(),
                 permits.clone(),
             )
             .await;
-            wait_for_credit(&client, 0, MAX_IDLE_VISITOR_CREDIT).await;
-            let mut remote = server.open_tunnel_stream(STEP).await.expect("Visitor");
-            let mut local = client.accept_tunnel_stream().await.expect("handoff");
-            wait_for_credit(&client, 1, total - 1 - usize::from(race_refill)).await;
+            wait_for_credit(&endpoint, 0, MAX_IDLE_VISITOR_CREDIT).await;
+            let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
+            let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
+            wait_for_credit(&endpoint, 1, total - 1 - usize::from(race_refill)).await;
             assert_eq!(permits.available_permits(), 0);
             local.shutdown().await.expect("Client FIN");
             remote
@@ -346,28 +346,28 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
             remote.shutdown().await.expect("Server FIN enqueued");
             drop(remote);
 
-            let server = Arc::new(server);
+            let relay = Arc::new(relay);
             let shutdown = tokio::spawn({
-                let server = server.clone();
-                async move { server.shutdown(STEP).await }
+                let relay = relay.clone();
+                async move { relay.shutdown(STEP).await }
             });
             // Make the pending refill ready while shutdown and the DRAIN exchange run on other threads.
             drop(refill);
             // A retained Client lease keeps the session alive while DRAIN releases only idle credit.
-            wait_for_credit(&client, 1, 0).await;
+            wait_for_credit(&endpoint, 1, 0).await;
             // This exact count also detects an uncancelled refill reserving a released permit.
             assert_eq!(permits.available_permits(), total - 1);
             assert!(!shutdown.is_finished());
-            assert!(client.closed().now_or_never().is_none());
+            assert!(endpoint.closed().now_or_never().is_none());
 
-            let (sibling_server, mut sibling_client) = establish_pair(
+            let (sibling_relay, mut sibling_endpoint) = establish_pair(
                 &fixture,
-                ServerRuntimeGeneration::generate(),
+                RelayRuntimeGeneration::generate(),
                 permits.clone(),
             )
             .await;
-            wait_for_credit(&sibling_client, 0, total - 1).await;
-            let mut sibling_remote = sibling_server
+            wait_for_credit(&sibling_endpoint, 0, total - 1).await;
+            let mut sibling_remote = sibling_relay
                 .open_tunnel_stream(STEP)
                 .await
                 .expect("reclaimed credit");
@@ -376,7 +376,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
                 .await
                 .expect("sibling bytes");
             sibling_remote.shutdown().await.expect("sibling FIN");
-            let mut sibling_local = sibling_client
+            let mut sibling_local = sibling_endpoint
                 .accept_tunnel_stream()
                 .await
                 .expect("sibling Visitor");
@@ -387,7 +387,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
                 .expect("sibling EOF");
             assert_eq!(bytes, b"sibling");
             assert_eq!(
-                client.visitor_credit_counts(),
+                endpoint.visitor_credit_counts(),
                 (1, 0),
                 "drained connection never refills"
             );
@@ -401,7 +401,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
             let (read, write) = local.into_split();
             drop(read);
             assert_eq!(
-                client.visitor_credit_counts(),
+                endpoint.visitor_credit_counts(),
                 (1, 0),
                 "last half retains the active lease"
             );
@@ -410,8 +410,8 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
                 .await
                 .expect("completion ack closes Tunnel")
                 .expect("shutdown task");
-            wait_for_credit(&client, 0, 0).await;
-            sibling_client.close();
+            wait_for_credit(&endpoint, 0, 0).await;
+            sibling_endpoint.close();
             drop((sibling_local, sibling_remote));
             timeout(STEP, async {
                 while permits.available_permits() != total {
@@ -420,8 +420,8 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
             })
             .await
             .expect("all permits recover with both Client handles retained");
-            assert_eq!(client.guard_rejections(), 0);
-            assert_eq!(sibling_client.guard_rejections(), 0);
+            assert_eq!(endpoint.guard_rejections(), 0);
+            assert_eq!(sibling_endpoint.guard_rejections(), 0);
         }
     })
     .await
@@ -429,10 +429,10 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_client_finishes_its
 }
 
 #[tokio::test]
-async fn graceful_shutdown_deadline_still_resets_a_client_retaining_a_visitor() {
-    let (_fixture, server, mut client) = stream_pair(1).await;
-    let mut remote = server.open_tunnel_stream(STEP).await.expect("Visitor");
-    let mut local = client.accept_tunnel_stream().await.expect("handoff");
+async fn graceful_shutdown_deadline_still_resets_an_endpoint_retaining_a_visitor() {
+    let (_fixture, relay, mut endpoint) = stream_pair(1).await;
+    let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
+    let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
     local.shutdown().await.expect("Client FIN");
     remote
         .read_to_end(&mut Vec::new())
@@ -440,19 +440,19 @@ async fn graceful_shutdown_deadline_still_resets_a_client_retaining_a_visitor() 
         .expect("Server EOF");
     remote.shutdown().await.expect("Server FIN");
     drop(remote);
-    timeout(STEP, server.shutdown(Duration::from_millis(20)))
+    timeout(STEP, relay.shutdown(Duration::from_millis(20)))
         .await
         .expect("original deadline remains bounded");
-    client.closed().await;
+    endpoint.closed().await;
     assert!(local.read_to_end(&mut Vec::new()).await.is_err());
 }
 
 #[tokio::test]
 async fn a_closed_connection_opens_no_tunnel_streams() {
-    let (_fixture, server, client) = stream_pair(4).await;
-    drop(client);
+    let (_fixture, relay, endpoint) = stream_pair(4).await;
+    drop(endpoint);
     timeout(STEP, async {
-        while server
+        while relay
             .open_tunnel_stream(Duration::from_millis(50))
             .await
             .err()
@@ -464,38 +464,38 @@ async fn a_closed_connection_opens_no_tunnel_streams() {
 }
 
 #[tokio::test]
-async fn visitors_use_server_opened_webtransport_streams_with_permit_backed_credit() {
+async fn visitors_use_relay_opened_webtransport_streams_with_permit_backed_credit() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let raw_server = server_connection.clone();
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let raw_relay = relay_connection.clone();
     let permits = budget(2);
-    let hostname = server_hostname();
-    let (server, client) = tokio::join!(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate(),
+    let hostname = relay_hostname();
+    let (relay, endpoint) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
             fast_timing()
         ),
-        ClientTunnel::establish_with_timing(
-            client_connection,
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
             &hostname,
             permits.clone(),
             fast_timing()
         ),
     );
-    let _server = server.expect("Server");
-    let mut client = client.expect("Client");
+    let _relay = relay.expect("Server");
+    let mut endpoint = endpoint.expect("Client");
     // Stream 4 is the mandatory session. A raw draft07 prefix proves the carrier independently
     // of the Server adapter and requires no new Client request for this Visitor.
-    let (mut send, _recv) = timeout(STEP, raw_server.open_bi())
+    let (mut send, _recv) = timeout(STEP, raw_relay.open_bi())
         .await
         .expect("permit-backed QUIC credit")
         .expect("open");
     send.write_all(&[0x40, 0x41, 4, b'v'])
         .await
         .expect("WT prefix and Visitor byte");
-    let mut visitor = timeout(STEP, client.accept_tunnel_stream())
+    let mut visitor = timeout(STEP, endpoint.accept_tunnel_stream())
         .await
         .expect("delivery")
         .expect("Visitor");
@@ -507,9 +507,9 @@ async fn visitors_use_server_opened_webtransport_streams_with_permit_backed_cred
     );
 }
 
-async fn wait_for_credit(client: &ClientTunnel, active: usize, idle: usize) {
+async fn wait_for_credit(endpoint: &EndpointTunnel, active: usize, idle: usize) {
     timeout(STEP, async {
-        while client.visitor_credit_counts() != (active, idle) {
+        while endpoint.visitor_credit_counts() != (active, idle) {
             tokio::task::yield_now().await;
         }
     })
@@ -521,52 +521,55 @@ async fn wait_for_credit(client: &ClientTunnel, active: usize, idle: usize) {
 async fn a_full_idle_credit_burst_and_concurrency_up_to_the_aggregate_budget_have_no_resets() {
     use crate::tunnel::MAX_IDLE_VISITOR_CREDIT;
     timeout(Duration::from_secs(10), async {
-        let (_fixture, server, mut client) = stream_pair(1024).await;
-        wait_for_credit(&client, 0, MAX_IDLE_VISITOR_CREDIT).await;
-        let mut servers = Vec::new();
+        let (_fixture, relay, mut endpoint) = stream_pair(1024).await;
+        wait_for_credit(&endpoint, 0, MAX_IDLE_VISITOR_CREDIT).await;
+        let mut relays = Vec::new();
         // Deliberately leave application acceptance unpolled throughout the first T opens.
         for _ in 0..MAX_IDLE_VISITOR_CREDIT {
-            let mut stream = server.open_tunnel_stream(STEP).await.expect("burst credit");
+            let mut stream = relay.open_tunnel_stream(STEP).await.expect("burst credit");
             stream.write_all(b"v").await.expect("Visitor byte");
             stream.flush().await.expect("flush");
-            servers.push(stream);
+            relays.push(stream);
         }
-        let mut clients = Vec::new();
+        let mut endpoints = Vec::new();
         for _ in 0..MAX_IDLE_VISITOR_CREDIT {
-            let mut stream = client.accept_tunnel_stream().await.expect("burst Visitor");
+            let mut stream = endpoint
+                .accept_tunnel_stream()
+                .await
+                .expect("burst Visitor");
             assert_eq!(stream.read_u8().await.expect("not reset"), b'v');
-            clients.push(stream);
+            endpoints.push(stream);
         }
         for index in MAX_IDLE_VISITOR_CREDIT..1024 {
-            let stream = match server.open_tunnel_stream(STEP).await {
+            let stream = match relay.open_tunnel_stream(STEP).await {
                 Ok(stream) => stream,
                 Err(error) => panic!(
                     "Visitor {}: {error:?}; Client active+idle={:?}, guard resets={}",
                     index + 1,
-                    client.visitor_credit_counts(),
-                    client.guard_rejections()
+                    endpoint.visitor_credit_counts(),
+                    endpoint.guard_rejections()
                 ),
             };
-            servers.push(stream);
-            clients.push(
-                client
+            relays.push(stream);
+            endpoints.push(
+                endpoint
                     .accept_tunnel_stream()
                     .await
                     .expect("Visitor beyond T"),
             );
         }
-        wait_for_credit(&client, 1024, 0).await;
-        assert_eq!(client.guard_rejections(), 0);
+        wait_for_credit(&endpoint, 1024, 0).await;
+        assert_eq!(endpoint.guard_rejections(), 0);
         assert_eq!(
-            server
+            relay
                 .open_tunnel_stream(Duration::from_millis(20))
                 .await
                 .err(),
             Some(OpenTunnelStreamError::TimedOut)
         );
-        drop((servers, clients));
-        wait_for_credit(&client, 0, MAX_IDLE_VISITOR_CREDIT).await;
-        assert_eq!(client.guard_rejections(), 0);
+        drop((relays, endpoints));
+        wait_for_credit(&endpoint, 0, MAX_IDLE_VISITOR_CREDIT).await;
+        assert_eq!(endpoint.guard_rejections(), 0);
     })
     .await
     .expect("bounded burst and capacity test");
@@ -574,15 +577,15 @@ async fn a_full_idle_credit_burst_and_concurrency_up_to_the_aggregate_budget_hav
 
 #[tokio::test]
 async fn finished_visitors_release_handlers_before_replacement_work_under_normal_load() {
-    let (_fixture, server, mut client) = stream_pair(2).await;
+    let (_fixture, relay, mut endpoint) = stream_pair(2).await;
     // Complete both directions, retaining the read half after the write half finishes, as the
     // production proxy does. Its handler releases the completed stream before awaiting more work.
     for _ in 0..32 {
-        let mut remote = server
+        let mut remote = relay
             .open_tunnel_stream(STEP)
             .await
             .expect("Visitor credit");
-        let stream = client.accept_tunnel_stream().await.expect("Visitor");
+        let stream = endpoint.accept_tunnel_stream().await.expect("Visitor");
         let (mut read, mut write) = stream.into_split();
         remote.shutdown().await.expect("Server FIN");
         let mut bytes = Vec::new();
@@ -590,27 +593,27 @@ async fn finished_visitors_release_handlers_before_replacement_work_under_normal
         write.shutdown().await.expect("Client FIN");
         drop(write);
         assert_eq!(
-            client.visitor_credit_counts().0,
+            endpoint.visitor_credit_counts().0,
             1,
             "read half retains handler permit"
         );
         remote.read_to_end(&mut bytes).await.expect("Server EOF");
         drop((read, remote));
     }
-    wait_for_credit(&client, 0, 2).await;
-    assert_eq!(client.guard_rejections(), 0);
+    wait_for_credit(&endpoint, 0, 2).await;
+    assert_eq!(endpoint.guard_rejections(), 0);
 }
 
 #[tokio::test]
 async fn credit_exhaustion_waits_until_both_handler_halves_release_and_recovers() {
-    let (_fixture, server, mut client) = stream_pair(1).await;
-    let first = server.open_tunnel_stream(STEP).await.expect("first credit");
-    let (read, write) = client
+    let (_fixture, relay, mut endpoint) = stream_pair(1).await;
+    let first = relay.open_tunnel_stream(STEP).await.expect("first credit");
+    let (read, write) = endpoint
         .accept_tunnel_stream()
         .await
         .expect("first Visitor")
         .into_split();
-    let next = server.open_tunnel_stream(STEP);
+    let next = relay.open_tunnel_stream(STEP);
     tokio::pin!(next);
     assert!(
         timeout(Duration::from_millis(20), &mut next).await.is_err(),
@@ -626,14 +629,14 @@ async fn credit_exhaustion_waits_until_both_handler_halves_release_and_recovers(
         .await
         .expect("release wakes open")
         .expect("credit restored");
-    let local = client
+    let local = endpoint
         .accept_tunnel_stream()
         .await
         .expect("replacement Visitor");
-    wait_for_credit(&client, 1, 0).await;
+    wait_for_credit(&endpoint, 1, 0).await;
     drop((next, local));
-    wait_for_credit(&client, 0, 1).await;
-    assert_eq!(client.guard_rejections(), 0);
+    wait_for_credit(&endpoint, 0, 1).await;
+    assert_eq!(endpoint.guard_rejections(), 0);
 }
 
 #[tokio::test]
@@ -641,55 +644,58 @@ async fn two_connections_share_the_budget_and_quiet_connections_hold_at_most_t_p
     use crate::tunnel::MAX_IDLE_VISITOR_CREDIT;
     let fixture = Fixture::new().expect("fixture");
     let permits = budget(MAX_IDLE_VISITOR_CREDIT + 2);
-    let (_first_server, first_client) = establish_pair(
+    let (_first_relay, first_endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         permits.clone(),
     )
     .await;
-    wait_for_credit(&first_client, 0, MAX_IDLE_VISITOR_CREDIT).await;
-    let (second_server, mut second_client) = establish_pair(
+    wait_for_credit(&first_endpoint, 0, MAX_IDLE_VISITOR_CREDIT).await;
+    let (second_relay, mut second_endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         permits.clone(),
     )
     .await;
-    wait_for_credit(&second_client, 0, 2).await;
+    wait_for_credit(&second_endpoint, 0, 2).await;
     assert_eq!(permits.available_permits(), 0);
-    let first = second_server
+    let first = second_relay
         .open_tunnel_stream(STEP)
         .await
         .expect("second connection credit");
-    let local = second_client.accept_tunnel_stream().await.expect("Visitor");
-    wait_for_credit(&second_client, 1, 1).await;
-    let second = second_server
+    let local = second_endpoint
+        .accept_tunnel_stream()
+        .await
+        .expect("Visitor");
+    wait_for_credit(&second_endpoint, 1, 1).await;
+    let second = second_relay
         .open_tunnel_stream(STEP)
         .await
         .expect("remaining credit");
     assert_eq!(
-        second_server
+        second_relay
             .open_tunnel_stream(Duration::from_millis(20))
             .await
             .err(),
         Some(OpenTunnelStreamError::TimedOut)
     );
-    drop(first_client);
-    let second_local = second_client
+    drop(first_endpoint);
+    let second_local = second_endpoint
         .accept_tunnel_stream()
         .await
         .expect("second Visitor");
-    wait_for_credit(&second_client, 2, MAX_IDLE_VISITOR_CREDIT).await;
-    assert_eq!(second_client.guard_rejections(), 0);
+    wait_for_credit(&second_endpoint, 2, MAX_IDLE_VISITOR_CREDIT).await;
+    assert_eq!(second_endpoint.guard_rejections(), 0);
     drop((first, second, local, second_local));
 }
 
 #[tokio::test]
 async fn credit_gauges_follow_offer_assignment_release_and_idle_stop() {
     let fixture = Fixture::new().expect("fixture");
-    let (_server, client) = fixture.connect().await.expect("handshake");
+    let (_relay, endpoint) = fixture.connect().await.expect("handshake");
     let gauges = crate::metrics::CreditGauges::default();
     let credits =
-        crate::tunnel::credit::VisitorCredits::new(client, budget(4), None, gauges.clone());
+        crate::tunnel::credit::VisitorCredits::new(endpoint, budget(4), None, gauges.clone());
     for _ in 0..3 {
         credits.offer(
             credits
@@ -715,10 +721,10 @@ async fn credit_gauges_follow_offer_assignment_release_and_idle_stop() {
 async fn exhausted_budget_counts_a_saturated_rejection() {
     use crate::metrics::test_support::sample;
     let fixture = Fixture::new().expect("fixture");
-    let (_server, client) = fixture.connect().await.expect("handshake");
-    let metrics = crate::metrics::ClientMetrics::new(false);
+    let (_relay, endpoint) = fixture.connect().await.expect("handshake");
+    let metrics = crate::metrics::EndpointMetrics::new(false);
     let credits = crate::tunnel::credit::VisitorCredits::new(
-        client,
+        endpoint,
         budget(1),
         None,
         metrics.credit_gauges(),
@@ -743,10 +749,10 @@ async fn exhausted_budget_counts_a_saturated_rejection() {
 #[tokio::test]
 async fn explicit_reserved_credit_eight_to_nine_is_advertised_without_extra_capacity() {
     let fixture = Fixture::new().expect("fixture");
-    let (server, client) = fixture.connect().await.expect("handshake");
+    let (relay, endpoint) = fixture.connect().await.expect("handshake");
     // No H3 driver: this isolates Quinn's explicit application credit updates.
     let credits = crate::tunnel::credit::VisitorCredits::new(
-        client,
+        endpoint,
         budget(9),
         None,
         crate::metrics::CreditGauges::default(),
@@ -763,7 +769,7 @@ async fn explicit_reserved_credit_eight_to_nine_is_advertised_without_extra_capa
     let mut streams = Vec::new();
     for _ in 0..8 {
         streams.push(
-            timeout(STEP, server.open_bi())
+            timeout(STEP, relay.open_bi())
                 .await
                 .expect("eight credits")
                 .expect("stream"),
@@ -777,13 +783,13 @@ async fn explicit_reserved_credit_eight_to_nine_is_advertised_without_extra_capa
             .expect("ninth permit"),
     );
     streams.push(
-        timeout(Duration::from_millis(200), server.open_bi())
+        timeout(Duration::from_millis(200), relay.open_bi())
             .await
             .expect("ninth reserved credit advertised")
             .expect("stream"),
     );
     assert!(
-        timeout(Duration::from_millis(20), server.open_bi())
+        timeout(Duration::from_millis(20), relay.open_bi())
             .await
             .is_err(),
         "no tenth credit without a permit"
@@ -792,9 +798,12 @@ async fn explicit_reserved_credit_eight_to_nine_is_advertised_without_extra_capa
 
 #[tokio::test]
 async fn finished_transport_credit_is_guarded_until_the_handler_releases_its_permit() {
-    let (_fixture, server, mut client) = stream_pair(1).await;
-    let mut remote = server.open_tunnel_stream(STEP).await.expect("first credit");
-    let mut local = client.accept_tunnel_stream().await.expect("first Visitor");
+    let (_fixture, relay, mut endpoint) = stream_pair(1).await;
+    let mut remote = relay.open_tunnel_stream(STEP).await.expect("first credit");
+    let mut local = endpoint
+        .accept_tunnel_stream()
+        .await
+        .expect("first Visitor");
     remote.shutdown().await.expect("Server FIN");
     local
         .read_to_end(&mut Vec::new())
@@ -806,7 +815,7 @@ async fn finished_transport_credit_is_guarded_until_the_handler_releases_its_per
         .await
         .expect("Server EOF");
     // Quinn can free FIN/ACK/EOF transport state while the handler retains both handles.
-    let mut excess = server
+    let mut excess = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("irrevocable replacement credit");
@@ -817,40 +826,40 @@ async fn finished_transport_credit_is_guarded_until_the_handler_releases_its_per
             .is_err()
     );
     assert!(
-        timeout(Duration::from_millis(20), client.accept_tunnel_stream())
+        timeout(Duration::from_millis(20), endpoint.accept_tunnel_stream())
             .await
             .is_err(),
         "guard never hands excess work to a handler"
     );
-    assert_eq!(client.guard_rejections(), 1);
-    assert_eq!(client.visitor_credit_counts(), (1, 0));
+    assert_eq!(endpoint.guard_rejections(), 1);
+    assert_eq!(endpoint.visitor_credit_counts(), (1, 0));
     drop((remote, local, excess));
-    let next = server
+    let next = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("credit recovers");
-    let local = client.accept_tunnel_stream().await.expect("next Visitor");
+    let local = endpoint.accept_tunnel_stream().await.expect("next Visitor");
     drop((next, local));
-    wait_for_credit(&client, 0, 1).await;
+    wait_for_credit(&endpoint, 0, 1).await;
 }
 
 #[tokio::test]
 async fn wrong_stale_and_truncated_prefixes_never_reach_visitor_handlers() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let raw = server_connection.clone();
-    let hostname = server_hostname();
-    let (server, client) = tokio::join!(
-        ServerTunnel::establish(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate()
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let raw = relay_connection.clone();
+    let hostname = relay_hostname();
+    let (relay, endpoint) = tokio::join!(
+        RelayTunnel::establish(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate()
         ),
-        ClientTunnel::establish(client_connection, &hostname, budget(4)),
+        EndpointTunnel::establish(endpoint_connection, &hostname, budget(4)),
     );
-    let server = server.expect("Server");
-    let mut client = client.expect("Client");
-    wait_for_credit(&client, 0, 4).await;
+    let relay = relay.expect("Server");
+    let mut endpoint = endpoint.expect("Client");
+    wait_for_credit(&endpoint, 0, 4).await;
     // GET zero is not a session; twelve is unregistered; the final prefix truncates its ID.
     for prefix in [&[0x40, 0x41, 0][..], &[0x40, 0x41, 12], &[0x40, 0x41, 0x40]] {
         let (mut send, mut recv) = timeout(STEP, raw.open_bi())
@@ -876,17 +885,20 @@ async fn wrong_stale_and_truncated_prefixes_never_reach_visitor_handlers() {
         assert!(truncated || stopped.is_some());
     }
     assert!(
-        timeout(Duration::from_millis(20), client.accept_tunnel_stream())
+        timeout(Duration::from_millis(20), endpoint.accept_tunnel_stream())
             .await
             .is_err()
     );
-    assert_eq!(client.visitor_credit_counts(), (0, 4));
-    let _remote = server
+    assert_eq!(endpoint.visitor_credit_counts(), (0, 4));
+    let _remote = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("valid session still works");
-    let _local = client.accept_tunnel_stream().await.expect("valid Visitor");
-    assert_eq!(client.guard_rejections(), 0);
+    let _local = endpoint
+        .accept_tunnel_stream()
+        .await
+        .expect("valid Visitor");
+    assert_eq!(endpoint.guard_rejections(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -903,16 +915,16 @@ async fn saturated_completion_replenishes_without_resets_after_handlers_release(
 
 async fn concurrent_completion(permits: usize, release_barrier: bool) {
     timeout(Duration::from_secs(20), async {
-        let (_fixture, server, mut client) = stream_pair(permits).await;
+        let (_fixture, relay, mut endpoint) = stream_pair(permits).await;
         let barrier = release_barrier.then(|| Arc::new(tokio::sync::Barrier::new(64)));
-        let server = Arc::new(server);
+        let relay = Arc::new(relay);
         let mut remote_tasks = tokio::task::JoinSet::new();
         for worker in 0..32 {
-            let server = server.clone();
+            let relay = relay.clone();
             let barrier = barrier.clone();
             remote_tasks.spawn(async move {
                 for iteration in 0..32 {
-                    let mut stream = server
+                    let mut stream = relay
                         .open_tunnel_stream(STEP)
                         .await
                         .expect("concurrent credit");
@@ -935,10 +947,10 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
         for _ in 0..1024 {
             let stream = loop {
                 tokio::select! {
-                    stream = client.accept_tunnel_stream() => break stream.expect("Visitor handoff"),
+                    stream = endpoint.accept_tunnel_stream() => break stream.expect("Visitor handoff"),
                     result = remote_tasks.join_next(), if !remote_tasks.is_empty() => {
                         if let Some(Err(error)) = result {
-                            panic!("Server worker failed: {error}; active+idle={:?}, guard resets={}", client.visitor_credit_counts(), client.guard_rejections());
+                            panic!("Server worker failed: {error}; active+idle={:?}, guard resets={}", endpoint.visitor_credit_counts(), endpoint.guard_rejections());
                         }
                     }
                 }
@@ -971,8 +983,8 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
         while let Some(result) = remote_tasks.join_next().await {
             result.expect("Server worker");
         }
-        wait_for_credit(&client, 0, permits).await;
-        assert_eq!(client.guard_rejections(), 0);
+        wait_for_credit(&endpoint, 0, permits).await;
+        assert_eq!(endpoint.guard_rejections(), 0);
     })
     .await
     .expect("bounded concurrent stress");
@@ -982,33 +994,33 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
 async fn connection_loss_releases_idle_and_active_permits_across_shared_connections() {
     let fixture = Fixture::new().expect("fixture");
     let permits = budget(512);
-    let (server, mut client) = establish_pair(
+    let (relay, mut endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         permits.clone(),
     )
     .await;
-    let (other_server, mut other_client) = establish_pair(
+    let (other_relay, mut other_endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         permits.clone(),
     )
     .await;
     let mut remotes = Vec::new();
     let mut locals = Vec::new();
     for index in 0..64 {
-        let (server, client) = if index % 2 == 0 {
-            (&server, &mut client)
+        let (relay, endpoint) = if index % 2 == 0 {
+            (&relay, &mut endpoint)
         } else {
-            (&other_server, &mut other_client)
+            (&other_relay, &mut other_endpoint)
         };
-        remotes.push(server.open_tunnel_stream(STEP).await.expect("credit"));
-        locals.push(client.accept_tunnel_stream().await.expect("Visitor"));
+        remotes.push(relay.open_tunnel_stream(STEP).await.expect("credit"));
+        locals.push(endpoint.accept_tunnel_stream().await.expect("Visitor"));
     }
-    server.close(b"connection loss");
-    other_client.close();
-    timeout(STEP, client.closed()).await.expect("remote loss");
-    timeout(STEP, other_server.closed())
+    relay.close(b"connection loss");
+    other_endpoint.close();
+    timeout(STEP, endpoint.closed()).await.expect("remote loss");
+    timeout(STEP, other_relay.closed())
         .await
         .expect("local close");
     for local in &mut locals {
@@ -1027,21 +1039,21 @@ async fn connection_loss_releases_idle_and_active_permits_across_shared_connecti
     })
     .await
     .expect("all idle and active capacity returned with Client handles retained");
-    assert_eq!(client.guard_rejections(), 0);
-    assert_eq!(other_client.guard_rejections(), 0);
+    assert_eq!(endpoint.guard_rejections(), 0);
+    assert_eq!(other_endpoint.guard_rejections(), 0);
 }
 
 #[tokio::test]
 async fn zero_effective_budget_establishes_signaling_without_visitor_credit() {
-    let (_fixture, server, client) = stream_pair(0).await;
-    assert_eq!(client.visitor_credit_counts(), (0, 0));
+    let (_fixture, relay, endpoint) = stream_pair(0).await;
+    assert_eq!(endpoint.visitor_credit_counts(), (0, 0));
     assert_eq!(
-        server
+        relay
             .open_tunnel_stream(Duration::from_millis(50))
             .await
             .err(),
         Some(OpenTunnelStreamError::TimedOut)
     );
-    assert_eq!(client.visitor_credit_counts(), (0, 0));
-    assert_eq!(client.guard_rejections(), 0);
+    assert_eq!(endpoint.visitor_credit_counts(), (0, 0));
+    assert_eq!(endpoint.guard_rejections(), 0);
 }

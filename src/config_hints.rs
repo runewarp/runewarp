@@ -3,43 +3,43 @@ use std::io;
 use std::path::Path;
 
 use runewarp::{
-    ClientConfigResolutionError, ConfigFileError, ServerConfigResolutionError, default_config_path,
+    ConfigFileError, EndpointConfigResolutionError, RelayConfigResolutionError, default_config_path,
 };
 
-pub(crate) fn wrap_server_config_resolution_error(
-    error: ServerConfigResolutionError,
+pub(crate) fn wrap_relay_config_resolution_error(
+    error: RelayConfigResolutionError,
 ) -> Box<dyn Error> {
     if error
         .config_file_error()
-        .is_some_and(server_material_missing)
+        .is_some_and(relay_material_missing)
     {
         return Box::new(io::Error::other(format!(
             "{error}\nHint: {}",
             error.selected_config_path().map_or_else(
                 || "runewarp server cert init".to_owned(),
-                server_cert_init_hint,
+                relay_cert_init_hint,
             )
         )));
     }
     Box::new(error)
 }
 
-pub(crate) fn wrap_client_config_resolution_error(
-    error: ClientConfigResolutionError,
+pub(crate) fn wrap_endpoint_config_resolution_error(
+    error: EndpointConfigResolutionError,
 ) -> Box<dyn Error> {
     if error
         .validation_messages()
-        .is_some_and(client_identity_messages_missing)
+        .is_some_and(endpoint_identity_messages_missing)
     {
         return Box::new(io::Error::other(format!(
             "{error}\nHint: {}",
-            client_identity_init_hint_from_optional_path(error.selected_config_path()),
+            endpoint_identity_init_hint_from_optional_path(error.selected_config_path()),
         )));
     }
     Box::new(error)
 }
 
-fn server_material_missing(error: &ConfigFileError) -> bool {
+fn relay_material_missing(error: &ConfigFileError) -> bool {
     any_message_starts_with(
         config_messages(error),
         &[
@@ -56,18 +56,18 @@ fn config_messages(error: &ConfigFileError) -> &[String] {
     }
 }
 
-fn server_cert_init_hint(config_path: &Path) -> String {
+fn relay_cert_init_hint(config_path: &Path) -> String {
     hint_command("runewarp server cert init", config_path)
 }
 
-fn client_identity_init_hint(config_path: &Path) -> String {
+fn endpoint_identity_init_hint(config_path: &Path) -> String {
     hint_command("runewarp client identity init", config_path)
 }
 
-fn client_identity_init_hint_from_optional_path(config_path: Option<&Path>) -> String {
+fn endpoint_identity_init_hint_from_optional_path(config_path: Option<&Path>) -> String {
     config_path.map_or_else(
         || "runewarp client identity init".to_owned(),
-        client_identity_init_hint,
+        endpoint_identity_init_hint,
     )
 }
 
@@ -87,7 +87,7 @@ fn is_nondefault_config_path(config_path: &Path, default_config_path: Option<&Pa
     }
 }
 
-fn client_identity_messages_missing(messages: &[String]) -> bool {
+fn endpoint_identity_messages_missing(messages: &[String]) -> bool {
     any_message_starts_with(messages, &["client.identity-key file not found:"])
 }
 
@@ -101,12 +101,12 @@ fn any_message_starts_with(messages: &[String], prefixes: &[&str]) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use runewarp::{ClientConfigResolutionError, ConfigFileError, ServerConfigResolutionError};
+    use runewarp::{ConfigFileError, EndpointConfigResolutionError, RelayConfigResolutionError};
 
     #[test]
-    fn server_wrapper_adds_hint_for_missing_server_material() {
-        let wrapped = super::wrap_server_config_resolution_error(
-            ServerConfigResolutionError::ConfigFile(ConfigFileError::Validation {
+    fn relay_wrapper_adds_hint_for_missing_relay_material() {
+        let wrapped = super::wrap_relay_config_resolution_error(
+            RelayConfigResolutionError::ConfigFile(ConfigFileError::Validation {
                 path: PathBuf::from("custom.toml"),
                 section: "server",
                 messages: vec!["server.cert-dir directory not found: custom-certs".to_owned()],
@@ -120,12 +120,13 @@ mod tests {
     }
 
     #[test]
-    fn client_wrapper_adds_hint_for_missing_client_identity_material() {
-        let wrapped =
-            super::wrap_client_config_resolution_error(ClientConfigResolutionError::Validation {
+    fn endpoint_wrapper_adds_hint_for_missing_endpoint_identity_material() {
+        let wrapped = super::wrap_endpoint_config_resolution_error(
+            EndpointConfigResolutionError::Validation {
                 path: Some(PathBuf::from("custom.toml")),
                 messages: vec!["client.identity-key file not found: client.key".to_owned()],
-            });
+            },
+        );
 
         assert_eq!(
             wrapped.to_string(),

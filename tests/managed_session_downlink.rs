@@ -36,15 +36,15 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use common::{
-    AcceptingClientAdapter, AcceptingServerAdapter, CLIENT_EVENTS_PATH, CLIENT_STATE_PATH,
-    CONTROL_ALPN_H2, ControlMtlsMaterial, MANAGED_SESSION_SILENCE_TIMEOUT, PinnedSpkiAdmission,
-    SERVER_EVENTS_PATH, SERVER_STATE_PATH, generate_control_client_identity,
+    AcceptingEndpointAdapter, AcceptingRelayAdapter, CONTROL_ALPN_H2, ControlMtlsMaterial,
+    ENDPOINT_EVENTS_PATH, ENDPOINT_STATE_PATH, MANAGED_SESSION_SILENCE_TIMEOUT,
+    PinnedSpkiAdmission, RELAY_EVENTS_PATH, RELAY_STATE_PATH, generate_control_endpoint_identity,
     generate_control_mtls_material, write_control_ca_and_certs,
 };
 
-const CLIENT_SNAPSHOT_SSE: &str =
+const ENDPOINT_SNAPSHOT_SSE: &str =
     "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"server_addresses\":[]}}\n\n";
-const SERVER_SNAPSHOT_SSE: &str =
+const RELAY_SNAPSHOT_SSE: &str =
     "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"tunnels\":[]}}\n\n";
 const REDIRECT_TARGET: &str = "/v1/client/events/redirect-target";
 
@@ -134,8 +134,8 @@ impl ControlFixture {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let admission = PinnedSpkiAdmission::for_keys(&[material.client_key_pem.as_str()]);
-        let acceptor = build_server_acceptor(material, &admission);
+        let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
+        let acceptor = build_relay_acceptor(material, &admission);
         let metrics = Arc::new(FixtureMetrics::new());
         let behavior = Arc::new(Mutex::new(behavior));
         let shutdown = Arc::new(Notify::new());
@@ -223,7 +223,7 @@ impl SessionHandle {
 
 /// Pinned SPKI fingerprint of a presented identity certificate, as Control records it.
 fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
-    runewarp::client_identity_from_certificate_der(cert.as_ref())
+    runewarp::endpoint_identity_from_certificate_der(cert.as_ref())
         .unwrap()
         .to_string()
 }
@@ -231,29 +231,29 @@ fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
 fn key_fingerprint(key_pem: &str) -> String {
     runewarp::IdentityKey::from_pem(key_pem)
         .unwrap()
-        .client_identity()
+        .endpoint_identity()
         .to_string()
 }
 
-fn build_server_acceptor(
+fn build_relay_acceptor(
     material: &ControlMtlsMaterial,
     admission: &PinnedSpkiAdmission,
 ) -> TlsAcceptor {
-    let client_verifier = admission.verifier();
+    let endpoint_verifier = admission.verifier();
 
-    let server_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(material.server_cert_pem.as_bytes())
+    let relay_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(material.relay_cert_pem.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
-    let server_key = PrivateKeyDer::from_pem_slice(material.server_key_pem.as_bytes()).unwrap();
+    let relay_key = PrivateKeyDer::from_pem_slice(material.relay_key_pem.as_bytes()).unwrap();
 
-    let mut server_config = ServerConfig::builder()
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(server_certs, server_key)
+    let mut relay_config = ServerConfig::builder()
+        .with_client_cert_verifier(endpoint_verifier)
+        .with_single_cert(relay_certs, relay_key)
         .unwrap();
-    server_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+    relay_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
 
-    TlsAcceptor::from(Arc::new(server_config))
+    TlsAcceptor::from(Arc::new(relay_config))
 }
 
 type ResponseBody = HttpBoxBody<Bytes, Infallible>;
@@ -289,24 +289,24 @@ async fn handle_request(
             .unwrap());
     }
 
-    if path == CLIENT_STATE_PATH || path == SERVER_STATE_PATH {
+    if path == ENDPOINT_STATE_PATH || path == RELAY_STATE_PATH {
         return Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
             .body(empty_body())
             .unwrap());
     }
 
-    if path != CLIENT_EVENTS_PATH && path != SERVER_EVENTS_PATH {
+    if path != ENDPOINT_EVENTS_PATH && path != RELAY_EVENTS_PATH {
         return Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(empty_body())
             .unwrap());
     }
 
-    let snapshot_sse = if path == SERVER_EVENTS_PATH {
-        SERVER_SNAPSHOT_SSE
+    let snapshot_sse = if path == RELAY_EVENTS_PATH {
+        RELAY_SNAPSHOT_SSE
     } else {
-        CLIENT_SNAPSHOT_SSE
+        ENDPOINT_SNAPSHOT_SSE
     };
 
     let behavior = *behavior.lock().unwrap();
@@ -496,23 +496,26 @@ impl Drop for CloseAfterFirstByteStream {
 fn session_material(
     control_hostname: &str,
     ca_cert: &std::path::Path,
-    client_key: &std::path::Path,
+    endpoint_key: &std::path::Path,
 ) -> SessionMaterial {
     SessionMaterial {
         control_hostname: control_hostname.to_owned(),
         trust: ControlTrust::CaFile(ca_cert.to_path_buf()),
-        identity: ControlRoleIdentityMaterial::client(client_key.to_path_buf()),
+        identity: ControlRoleIdentityMaterial::endpoint(endpoint_key.to_path_buf()),
     }
 }
 
-async fn spawn_client_session(address: ControlAddress, material: SessionMaterial) -> SessionHandle {
-    let mut session = ManagedSession::new(address, ManagedSessionRole::Client, material).unwrap();
+async fn spawn_endpoint_session(
+    address: ControlAddress,
+    material: SessionMaterial,
+) -> SessionHandle {
+    let mut session = ManagedSession::new(address, ManagedSessionRole::Endpoint, material).unwrap();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
         let _ = session
             .run(
-                &mut AcceptingClientAdapter,
+                &mut AcceptingEndpointAdapter,
                 move |event| {
                     let event_tx = event_tx.clone();
                     async move {
@@ -532,14 +535,14 @@ async fn spawn_client_session(address: ControlAddress, material: SessionMaterial
     }
 }
 
-async fn spawn_server_session(address: ControlAddress, material: SessionMaterial) -> SessionHandle {
-    let mut session = ManagedSession::new(address, ManagedSessionRole::Server, material).unwrap();
+async fn spawn_relay_session(address: ControlAddress, material: SessionMaterial) -> SessionHandle {
+    let mut session = ManagedSession::new(address, ManagedSessionRole::Relay, material).unwrap();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
         let _ = session
             .run(
-                &mut AcceptingServerAdapter,
+                &mut AcceptingRelayAdapter,
                 move |event| {
                     let event_tx = event_tx.clone();
                     async move {
@@ -604,7 +607,7 @@ fn invalid_initial_tls_material_fails_session_construction() {
     let address = ControlAddress::parse("localhost:443").unwrap();
 
     assert!(
-        ManagedSession::new(address, ManagedSessionRole::Client, material).is_err(),
+        ManagedSession::new(address, ManagedSessionRole::Endpoint, material).is_err(),
         "invalid local material must fail initial startup"
     );
 }
@@ -614,13 +617,13 @@ async fn session_returns_shutdown_result_to_runtime() {
     let material = generate_control_mtls_material("runewarp-client-a");
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let address = ControlAddress::parse("localhost:443").unwrap();
     let mut session =
-        ManagedSession::new(address, ManagedSessionRole::Client, session_material).unwrap();
+        ManagedSession::new(address, ManagedSessionRole::Endpoint, session_material).unwrap();
 
     let result = session
-        .run(&mut AcceptingClientAdapter, |_event| async {}, async {
+        .run(&mut AcceptingEndpointAdapter, |_event| async {}, async {
             Err::<(), _>(std::io::Error::other("shutdown unavailable"))
         })
         .await;
@@ -634,9 +637,9 @@ async fn mtls_peer_identity_is_observed_by_control_fixture() {
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -647,7 +650,7 @@ async fn mtls_peer_identity_is_observed_by_control_fixture() {
     {
         let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
         assert_eq!(fingerprints.len(), 1);
-        let expected = key_fingerprint(&material.client_key_pem);
+        let expected = key_fingerprint(&material.endpoint_key_pem);
         assert_eq!(fingerprints[0], expected);
     }
 
@@ -656,14 +659,14 @@ async fn mtls_peer_identity_is_observed_by_control_fixture() {
 }
 
 #[tokio::test]
-async fn http2_alpn_is_negotiated_on_fixture_and_client() {
+async fn http2_alpn_is_negotiated_on_fixture_and_endpoint() {
     let material = generate_control_mtls_material("runewarp-client-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -682,14 +685,14 @@ async fn http2_alpn_is_negotiated_on_fixture_and_client() {
 }
 
 #[tokio::test]
-async fn client_role_uses_exact_events_path_without_selectors() {
+async fn endpoint_role_uses_exact_events_path_without_selectors() {
     let material = generate_control_mtls_material("runewarp-client-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -704,7 +707,7 @@ async fn client_role_uses_exact_events_path_without_selectors() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|path| path == CLIENT_STATE_PATH)
+                .any(|path| path == ENDPOINT_STATE_PATH)
             {
                 break;
             }
@@ -716,8 +719,8 @@ async fn client_role_uses_exact_events_path_without_selectors() {
 
     {
         let paths_seen = fixture.metrics.request_paths.lock().unwrap();
-        assert_eq!(paths_seen[0], CLIENT_EVENTS_PATH);
-        assert!(paths_seen.iter().any(|path| path == CLIENT_STATE_PATH));
+        assert_eq!(paths_seen[0], ENDPOINT_EVENTS_PATH);
+        assert!(paths_seen.iter().any(|path| path == ENDPOINT_STATE_PATH));
         assert!(paths_seen.iter().all(|path| !path.contains('?')));
     }
 
@@ -726,14 +729,14 @@ async fn client_role_uses_exact_events_path_without_selectors() {
 }
 
 #[tokio::test]
-async fn server_role_uses_exact_events_path_without_selectors() {
+async fn relay_role_uses_exact_events_path_without_selectors() {
     let material = generate_control_mtls_material("runewarp-server-a");
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_server_session(fixture.control_address(), session).await;
+    let mut handle = spawn_relay_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -748,7 +751,7 @@ async fn server_role_uses_exact_events_path_without_selectors() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|path| path == SERVER_STATE_PATH)
+                .any(|path| path == RELAY_STATE_PATH)
             {
                 break;
             }
@@ -760,8 +763,8 @@ async fn server_role_uses_exact_events_path_without_selectors() {
 
     {
         let paths_seen = fixture.metrics.request_paths.lock().unwrap();
-        assert_eq!(paths_seen[0], SERVER_EVENTS_PATH);
-        assert!(paths_seen.iter().any(|path| path == SERVER_STATE_PATH));
+        assert_eq!(paths_seen[0], RELAY_EVENTS_PATH);
+        assert!(paths_seen.iter().any(|path| path == RELAY_STATE_PATH));
         assert!(paths_seen.iter().all(|path| !path.contains('?')));
     }
 
@@ -775,9 +778,9 @@ async fn exactly_one_sse_downlink_opens_per_connection() {
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -798,9 +801,9 @@ async fn redirects_are_not_followed_and_fail_the_session() {
     let fixture = ControlFixture::start(&material, SseBehavior::Redirect).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_reconnecting(&mut handle.event_rx),
@@ -810,7 +813,7 @@ async fn redirects_are_not_followed_and_fail_the_session() {
 
     {
         let paths_seen = fixture.metrics.request_paths.lock().unwrap();
-        assert!(paths_seen.iter().all(|path| path == CLIENT_EVENTS_PATH));
+        assert!(paths_seen.iter().all(|path| path == ENDPOINT_EVENTS_PATH));
         assert_eq!(
             fixture.metrics.redirect_target_hits.load(Ordering::SeqCst),
             0
@@ -827,10 +830,10 @@ async fn sse_failure_establishes_a_new_tls_connection() {
     let fixture = ControlFixture::start(&material, SseBehavior::CloseAfterFirstByte).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let metrics = fixture.metrics.clone();
 
-    let handle = spawn_client_session(fixture.control_address(), session).await;
+    let handle = spawn_endpoint_session(fixture.control_address(), session).await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -854,10 +857,10 @@ async fn response_header_stall_reconnects_after_first_snapshot_deadline() {
     let fixture = ControlFixture::start(&material, SseBehavior::NeverRespond).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -865,7 +868,7 @@ async fn response_header_stall_reconnects_after_first_snapshot_deadline() {
     let runner = tokio::spawn(async move {
         session
             .run(
-                &mut AcceptingClientAdapter,
+                &mut AcceptingEndpointAdapter,
                 move |event| {
                     let event_tx = event_tx.clone();
                     async move {
@@ -894,10 +897,10 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
     let fixture = ControlFixture::start(&material, SseBehavior::DelayedHeadersThenSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -905,7 +908,7 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
     let runner = tokio::spawn(async move {
         session
             .run(
-                &mut AcceptingClientAdapter,
+                &mut AcceptingEndpointAdapter,
                 move |event| {
                     let event_tx = event_tx.clone();
                     async move {
@@ -925,7 +928,7 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|path| path == CLIENT_EVENTS_PATH)
+                .any(|path| path == ENDPOINT_EVENTS_PATH)
             {
                 break;
             }
@@ -963,10 +966,10 @@ async fn snapshot_ready_at_first_snapshot_deadline_loses_to_timeout() {
     let fixture = ControlFixture::start(&material, SseBehavior::SnapshotAtDeadline).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -974,7 +977,7 @@ async fn snapshot_ready_at_first_snapshot_deadline_loses_to_timeout() {
     let runner = tokio::spawn(async move {
         session
             .run(
-                &mut AcceptingClientAdapter,
+                &mut AcceptingEndpointAdapter,
                 move |event| {
                     let event_tx = event_tx.clone();
                     async move {
@@ -1016,8 +1019,8 @@ async fn silence_after_snapshot_reconnects_the_session() {
     let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material("localhost", &paths.ca_cert, &paths.client_key);
-    let mut handle = spawn_client_session(fixture.control_address(), session_material).await;
+    let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session_material).await;
 
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -1066,9 +1069,9 @@ async fn wrong_content_type_is_treated_as_session_failure() {
     let fixture = ControlFixture::start(&material, SseBehavior::WrongContentType).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_reconnecting(&mut handle.event_rx),
@@ -1083,14 +1086,14 @@ async fn wrong_content_type_is_treated_as_session_failure() {
 #[tokio::test]
 async fn replaced_identity_key_reaches_control_after_reconnect() {
     let material_a = generate_control_mtls_material("runewarp-client-a");
-    let client_b_key_pem = generate_control_client_identity();
+    let endpoint_b_key_pem = generate_control_endpoint_identity();
     let fixture = ControlFixture::start(&material_a, SseBehavior::SuccessSnapshot).await;
-    fixture.admission.pin_key(&client_b_key_pem);
+    fixture.admission.pin_key(&endpoint_b_key_pem);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material_a);
-    let session = session_material("localhost", &paths.ca_cert, &paths.client_key);
+    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
 
-    let mut handle = spawn_client_session(fixture.control_address(), session).await;
+    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
     tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_applied(&mut handle.event_rx),
@@ -1103,7 +1106,7 @@ async fn replaced_identity_key_reaches_control_after_reconnect() {
         fingerprints[0].clone()
     };
 
-    fs::write(&paths.client_key, &client_b_key_pem).unwrap();
+    fs::write(&paths.endpoint_key, &endpoint_b_key_pem).unwrap();
 
     // Force reconnect so the next handshake reloads identity paths from disk.
     tokio::time::pause();
@@ -1135,7 +1138,7 @@ async fn replaced_identity_key_reaches_control_after_reconnect() {
         assert!(fingerprints.len() >= 2);
         assert_ne!(fingerprints[0], fingerprints[1]);
         assert_eq!(fingerprints[0], first_fingerprint);
-        let expected_b = key_fingerprint(&client_b_key_pem);
+        let expected_b = key_fingerprint(&endpoint_b_key_pem);
         assert_eq!(fingerprints[1], expected_b);
     }
 
@@ -1145,7 +1148,7 @@ async fn replaced_identity_key_reaches_control_after_reconnect() {
 
 #[tokio::test]
 async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_roles() {
-    for role in [ManagedSessionRole::Client, ManagedSessionRole::Server] {
+    for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
         for headers in [
             &[][..],
             &["not-a-uuid"][..],
@@ -1164,13 +1167,13 @@ async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_rol
                 ControlFixture::start(&material, SseBehavior::SessionHeaders(headers)).await;
             let dir = tempdir().unwrap();
             let paths = write_control_ca_and_certs(dir.path(), &material);
-            let material = session_material("localhost", &paths.ca_cert, &paths.client_key);
+            let material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
             let mut handle = match role {
-                ManagedSessionRole::Client => {
-                    spawn_client_session(fixture.control_address(), material).await
+                ManagedSessionRole::Endpoint => {
+                    spawn_endpoint_session(fixture.control_address(), material).await
                 }
-                ManagedSessionRole::Server => {
-                    spawn_server_session(fixture.control_address(), material).await
+                ManagedSessionRole::Relay => {
+                    spawn_relay_session(fixture.control_address(), material).await
                 }
             };
             let first = tokio::time::timeout(Duration::from_secs(5), handle.event_rx.recv())

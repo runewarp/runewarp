@@ -19,11 +19,11 @@
 //!
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
-mod client;
 mod config;
 mod credit;
+mod endpoint;
 mod events;
-mod server;
+mod relay;
 mod stream;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -36,17 +36,17 @@ use std::time::Duration;
 use h3::error::{Code, ConnectionError, StreamError};
 use tokio::task::JoinHandle;
 
-pub use client::{
-    ClientTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
-};
 pub use config::{
-    make_client_tunnel_h3_config, make_server_tunnel_h3_config,
-    make_server_tunnel_h3_config_with_resolver,
+    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
+    make_relay_tunnel_h3_config_with_resolver,
 };
-pub use events::{ServerRuntimeGeneration, ServerTunnelEvents, TunnelEventState};
-pub use server::{OpenTunnelStreamError, ServerTunnel};
+pub use endpoint::{
+    EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
+};
+pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
+pub use relay::{OpenTunnelStreamError, RelayTunnel};
 pub use stream::{
-    ClientTunnelStream, ServerTunnelStream, TunnelReadHalf, TunnelStream, TunnelWriteHalf,
+    EndpointTunnelStream, RelayTunnelStream, TunnelReadHalf, TunnelStream, TunnelWriteHalf,
 };
 
 /// ALPN for HTTP/3 Tunnel connections. There is no fallback to `runewarp/1`.
@@ -105,7 +105,7 @@ impl Default for TunnelTiming {
 #[derive(Debug)]
 pub enum TunnelError {
     /// The authenticated connection exposed no pinned Client identity.
-    MissingClientIdentity,
+    MissingEndpointIdentity,
     /// QUIC connection ended during HTTP/3 establishment.
     Transport(quinn::ConnectionError),
     /// HTTP/3 connection setup failed.
@@ -129,7 +129,7 @@ pub enum TunnelError {
 }
 
 impl TunnelError {
-    pub(crate) fn is_unauthorized_client_identity(&self) -> bool {
+    pub(crate) fn is_unauthorized_endpoint_identity(&self) -> bool {
         matches!(self, Self::Transport(error) if crate::quic::is_tls_access_denied(error))
     }
 
@@ -142,7 +142,7 @@ impl TunnelError {
 impl fmt::Display for TunnelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingClientIdentity => {
+            Self::MissingEndpointIdentity => {
                 formatter.write_str("tunnel connection has no pinned client identity")
             }
             Self::Transport(_) => {

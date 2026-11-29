@@ -31,8 +31,8 @@ const MAX_WRITE_CHUNK: usize = 64 * 1024;
 /// Raw WebTransport halves retain the fork's session-termination guards.
 pub type VisitorRecv = h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>;
 pub type VisitorSend = h3_webtransport::stream::SendStream<h3_quinn::SendStream<Bytes>, Bytes>;
-pub type ServerTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
-pub type ClientTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
+pub type RelayTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
+pub type EndpointTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
 
 /// Resources held until both application halves drop. The last half calls `before_drop`
 /// before releasing its transport handles, then releases this resource after those handles.

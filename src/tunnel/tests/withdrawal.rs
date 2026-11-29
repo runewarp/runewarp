@@ -12,18 +12,18 @@ use crate::tunnel::{
 };
 
 fn withdrawal_uri() -> String {
-    format!("https://{SERVER_NAME}{TUNNEL_WITHDRAWAL_PATH}")
+    format!("https://{RELAY_NAME}{TUNNEL_WITHDRAWAL_PATH}")
 }
 
-async fn pair(permits: usize) -> (Fixture, ServerTunnel, ClientTunnel) {
+async fn pair(permits: usize) -> (Fixture, RelayTunnel, EndpointTunnel) {
     let fixture = Fixture::new().expect("fixture");
-    let (server, client) = establish_pair(
+    let (relay, endpoint) = establish_pair(
         &fixture,
-        ServerRuntimeGeneration::generate(),
+        RelayRuntimeGeneration::generate(),
         Arc::new(Semaphore::new(permits)),
     )
     .await;
-    (fixture, server, client)
+    (fixture, relay, endpoint)
 }
 
 /// Send a complete bodyless withdrawal request without waiting for its response.
@@ -50,9 +50,9 @@ async fn expect_confirmed(stream: &mut RawClientStream) {
     );
 }
 
-async fn wait_until_withdrawn(server: &ServerTunnel) {
+async fn wait_until_withdrawn(relay: &RelayTunnel) {
     timeout(STEP, async {
-        while server.accepts_visitors() {
+        while relay.accepts_visitors() {
             tokio::task::yield_now().await;
         }
     })
@@ -62,14 +62,14 @@ async fn wait_until_withdrawn(server: &ServerTunnel) {
 
 /// One open Visitor whose halves both peers still hold.
 async fn active_visitor(
-    server: &ServerTunnel,
-    client: &mut ClientTunnel,
+    relay: &RelayTunnel,
+    endpoint: &mut EndpointTunnel,
 ) -> (
-    super::super::ServerTunnelStream,
-    super::super::ClientTunnelStream,
+    super::super::RelayTunnelStream,
+    super::super::EndpointTunnelStream,
 ) {
-    let remote = server.open_tunnel_stream(STEP).await.expect("Visitor");
-    let local = timeout(STEP, client.accept_tunnel_stream())
+    let remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
+    let local = timeout(STEP, endpoint.accept_tunnel_stream())
         .await
         .expect("assignment arrives")
         .expect("connection open");
@@ -78,8 +78,8 @@ async fn active_visitor(
 
 /// Finish one Visitor in both directions and drop both peers' halves.
 async fn finish_visitor(
-    mut remote: super::super::ServerTunnelStream,
-    mut local: super::super::ClientTunnelStream,
+    mut remote: super::super::RelayTunnelStream,
+    mut local: super::super::EndpointTunnelStream,
 ) {
     local.write_all(b"done").await.expect("Client bytes");
     local.shutdown().await.expect("Client FIN");
@@ -96,8 +96,8 @@ async fn finish_visitor(
 
 #[tokio::test]
 async fn incomplete_requests_do_not_commit_and_a_complete_request_does() {
-    let (_fixture, server, client) = pair(4).await;
-    let mut sender = client.send_request_for_test();
+    let (_fixture, relay, endpoint) = pair(4).await;
+    let mut sender = endpoint.send_request_for_test();
 
     // Headers without request FIN time out with 408 and leave placement eligibility intact.
     let request = Request::put(withdrawal_uri()).body(()).expect("request");
@@ -107,9 +107,9 @@ async fn incomplete_requests_do_not_commit_and_a_complete_request_does() {
         .expect("408 arrives")
         .expect("valid response");
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-    assert!(server.accepts_visitors());
+    assert!(relay.accepts_visitors());
     drop(
-        server
+        relay
             .open_tunnel_stream(STEP)
             .await
             .expect("still eligible"),
@@ -121,29 +121,29 @@ async fn incomplete_requests_do_not_commit_and_a_complete_request_does() {
     cancelled.stop_stream(Code::H3_REQUEST_CANCELLED);
     cancelled.stop_sending(Code::H3_REQUEST_CANCELLED);
     sleep(Duration::from_millis(50)).await;
-    assert!(server.accepts_visitors());
+    assert!(relay.accepts_visitors());
 
     let mut complete = send_withdrawal(&mut sender).await;
     expect_confirmed(&mut complete).await;
-    assert!(!server.accepts_visitors());
+    assert!(!relay.accepts_visitors());
     assert_eq!(
-        server.open_tunnel_stream(STEP).await.err(),
+        relay.open_tunnel_stream(STEP).await.err(),
         Some(OpenTunnelStreamError::Closed)
     );
 }
 
 #[tokio::test]
 async fn cancelling_a_committed_request_never_restores_eligibility() {
-    let (_fixture, server, mut client) = pair(4).await;
-    let (remote, local) = active_visitor(&server, &mut client).await;
-    let mut sender = client.send_request_for_test();
+    let (_fixture, relay, mut endpoint) = pair(4).await;
+    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
+    let mut sender = endpoint.send_request_for_test();
 
     let mut first = send_withdrawal(&mut sender).await;
-    wait_until_withdrawn(&server).await;
+    wait_until_withdrawn(&relay).await;
     first.stop_sending(Code::H3_REQUEST_CANCELLED);
     drop(first);
     sleep(Duration::from_millis(50)).await;
-    assert!(!server.accepts_visitors());
+    assert!(!relay.accepts_visitors());
 
     // A later request joins the same quiescence point.
     let mut second = send_withdrawal(&mut sender).await;
@@ -153,10 +153,10 @@ async fn cancelling_a_committed_request_never_restores_eligibility() {
 
 #[tokio::test]
 async fn confirmation_waits_for_an_active_visitor_and_pending_opens_end() {
-    let (_fixture, server, mut client) = pair(1).await;
-    let (remote, local) = active_visitor(&server, &mut client).await;
+    let (_fixture, relay, mut endpoint) = pair(1).await;
+    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
     // With the only permit active, this open waits for credit and is not committed work.
-    let pending = server.open_tunnel_stream(STEP);
+    let pending = relay.open_tunnel_stream(STEP);
     tokio::pin!(pending);
     assert!(
         timeout(Duration::from_millis(50), &mut pending)
@@ -164,7 +164,7 @@ async fn confirmation_waits_for_an_active_visitor_and_pending_opens_end() {
             .is_err()
     );
 
-    let mut sender = client.send_request_for_test();
+    let mut sender = endpoint.send_request_for_test();
     let mut withdrawal = send_withdrawal(&mut sender).await;
     assert_eq!(
         timeout(STEP, pending)
@@ -186,12 +186,12 @@ async fn confirmation_waits_for_an_active_visitor_and_pending_opens_end() {
 
 #[tokio::test]
 async fn duplicates_share_quiescence_and_never_extend_the_close_timeout() {
-    let (_fixture, server, mut client) = pair(4).await;
-    let (remote, local) = active_visitor(&server, &mut client).await;
-    let mut sender = client.send_request_for_test();
+    let (_fixture, relay, mut endpoint) = pair(4).await;
+    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
+    let mut sender = endpoint.send_request_for_test();
     let mut first = send_withdrawal(&mut sender).await;
     let mut second = send_withdrawal(&mut sender).await;
-    wait_until_withdrawn(&server).await;
+    wait_until_withdrawn(&relay).await;
 
     finish_visitor(remote, local).await;
     expect_confirmed(&mut first).await;
@@ -202,7 +202,7 @@ async fn duplicates_share_quiescence_and_never_extend_the_close_timeout() {
     let mut late = send_withdrawal(&mut sender).await;
     expect_confirmed(&mut late).await;
 
-    timeout(STEP, server.closed()).await.expect("Server closes");
+    timeout(STEP, relay.closed()).await.expect("Server closes");
     let elapsed = confirmed_at.elapsed();
     assert!(
         elapsed < fast_timing().post_quiescence_close + Duration::from_millis(150),
@@ -211,14 +211,14 @@ async fn duplicates_share_quiescence_and_never_extend_the_close_timeout() {
 }
 
 #[tokio::test]
-async fn server_closes_a_quiescent_connection_the_client_leaves_open() {
-    let (_fixture, _server, client) = pair(4).await;
-    let mut sender = client.send_request_for_test();
+async fn relay_closes_a_quiescent_connection_the_endpoint_leaves_open() {
+    let (_fixture, _relay, endpoint) = pair(4).await;
+    let mut sender = endpoint.send_request_for_test();
     let mut withdrawal = send_withdrawal(&mut sender).await;
     expect_confirmed(&mut withdrawal).await;
     let confirmed_at = Instant::now();
 
-    let error = timeout(STEP, client.closed())
+    let error = timeout(STEP, endpoint.closed())
         .await
         .expect("Server enforces the close");
     let elapsed = confirmed_at.elapsed();
@@ -234,8 +234,8 @@ async fn server_closes_a_quiescent_connection_the_client_leaves_open() {
 
 #[tokio::test]
 async fn invalid_withdrawal_requests_get_bodyless_statuses_and_do_not_commit() {
-    let (_fixture, server, client) = pair(4).await;
-    let mut sender = client.send_request_for_test();
+    let (_fixture, relay, endpoint) = pair(4).await;
+    let mut sender = endpoint.send_request_for_test();
 
     let (response, _) = raw_request(&mut sender, Method::GET, &withdrawal_uri()).await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -252,7 +252,7 @@ async fn invalid_withdrawal_requests_get_bodyless_statuses_and_do_not_commit() {
     let (response, _) = raw_request(
         &mut sender,
         Method::PUT,
-        &format!("https://{SERVER_NAME}/v1/tunnel/withdrawals"),
+        &format!("https://{RELAY_NAME}/v1/tunnel/withdrawals"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -271,9 +271,9 @@ async fn invalid_withdrawal_requests_get_bodyless_statuses_and_do_not_commit() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     sleep(Duration::from_millis(50)).await;
-    assert!(server.accepts_visitors());
+    assert!(relay.accepts_visitors());
     drop(
-        server
+        relay
             .open_tunnel_stream(STEP)
             .await
             .expect("still eligible"),
@@ -284,15 +284,11 @@ async fn invalid_withdrawal_requests_get_bodyless_statuses_and_do_not_commit() {
 async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finish() {
     let budget = Arc::new(Semaphore::new(8));
     let fixture = Fixture::new().expect("fixture");
-    let (server, mut client) = establish_pair(
-        &fixture,
-        ServerRuntimeGeneration::generate(),
-        budget.clone(),
-    )
-    .await;
-    let (remote, local) = active_visitor(&server, &mut client).await;
+    let (relay, mut endpoint) =
+        establish_pair(&fixture, RelayRuntimeGeneration::generate(), budget.clone()).await;
+    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
     timeout(STEP, async {
-        while client.visitor_credit_counts() != (1, 7) {
+        while endpoint.visitor_credit_counts() != (1, 7) {
             tokio::task::yield_now().await;
         }
     })
@@ -302,21 +298,21 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
     // Withdrawal stops replenishment, but offered credit stays reserved until the Server
     // confirms: a Visitor it commits first must still find its permit, even if a sibling is
     // waiting on the budget and the withdrawal request has not been sent yet.
-    let withdrawal = client.withdrawal();
+    let withdrawal = endpoint.withdrawal();
     let mut sibling = Box::pin(budget.clone().acquire_owned());
     assert!(
         timeout(Duration::from_millis(50), &mut sibling)
             .await
             .is_err()
     );
-    assert_eq!(client.visitor_credit_counts(), (1, 7));
-    let (second_remote, second_local) = active_visitor(&server, &mut client).await;
-    assert_eq!(client.guard_rejections(), 0);
-    assert_eq!(client.visitor_credit_counts(), (2, 6));
+    assert_eq!(endpoint.visitor_credit_counts(), (1, 7));
+    let (second_remote, second_local) = active_visitor(&relay, &mut endpoint).await;
+    assert_eq!(endpoint.guard_rejections(), 0);
+    assert_eq!(endpoint.visitor_credit_counts(), (2, 6));
     drop(sibling);
 
     let withdrawal = tokio::spawn(withdrawal);
-    wait_until_withdrawn(&server).await;
+    wait_until_withdrawn(&relay).await;
     assert!(!withdrawal.is_finished());
 
     finish_visitor(second_remote, second_local).await;
@@ -327,7 +323,7 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
         .expect("task");
     assert_eq!(outcome, WithdrawalOutcome::Confirmed);
     // The Client closes right after 204, well before the Server's post-quiescence close.
-    timeout(fast_timing().post_quiescence_close / 2, server.closed())
+    timeout(fast_timing().post_quiescence_close / 2, relay.closed())
         .await
         .expect("the Client closes the connection");
     assert_eq!(budget.available_permits(), 8);
@@ -335,8 +331,8 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
 
 #[tokio::test]
 async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
-    let (_fixture, server, mut client) = pair(4).await;
-    let (mut remote, mut local) = active_visitor(&server, &mut client).await;
+    let (_fixture, relay, mut endpoint) = pair(4).await;
+    let (mut remote, mut local) = active_visitor(&relay, &mut endpoint).await;
     // The Server-side Visitor ends while the Client handler still holds its lease.
     local.shutdown().await.expect("Client FIN");
     remote
@@ -346,9 +342,9 @@ async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
     remote.shutdown().await.expect("Server FIN");
     drop(remote);
 
-    let withdrawal = tokio::spawn(client.withdrawal());
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
     timeout(STEP, async {
-        while !client.withdrawal_confirmed() {
+        while !endpoint.withdrawal_confirmed() {
             tokio::task::yield_now().await;
         }
     })
@@ -375,12 +371,12 @@ async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
 
 #[tokio::test]
 async fn revocation_during_withdrawal_leaves_the_drain_unconfirmed() {
-    let (_fixture, server, mut client) = pair(4).await;
-    let (_remote, _local) = active_visitor(&server, &mut client).await;
-    let withdrawal = tokio::spawn(client.withdrawal());
-    wait_until_withdrawn(&server).await;
+    let (_fixture, relay, mut endpoint) = pair(4).await;
+    let (_remote, _local) = active_visitor(&relay, &mut endpoint).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    wait_until_withdrawn(&relay).await;
 
-    server.close(b"authorization revoked");
+    relay.close(b"authorization revoked");
     let outcome = timeout(STEP, withdrawal)
         .await
         .expect("withdrawal finishes")
@@ -392,16 +388,16 @@ async fn revocation_during_withdrawal_leaves_the_drain_unconfirmed() {
 }
 
 #[tokio::test]
-async fn server_goaway_leaves_a_later_withdrawal_unconfirmed() {
-    let (_fixture, server, mut client) = pair(4).await;
-    let (remote, local) = active_visitor(&server, &mut client).await;
-    let server = Arc::new(server);
+async fn relay_goaway_leaves_a_later_withdrawal_unconfirmed() {
+    let (_fixture, relay, mut endpoint) = pair(4).await;
+    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
+    let relay = Arc::new(relay);
     let shutdown = tokio::spawn({
-        let server = server.clone();
-        async move { server.shutdown(STEP).await }
+        let relay = relay.clone();
+        async move { relay.shutdown(STEP).await }
     });
     timeout(STEP, async {
-        while server.open_tunnel_stream(STEP).await.err() != Some(OpenTunnelStreamError::Closed) {
+        while relay.open_tunnel_stream(STEP).await.err() != Some(OpenTunnelStreamError::Closed) {
             tokio::task::yield_now().await;
         }
     })
@@ -410,7 +406,7 @@ async fn server_goaway_leaves_a_later_withdrawal_unconfirmed() {
     // Give the Client time to process GOAWAY before it withdraws.
     sleep(Duration::from_millis(50)).await;
 
-    let outcome = timeout(STEP, client.withdrawal())
+    let outcome = timeout(STEP, endpoint.withdrawal())
         .await
         .expect("withdrawal finishes");
     assert_eq!(
@@ -437,16 +433,16 @@ enum Scripted {
 }
 
 /// A raw Server that passes the gate, accepts the session and answers withdrawals from `script`.
-async fn scripted_client(
+async fn scripted_endpoint(
     script: Vec<Scripted>,
-) -> (ClientTunnel, Arc<AtomicUsize>, JoinHandle<()>) {
+) -> (EndpointTunnel, Arc<AtomicUsize>, JoinHandle<()>) {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
     let withdrawals = Arc::new(AtomicUsize::new(0));
     let observed = withdrawals.clone();
     let task = tokio::spawn(async move {
         let _fixture = fixture;
-        let core = raw_server(server_connection).await;
+        let core = raw_relay(relay_connection).await;
         let (mut driver, acceptor) = h3_webtransport::server::new(core, Default::default());
         let mut retained = Vec::new();
         let mut sessions = Vec::new();
@@ -457,7 +453,7 @@ async fn scripted_client(
             if request.method() == Method::GET {
                 respond_events(
                     &mut stream,
-                    &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+                    &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
                 )
                 .await;
                 retained.push(stream);
@@ -499,19 +495,19 @@ async fn scripted_client(
             }
         }
     });
-    let client = ClientTunnel::establish_with_timing(
-        client_connection,
-        &server_hostname(),
+    let endpoint = EndpointTunnel::establish_with_timing(
+        endpoint_connection,
+        &relay_hostname(),
         no_credit(),
         fast_timing(),
     )
     .await
     .expect("Client establishes");
-    (client, withdrawals, task)
+    (endpoint, withdrawals, task)
 }
 
 #[tokio::test]
-async fn client_retries_once_after_a_response_less_failure_or_408() {
+async fn endpoint_retries_once_after_a_response_less_failure_or_408() {
     for (script, expected, attempts) in [
         (
             vec![Scripted::Reset, Scripted::Status(StatusCode::NO_CONTENT)],
@@ -548,19 +544,21 @@ async fn client_retries_once_after_a_response_less_failure_or_408() {
             2,
         ),
     ] {
-        let (client, withdrawals, task) = scripted_client(script).await;
-        let outcome = timeout(STEP, client.withdrawal())
+        let (endpoint, withdrawals, task) = scripted_endpoint(script).await;
+        let outcome = timeout(STEP, endpoint.withdrawal())
             .await
             .expect("withdrawal finishes");
         assert_eq!(outcome, expected);
         assert_eq!(withdrawals.load(Ordering::SeqCst), attempts);
-        timeout(STEP, client.closed()).await.expect("Client closes");
+        timeout(STEP, endpoint.closed())
+            .await
+            .expect("Client closes");
         task.abort();
     }
 }
 
 #[tokio::test]
-async fn client_maps_explicit_rejections_and_malformed_confirmations_to_protocol_failures() {
+async fn endpoint_maps_explicit_rejections_and_malformed_confirmations_to_protocol_failures() {
     for (scripted, expected) in [
         (
             Scripted::Status(StatusCode::BAD_REQUEST),
@@ -591,13 +589,15 @@ async fn client_maps_explicit_rejections_and_malformed_confirmations_to_protocol
             ProtocolFailure::MalformedConfirmation,
         ),
     ] {
-        let (client, withdrawals, task) = scripted_client(vec![scripted]).await;
-        let outcome = timeout(STEP, client.withdrawal())
+        let (endpoint, withdrawals, task) = scripted_endpoint(vec![scripted]).await;
+        let outcome = timeout(STEP, endpoint.withdrawal())
             .await
             .expect("withdrawal finishes");
         assert_eq!(outcome, WithdrawalOutcome::ProtocolFailure(expected));
         assert_eq!(withdrawals.load(Ordering::SeqCst), 1, "never retried");
-        timeout(STEP, client.closed()).await.expect("Client closes");
+        timeout(STEP, endpoint.closed())
+            .await
+            .expect("Client closes");
         task.abort();
     }
 }

@@ -16,13 +16,13 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
         return Ok(());
     }
     // The Server mints its generation before trace export starts, as `runewarp server` does.
-    let generation = crate::ServerRuntimeGeneration::generate();
-    let captured = CapturedSpans::with_role(1.0, crate::TraceRole::Server(generation));
+    let generation = crate::RelayRuntimeGeneration::generate();
+    let captured = CapturedSpans::with_role(1.0, crate::TraceRole::Relay(generation));
     let logs = JsonLogs::install(captured.provider());
     let directory = tempfile::tempdir()?;
     setup(directory.path())?;
     let identity = crate::IdentityKey::read(&directory.path().join(crate::IDENTITY_KEY_FILENAME))?
-        .client_identity()
+        .endpoint_identity()
         .to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend_address = listener.local_addr()?;
@@ -41,14 +41,13 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let server_settings = crate::load_server_config(&directory.path().join("server.toml"))?;
-    let server =
-        crate::ServerRuntime::prepare(&server_settings, address(0), tunnel_bind, generation)
-            .await?;
-    let public = server.public_addr()?;
-    let port = server.tunnel_addr()?.port();
-    let shutdown = server.shutdown();
-    let server = tokio::spawn(server.run());
+    let relay_settings = crate::load_relay_config(&directory.path().join("server.toml"))?;
+    let relay =
+        crate::RelayRuntime::prepare(&relay_settings, address(0), tunnel_bind, generation).await?;
+    let public = relay.visitor_addr()?;
+    let port = relay.tunnel_addr()?.port();
+    let shutdown = relay.shutdown();
+    let relay = tokio::spawn(relay.run());
     let config_path = directory.path().join("client.toml");
     std::fs::write(
         &config_path,
@@ -56,14 +55,14 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
             "[client]\nserver-address = \"localhost:{port}\"\nserver-trust = \"ca-file\"\nserver-ca-file = \"cert/server-ca.crt\"\nidentity-key = \"identity.key\"\n[[client.services]]\nbackend-address = \"{backend_address}\"\n"
         ),
     )?;
-    let settings = crate::load_client_config(&config_path)?;
-    let runtime = crate::ClientRuntime::prepare(&settings, tunnel_bind).await?;
+    let settings = crate::load_endpoint_config(&config_path)?;
+    let runtime = crate::EndpointRuntime::prepare(&settings, tunnel_bind).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let client = runtime.run(async {
+    let endpoint = runtime.run(async {
         let _ = stopped.await;
         Ok(crate::ShutdownMode::Fast)
     });
-    tokio::pin!(client);
+    tokio::pin!(endpoint);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let ready = async {
@@ -84,7 +83,7 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     };
     let visitor = tokio::select! {
         visitor = ready => visitor?,
-        result = &mut client => return Err(format!("Client exited early: {result:?}").into()),
+        result = &mut endpoint => return Err(format!("Client exited early: {result:?}").into()),
     };
 
     // The echoing Visitor is still open, so every span below ended before Visitor close.
@@ -164,8 +163,8 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     drop(visitor);
     let _ = stop.send(());
     shutdown.begin_fast();
-    tokio::time::timeout(Duration::from_secs(5), client).await??;
-    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    tokio::time::timeout(Duration::from_secs(5), endpoint).await??;
+    tokio::time::timeout(Duration::from_secs(5), relay).await???;
     backend.abort();
     Ok(())
 }

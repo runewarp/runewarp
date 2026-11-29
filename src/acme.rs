@@ -20,7 +20,7 @@ pub(crate) type ManagedAcmeState = AcmeState<io::Error>;
 /// Builds an ACME state for the given hostname set.
 /// Runewarp reuses the same state directory so the Let's Encrypt account cache can
 /// still be shared across independently managed hostnames.
-pub(crate) fn build_client_acme_state(
+pub(crate) fn build_endpoint_acme_state(
     hostnames: &[String],
     email: &str,
     state_directory: &Path,
@@ -46,7 +46,7 @@ pub(crate) struct ManagedAcmeRuntime {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AcmeLifecycle {
-    Client {
+    Endpoint {
         public_hostname: String,
         next_deployment: NextDeployment,
     },
@@ -64,7 +64,7 @@ enum CachedCertificateInspection {
 }
 
 impl AcmeLifecycle {
-    pub(crate) async fn client(public_hostname: &str, state_directory: &Path) -> Self {
+    pub(crate) async fn endpoint(public_hostname: &str, state_directory: &Path) -> Self {
         let inspection = inspect_cached_certificate(
             &[public_hostname.to_owned()],
             state_directory,
@@ -72,10 +72,10 @@ impl AcmeLifecycle {
         )
         .await;
         emit_startup_inspection(
-            std::iter::once(AcmeRole::Client { public_hostname }),
+            std::iter::once(AcmeRole::Endpoint { public_hostname }),
             &inspection,
         );
-        Self::Client {
+        Self::Endpoint {
             public_hostname: public_hostname.to_owned(),
             next_deployment: next_deployment_for_inspection(&inspection),
         }
@@ -108,10 +108,10 @@ impl AcmeLifecycle {
 
     fn emit(&self, event: AcmeEvent<'_>) {
         match self {
-            Self::Client {
+            Self::Endpoint {
                 public_hostname, ..
             } => runtime_log::acme(
-                AcmeRole::Client {
+                AcmeRole::Endpoint {
                     public_hostname: public_hostname.as_str(),
                 },
                 event,
@@ -121,7 +121,7 @@ impl AcmeLifecycle {
 
     fn next_deployment(&self) -> NextDeployment {
         match self {
-            Self::Client {
+            Self::Endpoint {
                 next_deployment, ..
             } => next_deployment.clone(),
         }
@@ -129,7 +129,7 @@ impl AcmeLifecycle {
 
     fn set_next_deployment(&mut self, next: NextDeployment) {
         match self {
-            Self::Client {
+            Self::Endpoint {
                 next_deployment, ..
             } => *next_deployment = next,
         }
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn deployed_new_certificate_switches_from_first_issuance_to_renewal() {
-        let mut lifecycle = AcmeLifecycle::Client {
+        let mut lifecycle = AcmeLifecycle::Endpoint {
             public_hostname: "tunnel.example.test".to_owned(),
             next_deployment: NextDeployment::FirstIssuance,
         };
@@ -372,7 +372,7 @@ mod tests {
 
         assert_eq!(
             lifecycle,
-            AcmeLifecycle::Client {
+            AcmeLifecycle::Endpoint {
                 public_hostname: "tunnel.example.test".to_owned(),
                 next_deployment: NextDeployment::Renewal,
             }

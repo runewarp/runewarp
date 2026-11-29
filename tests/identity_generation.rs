@@ -1,12 +1,14 @@
 //! Identity key contract: accepted key files, rejected key files and the in-memory certificate.
 
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PublicKeyData};
-use runewarp::{ClientIdentity, IdentityKey, IdentityRole, client_identity_from_certificate_der};
+use runewarp::{
+    EndpointIdentity, IdentityKey, IdentityRole, endpoint_identity_from_certificate_der,
+};
 use sha2::{Digest, Sha256};
 
 mod common;
 
-use common::assert_generated_client_identity_certificate_profile;
+use common::assert_generated_endpoint_identity_certificate_profile;
 
 fn fingerprint_of(key: &KeyPair) -> String {
     Sha256::digest(key.subject_public_key_info())
@@ -37,8 +39,8 @@ const FIXED_P256_FINGERPRINT: &str =
 fn a_fixed_pkcs8_p256_key_keeps_its_independently_computed_fingerprint() {
     let key = IdentityKey::from_pem(FIXED_P256_PKCS8_KEY).unwrap();
 
-    assert_eq!(key.client_identity().to_string(), FIXED_P256_FINGERPRINT);
-    assert_eq!(key.server_identity().to_string(), FIXED_P256_FINGERPRINT);
+    assert_eq!(key.endpoint_identity().to_string(), FIXED_P256_FINGERPRINT);
+    assert_eq!(key.relay_identity().to_string(), FIXED_P256_FINGERPRINT);
 }
 
 #[test]
@@ -49,11 +51,11 @@ fn released_pkcs8_p256_keys_load_and_keep_their_fingerprint() {
     let loaded = IdentityKey::from_pem(&released.serialize_pem()).unwrap();
 
     assert_eq!(
-        loaded.client_identity().to_string(),
+        loaded.endpoint_identity().to_string(),
         fingerprint_of(&released)
     );
     assert_eq!(
-        loaded.server_identity().to_string(),
+        loaded.relay_identity().to_string(),
         fingerprint_of(&released)
     );
 }
@@ -108,7 +110,7 @@ fn other_algorithms_encrypted_and_multi_block_files_are_rejected() {
     assert!(error_message(encrypted).contains("encrypted"));
 
     let key = IdentityKey::generate().unwrap();
-    let generated = common::generate_client_identity().unwrap();
+    let generated = common::generate_endpoint_identity().unwrap();
     let multi_block = format!("{}{}", key.to_pem(), generated.certificate_pem);
     assert!(error_message(&multi_block).contains("exactly one PEM block"));
 
@@ -119,19 +121,19 @@ fn other_algorithms_encrypted_and_multi_block_files_are_rejected() {
 fn in_memory_certificates_pin_the_key_spki_for_both_roles() {
     let key = IdentityKey::generate().unwrap();
 
-    for role in [IdentityRole::Client, IdentityRole::Server] {
+    for role in [IdentityRole::Endpoint, IdentityRole::Relay] {
         let credentials = key.tls_credentials(role).unwrap();
         let certificate = credentials.cert_chain[0].as_ref();
         let (_, parsed) = x509_parser::parse_x509_certificate(certificate).unwrap();
 
-        assert_generated_client_identity_certificate_profile(certificate);
+        assert_generated_endpoint_identity_certificate_profile(certificate);
         assert_eq!(
-            ClientIdentity::from_subject_public_key_info(parsed.tbs_certificate.subject_pki.raw),
-            key.client_identity()
+            EndpointIdentity::from_subject_public_key_info(parsed.tbs_certificate.subject_pki.raw),
+            key.endpoint_identity()
         );
         assert_eq!(
-            client_identity_from_certificate_der(certificate).unwrap(),
-            key.client_identity()
+            endpoint_identity_from_certificate_der(certificate).unwrap(),
+            key.endpoint_identity()
         );
     }
 }

@@ -50,12 +50,12 @@ pub(crate) fn client_hello() -> Result<Vec<u8>, Box<dyn Error>> {
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
-    let mut client = rustls::ClientConnection::new(
+    let mut endpoint = rustls::ClientConnection::new(
         Arc::new(config),
         rustls::pki_types::ServerName::try_from("app.example.test")?,
     )?;
     let mut hello = Vec::new();
-    client.write_tls(&mut hello)?;
+    endpoint.write_tls(&mut hello)?;
     Ok(hello)
 }
 
@@ -105,7 +105,7 @@ fn install_logger(role: crate::TraceRole) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
-    crate::initialize_manual_server_certificate(&directory.join("cert"), "localhost")?;
+    crate::initialize_manual_relay_certificate(&directory.join("cert"), "localhost")?;
     let key = crate::IdentityKey::generate()?;
     std::fs::write(directory.join(crate::IDENTITY_KEY_FILENAME), key.to_pem())?;
     // Concurrent-scrape runs bind each Server's metrics listener on an ephemeral port.
@@ -118,7 +118,7 @@ pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
         directory.join("server.toml"),
         format!(
             "[server]\nhostname = \"localhost\"\ncert-dir = \"cert\"\n{metrics}[[server.tunnels]]\npublic-hostnames = [\"app.example.test\"]\nclient-identity = \"{}\"\n",
-            key.client_identity()
+            key.endpoint_identity()
         ),
     )?;
     Ok(())
@@ -145,30 +145,30 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                 setup(&directory)?;
             }
             "server" => {
-                let generation = crate::ServerRuntimeGeneration::generate();
-                install_logger(crate::TraceRole::Server(generation))?;
+                let generation = crate::RelayRuntimeGeneration::generate();
+                install_logger(crate::TraceRole::Relay(generation))?;
                 let id = std::env::var("RUNEWARP_BENCH_ID")?;
-                let config = crate::load_server_config(&directory.join("server.toml"))?;
-                let server =
-                    crate::ServerRuntime::prepare(&config, address(0), tunnel_bind, generation)
+                let config = crate::load_relay_config(&directory.join("server.toml"))?;
+                let relay =
+                    crate::RelayRuntime::prepare(&config, address(0), tunnel_bind, generation)
                         .await?;
                 write_json(&directory.join(format!("server-{id}.ready")), serde_json::json!({
-                    "public": server.public_addr()?.to_string(), "tunnel": server.tunnel_addr()?.to_string(),
-                    "metrics": server.metrics_addr().map(|address| address.to_string())
+                    "public": relay.visitor_addr()?.to_string(), "tunnel": relay.tunnel_addr()?.to_string(),
+                    "metrics": relay.metrics_addr().map(|address| address.to_string())
                 }))?;
-                let shutdown = server.shutdown();
+                let shutdown = relay.shutdown();
                 tokio::select! {
-                    result = server.run() => result?,
+                    result = relay.run() => result?,
                     _ = stopping(&directory) => { shutdown.begin_fast(); }
                 }
                 write_json(&directory.join(format!("server-{id}.counts.json")), counts())?;
             }
             "client" => {
-                install_logger(crate::TraceRole::Client)?;
-                let config = crate::load_client_config(&directory.join("client.toml"))?;
-                let client = crate::ClientRuntime::prepare(&config, tunnel_bind).await?;
+                install_logger(crate::TraceRole::Endpoint)?;
+                let config = crate::load_endpoint_config(&directory.join("client.toml"))?;
+                let endpoint = crate::EndpointRuntime::prepare(&config, tunnel_bind).await?;
                 write_json(&directory.join("client.ready"), serde_json::json!({
-                    "metrics": client.metrics_addr().map(|address| address.to_string())
+                    "metrics": endpoint.metrics_addr().map(|address| address.to_string())
                 }))?;
                 let announce = async {
                     loop {
@@ -177,7 +177,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                     }
                 };
                 tokio::select! {
-                    result = client.run(async { stopping(&directory).await; Ok(crate::ShutdownMode::Fast) }) => result?,
+                    result = endpoint.run(async { stopping(&directory).await; Ok(crate::ShutdownMode::Fast) }) => result?,
                     _ = announce => {}
                 }
                 write_json(&directory.join("client.counts.json"), counts())?;

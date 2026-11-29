@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// Writes a Client config that logs startup lines, then fails on the invalid CA file.
-fn write_failing_client_config(dir: &Path, log_format: Option<&str>) {
+fn write_failing_endpoint_config(dir: &Path, log_format: Option<&str>) {
     Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(dir)
@@ -45,7 +45,7 @@ backend-address = "127.0.0.1:443"
     .unwrap();
 }
 
-fn run_failing_client(dir: &Path, extra_args: &[&str]) -> String {
+fn run_failing_endpoint(dir: &Path, extra_args: &[&str]) -> String {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(dir)
@@ -89,11 +89,11 @@ fn assert_json_lines(stderr: &str, expected_messages: &[(&str, &str)]) {
 }
 
 #[test]
-fn client_text_log_format_is_the_default() {
+fn endpoint_text_log_format_is_the_default() {
     let tempdir = tempdir().unwrap();
-    write_failing_client_config(tempdir.path(), None);
+    write_failing_endpoint_config(tempdir.path(), None);
 
-    let stderr = run_failing_client(tempdir.path(), &[]);
+    let stderr = run_failing_endpoint(tempdir.path(), &[]);
 
     let lines = stderr.lines().collect::<Vec<_>>();
     assert!(!lines.is_empty());
@@ -115,11 +115,11 @@ fn client_text_log_format_is_the_default() {
 }
 
 #[test]
-fn client_json_log_format_from_config_emits_one_object_per_line() {
+fn endpoint_json_log_format_from_config_emits_one_object_per_line() {
     let tempdir = tempdir().unwrap();
-    write_failing_client_config(tempdir.path(), Some("json"));
+    write_failing_endpoint_config(tempdir.path(), Some("json"));
 
-    let stderr = run_failing_client(tempdir.path(), &[]);
+    let stderr = run_failing_endpoint(tempdir.path(), &[]);
 
     assert_json_lines(
         &stderr,
@@ -134,11 +134,11 @@ fn client_json_log_format_from_config_emits_one_object_per_line() {
 }
 
 #[test]
-fn client_log_format_flag_overrides_config() {
+fn endpoint_log_format_flag_overrides_config() {
     let tempdir = tempdir().unwrap();
-    write_failing_client_config(tempdir.path(), Some("text"));
+    write_failing_endpoint_config(tempdir.path(), Some("text"));
 
-    let stderr = run_failing_client(tempdir.path(), &["--log-format", "json"]);
+    let stderr = run_failing_endpoint(tempdir.path(), &["--log-format", "json"]);
 
     assert_json_lines(
         &stderr,
@@ -149,9 +149,9 @@ fn client_log_format_flag_overrides_config() {
 #[test]
 fn invalid_log_format_in_config_is_rejected() {
     let tempdir = tempdir().unwrap();
-    write_failing_client_config(tempdir.path(), Some("yaml"));
+    write_failing_endpoint_config(tempdir.path(), Some("yaml"));
 
-    let stderr = run_failing_client(tempdir.path(), &[]);
+    let stderr = run_failing_endpoint(tempdir.path(), &[]);
 
     assert!(stderr.contains("failed to parse [config]"), "{stderr}");
     assert!(!stderr.contains("no certificates found"));
@@ -170,7 +170,7 @@ fn invalid_log_format_flag_is_rejected() {
 }
 
 #[test]
-fn server_json_log_format_from_flag_logs_bind_failure_as_json() {
+fn relay_json_log_format_from_flag_logs_bind_failure_as_json() {
     let tempdir = tempdir().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied_address = occupied.local_addr().unwrap();
@@ -224,7 +224,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn log_format_flag_is_rejected_for_server_cert_subcommands() {
+fn log_format_flag_is_rejected_for_relay_cert_subcommands() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .args(["server", "--log-format", "json", "cert", "renew"])
@@ -236,7 +236,7 @@ fn log_format_flag_is_rejected_for_server_cert_subcommands() {
 }
 
 #[test]
-fn log_format_flag_is_rejected_for_client_identity_subcommands() {
+fn log_format_flag_is_rejected_for_endpoint_identity_subcommands() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .args(["client", "--log-format", "json", "identity", "show"])

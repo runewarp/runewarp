@@ -12,8 +12,8 @@ use x509_parser::parse_x509_certificate;
 
 use crate::quic::QuicConfigError;
 
-pub(crate) const SERVER_CERT_FILENAME: &str = "server.crt";
-pub(crate) const SERVER_KEY_FILENAME: &str = "server.key";
+pub(crate) const RELAY_CERT_FILENAME: &str = "server.crt";
+pub(crate) const RELAY_KEY_FILENAME: &str = "server.key";
 
 #[derive(Debug)]
 pub(crate) enum TlsMaterialError {
@@ -45,7 +45,7 @@ pub(crate) enum TlsMaterialError {
     InvalidCertificateAuthority {
         path: PathBuf,
     },
-    InvalidServerCertificate {
+    InvalidRelayCertificate {
         server_name: String,
         source: rustls::Error,
     },
@@ -91,7 +91,7 @@ impl fmt::Display for TlsMaterialError {
                 "{} must contain a CA certificate that issued the server certificate",
                 path.display()
             ),
-            Self::InvalidServerCertificate { server_name, .. } => write!(
+            Self::InvalidRelayCertificate { server_name, .. } => write!(
                 formatter,
                 "server certificate is not valid for {server_name}"
             ),
@@ -107,7 +107,7 @@ impl std::error::Error for TlsMaterialError {
             Self::ParsePem { source, .. } => Some(source),
             Self::AddRootCertificate { source, .. } => Some(source),
             Self::BuildServerVerifier(source) => Some(source),
-            Self::InvalidServerCertificate { source, .. } => Some(source),
+            Self::InvalidRelayCertificate { source, .. } => Some(source),
             Self::InvalidConfiguration(source) => Some(source),
             Self::MissingCertificate { .. }
             | Self::MissingPrivateKey { .. }
@@ -165,11 +165,11 @@ pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, Tl
     }
 }
 
-pub(crate) fn validate_server_tls_material(
+pub(crate) fn validate_relay_tls_material(
     cert_file: &Path,
     key_file: &Path,
     ca_file: &Path,
-    server_hostname: &str,
+    relay_hostname: &str,
 ) -> Result<(), TlsMaterialError> {
     let cert_chain = load_certificate_chain(cert_file)?;
     let private_key = load_private_key(key_file)?;
@@ -207,15 +207,15 @@ pub(crate) fn validate_server_tls_material(
             path: ca_file.to_path_buf(),
         });
     }
-    if server_hostname.is_empty() {
+    if relay_hostname.is_empty() {
         return Ok(());
     }
     let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
         .build()
         .map_err(TlsMaterialError::BuildServerVerifier)?;
-    let server_name = ServerName::try_from(server_hostname.to_owned()).map_err(|_| {
+    let server_name = ServerName::try_from(relay_hostname.to_owned()).map_err(|_| {
         TlsMaterialError::InvalidServerName {
-            server_name: server_hostname.to_owned(),
+            server_name: relay_hostname.to_owned(),
         }
     })?;
     verifier
@@ -226,8 +226,8 @@ pub(crate) fn validate_server_tls_material(
             &[],
             UnixTime::now(),
         )
-        .map_err(|source| TlsMaterialError::InvalidServerCertificate {
-            server_name: server_hostname.to_owned(),
+        .map_err(|source| TlsMaterialError::InvalidRelayCertificate {
+            server_name: relay_hostname.to_owned(),
             source,
         })?;
     Ok(())

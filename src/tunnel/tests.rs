@@ -20,14 +20,14 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use super::events::{ServerRuntimeGeneration, TunnelEventState};
+use super::events::{RelayRuntimeGeneration, TunnelEventState};
 use super::{
-    ClientTunnel, ServerTunnel, TUNNEL_EVENTS_PATH, TunnelError, TunnelTiming,
-    make_client_tunnel_h3_config, make_server_tunnel_h3_config,
+    EndpointTunnel, RelayTunnel, TUNNEL_EVENTS_PATH, TunnelError, TunnelTiming,
+    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
 };
-use crate::quic::StaticClientIdentityAdmission;
+use crate::quic::StaticEndpointIdentityAdmission;
 use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
-use crate::{ClientIdentity, ServerHostname, generate_client_identity};
+use crate::{EndpointIdentity, RelayHostname, generate_endpoint_identity};
 
 mod candidates;
 mod sessions;
@@ -35,7 +35,7 @@ mod snapshots;
 mod streams;
 mod withdrawal;
 
-const SERVER_NAME: &str = "tunnel.example.test";
+const RELAY_NAME: &str = "tunnel.example.test";
 const STEP: Duration = Duration::from_secs(2);
 
 type RawServerConnection = h3::server::Connection<h3_quinn::Connection, Bytes>;
@@ -60,8 +60,8 @@ fn no_credit() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(0))
 }
 
-fn server_hostname() -> ServerHostname {
-    ServerHostname::try_from(SERVER_NAME).expect("valid Server hostname")
+fn relay_hostname() -> RelayHostname {
+    RelayHostname::try_from(RELAY_NAME).expect("valid Server hostname")
 }
 
 fn localhost(port: u16) -> SocketAddr {
@@ -70,13 +70,13 @@ fn localhost(port: u16) -> SocketAddr {
 
 /// Server and Client material plus endpoints for authenticated loopback connections.
 struct Fixture {
-    server_endpoint: Endpoint,
-    client_endpoint: Endpoint,
-    client_identity: ClientIdentity,
+    relay_endpoint: Endpoint,
+    endpoint_quic: Endpoint,
+    endpoint_identity: EndpointIdentity,
     server_config: quinn::ServerConfig,
-    server_certificate_pem: String,
-    client_certificate_pem: String,
-    client_key_pem: String,
+    relay_certificate_pem: String,
+    endpoint_certificate_pem: String,
+    endpoint_key_pem: String,
 }
 
 impl Fixture {
@@ -85,46 +85,48 @@ impl Fixture {
     }
 
     /// Admit only `admitted`, or the fixture's own Client identity when `None`.
-    fn with_admitted(admitted: Option<ClientIdentity>) -> io::Result<Self> {
-        let server =
-            generate_simple_self_signed(vec![SERVER_NAME.to_owned(), "localhost".to_owned()])
+    fn with_admitted(admitted: Option<EndpointIdentity>) -> io::Result<Self> {
+        let relay =
+            generate_simple_self_signed(vec![RELAY_NAME.to_owned(), "localhost".to_owned()])
                 .map_err(io::Error::other)?;
-        let server_certificate_pem = server.cert.pem();
-        let server_certificate = CertificateDer::from(server.cert);
-        let server_key: PrivateKeyDer<'static> =
-            PrivatePkcs8KeyDer::from(server.signing_key.serialize_der()).into();
+        let relay_certificate_pem = relay.cert.pem();
+        let relay_certificate = CertificateDer::from(relay.cert);
+        let relay_key: PrivateKeyDer<'static> =
+            PrivatePkcs8KeyDer::from(relay.signing_key.serialize_der()).into();
 
-        let generated = generate_client_identity().map_err(io::Error::other)?;
-        let client_chain = certificate_chain_from_pem(generated.certificate_pem.as_bytes())
+        let generated = generate_endpoint_identity().map_err(io::Error::other)?;
+        let endpoint_chain = certificate_chain_from_pem(generated.certificate_pem.as_bytes())
             .map_err(io::Error::other)?;
-        let client_key =
+        let endpoint_key =
             private_key_from_pem(generated.private_key_pem.as_bytes()).map_err(io::Error::other)?;
-        let admitted = admitted.unwrap_or_else(|| generated.client_identity.clone());
+        let admitted = admitted.unwrap_or_else(|| generated.endpoint_identity.clone());
 
-        let server_config = make_server_tunnel_h3_config(
-            vec![server_certificate.clone()],
-            server_key,
-            Arc::new(StaticClientIdentityAdmission::from_identities(&[admitted])),
+        let server_config = make_relay_tunnel_h3_config(
+            vec![relay_certificate.clone()],
+            relay_key,
+            Arc::new(StaticEndpointIdentityAdmission::from_identities(&[
+                admitted,
+            ])),
         )
         .map_err(io::Error::other)?;
-        let server_endpoint = Endpoint::server(server_config.clone(), localhost(0))?;
+        let relay_endpoint = Endpoint::server(server_config.clone(), localhost(0))?;
 
         let mut roots = RootCertStore::empty();
-        roots.add(server_certificate).map_err(io::Error::other)?;
-        let mut client_endpoint = Endpoint::client(localhost(0))?;
-        client_endpoint.set_default_client_config(
-            make_client_tunnel_h3_config(roots, client_chain, client_key)
+        roots.add(relay_certificate).map_err(io::Error::other)?;
+        let mut endpoint_quic = Endpoint::client(localhost(0))?;
+        endpoint_quic.set_default_client_config(
+            make_endpoint_tunnel_h3_config(roots, endpoint_chain, endpoint_key)
                 .map_err(io::Error::other)?,
         );
 
         Ok(Self {
-            server_endpoint,
-            client_endpoint,
-            client_identity: generated.client_identity,
+            relay_endpoint,
+            endpoint_quic,
+            endpoint_identity: generated.endpoint_identity,
             server_config,
-            server_certificate_pem,
-            client_certificate_pem: generated.certificate_pem,
-            client_key_pem: generated.private_key_pem,
+            relay_certificate_pem,
+            endpoint_certificate_pem: generated.certificate_pem,
+            endpoint_key_pem: generated.private_key_pem,
         })
     }
 
@@ -145,10 +147,10 @@ impl Fixture {
         &self,
         client_config: Option<quinn::ClientConfig>,
     ) -> io::Result<(quinn::Connection, quinn::Connection)> {
-        let server_addr = self.server_endpoint.local_addr()?;
+        let relay_addr = self.relay_endpoint.local_addr()?;
         let accept = async {
             let incoming = self
-                .server_endpoint
+                .relay_endpoint
                 .accept()
                 .await
                 .ok_or_else(|| io::Error::other("server endpoint closed"))?;
@@ -157,9 +159,9 @@ impl Fixture {
         let connect = async {
             match client_config {
                 Some(config) => self
-                    .client_endpoint
-                    .connect_with(config, server_addr, SERVER_NAME),
-                None => self.client_endpoint.connect(server_addr, SERVER_NAME),
+                    .endpoint_quic
+                    .connect_with(config, relay_addr, RELAY_NAME),
+                None => self.endpoint_quic.connect(relay_addr, RELAY_NAME),
             }
             .map_err(io::Error::other)?
             .await
@@ -173,22 +175,22 @@ impl Fixture {
 
 async fn establish_pair(
     fixture: &Fixture,
-    generation: impl Into<super::ServerTunnelEvents>,
+    generation: impl Into<super::RelayTunnelEvents>,
     budget: Arc<Semaphore>,
-) -> (ServerTunnel, ClientTunnel) {
-    let (server_connection, client_connection) =
+) -> (RelayTunnel, EndpointTunnel) {
+    let (relay_connection, endpoint_connection) =
         fixture.connect().await.expect("authenticated handshake");
-    let hostname = server_hostname();
-    let (server, client) = timeout(STEP, async {
+    let hostname = relay_hostname();
+    let (relay, endpoint) = timeout(STEP, async {
         tokio::join!(
-            ServerTunnel::establish_with_timing(
-                server_connection,
-                server_hostname(),
+            RelayTunnel::establish_with_timing(
+                relay_connection,
+                relay_hostname(),
                 generation,
                 fast_timing(),
             ),
-            ClientTunnel::establish_with_timing(
-                client_connection,
+            EndpointTunnel::establish_with_timing(
+                endpoint_connection,
                 &hostname,
                 budget,
                 fast_timing(),
@@ -198,8 +200,8 @@ async fn establish_pair(
     .await
     .expect("establishment finishes");
     (
-        server.expect("server establishes"),
-        client.expect("client passes the gate"),
+        relay.expect("server establishes"),
+        endpoint.expect("client passes the gate"),
     )
 }
 
@@ -211,7 +213,7 @@ fn application_close_code(error: &ConnectionError) -> Option<u64> {
     }
 }
 
-async fn raw_client(connection: quinn::Connection) -> (RawSendRequest, JoinHandle<()>) {
+async fn raw_endpoint(connection: quinn::Connection) -> (RawSendRequest, JoinHandle<()>) {
     let (mut driver, send_request) = h3::client::builder()
         .enable_webtransport(true)
         .enable_extended_connect(true)
@@ -227,7 +229,7 @@ async fn raw_client(connection: quinn::Connection) -> (RawSendRequest, JoinHandl
     (send_request, driver)
 }
 
-async fn raw_server(connection: quinn::Connection) -> RawServerConnection {
+async fn raw_relay(connection: quinn::Connection) -> RawServerConnection {
     h3::server::builder()
         .enable_webtransport(true)
         .enable_extended_connect(true)
@@ -303,21 +305,21 @@ async fn respond_events(stream: &mut RawServerStream, body: &[u8]) {
 }
 
 #[tokio::test]
-async fn client_passes_the_gate_with_the_server_generation() {
+async fn endpoint_passes_the_gate_with_the_relay_generation() {
     let fixture = Fixture::new().expect("fixture");
-    let generation = ServerRuntimeGeneration::generate();
+    let generation = RelayRuntimeGeneration::generate();
 
-    let (server, client) = establish_pair(&fixture, generation, no_credit()).await;
+    let (relay, endpoint) = establish_pair(&fixture, generation, no_credit()).await;
 
-    assert_eq!(client.server_generation(), generation);
-    assert_eq!(server.client_identity(), &fixture.client_identity);
+    assert_eq!(endpoint.relay_generation(), generation);
+    assert_eq!(relay.endpoint_identity(), &fixture.endpoint_identity);
 }
 
 #[tokio::test]
-async fn server_refuses_a_client_identity_it_does_not_admit() {
-    let other = generate_client_identity()
+async fn relay_refuses_an_endpoint_identity_it_does_not_admit() {
+    let other = generate_endpoint_identity()
         .expect("identity")
-        .client_identity;
+        .endpoint_identity;
     let fixture = Fixture::with_admitted(Some(other)).expect("fixture");
 
     assert!(fixture.connect().await.is_err());
@@ -326,24 +328,24 @@ async fn server_refuses_a_client_identity_it_does_not_admit() {
 #[tokio::test]
 async fn resumed_connections_never_send_application_early_data() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("first");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("first");
     // Wait for the resumption ticket, then close the first connection.
     sleep(Duration::from_millis(50)).await;
-    client_connection.close(0_u8.into(), b"");
-    drop(server_connection);
+    endpoint_connection.close(0_u8.into(), b"");
+    drop(relay_connection);
 
-    let server_addr = fixture.server_endpoint.local_addr().expect("address");
+    let relay_addr = fixture.relay_endpoint.local_addr().expect("address");
     let connecting = fixture
-        .client_endpoint
-        .connect(server_addr, SERVER_NAME)
+        .endpoint_quic
+        .connect(relay_addr, RELAY_NAME)
         .expect("second connection starts");
 
     assert!(connecting.into_0rtt().is_err());
 }
 
 #[tokio::test]
-async fn client_rejects_an_incompatible_event_stream_and_closes_the_connection() {
-    let generation = ServerRuntimeGeneration::generate();
+async fn endpoint_rejects_an_incompatible_event_stream_and_closes_the_connection() {
+    let generation = RelayRuntimeGeneration::generate();
     let legacy_state = format!("event: state\ndata: {{\"generation\":\"{generation}\"}}\n\n");
     let null_hint = format!(
         "event: snapshot\ndata: {{\"generation\":\"{generation}\",\"replacement_generation\":null}}\n\n"
@@ -358,19 +360,19 @@ async fn client_rejects_an_incompatible_event_stream_and_closes_the_connection()
         (b"data: \xff\n\n".to_vec(), "invalid-sse-framing"),
     ] {
         let fixture = Fixture::new().expect("fixture");
-        let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-        let fake_server = tokio::spawn(async move {
-            let mut connection = raw_server(server_connection.clone()).await;
+        let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+        let fake_relay = tokio::spawn(async move {
+            let mut connection = raw_relay(relay_connection.clone()).await;
             let (_, mut stream) = accept_raw_request(&mut connection).await;
             respond_events(&mut stream, &body).await;
-            let closed = server_connection.closed().await;
+            let closed = relay_connection.closed().await;
             drop((stream, connection));
             closed
         });
 
-        let result = ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+        let result = EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             no_credit(),
             fast_timing(),
         )
@@ -381,7 +383,7 @@ async fn client_rejects_an_incompatible_event_stream_and_closes_the_connection()
             "{reason}: {:?}",
             result.err()
         );
-        let closed = timeout(STEP, fake_server)
+        let closed = timeout(STEP, fake_relay)
             .await
             .expect("server sees close")
             .expect("fake server task");
@@ -394,7 +396,7 @@ async fn client_rejects_an_incompatible_event_stream_and_closes_the_connection()
 }
 
 #[tokio::test]
-async fn client_rejects_a_non_event_stream_response() {
+async fn endpoint_rejects_a_non_event_stream_response() {
     for (status, content_type, reason) in [
         (
             StatusCode::NOT_FOUND,
@@ -408,9 +410,9 @@ async fn client_rejects_a_non_event_stream_response() {
         ),
     ] {
         let fixture = Fixture::new().expect("fixture");
-        let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-        let fake_server = tokio::spawn(async move {
-            let mut connection = raw_server(server_connection.clone()).await;
+        let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+        let fake_relay = tokio::spawn(async move {
+            let mut connection = raw_relay(relay_connection.clone()).await;
             let (_, mut stream) = accept_raw_request(&mut connection).await;
             let response = Response::builder()
                 .status(status)
@@ -419,13 +421,13 @@ async fn client_rejects_a_non_event_stream_response() {
                 .expect("valid response");
             stream.send_response(response).await.expect("response sent");
             let _ = stream.finish().await;
-            let _ = server_connection.closed().await;
+            let _ = relay_connection.closed().await;
             drop(connection);
         });
 
-        let result = ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+        let result = EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             no_credit(),
             fast_timing(),
         )
@@ -436,16 +438,16 @@ async fn client_rejects_a_non_event_stream_response() {
             "{reason}: {:?}",
             result.err()
         );
-        fake_server.abort();
+        fake_relay.abort();
     }
 }
 
 #[tokio::test]
 async fn comment_keepalives_do_not_satisfy_the_gate() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let fake_server = tokio::spawn(async move {
-        let mut connection = raw_server(server_connection.clone()).await;
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let fake_relay = tokio::spawn(async move {
+        let mut connection = raw_relay(relay_connection.clone()).await;
         let (_, mut stream) = accept_raw_request(&mut connection).await;
         respond_events(&mut stream, b": keepalive\n\n").await;
         loop {
@@ -460,9 +462,9 @@ async fn comment_keepalives_do_not_satisfy_the_gate() {
         }
     });
 
-    let result = ClientTunnel::establish_with_timing(
-        client_connection,
-        &server_hostname(),
+    let result = EndpointTunnel::establish_with_timing(
+        endpoint_connection,
+        &relay_hostname(),
         no_credit(),
         fast_timing(),
     )
@@ -473,17 +475,17 @@ async fn comment_keepalives_do_not_satisfy_the_gate() {
         "{:?}",
         result.err()
     );
-    fake_server.abort();
+    fake_relay.abort();
 }
 
 #[tokio::test]
-async fn client_resubscribes_after_an_end_or_silence_and_keeps_the_connection() {
+async fn endpoint_resubscribes_after_an_end_or_silence_and_keeps_the_connection() {
     let fixture = Fixture::new().expect("fixture");
-    let generation = ServerRuntimeGeneration::generate();
+    let generation = RelayRuntimeGeneration::generate();
     let state = TunnelEventState::current(generation).encode_sse();
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let fake_server = tokio::spawn(async move {
-        let mut connection = raw_server(server_connection).await;
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let fake_relay = tokio::spawn(async move {
+        let mut connection = raw_relay(relay_connection).await;
         // First subscription ends with FIN after its state.
         let (_, mut first) = accept_raw_request(&mut connection).await;
         respond_events(&mut first, &state).await;
@@ -498,9 +500,9 @@ async fn client_resubscribes_after_an_end_or_silence_and_keeps_the_connection() 
         (request, connection, second, third, session)
     });
 
-    let client = ClientTunnel::establish_with_timing(
-        client_connection,
-        &server_hostname(),
+    let endpoint = EndpointTunnel::establish_with_timing(
+        endpoint_connection,
+        &relay_hostname(),
         no_credit(),
         fast_timing(),
     )
@@ -508,28 +510,28 @@ async fn client_resubscribes_after_an_end_or_silence_and_keeps_the_connection() 
     .expect("gate passes");
 
     let (request, _connection, _second, _third, _session) =
-        timeout(Duration::from_secs(3), fake_server)
+        timeout(Duration::from_secs(3), fake_relay)
             .await
             .expect("Client resubscribes twice")
             .expect("fake server task");
     assert_eq!(request.method(), Method::GET);
     assert_eq!(request.uri().path(), TUNNEL_EVENTS_PATH);
-    assert_eq!(client.server_generation(), generation);
+    assert_eq!(endpoint.relay_generation(), generation);
     assert!(
-        timeout(Duration::from_millis(100), client.closed())
+        timeout(Duration::from_millis(100), endpoint.closed())
             .await
             .is_err()
     );
 }
 
 #[tokio::test]
-async fn client_closes_when_the_generation_changes_on_one_connection() {
+async fn endpoint_closes_when_the_generation_changes_on_one_connection() {
     let fixture = Fixture::new().expect("fixture");
-    let first_state = TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse();
-    let second_state = TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse();
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let fake_server = tokio::spawn(async move {
-        let mut connection = raw_server(server_connection.clone()).await;
+    let first_state = TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse();
+    let second_state = TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse();
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let fake_relay = tokio::spawn(async move {
+        let mut connection = raw_relay(relay_connection.clone()).await;
         let (_, mut stream) = accept_raw_request(&mut connection).await;
         respond_events(&mut stream, &first_state).await;
         let session = accept_raw_session(&mut connection).await;
@@ -537,21 +539,21 @@ async fn client_closes_when_the_generation_changes_on_one_connection() {
             .send_data(second_state)
             .await
             .expect("changed state sent");
-        let closed = server_connection.closed().await;
+        let closed = relay_connection.closed().await;
         drop((stream, session, connection));
         closed
     });
 
-    let client = ClientTunnel::establish_with_timing(
-        client_connection,
-        &server_hostname(),
+    let endpoint = EndpointTunnel::establish_with_timing(
+        endpoint_connection,
+        &relay_hostname(),
         no_credit(),
         fast_timing(),
     )
     .await
     .expect("gate passes");
 
-    let closed = timeout(STEP, fake_server)
+    let closed = timeout(STEP, fake_relay)
         .await
         .expect("Client closes")
         .expect("fake server task");
@@ -559,25 +561,25 @@ async fn client_closes_when_the_generation_changes_on_one_connection() {
         application_close_code(&closed),
         Some(Code::H3_GENERAL_PROTOCOL_ERROR.value())
     );
-    drop(client);
+    drop(endpoint);
 }
 
 #[tokio::test]
-async fn server_sends_state_first_then_keepalives_and_supersedes_older_subscriptions() {
+async fn relay_sends_state_first_then_keepalives_and_supersedes_older_subscriptions() {
     let fixture = Fixture::new().expect("fixture");
-    let generation = ServerRuntimeGeneration::generate();
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let (server, (mut send_request, _driver)) = tokio::join!(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
+    let generation = RelayRuntimeGeneration::generate();
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, (mut send_request, _driver)) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
             generation,
             fast_timing(),
         ),
-        raw_client(client_connection),
+        raw_endpoint(endpoint_connection),
     );
-    let _server = server.expect("server establishes");
-    let uri = format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}");
+    let _relay = relay.expect("server establishes");
+    let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
 
     let (response, mut first) = raw_request(&mut send_request, Method::GET, &uri).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -614,19 +616,19 @@ async fn server_sends_state_first_then_keepalives_and_supersedes_older_subscript
 }
 
 #[tokio::test]
-async fn server_answers_other_requests_with_bodyless_statuses() {
+async fn relay_answers_other_requests_with_bodyless_statuses() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let (server, (mut send_request, _driver)) = tokio::join!(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, (mut send_request, _driver)) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
             fast_timing(),
         ),
-        raw_client(client_connection),
+        raw_endpoint(endpoint_connection),
     );
-    let _server = server.expect("server establishes");
+    let _relay = relay.expect("server establishes");
 
     for (method, uri, status, allow) in [
         (
@@ -669,22 +671,22 @@ async fn server_answers_other_requests_with_bodyless_statuses() {
 #[tokio::test]
 async fn shutdown_sends_goaway_ends_the_event_stream_and_closes_cleanly() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let (server, (mut send_request, _driver)) = tokio::join!(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, (mut send_request, _driver)) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
             fast_timing(),
         ),
-        raw_client(client_connection.clone()),
+        raw_endpoint(endpoint_connection.clone()),
     );
-    let server = server.expect("server establishes");
-    let uri = format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}");
+    let relay = relay.expect("server establishes");
+    let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
     let (_, mut events) = raw_request(&mut send_request, Method::GET, &uri).await;
     assert!(read_event_block(&mut events).await.is_some());
 
-    let shutdown = tokio::spawn(async move { server.shutdown(STEP).await });
+    let shutdown = tokio::spawn(async move { relay.shutdown(STEP).await });
     let mut ended = false;
     for _ in 0..4 {
         if read_event_block(&mut events).await.is_none() {
@@ -701,7 +703,7 @@ async fn shutdown_sends_goaway_ends_the_event_stream_and_closes_cleanly() {
         .await
         .expect("shutdown finishes")
         .expect("shutdown task");
-    let closed = timeout(STEP, client_connection.closed())
+    let closed = timeout(STEP, endpoint_connection.closed())
         .await
         .expect("connection closes");
     assert_eq!(
@@ -713,12 +715,12 @@ async fn shutdown_sends_goaway_ends_the_event_stream_and_closes_cleanly() {
 #[tokio::test]
 async fn dropping_either_handle_closes_the_connection_without_error() {
     let fixture = Fixture::new().expect("fixture");
-    let (server, client) =
-        establish_pair(&fixture, ServerRuntimeGeneration::generate(), no_credit()).await;
+    let (relay, endpoint) =
+        establish_pair(&fixture, RelayRuntimeGeneration::generate(), no_credit()).await;
 
-    drop(server);
+    drop(relay);
 
-    let closed = timeout(STEP, client.closed())
+    let closed = timeout(STEP, endpoint.closed())
         .await
         .expect("connection closes");
     assert_eq!(
@@ -746,7 +748,7 @@ async fn send_shaped_events_request(
     send_request: &mut RawSendRequest,
     shape: &RequestShape,
 ) -> RequestOutcome {
-    let mut request = Request::get(format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}"));
+    let mut request = Request::get(format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"));
     if let Some(length) = shape.content_length {
         request = request.header(header::CONTENT_LENGTH, length);
     }
@@ -781,17 +783,17 @@ async fn send_shaped_events_request(
 #[tokio::test]
 async fn event_stream_requests_must_be_complete_and_bodyless() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let (server, (mut send_request, _driver)) = tokio::join!(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, (mut send_request, _driver)) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
             fast_timing(),
         ),
-        raw_client(client_connection),
+        raw_endpoint(endpoint_connection),
     );
-    let _server = server.expect("server establishes");
+    let _relay = relay.expect("server establishes");
     let shape = |content_length, data, trailers, finish| RequestShape {
         content_length,
         data,
@@ -905,42 +907,42 @@ async fn advertised_header_bound(connection: &quinn::Connection) -> u64 {
 #[tokio::test]
 async fn both_peers_advertise_a_16_kib_header_section_bound() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server establishes");
-    assert_eq!(advertised_header_bound(&client_connection).await, 16_384);
-    drop(server);
+    assert_eq!(advertised_header_bound(&endpoint_connection).await, 16_384);
+    drop(relay);
 
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish(client_connection, &server_hostname(), no_credit()).await
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish(endpoint_connection, &relay_hostname(), no_credit()).await
     });
-    assert_eq!(advertised_header_bound(&server_connection).await, 16_384);
-    client.abort();
+    assert_eq!(advertised_header_bound(&relay_connection).await, 16_384);
+    endpoint.abort();
 }
 
 #[tokio::test]
 async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_and_allow_reuse() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server establishes");
     // Send before polling the raw Client driver, so its cached SETTINGS cannot prevent this
     // deliberately over-limit request from reaching the Server.
-    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(client_connection))
+    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(endpoint_connection))
         .await
         .expect("raw Client");
-    let request = Request::get(format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}"))
+    let request = Request::get(format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"))
         .header("x-padding", "a".repeat(16_384))
         .body(())
         .expect("valid request");
@@ -967,12 +969,12 @@ async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_
             .expect("valid body")
             .is_none()
     );
-    assert_eq!(server.handlers_spawned(), 0);
+    assert_eq!(relay.handlers_spawned(), 0);
 
     let (response, mut events) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}"),
+        &format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -982,37 +984,38 @@ async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_
             .expect("snapshot event")
             .contains("event: snapshot")
     );
-    assert_eq!(server.handlers_spawned(), 1);
+    assert_eq!(relay.handlers_spawned(), 1);
     driver.abort();
 }
 
 #[tokio::test]
 async fn a_stalled_header_section_does_not_block_other_requests() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server establishes");
-    let (mut stalled_send, _stalled_recv) = client_connection.open_bi().await.expect("raw stream");
+    let (mut stalled_send, _stalled_recv) =
+        endpoint_connection.open_bi().await.expect("raw stream");
     // HEADERS type with no length or payload, kept open beyond the valid request's deadline.
     stalled_send.write_all(&[1]).await.expect("partial HEADERS");
-    let (mut sender, driver) = raw_client(client_connection).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
     let (response, _) = timeout(
         STEP,
         raw_request(
             &mut sender,
             Method::GET,
-            &format!("https://{SERVER_NAME}/unknown"),
+            &format!("https://{RELAY_NAME}/unknown"),
         ),
     )
     .await
     .expect("valid request finishes before the stalled header's five-second deadline");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(server.handlers_spawned(), 1);
+    assert_eq!(relay.handlers_spawned(), 1);
     driver.abort();
 }
 

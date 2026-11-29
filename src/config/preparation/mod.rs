@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 use crate::XdgPathError;
 
-pub(crate) mod client;
 pub(crate) mod control;
+pub(crate) mod endpoint;
 pub(crate) mod material;
-pub(crate) mod server;
+pub(crate) mod relay;
 
 pub(crate) use material::{MaterialDirectoryError, resolve_material_directory};
 

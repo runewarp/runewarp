@@ -4,14 +4,14 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 
 ## Secure deployment checklist
 
-- choose system trust or an exclusive CA bundle deliberately for every Server and Control connection
-- protect Client and Server identity keys, private CA keys, and explicit ACME state directories
-- expose only the intended public TCP, Tunnel UDP, readiness, metrics, and Control listeners; every configured bind address opens a listener
-- bind `server.metrics-bind-address` and `client.metrics-bind-address` to loopback or a private network; the [metrics](metrics.md) listener has no authentication or TLS, though its series carry no hostnames, addresses, identities or Tunnel IDs
-- leave top-level `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
-- account for the Server's visibility into SNI, Visitor source addresses, timing, and byte counts
-- probe `server.readiness-bind-address` rather than public TLS when readiness is configured
-- use `tls-mode = "terminate"` only when Client-side TLS termination and plaintext delivery to the Local backend are intended
+- choose system trust or an explicit `ca-file` bundle deliberately for every Relay and Control connection
+- protect Endpoint and Relay identity keys, Relay and Service TLS private keys, and explicit ACME state directories
+- expose only the intended Visitor TCP, Tunnel UDP, readiness, metrics, and Control listeners; every configured listener address opens a listener
+- bind `metrics-listeners` to loopback or a private network; the [metrics](metrics.md) listener has no authentication or TLS, though its series carry no hostnames, addresses, identities or Tunnel IDs
+- leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
+- account for the Relay's visibility into SNI, Visitor source addresses, timing, and byte counts
+- probe `readiness-listeners` rather than Visitor TLS when readiness is configured
+- use `tls-mode = "terminate"` only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
 
 ## What the Server can and cannot see
 
@@ -32,7 +32,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 | **Control trust** | Limits trust for the Control endpoint to system roots or an exclusive CA bundle |
 | Pinned **Client identity** | Confirms the Client public key authorized for the selected Tunnel |
 | Backend TLS termination (passthrough) | Keeps customer TLS termination off the public edge in the default mode |
-| **Public hostname CA** (terminate) | Operator-managed trust anchor for Visitors when the Client terminates TLS |
+| **Service certificate** (terminate) | Certificate presented to Visitors when the Endpoint terminates TLS, from `[acme]` or per-Service `cert-file`/`key-file` |
 
 **Public hostname authorization** is a routing boundary, not Visitor authentication or application access control. The Local backend or application remains responsible for authenticating Visitors and authorizing their actions.
 
@@ -110,22 +110,22 @@ The Server and Client bound work at each public or authenticated trust boundary 
 
 The tunnel-connection trust model is:
 
-1. the Server presents a certificate for `server.hostname`
-2. the Client validates that certificate through system trust or through `client.server-trust = "ca-file"` with an exclusive CA bundle; exclusive mode never loads or combines system roots
-3. the Client presents its own certificate
-4. the Server verifies one of the Tunnel's pinned `client-identity` values from the Client public key
+1. the Relay presents a certificate for `hostname` (from `[acme]` or `cert-file`/`key-file`)
+2. the Endpoint validates that certificate through system trust (default) or through root `ca-file` / `--ca-file` with an exclusive PEM trust bundle; exclusive mode never loads or combines system roots, and treats every certificate in the bundle as a trust anchor (including a self-signed certificate from `runewarp relay cert`)
+3. the Endpoint presents an in-memory certificate derived from its `identity-key`
+4. the Relay verifies one of the Tunnel's pinned `authorized-identities` values from the Endpoint public key
 
-The pinned value is the client public key, not the certificate lifetime or serial number. Handshake admission and Public-hostname routing consult one shared **Authorization snapshot**, so identity additions and removals can replace admission without rebinding the tunnel listener. Live Tunnel connections retain their authenticated Client identity, and admitted Visitor streams retain their Public hostname and serving connection, so the runtime can dispatch targeted connection closes and stream resets without disturbing unrelated work.
+The pinned value is the Endpoint public key, not the certificate lifetime or serial number. Handshake admission and Public-hostname routing consult one shared **Authorization snapshot**, so identity additions and removals can replace admission without rebinding the tunnel listener. Live Tunnel connections retain their authenticated Endpoint identity, and admitted Visitor streams retain their Public hostname and serving connection, so the runtime can dispatch targeted connection closes and stream resets without disturbing unrelated work.
 
-Static fanout is limited to 1 to 256 distinct effective Server addresses after CLI overrides, matching the Managed production ceiling and bounding assigned-address worker and endpoint fanout. Managed assignments may be empty. Static fanout does not change these trust boundaries. When a Client dials multiple **Server addresses**, each **Tunnel connection** still uses the same shared Client identity, Server-certificate validation mode, and local Service-routing config.
+Static fanout is limited to 1 to 256 distinct effective Relay addresses after CLI overrides, matching the Managed production ceiling and bounding assigned-address worker and endpoint fanout. Managed assignments may be empty. Static fanout does not change these trust boundaries. When an Endpoint dials multiple **Relay addresses**, each **Tunnel connection** still uses the same shared Endpoint identity, `ca-file` trust policy, and local Service-routing config.
 
 ## Control authentication (managed mode)
 
-The Managed-session protocol, endpoints, and Control interoperability checklist are in [`managed.md`](managed.md). Managed mode introduces a separate trust boundary for the Control endpoint:
+The Managed-session protocol, endpoints, and Control interoperability checklist are in [`managed.md`](managed.md). Managed mode introduces a separate trust boundary for Control:
 
-1. the Server authenticates to Control with the **Server identity** key at `server.identity-key`
-2. the Client authenticates to Control with the same Client identity key it uses for Tunnel mTLS, at `client.identity-key`
-3. the Client and Server validate the Control endpoint through `control.trust = "system"` or through `control.trust = "ca-file"` with an exclusive CA bundle
+1. the Relay authenticates to Control with its **Relay identity** key at `identity-key` in `relay.toml`
+2. the Endpoint authenticates to Control with the same Endpoint identity key it uses for Tunnel mTLS, at `identity-key` in `config.toml`
+3. each process validates Control through system trust (default) or its root `ca-file` / `--ca-file` exclusive trust bundle (on `runewarp serve`, the same `ca-file` governs both Relays and Control)
 4. each **Managed session** requires mutually authenticated TLS with mandatory HTTP/2 ALPN; Core does not follow Control redirects and does not fall back to HTTP/1.1
 5. each peer reports its full **Managed state document** on that same authenticated connection after each successfully handled snapshot and when a reported fact changes, at most once per second. The Server document carries the applied opaque **Revision**, its opaque **Server runtime generation**, whether it is draining, the number of open Tunnel connections per **Tunnel ID**, and its in-flight Visitor count. The Client document carries the revision and, per assigned **Server address**, the generations of its connections carrying credit. Documents carry no Client identities, Public hostnames, Visitor addresses, or other per-Visitor data, and Core sends no periodic heartbeat. A document does not represent **Server readiness** or **Client assignment convergence**. State reporting stays off the downlink reconciliation critical path (one request in flight, one pending) with 5-second request and response deadlines; success requires exact bodyless `204`
 6. Managed-session SSE framing, snapshot bytes, decoded allocation, and role-input cardinalities are hard-bounded (documented in [`managed.md`](managed.md)); limit violations fail the session without partial apply and log only bounded metadata
@@ -143,74 +143,63 @@ Identity keys and trust material are loaded when establishing each new Managed-s
 
 A Client identity and a Server identity are each one ECDSA P-256 private key file, stored as unencrypted PKCS#8 PEM. The identity is the pinned public key: the SHA-256 of its DER SubjectPublicKeyInfo (SPKI). There is no CA, no certificate issuance and no renewal. See [ADR 0009](adr/0009-identity-is-a-pinned-public-key.md).
 
-- `runewarp client identity init` writes only the key, with mode `0600` whatever the umask. It never overwrites an existing file.
+- `runewarp identity init` writes only the key, with mode `0600` whatever the umask. It never overwrites an existing file.
 - Runewarp builds a self-signed certificate in memory from the key for each Tunnel or Control connection attempt. It uses notBefore 1970-01-01, the RFC 5280 no-expiry notAfter `99991231235959Z`, `digitalSignature` key usage and `clientAuth` extended key usage. Its serial is unspecified and its bytes change on every build because ECDSA signatures are randomized; neither carries meaning, and only the SPKI is a compatibility contract.
-- The Server's pinned Client verifier authorizes the exact SPKI fingerprint. It ignores issuer, chain, SAN, validity, revocation, key usage and extended key usage, so no certificate detail can widen access.
+- The Relay's pinned Endpoint verifier authorizes the exact SPKI fingerprint. It ignores issuer, chain, SAN, validity, revocation, key usage and extended key usage, so no certificate detail can widen access.
 - The verifier accepts only ECDSA P-256 public keys and advertises and accepts only the `ecdsa_secp256r1_sha256` signature scheme. Ed25519, RSA, P-384 and other keys fail the handshake even when their fingerprint is authorized.
 - The canonical SPKI uses the uncompressed point, which Core always derives from the private key, so one key has one fingerprint. The verifier rejects a peer SPKI with a compressed point.
 - A key readable by group or others logs a startup warning but still runs.
-- `runewarp client identity rotate` replaces the key atomically and therefore changes the identity.
+- `runewarp identity rotate` replaces the key atomically and therefore changes the identity.
 
 Control should enforce the same P-256 and uncompressed-SPKI rules when it admits identities.
 
-### Server certificate
+### Relay certificate
 
-Runewarp supports two Server-certificate paths:
+Runewarp Core does not run a certificate authority ([ADR 0011](adr/0011-core-issues-no-ca-signed-certificates.md)). It supports two mutually exclusive Relay-certificate paths in `relay.toml`:
 
-- ACME for the **Server hostname**
-- a manual/private-CA path through `runewarp server cert init`, `renew`, and `rotate-ca`
+- Relay ACME (`[acme]`) for `hostname`
+- File-based certificate and key (`cert-file` and `key-file`, defaulting to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`), either generated self-signed with `runewarp relay cert` (ECDSA P-256, no CA `basicConstraints`, `notAfter = 99991231235959Z`, refuses overwrite) or supplied from any operator CA
 
-In the manual/private-CA path:
-
-- `runewarp server cert init` creates a private **Server CA** and an initial issued leaf
-- `runewarp server cert renew` reissues the Server leaf from the same CA
-- `runewarp server cert rotate-ca` changes the trust anchor itself, so Clients must trust a new CA
+At startup, `runewarp relay` checks only that `key-file` matches the leaf in `cert-file` and that the leaf's SAN covers `hostname`. It performs no chain or issuer check and never renews or rewrites file-based certificates.
 
 Existing QUIC connections continue with the certificate from their original handshake until they reconnect.
 
-Each new Tunnel-connection attempt reloads the selected Server trust roots and Client certificate/key. Material replacement therefore takes effect on reconnect without changing established Tunnel connections.
+Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (`ca-file` or system) and `identity-key`. Material replacement therefore takes effect on reconnect without changing established Tunnel connections.
 
-### Public hostname certificates (TLS termination)
+### Service certificates (TLS termination)
 
-When one or more Services use `tls-mode = "terminate"`, the Client needs public TLS certificates for those hostnames. Two mutually exclusive paths are supported:
+When one or more `[[serve]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Two mutually exclusive paths are supported in `config.toml`:
 
-**Manual path** (`client.public-cert-dir`) — operator creates and manages a private **Public hostname CA** and per-hostname leaf certificates:
-
-- `runewarp client public-cert init` creates a private **Public hostname CA** and one or more initial **Public hostname certificates**, using `--hostname` or the config-derived terminating hostname set
-- running it again with a different hostname reuses the existing CA and adds a new leaf without replacing the trust anchor
-- the CA private key lives in `{public-cert-dir}/state/public-ca.key` and must be kept private
-
-Visitors must trust `public-ca.crt`; it stays stable across additional `init` calls and leaf renewals, but `runewarp client public-cert rotate-ca` replaces it. Per-host certificate material lives at `{public-cert-dir}/{hostname}/public.crt` and `{public-cert-dir}/{hostname}/public.key`. **Public hostname certificates** are **90 days** by default; the **Public hostname CA** is **3650 days**.
-
-**ACME path** (`[client.acme]`) — the Client automatically provisions and renews certificates from Let's Encrypt for the **Public hostnames** of all terminating Services. No pre-generated material is needed; configure `[client.acme]` in the Client config instead of `client.public-cert-dir`. The **Client instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Server-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
+- **Per-Service files (`serve[].cert-file` and `serve[].key-file`):** each Terminate-mode `[[serve]]` supplies its own certificate and key files (no default path). At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `serve[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
+- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from Let's Encrypt for the `hostnames` of all terminating `[[serve]]` blocks. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
 ## ACME scope
 
-Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configuration is fixed to Let's Encrypt. The Server runtime controller interface also accepts an explicit HTTPS CA transport and trust policy.
+Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configuration is fixed to Let's Encrypt. The Relay runtime controller interface also accepts an explicit HTTPS CA transport and trust policy.
 
-### Server ACME
+### Relay ACME
 
-`[server.acme]` provisions the certificate for `server.hostname` only. When a Visitor connects to the Server hostname with ALPN `acme-tls/1`, the Server handles the challenge itself. All other application traffic addressed to the Server hostname is dropped.
+`[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `server.acme.state-dir` defaults to the XDG state path and is created at startup
-- Runewarp warns for each public bind address not on TCP 443, whether supplied through `server.public-bind-address` or `server.public-bind-addresses`, but that warning stays advisory because the externally reachable public port may still be 443 through container or NAT mapping
-- any explicit `server.acme.state-dir` should be protected like secret-bearing material
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/relay/acme/` and is created at startup
+- Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
+- any explicit `acme.state-dir` should be protected like secret-bearing material
 
-Server ACME requires one stable local process-held owner lock and private atomic durable cache generations. Passive serving opens only the separate immutable certificate/key export, validates hostname, key match, trusted chain, time and remaining lifetime, and never drives ACME or writes owner state. A replacement retains that validated certificate until a durable independently validated active candidate is available. A certificate snapshot never answers a challenge.
+Relay ACME requires one stable local process-held owner lock and private atomic durable cache generations. Passive serving opens only the separate immutable certificate/key export, validates hostname, key match, trusted chain, time and remaining lifetime, and never drives ACME or writes owner state. A replacement retains that validated certificate until a durable independently validated active candidate is available. A certificate snapshot never answers a challenge.
 
-Before ACME starts, the owner proves that the exact Server-hostname TCP `acme-tls/1` route reaches its fresh ephemeral TLS proof. That proof has no CA authorization extension and is never used for ordinary Tunnel serving. Routed callers supply an external consumed-route observer; config writes and Visitor/Tunnel promotion cannot substitute for that observation. Ownership lasts until process exit, including after drain or cancellation. In-flight orders may be abandoned and retried. Finite recovery and certificate safety checks terminate admission rather than reviving a drained Server. Upgrade nonparticipating older binaries sequentially before overlap. See [Server certificate ownership](server-certificates.md) for filesystem assumptions, defaults, controls and limits.
+Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls/1` route reaches its fresh ephemeral TLS proof. That proof has no CA authorization extension and is never used for ordinary Tunnel serving. Routed callers supply an external consumed-route observer; config writes and Visitor/Tunnel promotion cannot substitute for that observation. Ownership lasts until process exit, including after drain or cancellation. In-flight orders may be abandoned and retried. Finite recovery and certificate safety checks terminate admission rather than reviving a drained Relay. Upgrade nonparticipating older binaries sequentially before overlap. See [Server certificate ownership](server-certificates.md) for filesystem assumptions, defaults, controls and limits.
 
-### Client ACME
+### Endpoint ACME
 
-`[client.acme]` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every Service that has both `tls-mode = "terminate"` and explicit `public-hostnames`.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[serve]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`.
 
-For Client ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Client through the Server's normal Visitor routing path — the Server does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Client through the Tunnel. The Client's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
+For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 
-The **Client instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime and does not block on certificate readiness. Independent Server-address workers and Tunnel-connection reconnects reuse that shared state; process shutdown stops and awaits the ACME tasks. Terminating hostnames without a ready ACME certificate fail closed at the TLS handshake; there is no fallback to passthrough.
+The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime and does not block on certificate readiness. Independent Relay-address workers and Tunnel-connection reconnects reuse that shared state; process shutdown stops and awaits the ACME tasks. Terminating hostnames without a ready ACME certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
-- `client.acme.state-dir` defaults to the XDG client ACME state path and is created at startup when omitted
-- Client ACME depends on the same public TCP 443 reachability at the Server edge because TLS-ALPN-01 challenge traffic still enters through the Server's public listener before it reaches the Client
-- any explicit `client.acme.state-dir` should be protected like secret-bearing material
+- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/endpoint/acme/` and is created at startup when omitted
+- Endpoint ACME depends on the same public TCP 443 reachability at the Relay edge because TLS-ALPN-01 challenge traffic still enters through the Relay's Visitor listener before it reaches the Endpoint
+- any explicit `acme.state-dir` should be protected like secret-bearing material
 
 ## Dependency advisory scanning
 
@@ -222,20 +211,19 @@ Visitor address trust is explicit. Direct ingress uses accepted socket addresses
 
 Tunnel connections are authenticated by key, not address. Behind a UDP proxy or load balancer, the Server sees the proxy's address on every Tunnel connection. Client-identity admission, per-Tunnel and per-identity connection limits, and revocation key on pinned identities and are unaffected. Server logs that record a Tunnel connection's remote socket address then show the proxy rather than the Client, and any limit an operator keys on source address in front of the Server applies to the proxy as a whole. Core keys no Tunnel limit on source address.
 
-A **Managed drain** can only start from Control over the authenticated Managed session. It is one-way and bounded by `server.graceful-shutdown-duration`, so a compromised or confused Control can stop a Server from serving but cannot make it serve again or hold connections open past that bound. Clients see a drained Server exactly as one in graceful shutdown.
+A **Managed drain** can only start from Control over the authenticated Managed session. It is one-way and bounded by `graceful-shutdown-duration` in `relay.toml`, so a compromised or confused Control can stop a Relay from serving but cannot make it serve again or hold connections open past that bound. Endpoints see a drained Relay exactly as one in graceful shutdown.
 
 | Concern | Behavior |
 | --- | --- |
 | Cross-side hostname drift | The runtime does not validate cross-side hostname coverage under **Hostname mirroring** |
 | Local backend health | There is no pre-flight Local backend health check |
-| Manual/private-CA convenience | The simple manual path may keep private Server CA material on the public Server |
-| Public hostname CA location | The manual path keeps the Public hostname CA private key on the Client machine alongside the running service |
+| Unified `ca-file` trust | Setting `ca-file` replaces system roots for every Runewarp peer the process dials (Relays and Control on `serve`); mixing a private CA for one peer with system roots for another is not supported |
 | Same-Tunnel member policing | The runtime keeps a connected pool member in service even if that member rejects some placed streams; there is no automatic ejection or quarantine |
 
 These are current limits, not hidden guarantees.
 
 ## Capacity sizing at startup
 
-`client.max-visitor-streams` accepts 256 through 1,048,576 and bounds idle reservations plus active handlers across every connection of one Client instance. Server fixed maxima are 4,096 pending Visitors, 4,096 pending opens and 65,536 active routed streams, with unchanged 256-per-source intake and 256 handshakes. Unix startup raises the soft nofile limit where permitted, then reduces effective Visitor capacities to fit the readable fd allowance after reserved headroom. Pending opens retain their TCP sockets after intake admission is released and are included separately. Startup warns once rather than rejecting a valid configuration solely for insufficient fd capacity. Effective Client capacity may fall below 256, including zero. See [configuration](configuration.md#file-descriptor-capacity) for the fixed reserve, endpoint allowance, clamp arithmetic and operational limitations.
+`max-visitor-streams` (in `config.toml`) accepts 256 through 1,048,576 and bounds idle reservations plus active handlers across every connection of one Endpoint instance. Relay fixed maxima are 4,096 pending Visitors, 4,096 pending opens and 65,536 active routed streams, with unchanged 256-per-source intake and 256 handshakes. Unix startup raises the soft nofile limit where permitted, then reduces effective Visitor capacities to fit the readable fd allowance after reserved headroom. Pending opens retain their TCP sockets after intake admission is released and are included separately. Startup warns once rather than rejecting a valid configuration solely for insufficient fd capacity. Effective Endpoint capacity may fall below 256, including zero. See [configuration](configuration.md#file-descriptor-capacity) for the fixed reserve, endpoint allowance, clamp arithmetic and operational limitations.
 
 Higher concurrency admits more task, proxy, kernel TCP and TLS state. The measured loopback results do not establish a memory bound for adversarial or different workloads. The mandatory over-issue reset guard, ClientHello size and time limits, admission rejection, mTLS and Public-hostname authorization remain in force. Receive windows remain shared, and established proxies retain their existing lack of an idle timeout.

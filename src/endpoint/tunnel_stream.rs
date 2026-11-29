@@ -647,12 +647,14 @@ mod tests {
                     backend_address: "127.0.0.1:443".to_owned(),
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
+                    certificate: None,
                 },
                 ServiceConfig {
                     public_hostnames: Some(vec![public_hostname("api.example.test")]),
                     backend_address: backend_placeholder(),
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
+                    certificate: None,
                 },
             ],
             "api.example.test",
@@ -668,6 +670,7 @@ mod tests {
             backend_address: "192.0.2.1:9".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }];
         let stream_handler = TunnelConnectionStreamHandler::new(
             services,
@@ -726,6 +729,7 @@ mod tests {
             backend_address: "127.0.0.1:9".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }];
         let stream_handler = TunnelConnectionStreamHandler::new(
             services,
@@ -783,6 +787,7 @@ mod tests {
                 backend_address: "127.0.0.1:9".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits::for_test(),
@@ -826,6 +831,7 @@ mod tests {
                 backend_address: backend_placeholder(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "app.example.test",
         )
@@ -840,6 +846,7 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "api.example.test",
             |result: io::Result<()>| assert!(result.is_ok()),
@@ -875,6 +882,7 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "api.example.test",
             |result: io::Result<()>| assert!(result.is_ok()),
@@ -900,6 +908,7 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "app.example.test",
             |result: io::Result<()>| assert!(result.is_err()),
@@ -924,6 +933,7 @@ mod tests {
                 backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "app.example.test",
             |result: io::Result<()>| assert!(result.is_err()),
@@ -955,6 +965,7 @@ mod tests {
                 backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             "app.example.test",
             |result: io::Result<()>| assert!(result.is_err()),
@@ -981,6 +992,7 @@ mod tests {
                         backend_address: backend_placeholder(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
+                        certificate: None,
                     }],
                     "app.example.test",
                 )
@@ -1006,6 +1018,7 @@ mod tests {
                         backend_address: backend_placeholder(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
+                        certificate: None,
                     }],
                     "app.example.test",
                 )
@@ -1017,6 +1030,7 @@ mod tests {
                         backend_address: "127.0.0.1:443".to_owned(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
+                        certificate: None,
                     }],
                     "api.example.test",
                     |result: io::Result<()>| assert!(result.is_ok()),
@@ -1030,6 +1044,7 @@ mod tests {
                         backend_address,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
+                        certificate: None,
                     }],
                     "app.example.test",
                     |result: io::Result<()>| assert!(result.is_err()),
@@ -1042,6 +1057,7 @@ mod tests {
                         backend_address: "127.0.0.1:8080".to_owned(),
                         tls_mode: EndpointTlsMode::Terminate,
                         proxy_protocol: None,
+                        certificate: None,
                     }],
                     "app.example.test",
                     |result: io::Result<()>| assert!(result.is_err()),
@@ -1662,6 +1678,7 @@ mod tests {
             backend_address,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: Some(crate::ProxyProtocolVersion::V2),
+            certificate: None,
         }];
         let mut tls_configs = HashMap::new();
         tls_configs.insert(hostname.to_owned(), tls_config.clone());
@@ -1749,6 +1766,7 @@ mod tests {
                     backend_address,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol,
+                    certificate: None,
                 }],
                 TerminationTlsConfigs::empty(),
                 EndpointStreamLimits::default(),
@@ -1839,6 +1857,7 @@ mod tests {
                 backend_address: "127.0.0.1:9".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
             TerminationTlsConfigs::new(
                 HashMap::new(),
@@ -1955,6 +1974,7 @@ mod tests {
             backend_address,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
+            certificate: None,
         }];
         let mut tls_configs = HashMap::new();
         tls_configs.insert(hostname.to_owned(), default_tls_config);
@@ -2154,12 +2174,14 @@ mod tests {
                 backend_address: term_backend_address,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(passthrough_hostname)]),
                 backend_address: pass_backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
         let mut tls_configs = HashMap::new();

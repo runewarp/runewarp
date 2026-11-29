@@ -1,0 +1,22 @@
+# Runewarp Relay (Static mode with ACME)
+# Copy to ~/.config/runewarp/relay.toml or pass with: runewarp relay -c static-relay.toml
+# Replace the authorized-identities value with the output of `runewarp identity show` from your Endpoint.
+
+hostname = "relay.example.com"
+
+# Optional settings:
+# log-level = "info"
+# log-format = "text"
+# visitor-listeners = ["0.0.0.0:443", "[::]:443"]
+# tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
+# readiness-listeners = ["127.0.0.1:9000"]
+# metrics-listeners = ["127.0.0.1:9100"]
+# graceful-shutdown-duration = "60s"
+
+[acme]
+email = "admin@example.com"
+# state-dir = "/var/lib/runewarp/relay/acme"
+
+[[tunnel]]
+hostnames = ["app.example.com", "api.example.com", "admin.example.com"]
+authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]

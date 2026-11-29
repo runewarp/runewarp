@@ -94,6 +94,7 @@ pub(crate) fn validate_services(
             backend_address: service.backend_address.clone(),
             tls_mode: service.tls_mode.clone(),
             proxy_protocol: service.proxy_protocol,
+            certificate: service.certificate.clone(),
         });
     }
 
@@ -118,12 +119,14 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
 
@@ -141,12 +144,14 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
 
@@ -165,6 +170,7 @@ mod tests {
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }]);
 
         let selected = selector.select(&public_hostname("app.example.test"));
@@ -182,6 +188,7 @@ mod tests {
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: Some(crate::ProxyProtocolVersion::V2),
+            certificate: None,
         };
 
         assert_eq!(
@@ -198,12 +205,14 @@ mod tests {
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test")]),
                 backend_address: "127.0.0.1:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ]);
 
@@ -222,6 +231,7 @@ mod tests {
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }]);
 
         let selected = selector.select(&public_hostname("api.example.test"));

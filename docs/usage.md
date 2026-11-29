@@ -1,27 +1,27 @@
 # Usage
 
-Use this guide to install Runewarp, prepare trust material, start the runtime, and verify traffic. Use [`docs/configuration.md`](configuration.md) for the full key reference, validation rules, and alternate config shapes.
+Use this guide to install Runewarp, prepare certificates and identity keys, start the Relay and Endpoint, and verify traffic. Use [`docs/configuration.md`](configuration.md) for the full key reference, validation rules, and alternate config shapes, and [`docs/upgrading-v0.2-to-v0.3.md`](upgrading-v0.2-to-v0.3.md) if upgrading from v0.2.
 
 ## Choose a path
 
 | Path | Best for | Next step |
 | --- | --- | --- |
 | Docker example | Proving the shipped topology end to end before adapting it | Follow [Evaluate with the Docker example](#evaluate-with-the-docker-example) |
-| Recommended static deployment | Public Server ACME plus TLS passthrough to a TLS backend | Follow [Operate a static deployment](#operate-a-static-deployment) |
-| Managed mode | Server or Client driven by a Control endpoint instead of static Tunnel / Server-address config | Configure `[control]` per [`configuration.md`](configuration.md) and follow [`managed.md`](managed.md) |
+| Recommended static deployment | Public Relay ACME plus TLS passthrough to a TLS backend | Follow [Operate a static deployment](#operate-a-static-deployment) |
+| Managed mode | Relay or Endpoint driven by Control instead of static Tunnel / Relay lists | Configure root `control` per [`configuration.md`](configuration.md), copy [`examples/managed-relay.toml`](../examples/managed-relay.toml) or [`examples/managed-endpoint.toml`](../examples/managed-endpoint.toml), and follow [`managed.md`](managed.md) |
 
 ## Before you start
 
 Runewarp assumes:
 
-- a public **Server** reachable on its configured public TCP addresses for **Visitor** TLS traffic and Tunnel UDP addresses for **Client** **Tunnel connections**, using singular `-bind-address` or mutually exclusive plural `-bind-addresses` keys as described in the [configuration reference](configuration.md#server)
-- one or more **Public hostnames** that resolve to the Server
-- a **Local backend** behind the Client
-- a decision about the Server certificate path and, if any Service uses `tls-mode = "terminate"`, the Client certificate path for those **Public hostnames**
+- a public **Relay** reachable on its configured TCP `visitor-listeners` for Visitor TLS traffic and UDP `tunnel-listeners` for Endpoint Tunnel connections (both default to `["0.0.0.0:443"]`)
+- one or more **Public hostnames** that resolve to the Relay
+- a **Local backend** behind the **Endpoint**
+- a decision about the Relay certificate path (`[acme]`, `runewarp relay cert`, or operator-supplied files) and, if any `[[serve]]` uses `tls-mode = "terminate"`, the Service certificate path (`[acme]` or per-Service `cert-file` and `key-file`)
 
 ## Evaluate with the Docker example
 
-The repository ships a concrete example under [`examples/docker/`](../examples/docker/). Use it when you want to verify the end-to-end path before writing your own config.
+The repository ships a tested example under [`examples/docker/`](../examples/docker/). Use it to verify the end-to-end path before writing your own config:
 
 ```bash
 git clone https://github.com/runewarp/runewarp.git
@@ -33,233 +33,214 @@ Use [`examples/docker/README.md`](../examples/docker/README.md) for the full wal
 
 ## Operate a static deployment
 
-The recommended production starting point uses ACME for the public Server certificate and TLS passthrough to a TLS-terminating Local backend. This keeps application TLS keys and plaintext off the public Server. The manual Server CA and Client-side Terminate-mode alternatives are documented at the relevant steps below.
+The recommended production starting point uses `[acme]` for the public Relay certificate and TLS passthrough to a TLS-terminating Local backend. This keeps application TLS keys and plaintext off the public Relay. Self-signed Relay certificates (`runewarp relay cert`) and Endpoint-side Terminate mode are covered at the relevant steps below.
 
 ### 1. Install Runewarp
 
 ```bash
-cargo install runewarp
+cargo install --git https://github.com/runewarp/runewarp
 ```
 
 Runewarp is one binary with role-specific subcommands:
 
 ```bash
 runewarp --help
-runewarp server --help
-runewarp client --help
+runewarp relay --help
+runewarp serve --help
+runewarp identity --help
 ```
 
-### 2. Choose the Server certificate path
+### 2. Choose the Relay certificate path
 
-Use Server ACME when the Server hostname is publicly routable. Choose the manual/private-CA path for private deployments or operator-managed trust.
+Use Relay ACME when the Relay hostname is publicly routable. Use `runewarp relay cert` (or your own CA's certificate files) for private deployments or operator-managed trust.
 
 | Path | When to use it | What to do |
 | --- | --- | --- |
-| ACME (Let's Encrypt) | Publicly routable **Server hostname** and standard public trust | Configure `[server.acme]` |
-| Manual/private-CA | Private deployments or operator-managed trust | Create the material with `runewarp server cert init` and distribute `server-ca.crt` to Clients |
+| Relay ACME (Let's Encrypt) | Publicly routable **Relay hostname** and system trust | Configure `[acme]` in `relay.toml` |
+| Self-signed Relay cert | Private deployments with no CA to maintain | Run `runewarp relay cert --hostname relay.example.com` and copy `relay.crt` to each Endpoint's `ca-file` |
+| Operator-supplied files | Existing private or public CA | Set `cert-file` and `key-file` in `relay.toml`; set Endpoint `ca-file` to your CA bundle if not in system roots |
 
-Manual/private-CA initialization:
-
-```bash
-runewarp server cert init --hostname tunnel.example.com
-```
-
-When `server.hostname` is already set in config, or when `RUNEWARP_SERVER_HOSTNAME` is set in the environment, `runewarp server cert init` and `runewarp server cert rotate-ca` can omit `--hostname`. `runewarp server cert renew` does not read `RUNEWARP_SERVER_HOSTNAME`; it reuses the existing certificate state.
-
-Server ACME first boot remains unready until one exclusive owner has working Server-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. Before overlapping processes, upgrade older nonparticipating binaries sequentially and confirm an immutable durable serving export. The [Server certificate guide](server-certificates.md) explains takeover, external route observation and finite recovery.
-
-### 3. Create the Client identity
-
-Create the Client identity key:
+Generate a self-signed Relay certificate and key (ECDSA P-256, mode `0644`/`0600`, no expiry):
 
 ```bash
-runewarp client identity init
+runewarp relay cert --hostname relay.example.com
 ```
 
-This writes one file, `$XDG_DATA_HOME/runewarp/client/identity.key`, with mode `0600`, and prints the `client-identity` fingerprint. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid one.
+This writes `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key` by default (override with `--cert-file` and `--key-file`, or root `cert-file`/`key-file` in `relay.toml`). When `hostname` is already in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set, `--hostname` can be omitted. `runewarp relay cert` refuses to overwrite existing files; to rotate, delete both files, rerun `runewarp relay cert`, and distribute the new `relay.crt` to Endpoints.
 
-Place the fingerprint into the matching Server `[[server.tunnels]]` entry as either `client-identity` or one entry in `client-identities`.
+Relay ACME first boot stays unready until one exclusive owner has working Relay-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. See [Server certificate ownership](server-certificates.md).
+
+### 3. Create the Endpoint identity
+
+Create the Endpoint identity key:
+
+```bash
+runewarp identity init
+```
+
+This writes `$XDG_DATA_HOME/runewarp/endpoint/identity.key` with mode `0600` and prints its 64-character hex fingerprint. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid file.
+
+Add the fingerprint to the Relay's `[[tunnel]]` block under `authorized-identities`.
 
 To print only the fingerprint for scripts:
 
 ```bash
-runewarp client identity show
+runewarp identity show
 ```
 
-The fingerprint is the SHA-256 of the key's DER SubjectPublicKeyInfo, so you can compute it on a machine without Runewarp:
+The fingerprint is the SHA-256 of the key's DER SubjectPublicKeyInfo, so you can compute it without Runewarp:
 
 ```bash
-key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/client/identity.key"
+key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint/identity.key"
 openssl pkey -in "$key" -pubout -outform DER -out spki.der && openssl dgst -sha256 spki.der
 ```
 
-`runewarp client identity rotate` replaces the key in one atomic step and prints the new fingerprint. Update Server authorization with it; a running Client picks the new key up on its next reconnect.
+`runewarp identity rotate` replaces the key atomically and prints the new fingerprint. Update `authorized-identities` on the Relay; a running Endpoint picks up the new key on its next reconnect.
 
-### 4. If needed, choose the Client certificate path for terminate mode
+### 4. If needed, choose the Service certificate path for Terminate mode
 
-Skip this step when every Service uses the default `tls-mode = "passthrough"`.
+Skip this step when every `[[serve]]` block uses the default `tls-mode = "passthrough"`.
 
-If any Service uses `tls-mode = "terminate"`, choose one of these paths:
+If any `[[serve]]` uses `tls-mode = "terminate"`, choose one of these mutually exclusive paths:
 
 | Path | When to use it | What to do |
 | --- | --- | --- |
-| Manual **Public hostname certificates** | Private deployments or operator-managed trust | Run `runewarp client public-cert init` and distribute `public-ca.crt` to Visitors |
-| ACME (`[client.acme]`) | Publicly routable **Public hostnames** and standard public trust | Configure `[client.acme]` |
+| Endpoint ACME (`[acme]`) | Publicly routable **Public hostnames** and system trust | Add `[acme]` with `email = "..."` at the root of `config.toml` |
+| Per-Service files | Private deployments or operator-managed certificates | Set `cert-file` and `key-file` on every Terminate-mode `[[serve]]` block |
 
-Manual initialization:
+Core does not issue Service certificates. For private Terminate-mode certificates, issue them with a local CA tool such as `mkcert` or `step` (see [`docs/upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates`](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and distribute that CA certificate to Visitors.
 
-```bash
-runewarp client public-cert init --hostname app.example.com
-```
-
-Or derive the terminating hostnames from the selected Client config:
-
-```bash
-runewarp client public-cert init
-```
-
-Client ACME does not block startup or Tunnel establishment while certificates are being issued. Until a terminating Public hostname has a ready certificate, its TLS handshake fails closed; Runewarp never falls back to passthrough. Each such hostname must be authorized by the Server, resolve to the Server, and be externally reachable on TCP 443 for TLS-ALPN-01.
+Endpoint ACME does not block startup or Tunnel establishment while certificates are issued. Until a terminating hostname has a ready certificate, its TLS handshake fails closed with no fallback to passthrough. Each such hostname must be authorized on the Relay, resolve to the Relay, and be externally reachable on TCP 443 for TLS-ALPN-01.
 
 ### 5. Write the smallest practical config
 
-The smallest practical setup is a server with explicit **Public hostnames** and one client **Catch-all Service**:
+The smallest practical setup is a Relay with explicit `hostnames` and an Endpoint with one **Catch-all Service** (also see [`examples/static-relay.toml`](../examples/static-relay.toml) and [`examples/static-endpoint.toml`](../examples/static-endpoint.toml)):
 
 ```toml
-# /etc/runewarp/server.toml
-[server]
-hostname = "tunnel.example.com"
-readiness-bind-address = "127.0.0.1:9000"
+# /etc/runewarp/relay.toml
+hostname = "relay.example.com"
+readiness-listeners = ["127.0.0.1:9000"]
 graceful-shutdown-duration = "60s"
 
-[server.acme]
+[acme]
 email = "admin@example.com"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.com", "api.example.com"]
-# Replace with `runewarp client identity show` output.
-client-identity = "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"
+[[tunnel]]
+hostnames = ["app.example.com", "api.example.com"]
+# Replace with `runewarp identity show` output.
+authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
 ```
 
 ```toml
-# /etc/runewarp/client.toml
-[client]
-server-address = "tunnel.example.com"
+# /etc/runewarp/config.toml
+relays = ["relay.example.com"]
 
-[[client.services]]
-backend-address = "localhost:8443"
+[[serve]]
+backend = "localhost:8443"
 ```
 
-That client uses a **Catch-all Service**: the server still owns explicit **Public hostname** authorization, while the sole client service forwards every admitted hostname to one **Local backend**.
+That Endpoint uses a **Catch-all Service**: the Relay owns explicit **Public hostname** authorization, while the sole Endpoint Service forwards every admitted hostname to one **Local backend**.
 
-For static fanout, switch only the dial side. One static Client accepts 1 to 256 distinct Server addresses, matching the Managed assignment ceiling and bounding worker and endpoint fanout:
+For static fanout, list 1 to 256 distinct Relay addresses in `relays`:
 
 ```toml
-[client]
-server-addresses = ["tunnel-a.example.com", "tunnel-b.example.com"]
+relays = ["relay-a.example.com", "relay-b.example.com"]
 
-[[client.services]]
-backend-address = "localhost:8443"
+[[serve]]
+backend = "localhost:8443"
 ```
 
-If you are using the manual/private-CA Server path, add:
+If you used `runewarp relay cert` (or a private Relay CA), add `ca-file` at the root of `config.toml`:
 
 ```toml
-server-trust = "ca-file"
-# optionally override the default CA bundle path:
-# server-ca-file = "/etc/runewarp/server-ca.crt"
+ca-file = "/etc/runewarp/relay.crt"
 ```
 
-For exact-match client routing, multiple services or tunnels, terminate-mode config, defaults, and full key definitions, use [`docs/configuration.md`](configuration.md).
+For exact-match Endpoint routing, multiple Services or Tunnels, Terminate mode, defaults, and full key definitions, use [`docs/configuration.md`](configuration.md).
 
-For a managed runtime, keep Services and TLS mode local, omit static Server addresses or Tunnel authorization as described in [`configuration.md`](configuration.md), and implement the Control contract in [`managed.md`](managed.md).
+For Managed mode, keep Services and TLS mode local, replace `[[tunnel]]` or `relays` with root `control`, and implement the Control contract in [`managed.md`](managed.md).
 
 ### 6. Prepare DNS and deployment
 
-Run the **Server** on a machine with a public IP so **Visitors** and **Client instances** can reach it.
+Run the **Relay** on a machine with a public IP so **Visitors** and **Endpoint instances** can reach it:
 
-- create an A record for the **Server hostname** that points to that machine's public IP
-- use each **Public hostname** as a CNAME to the **Server hostname** as the standard DNS pattern
-- allow Visitor and ACME traffic to reach each address in `server.public-bind-address` or `server.public-bind-addresses` over TCP (TCP 443 by default)
-- allow Clients to reach each address in `server.tunnel-bind-address` or `server.tunnel-bind-addresses` over UDP (UDP 443 by default)
-- if you deploy behind NAT, a load balancer, or port mapping, preserve both transports and map their external ports to the configured listeners
-
-Pointing a **Public hostname** directly at the same public IP can also work, but a CNAME to the **Server hostname** is usually clearer.
+- create an A/AAAA record for the **Relay hostname** pointing to that machine's public IP
+- point each **Public hostname** at the **Relay hostname** with a CNAME (or directly at the same IP)
+- allow Visitor and ACME traffic to reach every address in `visitor-listeners` over TCP (TCP 443 by default)
+- allow Endpoints to reach every address in `tunnel-listeners` over UDP (UDP 443 by default)
+- if deploying behind NAT, a load balancer, or port mapping, preserve both transports and map their external ports to the configured listeners
 
 ### 7. Start the runtime
 
 ```bash
-runewarp server -c /etc/runewarp/server.toml
-runewarp client -c /etc/runewarp/client.toml
+runewarp -c /etc/runewarp/relay.toml relay
+runewarp -c /etc/runewarp/config.toml serve
 ```
 
-If you omit `--config`, Runewarp looks for `$XDG_CONFIG_HOME/runewarp/config.toml`, then `~/.config/runewarp/config.toml` when `XDG_CONFIG_HOME` is unset. Use [`docs/configuration.md`](configuration.md) for the full config discovery and runtime override rules.
+`-c` / `--config` is global, so `runewarp relay -c /etc/runewarp/relay.toml` and `runewarp serve -c /etc/runewarp/config.toml` also work. When omitted, `runewarp relay` loads `$XDG_CONFIG_HOME/runewarp/relay.toml` and `runewarp serve` loads `$XDG_CONFIG_HOME/runewarp/config.toml` (if present). See [`docs/configuration.md`](configuration.md#runtime-config-discovery) for full discovery and override rules.
 
-When one shared Server config needs a per-process **Server hostname**, `runewarp server --hostname <HOSTNAME>` or `RUNEWARP_SERVER_HOSTNAME=<HOSTNAME>` overrides `server.hostname` before validation, with precedence `--hostname` > `RUNEWARP_SERVER_HOSTNAME` > `server.hostname`. This is a narrow runtime seam for the Server runtime only; ordinary operator workflows should keep `server.hostname` in config.
+When one shared Relay config needs a per-process **Relay hostname**, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME=<HOSTNAME>` overrides `hostname` before validation (`--hostname` > `RUNEWARP_RELAY_HOSTNAME` > `relay.toml`).
 
-For runtime-only startup, `--server-address` is repeatable. One occurrence gives the ordinary single-target shape; multiple occurrences make one Client reconcile those Server addresses concurrently, up to 256 distinct addresses. The flags replace file address values before validation, so the cap applies to the effective assignment.
-
-For a static CLI-only Client with a Catch-all Service:
+For a static CLI-only Endpoint with a Catch-all Service (repeatable `--relay`, up to 256 addresses; add `--ca-file <PATH>` for a self-signed or private-CA Relay):
 
 ```bash
-runewarp client \
-  --server-address tunnel-a.example.com \
-  --server-address tunnel-b.example.com \
-  --backend-address 127.0.0.1:8443
+runewarp serve \
+  --relay relay-a.example.com \
+  --relay relay-b.example.com \
+  --backend 127.0.0.1:8443
 ```
 
-For a managed CLI-only Client:
+For a managed CLI-only Endpoint:
 
 ```bash
-runewarp client \
-  --control-address control.example.com \
-  --backend-address 127.0.0.1:8443
+runewarp serve \
+  --control control.example.com \
+  --backend 127.0.0.1:8443
 ```
 
-CLI-only startup uses the default identity locations and system trust. Use a config file for exclusive CA trust, custom material paths, explicit Services, or Terminate mode.
+CLI-only startup uses the default Endpoint identity key path (`$XDG_DATA_HOME/runewarp/endpoint/identity.key`) and system trust unless `--ca-file` is passed. Use `config.toml` for custom identity paths, explicit Services, or Terminate mode.
 
 ### 8. Verify traffic
 
-1. Point each **Public hostname** at the Server.
+1. Point each **Public hostname** at the Relay.
 2. Make a TLS request to the Public hostname.
 3. Confirm the expected application answers.
 
-Under **TLS passthrough**, the backend's own certificate should appear. In **Terminate mode**, the client-presented **Public hostname certificate** should appear and the backend should receive plaintext.
+Under **TLS passthrough**, the backend's own certificate appears. In **Terminate mode**, the Endpoint-presented Service certificate appears and the backend receives plaintext.
 
-With Client ACME, an immediate Terminate-mode handshake failure can mean issuance is still pending. Confirm that the Public hostname reaches the Server on TCP 443 and is authorized and routed to the Client; there is no temporary passthrough fallback.
+With Endpoint ACME, an immediate Terminate-mode handshake failure can mean issuance is still pending. Confirm that the Public hostname reaches the Relay on TCP 443 and is authorized and routed to the Endpoint; there is no temporary passthrough fallback.
 
 ## Metrics
 
-Set `server.metrics-bind-address` or `client.metrics-bind-address` to serve Prometheus metrics on `GET /metrics`. The [metrics reference](metrics.md) lists every series with its type, unit, labels and boundary.
+Set `metrics-listeners` in `relay.toml` or `config.toml` to serve Prometheus metrics on `GET /metrics`. The [metrics reference](metrics.md) lists every series with its type, unit, labels, and boundary.
 
 ## Traces
 
-Set top-level `otlp-traces-endpoint` to export Visitor, Tunnel handshake, Client connect and Managed-apply spans to an OTLP/HTTP collector. `trace-sample-ratio` lowers the share of exported spans. The [traces reference](traces.md) lists every span with its boundaries and attributes.
+Set root `otlp-traces-endpoint` in `relay.toml` or `config.toml` to export spans to an OTLP/HTTP collector. `trace-sample-ratio` lowers the share of exported spans. The [traces reference](traces.md) lists every span with its boundaries and attributes.
 
 ## Runtime logs
 
-At the default `log-level = "info"`, Runewarp logs Server runtime startup, readiness, Tunnel connection lifecycle, warnings, and errors to stderr. Set `log-level = "debug"` when you need successful Visitor routing and connection failure detail.
+At the default `log-level = "info"`, Runewarp logs runtime startup, readiness, Tunnel connection lifecycle, warnings, and errors to stderr. Set `log-level = "debug"` for successful Visitor routing and connection failure detail.
 
-Set `log-format = "json"`, or pass `--log-format json` to `runewarp server` or `runewarp client`, when a log collector should parse lines without regexes. Each line is then one JSON object such as `{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","message":"server runtime started: server-generation=<uuid>"}`. The default `text` format is unchanged. See the [configuration reference](configuration.md#top-level).
+Set `log-format = "json"`, or pass `--log-format json` to `runewarp relay` or `runewarp serve`, when a log collector should parse lines without regexes. Each line is then one JSON object such as `{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","message":"server runtime started: server-generation=<uuid>"}`. The default `text` format is unchanged. See the [configuration reference](configuration.md#shared-root-keys-configtoml-and-relaytoml).
 
-Each Server runtime emits exactly one INFO startup event before listener-ready or readiness events, using the stable message and field contract `server runtime started: server-generation=<uuid>`. The value is the same canonical lowercase hyphenated UUIDv7 sent in that runtime's Tunnel event snapshots. It changes on restart and reveals the runtime's mint time. Supervisors can attribute runtime events without enabling debug logs.
+Each Relay runtime emits one INFO startup event before listener-ready or readiness events (`server runtime started: server-generation=<uuid>`). The value is the same canonical lowercase hyphenated UUIDv7 sent in that runtime's Tunnel event snapshots. Visitor routing outcomes and Tunnel connection `accepted`, `closed`, `unauthorized`, `failed`, and `dropped` events include `server-generation=<uuid>` and `connection-id=<n>`, allocated once per accepted Visitor TCP connection or incoming Tunnel QUIC connection from one increasing process-wide `u64` sequence.
 
-Server Visitor routing outcomes and Tunnel connection `accepted`, `closed`, `unauthorized`, `failed`, and `dropped` events include `server-generation=<uuid>` and `connection-id=<n>`. Related connection diagnostics, including dropped-connection debug detail and Visitor stream-open failures, carry these fields too. IDs are decimal `u64` values allocated once per accepted Visitor TCP connection or incoming Tunnel QUIC connection, including failed handshakes, from one increasing process-wide sequence shared across listeners and protocols. IDs remain stable for that connection, are never allocated per stream or log line, and never wrap or get reused within the process. ID exhaustion stops the Server instead of reusing an ID. A Visitor route's ID names the Visitor TCP connection; a Tunnel lifecycle or stream-open diagnostic's ID names the Tunnel QUIC connection. Correlate both fields when combining process logs.
+Existing levels are retained: Tunnel `accepted` and `closed` events are INFO; `unauthorized`, `failed`, and `dropped` are WARN; dropped-connection detail and stream-open diagnostics are DEBUG. Successful routes and routing rejections are DEBUG; unavailable routes are WARN.
 
-Existing levels are retained: Tunnel `accepted` and `closed` events are INFO; `unauthorized`, `failed`, and `dropped` are WARN; dropped-connection detail and stream-open diagnostics are DEBUG. Successful routes and routing rejections are DEBUG; unavailable routes are WARN. Authentication failure warnings keep their existing rate limit. Correlation adds no per-connection INFO event, payload data or remote socket address.
+If you enable `readiness-listeners` in `relay.toml`, probe those TCP listeners for ingress admission instead of probing the Visitor TLS port. Runewarp drops readiness immediately when Relay shutdown begins. `SIGTERM` and the first `Ctrl-C` use graceful shutdown; `SIGQUIT` on Unix or a second `Ctrl-C` escalates to fast shutdown.
 
-If you enable `server.readiness-bind-address`, probe that TCP listener for ingress admission instead of probing the public TLS port. Runewarp drops readiness immediately when Server shutdown begins. `SIGTERM` and the first `Ctrl-C` use graceful Server shutdown; `SIGQUIT` on Unix or a second `Ctrl-C` escalates to fast Server shutdown.
-
-The Client uses the same signals. Graceful Client shutdown withdraws every Tunnel connection from placement and lets in-flight Visitors finish for up to `client.graceful-shutdown-duration` (default `60s`); a second `Ctrl-C` or `SIGQUIT` closes immediately. A warning names any connection whose drain was not confirmed, and a Server that breaks the withdrawal protocol makes the Client exit nonzero.
+The Endpoint uses the same signals. Graceful Endpoint shutdown withdraws every Tunnel connection from placement and lets in-flight Visitors finish for up to `graceful-shutdown-duration` (default `60s`); a second `Ctrl-C` or `SIGQUIT` closes immediately. A warning names any connection whose drain was not confirmed, and a Relay that breaks the withdrawal protocol makes the Endpoint exit nonzero.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
-| No traffic reaches the backend | No active **Tunnel connection** | Confirm the Client is running and can reach a Server address configured through `server.tunnel-bind-address` or `server.tunnel-bind-addresses` |
-| Client cannot connect to the Server | Wrong Server trust path | Check `client.server-trust` and `client.server-ca-file`, or confirm the ACME/public-CA chain is trusted |
-| Server drops a Public hostname | No Server `[[server.tunnels]]` entry grants **Public hostname authorization** for it | Check `server.tunnels[].public-hostnames`, or in managed mode confirm Control published that hostname |
-| Client rejects the stream | No matching **Service** on the Client | Check Client `public-hostnames`, or confirm the sole Service is intentionally Catch-all |
+| No traffic reaches the backend | No active **Tunnel connection** | Confirm `runewarp serve` is running and can reach a Relay address listening on `tunnel-listeners` (UDP) |
+| Endpoint cannot connect to the Relay | Wrong Relay trust path | Check root `ca-file` / `--ca-file` (for self-signed or private-CA Relays), or confirm the ACME/public-CA chain is in system roots |
+| Relay drops a Public hostname | No `[[tunnel]]` entry grants **Public hostname authorization** | Check `tunnel[].hostnames` in `relay.toml`, or in Managed mode confirm Control published that hostname |
+| Endpoint rejects the stream | No matching `[[serve]]` block | Check `serve[].hostnames` in `config.toml`, or confirm the sole Service is intentionally Catch-all |
 | Passthrough backend handshake fails | Backend is not terminating TLS | Confirm the backend behind a passthrough Service speaks TLS |
-| Terminate-mode backend fails immediately | Backend still expects TLS after the Client terminated it | Confirm the matching Service uses `tls-mode = "terminate"` and the backend speaks plaintext TCP |
-| Managed Server stays Unready | No successful Server input apply yet | Confirm Control reaches the runtime and publishes a valid Server snapshot; see [`managed.md`](managed.md) |
-| Managed Client never dials | No successful Client input apply yet, or empty assignment | Confirm Control publishes `server_addresses` and the Managed session is connected |
+| Terminate-mode backend fails immediately | Backend still expects TLS after Endpoint termination | Confirm the matching `[[serve]]` uses `tls-mode = "terminate"` and the backend speaks plaintext TCP |
+| Managed Relay stays Unready | No successful Relay input apply yet | Confirm Control reaches the runtime and publishes a valid snapshot; see [`managed.md`](managed.md) |
+| Managed Endpoint never dials | No successful Endpoint input apply yet, or empty assignment | Confirm Control publishes assignments and the Managed session is connected |

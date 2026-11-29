@@ -1,18 +1,36 @@
 mod common;
 
 use common::generate_endpoint_identity;
-use rcgen::generate_simple_self_signed;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, generate_simple_self_signed};
 use runewarp::{
-    EndpointConfig, EndpointInstancePrep, EndpointTlsMode, LogLevel, PreparedEndpoint,
-    PublicHostname, Relay, RelayAddress, RelayAdmission, RelayAuthorization, RelayBindConfig,
-    RelayHostname, RelayTunnelConfig, ServiceCertConfig, ServiceConfig,
-    initialize_manual_service_cert, load_endpoint_config, make_relay_tunnel_h3_config,
+    EndpointAcmeConfig, EndpointConfig, EndpointInstancePrep, EndpointTlsMode, LogLevel,
+    PreparedEndpoint, PublicHostname, Relay, RelayAddress, RelayAdmission, RelayAuthorization,
+    RelayBindConfig, RelayHostname, RelayTunnelConfig, ServiceCertificateFiles, ServiceConfig,
+    generate_self_signed_relay_certificate, load_endpoint_config, make_relay_tunnel_h3_config,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
+
+fn write_service_cert(dir: &Path, name: &str, sans: &[&str]) -> ServiceCertificateFiles {
+    let key = KeyPair::generate().unwrap();
+    let mut params =
+        CertificateParams::new(sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+    params.is_ca = IsCa::NoCa;
+    let cert = params.self_signed(&key).unwrap();
+    let cert_file = dir.join(format!("{name}.crt"));
+    let key_file = dir.join(format!("{name}.key"));
+    fs::write(&cert_file, cert.pem()).unwrap();
+    fs::write(&key_file, key.serialize_pem()).unwrap();
+    ServiceCertificateFiles {
+        cert_file,
+        key_file,
+    }
+}
 
 fn public_hostname(hostname: &str) -> PublicHostname {
     PublicHostname::try_from(hostname).unwrap()
@@ -47,8 +65,8 @@ async fn prepared_endpoint_connects_from_validated_settings() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -75,14 +93,12 @@ async fn prepared_endpoint_connects_from_validated_settings() {
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-ca.pem"
+relays = ["tunnel.example.test"]
+ca-file = "server-ca.pem"
 identity-key = "client-identity/client.key"
 
-[[client.services]]
-backend-address = "localhost:443"
+[[serve]]
+backend = "localhost:443"
 "#,
     )
     .unwrap();
@@ -120,8 +136,8 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
         // this port-selection test flaky across environments.
         visitor_bind_addrs: vec![SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))],
         tunnel_connection_bind_addrs: vec![SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("localhost"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -149,14 +165,12 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
         tempdir.path().join("config.toml"),
         format!(
             r#"
-[client]
-server-address = "localhost:{}"
-server-trust = "ca-file"
-server-ca-file = "server-ca.pem"
+relays = ["localhost:{}"]
+ca-file = "server-ca.pem"
 identity-key = "client-identity/client.key"
 
-[[client.services]]
-backend-address = "localhost:443"
+[[serve]]
+backend = "localhost:443"
 "#,
             tunnel_addr.port()
         ),
@@ -204,8 +218,8 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -232,7 +246,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -242,7 +256,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
         identity_key: tempdir.path().join("client.key"),
         services: Vec::new(),
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -288,7 +302,7 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -303,15 +317,17 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
                 backend_address: "localhost:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "localhost:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ],
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -347,7 +363,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -362,15 +378,17 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
                 backend_address: "localhost:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "localhost:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ],
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -386,7 +404,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
 }
 
 #[tokio::test]
-async fn prepared_endpoint_rejects_missing_public_cert_material_for_terminating_service() {
+async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating_service() {
     let tempdir = tempdir().unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     fs::create_dir(tempdir.path().join("client-identity")).unwrap();
@@ -396,14 +414,13 @@ async fn prepared_endpoint_rejects_missing_public_cert_material_for_terminating_
     )
     .unwrap();
 
-    // public-cert-dir exists but has no material for app.example.test
-    let service_cert_dir = tempdir.path().join("public-cert");
-    fs::create_dir(&service_cert_dir).unwrap();
+    let missing_cert = tempdir.path().join("missing-app.crt");
+    let missing_key = tempdir.path().join("missing-app.key");
 
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -417,10 +434,12 @@ async fn prepared_endpoint_rejects_missing_public_cert_material_for_terminating_
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
+            certificate: Some(ServiceCertificateFiles {
+                cert_file: missing_cert.clone(),
+                key_file: missing_key,
+            }),
         }],
-        service_cert_config: Some(ServiceCertConfig::Manual {
-            directory: service_cert_dir,
-        }),
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -431,13 +450,15 @@ async fn prepared_endpoint_rejects_missing_public_cert_material_for_terminating_
     };
 
     assert!(
-        error.to_string().contains("app.example.test"),
-        "error should mention the hostname: {error}"
+        error
+            .to_string()
+            .contains(&missing_cert.display().to_string()),
+        "error should mention the missing cert file path: {error}"
     );
 }
 
 #[tokio::test]
-async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_service() {
+async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_service() {
     let tempdir = tempdir().unwrap();
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
@@ -457,8 +478,8 @@ async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_serv
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -482,39 +503,8 @@ async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_serv
     )
     .unwrap();
 
-    let service_cert_dir = tempdir.path().join("public-cert");
-    initialize_manual_service_cert(&service_cert_dir, "app.example.test").unwrap();
+    let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
-    let settings = EndpointConfig {
-        max_visitor_streams: 16_384,
-        graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
-        relay_addresses: vec![relay_address("tunnel.example.test")],
-        relay_hostname: relay_hostname("tunnel.example.test"),
-        relay_port: 443,
-        log_level: LogLevel::Off,
-        log_format: runewarp::LogFormat::Text,
-        trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca-not-needed.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
-        services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
-            backend_address: "localhost:443".to_owned(),
-            tls_mode: EndpointTlsMode::Terminate,
-            proxy_protocol: None,
-        }],
-        service_cert_config: Some(ServiceCertConfig::Manual {
-            directory: service_cert_dir,
-        }),
-        control: None,
-        admission: runewarp::EndpointAdmission::Static,
-    };
-
-    // We use a fake server_ca_file path; the connect will succeed despite the missing ca file
-    // because we pass the server_cert directly. Use server_ca_file that doesn't exist but
-    // wire up using the server cert directly in a root store.
-    // For this test, we just verify startup doesn't fail due to cert material validation.
-    // Use the actual server cert as CA.
     let relay_cert_pem = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])
         .unwrap()
         .cert
@@ -525,13 +515,27 @@ async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_serv
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
+        relay_addresses: vec![relay_address("tunnel.example.test")],
+        relay_hostname: relay_hostname("tunnel.example.test"),
+        relay_port: 443,
+        log_level: LogLevel::Off,
+        log_format: runewarp::LogFormat::Text,
+        trace_export: None,
         relay_trust: runewarp::RelayTrust::CaFile(relay_ca_path),
-        ..settings
+        identity_key: tempdir.path().join("client-identity/client.key"),
+        services: vec![ServiceConfig {
+            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            backend_address: "localhost:443".to_owned(),
+            tls_mode: EndpointTlsMode::Terminate,
+            proxy_protocol: None,
+            certificate: Some(cert_files),
+        }],
+        acme: None,
+        control: None,
+        admission: runewarp::EndpointAdmission::Static,
     };
 
-    // This should not error due to missing cert material (the material was initialized above).
-    // It may fail with a connection error (wrong CA), but not a startup/material error.
     let result = PreparedEndpoint::connect_to(&settings, localhost(0), tunnel_addr).await;
     match result {
         Err(runewarp::EndpointStartupError::TlsMaterial(_)) => {
@@ -542,7 +546,7 @@ async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_serv
         {
             panic!("startup should not fail with missing cert material: {msg}")
         }
-        _ => {} // other errors (connection, handshake, etc.) are acceptable
+        _ => {}
     }
 
     relay_task.abort();
@@ -551,8 +555,6 @@ async fn prepared_endpoint_loads_valid_public_cert_material_for_terminating_serv
 
 #[tokio::test]
 async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
-    // A settings object with one terminating and one passthrough service should pass
-    // startup validation when cert material exists for the terminating hostname.
     let tempdir = tempdir().unwrap();
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
@@ -575,8 +577,8 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -600,14 +602,12 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     )
     .unwrap();
 
-    // Cert material for the terminating service only — passthrough needs none
-    let service_cert_dir = tempdir.path().join("public-cert");
-    initialize_manual_service_cert(&service_cert_dir, "app.example.test").unwrap();
+    let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -622,17 +622,17 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: Some(cert_files),
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test")]),
                 backend_address: "localhost:9443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ],
-        service_cert_config: Some(ServiceCertConfig::Manual {
-            directory: service_cert_dir,
-        }),
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -676,8 +676,8 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -714,7 +714,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -728,8 +728,9 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
+            certificate: None,
         }],
-        service_cert_config: Some(ServiceCertConfig::Acme {
+        acme: Some(EndpointAcmeConfig {
             email: "test@example.test".to_owned(),
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
@@ -778,8 +779,8 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -803,13 +804,12 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         endpoint_identity.private_key_pem,
     )
     .unwrap();
-    let service_cert_dir = tempdir.path().join("public-cert");
-    initialize_manual_service_cert(&service_cert_dir, "app.example.test").unwrap();
+    let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![
             relay_address("tunnel.example.test:1"),
             relay_address("tunnel.example.test:2"),
@@ -826,10 +826,9 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
+            certificate: Some(cert_files),
         }],
-        service_cert_config: Some(ServiceCertConfig::Manual {
-            directory: service_cert_dir,
-        }),
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -908,8 +907,8 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -932,7 +931,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -946,8 +945,9 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }],
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
     };
@@ -1004,8 +1004,8 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname("tunnel.example.test"),
         authorization: authorization.clone(),
         visitor_tls_config: None,
@@ -1042,7 +1042,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
         relay_hostname: relay_hostname("tunnel.example.test"),
         relay_port: 443,
@@ -1057,15 +1057,17 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test")]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ],
-        service_cert_config: Some(ServiceCertConfig::Acme {
+        acme: Some(EndpointAcmeConfig {
             email: "test@example.test".to_owned(),
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
@@ -1090,4 +1092,159 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
 
     relay_task.abort();
     let _ = relay_task.await;
+}
+
+/// End-to-end proof that an Endpoint whose `ca-file` holds a self-signed Relay certificate
+/// generated by `generate_self_signed_relay_certificate` connects over QUIC/TLS, while a CA:true
+/// certificate presented as the Relay end entity or a wrong-hostname certificate is rejected.
+#[tokio::test]
+async fn endpoint_connects_to_self_signed_relay_and_rejects_ca_or_wrong_name_certs() {
+    let tempdir = tempdir().unwrap();
+    let endpoint_identity = generate_endpoint_identity().unwrap();
+    let identity_path = tempdir.path().join("identity.key");
+    fs::write(&identity_path, &endpoint_identity.private_key_pem).unwrap();
+
+    // 1. Happy path: generated self-signed Relay leaf cert placed directly in Endpoint's ca-file.
+    let relay_cert_path = tempdir.path().join("relay.crt");
+    let relay_key_path = tempdir.path().join("relay.key");
+    generate_self_signed_relay_certificate(
+        &relay_cert_path,
+        &relay_key_path,
+        &relay_hostname("relay.example.test"),
+    )
+    .unwrap();
+    let relay_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&relay_cert_path)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let relay_key = PrivateKeyDer::from_pem_file(&relay_key_path).unwrap();
+    let authorization = RelayAuthorization::from_static_tunnels(
+        &relay_hostname("relay.example.test"),
+        &[RelayTunnelConfig {
+            id: None,
+            public_hostnames: vec![public_hostname("app.example.test")],
+            authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+        }],
+    )
+    .unwrap();
+    let relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![localhost(0)],
+        tunnel_connection_bind_addrs: vec![localhost(0)],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
+        relay_hostname: relay_hostname("relay.example.test"),
+        authorization: authorization.clone(),
+        visitor_tls_config: None,
+        quic_server_config: make_relay_tunnel_h3_config(
+            relay_chain,
+            relay_key,
+            Arc::new(authorization.clone()),
+        )
+        .unwrap(),
+        admission: RelayAdmission::Static,
+    })
+    .await
+    .unwrap();
+    let tunnel_addr = relay.tunnel_addr().unwrap();
+    let relay_task = tokio::spawn(relay.run());
+
+    let endpoint_cfg = tempdir.path().join("config.toml");
+    fs::write(
+        &endpoint_cfg,
+        r#"
+relays = ["relay.example.test"]
+ca-file = "relay.crt"
+identity-key = "identity.key"
+
+[[serve]]
+backend = "127.0.0.1:443"
+"#,
+    )
+    .unwrap();
+    let settings = load_endpoint_config(&endpoint_cfg).unwrap();
+    let connected = PreparedEndpoint::connect_to(&settings, localhost(0), tunnel_addr)
+        .await
+        .expect("Endpoint must trust self-signed Relay cert in ca-file");
+    drop(connected);
+
+    // 2. Wrong hostname: Endpoint dials another hostname against the same Relay cert -> rejected.
+    let wrong_name_cfg = tempdir.path().join("wrong-name.toml");
+    fs::write(
+        &wrong_name_cfg,
+        r#"
+relays = ["other.example.test"]
+ca-file = "relay.crt"
+identity-key = "identity.key"
+
+[[serve]]
+backend = "127.0.0.1:443"
+"#,
+    )
+    .unwrap();
+    let wrong_name_settings = load_endpoint_config(&wrong_name_cfg).unwrap();
+    let wrong_name_err =
+        PreparedEndpoint::connect_to(&wrong_name_settings, localhost(0), tunnel_addr)
+            .await
+            .err()
+            .expect("wrong Relay hostname must be rejected");
+    assert!(
+        format!("{wrong_name_err:?}").contains("NotValidForName")
+            || format!("{wrong_name_err:?}").contains("certificate")
+            || format!("{wrong_name_err:?}").contains("Code::crypto"),
+        "unexpected error: {wrong_name_err:?}"
+    );
+    relay_task.abort();
+    let _ = relay_task.await;
+
+    // 3. CA:true certificate presented as Relay end-entity -> rejected (CaUsedAsEndEntity).
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(vec!["relay.example.test".to_owned()]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_cert_path = tempdir.path().join("ca-end-entity.crt");
+    fs::write(&ca_cert_path, ca_cert.pem()).unwrap();
+
+    let bad_relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![localhost(0)],
+        tunnel_connection_bind_addrs: vec![localhost(0)],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
+        relay_hostname: relay_hostname("relay.example.test"),
+        authorization: authorization.clone(),
+        visitor_tls_config: None,
+        quic_server_config: make_relay_tunnel_h3_config(
+            vec![CertificateDer::from(ca_cert)],
+            private_key_from_der(&ca_key.serialize_der()),
+            Arc::new(authorization),
+        )
+        .unwrap(),
+        admission: RelayAdmission::Static,
+    })
+    .await
+    .unwrap();
+    let bad_tunnel_addr = bad_relay.tunnel_addr().unwrap();
+    let bad_relay_task = tokio::spawn(bad_relay.run());
+
+    let ca_cfg = tempdir.path().join("ca-end-entity.toml");
+    fs::write(
+        &ca_cfg,
+        r#"
+relays = ["relay.example.test"]
+ca-file = "ca-end-entity.crt"
+identity-key = "identity.key"
+
+[[serve]]
+backend = "127.0.0.1:443"
+"#,
+    )
+    .unwrap();
+    let ca_settings = load_endpoint_config(&ca_cfg).unwrap();
+    assert!(
+        PreparedEndpoint::connect_to(&ca_settings, localhost(0), bad_tunnel_addr)
+            .await
+            .is_err(),
+        "CA:true certificate presented as Relay end entity must be rejected"
+    );
+    bad_relay_task.abort();
+    let _ = bad_relay_task.await;
 }

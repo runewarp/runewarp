@@ -20,50 +20,41 @@ impl From<LogFormatArg> for runewarp::LogFormat {
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
-  runewarp server
-  runewarp client";
+  runewarp serve
+  runewarp identity init
+  runewarp relay
+  runewarp relay cert --hostname tunnel.example.com";
+
+const SERVE_EXAMPLES: &str = "\
+Examples:
+  runewarp serve
+  runewarp serve --relay tunnel.example.com --backend 127.0.0.1:443
+  runewarp serve --relay tunnel-a.example.com --relay tunnel-b.example.com --backend 127.0.0.1:443";
+
+const IDENTITY_EXAMPLES: &str = "\
+Examples:
+  runewarp identity init
+  runewarp identity show";
+
+const IDENTITY_LEAF_EXAMPLES: &str = "\
+Examples:
+  runewarp identity init --key ./identity.key
+  runewarp identity show";
 
 const RELAY_EXAMPLES: &str = "\
 Examples:
-  runewarp server
-  runewarp server cert init --hostname tunnel.example.com";
+  runewarp relay
+  runewarp relay cert --hostname tunnel.example.com";
 
 const RELAY_CERT_EXAMPLES: &str = "\
 Examples:
-  runewarp server cert init --hostname tunnel.example.com
-  runewarp server cert renew";
+  runewarp relay cert --hostname tunnel.example.com
+  runewarp relay cert --hostname tunnel.example.com --cert-file ./relay.crt --key-file ./relay.key";
 
-const ENDPOINT_EXAMPLES: &str = "\
-Examples:
-  runewarp client
-  runewarp client --server-address tunnel.example.com --backend-address 127.0.0.1:443
-  runewarp client --server-address tunnel-a.example.com --server-address tunnel-b.example.com --backend-address 127.0.0.1:443";
-
-const ENDPOINT_IDENTITY_EXAMPLES: &str = "\
-Examples:
-  runewarp client identity init
-  runewarp client identity show";
-
-const ENDPOINT_IDENTITY_LEAF_EXAMPLES: &str = "\
-Examples:
-  runewarp client identity init --key ./client.key
-  runewarp client identity show";
-
-const SERVICE_CERT_EXAMPLES: &str = "\
-Examples:
-  runewarp client public-cert init --hostname app.example.com
-  runewarp client public-cert renew --hostname app.example.com";
-
-const SERVICE_CERT_ROTATE_CA_EXAMPLES: &str = "\
-Examples:
-  runewarp client public-cert rotate-ca
-  runewarp client -c client.toml public-cert rotate-ca";
-
-const RELAY_HEADER: &str = "Runewarp Server";
-const RELAY_CERT_HEADER: &str = "Runewarp Server Certificates";
-const ENDPOINT_HEADER: &str = "Runewarp Client";
-const ENDPOINT_IDENTITY_HEADER: &str = "Runewarp Client Identity";
-const SERVICE_CERT_HEADER: &str = "Runewarp Public Hostname Certificates";
+const SERVE_HEADER: &str = "Runewarp Endpoint";
+const IDENTITY_HEADER: &str = "Runewarp Endpoint Identity";
+const RELAY_HEADER: &str = "Runewarp Relay";
+const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,197 +62,61 @@ const SERVICE_CERT_HEADER: &str = "Runewarp Public Hostname Certificates";
     version = env!("RUNEWARP_CLI_VERSION"),
     about = "Runewarp: Public ingress. Private by design.",
     long_about = None,
+    subcommand_required = true,
     after_help = TOP_LEVEL_EXAMPLES
 )]
 pub struct Cli {
+    /// Use an explicit config file instead of the default config path
+    /// (config.toml for serve/identity, relay.toml for relay).
+    #[arg(short = 'c', long, value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
     #[command(subcommand)]
-    pub command: Option<TopLevelCommand>,
+    pub command: TopLevelCommand,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum TopLevelCommand {
-    /// Operate the Server runtime and setup commands.
-    #[command(name = "server")]
-    Relay(RelayArgs),
-    /// Operate the Client runtime and setup commands.
-    #[command(name = "client")]
-    Endpoint(EndpointArgs),
-}
-
-#[derive(Debug, Args)]
-#[command(
-    about = "Operate the Server runtime and setup commands",
-    long_about = None,
-    before_help = RELAY_HEADER,
-    after_help = RELAY_EXAMPLES
-)]
-pub struct RelayArgs {
-    /// Use an explicit config file instead of the default Runewarp config path.
-    #[arg(short = 'c', long, value_name = "PATH", global = true)]
-    pub config: Option<PathBuf>,
-    /// Override the Server hostname for the runtime Server command. Beats
-    /// RUNEWARP_SERVER_HOSTNAME and server.hostname from config.
-    #[arg(long, value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
-    /// Override the Control endpoint for the runtime Server command. Enables managed mode.
-    #[arg(long, value_name = "HOSTNAME[:PORT]")]
-    pub control_address: Option<String>,
-    /// Override the runtime stderr log format. Beats log-format from config.
-    #[arg(long, value_enum, value_name = "FORMAT")]
-    pub log_format: Option<LogFormatArg>,
-    #[command(subcommand)]
-    pub command: Option<RelaySubcommand>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum RelaySubcommand {
-    /// Manage Server certificates.
-    Cert(RelayCertArgs),
-}
-
-#[derive(Debug, Args)]
-#[command(
-    about = "Manage Server certificates",
-    long_about = None,
-    before_help = RELAY_CERT_HEADER,
-    subcommand_required = true,
-    arg_required_else_help = true,
-    after_help = RELAY_CERT_EXAMPLES
-)]
-pub struct RelayCertArgs {
-    #[command(subcommand)]
-    pub command: RelayCertSubcommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum RelayCertSubcommand {
-    /// Initialize Server certificates.
-    Init(RelayCertInitArgs),
-    /// Renew Server certificates.
-    Renew(RelayCertDirArgs),
-    /// Rotate the Server CA.
-    RotateCa(RelayCertInitArgs),
-}
-
-#[derive(Debug, Args)]
-#[command(before_help = RELAY_CERT_HEADER, after_help = RELAY_CERT_EXAMPLES)]
-pub struct RelayCertInitArgs {
-    /// Write certificate material into this directory.
-    #[arg(long = "dir", value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-    /// Use this Server hostname instead of reading
-    /// RUNEWARP_SERVER_HOSTNAME or server.hostname from config.
-    #[arg(long, value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
-}
-
-#[derive(Debug, Args)]
-#[command(before_help = RELAY_CERT_HEADER, after_help = RELAY_CERT_EXAMPLES)]
-pub struct RelayCertDirArgs {
-    /// Read and write certificate material in this directory.
-    #[arg(long = "dir", value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-#[command(
-    about = "Operate the Client runtime and setup commands",
-    long_about = None,
-    before_help = ENDPOINT_HEADER,
-    after_help = ENDPOINT_EXAMPLES
-)]
-pub struct EndpointArgs {
-    /// Use an explicit config file instead of the default Runewarp config path.
-    #[arg(short = 'c', long, value_name = "PATH", global = true)]
-    pub config: Option<PathBuf>,
-    /// Override the configured Server address for the runtime Client command.
-    #[arg(long = "server-address", value_name = "HOSTNAME[:PORT]")]
-    pub relay_address: Vec<String>,
-    /// Supply a catch-all backend address for the runtime Client command.
-    #[arg(long, value_name = "ADDRESS")]
-    pub backend_address: Option<String>,
-    /// Override the Control endpoint for the runtime Client command. Enables managed mode.
-    #[arg(long, value_name = "HOSTNAME[:PORT]")]
-    pub control_address: Option<String>,
-    /// Override the runtime stderr log format. Beats log-format from config.
-    #[arg(long, value_enum, value_name = "FORMAT")]
-    pub log_format: Option<LogFormatArg>,
-    #[command(subcommand)]
-    pub command: Option<EndpointSubcommand>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum EndpointSubcommand {
-    /// Manage Client identity.
+    /// Run the Endpoint runtime.
+    Serve(ServeArgs),
+    /// Manage Endpoint identity.
     Identity(EndpointIdentityArgs),
-    /// Manage Public hostname certificates.
-    #[command(name = "public-cert")]
-    ServiceCert(ServiceCertArgs),
+    /// Operate the Relay runtime and setup commands.
+    Relay(RelayArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Manage Public hostname certificates",
+    about = "Run the Endpoint runtime",
     long_about = None,
-    before_help = SERVICE_CERT_HEADER,
-    subcommand_required = true,
-    arg_required_else_help = true,
-    after_help = SERVICE_CERT_EXAMPLES
+    before_help = SERVE_HEADER,
+    after_help = SERVE_EXAMPLES
 )]
-pub struct ServiceCertArgs {
-    #[command(subcommand)]
-    pub command: ServiceCertSubcommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ServiceCertSubcommand {
-    /// Initialize Public hostname certificates.
-    Init(ServiceCertInitArgs),
-    /// Renew Public hostname certificates.
-    Renew(ServiceCertRenewArgs),
-    /// Rotate the Public hostname CA.
-    RotateCa(ServiceCertDirArgs),
-}
-
-#[derive(Debug, Args)]
-#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_EXAMPLES)]
-pub struct ServiceCertInitArgs {
-    /// Write Public hostname certificate material into this directory.
-    #[arg(long = "dir", value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-    /// Issue a certificate for this Public hostname.
-    #[arg(long, value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
-}
-
-#[derive(Debug, Args)]
-#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_EXAMPLES)]
-pub struct ServiceCertRenewArgs {
-    /// Read and write Public hostname certificate material in this directory.
-    #[arg(long = "dir", value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-    /// Hostname whose leaf certificate should be renewed. When omitted, all
-    /// terminating hostnames from the config file are renewed.
-    #[arg(long, value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
-}
-
-#[derive(Debug, Args)]
-#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_ROTATE_CA_EXAMPLES)]
-pub struct ServiceCertDirArgs {
-    /// Read and write Public hostname certificate material in this directory.
-    #[arg(long = "dir", value_name = "DIR")]
-    pub dir: Option<PathBuf>,
+pub struct ServeArgs {
+    /// Override configured Relay addresses. Repeatable; mutually exclusive with --control.
+    #[arg(long = "relay", value_name = "HOSTNAME[:PORT]")]
+    pub relays: Vec<String>,
+    /// Supply a catch-all local backend address when config.toml has no [[serve]] blocks.
+    #[arg(long = "backend", value_name = "ADDRESS")]
+    pub backend: Option<String>,
+    /// Override the Control address and enable Managed mode. Mutually exclusive with --relay.
+    #[arg(long = "control", value_name = "HOSTNAME[:PORT]")]
+    pub control: Option<String>,
+    /// Override ca-file to select Exclusive CA trust for Relays and Control.
+    #[arg(long = "ca-file", value_name = "PATH")]
+    pub ca_file: Option<PathBuf>,
+    /// Override the runtime stderr log format. Beats log-format from config.
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    pub log_format: Option<LogFormatArg>,
 }
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Manage Client identity",
+    about = "Manage Endpoint identity",
     long_about = None,
-    before_help = ENDPOINT_IDENTITY_HEADER,
+    before_help = IDENTITY_HEADER,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = ENDPOINT_IDENTITY_EXAMPLES
+    after_help = IDENTITY_EXAMPLES
 )]
 pub struct EndpointIdentityArgs {
     #[command(subcommand)]
@@ -270,18 +125,69 @@ pub struct EndpointIdentityArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum EndpointIdentitySubcommand {
-    /// Initialize Client identity.
+    /// Initialize Endpoint identity.
     Init(EndpointIdentityKeyArgs),
-    /// Rotate Client identity.
-    Rotate(EndpointIdentityKeyArgs),
-    /// Show the Client identity fingerprint.
+    /// Show the Endpoint identity fingerprint.
     Show(EndpointIdentityKeyArgs),
+    /// Rotate Endpoint identity.
+    Rotate(EndpointIdentityKeyArgs),
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = ENDPOINT_IDENTITY_HEADER, after_help = ENDPOINT_IDENTITY_LEAF_EXAMPLES)]
+#[command(before_help = IDENTITY_HEADER, after_help = IDENTITY_LEAF_EXAMPLES)]
 pub struct EndpointIdentityKeyArgs {
-    /// Read and write the Client identity key at this path.
+    /// Read and write the Endpoint identity key at this path.
     #[arg(long = "key", value_name = "PATH")]
     pub key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Operate the Relay runtime and setup commands",
+    long_about = None,
+    before_help = RELAY_HEADER,
+    after_help = RELAY_EXAMPLES
+)]
+pub struct RelayArgs {
+    /// Override the Relay hostname for `runewarp relay`. Beats
+    /// RUNEWARP_RELAY_HOSTNAME and hostname from relay.toml.
+    #[arg(long, value_name = "HOSTNAME")]
+    pub hostname: Option<String>,
+    /// Override the Control address for `runewarp relay`. Enables Managed mode.
+    #[arg(long = "control", value_name = "HOSTNAME[:PORT]")]
+    pub control: Option<String>,
+    /// Override ca-file for `runewarp relay` to select Exclusive CA trust for Control.
+    #[arg(long = "ca-file", value_name = "PATH")]
+    pub ca_file: Option<PathBuf>,
+    /// Override the runtime stderr log format. Beats log-format from relay.toml.
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    pub log_format: Option<LogFormatArg>,
+    #[command(subcommand)]
+    pub command: Option<RelaySubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RelaySubcommand {
+    /// Generate a self-signed Relay certificate and private key.
+    Cert(RelayCertArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Generate a self-signed Relay certificate and private key",
+    long_about = None,
+    before_help = RELAY_CERT_HEADER,
+    after_help = RELAY_CERT_EXAMPLES
+)]
+pub struct RelayCertArgs {
+    /// Use this Relay hostname as the certificate's sole SAN. Beats
+    /// RUNEWARP_RELAY_HOSTNAME and hostname from relay.toml.
+    #[arg(long, value_name = "HOSTNAME")]
+    pub hostname: Option<String>,
+    /// Write the self-signed certificate PEM to this path.
+    #[arg(long = "cert-file", value_name = "PATH")]
+    pub cert_file: Option<PathBuf>,
+    /// Write the private key PEM to this path.
+    #[arg(long = "key-file", value_name = "PATH")]
+    pub key_file: Option<PathBuf>,
 }

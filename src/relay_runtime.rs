@@ -165,9 +165,19 @@ impl RelayRuntime {
         self.relay.readiness_addr()
     }
 
-    /// Bound metrics scrape address, if `server.metrics-bind-address` bound.
+    /// Bound readiness probe addresses in configuration order. `readiness_addr` returns the first.
+    pub fn readiness_addrs(&self) -> Vec<SocketAddr> {
+        self.relay.readiness_addrs()
+    }
+
+    /// First bound metrics scrape address, if `metrics-listeners` bound at least one listener.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.relay.metrics_addr()
+    }
+
+    /// Bound metrics scrape addresses in configuration order, omitting any listener that failed to bind.
+    pub fn metrics_addrs(&self) -> Vec<SocketAddr> {
+        self.relay.metrics_addrs()
     }
 
     pub fn shutdown(&self) -> OrderlyShutdown {
@@ -186,9 +196,9 @@ impl RelayRuntime {
             shutdown,
             mode,
         } = self;
-        // Held until the whole runtime returns: a Managed Server keeps its session and keeps
+        // Held until the whole runtime returns: a Managed Relay keeps its session and keeps
         // reporting after a drain completes, so scrapes must outlive the serving loop.
-        let _metrics_endpoint = relay.take_metrics_endpoint();
+        let _metrics_endpoints = relay.take_metrics_endpoints();
         match mode {
             RelayRuntimeMode::Static => relay.run_with_shutdown(&shutdown).await,
             RelayRuntimeMode::Managed {

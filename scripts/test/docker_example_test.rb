@@ -7,15 +7,15 @@ require_relative "support/test_helper"
 require_relative "../lib/runewarp"
 
 class DockerExampleTest < Minitest::Test
-  CLIENT_KEY = OpenSSL::PKey::EC.generate("prime256v1")
-  CLIENT_KEY_PEM = CLIENT_KEY.private_to_pem
-  CLIENT_IDENTITY = Digest::SHA256.hexdigest(CLIENT_KEY.public_to_der)
+  ENDPOINT_KEY = OpenSSL::PKey::EC.generate("prime256v1")
+  ENDPOINT_KEY_PEM = ENDPOINT_KEY.private_to_pem
+  ENDPOINT_IDENTITY = Digest::SHA256.hexdigest(ENDPOINT_KEY.public_to_der)
 
   def test_readme_describes_prepare_without_a_manual_reproduction_script
     readme = File.read(File.join(REPO_ROOT, "examples", "docker", "README.md"), encoding: "utf-8")
 
-    assert_includes(readme, "runewarp server cert init --hostname tunnel.example.test")
-    assert_includes(readme, "runewarp client identity init")
+    assert_includes(readme, "runewarp relay cert --hostname tunnel.example.test")
+    assert_includes(readme, "runewarp identity init")
     assert_includes(readme, "normal operator setup")
     refute_includes(readme, "docker run --rm")
     refute_includes(readme, "mkdir -p \\")
@@ -42,11 +42,19 @@ class DockerExampleTest < Minitest::Test
   end
 
   def write_example_fixture(example_dir)
-    FileUtils.mkdir_p(File.join(example_dir, "server"))
-    FileUtils.mkdir_p(File.join(example_dir, "client"))
+    FileUtils.mkdir_p(File.join(example_dir, "relay"))
+    FileUtils.mkdir_p(File.join(example_dir, "endpoint"))
     File.write(File.join(example_dir, "docker-compose.yml"), "services: {}\n", encoding: "utf-8")
-    File.write(File.join(example_dir, "server", "config.toml.template"), "client_identity = \"__CLIENT_IDENTITY__\"\n", encoding: "utf-8")
-    File.write(File.join(example_dir, "client", "config.toml.template"), "client = true\n", encoding: "utf-8")
+    File.write(
+      File.join(example_dir, "relay", "relay.toml.template"),
+      "authorized-identities = [\"__ENDPOINT_IDENTITY__\"]\n",
+      encoding: "utf-8"
+    )
+    File.write(
+      File.join(example_dir, "endpoint", "config.toml.template"),
+      "relays = [\"tunnel.example.test\"]\n",
+      encoding: "utf-8"
+    )
   end
 
   def write_docker_stub(bin_dir, example_dir, commands_file: nil)
@@ -61,14 +69,13 @@ class DockerExampleTest < Minitest::Test
         args = ARGV.dup
         File.open(commands_file, "a", encoding: "utf-8") { |handle| handle.puts(args.join(" ")) } unless commands_file.nil?
 
-        SERVER_FILES = {
-          "/tmp/runewarp-data/runewarp/server/cert/server.crt" => "server cert\\n",
-          "/tmp/runewarp-data/runewarp/server/cert/server.key" => "server key\\n",
-          "/tmp/runewarp-data/runewarp/server/cert/server-ca.crt" => "server ca\\n"
+        RELAY_FILES = {
+          "/tmp/runewarp-data/runewarp/relay/relay.crt" => "relay cert\\n",
+          "/tmp/runewarp-data/runewarp/relay/relay.key" => "relay key\\n"
         }.freeze
 
-        CLIENT_FILES = {
-          "/tmp/runewarp-data/runewarp/client/identity.key" => #{CLIENT_KEY_PEM.inspect}
+        ENDPOINT_FILES = {
+          "/tmp/runewarp-data/runewarp/endpoint/identity.key" => #{ENDPOINT_KEY_PEM.inspect}
         }.freeze
 
         def container_state_path(example_dir)
@@ -113,13 +120,13 @@ class DockerExampleTest < Minitest::Test
           exit 0
         when "create"
           container_id = "container-\#{args.last.gsub(/[^a-z-]/, "-")}"
-          if args.include?("server") && args.include?("cert") && args.include?("init")
-            write_container_files(example_dir, container_id, SERVER_FILES)
+          if args.include?("relay") && args.include?("cert")
+            write_container_files(example_dir, container_id, RELAY_FILES)
             $stdout.puts(container_id)
             exit 0
           end
-          if args.include?("client") && args.include?("identity") && args.include?("init")
-            write_container_files(example_dir, container_id, CLIENT_FILES)
+          if args.include?("identity") && args.include?("init")
+            write_container_files(example_dir, container_id, ENDPOINT_FILES)
             $stdout.puts(container_id)
             exit 0
           end
@@ -187,13 +194,14 @@ class DockerExampleTest < Minitest::Test
         ENV.delete("TEST_EXAMPLE_DIR")
       end
 
-      assert_path_exists(File.join(example_dir, "generated", "server", "data", "runewarp", "server", "cert", "server.crt"))
-      client_data_dir = File.join(example_dir, "generated", "client", "data", "runewarp", "client")
-      assert_equal(["identity.key", "server-ca.crt"], Dir.children(client_data_dir).sort)
-      server_config = File.read(File.join(example_dir, "generated", "server", "config", "runewarp", "config.toml"), encoding: "utf-8")
-      assert_equal("client_identity = \"#{CLIENT_IDENTITY}\"\n", server_config)
-      refute_path_exists(File.join(example_dir, "generated", "server", "source-data"))
-      refute_path_exists(File.join(example_dir, "generated", "client", "source-data"))
+      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay", "relay.crt"))
+      assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay", "relay.key"))
+      endpoint_data_dir = File.join(example_dir, "generated", "endpoint", "data", "runewarp", "endpoint")
+      assert_equal(["identity.key", "relay.crt"], Dir.children(endpoint_data_dir).sort)
+      relay_config = File.read(File.join(example_dir, "generated", "relay", "config", "runewarp", "relay.toml"), encoding: "utf-8")
+      assert_equal("authorized-identities = [\"#{ENDPOINT_IDENTITY}\"]\n", relay_config)
+      refute_path_exists(File.join(example_dir, "generated", "relay", "source-data"))
+      refute_path_exists(File.join(example_dir, "generated", "endpoint", "source-data"))
     end
   end
 
@@ -245,8 +253,8 @@ class DockerExampleTest < Minitest::Test
 
       commands = File.read(commands_file, encoding: "utf-8")
       refute_includes(commands, "buildx build")
-      assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab server cert init --hostname tunnel.example.test\n")
-      assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab client identity init\n")
+      assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab relay cert --hostname tunnel.example.test\n")
+      assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab identity init\n")
       assert_equal("RUNEWARP_IMAGE=docker.io/runewarp/runewarp:1234567890ab\n", File.read(File.join(example_dir, ".env"), encoding: "utf-8"))
     end
   end

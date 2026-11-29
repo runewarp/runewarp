@@ -103,8 +103,8 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
     let relay = Relay::bind(RelayBindConfig {
         visitor_bind_addrs: addresses.clone(),
         tunnel_connection_bind_addrs: addresses,
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: hostname.clone(),
         authorization: authorization.clone(),
         visitor_tls_config: None,

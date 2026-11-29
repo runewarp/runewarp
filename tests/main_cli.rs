@@ -7,8 +7,9 @@ fn no_args_prints_the_top_level_help() {
 
     assert!(stdout.contains("Public ingress. Private by design."));
     assert!(stdout.contains("Usage:"));
-    assert!(stdout.contains("server"));
-    assert!(stdout.contains("client"));
+    assert!(stdout.contains("serve"));
+    assert!(stdout.contains("identity"));
+    assert!(stdout.contains("relay"));
 }
 
 #[test]
@@ -45,7 +46,7 @@ fn help_subcommand_prints_the_top_level_help() -> Result<(), Box<dyn std::error:
     let stdout = String::from_utf8(assert.get_output().stdout.clone())?;
 
     assert!(stdout.starts_with("Runewarp: Public ingress. Private by design."));
-    assert!(stdout.contains("Usage: runewarp [COMMAND]"));
+    assert!(stdout.contains("Usage: runewarp [OPTIONS] <COMMAND>"));
     Ok(())
 }
 
@@ -57,8 +58,10 @@ fn top_level_help_describes_the_main_entry_points() -> Result<(), Box<dyn std::e
         .success();
     let stdout = String::from_utf8(assert.get_output().stdout.clone())?;
 
-    assert!(stdout.contains("server  Operate the Server runtime and setup commands"));
-    assert!(stdout.contains("client  Operate the Client runtime and setup commands"));
+    assert!(stdout.contains("serve     Run the Endpoint runtime"));
+    assert!(stdout.contains("identity  Manage Endpoint identity"));
+    assert!(stdout.contains("relay     Operate the Relay runtime and setup commands"));
+    assert!(stdout.contains("-c, --config <PATH>"));
     Ok(())
 }
 
@@ -104,14 +107,30 @@ fn unknown_command_is_rejected_with_cli_usage() {
 }
 
 #[test]
-fn keygen_is_rejected_as_an_unrecognized_command() {
+fn removed_v02_subcommands_are_rejected_without_aliases_or_hints() {
+    for legacy in ["server", "client", "keygen"] {
+        let assert = Command::cargo_bin("runewarp")
+            .unwrap()
+            .arg(legacy)
+            .assert()
+            .failure();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+
+        assert!(
+            stderr.contains(&format!("unrecognized subcommand '{legacy}'")),
+            "expected unknown subcommand error for `{legacy}`, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_flag_without_subcommand_is_rejected() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .arg("keygen")
+        .args(["--config", "config.toml"])
         .assert()
         .failure();
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
 
-    assert!(stderr.contains("unrecognized subcommand 'keygen'"));
-    assert!(stderr.contains("Usage: runewarp [COMMAND]"));
+    assert!(stderr.contains("requires a subcommand") || stderr.contains("Usage:"));
 }

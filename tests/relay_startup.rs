@@ -7,8 +7,8 @@ use std::time::Duration;
 use common::generate_endpoint_identity;
 use rcgen::generate_simple_self_signed;
 use runewarp::{
-    PreparedEndpoint, PreparedRelay, RoleAdapter, initialize_manual_relay_certificate,
-    load_endpoint_config, load_relay_config,
+    PreparedEndpoint, PreparedRelay, RelayHostname, RoleAdapter,
+    generate_self_signed_relay_certificate, load_endpoint_config, load_relay_config,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
@@ -25,24 +25,34 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 mod common;
 
+fn write_relay_cert(
+    dir: &std::path::Path,
+    hostname: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let hostname = RelayHostname::try_from(hostname).map_err(|e| e.to_string())?;
+    generate_self_signed_relay_certificate(
+        &dir.join("relay.crt"),
+        &dir.join("relay.key"),
+        &hostname,
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_late_bind_failure_releases_every_earlier_listener()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
+    write_relay_cert(&directory.path().join("server-cert"), "tunnel.example.test")?;
     let path = directory.path().join("server.toml");
     fs::write(
         &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -67,16 +77,13 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
             vec![tunnel_address]
         };
         if failed_transport == "readiness" {
-            settings.readiness_bind_address = Some(occupied_tcp.local_addr()?);
+            settings.readiness_bind_addresses = vec![occupied_tcp.local_addr()?];
         }
         let error = match PreparedRelay::bind_listeners(&settings, publics, tunnels).await {
             Ok(_) => panic!("{failed_transport} bind should fail"),
             Err(error) => error,
         };
-        assert!(
-            error.to_string().contains("failed to bind server."),
-            "{error}"
-        );
+        assert!(error.to_string().contains("failed to bind "), "{error}");
         std::net::TcpListener::bind(public_address)?;
         // A failed startup must not retain a prior UDP listener in a detached driver.
         std::net::UdpSocket::bind(tunnel_address)?;
@@ -87,10 +94,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 #[tokio::test]
 async fn listeners_share_routes_and_tunnel_pools() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
+    write_relay_cert(&directory.path().join("server-cert"), "tunnel.example.test")?;
     let identity = generate_endpoint_identity()?;
     fs::write(
         directory.path().join("client.key"),
@@ -102,14 +106,14 @@ async fn listeners_share_routes_and_tunnel_pools() -> Result<(), Box<dyn std::er
         directory.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-addresses = ["127.0.0.1:0", "[::1]:0"]
-tunnel-bind-addresses = ["127.0.0.1:0", "[::1]:0"]
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0", "[::1]:0"]
+tunnel-listeners = ["127.0.0.1:0", "[::1]:0"]
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             identity.endpoint_identity
         ),
@@ -137,13 +141,11 @@ client-identity = "{}"
             &path,
             format!(
                 r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
                 backend.0
             ),
@@ -198,22 +200,19 @@ backend-address = "{}"
 async fn runtime_binds_all_configured_listeners_and_releases_them_on_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
+    write_relay_cert(&directory.path().join("server-cert"), "tunnel.example.test")?;
     let path = directory.path().join("config.toml");
     fs::write(
         &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-addresses = ["127.0.0.1:0", "[::1]:0"]
-tunnel-bind-addresses = ["127.0.0.1:0", "[::1]:0"]
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0", "[::1]:0"]
+tunnel-listeners = ["127.0.0.1:0", "[::1]:0"]
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -260,22 +259,19 @@ async fn runtime_with_acme_options_rejects_a_manual_certificate_config()
         }
     }
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
+    write_relay_cert(&directory.path().join("server-cert"), "tunnel.example.test")?;
     let path = directory.path().join("config.toml");
     fs::write(
         &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -318,7 +314,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 #[tokio::test]
 async fn prepared_relay_binds_the_existing_runtime_from_validated_settings() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -326,14 +322,14 @@ async fn prepared_relay_binds_the_existing_runtime_from_validated_settings() {
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -350,7 +346,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 #[tokio::test]
 async fn prepared_relay_binds_listener_addresses_loaded_from_settings() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -358,15 +354,15 @@ async fn prepared_relay_binds_listener_addresses_loaded_from_settings() {
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -387,7 +383,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 #[tokio::test]
 async fn prepared_relay_binds_readiness_listener_when_enabled() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -395,16 +391,16 @@ async fn prepared_relay_binds_readiness_listener_when_enabled() {
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
-readiness-bind-address = "127.0.0.1:0"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+readiness-listeners = ["127.0.0.1:0"]
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -428,7 +424,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 #[tokio::test]
 async fn managed_prepared_relay_binds_empty_auth_and_defers_readiness_until_first_apply() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -437,17 +433,15 @@ async fn managed_prepared_relay_binds_empty_auth_and_defers_readiness_until_firs
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[control]
-address = "control.example.test"
-trust = "system"
+control = "control.example.test"
 
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 identity-key = "server-identity/server.key"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
-readiness-bind-address = "127.0.0.1:0"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+readiness-listeners = ["127.0.0.1:0"]
 "#,
     )
     .unwrap();
@@ -504,7 +498,7 @@ readiness-bind-address = "127.0.0.1:0"
 #[tokio::test]
 async fn prepared_relay_fails_startup_when_readiness_bind_address_is_in_use() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -515,14 +509,14 @@ async fn prepared_relay_fails_startup_when_readiness_bind_address_is_in_use() {
         tempdir.path().join("config.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-readiness-bind-address = "{readiness_addr}"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+readiness-listeners = ["{readiness_addr}"]
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
         ),
     )
@@ -537,14 +531,106 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     assert!(
         error
             .to_string()
-            .contains("failed to bind server.readiness-bind-address")
+            .contains("failed to bind readiness-listeners")
     );
+}
+
+#[tokio::test]
+async fn multi_listener_readiness_shares_gate_and_late_bind_failure_releases_earlier_probes() {
+    let tempdir = tempdir().unwrap();
+    write_relay_cert(
+        tempdir.path().join("server-cert").as_path(),
+        "tunnel.example.test",
+    )
+    .unwrap();
+    common::write_relay_identity_key(&tempdir.path().join("relay-identity/identity.key"));
+
+    // 1. Two readiness listeners share the Managed readiness gate.
+    fs::write(
+        tempdir.path().join("managed-multi-ready.toml"),
+        r#"
+control = "control.example.test"
+hostname = "tunnel.example.test"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
+identity-key = "relay-identity/identity.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+readiness-listeners = ["127.0.0.1:0", "[::1]:0"]
+"#,
+    )
+    .unwrap();
+    let settings = load_relay_config(&tempdir.path().join("managed-multi-ready.toml")).unwrap();
+    let relay = PreparedRelay::bind_listeners(
+        &settings,
+        settings.visitor_bind_addresses.clone(),
+        settings.tunnel_connection_bind_addresses.clone(),
+    )
+    .await
+    .unwrap();
+    let readiness_addrs = relay.readiness_addrs();
+    assert_eq!(readiness_addrs.len(), 2);
+    for addr in &readiness_addrs {
+        assert!(
+            timeout(Duration::from_millis(80), TcpStream::connect(*addr))
+                .await
+                .is_err()
+                || TcpStream::connect(*addr).await.is_err(),
+            "readiness listener {addr} must stay Unready before first apply"
+        );
+    }
+
+    let mut adapter = relay.authorization_adapter().unwrap();
+    adapter
+        .apply(runewarp::RelayManagedInput {
+            tunnels: vec![],
+            replacement_generation: None,
+            drain: false,
+        })
+        .await
+        .unwrap();
+    for addr in &readiness_addrs {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if TcpStream::connect(*addr).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("readiness listener {addr} did not open after first apply"));
+    }
+    drop(relay);
+
+    // 2. Second readiness listener bind failure is fatal and releases the first readiness listener.
+    let first_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = first_probe.local_addr().unwrap();
+    drop(first_probe);
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let mut failing_settings = settings;
+    failing_settings.readiness_bind_addresses = vec![first_addr, occupied_addr];
+    let error = match PreparedRelay::bind(&failing_settings, localhost(0), localhost(0)).await {
+        Ok(_) => panic!("expected second readiness listener bind failure"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("failed to bind readiness-listeners"),
+        "{error}"
+    );
+    // The first readiness listener reservation must have been released.
+    std::net::TcpListener::bind(first_addr)
+        .expect("first readiness listener must be released after second listener bind failure");
 }
 
 #[tokio::test]
 async fn prepared_relay_accepts_an_expired_pinned_endpoint_identity_certificate() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -565,14 +651,14 @@ async fn prepared_relay_accepts_an_expired_pinned_endpoint_identity_certificate(
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{endpoint_identity}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{endpoint_identity}"]
 "#
         ),
     )
@@ -583,14 +669,12 @@ client-identity = "{endpoint_identity}"
     fs::write(
         tempdir.path().join("client.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-backend-address = "__BACKEND_ADDRESS__"
+[[serve]]
+backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -630,7 +714,7 @@ fn localhost(port: u16) -> SocketAddr {
 #[tokio::test]
 async fn prepared_relay_drops_public_tls_addressed_to_the_relay_hostname() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -647,14 +731,14 @@ async fn prepared_relay_drops_public_tls_addressed_to_the_relay_hostname() {
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -673,14 +757,12 @@ client-identity = "{}"
     fs::write(
         tempdir.path().join("client.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-backend-address = "__BACKEND_ADDRESS__"
+[[serve]]
+backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -723,7 +805,7 @@ backend-address = "__BACKEND_ADDRESS__"
 #[tokio::test]
 async fn prepared_relay_drops_public_tls_for_unconfigured_public_hostnames() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -740,14 +822,14 @@ async fn prepared_relay_drops_public_tls_for_unconfigured_public_hostnames() {
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -766,14 +848,12 @@ client-identity = "{}"
     fs::write(
         tempdir.path().join("client.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-backend-address = "__BACKEND_ADDRESS__"
+[[serve]]
+backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -816,7 +896,7 @@ backend-address = "__BACKEND_ADDRESS__"
 #[tokio::test]
 async fn prepared_endpoint_routes_mirrored_public_hostnames_to_matching_services() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -836,14 +916,14 @@ async fn prepared_endpoint_routes_mirrored_public_hostnames_to_matching_services
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test", "api.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test", "api.example.test"]
+authorized-identities = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -854,19 +934,17 @@ client-identity = "{}"
         tempdir.path().join("client.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "{}"
+[[serve]]
+hostnames = ["app.example.test"]
+backend = "{}"
 
-[[client.services]]
-public-hostnames = ["api.example.test"]
-backend-address = "{}"
+[[serve]]
+hostnames = ["api.example.test"]
+backend = "{}"
 "#,
             app_backend.0, api_backend.0
         ),
@@ -910,7 +988,7 @@ backend-address = "{}"
 #[tokio::test]
 async fn prepared_endpoint_rejects_streams_without_a_matching_service() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -933,14 +1011,14 @@ async fn prepared_endpoint_rejects_streams_without_a_matching_service() {
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test", "api.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test", "api.example.test"]
+authorized-identities = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -951,15 +1029,13 @@ client-identity = "{}"
         tempdir.path().join("client.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "{}"
+[[serve]]
+hostnames = ["app.example.test"]
+backend = "{}"
 "#,
             backend.0
         ),
@@ -1003,7 +1079,7 @@ backend-address = "{}"
 #[tokio::test]
 async fn prepared_relay_routes_different_public_hostnames_to_different_tunnels() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -1032,18 +1108,18 @@ async fn prepared_relay_routes_different_public_hostnames_to_different_tunnels()
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 
-[[server.tunnels]]
-public-hostnames = ["api.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["api.example.test"]
+authorized-identities = ["{}"]
 "#,
             app_endpoint_identity.endpoint_identity, api_endpoint_identity.endpoint_identity
         ),
@@ -1054,14 +1130,12 @@ client-identity = "{}"
         tempdir.path().join("client-app.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-app/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             app_backend.0
         ),
@@ -1071,14 +1145,12 @@ backend-address = "{}"
         tempdir.path().join("client-api.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-api/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             api_backend.0
         ),
@@ -1134,7 +1206,7 @@ backend-address = "{}"
 #[tokio::test]
 async fn pooling_same_tunnel_endpoints_does_not_disrupt_other_tunnels() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -1164,18 +1236,18 @@ async fn pooling_same_tunnel_endpoints_does_not_disrupt_other_tunnels() {
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 
-[[server.tunnels]]
-public-hostnames = ["api.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["api.example.test"]
+authorized-identities = ["{}"]
 "#,
             app_endpoint_identity.endpoint_identity, api_endpoint_identity.endpoint_identity
         ),
@@ -1186,14 +1258,12 @@ client-identity = "{}"
         tempdir.path().join("client-app-one.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-app/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             app_backend_one.0
         ),
@@ -1203,14 +1273,12 @@ backend-address = "{}"
         tempdir.path().join("client-app-two.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-app/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             app_backend_two.0
         ),
@@ -1220,14 +1288,12 @@ backend-address = "{}"
         tempdir.path().join("client-api.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-api/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             api_backend.0
         ),
@@ -1319,7 +1385,7 @@ backend-address = "{}"
 #[tokio::test]
 async fn different_authorized_endpoint_identities_can_share_the_same_tunnel_pool() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -1348,14 +1414,14 @@ async fn different_authorized_endpoint_identities_can_share_the_same_tunnel_pool
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identities = ["{}", "{}"]
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}", "{}"]
 "#,
             first_endpoint_identity.endpoint_identity, second_endpoint_identity.endpoint_identity
         ),
@@ -1366,14 +1432,12 @@ client-identities = ["{}", "{}"]
         tempdir.path().join("client-one.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-one/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             app_backend_one.0
         ),
@@ -1383,14 +1447,12 @@ backend-address = "{}"
         tempdir.path().join("client-two.toml"),
         format!(
             r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client-two/client.key"
 
-[[client.services]]
-backend-address = "{}"
+[[serve]]
+backend = "{}"
 "#,
             app_backend_two.0
         ),
@@ -1459,7 +1521,7 @@ backend-address = "{}"
 #[tokio::test]
 async fn prepared_relay_rejects_an_untrusted_endpoint_identity_before_serving_public_tls() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
+    write_relay_cert(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -1477,14 +1539,14 @@ async fn prepared_relay_rejects_an_untrusted_endpoint_identity_before_serving_pu
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-cert-dir = "server-cert"
+cert-file = "server-cert/relay.crt"
+key-file = "server-cert/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             trusted_endpoint_identity.endpoint_identity
         ),
@@ -1496,14 +1558,12 @@ client-identity = "{}"
     fs::write(
         tempdir.path().join("client.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["tunnel.example.test"]
+ca-file = "server-cert/relay.crt"
 identity-key = "client.key"
 
-[[client.services]]
-backend-address = "__BACKEND_ADDRESS__"
+[[serve]]
+backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -1549,16 +1609,15 @@ async fn prepared_relay_binds_acme_settings_without_cached_tls_material() {
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
 
-[server.acme]
+[acme]
 email = "admin@example.test"
 state-dir = "acme-state"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -1607,16 +1666,15 @@ async fn prepared_relay_loads_cached_acme_certificates_from_state_directory() {
         tempdir.path().join("server.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
 
-[server.acme]
+[acme]
 email = "admin@example.test"
 state-dir = "acme-state"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1625,14 +1683,12 @@ client-identity = "{}"
     fs::write(
         tempdir.path().join("client.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-ca.pem"
+relays = ["tunnel.example.test"]
+ca-file = "server-ca.pem"
 identity-key = "client.key"
 
-[[client.services]]
-backend-address = "127.0.0.1:1"
+[[serve]]
+backend = "127.0.0.1:1"
 "#,
     )
     .unwrap();

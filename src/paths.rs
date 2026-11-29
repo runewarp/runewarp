@@ -54,71 +54,197 @@ impl fmt::Display for XdgPathError {
 impl std::error::Error for XdgPathError {}
 
 pub fn default_config_path() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Config)?.join("config.toml"))
+    default_config_path_with(|var| env::var_os(var))
 }
 
-/// Default Client identity key.
+pub fn default_relay_config_path() -> Result<PathBuf, XdgPathError> {
+    default_relay_config_path_with(|var| env::var_os(var))
+}
+
+/// Default Endpoint identity key.
 pub fn default_endpoint_identity_key_path() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("client")
-        .join(crate::IDENTITY_KEY_FILENAME))
+    default_endpoint_identity_key_path_with(|var| env::var_os(var))
 }
 
-pub fn default_endpoint_relay_ca_path() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("client")
-        .join("server-ca.crt"))
+pub fn default_relay_cert_path() -> Result<PathBuf, XdgPathError> {
+    default_relay_cert_path_with(|var| env::var_os(var))
 }
 
-pub fn default_relay_cert_material_dir() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("server")
-        .join("cert"))
+pub fn default_relay_key_path() -> Result<PathBuf, XdgPathError> {
+    default_relay_key_path_with(|var| env::var_os(var))
 }
 
-/// Default managed Server identity key.
+/// Default managed Relay identity key.
 pub fn default_relay_identity_key_path() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("server")
-        .join(crate::IDENTITY_KEY_FILENAME))
-}
-
-pub fn default_control_ca_path() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("control")
-        .join("ca.crt"))
+    default_relay_identity_key_path_with(|var| env::var_os(var))
 }
 
 pub fn default_relay_acme_state_dir() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::State)?
-        .join("server")
-        .join("acme"))
-}
-
-pub fn default_service_cert_material_dir() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::Data)?
-        .join("client")
-        .join("public-cert"))
+    default_relay_acme_state_dir_with(|var| env::var_os(var))
 }
 
 pub fn default_endpoint_acme_state_dir() -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir(XdgDirectory::State)?
-        .join("client")
+    default_endpoint_acme_state_dir_with(|var| env::var_os(var))
+}
+
+fn default_config_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Config, lookup)?.join("config.toml"))
+}
+
+fn default_relay_config_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Config, lookup)?.join("relay.toml"))
+}
+
+fn default_endpoint_identity_key_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?
+        .join("endpoint")
+        .join(crate::IDENTITY_KEY_FILENAME))
+}
+
+fn default_relay_cert_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?
+        .join("relay")
+        .join(crate::tls_material::RELAY_CERT_FILENAME))
+}
+
+fn default_relay_key_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?
+        .join("relay")
+        .join(crate::tls_material::RELAY_KEY_FILENAME))
+}
+
+fn default_relay_identity_key_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?
+        .join("relay")
+        .join(crate::IDENTITY_KEY_FILENAME))
+}
+
+fn default_relay_acme_state_dir_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::State, lookup)?
+        .join("relay")
         .join("acme"))
 }
 
-fn runewarp_dir(directory: XdgDirectory) -> Result<PathBuf, XdgPathError> {
-    Ok(xdg_base_dir(directory)?.join("runewarp"))
+fn default_endpoint_acme_state_dir_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::State, lookup)?
+        .join("endpoint")
+        .join("acme"))
 }
 
-fn xdg_base_dir(directory: XdgDirectory) -> Result<PathBuf, XdgPathError> {
-    if let Some(path) = env::var_os(directory.env_var()).filter(|value| !value.is_empty()) {
+fn runewarp_dir_with(
+    directory: XdgDirectory,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(xdg_base_dir_with(directory, lookup)?.join("runewarp"))
+}
+
+fn xdg_base_dir_with(
+    directory: XdgDirectory,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    if let Some(path) = lookup(directory.env_var()).filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(path));
     }
 
-    let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) else {
+    let Some(home) = lookup("HOME").filter(|value| !value.is_empty()) else {
         return Err(XdgPathError { directory });
     };
 
     Ok(PathBuf::from(home).join(directory.fallback_suffix()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find_map(|(k, v)| (*k == key).then(|| OsString::from(v)))
+        }
+    }
+
+    #[test]
+    fn xdg_paths_use_v03_relay_and_endpoint_layout() {
+        let env = lookup_from(&[
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+            ("XDG_DATA_HOME", "/xdg/data"),
+            ("XDG_STATE_HOME", "/xdg/state"),
+        ]);
+
+        assert_eq!(
+            default_config_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/config/runewarp/config.toml")
+        );
+        assert_eq!(
+            default_relay_config_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/config/runewarp/relay.toml")
+        );
+        assert_eq!(
+            default_endpoint_identity_key_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/data/runewarp/endpoint/identity.key")
+        );
+        assert_eq!(
+            default_endpoint_acme_state_dir_with(&env).unwrap(),
+            PathBuf::from("/xdg/state/runewarp/endpoint/acme")
+        );
+        assert_eq!(
+            default_relay_cert_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/data/runewarp/relay/relay.crt")
+        );
+        assert_eq!(
+            default_relay_key_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/data/runewarp/relay/relay.key")
+        );
+        assert_eq!(
+            default_relay_identity_key_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/data/runewarp/relay/identity.key")
+        );
+        assert_eq!(
+            default_relay_acme_state_dir_with(&env).unwrap(),
+            PathBuf::from("/xdg/state/runewarp/relay/acme")
+        );
+    }
+
+    #[test]
+    fn xdg_paths_fall_back_to_home() {
+        let env = lookup_from(&[("HOME", "/home/alice")]);
+
+        assert_eq!(
+            default_config_path_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.config/runewarp/config.toml")
+        );
+        assert_eq!(
+            default_relay_config_path_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.config/runewarp/relay.toml")
+        );
+        assert_eq!(
+            default_relay_cert_path_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.local/share/runewarp/relay/relay.crt")
+        );
+        assert_eq!(
+            default_endpoint_acme_state_dir_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.local/state/runewarp/endpoint/acme")
+        );
+    }
 }

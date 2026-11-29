@@ -81,12 +81,14 @@ pub struct RelayBindConfig {
     pub visitor_bind_addrs: Vec<SocketAddr>,
     /// One to eight distinct Tunnel UDP addresses, sharing authorization and pools.
     pub tunnel_connection_bind_addrs: Vec<SocketAddr>,
-    pub readiness_bind_addr: Option<SocketAddr>,
-    /// Optional Prometheus scrape listener. A bind failure logs and leaves metrics disabled.
-    pub metrics_bind_addr: Option<SocketAddr>,
+    /// Zero, or one to eight distinct probe-only TCP readiness listeners sharing one readiness state.
+    pub readiness_bind_addrs: Vec<SocketAddr>,
+    /// Zero, or one to eight distinct Prometheus scrape listeners. A bind failure logs and
+    /// disables only that listener.
+    pub metrics_bind_addrs: Vec<SocketAddr>,
     pub relay_hostname: RelayHostname,
     /// Shared authorization snapshot consulted by Public-hostname routing.
-    /// Pass the same handle to the QUIC Client-identity admission builder.
+    /// Pass the same handle to the QUIC Endpoint-identity admission builder.
     pub authorization: RelayAuthorization,
     pub visitor_tls_config: Option<Arc<rustls::ServerConfig>>,
     pub quic_server_config: quinn::ServerConfig,
@@ -96,7 +98,7 @@ pub struct RelayBindConfig {
 pub struct Relay {
     visitor_listeners: Vec<TcpListener>,
     tunnel_endpoints: Vec<quinn::Endpoint>,
-    readiness_probe: Option<ReadinessProbe>,
+    readiness_probes: Vec<ReadinessProbe>,
     tunnel_router: TunnelRouter,
     visitor_intake: VisitorIntake,
     authorization_adapter: RelayAuthorizationAdapter,
@@ -106,7 +108,7 @@ pub struct Relay {
     tunnel_events: RelayTunnelEvents,
     drain: RelayDrain,
     metrics: RelayMetrics,
-    metrics_listener: Option<MetricsListener>,
+    metrics_listeners: Vec<MetricsListener>,
     readiness_metric: AbortOnDrop,
 }
 
@@ -179,10 +181,7 @@ impl ReadinessProbe {
         socket.bind(bind_addr).map_err(|source| {
             io::Error::new(
                 source.kind(),
-                format!(
-                    "failed to bind server.readiness-bind-address {}: {}",
-                    bind_addr, source
-                ),
+                format!("failed to bind readiness-listeners {bind_addr}: {source}"),
             )
         })?;
         let bind_address = socket.local_addr()?;
@@ -190,10 +189,7 @@ impl ReadinessProbe {
             let listener = socket.listen(128).map_err(|source| {
                 io::Error::new(
                     source.kind(),
-                    format!(
-                        "failed to listen on server.readiness-bind-address {}: {}",
-                        bind_address, source
-                    ),
+                    format!("failed to listen on readiness-listeners {bind_address}: {source}"),
                 )
             })?;
             tokio::spawn(async move {
@@ -354,17 +350,34 @@ impl Relay {
             visitor_proxy_trusted_networks,
         )?
         .with_certificate(certificate.clone());
-        crate::config::validate_bind_addresses(
-            "server.public-bind-address",
-            &config.visitor_bind_addrs,
-        )
-        .and_then(|()| {
-            crate::config::validate_bind_addresses(
-                "server.tunnel-bind-address",
-                &config.tunnel_connection_bind_addrs,
-            )
-        })
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        crate::config::validate_bind_addresses("visitor-listeners", &config.visitor_bind_addrs)
+            .and_then(|()| {
+                crate::config::validate_bind_addresses(
+                    "tunnel-listeners",
+                    &config.tunnel_connection_bind_addrs,
+                )
+            })
+            .and_then(|()| {
+                if config.readiness_bind_addrs.is_empty() {
+                    Ok(())
+                } else {
+                    crate::config::validate_bind_addresses(
+                        "readiness-listeners",
+                        &config.readiness_bind_addrs,
+                    )
+                }
+            })
+            .and_then(|()| {
+                if config.metrics_bind_addrs.is_empty() {
+                    Ok(())
+                } else {
+                    crate::config::validate_bind_addresses(
+                        "metrics-listeners",
+                        &config.metrics_bind_addrs,
+                    )
+                }
+            })
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         // Bind everything before starting readiness or accepting any work. Dropping these
         // collections on an error releases every earlier socket reservation.
         let mut visitor_listeners = Vec::new();
@@ -372,7 +385,7 @@ impl Relay {
             let listener = TcpListener::bind(address).await.map_err(|source| {
                 io::Error::new(
                     source.kind(),
-                    format!("failed to bind server.public-bind-address {address}: {source}"),
+                    format!("failed to bind visitor-listeners {address}: {source}"),
                 )
             })?;
             visitor_listeners.push(listener);
@@ -387,30 +400,36 @@ impl Relay {
                 .map_err(|source| {
                     io::Error::new(
                         source.kind(),
-                        format!("failed to bind server.tunnel-bind-address {address}: {source}"),
+                        format!("failed to bind tunnel-listeners {address}: {source}"),
                     )
                 })?;
             tunnel_sockets.push(socket);
         }
-        // Static Servers never publish a replacement hint; only the Managed adapter does.
+        // Static Relays never publish a replacement hint; only the Managed adapter does.
         // Mint and announce once before readiness can emit from its background task.
         let tunnel_events = RelayTunnelEvents::new(generation);
         runtime_log::relay_runtime_started(tunnel_events.relay_generation());
         let initially_ready = config.admission == RelayAdmission::Static;
         let fatal = FatalSignal::default();
-        // One gate drives the optional probe and the readiness metric alike.
+        // One gate drives every optional readiness probe and the readiness metric alike.
         let readiness_gate = ReadinessGate::with_certificate(
             initially_ready,
             certificate
                 .as_ref()
                 .map(crate::relay_certificate::RelayCertificateController::readiness),
         );
-        let readiness_probe = match config.readiness_bind_addr {
-            Some(bind_addr) => {
-                Some(ReadinessProbe::bind(bind_addr, readiness_gate.clone(), fatal.clone()).await?)
+        let mut readiness_probes = Vec::with_capacity(config.readiness_bind_addrs.len());
+        for bind_addr in config.readiness_bind_addrs {
+            match ReadinessProbe::bind(bind_addr, readiness_gate.clone(), fatal.clone()).await {
+                Ok(probe) => readiness_probes.push(probe),
+                Err(error) => {
+                    for probe in readiness_probes {
+                        probe.close().await;
+                    }
+                    return Err(error);
+                }
             }
-            None => None,
-        };
+        }
         // No QUIC driver starts until every TCP, UDP and readiness bind succeeded.
         let mut tunnel_endpoints = Vec::new();
         for socket in tunnel_sockets {
@@ -422,14 +441,14 @@ impl Relay {
             ) {
                 Ok(endpoint) => tunnel_endpoints.push(endpoint),
                 Err(error) => {
-                    if let Some(probe) = readiness_probe {
+                    for probe in readiness_probes {
                         probe.close().await;
                     }
                     return Err(error);
                 }
             }
         }
-        if let Some(readiness_probe) = readiness_probe.as_ref() {
+        for readiness_probe in &readiness_probes {
             runtime_log::relay_readiness_listener_enabled(readiness_probe.bind_address());
             if readiness_probe.gate().is_ready() {
                 runtime_log::relay_readiness_gained(readiness_probe.bind_address());
@@ -443,19 +462,21 @@ impl Relay {
         if let Some(certificate) = certificate.as_ref() {
             certificate.attach_metrics(metrics.clone());
         }
-        // Last, so no other bind failure can leave a scrape listener behind. Never fatal.
-        let metrics_listener = match config.metrics_bind_addr {
-            Some(bind_addr) => {
-                MetricsListener::bind(
-                    "server",
-                    "server.metrics-bind-address",
-                    bind_addr,
-                    metrics.collector(),
-                )
-                .await
+        // Last, so no other bind failure can leave a scrape listener behind. Never fatal:
+        // each metrics listener binds independently and a failure disables only that listener.
+        let mut metrics_listeners = Vec::new();
+        for bind_addr in config.metrics_bind_addrs {
+            if let Some(listener) = MetricsListener::bind(
+                "server",
+                "metrics-listeners",
+                bind_addr,
+                metrics.collector(),
+            )
+            .await
+            {
+                metrics_listeners.push(listener);
             }
-            None => None,
-        };
+        }
         let drain = RelayDrain::new();
         let authorization_adapter = RelayAuthorizationAdapter::new(
             config.relay_hostname.clone(),
@@ -467,7 +488,7 @@ impl Relay {
         Ok(Self {
             visitor_listeners,
             tunnel_endpoints,
-            readiness_probe,
+            readiness_probes,
             tunnel_router,
             visitor_intake,
             authorization_adapter,
@@ -477,7 +498,7 @@ impl Relay {
             tunnel_events,
             drain,
             metrics,
-            metrics_listener,
+            metrics_listeners,
             readiness_metric,
         })
     }
@@ -490,7 +511,7 @@ impl Relay {
         self.tunnel_endpoints[0].local_addr()
     }
 
-    /// Bound Visitor addresses in configuration order. `public_addr` returns the first.
+    /// Bound Visitor addresses in configuration order. `visitor_addr` returns the first.
     pub fn visitor_addrs(&self) -> io::Result<Vec<SocketAddr>> {
         self.visitor_listeners
             .iter()
@@ -507,26 +528,42 @@ impl Relay {
     }
 
     pub fn readiness_addr(&self) -> Option<SocketAddr> {
-        self.readiness_probe
-            .as_ref()
+        self.readiness_probes
+            .first()
             .map(ReadinessProbe::bind_address)
     }
 
-    /// Bound scrape address, or `None` when metrics are off or the bind failed.
+    /// Bound readiness addresses in configuration order. `readiness_addr` returns the first.
+    pub fn readiness_addrs(&self) -> Vec<SocketAddr> {
+        self.readiness_probes
+            .iter()
+            .map(ReadinessProbe::bind_address)
+            .collect()
+    }
+
+    /// First bound scrape address, or `None` when metrics are off or every bind failed.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_listener
-            .as_ref()
+        self.metrics_listeners
+            .first()
             .map(MetricsListener::local_addr)
+    }
+
+    /// Bound scrape addresses in configuration order, omitting any listener that failed to bind.
+    pub fn metrics_addrs(&self) -> Vec<SocketAddr> {
+        self.metrics_listeners
+            .iter()
+            .map(MetricsListener::local_addr)
+            .collect()
     }
 
     pub(crate) fn metrics(&self) -> RelayMetrics {
         self.metrics.clone()
     }
 
-    /// Move the scrape listener to a caller that outlives `run`, such as a Managed runtime
+    /// Move the scrape listeners to a caller that outlives `run`, such as a Managed runtime
     /// that keeps reporting after a drain completes.
-    pub(crate) fn take_metrics_endpoint(&mut self) -> Option<MetricsListener> {
-        self.metrics_listener.take()
+    pub(crate) fn take_metrics_endpoints(&mut self) -> Vec<MetricsListener> {
+        std::mem::take(&mut self.metrics_listeners)
     }
 
     /// Shared Managed-session role adapter for atomic authorization applies.
@@ -601,7 +638,7 @@ impl Relay {
         let Self {
             visitor_listeners,
             tunnel_endpoints,
-            readiness_probe,
+            readiness_probes,
             tunnel_router,
             visitor_intake,
             authorization_adapter: _,
@@ -611,7 +648,7 @@ impl Relay {
             tunnel_events,
             drain: _,
             metrics,
-            metrics_listener,
+            metrics_listeners,
             readiness_metric,
         } = self;
         let mut public_cursor = 0;
@@ -703,7 +740,7 @@ impl Relay {
         readiness_metric.stop().await;
         metrics.set_ready(false);
         metrics.set_draining();
-        if let Some(readiness_probe) = readiness_probe {
+        for readiness_probe in readiness_probes {
             runtime_log::relay_readiness_lost(readiness_probe.bind_address());
             readiness_probe.close().await;
         }
@@ -744,7 +781,7 @@ impl Relay {
         while visitor_intakes.join_next().await.is_some() {}
         tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
         // Scrapes stay available through the whole drain.
-        drop(metrics_listener);
+        drop(metrics_listeners);
         terminal_error.map_or(Ok(()), Err)
     }
 }

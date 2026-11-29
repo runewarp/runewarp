@@ -2,12 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::XdgPathError;
 
-pub(crate) mod control;
 pub(crate) mod endpoint;
 pub(crate) mod material;
 pub(crate) mod relay;
 
-pub(crate) use material::{MaterialDirectoryError, resolve_material_directory};
+pub(crate) use material::{MaterialDirectoryError, resolve_material_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedValue<T> {
@@ -56,6 +55,7 @@ pub(crate) fn resolve_path_with_default(
     default_path: impl FnOnce() -> Result<PathBuf, XdgPathError>,
 ) -> PreparedValue<PathBuf> {
     match raw_path {
+        Some(path) if path.as_os_str().is_empty() => PreparedValue::Ready(path),
         Some(path) => PreparedValue::Ready(resolve_path(config_dir, &path)),
         None => resolve_default_path(default_path),
     }
@@ -71,9 +71,9 @@ mod resolve_path_tests {
         assert_eq!(
             resolve_path(
                 PathBuf::from("/tmp/runewarp").as_path(),
-                PathBuf::from("server.crt").as_path()
+                PathBuf::from("relay.crt").as_path()
             ),
-            PathBuf::from("/tmp/runewarp/server.crt")
+            PathBuf::from("/tmp/runewarp/relay.crt")
         );
     }
 
@@ -82,9 +82,9 @@ mod resolve_path_tests {
         assert_eq!(
             resolve_path(
                 PathBuf::from("/tmp/runewarp").as_path(),
-                PathBuf::from("/abs/server.crt").as_path()
+                PathBuf::from("/abs/relay.crt").as_path()
             ),
-            PathBuf::from("/abs/server.crt")
+            PathBuf::from("/abs/relay.crt")
         );
     }
 }

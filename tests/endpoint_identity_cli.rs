@@ -66,25 +66,26 @@ fn init_writes_only_an_owner_only_key_and_prints_its_fingerprint() {
     let tempdir = tempdir().unwrap();
 
     let stdout = stdout_of(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "init",
         "--key",
-        "identity/client.key",
+        "identity/identity.key",
     ]));
 
-    let key_path = tempdir.path().join("identity/client.key");
+    let key_path = tempdir.path().join("identity/identity.key");
     let entries = fs::read_dir(tempdir.path().join("identity"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(entries, ["client.key"]);
+    assert_eq!(entries, ["identity.key"]);
     #[cfg(unix)]
     assert_eq!(mode_of(&key_path), 0o600);
     let fingerprint = fingerprint_of(&key_path);
     assert_eq!(
         stdout,
-        format!("Client identity initialized: {fingerprint}\nIdentity key: identity/client.key\n")
+        format!(
+            "Endpoint identity initialized: {fingerprint}\nIdentity key: identity/identity.key\n"
+        )
     );
 }
 
@@ -98,34 +99,42 @@ fn init_uses_the_xdg_default_key_path_when_key_is_omitted() {
     runewarp(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("XDG_DATA_HOME", &xdg_data_home)
-        .args(["client", "identity", "init"])
+        .args(["identity", "init"])
         .assert()
         .success();
 
-    assert!(xdg_data_home.join("runewarp/client/identity.key").is_file());
+    assert!(
+        xdg_data_home
+            .join("runewarp/endpoint/identity.key")
+            .is_file()
+    );
 }
 
 #[test]
-fn init_uses_the_configured_identity_key_before_or_after_the_leaf_subcommand() {
+fn init_uses_the_configured_identity_key_with_global_config_flag() {
     let tempdir = tempdir().unwrap();
     fs::write(
         tempdir.path().join("custom.toml"),
-        "[client]\nidentity-key = \"configured/client.key\"\n",
+        "identity-key = \"configured/identity.key\"\n",
     )
     .unwrap();
 
     runewarp(tempdir.path())
-        .args(["client", "identity", "init", "--config", "custom.toml"])
+        .args(["identity", "init", "--config", "custom.toml"])
         .assert()
         .success();
-    let first = fs::read(tempdir.path().join("configured/client.key")).unwrap();
+    let first = fs::read(tempdir.path().join("configured/identity.key")).unwrap();
     runewarp(tempdir.path())
-        .args(["client", "--config", "custom.toml", "identity", "init"])
+        .args(["--config", "custom.toml", "identity", "init"])
+        .assert()
+        .success();
+    runewarp(tempdir.path())
+        .args(["identity", "--config", "custom.toml", "init"])
         .assert()
         .success();
 
     assert_eq!(
-        fs::read(tempdir.path().join("configured/client.key")).unwrap(),
+        fs::read(tempdir.path().join("configured/identity.key")).unwrap(),
         first
     );
 }
@@ -133,22 +142,17 @@ fn init_uses_the_configured_identity_key_before_or_after_the_leaf_subcommand() {
 #[test]
 fn init_leaves_an_existing_valid_key_unchanged() {
     let tempdir = tempdir().unwrap();
-    let key_path = tempdir.path().join("client.key");
+    let key_path = tempdir.path().join("identity.key");
     // A released (v0.2.0) P-256 PKCS#8 key keeps its identity.
     let released = KeyPair::generate().unwrap().serialize_pem();
     fs::write(&key_path, &released).unwrap();
 
-    let stdout = stdout_of(runewarp(tempdir.path()).args([
-        "client",
-        "identity",
-        "init",
-        "--key",
-        "client.key",
-    ]));
+    let stdout =
+        stdout_of(runewarp(tempdir.path()).args(["identity", "init", "--key", "identity.key"]));
 
     assert_eq!(fs::read_to_string(&key_path).unwrap(), released);
     assert!(stdout.starts_with(&format!(
-        "Client identity already exists: {}",
+        "Endpoint identity already exists: {}",
         fingerprint_of(&key_path)
     )));
 }
@@ -156,15 +160,14 @@ fn init_leaves_an_existing_valid_key_unchanged() {
 #[test]
 fn init_refuses_to_overwrite_an_invalid_key() {
     let tempdir = tempdir().unwrap();
-    let key_path = tempdir.path().join("client.key");
+    let key_path = tempdir.path().join("identity.key");
     fs::write(&key_path, "not a key").unwrap();
 
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "init",
         "--key",
-        "client.key",
+        "identity.key",
     ]));
 
     assert!(
@@ -180,7 +183,7 @@ fn legacy_certificate_and_fingerprint_files_are_ignored() {
     let identity = tempdir.path().join("identity");
     fs::create_dir(&identity).unwrap();
     fs::write(
-        identity.join("client.key"),
+        identity.join("identity.key"),
         IdentityKey::generate().unwrap().to_pem(),
     )
     .unwrap();
@@ -188,18 +191,17 @@ fn legacy_certificate_and_fingerprint_files_are_ignored() {
     fs::write(identity.join("client-identity.txt"), "stale fingerprint").unwrap();
 
     let show = stdout_of(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "show",
         "--key",
-        "identity/client.key",
+        "identity/identity.key",
     ]));
     runewarp(tempdir.path())
-        .args(["client", "identity", "init", "--key", "identity/client.key"])
+        .args(["identity", "init", "--key", "identity/identity.key"])
         .assert()
         .success();
 
-    assert_eq!(show.trim(), fingerprint_of(&identity.join("client.key")));
+    assert_eq!(show.trim(), fingerprint_of(&identity.join("identity.key")));
     assert_eq!(
         fs::read_to_string(identity.join("client.crt")).unwrap(),
         "stale certificate"
@@ -214,23 +216,18 @@ fn legacy_certificate_and_fingerprint_files_are_ignored() {
 fn show_prints_the_fingerprint_from_the_openssl_recipe() {
     let tempdir = tempdir().unwrap();
     runewarp(tempdir.path())
-        .args(["client", "identity", "init", "--key", "client.key"])
+        .args(["identity", "init", "--key", "identity.key"])
         .assert()
         .success();
 
-    let stdout = stdout_of(runewarp(tempdir.path()).args([
-        "client",
-        "identity",
-        "show",
-        "--key",
-        "client.key",
-    ]));
+    let stdout =
+        stdout_of(runewarp(tempdir.path()).args(["identity", "show", "--key", "identity.key"]));
 
     assert_eq!(
         stdout,
         format!(
             "{}\n",
-            openssl_fingerprint(&tempdir.path().join("client.key"))
+            openssl_fingerprint(&tempdir.path().join("identity.key"))
         )
     );
 }
@@ -239,17 +236,16 @@ fn show_prints_the_fingerprint_from_the_openssl_recipe() {
 fn show_explains_how_to_convert_a_sec1_key() {
     let tempdir = tempdir().unwrap();
     fs::write(
-        tempdir.path().join("client.key"),
+        tempdir.path().join("identity.key"),
         "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIA==\n-----END EC PRIVATE KEY-----\n",
     )
     .unwrap();
 
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "show",
         "--key",
-        "client.key",
+        "identity.key",
     ]));
 
     assert!(stderr.contains("openssl pkcs8 -topk8 -nocrypt"), "{stderr}");
@@ -258,26 +254,21 @@ fn show_explains_how_to_convert_a_sec1_key() {
 #[test]
 fn rotate_installs_a_new_owner_only_key_and_prints_its_fingerprint() {
     let tempdir = tempdir().unwrap();
-    let key_path = tempdir.path().join("client.key");
+    let key_path = tempdir.path().join("identity.key");
     runewarp(tempdir.path())
-        .args(["client", "identity", "init", "--key", "client.key"])
+        .args(["identity", "init", "--key", "identity.key"])
         .assert()
         .success();
     let before = fingerprint_of(&key_path);
 
-    let stdout = stdout_of(runewarp(tempdir.path()).args([
-        "client",
-        "identity",
-        "rotate",
-        "--key",
-        "client.key",
-    ]));
+    let stdout =
+        stdout_of(runewarp(tempdir.path()).args(["identity", "rotate", "--key", "identity.key"]));
 
     let after = fingerprint_of(&key_path);
     assert_ne!(before, after);
     assert_eq!(
         stdout,
-        format!("Client identity rotated: {after}\nIdentity key: client.key\n")
+        format!("Endpoint identity rotated: {after}\nIdentity key: identity.key\n")
     );
     #[cfg(unix)]
     assert_eq!(mode_of(&key_path), 0o600);
@@ -285,13 +276,13 @@ fn rotate_installs_a_new_owner_only_key_and_prints_its_fingerprint() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(leftovers, ["client.key"]);
+    assert_eq!(leftovers, ["identity.key"]);
 }
 
 #[test]
 fn rotate_replaces_an_unsupported_ed25519_key() {
     let tempdir = tempdir().unwrap();
-    let key_path = tempdir.path().join("client.key");
+    let key_path = tempdir.path().join("identity.key");
     fs::write(
         &key_path,
         KeyPair::generate_for(&PKCS_ED25519)
@@ -301,16 +292,15 @@ fn rotate_replaces_an_unsupported_ed25519_key() {
     .unwrap();
 
     let show = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "show",
         "--key",
-        "client.key",
+        "identity.key",
     ]));
-    assert!(show.contains("runewarp client identity rotate"), "{show}");
+    assert!(show.contains("runewarp identity rotate"), "{show}");
 
     runewarp(tempdir.path())
-        .args(["client", "identity", "rotate", "--key", "client.key"])
+        .args(["identity", "rotate", "--key", "identity.key"])
         .assert()
         .success();
 
@@ -322,34 +312,28 @@ fn rotate_requires_an_existing_key() {
     let tempdir = tempdir().unwrap();
 
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "rotate",
         "--key",
-        "client.key",
+        "identity.key",
     ]));
 
-    assert!(stderr.contains("runewarp client identity init"), "{stderr}");
-    assert!(!tempdir.path().join("client.key").exists());
+    assert!(stderr.contains("runewarp identity init"), "{stderr}");
+    assert!(!tempdir.path().join("identity.key").exists());
 }
 
 #[test]
-fn identity_commands_reject_runtime_routing_flags() {
+fn identity_commands_reject_serve_runtime_flags_natively() {
     let tempdir = tempdir().unwrap();
 
-    let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
-        "--server-address",
-        "tunnel.example.test",
-        "--backend-address",
-        "localhost:443",
-        "identity",
-        "init",
-    ]));
-
-    assert!(stderr.contains("runewarp client identity"));
-    assert!(stderr.contains("--server-address"));
-    assert!(stderr.contains("--backend-address"));
+    for flag in ["--relay", "--backend", "--control", "--ca-file"] {
+        let stderr =
+            stderr_of_failure(runewarp(tempdir.path()).args(["identity", flag, "value", "init"]));
+        assert!(
+            stderr.contains(&format!("unexpected argument '{flag}'")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -357,11 +341,10 @@ fn renew_is_rejected_as_an_unknown_subcommand() {
     let tempdir = tempdir().unwrap();
 
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "renew",
         "--key",
-        "client.key",
+        "identity.key",
     ]));
 
     assert!(stderr.contains("unrecognized subcommand"));
@@ -372,17 +355,16 @@ fn renew_is_rejected_as_an_unknown_subcommand() {
 fn init_help_shows_the_key_flag_and_dir_is_rejected() {
     let tempdir = tempdir().unwrap();
 
-    let help = stdout_of(runewarp(tempdir.path()).args(["client", "identity", "init", "--help"]));
+    let help = stdout_of(runewarp(tempdir.path()).args(["identity", "init", "--help"]));
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
         "identity",
         "init",
         "--dir",
-        "client-identity",
+        "endpoint-identity",
     ]));
 
     assert!(help.contains("--key <PATH>"));
-    assert!(help.contains("runewarp client identity init --key ./client.key"));
+    assert!(help.contains("runewarp identity init --key ./identity.key"));
     assert!(stderr.contains("unexpected argument '--dir'"));
 }
 
@@ -390,12 +372,12 @@ fn init_help_shows_the_key_flag_and_dir_is_rejected() {
 fn identity_help_keeps_runewarp_branding_and_the_config_flag() {
     let tempdir = tempdir().unwrap();
 
-    let group = stdout_of(runewarp(tempdir.path()).args(["client", "identity", "--help"]));
-    let show = stdout_of(runewarp(tempdir.path()).args(["client", "identity", "show", "--help"]));
+    let group = stdout_of(runewarp(tempdir.path()).args(["identity", "--help"]));
+    let show = stdout_of(runewarp(tempdir.path()).args(["identity", "show", "--help"]));
 
     assert!(group.contains("--config"));
-    assert!(show.starts_with("Runewarp Client Identity"));
-    assert!(show.contains("runewarp client identity show"));
+    assert!(show.starts_with("Runewarp Endpoint Identity"));
+    assert!(show.contains("runewarp identity show"));
     assert!(!show.contains("Config defaults:"));
 }
 
@@ -403,33 +385,31 @@ fn identity_help_keeps_runewarp_branding_and_the_config_flag() {
 fn managed_configs_require_an_explicit_key_for_init_and_rotate() {
     let tempdir = tempdir().unwrap();
     fs::write(
-        tempdir.path().join("managed-client.toml"),
-        "[control]\naddress = \"control.example.test\"\n",
+        tempdir.path().join("managed.toml"),
+        "control = \"control.example.test\"\n",
     )
     .unwrap();
 
     let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "client",
-        "--config",
-        "managed-client.toml",
         "identity",
+        "--config",
+        "managed.toml",
         "init",
     ]));
     runewarp(tempdir.path())
         .args([
-            "client",
-            "--config",
-            "managed-client.toml",
             "identity",
+            "--config",
+            "managed.toml",
             "init",
             "--key",
-            "client.key",
+            "identity.key",
         ])
         .assert()
         .success();
 
     assert!(stderr.contains("not supported for managed-mode configs without --key"));
-    assert!(tempdir.path().join("client.key").is_file());
+    assert!(tempdir.path().join("identity.key").is_file());
 }
 
 #[cfg(unix)]
@@ -441,7 +421,7 @@ fn init_and_rotate_create_owner_only_keys_under_a_restrictive_umask() {
         let status = ProcessCommand::new("sh")
             .current_dir(tempdir.path())
             .arg("-c")
-            .arg("umask 0777 && exec \"$0\" client identity \"$1\" --key client.key")
+            .arg("umask 0777 && exec \"$0\" identity \"$1\" --key identity.key")
             .arg(&binary)
             .arg(subcommand)
             .status()
@@ -451,7 +431,7 @@ fn init_and_rotate_create_owner_only_keys_under_a_restrictive_umask() {
             status.success(),
             "`{subcommand}` must succeed under umask 0777"
         );
-        assert_eq!(mode_of(&tempdir.path().join("client.key")), 0o600);
-        IdentityKey::read(&tempdir.path().join("client.key")).unwrap();
+        assert_eq!(mode_of(&tempdir.path().join("identity.key")), 0o600);
+        IdentityKey::read(&tempdir.path().join("identity.key")).unwrap();
     }
 }

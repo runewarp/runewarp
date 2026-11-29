@@ -131,14 +131,13 @@ def scenario(name, count, batch, connections, slow=False, transfer=False):
             launch('server', str(i))
             servers.append(wait_json(directory / f'server-{i}.ready'))
         addresses = ', '.join(json.dumps('localhost:' + s['tunnel'].split(':')[-1]) for s in servers)
-        metrics_line = 'metrics-bind-address = "127.0.0.1:0"\n' if scraping else ''
-        (directory / 'client.toml').write_text(f'''[client]
-{metrics_line}server-addresses = [{addresses}]
-server-trust = "ca-file"
-server-ca-file = "cert/server-ca.crt"
+        metrics_line = 'metrics-listeners = ["127.0.0.1:0"]\n' if scraping else ''
+        (directory / 'config.toml').write_text(f'''{metrics_line}relays = [{addresses}]
+ca-file = "cert/relay.crt"
 identity-key = "identity.key"
-[[client.services]]
-backend-address = "{backend_address}"
+
+[[serve]]
+backend = "{backend_address}"
 ''')
         launch('client')
         wait_json(directory / 'client.counts.json', lambda value: value['established_tunnel_connections'] == connections)

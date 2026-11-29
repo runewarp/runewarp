@@ -1,446 +1,360 @@
 # Configuration
 
-Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow. Use [`docs/managed.md`](managed.md) for the Managed-session Control protocol and interoperability contract.
+Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow, [`docs/upgrading-v0.2-to-v0.3.md`](upgrading-v0.2-to-v0.3.md) when migrating from v0.2, and [`docs/managed.md`](managed.md) for the Managed-session Control protocol.
 
 Runewarp is pre-1.0. Minor releases may include breaking CLI or configuration changes, so use the config reference that matches the version you deploy.
 
 ## Contents
 
-- [Choose a routing shape](#routing-shapes)
+- [Who configures what](#who-configures-what)
+- [Routing shapes](#routing-shapes)
 - [Config discovery and precedence](#runtime-config-discovery)
 - [Default locations](#default-locations)
-- [Minimal valid examples](#examples)
+- [Examples](#examples)
 - [Key reference](#key-reference)
 - [Certificates and trust](#certificates-and-trust)
 - [Validation rules](#validation-rules)
+- [Cross-side hostname coverage](#cross-side-hostname-coverage)
+- [File descriptor capacity](#file-descriptor-capacity)
 
 ## Who configures what
 
-| Config area | Owns |
-| --- | --- |
-| `[control]` | Managed-mode Control endpoint address and Control trust |
-| `[server]` | Public routing, the Server identity key, and the Server certificate path |
-| `[[server.tunnels]]` | Explicit **Public hostname** authorization and one or more pinned **Client identities** for one **Tunnel** |
-| `[client]` | Tunnel dialing, Server trust, the Client identity key, and optional terminate-mode certificate management |
-| `[[client.services]]` | Local routing from one or more **Public hostnames** to one **Local backend**, with per-Service TLS mode |
+Endpoint and Relay use separate flat TOML files with strict unknown-field validation. One file never holds both roles.
+
+| File | Read by | Owns |
+| --- | --- | --- |
+| `config.toml` | `runewarp serve`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, and `[[serve]]` local Service routing |
+| `relay.toml` | `runewarp relay`, `runewarp relay cert` | Relay `hostname`, listeners, Relay certificate (`cert-file`/`key-file` or `[acme]`), optional Managed `control` and `identity-key`, and static `[[tunnel]]` authorization |
 
 Runewarp keeps routing split cleanly:
 
-- Server config owns **Public hostname authorization**
-- Client config owns local **Service** selection
-- the supported routing shapes are **Hostname mirroring** and a **Client with a Catch-all Service**
-- Server Catch-all is not supported
+- `relay.toml` owns **Public hostname authorization** (or Control supplies it in Managed mode)
+- `config.toml` owns local **Service** selection
+- the supported routing shapes are **Hostname mirroring** and an Endpoint with a **Catch-all Service**
+- Relay Catch-all is not supported
 - Catch-all Services must use `tls-mode = "passthrough"`
 
 ## Routing shapes
 
-| Shape | Server | Client | When to use it |
+| Shape | Relay (`relay.toml`) | Endpoint (`config.toml`) | When to use it |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Every Tunnel lists explicit `public-hostnames` | Every Service lists explicit `public-hostnames` | You want explicit local routing per hostname set |
-| **Client with a Catch-all Service** | Every Tunnel lists explicit `public-hostnames` | The sole Service omits `public-hostnames` | One Client backend should receive every admitted hostname |
+| **Hostname mirroring** | Every `[[tunnel]]` lists explicit `hostnames` | Every `[[serve]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
+| **Catch-all Service** | Every `[[tunnel]]` lists explicit `hostnames` | The sole `[[serve]]` omits `hostnames` | One local backend should receive every admitted hostname |
 
-One Tunnel can still cover multiple Services, and one Service can still cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
+One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
 
 ## Runtime config discovery
 
-When `runewarp server` or `runewarp client` omit `--config`, Runewarp loads:
+`-c` / `--config <PATH>` is global across all subcommands and overrides the command's default config file. When `-c` / `--config` is omitted:
 
-- `$XDG_CONFIG_HOME/runewarp/config.toml`, or
-- `~/.config/runewarp/config.toml` when `XDG_CONFIG_HOME` is unset
+- `runewarp serve` and `runewarp identity` use `$XDG_CONFIG_HOME/runewarp/config.toml` (falling back to `~/.config/runewarp/config.toml`)
+- `runewarp relay` and `runewarp relay cert` use `$XDG_CONFIG_HOME/runewarp/relay.toml` (falling back to `~/.config/runewarp/relay.toml`)
 
-For `runewarp server`, config/runtime precedence is:
+`runewarp relay` never reads `config.toml`, and `runewarp serve` never reads `relay.toml`.
 
-1. an explicit `--config` path selects that file and a missing explicit path remains an error
-2. otherwise, the discovered default config file is selected
-3. `runewarp server --hostname <HOSTNAME>` replaces `server.hostname` from the selected config before validation
-4. when `--hostname` is omitted, `RUNEWARP_SERVER_HOSTNAME` replaces `server.hostname` from the selected config before validation
-5. `runewarp server --control-address <HOSTNAME[:PORT]>` replaces `control.address` from the selected config before validation and enables managed mode when an effective Control address is present
-6. `runewarp server --log-format <text|json>` replaces top-level `log-format`
+### `runewarp relay` precedence
 
-The Server runtime stays config-file-first: only `server.hostname`, the effective Control address and `log-format` are overridable at runtime. `--hostname`, `--control-address` and `--log-format` belong only to the runtime `runewarp server` command, not `runewarp server cert ...`.
+1. An explicit `-c` / `--config <PATH>` selects that file; a missing explicit path is an error.
+2. Otherwise, the default `relay.toml` is selected and must exist and be readable.
+3. `--hostname <HOSTNAME>` replaces `RUNEWARP_RELAY_HOSTNAME` and root `hostname` before validation.
+4. When `--hostname` is omitted, `RUNEWARP_RELAY_HOSTNAME` replaces root `hostname` before validation.
+5. `--control <HOSTNAME[:PORT]>` replaces root `control` before validation and enables Managed mode.
+6. `--ca-file <PATH>` replaces root `ca-file` before validation (resolved relative to the current working directory) and selects Exclusive CA trust for Control.
+7. `--log-format <text|json>` replaces root `log-format`.
 
-For `runewarp client`, config/runtime precedence is:
+Passing `--hostname`, `--control`, `--ca-file`, or `--log-format` before `cert` (`runewarp relay --hostname ... cert`) is rejected. `runewarp relay cert` accepts its own `--hostname`, `--cert-file`, and `--key-file` flags.
 
-1. an explicit `--config` path selects that file and a missing explicit path remains an error
-2. otherwise, a discovered default config file is selected when it exists
-3. otherwise, there is no selected Client config and `runewarp client` may start in the CLI-only shape when `--control-address` and `--backend-address` are present, or in the static shape when at least one `--server-address` and `--backend-address` are present
+### `runewarp serve` precedence
 
-When a selected config file is involved:
+1. An explicit `-c` / `--config <PATH>` selects that file; a missing explicit path is an error.
+2. Otherwise, the default `config.toml` is selected when it exists.
+3. Otherwise, no config file is selected and `runewarp serve` can start in CLI-only mode when `--backend` is given alongside either `--control` or at least one `--relay` (with optional `--ca-file` and `--log-format`).
 
-- repeated `--server-address` flags replace either `client.server-address` or `client.server-addresses` before validation
-- `--control-address` replaces `control.address` before validation and enables managed mode when an effective Control address is present
-- `--log-format` replaces top-level `log-format`; it also applies when no Client config is selected, and is rejected on `runewarp client identity ...` and `runewarp client public-cert ...`
-- `--backend-address` may supply the sole Catch-all Service only when the selected config contributes no `[[client.services]]` blocks
-- any configured Service blocks `--backend-address`, even when that Service block is malformed
-- a selected file with no `[client]` section may still start the Client when both runtime flags are present
+When a config file is selected:
+
+- repeated `--relay` flags replace root `relays` before validation in Static mode (and are rejected when Managed mode is active)
+- `--control` replaces root `control` before validation and enables Managed mode (rejected when root `relays` or `--relay` is set)
+- `--ca-file` replaces root `ca-file` before validation (resolved relative to the current working directory) and also works in CLI-only mode
+- `--log-format` replaces root `log-format` and also works in CLI-only mode
+- `--backend` synthesizes the sole Catch-all Service only when the selected `config.toml` has zero `[[serve]]` blocks; any `[[serve]]` block (even a malformed one) rejects `--backend`
+
+### Material commands (`identity` and `relay cert`)
+
+- `runewarp identity {init,show,rotate}` consults explicit `-c` / `--config` (failing if missing) or the default `config.toml` if it exists, unless `--key <PATH>` is passed. Passing `--key` bypasses config lookup for both the key path and the Managed-mode guard (`init` and `rotate` without `--key` are rejected when the selected config sets `control`).
+- `runewarp relay cert` consults explicit `-c` / `--config` (failing if missing) or the default `relay.toml` if it exists for any of `hostname`, `cert-file`, and `key-file` not supplied on the command line or via `RUNEWARP_RELAY_HOSTNAME`. When `--hostname` or `RUNEWARP_RELAY_HOSTNAME` is supplied, no `relay.toml` is required.
 
 ## Default locations
 
-Explicit paths in a selected config file resolve relative to that file's directory. This applies to certificate, identity, CA-bundle, public-certificate, and ACME state paths. Paths passed directly to material-management CLI options resolve from the process working directory. Omitted paths use the XDG defaults below.
-
-When the matching config key is omitted, Runewarp uses:
+Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-file`, `key-file`, `acme.state-dir`) resolve relative to that file's parent directory. Explicit paths passed via CLI flags (`--ca-file`, `--key`, `--cert-file`, `--key-file`) resolve relative to the current working directory. Omitted paths use the XDG defaults below.
 
 | Purpose | Default location |
 | --- | --- |
-| Runtime config | `$XDG_CONFIG_HOME/runewarp/config.toml` or `~/.config/runewarp/config.toml` |
-| Manual/private-CA Server material | `$XDG_DATA_HOME/runewarp/server/cert/` or `~/.local/share/runewarp/server/cert/` |
-| Client identity key | `$XDG_DATA_HOME/runewarp/client/identity.key` or `~/.local/share/runewarp/client/identity.key` |
-| Manual Public hostname certificates | `$XDG_DATA_HOME/runewarp/client/public-cert/` or `~/.local/share/runewarp/client/public-cert/` |
-| Client CA bundle for `server-trust = "ca-file"` | `$XDG_DATA_HOME/runewarp/client/server-ca.crt` or `~/.local/share/runewarp/client/server-ca.crt` |
-| Control CA bundle for `control.trust = "ca-file"` | `$XDG_DATA_HOME/runewarp/control/ca.crt` or `~/.local/share/runewarp/control/ca.crt` |
-| Server identity key (managed mode) | `$XDG_DATA_HOME/runewarp/server/identity.key` or `~/.local/share/runewarp/server/identity.key` |
-| Server ACME state | `$XDG_STATE_HOME/runewarp/server/acme/` or `~/.local/state/runewarp/server/acme/` |
-| Client ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` or `~/.local/state/runewarp/client/acme/` |
+| Endpoint config | `$XDG_CONFIG_HOME/runewarp/config.toml` or `~/.config/runewarp/config.toml` |
+| Relay config | `$XDG_CONFIG_HOME/runewarp/relay.toml` or `~/.config/runewarp/relay.toml` |
+| Relay certificate | `$XDG_DATA_HOME/runewarp/relay/relay.crt` or `~/.local/share/runewarp/relay/relay.crt` |
+| Relay certificate key | `$XDG_DATA_HOME/runewarp/relay/relay.key` or `~/.local/share/runewarp/relay/relay.key` |
+| Relay identity key (Managed mode) | `$XDG_DATA_HOME/runewarp/relay/identity.key` or `~/.local/share/runewarp/relay/identity.key` |
+| Relay ACME state | `$XDG_STATE_HOME/runewarp/relay/acme/` or `~/.local/state/runewarp/relay/acme/` |
+| Endpoint identity key | `$XDG_DATA_HOME/runewarp/endpoint/identity.key` or `~/.local/share/runewarp/endpoint/identity.key` |
+| Endpoint ACME state | `$XDG_STATE_HOME/runewarp/endpoint/acme/` or `~/.local/state/runewarp/endpoint/acme/` |
+
+There are no implicit default paths for `ca-file` or for Terminate-mode `serve[].cert-file` and `serve[].key-file`.
 
 ## Examples
 
-These are minimal valid shapes. For certificate preparation, DNS, startup, verification, and troubleshooting, use the [operator guide](usage.md).
+Complete starter files also ship in the repository:
 
-### Minimal Server
+- [`examples/static-relay.toml`](../examples/static-relay.toml)
+- [`examples/static-endpoint.toml`](../examples/static-endpoint.toml)
+- [`examples/managed-relay.toml`](../examples/managed-relay.toml)
+- [`examples/managed-endpoint.toml`](../examples/managed-endpoint.toml)
+
+### Static Relay (`relay.toml`) with ACME
 
 ```toml
-[server]
-hostname = "tunnel.example.com"
+hostname = "relay.example.com"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.com", "api.example.com"]
-# Replace these examples with `runewarp client identity show` output.
-client-identities = [
+[acme]
+email = "admin@example.com"
+
+[[tunnel]]
+hostnames = ["app.example.com", "api.example.com"]
+# Replace with `runewarp identity show` output.
+authorized-identities = [
   "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
   "91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e",
 ]
 ```
 
-Add `[server.acme]` for the ACME path, or `server.cert-dir` for the manual/private-CA path.
+Omit `[acme]` to use the default self-signed files written by `runewarp relay cert` (`$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`), or set `cert-file` and `key-file` explicitly.
 
-### Managed Server
+### Managed Relay (`relay.toml`)
 
 ```toml
-[control]
-address = "control.example.com"
-trust = "system"
-
-[server]
-hostname = "tunnel.example.com"
-cert-dir = "/etc/runewarp/server-cert"
-identity-key = "/etc/runewarp/server-identity.key"
+control = "control.example.com"
+ca-file = "/etc/runewarp/control-ca.crt"
+hostname = "relay.example.com"
+cert-file = "/etc/runewarp/relay.crt"
+key-file = "/etc/runewarp/relay.key"
+identity-key = "/etc/runewarp/relay-identity.key"
 ```
 
-Managed mode requires an effective Control address, allows empty `[[server.tunnels]]`, and requires a valid Server identity key at `server.identity-key`. Authorization comes only from Control-published Server snapshots after process start; the Server stays Unready and admits no Tunnel or Visitor work until the first successful apply. See [`managed.md`](managed.md) for the session wire contract.
+Managed mode requires root `control` (or `--control`), forbids `[[tunnel]]`, and requires a valid Relay identity key at `identity-key` (or its XDG default). Authorization arrives from Control after startup; the Relay stays Unready and admits no Tunnel or Visitor work until the first successful apply. See [`managed.md`](managed.md).
 
-### Managed Client
-
-```toml
-[control]
-address = "control.example.com"
-trust = "system"
-
-[client]
-identity-key = "/etc/runewarp/client-identity.key"
-
-[[client.services]]
-backend-address = "127.0.0.1:443"
-```
-
-Managed Client mode omits static Server addresses. Assignment comes only from Control-published Client snapshots after process start; the Client maintains no Tunnel connections until the first successful apply. Services and TLS mode remain local.
-
-### Client with exact-match routing
+### Static Endpoint (`config.toml`) with passthrough and Terminate Services
 
 ```toml
-[client]
-server-address = "tunnel.example.com"
-server-trust = "ca-file"
-server-ca-file = "/etc/runewarp/server-ca.crt"
-identity-key = "/etc/runewarp/client-identity.key"
+relays = ["relay.example.com"]
+ca-file = "/etc/runewarp/relay.crt"
 
-[[client.services]]
-public-hostnames = ["app.example.com", "api.example.com"]
-backend-address = "localhost:8443"
+[[serve]]
+hostnames = ["app.example.com", "api.example.com"]
+backend = "localhost:8443"
 
-[[client.services]]
-public-hostnames = ["plex.example.com", "pihole.example.com"]
-backend-address = "caddy.local:8443"
-```
-
-### Client with a Catch-all Service
-
-```toml
-[client]
-server-address = "tunnel.example.com"
-server-trust = "ca-file"
-server-ca-file = "/etc/runewarp/server-ca.crt"
-identity-key = "/etc/runewarp/client-identity.key"
-
-[[client.services]]
-backend-address = "127.0.0.1:443"
-```
-
-This shape is valid only when there is exactly one Service.
-
-### Client with static fanout
-
-```toml
-[client]
-server-addresses = ["tunnel-a.example.com", "tunnel-b.example.com"]
-server-trust = "ca-file"
-server-ca-file = "/etc/runewarp/server-ca.crt"
-identity-key = "/etc/runewarp/client-identity.key"
-
-[[client.services]]
-backend-address = "127.0.0.1:443"
-```
-
-Use `client.server-address` for the common one-target case. Use `client.server-addresses` when one Client instance should reconcile multiple Server addresses concurrently. The effective static assignment must contain 1 to 256 distinct addresses, matching the Managed Client production ceiling. This bounds per-address worker and endpoint fanout. CLI overrides replace the file values before this check.
-
-### Client terminate mode
-
-```toml
-[client]
-server-address = "tunnel.example.com"
-identity-key = "/etc/runewarp/client-identity.key"
-
-[[client.services]]
-public-hostnames = ["app.example.com"]
-backend-address = "127.0.0.1:8080"
+[[serve]]
+hostnames = ["admin.example.com"]
+backend = "localhost:8080"
 tls-mode = "terminate"
+cert-file = "/etc/runewarp/admin.example.com.crt"
+key-file = "/etc/runewarp/admin.example.com.key"
 ```
 
-Add `[client.acme]` for ACME-managed certificates, or `client.public-cert-dir` for the manual **Public hostname certificate** path. Catch-all Services cannot terminate TLS.
+### Static Endpoint with a Catch-all Service and fanout
+
+```toml
+relays = ["relay-a.example.com", "relay-b.example.com"]
+ca-file = "/etc/runewarp/relay-ca.crt"
+
+[[serve]]
+backend = "127.0.0.1:443"
+```
+
+Omitting `hostnames` is valid only when there is exactly one `[[serve]]` block and its `tls-mode` is `"passthrough"`. `relays` accepts 1 to 256 distinct normalized `hostname[:port]` entries.
+
+### Managed Endpoint (`config.toml`)
+
+```toml
+control = "control.example.com"
+
+[[serve]]
+backend = "127.0.0.1:443"
+```
+
+Managed Endpoint mode omits `relays`. Relay assignments come from Control after startup; the Endpoint dials nothing until the first successful apply. Services and TLS mode remain local.
 
 ## Key reference
 
-### Top-level
+### Shared root keys (`config.toml` and `relay.toml`)
 
 | Key | Required | Notes |
 | --- | --- | --- |
-| `log-level` | no | Top-level runtime stderr log level for the selected role. Supported values: `off`, `error`, `warn`, `info`, `debug`, `trace`. Defaults to `info`. `trace` is accepted, but no trace-only runtime events are emitted today, so it currently behaves the same as `debug`. |
-| `log-format` | no | Top-level runtime stderr log line format for the selected role. Supported values: `text`, `json`. Defaults to `text`. On the runtime `runewarp server` and `runewarp client` commands, `--log-format` may replace this value. |
-| `otlp-traces-endpoint` | no | Top-level OTLP/HTTP protobuf endpoint for span export, an `http` or `https` URL. Unset exports nothing. A URL whose path is empty or `/` posts to `/v1/traces`. Credentials in the URL are rejected. See [traces](traces.md). |
-| `trace-sample-ratio` | no | Top-level parent-based sampling ratio for exported spans, from `0` to `1`. Defaults to `1`. Requires `otlp-traces-endpoint`. |
+| `log-level` | no | Runtime stderr log level: `off`, `error`, `warn`, `info`, `debug`, `trace`. Defaults to `"info"`. `trace` currently behaves the same as `debug`. |
+| `log-format` | no | Runtime stderr log line format: `text` or `json`. Defaults to `"text"`. Overridden by `serve --log-format` or `relay --log-format`. |
+| `otlp-traces-endpoint` | no | OTLP/HTTP protobuf URL (`http` or `https`) for span export. Unset exports nothing. Empty or `/` path appends `/v1/traces`. Credentials in the URL are rejected. See [traces](traces.md). |
+| `trace-sample-ratio` | no | Parent-based sampling ratio in `0.0..=1.0`. Defaults to `1.0`. Requires `otlp-traces-endpoint`. |
+| `control` | managed only | Control address (`hostname[:port]`, HTTPS 443 implied). Enables Managed mode. Schemes, paths, IP literals, and port `0` are rejected. Overridden by `serve --control` or `relay --control`. |
+| `ca-file` | no | Path to a PEM certificate bundle selecting **Exclusive CA trust** (never combined with system roots) for every Runewarp peer the process dials over TLS (Relays and Control for `serve`; Control for `relay`). Omitting it selects system roots. Overridden by `serve --ca-file` or `relay --ca-file`. Fails closed if missing, unreadable, empty, or invalid. |
 
-At `info`, Runewarp emits Server runtime startup, readiness, Tunnel connection lifecycle events, warnings, and errors. `debug` adds routing diagnostics and ACME challenge-handling detail. Server startup announces `server-generation`; Server route and Tunnel connection events add `server-generation` and `connection-id` at their existing levels. See the [operator logging contract](usage.md#runtime-logs). Output is stderr-only. With `log-format = "text"`, each line uses a UTC RFC3339 timestamp, level, and message, with ANSI colour only when stderr is a terminal. With `log-format = "json"`, each runtime log line is one JSON object with the same `timestamp`, `level` and `message` values as top-level keys, never contains ANSI escapes, and adds any structured event fields, such as stream-open `reason` and `code`, as further top-level keys. With trace export on, a JSON line inside a sampled span also carries `trace_id` and `span_id`; see [traces](traces.md#logs). Message text, including its `key=value` fields, is identical in both formats. Errors reported before the logger starts, such as config parse or validation failures and CLI usage errors, stay plain text.
+At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycle events, warnings, and errors to stderr. `debug` adds routing diagnostics and ACME challenge-handling detail. See the [operator logging contract](usage.md#runtime-logs). With `log-format = "text"`, each line uses a UTC RFC3339 timestamp, level, and message, with ANSI color only on a terminal. With `log-format = "json"`, each runtime log line is one JSON object with `timestamp`, `level`, `message`, and any structured fields as top-level keys, with no ANSI escapes. With trace export on, a JSON line inside a sampled span also carries `trace_id` and `span_id`; see [traces](traces.md#logs). Pre-logger errors (config parse/validation and CLI usage errors) stay plain text.
 
-### Control
-
-| Key | Required | Notes |
-| --- | --- | --- |
-| `control.address` | when `[control]` is present | DNS hostname with optional port for the Control endpoint. HTTPS is mandatory and inferred. Schemes, paths, and IP literals are rejected. On `runewarp server` and `runewarp client`, `--control-address` may replace this value before validation. |
-| `control.trust` | no | `system` or `ca-file`. Defaults to `system`. |
-| `control.ca-file` | no | Exclusive CA bundle for the Control endpoint. Valid only when `control.trust = "ca-file"`. When omitted in `ca-file` mode, Runewarp uses the XDG default Control CA path. |
-
-### Server
+### Relay keys (`relay.toml`)
 
 | Key | Required | Notes |
 | --- | --- | --- |
-| `server.hostname` | yes | **Server hostname** for the Runewarp edge itself. Used for TLS validation and ACME. On the runtime `runewarp server` command only, `--hostname` or `RUNEWARP_SERVER_HOSTNAME` may replace this value before validation, with `--hostname` taking precedence. |
-| `server.cert-dir` | no | Directory containing manual/private-CA Server material. Defaults to the XDG Server material path when `[server.acme]` is absent. Mutually exclusive with `[server.acme]`. |
-| `server.identity-key` | managed only | Path to the Server identity key file used to authenticate to Control. Valid only in managed mode. Defaults to `$XDG_DATA_HOME/runewarp/server/identity.key`. Any readable path works, including a mounted Kubernetes Secret. |
-| `server.public-bind-address` | no | One literal TCP socket address string for **Visitor** TLS traffic. Mutually exclusive with `server.public-bind-addresses`. Defaults to `"0.0.0.0:443"` when neither key is supplied. |
-| `server.public-bind-addresses` | no | Array of 1 to 8 distinct literal TCP socket addresses for **Visitor** TLS traffic. Mutually exclusive with `server.public-bind-address`. |
-| `server.tunnel-bind-address` | no | One literal UDP socket address string for **Client** **Tunnel connections**. Mutually exclusive with `server.tunnel-bind-addresses`. Defaults to `"0.0.0.0:443"` when neither key is supplied; every listener uses ordinary HTTP/3 with ALPN `h3`. |
-| `server.tunnel-bind-addresses` | no | Array of 1 to 8 distinct literal UDP socket addresses for **Client** **Tunnel connections**, using ALPN `h3`. Mutually exclusive with `server.tunnel-bind-address`. |
-| `server.readiness-bind-address` | no | Optional literal TCP socket address for a probe-only **Server readiness** listener. When configured, TCP accept success means the Server is ready for new ingress admission. There is no default listener. In managed mode the listener address is validated at startup, but the probe stays Unready until the first successful Server input apply. |
-| `server.metrics-bind-address` | no | Optional literal TCP socket address for a Prometheus scrape listener serving `GET /metrics`. Off when unset. A bind failure logs an error and the Server keeps serving without metrics. See [metrics](metrics.md). |
-| `server.graceful-shutdown-duration` | no | Operator-facing graceful drain window for the Server role. Defaults to `"60s"`. Supports non-negative integer durations with `ms`, `s`, `m`, or `h` suffixes. `"0s"` disables the longer drain window and makes graceful Server shutdown converge to fast Server behavior. |
-| `server.visitor-proxy-protocol` | no | `"v2"` requires strict PROXY v2 framing on every Visitor connection. Omission keeps direct ingress. |
-| `server.visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Network entries must use their network address; individual hosts require `/32` or `/128`. |
-| `server.acme.email` | with ACME | Let's Encrypt ACME contact address. TLS-ALPN-01 only. |
-| `server.acme.state-dir` | no | Writable path for durable ACME account and certificate state. When omitted, Runewarp uses the XDG default state path and creates it during startup after validation succeeds. |
-| `server.tunnels[].public-hostnames` | per static Tunnel | One or more exact **Public hostnames** routed through this Tunnel. Managed Server authorization comes from Control instead. |
-| `server.tunnels[].client-identity` | with singular authorization | Lowercase hex SHA-256 fingerprint of one authorized Client public key's SubjectPublicKeyInfo. Mutually exclusive with `server.tunnels[].client-identities`. |
-| `server.tunnels[].client-identities` | with plural authorization | One or more lowercase hex SHA-256 fingerprints of authorized Client public keys' SubjectPublicKeyInfo values. Mutually exclusive with `server.tunnels[].client-identity`. |
+| `hostname` | yes (unless overridden) | **Relay hostname** identifying this Relay itself. Used for TLS SAN validation and Relay ACME. Overridden by `relay --hostname` (or `relay cert --hostname`) and `RUNEWARP_RELAY_HOSTNAME`. Must not appear in `tunnel[].hostnames`. |
+| `cert-file` | no | Path to the Relay TLS certificate PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay/relay.crt` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
+| `key-file` | no | Path to the Relay TLS private key PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay/relay.key` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
+| `identity-key` | managed only | Path to the Relay identity private key used to authenticate to Control. Rejected in Static mode. Defaults to `$XDG_DATA_HOME/runewarp/relay/identity.key` in Managed mode. |
+| `visitor-listeners` | no | Array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for Visitor TLS and Relay ACME challenges. Defaults to `["0.0.0.0:443"]`. Empty array rejected. |
+| `tunnel-listeners` | no | Array of 1 to 8 distinct literal UDP socket addresses (`ip:port`) for Endpoint Tunnel connections (HTTP/3, ALPN `h3`). Defaults to `["0.0.0.0:443"]`. Empty array rejected. |
+| `readiness-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for probe-only Relay readiness listeners. Off when unset. Empty array rejected. Bind failure is fatal and releases earlier reservations; all readiness listeners share the same readiness state. |
+| `metrics-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) serving Prometheus metrics on `GET /metrics`. Off when unset. Empty array rejected. A bind failure logs an error (`config-key=metrics-listeners`) and disables only that listener, leaving remaining metrics listeners and the Relay running. See [metrics](metrics.md). |
+| `graceful-shutdown-duration` | no | Graceful drain window for shutdown and Managed drain. Defaults to `"60s"`. Non-negative integer with `ms`, `s`, `m`, or `h` suffix. `"0s"` converges to fast shutdown. |
+| `visitor-proxy-protocol` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
+| `visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
+| `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
+| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/relay/acme/` and is created at startup after validation. |
+| `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of exact **Public hostnames** routed through this Tunnel. Unique across all Tunnels after normalization; must not include `hostname`. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
+| `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
 
-Choose at most one key from each singular/plural pair. Singular keys accept only strings and plural keys accept only arrays. Supplying both keys in a pair is an error even if they describe the same address or either value is empty or invalid. Public and Tunnel choices are independent: a singular public address and plural Tunnel addresses, or vice versa, are valid. If neither key in a pair is supplied, that transport uses `0.0.0.0:443`.
-
-Each bind address creates its own listener on the same Server runtime. All listeners share authorization, Tunnel pools, the runtime generation, admission limits, and graceful shutdown. Limits apply across the entire runtime, rather than separately per listener. A failure to bind any Visitor, Tunnel, or readiness address fails startup and releases the earlier sockets. The metrics address is the exception: its bind failure only disables metrics. Addresses that differ as literals can still overlap at the operating system, for example wildcard and specific-IP binds on the same port; such conflicts fail startup too. IPv6 wildcard dual-stack behavior follows the operating system's defaults, as it does for a single string.
-
-All four bind keys are file configuration; there are no bind-address CLI flags or environment overrides. Existing single-string configurations keep their meaning. For example, bind separate IPv4 and IPv6 addresses on the same operator-selected port:
+Every listener key (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`) is array-only and accepts 1 to 8 distinct literal socket addresses (IPv4 or bracketed IPv6). Each address creates its own listener on the same Relay runtime; all listeners share authorization, Tunnel pools, runtime generation, admission limits, and graceful shutdown. Startup binds all mandatory listeners (Visitor, Tunnel, readiness) before accepting work; any bind failure fails startup and releases earlier sockets. For example, to bind separate IPv4 and IPv6 addresses:
 
 ```toml
-[server]
-hostname = "tunnel.example.com"
-public-bind-addresses = ["192.0.2.10:443", "[2001:db8::10]:443"]
-tunnel-bind-addresses = ["192.0.2.10:443", "[2001:db8::10]:443"]
+hostname = "relay.example.com"
+visitor-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
+tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 ```
 
-The addresses must belong to the host; add the remaining certificate and Tunnel configuration as in the examples above.
-
-### Client
+### Endpoint keys (`config.toml`)
 
 | Key | Required | Notes |
 | --- | --- | --- |
-| `client.metrics-bind-address` | no | Optional literal TCP socket address for a Prometheus scrape listener serving `GET /metrics`. Off when unset. A bind failure logs an error and the Client keeps running without metrics. See [metrics](metrics.md). |
-| `client.graceful-shutdown-duration` | no | Client-instance-wide deadline for graceful Client shutdown, during which every live Tunnel connection withdraws from placement concurrently and in-flight Visitors may finish. Defaults to `"60s"` and starts when shutdown begins. Supports non-negative integer durations with `ms`, `s`, `m`, or `h` suffixes. `"0s"` makes graceful Client shutdown behave as fast shutdown. Connections still draining at the deadline close as unconfirmed. |
-| `client.max-visitor-streams` | no | Integer, default `16384`. Shared idle-credit and active-Visitor budget for the Client instance, across all connections; valid range `256..=1048576`, reduced at Unix startup when the fd limit cannot support it |
-| `client.server-address` | runtime or config | Ergonomic single-target **Server address** shortcut, written as `hostname[:port]`. Mutually exclusive with `client.server-addresses`. When the port is omitted, Runewarp uses UDP port `443`. On `runewarp client`, one `--server-address` may supply or replace this value before validation. |
-| `client.server-addresses` | static runtime or config | From 1 to 256 explicit **Server addresses** for static fanout. Mutually exclusive with `client.server-address`. Each entry uses the same `hostname[:port]` rules as the singular field. Repeated `--server-address` flags replace this list before validation. |
-| `client.server-trust` | no | `system` or `ca-file`. Defaults to `system`. |
-| `client.server-ca-file` | no | Exclusive CA bundle for the Server hostname. Valid only when `client.server-trust = "ca-file"`. When omitted in `ca-file` mode, Runewarp uses the XDG default CA bundle path. |
-| `client.identity-key` | no | Path to the Client identity key file. Defaults to `$XDG_DATA_HOME/runewarp/client/identity.key`. Any readable path works, including a mounted Kubernetes Secret. |
-| `client.public-cert-dir` | no | Directory containing manual **Public hostname certificate** material for terminate mode. Mutually exclusive with `[client.acme]`. When any Service uses `tls-mode = "terminate"` and `[client.acme]` is absent, Runewarp uses this directory or, when omitted, the XDG default public-cert path. |
-| `client.acme.email` | with Client ACME | ACME contact address for **Public hostname certificates**. Required when `[client.acme]` is present. |
-| `client.acme.state-dir` | no | Writable path for durable Client ACME state. When omitted, Runewarp uses the XDG default state path and creates it during startup after validation succeeds. |
-| `client.services[].public-hostnames` | when exact-match local routing is desired | Exact **Public hostnames** this Service accepts locally. Omit only on the sole Catch-all Service. Required when `tls-mode = "terminate"`. |
-| `client.services[].backend-address` | yes, per Service block | TCP endpoint for the forwarded traffic. Under `passthrough` the **Local backend** terminates TLS. Under `terminate` the Client terminates TLS and connects to the backend in plaintext. `runewarp client --backend-address` may synthesize the sole Catch-all Service only when the selected config contributes no `[[client.services]]` blocks at all. |
-| `client.services[].tls-mode` | no | `passthrough` or `terminate`. Defaults to `passthrough`. Catch-all Services must use `passthrough`. |
-| `client.services[].proxy-protocol` | no | `"v2"` emits a regenerated PROXY v2 header to this Local backend. Omission preserves the existing byte stream. |
+| `relays` | static mode (config or `--relay`) | Array of 1 to 256 distinct normalized `hostname[:port]` Relay addresses (UDP 443 implied; IP literals and empty list rejected). Mutually exclusive with `control`. Overridden by repeatable `serve --relay`. |
+| `identity-key` | no | Path to the Endpoint identity private key file. Defaults to `$XDG_DATA_HOME/runewarp/endpoint/identity.key`. Any readable path works, including a mounted Kubernetes Secret. |
+| `max-visitor-streams` | no | Integer in `256..=1048576`, default `16384`. Shared idle-credit and active-Visitor budget across all Tunnel connections; clamped at Unix startup if the fd limit cannot support it. |
+| `graceful-shutdown-duration` | no | Endpoint-instance-wide deadline for graceful shutdown (placement withdrawal and in-flight Visitor completion). Defaults to `"60s"`. Non-negative duration with `ms`, `s`, `m`, or `h` suffix; `"0s"` behaves as fast shutdown. |
+| `metrics-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) serving Prometheus metrics on `GET /metrics`. Off when unset. Empty array rejected. A bind failure logs an error (`config-key=metrics-listeners`) and disables only that listener, leaving remaining metrics listeners and the Endpoint running. See [metrics](metrics.md). |
+| `acme.email` | with `[acme]` | Let's Encrypt ACME contact email for Terminate-mode Service certificates. Mutually exclusive with any `serve[].cert-file` or `serve[].key-file`. Rejected if no `[[serve]]` uses `tls-mode = "terminate"`. |
+| `acme.state-dir` | no | Writable directory for durable Endpoint ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/endpoint/acme/` and is created at startup after validation. |
+| `serve[].hostnames` | exact-match or Terminate | Non-empty array of exact **Public hostnames** accepted by this Service. Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Unique across all `[[serve]]` blocks after normalization. |
+| `serve[].backend` | yes, per `[[serve]]` | TCP target (`ip:port` or `host:port`) for the Local backend. Bare hostnames without a port are rejected. Under `passthrough`, the backend terminates TLS; under `terminate`, it receives plaintext. `serve --backend` synthesizes a sole Catch-all Service only when the selected `config.toml` has zero `[[serve]]` blocks. |
+| `serve[].tls-mode` | no | `"passthrough"` (default) or `"terminate"`. Catch-all Services must use `"passthrough"`. |
+| `serve[].cert-file` | terminate without `[acme]` | Path to the Service certificate PEM file. Must be paired with `serve[].key-file`. Allowed only with `tls-mode = "terminate"`, mutually exclusive with `[acme]`, and required on every Terminate-mode `[[serve]]` when `[acme]` is absent. No default path. |
+| `serve[].key-file` | terminate without `[acme]` | Path to the Service private key PEM file matching `serve[].cert-file`. Must be paired with `serve[].cert-file`. No default path. |
+| `serve[].proxy-protocol` | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend. Omission preserves the byte stream. |
 
-`client.max-visitor-streams` bounds reserved and active capacity; it does not guarantee prompt replacement credit at saturation. After one Visitor completes or aborts, another can still reach the Server's five-second open deadline and lose its connection. This known alpha availability limitation is tracked in [#267](https://github.com/runewarp/runewarp/issues/267). Raising the budget postpones saturation rather than fixing it.
-
-Client reconnect behavior is runtime-owned. There is no `client.reconnect-interval` setting or CLI flag; both config-driven and CLI-only startup use the same built-in jittered backoff described in `docs/protocol.md`.
+`max-visitor-streams` bounds reserved and active capacity; it does not guarantee prompt replacement credit at saturation (see [#267](https://github.com/runewarp/runewarp/issues/267)). Endpoint reconnect behavior is runtime-owned with no config knob; see [`docs/protocol.md`](protocol.md#retry-behavior).
 
 ## Certificates and trust
 
-### Server certificate material
+### Relay certificate material
 
-`server.cert-dir` holds:
+Runewarp Core does not run a certificate authority. Without `[acme]`, `runewarp relay` loads `cert-file` and `key-file` (defaulting to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`) and checks only that:
 
-- `server.crt`
-- `server.key`
-- `server-ca.crt`
-- `state/` for renewal state, including the private Server CA key in the simple on-box manual path
+- the private key matches the leaf certificate
+- the leaf certificate's SAN covers the Relay `hostname`
 
-`runewarp server cert renew` reissues `server.crt` from the existing **Server CA**. `runewarp server cert rotate-ca` changes the trust anchor itself and requires Clients to trust a new CA.
+It performs no chain or issuer verification and reads no CA file, so any issuer works: a self-signed certificate from `runewarp relay cert`, a private CA, or a public CA. Runewarp never renews or rewrites `cert-file` or `key-file`.
 
-When `[server.acme]` is enabled, Runewarp warns at startup for each public bind address that is not on TCP 443. That warning is advisory rather than fatal because container and NAT deployments may still publish port 443 externally even when the internal bind port differs.
+`runewarp relay cert [--hostname <HOSTNAME>] [--cert-file <PATH>] [--key-file <PATH>]` writes an ECDSA P-256 private key (unencrypted PKCS#8 PEM, mode `0600`) and a self-signed leaf certificate (PEM, mode `0644`, no CA `basicConstraints`, `notAfter = 99991231235959Z`, single DNS SAN matching the normalized Relay hostname). It refuses to overwrite if either output file exists; rotating means deleting both files and rerunning `runewarp relay cert`.
 
-Server ACME state directories must be private to their operator, with mode `0700`; generated material uses `0600`. All owner-capable Server instances on a host share the same stable local lock inode and committed state directory. Older binaries without process-held ownership must stop before the first participating owner imports their legacy cache. The CLI observes the Server hostname on external TCP 443 before issuance and starts unready without a usable validated certificate. It uses a 24-hour minimum remaining certificate lifetime, a one-hour safety margin and five-minute finite recovery. Explicit routed overlap and caller-specific lifetime budgets use the integrated Rust controller interface, not an extra TOML marker. See [Server certificate ownership](server-certificates.md).
+When `[acme]` is enabled in `relay.toml`, Runewarp warns at startup for each `visitor-listeners` address not on TCP 443. That warning is advisory because containers and NAT may still map external TCP 443 to another local port. Relay ACME state directories must be mode `0700` (generated files use `0600`), and cooperating owners on one host share the same local lock inode and committed state directory. See [Server certificate ownership](server-certificates.md).
+
+### Trust (`ca-file`)
+
+One optional root `ca-file` (overridable by `--ca-file`) selects **Exclusive CA trust** against that PEM bundle (never combined with system roots) for every Runewarp peer the process dials over TLS:
+
+- on `runewarp serve`: all Relays and Control
+- on `runewarp relay`: Control (still validated at startup even in Static mode)
+
+Omitting `ca-file` selects the system trust store. Every certificate in `ca-file` becomes a trust anchor whether or not it is a CA, so a self-signed `relay.crt` generated by `runewarp relay cert` works directly as an Endpoint's `ca-file`. A certificate with CA `basicConstraints` presented as a Relay's end-entity certificate is rejected (`CaUsedAsEndEntity`), and a hostname outside the certificate's SANs is rejected. An empty, missing, unreadable, certificate-less, or invalid `ca-file` fails closed and never falls back to system roots.
+
+Because one `ca-file` applies to every Runewarp TLS peer the process dials, an Endpoint that dials both a private-CA Relay and a private-CA Control server concatenates both PEM certificates into one `ca-file`.
 
 ### Identity keys
 
-A Client or Server identity is one private key file. Nothing else is stored on disk. `client.identity-key` and `server.identity-key` name that file.
+An Endpoint or Managed Relay identity is one private key file (`identity-key`). Nothing else is stored on disk.
 
-The file must be an unencrypted PKCS#8 PEM file with exactly one `PRIVATE KEY` block holding an ECDSA P-256 key. The key must embed its public key with the uncompressed point, as OpenSSL writes by default. Runewarp rejects, each with its own error:
+The file must be an unencrypted PKCS#8 PEM file with exactly one `PRIVATE KEY` block holding an ECDSA P-256 key with an uncompressed public point (OpenSSL's default). Runewarp rejects:
 
-- SEC1 keys (`EC PRIVATE KEY`). Convert one to PKCS#8 without changing the key or its fingerprint with `openssl pkcs8 -topk8 -nocrypt -in old.key -out identity.key`.
-- Ed25519 keys from unreleased builds. Replace a Client key with `runewarp client identity rotate --key <path>`; `--key` is required for managed-mode configs. Replace a Server key by provisioning a new P-256 key at `server.identity-key`. Then update authorization with the new fingerprint.
-- encrypted keys, other algorithms such as P-384 or RSA, and files with extra PEM blocks. Passphrases, OpenSSH keys and raw base64 keys are not supported.
+- SEC1 keys (`EC PRIVATE KEY`): convert without changing the fingerprint using `openssl pkcs8 -topk8 -nocrypt -in old.key -out identity.key`
+- Ed25519 keys: replace an Endpoint key with `runewarp identity rotate --key <path>` (`--key` is required when `control` is configured); replace a Relay key by provisioning a new P-256 key at `identity-key`
+- encrypted keys, other algorithms (such as P-384 or RSA), and multi-block PEM files
 
-Config validation requires a readable, valid key at the configured path. A key readable by its group or others logs one warning at startup and still runs, because Kubernetes Secret mounts default to `0644`.
+A key readable by group or others logs one warning at startup and still runs (Kubernetes Secret mounts default to `0644`).
 
-The identity fingerprint (the `client-identity` value) is the SHA-256 of the key's DER SubjectPublicKeyInfo, written as 64 lowercase hex characters. It is the same data as a DANE TLSA `3 1 1` record. Compute it without Runewarp, replacing `identity.key` with the key's path:
+The identity fingerprint (`authorized-identities` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo as 64 lowercase hex characters. Compute it without Runewarp:
 
 ```sh
 openssl pkey -in identity.key -pubout -outform DER -out spki.der && openssl dgst -sha256 spki.der
 ```
 
-The two steps run separately so a missing or unreadable key fails instead of hashing empty input.
+Runewarp builds a self-signed certificate in memory from the key on each connection attempt. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
 
-Runewarp builds a certificate in memory from the key whenever a TLS peer needs one. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp client identity rotate` replaces the key and therefore changes the `client-identity`. Runewarp reads the key on each connection attempt, so a replaced key takes effect on the next reconnect without a restart.
+For Managed Relays, `identity-key` authenticates the Relay to Control and is completely separate from the Relay certificate (`cert-file` / `key-file` or `[acme]`). Relay identity keys are provisioned outside Runewarp.
 
-### Terminate-mode certificate material
+### Terminate-mode Service certificates
 
-When one or more Services use `tls-mode = "terminate"`, the Client needs either manual **Public hostname certificate** material or `[client.acme]`.
+When one or more `[[serve]]` blocks set `tls-mode = "terminate"`, the Endpoint needs either:
 
-`client.public-cert-dir` holds:
-
-- `public-ca.crt`
-- `state/public-ca.key`
-- `{hostname}/public.crt`
-- `{hostname}/public.key`
-
-`runewarp client public-cert init` keeps the shared **Public hostname CA** stable. `renew` reissues leaves under the same CA. `rotate-ca` replaces the CA and requires Visitors to trust the new `public-ca.crt`.
-
-`[client.acme]` still depends on public TCP 443 reachability at the Server edge because `acme-tls/1` traffic for terminating **Public hostnames** follows the same public ingress and Tunnel path as ordinary Visitor TLS.
-
-### Control trust
-
-When managed mode is enabled, Runewarp supports the same exclusive trust modes for the Control endpoint as for tunnel Server addresses:
-
-- `system` uses the system trust store
-- `ca-file` uses only the configured CA bundle and does not combine it with system roots
-
-### Server identity key (managed mode)
-
-`server.identity-key` follows the same key contract as the Client identity key. Server keys are provisioned outside Runewarp; there is no Server identity CLI. The key authenticates the Server to Control. It is distinct from the **Server certificate** presented on the tunnel endpoint, and its path is independent of `server.cert-dir`.
-
-### Client-to-server trust
-
-Runewarp supports two Client trust modes:
-
-- `system` uses the system trust store
-- `ca-file` uses only the configured CA bundle and does not combine it with system roots
+- **Per-Service files:** every Terminate-mode `[[serve]]` sets both `cert-file` and `key-file`. At startup, `runewarp serve` verifies that each key matches its leaf certificate and that the leaf's SANs cover every hostname in that block's `hostnames`, with no chain or issuer verification. Runewarp never issues or renews these files.
+- **Endpoint ACME (`[acme]`):** Let's Encrypt TLS-ALPN-01 provisions certificates for every terminating `[[serve]]` block's `hostnames`. `[acme]` is mutually exclusive with any `serve[].cert-file` or `serve[].key-file`, and requires public TCP 443 reachability through the Relay.
 
 ## Validation rules
 
 ### General boot-time validation
 
-- `runewarp server` requires a `[server]` section
-- `runewarp client` requires either a selected `[client]` section or the appropriate runtime routing flags when no selected Client config exists or the selected file has no `[client]` section: static mode needs `--server-address` and `--backend-address`; managed CLI-only mode needs `--control-address` and `--backend-address`
-- present `[control]` requires an effective `control.address` after any `--control-address` override
-- managed mode is enabled when an effective Control address is present after config and CLI preparation
-- in managed mode, `[[server.tunnels]]` must be empty, a valid key at `server.identity-key` (or the XDG default path) is required, and `client.server-address`, `client.server-addresses`, and `--server-address` are rejected
-- in static mode, `server.identity-key` is rejected and at least one `[[server.tunnels]]` entry is required
-- `client.identity-key` must name a readable, valid identity key
-- `identity-dir` is an unknown field in both `[client]` and `[server]`
-- `server.hostname` must be present unless the runtime `runewarp server --hostname` flag or `RUNEWARP_SERVER_HOSTNAME` supplies it
-- `[server.acme]` and `server.cert-dir` are mutually exclusive; when `[server.acme]` is absent, Runewarp uses the manual/private-CA path with `server.cert-dir` or its default XDG location
-- `runewarp client` must end up with at least one effective **Server address** after any allowed `--server-address` overlay in static mode
-- `client.server-address` and `client.server-addresses` are mutually exclusive
-- the effective static Client address assignment must contain 1 to 256 addresses, including lists supplied by repeated `--server-address` flags; CLI overrides replace file values before validation
-- `client.server-addresses` must contain at least one entry when present, and duplicate normalized Server addresses are rejected
-- `runewarp client` must end up with at least one **Service**, either from config or from the runtime `--backend-address` Catch-all overlay
-- `client.server-trust` must be either `system` or `ca-file`
-- `client.server-ca-file` may be set only when `client.server-trust = "ca-file"`
-- `control.trust` must be either `system` or `ca-file`
-- `control.ca-file` may be set only when `control.trust = "ca-file"`
-- `--backend-address` may be used only when the selected config contributes no `[[client.services]]` blocks
-- every `client-identity` value and every entry in `client-identities` must be lowercase hex without colons
-- `server.tunnels[].client-identity` and `server.tunnels[].client-identities` are mutually exclusive
-- every authorized Client identity must be unique across all Server Tunnels
-- `server.public-bind-address` and `server.tunnel-bind-address` accept only one literal socket address string
-- `server.public-bind-addresses` and `server.tunnel-bind-addresses` accept only arrays of 1 to 8 distinct literal socket addresses; hostnames, empty arrays, duplicates after address parsing, and larger arrays are rejected
-- each singular/plural bind pair is mutually exclusive, even if either value is empty or invalid; omitting both defaults that transport to `0.0.0.0:443`
-- `server.readiness-bind-address` when present must be one literal socket address
-- `server.metrics-bind-address` and `client.metrics-bind-address` when present must be one literal socket address
-- `server.graceful-shutdown-duration` and `client.graceful-shutdown-duration` must be non-negative duration strings such as `"0s"`, `"60s"`, `"5m"`, or `"250ms"`
-- Visitor PROXY v2 requires a non-empty CIDR-only trusted-network list; trusted networks without the protocol setting are rejected
-- `client.services[].proxy-protocol`, when present, must be `"v2"`
-- the selected or defaulted material directories and files must exist and be readable, except that omitted ACME state directories are resolved during config preparation and created only during startup after validation succeeds
-- `backend-address` must parse as a TCP address or host:port pair
+- Every key or table outside `config.toml`'s or `relay.toml`'s flat schema fails strict unknown-field validation (including legacy `[client]`, `[server]`, and cross-role keys). Legacy `[control]` tables fail TOML type validation because `control` expects a string.
+- Managed mode is active when an effective `control` address is present (from TOML or `--control`).
+- In `relay.toml` Managed mode, `[[tunnel]]` is forbidden and a valid `identity-key` (or its XDG default) is required. In Static mode, `identity-key` is rejected and at least one `[[tunnel]]` is required.
+- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relay`, `--control`). Static `serve` requires 1 to 256 distinct Relay addresses and at least one `[[serve]]` (or `--backend` when zero `[[serve]]` blocks exist).
+- `identity-key` must name a readable, valid ECDSA P-256 PKCS#8 key.
+- In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
+- In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/relay/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
+- Whenever `ca-file` or `--ca-file` is set, the PEM bundle is validated at startup (including Static `relay`) and fails closed if missing, unreadable, empty, or invalid.
+- Every `tunnel[].authorized-identities` entry must be 64 lowercase hex characters without colons and unique across all `[[tunnel]]` blocks.
+- `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, and `metrics-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.
+- `graceful-shutdown-duration` must be a non-negative duration string (`ms`, `s`, `m`, `h`).
+- `visitor-proxy-protocol = "v2"` requires a non-empty CIDR-only `visitor-proxy-trusted-networks` list; setting `visitor-proxy-trusted-networks` without `visitor-proxy-protocol` is rejected.
+- `serve[].proxy-protocol`, when present, must be `"v2"`.
+- `serve[].backend` and `--backend` must parse as `ip:port` or `host:port` (bare hostnames rejected).
+- All explicit files and directories must exist and be readable at startup, except an omitted `acme.state-dir`, which defaults to XDG state and is created after validation succeeds.
 
-### Client TLS termination validation
+### Endpoint TLS termination validation
 
-- `client.services[].tls-mode` must be `"passthrough"` or `"terminate"`; defaults to `"passthrough"`
-- `client.services[].tls-mode = "terminate"` requires explicit `public-hostnames` on that Service; Catch-all Services cannot opt into termination
-- when any Service uses `tls-mode = "terminate"` and `[client.acme]` is absent, Runewarp selects the manual Public hostname certificate path from `client.public-cert-dir` or from the default XDG public-cert directory
-- `client.public-cert-dir` and `[client.acme]` require at least one Service with `tls-mode = "terminate"`; the config is rejected when no terminating Service is present
-- `client.public-cert-dir` and `[client.acme]` are mutually exclusive
-- the selected manual Public hostname certificate directory must be an existing directory
-- `client.acme.email` is required when `[client.acme]` is present
-- `client.acme.state-dir` must be an existing directory when specified; when omitted, the XDG default path is used and created automatically during startup after validation succeeds
+- `serve[].tls-mode` must be `"passthrough"` (default) or `"terminate"`.
+- `tls-mode = "terminate"` requires explicit `serve[].hostnames` (Catch-all Services cannot terminate TLS).
+- `serve[].cert-file` and `serve[].key-file` must be set together, are allowed only with `tls-mode = "terminate"`, and are mutually exclusive with `[acme]`.
+- Without `[acme]`, every Terminate-mode `[[serve]]` must provide both `cert-file` and `key-file`, and the certificate SANs must cover all `hostnames` in that block.
+- `[acme]` requires at least one Terminate-mode `[[serve]]` block and requires `acme.email`.
 
 ### Hostname rules
 
-- Runewarp validates and canonicalizes hostname-bearing config once at the config seam, then keeps the resulting typed **Server hostname** and **Public hostname** values through startup and routing
-- `server.tunnels[].public-hostnames` is always required
-- `client.services[].public-hostnames` may be omitted only when there is exactly one Service
-- `public-hostnames = []` is an error on either side
-- hostnames are normalized to lowercase and a trailing dot is stripped before comparison
-- `public-hostnames` must be DNS hostnames, including punycode A-labels; raw Unicode, IP literals, and wildcards are rejected
-- the host portion of `client.server-address` and of each `client.server-addresses[]` entry must be a DNS hostname; raw IP literals are rejected
-- effective Client **Server addresses** must be unique after normalization
-- any exact hostname overlap across Tunnel entries after normalization is an error
-- any exact hostname overlap across Service entries after normalization is an error
-- `server.hostname` itself must not be reused as a routed **Public hostname**
+- Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
+- `tunnel[].hostnames` is always required and non-empty.
+- `serve[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
+- Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode, IP literals, and wildcards are rejected.
+- The host portion of `relays[]`, `--relay`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
+- Duplicate normalized `relays[]` entries, overlapping `tunnel[].hostnames`, and overlapping `serve[].hostnames` are rejected.
+- Relay `hostname` must not appear in `tunnel[].hostnames`.
 
 ## Cross-side hostname coverage
 
 Runewarp does not validate cross-side hostname coverage at runtime:
 
 - under **Hostname mirroring**, repeating the explicit hostname set on both sides is an operator responsibility
-- when the Client uses a **Catch-all Service**, the Server carries the explicit hostname set while the Client intentionally does not
+- when the Endpoint uses a **Catch-all Service**, the Relay carries the explicit hostname set while the Endpoint intentionally omits it
 
 ## File descriptor capacity
 
-On Unix, Client and Server startup use the safe `rlimit` wrapper to raise soft `RLIMIT_NOFILE` toward hard. On macOS, its helper also respects `kern.maxfilesperproc`, which can be lower than a reported unlimited hard limit. A failed increase keeps the readable current soft limit and warns instead of failing startup. If the limit cannot be read, startup warns and retains configured capacities. Other platforms skip this adjustment.
+On Unix, Endpoint and Relay startup use the safe `rlimit` wrapper to raise soft `RLIMIT_NOFILE` toward hard. On macOS, its helper also respects `kern.maxfilesperproc`, which can be lower than a reported unlimited hard limit. A failed increase keeps the readable current soft limit and warns instead of failing startup. If the limit cannot be read, startup warns and retains configured capacities. Other platforms skip this adjustment.
 
-Capacity planning reserves 512 descriptors for runtime polling, QUIC, configuration and certificates, logs, ACME and transient accepts. The Client additionally reserves one UDP endpoint per configured static Server address, at most 256, or 256 endpoints for the Managed snapshot address cap. Each idle credit or active Visitor occupies one budget permit; only active Visitors normally need a Local backend socket. Reserving one descriptor for every permit is conservative. Static and Managed Clients use the same effective instance budget and report it at startup. Quiet connections still reserve up to 256 idle permits each.
+Capacity planning reserves 512 descriptors for runtime polling, QUIC, configuration and certificates, logs, ACME, and transient accepts. The Endpoint additionally reserves one UDP socket per configured static Relay address, at most 256, or 256 sockets for the Managed snapshot address cap. Each idle credit or active Visitor occupies one budget permit; only active Visitors normally need a Local backend socket. Reserving one descriptor for every permit is conservative. Static and Managed Endpoints use the same effective instance budget and report it at startup. Quiet connections still reserve up to 256 idle permits each.
 
-The Server accounts for three distinct Visitor socket owners: pending ClientHello intake, pending stream opens after intake releases its permit, and active routed proxies. Their fixed maxima are 4,096, 4,096 and 65,536. If their sum plus the reserve exceeds the fd limit, startup proportionally reduces all three and assigns integer-rounding leftovers to active proxies first. Per-source intake remains capped at 256 and handshakes at 256. Neither role increases a smaller configured or fixed capacity just because more descriptors are available. One warning per role startup reports configured and effective values and the fd allowance. Startup does not reject a valid Client configuration because OS sizing takes the effective budget below 256 or even to zero; such a Client offers fewer idle credits or none. Extremely small limits can leave no useful Visitor admission. Existing OS errors opening mandatory listeners or material still propagate normally.
+The Relay accounts for three distinct Visitor socket owners: pending ClientHello intake, pending stream opens after intake releases its permit, and active routed proxies. Their fixed maxima are 4,096, 4,096, and 65,536. If their sum plus the reserve exceeds the fd limit, startup proportionally reduces all three and assigns integer-rounding leftovers to active proxies first. Per-source intake remains capped at 256 and handshakes at 256. Neither role increases a smaller configured or fixed capacity just because more descriptors are available. One warning per role startup reports configured and effective values and the fd allowance. Startup does not reject a valid Endpoint configuration because OS sizing takes the effective budget below 256 or even to zero; such an Endpoint offers fewer idle credits or none. Existing OS errors opening mandatory listeners or material still propagate normally.
 
-The reserve is capacity planning headroom, not a hard bound on every descriptor in the process. Arbitrary files opened by library callers, large ACME fanout, and Managed address workers retained while assignments retire can consume additional descriptors. Monitor actual usage and leave headroom for those workloads. Server stream-open permits own sockets and must not be omitted from sizing or counted as part of pre-routing permits, which have already been released.
+The reserve is capacity planning headroom, not a hard bound on every descriptor in the process. Arbitrary files opened by library callers, large ACME fanout, and Managed address workers retained while assignments retire can consume additional descriptors. Monitor actual usage and leave headroom for those workloads.
 
-For systemd services, set `LimitNOFILE=131072` in a service override, run `systemctl daemon-reload`, and restart the service. For containers, set both soft and hard nofile limits, for example `docker run --ulimit nofile=131072:131072 ...` or Compose `ulimits: { nofile: { soft: 131072, hard: 131072 } }`. Set limits independently for Client and Server processes. `ulimit -n` shows the shell soft limit; `ulimit -Hn` shows hard. Raising only the configured Visitor budget cannot overcome a lower hard or kernel limit.
+For systemd services, set `LimitNOFILE=131072` in a service override, run `systemctl daemon-reload`, and restart the service. For containers, set both soft and hard nofile limits, for example `docker run --ulimit nofile=131072:131072 ...` or Compose `ulimits: { nofile: { soft: 131072, hard: 131072 } }`. Set limits independently for Endpoint and Relay processes. `ulimit -n` shows the shell soft limit; `ulimit -Hn` shows hard.
 
-The lower-level Rust constructors `Server::bind` and `Server::bind_with_proxy` deliberately perform the same Unix fd-limit preparation as Server role-runtime startup. This raises the process-wide soft limit where permitted and sizes admission before binding; library embedders must account for their other descriptor owners.
+The lower-level Rust constructors `Relay::bind` and `Relay::bind_with_proxy` deliberately perform the same Unix fd-limit preparation as Relay role-runtime startup.

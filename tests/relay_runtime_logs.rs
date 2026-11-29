@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use runewarp::{RelayRuntime, initialize_manual_relay_certificate, load_relay_config};
+use runewarp::{
+    RelayHostname, RelayRuntime, generate_self_signed_relay_certificate, load_relay_config,
+};
 #[path = "common/log_capture.rs"]
 mod log_capture;
 use log_capture::Logs;
@@ -27,18 +29,24 @@ async fn relay_runtime_logs_identify_each_start_before_listeners()
             })),
     )?;
     let directory = tempfile::tempdir()?;
-    initialize_manual_relay_certificate(&directory.path().join("cert"), "tunnel.example.test")?;
-    let config_path = directory.path().join("config.toml");
+    let hostname = RelayHostname::try_from("tunnel.example.test").map_err(|e| e.to_string())?;
+    generate_self_signed_relay_certificate(
+        &directory.path().join("cert/relay.crt"),
+        &directory.path().join("cert/relay.key"),
+        &hostname,
+    )?;
+    let config_path = directory.path().join("relay.toml");
     std::fs::write(
         &config_path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "cert"
-readiness-bind-address = "127.0.0.1:0"
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+cert-file = "cert/relay.crt"
+key-file = "cert/relay.key"
+readiness-listeners = ["127.0.0.1:0"]
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let config = load_relay_config(&config_path)?;

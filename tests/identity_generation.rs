@@ -92,10 +92,7 @@ fn ed25519_keys_are_rejected_with_a_rotate_instruction() {
     );
 
     assert!(message.contains("Ed25519"), "{message}");
-    assert!(
-        message.contains("runewarp client identity rotate"),
-        "{message}"
-    );
+    assert!(message.contains("runewarp identity rotate"), "{message}");
 }
 
 #[test]

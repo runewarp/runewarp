@@ -4,52 +4,52 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256,
 };
-use time::{Duration, OffsetDateTime};
+use time::{Date, Duration, Month, OffsetDateTime};
 
 use crate::cert_file_ops;
-use crate::hostname::normalize_public_hostname;
-use crate::tls_material::{RELAY_CERT_FILENAME, RELAY_KEY_FILENAME};
+use crate::hostname::RelayHostname;
 
-pub const RELAY_CA_FILENAME: &str = "server-ca.crt";
-pub const RELAY_CA_LIFETIME_DAYS: u64 = 3650;
-pub const RELAY_CERT_LIFETIME_DAYS: u64 = 90;
+pub use crate::tls_material::{RELAY_CERT_FILENAME, RELAY_KEY_FILENAME};
 
-const RELAY_STATE_DIR: &str = "state";
-const RELAY_CA_KEY_FILENAME: &str = "server-ca.key";
-const RELAY_HOSTNAME_FILENAME: &str = "server-hostname.txt";
-
-pub struct ManualRelayCertificateState {
-    pub hostname: String,
-}
+/// RFC 5280 §4.1.2.5 GeneralizedTime value for a certificate with no well-defined expiration date.
+const NO_EXPIRY_YEAR: i32 = 9999;
 
 #[derive(Debug)]
 pub enum RelayCertError {
+    AlreadyExists { path: PathBuf },
+    SameOutputPath { path: PathBuf },
+    InspectFile { path: PathBuf, source: io::Error },
     CreateDirectory { path: PathBuf, source: io::Error },
-    ReadFile { path: PathBuf, source: io::Error },
     WriteFile { path: PathBuf, source: io::Error },
     Generate(rcgen::Error),
-    ParseState(rcgen::Error),
 }
 
 impl fmt::Display for RelayCertError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AlreadyExists { path } => write!(
+                formatter,
+                "refusing to overwrite existing file {}; remove both certificate and key files to rotate",
+                path.display()
+            ),
+            Self::SameOutputPath { path } => write!(
+                formatter,
+                "certificate and key output paths must be distinct (got {})",
+                path.display()
+            ),
+            Self::InspectFile { path, .. } => {
+                write!(formatter, "failed to inspect {}", path.display())
+            }
             Self::CreateDirectory { path, .. } => {
                 write!(formatter, "failed to create {}", path.display())
-            }
-            Self::ReadFile { path, .. } => {
-                write!(formatter, "failed to read {}", path.display())
             }
             Self::WriteFile { path, .. } => {
                 write!(formatter, "failed to write {}", path.display())
             }
-            Self::Generate(_) => formatter.write_str("failed to generate server certificates"),
-            Self::ParseState(_) => {
-                formatter.write_str("failed to parse stored server certificate state")
-            }
+            Self::Generate(_) => formatter.write_str("failed to generate Relay certificate"),
         }
     }
 }
@@ -57,10 +57,11 @@ impl fmt::Display for RelayCertError {
 impl std::error::Error for RelayCertError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::CreateDirectory { source, .. }
-            | Self::ReadFile { source, .. }
+            Self::InspectFile { source, .. }
+            | Self::CreateDirectory { source, .. }
             | Self::WriteFile { source, .. } => Some(source),
-            Self::Generate(source) | Self::ParseState(source) => Some(source),
+            Self::Generate(source) => Some(source),
+            Self::AlreadyExists { .. } | Self::SameOutputPath { .. } => None,
         }
     }
 }
@@ -71,274 +72,235 @@ impl From<rcgen::Error> for RelayCertError {
     }
 }
 
-pub fn initialize_manual_relay_certificate(
-    directory: &Path,
-    hostname: &str,
+/// Writes a self-signed ECDSA P-256 Relay certificate and private key for `hostname`.
+///
+/// The certificate carries `hostname` as its only DNS SAN, omits CA `basicConstraints`, and sets
+/// `notAfter` to `99991231235959Z` (RFC 5280 §4.1.2.5). If either output path already exists, this
+/// function fails without writing either file.
+pub fn generate_self_signed_relay_certificate(
+    cert_path: &Path,
+    key_path: &Path,
+    hostname: &RelayHostname,
 ) -> Result<(), RelayCertError> {
-    let hostname = normalize_public_hostname(hostname);
-    let manual_state_directory = manual_state_directory(directory);
-    create_directory(directory, 0o755)?;
-    create_directory(&directory.join(RELAY_STATE_DIR), 0o700)?;
-    create_directory(&manual_state_directory, 0o700)?;
+    if cert_path == key_path {
+        return Err(RelayCertError::SameOutputPath {
+            path: cert_path.to_path_buf(),
+        });
+    }
 
-    let generated = generate_manual_relay_cert_material(&hostname)?;
-    write_new_file_with_mode(
-        &directory.join(RELAY_CERT_FILENAME),
-        generated.relay_cert_pem.as_bytes(),
-        0o644,
-    )?;
-    write_new_file_with_mode(
-        &directory.join(RELAY_KEY_FILENAME),
-        generated.relay_key_pem.as_bytes(),
-        0o600,
-    )?;
-    write_new_file_with_mode(
-        &directory.join(RELAY_CA_FILENAME),
-        generated.relay_ca_pem.as_bytes(),
-        0o644,
-    )?;
-    write_new_file_with_mode(
-        &manual_state_directory.join(RELAY_CA_KEY_FILENAME),
-        generated.relay_ca_key_pem.as_bytes(),
-        0o600,
-    )?;
-    write_new_file_with_mode(
-        &manual_state_directory.join(RELAY_HOSTNAME_FILENAME),
-        hostname.as_bytes(),
-        0o644,
-    )?;
+    ensure_absent(cert_path)?;
+    ensure_absent(key_path)?;
 
-    Ok(())
-}
-
-pub fn inspect_manual_relay_certificate(
-    directory: &Path,
-) -> Result<ManualRelayCertificateState, RelayCertError> {
-    let cert_path = directory.join(RELAY_CERT_FILENAME);
-    let key_path = directory.join(RELAY_KEY_FILENAME);
-    let ca_path = directory.join(RELAY_CA_FILENAME);
-    let ca_key_path = manual_state_directory(directory).join(RELAY_CA_KEY_FILENAME);
-
-    let _ = fs::read_to_string(&cert_path).map_err(|source| RelayCertError::ReadFile {
-        path: cert_path,
-        source,
-    })?;
-    let _ = fs::read_to_string(&key_path).map_err(|source| RelayCertError::ReadFile {
-        path: key_path,
-        source,
-    })?;
-    let _ = fs::read_to_string(&ca_path).map_err(|source| RelayCertError::ReadFile {
-        path: ca_path,
-        source,
-    })?;
-    let _ = fs::read_to_string(&ca_key_path).map_err(|source| RelayCertError::ReadFile {
-        path: ca_key_path,
-        source,
-    })?;
-    let _ = load_manual_relay_ca_issuer(directory)?;
-
-    Ok(ManualRelayCertificateState {
-        hostname: load_stored_hostname(directory)?,
-    })
-}
-
-pub fn renew_manual_relay_certificate(directory: &Path) -> Result<(), RelayCertError> {
-    let hostname = load_stored_hostname(directory)?;
-    let issuer = load_manual_relay_ca_issuer(directory)?;
-    let generated = generate_relay_leaf_cert_material(&hostname, &issuer)?;
-
-    replace_file_atomically_with_mode(
-        &directory.join(RELAY_CERT_FILENAME),
-        generated.relay_cert_pem.as_bytes(),
-        0o644,
-    )?;
-    replace_file_atomically_with_mode(
-        &directory.join(RELAY_KEY_FILENAME),
-        generated.relay_key_pem.as_bytes(),
-        0o600,
-    )?;
-
-    Ok(())
-}
-
-pub fn rotate_manual_relay_certificate_authority(
-    directory: &Path,
-    hostname: &str,
-) -> Result<(), RelayCertError> {
-    let hostname = normalize_public_hostname(hostname);
-    let manual_state_directory = manual_state_directory(directory);
-    let generated = generate_manual_relay_cert_material(&hostname)?;
-
-    replace_file_atomically_with_mode(
-        &directory.join(RELAY_CERT_FILENAME),
-        generated.relay_cert_pem.as_bytes(),
-        0o644,
-    )?;
-    replace_file_atomically_with_mode(
-        &directory.join(RELAY_KEY_FILENAME),
-        generated.relay_key_pem.as_bytes(),
-        0o600,
-    )?;
-    replace_file_atomically_with_mode(
-        &directory.join(RELAY_CA_FILENAME),
-        generated.relay_ca_pem.as_bytes(),
-        0o644,
-    )?;
-    replace_file_atomically_with_mode(
-        &manual_state_directory.join(RELAY_CA_KEY_FILENAME),
-        generated.relay_ca_key_pem.as_bytes(),
-        0o600,
-    )?;
-    replace_file_atomically_with_mode(
-        &manual_state_directory.join(RELAY_HOSTNAME_FILENAME),
-        hostname.as_bytes(),
-        0o644,
-    )?;
-
-    Ok(())
-}
-
-struct GeneratedRelayCertMaterial {
-    relay_cert_pem: String,
-    relay_key_pem: String,
-    relay_ca_pem: String,
-    relay_ca_key_pem: String,
-}
-
-fn generate_manual_relay_cert_material(
-    hostname: &str,
-) -> Result<GeneratedRelayCertMaterial, rcgen::Error> {
     let not_before = OffsetDateTime::now_utc() - Duration::minutes(1);
-
-    let ca_params = relay_ca_params(not_before)?;
-    let ca_key = KeyPair::generate()?;
-    let ca_key_pem = ca_key.serialize_pem();
-    let ca_cert = ca_params.self_signed(&ca_key)?;
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let leaf_material = generate_relay_leaf_cert_material(hostname, &issuer)?;
-
-    Ok(GeneratedRelayCertMaterial {
-        relay_cert_pem: leaf_material.relay_cert_pem,
-        relay_key_pem: leaf_material.relay_key_pem,
-        relay_ca_pem: ca_cert.pem(),
-        relay_ca_key_pem: ca_key_pem,
-    })
-}
-
-struct GeneratedRelayLeafCertMaterial {
-    relay_cert_pem: String,
-    relay_key_pem: String,
-}
-
-fn generate_relay_leaf_cert_material(
-    hostname: &str,
-    issuer: &Issuer<'_, KeyPair>,
-) -> Result<GeneratedRelayLeafCertMaterial, rcgen::Error> {
-    let leaf_params =
-        relay_leaf_params(hostname, OffsetDateTime::now_utc() - Duration::minutes(1))?;
-    let leaf_key = KeyPair::generate()?;
-    let leaf_key_pem = leaf_key.serialize_pem();
-    let leaf_cert = leaf_params.signed_by(&leaf_key, issuer)?;
-
-    Ok(GeneratedRelayLeafCertMaterial {
-        relay_cert_pem: leaf_cert.pem(),
-        relay_key_pem: leaf_key_pem,
-    })
-}
-
-fn relay_ca_params(not_before: OffsetDateTime) -> Result<CertificateParams, rcgen::Error> {
-    let mut ca_params = CertificateParams::new(Vec::new())?;
-    ca_params.not_before = not_before;
-    ca_params.not_after = not_before + Duration::days(RELAY_CA_LIFETIME_DAYS as i64);
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
+    let mut params = CertificateParams::new(vec![hostname.as_str().to_owned()])?;
+    params.is_ca = IsCa::NoCa;
+    params.not_before = not_before;
+    params.not_after = no_expiry_time();
+    params
         .distinguished_name
-        .push(DnType::CommonName, "Runewarp Server CA");
-    ca_params.key_usages.push(KeyUsagePurpose::DigitalSignature);
-    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
-    ca_params.key_usages.push(KeyUsagePurpose::CrlSign);
-    Ok(ca_params)
-}
-
-fn relay_leaf_params(
-    hostname: &str,
-    not_before: OffsetDateTime,
-) -> Result<CertificateParams, rcgen::Error> {
-    let mut leaf_params = CertificateParams::new(vec![hostname.to_owned()])?;
-    leaf_params.not_before = not_before;
-    leaf_params.not_after = not_before + Duration::days(RELAY_CERT_LIFETIME_DAYS as i64);
-    leaf_params
-        .distinguished_name
-        .push(DnType::CommonName, hostname.to_owned());
-    leaf_params.use_authority_key_identifier_extension = true;
-    leaf_params
-        .key_usages
-        .push(KeyUsagePurpose::DigitalSignature);
-    leaf_params
-        .key_usages
-        .push(KeyUsagePurpose::KeyEncipherment);
-    leaf_params
+        .push(DnType::CommonName, hostname.as_str().to_owned());
+    params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    params
         .extended_key_usages
         .push(ExtendedKeyUsagePurpose::ServerAuth);
-    Ok(leaf_params)
+
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let cert = params.self_signed(&key)?;
+
+    ensure_parent_directory(cert_path, 0o755)?;
+    ensure_parent_directory(key_path, 0o700)?;
+
+    write_new_file_with_mode(cert_path, cert.pem().as_bytes(), 0o644)?;
+    if let Err(error) = write_new_file_with_mode(key_path, key.serialize_pem().as_bytes(), 0o600) {
+        let _ = fs::remove_file(cert_path);
+        return Err(error);
+    }
+
+    Ok(())
 }
 
-fn manual_state_directory(directory: &Path) -> PathBuf {
-    directory.join(RELAY_STATE_DIR)
+fn no_expiry_time() -> OffsetDateTime {
+    Date::from_calendar_date(NO_EXPIRY_YEAR, Month::December, 31)
+        .and_then(|date| date.with_hms(23, 59, 59))
+        .map(|date_time| date_time.assume_utc())
+        .expect("RFC 5280 no-expiry timestamp 9999-12-31T23:59:59Z is valid by construction")
 }
 
-fn load_stored_hostname(directory: &Path) -> Result<String, RelayCertError> {
-    let path = manual_state_directory(directory).join(RELAY_HOSTNAME_FILENAME);
-    let hostname = fs::read_to_string(&path).map_err(|source| RelayCertError::ReadFile {
-        path: path.clone(),
-        source,
-    })?;
-    Ok(normalize_public_hostname(hostname.trim()))
-}
-
-fn load_manual_relay_ca_issuer(
-    directory: &Path,
-) -> Result<Issuer<'static, KeyPair>, RelayCertError> {
-    let path = manual_state_directory(directory).join(RELAY_CA_KEY_FILENAME);
-    let relay_ca_key_pem =
-        fs::read_to_string(&path).map_err(|source| RelayCertError::ReadFile {
-            path: path.clone(),
+fn ensure_absent(path: &Path) -> Result<(), RelayCertError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(RelayCertError::AlreadyExists {
+            path: path.to_path_buf(),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RelayCertError::InspectFile {
+            path: path.to_path_buf(),
             source,
+        }),
+    }
+}
+
+fn ensure_parent_directory(path: &Path, mode: u32) -> Result<(), RelayCertError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        cert_file_ops::create_directory(parent, mode).map_err(|source| {
+            RelayCertError::CreateDirectory {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
-    let ca_key = KeyPair::from_pem(&relay_ca_key_pem).map_err(RelayCertError::ParseState)?;
-    Ok(Issuer::new(
-        relay_ca_params(OffsetDateTime::now_utc() - Duration::minutes(1))
-            .map_err(RelayCertError::ParseState)?,
-        ca_key,
-    ))
+    }
+    Ok(())
 }
 
 fn write_new_file_with_mode(path: &Path, contents: &[u8], mode: u32) -> Result<(), RelayCertError> {
     cert_file_ops::write_new_file_with_mode(path, contents, mode).map_err(|source| {
-        RelayCertError::WriteFile {
-            path: path.to_path_buf(),
-            source,
+        if source.kind() == io::ErrorKind::AlreadyExists {
+            RelayCertError::AlreadyExists {
+                path: path.to_path_buf(),
+            }
+        } else {
+            RelayCertError::WriteFile {
+                path: path.to_path_buf(),
+                source,
+            }
         }
     })
 }
 
-fn replace_file_atomically_with_mode(
-    path: &Path,
-    contents: &[u8],
-    mode: u32,
-) -> Result<(), RelayCertError> {
-    cert_file_ops::replace_file_atomically_with_mode(path, contents, mode).map_err(|source| {
-        RelayCertError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
-}
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
 
-fn create_directory(path: &Path, mode: u32) -> Result<(), RelayCertError> {
-    cert_file_ops::create_directory(path, mode).map_err(|source| RelayCertError::CreateDirectory {
-        path: path.to_path_buf(),
-        source,
-    })
+    use rustls::RootCertStore;
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{ServerName, UnixTime};
+    use tempfile::tempdir;
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY};
+    use x509_parser::parse_x509_certificate;
+
+    use super::{RelayCertError, generate_self_signed_relay_certificate};
+    use crate::RelayHostname;
+    use crate::tls_material::{
+        load_certificate_chain, load_private_key, validate_relay_tls_material,
+    };
+
+    #[test]
+    fn generates_p256_self_signed_end_entity_cert_with_no_expiry_and_san() {
+        let dir = tempdir().unwrap();
+        let cert_path = dir.path().join("relay/relay.crt");
+        let key_path = dir.path().join("relay/relay.key");
+        let hostname = RelayHostname::try_from("Relay.Example.Com.").unwrap();
+
+        generate_self_signed_relay_certificate(&cert_path, &key_path, &hostname).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&cert_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            assert_eq!(
+                fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let certs = load_certificate_chain(&cert_path).unwrap();
+        assert_eq!(certs.len(), 1);
+        let _key = load_private_key(&key_path).unwrap();
+        validate_relay_tls_material(&cert_path, &key_path, hostname.as_str()).unwrap();
+
+        let (_, parsed) = parse_x509_certificate(certs[0].as_ref()).unwrap();
+        // ECDSA P-256 public key
+        let spki = &parsed.tbs_certificate.subject_pki;
+        assert_eq!(spki.algorithm.algorithm, OID_KEY_TYPE_EC_PUBLIC_KEY);
+        assert_eq!(
+            spki.algorithm
+                .parameters
+                .as_ref()
+                .and_then(|p| p.as_oid().ok()),
+            Some(OID_EC_P256)
+        );
+        // No CA basicConstraints
+        assert!(parsed.basic_constraints().unwrap().is_none());
+        // Only SAN is the normalized Relay hostname
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        let dns_names: Vec<&str> = san
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some(*dns),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dns_names, vec!["relay.example.com"]);
+        // RFC 5280 no-expiry notAfter = 9999-12-31T23:59:59Z
+        let not_after = parsed.validity().not_after.to_datetime();
+        assert_eq!(not_after.year(), 9999);
+        assert_eq!(not_after.month(), time::Month::December);
+        assert_eq!(not_after.day(), 31);
+        assert_eq!(not_after.hour(), 23);
+        assert_eq!(not_after.minute(), 59);
+        assert_eq!(not_after.second(), 59);
+
+        // Self-signed cert verifies as its own root with WebPkiServerVerifier.
+        let mut roots = RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .unwrap();
+        verifier
+            .verify_server_cert(
+                &certs[0],
+                &[],
+                &ServerName::try_from("relay.example.com".to_owned()).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn refuses_to_overwrite_when_either_cert_or_key_already_exists() {
+        let dir = tempdir().unwrap();
+        let hostname = RelayHostname::try_from("relay.example.com").unwrap();
+
+        // Existing cert only -> fails and does not create key.
+        let cert_a = dir.path().join("a.crt");
+        let key_a = dir.path().join("a.key");
+        fs::write(&cert_a, "existing cert").unwrap();
+        let err = generate_self_signed_relay_certificate(&cert_a, &key_a, &hostname).unwrap_err();
+        assert!(matches!(err, RelayCertError::AlreadyExists { .. }));
+        assert_eq!(fs::read_to_string(&cert_a).unwrap(), "existing cert");
+        assert!(!key_a.exists());
+
+        // Existing key only -> fails and does not create cert.
+        let cert_b = dir.path().join("b.crt");
+        let key_b = dir.path().join("b.key");
+        fs::write(&key_b, "existing key").unwrap();
+        let err = generate_self_signed_relay_certificate(&cert_b, &key_b, &hostname).unwrap_err();
+        assert!(matches!(err, RelayCertError::AlreadyExists { .. }));
+        assert_eq!(fs::read_to_string(&key_b).unwrap(), "existing key");
+        assert!(!cert_b.exists());
+    }
+
+    #[test]
+    fn refuses_identical_cert_and_key_paths() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("same.pem");
+        let hostname = RelayHostname::try_from("relay.example.com").unwrap();
+        let err = generate_self_signed_relay_certificate(&path, &path, &hostname).unwrap_err();
+        assert!(matches!(err, RelayCertError::SameOutputPath { .. }));
+        assert!(!path.exists());
+    }
 }

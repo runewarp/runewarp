@@ -1,13 +1,13 @@
 # Metrics
 
-Server and Client runtimes can serve Prometheus metrics in OpenMetrics text format. Metrics are off by default and opt in with one key per role:
+Server (Relay) and Client (Endpoint) runtimes can serve Prometheus metrics in OpenMetrics text format. Metrics are off by default and opt in with `metrics-listeners` (1 to 8 distinct literal socket addresses) at the root of `relay.toml` or `config.toml`:
 
 ```toml
-[server]
-metrics-bind-address = "127.0.0.1:9100"
+# relay.toml
+metrics-listeners = ["127.0.0.1:9100"]
 
-[client]
-metrics-bind-address = "127.0.0.1:9101"
+# config.toml
+metrics-listeners = ["127.0.0.1:9101"]
 ```
 
 Runewarp makes no outbound calls for metrics. Any collector that scrapes Prometheus or OpenMetrics text works.
@@ -18,7 +18,7 @@ Runewarp makes no outbound calls for metrics. Any collector that scrapes Prometh
 - At most 4 scrape connections are open at once. Further connections close immediately.
 - Each connection serves one request and closes. A connection still open after 5 seconds is closed.
 - The listener has no authentication or TLS. Bind it to loopback or a private network.
-- A bind failure never stops the runtime. It logs `ERROR <role> metrics listener disabled: config-key=<key> bind-address=<address>: bind failed: <error>` and the runtime keeps serving without metrics. A successful bind logs `INFO <role> metrics listener enabled: bind-address=<address>`.
+- A bind failure never stops the runtime. It logs `ERROR <role> metrics listener disabled: config-key=metrics-listeners bind-address=<address>: bind failed: <error>` and disables only that listener, leaving any other configured metrics listeners and the runtime running. A successful bind logs `INFO <role> metrics listener enabled: bind-address=<address>`.
 - The Server keeps the listener open through graceful shutdown and Managed drain. A Managed Server runtime keeps it open after a drain completes, while it keeps reporting, and closes it when the runtime returns.
 
 ## Guarantees
@@ -40,7 +40,7 @@ Runewarp makes no outbound calls for metrics. Any collector that scrapes Prometh
 
 | Metric | Type | Unit | Labels | Boundary |
 | --- | --- | --- | --- | --- |
-| `runewarp_server_ready` | gauge | | | `1` while the Server admits new ingress, the same state the readiness probe reports. It does not need `server.readiness-bind-address`. `0` before the first Managed apply, during certificate maintenance, and from the start of shutdown or drain. |
+| `runewarp_server_ready` | gauge | | | `1` while the Server admits new ingress, the same state the readiness probe reports. It does not need `readiness-listeners`. `0` before the first Managed apply, during certificate maintenance, and from the start of shutdown or drain. |
 | `runewarp_server_draining` | gauge | | | `1` from the start of orderly shutdown or a Managed drain. It never returns to `0`. |
 | `runewarp_server_tunnel_connections` | gauge | | | Accepted Tunnel connections that have not closed. Counted from Tunnel pool registration until the close is observed. |
 | `runewarp_server_tunnels_connected` | gauge | | | Tunnels with at least one connection in their pool. |
@@ -72,7 +72,7 @@ Per-source, per-Tunnel and per-Client-identity limits have no in-use series. The
 | `runewarp_client_tunnel_connections` | gauge | | Tunnel connections that completed establishment and have not ended, including candidate connections. |
 | `runewarp_client_tunnel_connection_attempts_total` | counter | `outcome` | Every primary and candidate attempt. `connected`, `resolution_failed`, `unauthorized` (the Server refused the Client identity), `wrong_generation` (a candidate reached the wrong Server runtime), `failed` (any other failure). |
 | `runewarp_client_visitor_credit_available` | gauge | | Idle permit-backed Visitor credit currently offered to Servers, summed over every connection. |
-| `runewarp_client_stream_handlers_active` | gauge | | Visitor streams holding a stream-handler permit, from stream acceptance until both stream halves drop. Idle credit plus active handlers never exceeds `client.max-visitor-streams`. |
+| `runewarp_client_stream_handlers_active` | gauge | | Visitor streams holding a stream-handler permit, from stream acceptance until both stream halves drop. Idle credit plus active handlers never exceeds `max-visitor-streams`. |
 | `runewarp_client_visitors_handled_total` | counter | | Visitor streams a Server opened that reached this Client instance, including ones rejected. |
 | `runewarp_client_visitors_rejected_total` | counter | `reason` | Visitor streams dropped before reaching a Local backend. `no_service`: no Service matches the Public hostname. `intake_timeout`: the Runewarp framing and ClientHello did not arrive within the intake deadline. `parse_failed`: the framing or ClientHello was malformed. `tls_termination_failed`: a Terminate-mode Service had no TLS config for the hostname, or its TLS handshake failed or timed out. `saturated`: every stream-handler permit was in use, so the stream was reset. |
 | `runewarp_client_visitors_active` | gauge | | Visitor streams inside a stream handler, from acceptance until the handler returns. |

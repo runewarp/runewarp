@@ -5,19 +5,19 @@ use super::preparation::endpoint::{
     PreparedEndpointConfig, prepare_endpoint_config_from_cli, prepare_selected_endpoint_config,
 };
 pub use super::{
-    ConfigFileError, EndpointConfig, EndpointTlsMode, ServiceCertConfig, ServiceConfig,
-    load_endpoint_config, resolve_endpoint_identity_key_path,
-    resolve_endpoint_identity_key_path_from_config, resolve_service_cert_material_dir,
-    resolve_service_cert_material_dir_from_config, resolve_terminating_hostnames_from_config,
+    ConfigFileError, EndpointAcmeConfig, EndpointConfig, EndpointTlsMode, ServiceCertificateFiles,
+    ServiceConfig, load_endpoint_config, resolve_endpoint_identity_key_path,
+    resolve_endpoint_identity_key_path_from_config,
 };
-use crate::XdgPathError;
-use crate::{default_endpoint_identity_key_path, default_service_cert_material_dir};
+use crate::{XdgPathError, default_endpoint_identity_key_path};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointRuntimeArgs {
     pub relay_addresses: Vec<String>,
     pub backend_address: Option<String>,
     pub control_address: Option<String>,
+    /// Overrides root `ca-file` in `config.toml`; resolved relative to CWD.
+    pub ca_file: Option<PathBuf>,
     /// Overrides the top-level `log-format` config key.
     pub log_format: Option<crate::LogFormat>,
 }
@@ -25,14 +25,12 @@ pub struct EndpointRuntimeArgs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointConfigResolutionDefaults {
     pub identity_key: PathBuf,
-    pub service_cert_directory: PathBuf,
 }
 
 impl EndpointConfigResolutionDefaults {
     pub fn from_xdg() -> Result<Self, XdgPathError> {
         Ok(Self {
             identity_key: default_endpoint_identity_key_path()?,
-            service_cert_directory: default_service_cert_material_dir()?,
         })
     }
 }
@@ -88,7 +86,7 @@ impl fmt::Display for EndpointConfigResolutionError {
                 path: Some(path),
                 messages,
             } => {
-                write!(formatter, "invalid client config in {}:", path.display())?;
+                write!(formatter, "invalid endpoint config in {}:", path.display())?;
                 for message in messages {
                     write!(formatter, "\n- {message}")?;
                 }
@@ -98,7 +96,7 @@ impl fmt::Display for EndpointConfigResolutionError {
                 path: None,
                 messages,
             } => {
-                formatter.write_str("invalid client config:")?;
+                formatter.write_str("invalid endpoint config:")?;
                 for message in messages {
                     write!(formatter, "\n- {message}")?;
                 }
@@ -138,13 +136,8 @@ pub fn resolve_selected_endpoint_config(
     defaults: &EndpointConfigResolutionDefaults,
 ) -> Result<EndpointConfig, EndpointConfigResolutionError> {
     let default_identity_key = || Ok(defaults.identity_key.clone());
-    let default_service_cert_directory = || Ok(defaults.service_cert_directory.clone());
-    let prepared = prepare_selected_endpoint_config(
-        selected_config,
-        runtime,
-        &default_identity_key,
-        &default_service_cert_directory,
-    )?;
+    let prepared =
+        prepare_selected_endpoint_config(selected_config, runtime, &default_identity_key)?;
     validate_resolved_endpoint_config(prepared)
 }
 

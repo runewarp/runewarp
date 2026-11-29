@@ -6,15 +6,15 @@ This document describes Runewarp's wire behavior and runtime invariants.
 
 | Listener | Traffic | Behavior |
 | --- | --- | --- |
-| `server.public-bind-address` / `server.public-bind-addresses` (default `0.0.0.0:443/tcp`) | Visitor TLS | Read ClientHello, extract SNI, and route raw bytes without terminating customer TLS |
-| `server.public-bind-address` / `server.public-bind-addresses` (same TCP listeners) | ACME for the **Server hostname** | Terminate only when SNI matches `server.hostname` and ALPN is `acme-tls/1` |
-| `server.tunnel-bind-address` / `server.tunnel-bind-addresses` (default `0.0.0.0:443/udp`) | Client **Tunnel connections** | HTTP/3 over QUIC/TLS with ALPN `h3` |
+| `visitor-listeners` (default `["0.0.0.0:443"]`/tcp) | Visitor TLS | Read ClientHello, extract SNI, and route raw bytes without terminating customer TLS |
+| `visitor-listeners` (same TCP listeners) | Relay ACME for `hostname` | Terminate only when SNI matches `hostname` and ALPN is `acme-tls/1` |
+| `tunnel-listeners` (default `["0.0.0.0:443"]`/udp) | Endpoint **Tunnel connections** | HTTP/3 over QUIC/TLS with ALPN `h3` |
 
-Each transport has mutually exclusive singular and plural bind keys. `server.public-bind-address` and `server.tunnel-bind-address` accept only one literal socket address string; `server.public-bind-addresses` and `server.tunnel-bind-addresses` accept only arrays of 1 to 8 distinct addresses. Supplying both members of a pair is an error even when either value is empty or invalid. Public and Tunnel forms can be mixed independently; omitting both members of a pair uses `0.0.0.0:443`. Each address owns a listener; every listener shares the same Server authorization, Tunnel pools, runtime generation and admission limits. Startup binds all addresses before accepting work; any bind failure releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
+`visitor-listeners` and `tunnel-listeners` are array-only keys accepting 1 to 8 distinct literal socket addresses (empty arrays are rejected; omitting either defaults to `["0.0.0.0:443"]`). Optional `readiness-listeners` and `metrics-listeners` follow the same 1 to 8 address array rule. Each address owns a listener; every listener shares the same Relay authorization, Tunnel pools, runtime generation, and admission limits. Startup binds all mandatory addresses (Visitor, Tunnel, readiness) before accepting work; any bind failure releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
 
 ## Public TLS routing
 
-For each inbound TCP connection on any configured `server.public-bind-address` or `server.public-bind-addresses` listener:
+For each inbound TCP connection on any configured `visitor-listeners` listener:
 
 1. Acquire one pre-routing admission slot before starting per-Visitor work.
 2. In direct mode, derive the canonical Visitor tuple from the socket. In strict PROXY v2 mode, verify the accepted peer against configured CIDRs and consume a bounded valid header.
@@ -23,9 +23,9 @@ For each inbound TCP connection on any configured `server.public-bind-address` o
 5. If the deadline or byte cap is hit before SNI is extracted, drop the connection.
 6. If the bytes are not valid TLS, drop the connection.
 7. If TLS is valid but SNI is missing, drop the connection.
-8. If SNI equals `server.hostname` and ALPN is `acme-tls/1`, handle the ACME challenge.
-9. If SNI equals `server.hostname` and ALPN is anything else, drop the connection.
-10. Otherwise, select a **Tunnel** by exact normalized **Public hostname** from the current **Authorization snapshot**. Static config supplies `server.tunnels[].public-hostnames`; Managed mode receives authorization from Control.
+8. If SNI equals `hostname` (Relay hostname) and ALPN is `acme-tls/1`, handle the ACME challenge.
+9. If SNI equals `hostname` and ALPN is anything else, drop the connection.
+10. Otherwise, select a **Tunnel** by exact normalized **Public hostname** from the current **Authorization snapshot**. Static config supplies `tunnel[].hostnames`; Managed mode receives authorization from Control.
 11. If no Tunnel owns that hostname, send a best-effort fatal TLS `unrecognized_name(112)` alert, shut down the TCP write half, then close the connection. See [Unauthorized Public hostname alert](#unauthorized-public-hostname-alert).
 12. If the selected Tunnel has no active **Tunnel connection**, drop the connection.
 13. Acquire one pending stream-open permit, then wait up to **5 seconds** for permit-backed QUIC credit to open a WebTransport Visitor stream on the selected Tunnel connection. On success, acquire one active routed-stream permit, release the pending permit, write a regenerated PROXY v2 header containing the canonical Visitor TCP tuple, then forward the buffered ClientHello as raw WebTransport stream bytes and continue streaming in both directions. A failed or expired stream open drops the Visitor without retrying another pool member. Successfully established proxies have no additional lifetime or idle deadline.
@@ -95,13 +95,13 @@ Admission saturation warnings include the active-work count and limit and are li
 
 ## Tunnel connection handshake
 
-Each **Client instance** establishes one long-lived QUIC connection per effective **Server address** over UDP. During a replacement, a [candidate](#candidate-tunnel-connections) can add a second connection to the same address. Effective **Server addresses** come from `client.server-address`, `client.server-addresses`, repeated runtime `--server-address` flags, or a Control-published Managed assignment. Static configuration requires 1 to 256 distinct normalized addresses after CLI overrides; Managed assignments allow 0 to 256. Both modes use the same production ceiling to bound assigned-address fanout. Config validation prepares Client admission (static vs managed) once from Control address presence; Client startup wires one Address controller from that outcome. The controller owns the complete assigned Server-address lifecycle (one worker per normalized address, maintenance intent, production Retiring / reconnect-vs-exit policy, Client assignment convergence, apply acknowledgment, and shutdown) so static fanout and Managed-session assignment changes cannot start duplicate dial loops for the same target. Every worker uses the same production Tunnel-connection-attempt implementation, which owns resolution, per-attempt material reload, QUIC and HTTP/3 establishment, the event-stream gate and WebTransport session, typed failure/connection-end classification, and reporting context:
+Each **Endpoint instance** establishes one long-lived QUIC connection per effective **Relay address** over UDP. During a replacement, a [candidate](#candidate-tunnel-connections) can add a second connection to the same address. Effective **Relay addresses** come from `relays` in `config.toml`, repeated runtime `serve --relay` flags, or a Control-published Managed assignment. Static configuration requires 1 to 256 distinct normalized addresses after CLI overrides; Managed assignments allow 0 to 256. Both modes use the same production ceiling to bound assigned-address fanout. Config validation prepares Endpoint admission (static vs managed) once from Control address presence; Endpoint startup wires one Address controller from that outcome. The controller owns the complete assigned Relay-address lifecycle (one worker per normalized address, maintenance intent, production Retiring / reconnect-vs-exit policy, assignment convergence, apply acknowledgment, and shutdown) so static fanout and Managed-session assignment changes cannot start duplicate dial loops for the same target. Every worker uses the same production Tunnel-connection-attempt implementation, which owns resolution, per-attempt material reload, QUIC and HTTP/3 establishment, the event-stream gate and WebTransport session, typed failure/connection-end classification, and reporting context:
 
-1. Resolve the hostname portion of one effective **Server address**.
-2. Dial the UDP port from that **Server address**, defaulting to `443` when the port is omitted.
+1. Resolve the hostname portion of one effective **Relay address**.
+2. Dial the UDP port from that **Relay address**, defaulting to `443` when the port is omitted.
 3. Negotiate QUIC with ALPN `h3`.
-4. Validate the Server certificate for that **Server address**'s **Server hostname**, using either system trust or `client.server-trust = "ca-file"` with an exclusive CA bundle.
-5. Present a certificate built in memory from the Client identity key. The Server accepts only an ECDSA P-256 public key with an uncompressed point and the `ecdsa_secp256r1_sha256` signature scheme, and authenticates one of the Tunnel's pinned `client-identity` values from that public key.
+4. Validate the Relay certificate for that **Relay address**'s **Relay hostname**, using either system trust (default) or root `ca-file` / `--ca-file` with an exclusive PEM trust bundle.
+5. Present a certificate built in memory from the Endpoint `identity-key`. The Relay accepts only an ECDSA P-256 public key with an uncompressed point and the `ecdsa_secp256r1_sha256` signature scheme, and authenticates one of the Tunnel's pinned `authorized-identities` values from that public key.
 6. Start HTTP/3 with Extended CONNECT, WebTransport draft07 and H3 Datagrams enabled in both peers' SETTINGS. The Client opens a bodyless `GET /v1/tunnel/events` and waits for the first valid snapshot. No Runewarp-specific SETTINGS marker is sent or required.
 7. After that gate, establish exactly one WebTransport session with Extended CONNECT to `https://<Server hostname>/v1/tunnel/session`. Only then reserve permits and offer Visitor credit and return a successful connection attempt. A failed gate, negotiation or CONNECT is an ordinary attempt failure under the same retry policy. Static Client readiness and Managed Client assignment convergence count only connections with an established WebTransport session.
 
@@ -218,26 +218,26 @@ When a WebTransport Visitor stream arrives:
 1. Deliver its Tunnel stream to the Client handler. The stream already holds one Client-instance budget permit, retained until both stream halves drop.
 2. Validate and consume the mandatory internal PROXY v2 header, then buffer the forwarded ClientHello. Header and ClientHello intake share a **5-second** completion deadline and have separate **16 KB** caps.
 3. Extract the canonical Visitor TCP tuple from the header and the normalized SNI hostname from the ClientHello.
-4. If there is exactly one configured **Service** and it omits `public-hostnames`, select that **Catch-all Service**.
-5. Otherwise, match the hostname to `client.services[*].public-hostnames`.
+4. If there is exactly one configured **Service** and it omits `hostnames`, select that **Catch-all Service**.
+5. Otherwise, match the hostname to `serve[].hostnames`.
 6. If no Service matches, reject the stream immediately.
 7. If the matched Service has `tls-mode = "passthrough"` (default):
-   a. Open a TCP connection to the selected `backend-address` with a **5-second** connect deadline.
+   a. Open a TCP connection to the selected `serve[].backend` with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
 8. If the matched Service has `tls-mode = "terminate"`:
-   a. Complete the TLS handshake with the Visitor within **5 seconds** using the per-hostname certificate — from `client.public-cert-dir` (manual path) or from `[client.acme]` (ACME path). If `[client.acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
-   b. Open a TCP connection to the selected `backend-address` with a **5-second** connect deadline.
+   a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). If `[acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
+   b. Open a TCP connection to the selected `serve[].backend` with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
 
-The Client-instance semaphore bounds idle Visitor credits and handler work together across every Tunnel connection. Rejecting an assigned stream drops it and resets its unfinished write direction. Successfully established proxies have no additional lifetime or idle deadline.
+The Endpoint-instance semaphore bounds idle Visitor credits and handler work together across every Tunnel connection. Rejecting an assigned stream drops it and resets its unfinished write direction. Successfully established proxies have no additional lifetime or idle deadline.
 
 Notes:
 
 - the ClientHello may span multiple reads on both TCP and Tunnel streams
 - the parser must accumulate bytes until the TLS record is complete before attempting to extract SNI
-- `backend-address` must point at a TLS-terminating backend when `tls-mode = "passthrough"`; it receives plaintext when `tls-mode = "terminate"`
-- when `[client.acme]` is configured, `acme-tls/1` challenge connections for **Public hostnames** arrive through the Server's normal Visitor routing path and are handled by the Client's ACME resolver alongside regular TLS connections for those hostnames
-- Client ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
+- `serve[].backend` must point at a TLS-terminating backend when `tls-mode = "passthrough"`; it receives plaintext when `tls-mode = "terminate"`
+- when `[acme]` is configured in `config.toml`, `acme-tls/1` challenge connections for **Public hostnames** arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
+- Endpoint ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
 
 ## Stream lifecycle
 
@@ -261,17 +261,17 @@ When a QUIC connection drops, all streams on that connection are lost. They are 
 
 For orderly local shutdown that the runtime controls:
 
-- when `server.readiness-bind-address` is configured, **Server readiness** is a probe-only TCP listener whose accept success means the Server is eligible for new ingress admission
-- the **Server** drops **Server readiness** immediately when orderly shutdown begins
-- the **Server** stops accepting new Visitor TCP traffic, new **Tunnel connections**, and new streams on already-open **Tunnel connections** before it closes active **Tunnel connections**
-- **Graceful shutdown** concurrently sends GOAWAY on every Tunnel connection using stock `shutdown(1)`, seals new Visitor opens, ends the event stream, and lets already-placed Visitors finish within one `server.graceful-shutdown-duration` window
-- GOAWAY carries the fork's first unprocessed Client request-stream ID; Runewarp evicts pending classifiers, allows already-returned request resolvers to finish under their original deadlines, and rejects later requests, including the boundary ID, with `H3_REQUEST_REJECTED`. The Client opens no new requests afterward
-- after Server-local work completes, the Server sends the WebTransport DRAIN capsule and waits for the Client to release its Visitors and send CLOSE, then closes with `H3_NO_ERROR` (`0x100`); idle Visitor credit does not prolong drain
-- when that graceful deadline expires, the **Server** force-closes remaining active **Tunnel connections**
-- a **Managed drain** runs the same graceful steps when Control requests it with `drain: true`, then keeps the process running and reporting. To a Client, a drained Server looks exactly like one in graceful shutdown: GOAWAY, DRAIN, then close. Nothing Tunnel-specific is added to the wire (see [`managed.md`](managed.md#managed-drain))
+- when `readiness-listeners` is configured in `relay.toml`, Relay readiness is a set of probe-only TCP listeners sharing one readiness state whose accept success means the Relay is eligible for new ingress admission
+- the Relay drops readiness immediately when orderly shutdown begins
+- the Relay stops accepting new Visitor TCP traffic, new **Tunnel connections**, and new streams on already-open **Tunnel connections** before it closes active **Tunnel connections**
+- **Graceful shutdown** concurrently sends GOAWAY on every Tunnel connection using stock `shutdown(1)`, seals new Visitor opens, ends the event stream, and lets already-placed Visitors finish within one `graceful-shutdown-duration` window
+- GOAWAY carries the fork's first unprocessed Client request-stream ID; Runewarp evicts pending classifiers, allows already-returned request resolvers to finish under their original deadlines, and rejects later requests, including the boundary ID, with `H3_REQUEST_REJECTED`. The Endpoint opens no new requests afterward
+- after Relay-local work completes, the Relay sends the WebTransport DRAIN capsule and waits for the Endpoint to release its Visitors and send CLOSE, then closes with `H3_NO_ERROR` (`0x100`); idle Visitor credit does not prolong drain
+- when that graceful deadline expires, the Relay force-closes remaining active **Tunnel connections**
+- a **Managed drain** runs the same graceful steps when Control requests it with `drain: true`, then keeps the process running and reporting. To an Endpoint, a drained Relay looks exactly like one in graceful shutdown: GOAWAY, DRAIN, then close. Nothing Tunnel-specific is added to the wire (see [`managed.md`](managed.md#managed-drain))
 - **Fast shutdown** and graceful-to-fast escalation close immediately with `H3_NO_ERROR`
-- the **Client instance** stops new dial and retry work before it withdraws or closes active **Tunnel connections**
-- **Graceful Client shutdown** stops offering Visitor credit and withdraws every live Tunnel connection concurrently under one Client-instance-wide `client.graceful-shutdown-duration` deadline, which defaults to `60s` and starts with shutdown; see [placement withdrawal](#placement-withdrawal). Each connection closes after its confirmation; the rest close at the deadline as unconfirmed. `0s` makes graceful Client shutdown behave as fast
+- the Endpoint instance stops new dial and retry work before it withdraws or closes active **Tunnel connections**
+- **Graceful Endpoint shutdown** stops offering Visitor credit and withdraws every live Tunnel connection concurrently under one Endpoint-instance-wide `graceful-shutdown-duration` deadline (from `config.toml`), which defaults to `60s` and starts with shutdown; see [placement withdrawal](#placement-withdrawal). Each connection closes after its confirmation; the rest close at the deadline as unconfirmed. `0s` makes graceful Endpoint shutdown behave as fast
 - **Fast Client shutdown** skips withdrawal and closes every connection at once. Graceful-to-fast escalation cancels outstanding withdrawals, keeps confirmations already received and reports the rest unconfirmed. `SIGTERM` and the first `Ctrl-C` start graceful Client shutdown; `SIGQUIT` on Unix starts fast shutdown, and after a first `Ctrl-C`, a second `Ctrl-C` or `SIGQUIT` escalates to fast
 - both orderly shutdown modes still send the normal QUIC connection close and then wait the short fixed runtime-owned **QUIC close flush duration** before exit
 

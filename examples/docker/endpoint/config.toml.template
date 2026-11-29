@@ -1,0 +1,5 @@
+relays = ["tunnel.example.test"]
+ca-file = "/runewarp/data/runewarp/endpoint/relay.crt"
+
+[[serve]]
+backend = "caddy:443"

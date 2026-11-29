@@ -39,14 +39,14 @@ This keeps config discovery and defaulting predictable without mixing them into 
 
 After Config preparation, the binary is only a process adapter: it translates CLI input and operating-system signals, then crosses one `EndpointRuntime` or `RelayRuntime` library seam. The separate role runtimes own startup side effects, static-versus-Managed construction, optional ACME work, child-runtime completion, orderly shutdown, and teardown. Client and Server deliberately do not share a generic runtime framework because their drain and Managed-session lifetimes differ. The crate-root `EndpointRuntime` and `RelayRuntime` exports are the supported process-integration surface. CLI-only lifecycle mechanics stay private. The remaining crate-root startup, transport, and controller exports are intentional lower-level library and integration-test surfaces; Server certificate ownership is integrated through the role runtime and its certificate controller.
 
-For each transport, the Server accepts one literal socket address string through `server.public-bind-address` or `server.tunnel-bind-address`, or an array of 1 to 8 distinct addresses through the corresponding `-bind-addresses` key. Each singular/plural pair is mutually exclusive; public and Tunnel choices are independent, and an omitted pair defaults to `0.0.0.0:443`. All listeners feed one accept loop with shared Visitor intake, handshake admission, Tunnel pools, authorization, runtime generation and shutdown. Listener count does not multiply admission capacity. Startup reserves all listener sockets before starting QUIC drivers or accepting work, and any bind failure releases the earlier reservations.
+For each transport, the Relay accepts an array of 1 to 8 distinct literal socket addresses through `visitor-listeners` and `tunnel-listeners` (each defaulting to `["0.0.0.0:443"]`), plus optional `readiness-listeners` and `metrics-listeners` arrays. All listeners feed one accept loop with shared Visitor intake, handshake admission, Tunnel pools, authorization, runtime generation and shutdown. Listener count does not multiply admission capacity. Startup reserves all mandatory listener sockets (Visitor, Tunnel, and readiness) before starting QUIC drivers or accepting work, and any bind failure releases the earlier reservations.
 
 ## Hostname domain values
 
 Runewarp turns hostname input into opaque canonical domain values at the first validation seam:
 
-- `server.hostname`, the host portion of `client.server-address`, and the host portion of each `client.server-addresses[]` entry become **Server hostname** values
-- `server.tunnels[].public-hostnames`, `client.services[].public-hostnames`, and parsed ClientHello SNI become **Public hostname** values
+- `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relay`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
+- `tunnel[].hostnames`, `serve[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
 - lowercase normalization and trailing-dot stripping happen before duplicate detection and route lookup
 
 After a hostname crosses that seam, routing and service-selection code carries the typed value instead of raw strings. That keeps normalization, equality, and hashing rules in one place while preserving the domain distinction between the public routed hostname and the Runewarp edge hostname.
@@ -83,50 +83,50 @@ In passthrough mode, the forwarded byte stream stays encrypted until the local b
 
 Runewarp keeps public routing authority on the server:
 
-- every static Server `[[server.tunnels]]` entry lists explicit **Public hostnames**; Managed mode receives the same authorization from Control
-- the Server routes only those hostnames into a **Tunnel**
-- the Client does not register hostnames with the Server
-- hostname overlap is rejected within Server **Tunnels** and within Client **Services**
+- every static Relay `[[tunnel]]` entry lists explicit `hostnames`; Managed mode receives the same authorization from Control
+- the Relay routes only those hostnames into a **Tunnel**
+- the Endpoint does not register hostnames with the Relay
+- hostname overlap is rejected within Relay **Tunnels** and within Endpoint **Services**
 
-That keeps public hostname ownership explicit even when the client uses a different local routing shape.
+That keeps public hostname ownership explicit even when the Endpoint uses a different local routing shape.
 
 ## Supported routing shapes
 
-| Shape | Server side | Client side | Use when |
+| Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Explicit **Public hostnames** on each **Tunnel** | Explicit **Public hostnames** on each **Service** | The Client needs per-host local routing decisions |
-| **Client with a Catch-all Service** | Explicit **Public hostnames** on each **Tunnel** | One sole **Service** with no `public-hostnames` | One backend should receive every hostname the Server already authorized for that Tunnel |
+| **Hostname mirroring** | Explicit `hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[serve]]` | The Endpoint needs per-host local routing decisions |
+| **Catch-all Service** | Explicit `hostnames` on each `[[tunnel]]` | One sole `[[serve]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
 
-Both shapes still use **Server-authoritative routing** for public ingress.
+Both shapes still use Relay-authoritative routing for public ingress.
 
 ## Data path
 
 ### Passthrough (default)
 
-1. A **Visitor** connects to the **Server** on any configured public TCP listener in `server.public-bind-address` or `server.public-bind-addresses`, which defaults to the single address `0.0.0.0:443`.
-2. One Server Visitor-intake module owns global admission, trusted direct-or-strict-PROXY tuple resolution, canonical-source admission, the shared intake deadline, ClientHello parsing, routing, permit release, the unauthorized-hostname alert, shutdown cancellation, and rejection/recovery reporting.
-3. The Server buffers enough of the ClientHello to extract SNI.
-4. The Server rejects non-TLS traffic, missing-SNI traffic, and non-ACME application traffic addressed to the **Server hostname**.
-5. The Server selects a **Tunnel** by exact **Public hostname**. If no Tunnel owns it, the Server sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection.
-6. If that Tunnel has no active **Tunnel connection**, the Server drops the connection.
+1. A **Visitor** connects to the **Relay** on any configured TCP listener in `visitor-listeners` (defaults to `["0.0.0.0:443"]`).
+2. One Relay Visitor-intake module owns global admission, trusted direct-or-strict-PROXY tuple resolution, canonical-source admission, the shared intake deadline, ClientHello parsing, routing, permit release, the unauthorized-hostname alert, shutdown cancellation, and rejection/recovery reporting.
+3. The Relay buffers enough of the ClientHello to extract SNI.
+4. The Relay rejects non-TLS traffic, missing-SNI traffic, and non-ACME application traffic addressed to the **Relay hostname**.
+5. The Relay selects a **Tunnel** by exact **Public hostname**. If no Tunnel owns it, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection.
+6. If that Tunnel has no active **Tunnel connection**, the Relay drops the connection.
 7. Otherwise, one Tunnel-framing module writes the canonical Visitor tuple followed by the original encrypted bytes over the selected Tunnel connection.
-8. The receiving **Client instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.
-9. If no Client Service matches, the Client rejects the stream.
+8. The receiving **Endpoint instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.
+9. If no Endpoint Service matches, the Endpoint rejects the stream.
 10. The Local backend terminates TLS and serves the application.
 
 ### Terminate (opt-in per Service)
 
 Steps 1–9 are the same. In step 8, when the matched Service has `tls-mode = "terminate"`:
 
-8a. The Client completes the TLS handshake with the Visitor using the per-hostname leaf certificate — from `client.public-cert-dir` (manual path) or from `[client.acme]` (ACME path). In Client ACME mode the **Client instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime, shared across independent Server-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
-8b. The Client connects to the Local backend in plaintext TCP.
-8c. The Client proxies decrypted data between the TLS stream and the plaintext backend connection.
+8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[serve]]` block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). In Endpoint ACME mode the **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
+8b. The Endpoint connects to the Local backend in plaintext TCP.
+8c. The Endpoint proxies decrypted data between the TLS stream and the plaintext backend connection.
 
 The Local backend receives unencrypted bytes directly and does not need to terminate TLS.
 
 The Tunnel-framing module owns the internal PROXY v2 envelope carried in each WebTransport Visitor stream on both ends. **Backend PROXY v2 emission** remains a distinct per-Service seam and only reuses the PROXY v2 codec internally.
 
-Every Tunnel connection uses ordinary HTTP/3 with ALPN `h3`, required pinned-identity mTLS, and no application 0-RTT. The Client waits for a valid `GET /v1/tunnel/events` snapshot, establishes one WebTransport draft07 session on `/v1/tunnel/session`, then reserves up to 256 idle Visitor credits backed by permits. The Server opens one WebTransport bidirectional stream per Visitor without a per-Visitor acceptance exchange. Idle credits and active streams share a Client-instance budget, configured by `client.max-visitor-streams` with a 16,384 default across all connections; one connection can carry up to that budget. A quiet connection can retain 256 permits. GOAWAY preserves those reservations for committed streams still in transit. On WebTransport DRAIN, the Client cancels pending acquisition, stops refill and releases idle permits before connection close, while active and application-queued Visitors retain their leases. Runewarp sends no datagrams. The event stream carries the Server runtime generation and an optional replacement hint, with no configuration. Every Tunnel connection on one Server runtime follows one shared snapshot source; Managed mode publishes hints from the Server input. Static and Managed modes, manual certificates, and ACME use this same transport.
+Every Tunnel connection uses ordinary HTTP/3 with ALPN `h3`, required pinned-identity mTLS, and no application 0-RTT. The Endpoint waits for a valid `GET /v1/tunnel/events` snapshot, establishes one WebTransport draft07 session on `/v1/tunnel/session`, then reserves up to 256 idle Visitor credits backed by permits. The Relay opens one WebTransport bidirectional stream per Visitor without a per-Visitor acceptance exchange. Idle credits and active streams share an Endpoint-instance budget, configured by `max-visitor-streams` with a 16,384 default across all connections; one connection can carry up to that budget. A quiet connection can retain 256 permits. GOAWAY preserves those reservations for committed streams still in transit. On WebTransport DRAIN, the Endpoint cancels pending acquisition, stops refill and releases idle permits before connection close, while active and application-queued Visitors retain their leases. Runewarp sends no datagrams. The event stream carries the Relay runtime generation and an optional replacement hint, with no configuration. Every Tunnel connection on one Relay runtime follows one shared snapshot source; Managed mode publishes hints from the Relay input. Static and Managed modes, file-based certificates, and ACME use this same transport.
 
 The HTTP/3 module uses `h3`, `h3-quinn`, `h3-webtransport` and its transitive `h3-datagram` dependency from the layered [`runewarp/h3` fork](https://github.com/runewarp/h3), all pinned to integration commit `df27106fb243baaf867d11441d11cf671ec9da7e` under [#253](https://github.com/runewarp/runewarp/issues/253). No h3 source is vendored. Runewarp directly depends on `h3-webtransport` for WebTransport session and driver ownership; it uses no datagram API. The session carries Visitor bytes as raw bidirectional streams. Both peers advertise a 16 KiB decoded-header limit and use a 64 MiB connection receive window with a 1,250,000-byte stream receive window. The Server driver resolves request headers concurrently before spawning handlers, rejecting oversized headers without closing the connection. These transport and decoded-header bounds do not cap h3's encoded-frame accumulation; see [security](security.md#tunnel-http3-boundary).
 
@@ -150,15 +150,15 @@ Client fork intake, pending-prefix and per-session delivery queues each admit 25
 
 | Trust boundary | Design |
 | --- | --- |
-| **Server hostname** | Identifies the public Runewarp edge, not the operator application |
-| **Server certificate** | Protects the tunnel endpoint and is validated by the Client |
-| **Server CA** | Optional private trust anchor for the manual Server-certificate path |
-| **Client identity** | Pinned public-key identity used to authenticate the Client to the Server; each Tunnel may authorize one or more of them |
-| **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `server.tunnels[].public-hostnames` at startup, or Control-published Server snapshots in **Managed mode** |
-| **Authorization snapshot** | Immutable Server-owned set of Public-hostname routing and trusted Client identities; Public-hostname routing and QUIC Client-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
-| **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from **Server readiness**, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
-| **Public hostname CA** (manual) | Private trust anchor in `client.public-cert-dir` shared with Visitors when `tls-mode = "terminate"` is in use |
-| **Public hostname certificates via Client ACME** | Automatically provisioned by Let's Encrypt via `[client.acme]` for **Public hostnames** of terminating Services; `acme-tls/1` challenge traffic for those hostnames is routed through the Server to the Client like ordinary Visitor TLS |
+| **Relay hostname** | Identifies the public Runewarp Relay, not the operator application |
+| **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`) |
+| **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `serve`; Control on `relay`); every cert in the bundle acts as a trust anchor |
+| **Endpoint identity** | Pinned public-key identity (`identity-key`) used to authenticate the Endpoint to the Relay and Control; each Tunnel may authorize one or more of them |
+| **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames` at startup, or Control-published snapshots in **Managed mode** |
+| **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
+| **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
+| **Service certificate** (file-based) | Operator-supplied `serve[].cert-file` and `serve[].key-file` on a Terminate-mode `[[serve]]` block |
+| **Service certificate via Endpoint ACME** | Automatically provisioned by Let's Encrypt via `[acme]` in `config.toml` for **Public hostnames** of terminating Services; `acme-tls/1` challenge traffic for those hostnames is routed through the Relay to the Endpoint like ordinary Visitor TLS |
 
 The Client validates the Server certificate through typed system trust or an exclusive CA bundle. Exclusive-CA attempts do not load or combine system roots. The Server authenticates a pinned **Client identity** from the Client's ECDSA P-256 public key alone. The Client builds its certificate in memory from its one key file on each attempt, and the Server ignores every certificate field except the public key ([ADR 0009](adr/0009-identity-is-a-pinned-public-key.md)).
 

@@ -105,19 +105,25 @@ fn install_logger(role: crate::TraceRole) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
-    crate::initialize_manual_relay_certificate(&directory.join("cert"), "localhost")?;
+    let hostname =
+        crate::RelayHostname::try_from("localhost").map_err(|error| error.to_string())?;
+    crate::generate_self_signed_relay_certificate(
+        &directory.join("cert").join(crate::RELAY_CERT_FILENAME),
+        &directory.join("cert").join(crate::RELAY_KEY_FILENAME),
+        &hostname,
+    )?;
     let key = crate::IdentityKey::generate()?;
     std::fs::write(directory.join(crate::IDENTITY_KEY_FILENAME), key.to_pem())?;
-    // Concurrent-scrape runs bind each Server's metrics listener on an ephemeral port.
+    // Concurrent-scrape runs bind each Relay's metrics listener on an ephemeral port.
     let metrics = if std::env::var("RUNEWARP_BENCH_METRICS").is_ok_and(|value| value == "1") {
-        "metrics-bind-address = \"127.0.0.1:0\"\n"
+        "metrics-listeners = [\"127.0.0.1:0\"]\n"
     } else {
         ""
     };
     std::fs::write(
-        directory.join("server.toml"),
+        directory.join("relay.toml"),
         format!(
-            "[server]\nhostname = \"localhost\"\ncert-dir = \"cert\"\n{metrics}[[server.tunnels]]\npublic-hostnames = [\"app.example.test\"]\nclient-identity = \"{}\"\n",
+            "hostname = \"localhost\"\ncert-file = \"cert/relay.crt\"\nkey-file = \"cert/relay.key\"\n{metrics}\n[[tunnel]]\nhostnames = [\"app.example.test\"]\nauthorized-identities = [\"{}\"]\n",
             key.endpoint_identity()
         ),
     )?;
@@ -148,7 +154,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                 let generation = crate::RelayRuntimeGeneration::generate();
                 install_logger(crate::TraceRole::Relay(generation))?;
                 let id = std::env::var("RUNEWARP_BENCH_ID")?;
-                let config = crate::load_relay_config(&directory.join("server.toml"))?;
+                let config = crate::load_relay_config(&directory.join("relay.toml"))?;
                 let relay =
                     crate::RelayRuntime::prepare(&config, address(0), tunnel_bind, generation)
                         .await?;
@@ -165,7 +171,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
             }
             "client" => {
                 install_logger(crate::TraceRole::Endpoint)?;
-                let config = crate::load_endpoint_config(&directory.join("client.toml"))?;
+                let config = crate::load_endpoint_config(&directory.join("config.toml"))?;
                 let endpoint = crate::EndpointRuntime::prepare(&config, tunnel_bind).await?;
                 write_json(&directory.join("client.ready"), serde_json::json!({
                     "metrics": endpoint.metrics_addr().map(|address| address.to_string())

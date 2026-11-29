@@ -1,41 +1,41 @@
 # Docker example
 
-This is the fastest way to see Runewarp working end to end. It runs one **Server**, one **Client**, one **Tunnel**, and a **Catch-all Service** that forwards both `app.example.test` and `api.example.test` to Caddy.
+This is the fastest way to see Runewarp working end to end. It runs one **Relay**, one **Endpoint**, one **Tunnel**, and a **Catch-all Service** that forwards both `app.example.test` and `api.example.test` to Caddy.
 
 ## What you'll verify
 
-- the Server routes only explicit **Public hostnames**
-- the Client uses one sole **Catch-all Service**
+- the Relay routes only explicit **Public hostnames**
+- the Endpoint uses one sole **Catch-all Service**
 - public TLS stays opaque to Runewarp and is terminated by the backend
-- the manual/private-CA Server path and Client identity provisioning work in a containerized environment
+- the self-signed Relay certificate path (`runewarp relay cert`) and Endpoint identity provisioning (`runewarp identity init`) work in a containerized environment
 
 ## Topology
 
 ```mermaid
 flowchart TD
     V["Local Visitor"]
-    C["Client instance"]
+    E["Endpoint instance"]
     B["Caddy (Local backend)<br/>terminates TLS"]
 
-    subgraph S["Server"]
+    subgraph R["Relay"]
         direction TB
-        P["Public listener<br/>localhost:8443 -> TCP 443 / Visitor TLS"]
-        R["SNI router<br/>select Tunnel by Public hostname"]
+        P["Visitor listener<br/>localhost:8443 -> TCP 443 / Visitor TLS"]
+        S["SNI router<br/>select Tunnel by Public hostname"]
         U["Tunnel listener<br/>UDP 443 / QUIC/TLS"]
 
-        P -->|"read ClientHello + SNI"| R
-        R -->|"open stream on active Tunnel"| U
+        P -->|"read ClientHello + SNI"| S
+        S -->|"open stream on active Tunnel"| U
     end
 
     V -->|"https://app.example.test:8443<br/>https://api.example.test:8443"| P
-    C -->|"dials QUIC/TLS Tunnel connection<br/>to tunnel.example.test:443"| U
-    U -->|"deliver encrypted stream<br/>for app.example.test or api.example.test"| C
-    C -->|"Catch-all Service -> caddy:443"| B
+    E -->|"dials QUIC/TLS Tunnel connection<br/>to tunnel.example.test:443"| U
+    U -->|"deliver encrypted stream<br/>for app.example.test or api.example.test"| E
+    E -->|"Catch-all Service -> caddy:443"| B
 ```
 
 The example uses:
 
-- `tunnel.example.test` as the **Server hostname**
+- `tunnel.example.test` as the **Relay hostname**
 - `app.example.test` and `api.example.test` as the routed **Public hostnames**
 - Caddy as the TLS-terminating **Local backend**
 
@@ -57,14 +57,14 @@ From the repository root:
 `./scripts/docker-example prepare`:
 
 - builds the local `runewarp/runewarp:local` image
-- runs `runewarp server cert init --hostname tunnel.example.test` inside a short-lived container with its own writable `XDG_DATA_HOME`
-- runs `runewarp client identity init` inside a short-lived container with its own writable `XDG_DATA_HOME`
-- copies only the runtime certificate material, the single Client identity key, and trust material into the read-only trees under `examples/docker/generated/server` and `examples/docker/generated/client`
-- derives the Client identity fingerprint from the key (SHA-256 of its DER SubjectPublicKeyInfo) and renders it into the Server's `[[server.tunnels]]` entry
+- runs `runewarp relay cert --hostname tunnel.example.test` inside a short-lived container with its own writable `XDG_DATA_HOME`
+- runs `runewarp identity init` inside a short-lived container with its own writable `XDG_DATA_HOME`
+- copies the Relay certificate and key (`relay.crt`, `relay.key`), the single Endpoint identity key (`identity.key`), and a copy of `relay.crt` for the Endpoint's `ca-file` into the read-only trees under `examples/docker/generated/relay` and `examples/docker/generated/endpoint`
+- derives the Endpoint identity fingerprint from the key (SHA-256 of its DER SubjectPublicKeyInfo) and renders it into the Relay's `[[tunnel]]` entry
 - normalizes those runtime files for the distroless `nonroot` containers used by the example, so the stack boots cleanly on Linux CI without keeping extra staging trees in the repository
-- renders XDG-style runtime config and data trees under `examples/docker/generated/server`, `examples/docker/generated/client`, and `examples/docker/generated/caddy`, so the containers use default config discovery plus default material and trust paths inside the example
+- renders XDG-style runtime config and data trees under `examples/docker/generated/relay`, `examples/docker/generated/endpoint`, and `examples/docker/generated/caddy`, so the containers use default config discovery (`relay.toml` for `relay`, `config.toml` for `serve`) plus default material paths inside the example
 
-The Compose file defaults to the locally built `runewarp/runewarp:local` image for both the server and client.
+The Compose file defaults to the locally built `runewarp/runewarp:local` image for both the `relay` and `endpoint` services.
 
 To smoke a published image instead, pass `--image-ref`:
 
@@ -72,11 +72,9 @@ To smoke a published image instead, pass `--image-ref`:
 ./scripts/docker-example smoke --image-ref docker.io/runewarp/runewarp:<12-char-commit>
 ```
 
-The helper expects an image that writes a single Client identity key to `runewarp/client/identity.key`. For an image built before that layout, run the example from a checkout of the same commit.
+The helper expects a v0.3+ image with `runewarp relay`, `runewarp relay cert`, `runewarp serve`, and `runewarp identity init`. For an image built before v0.3, run the example from a checkout of that commit.
 
-That path reuses the same generated runtime material and Compose stack, but points both Runewarp services at the published image instead of the local build.
-
-This helper is intentionally example-specific. For a normal operator setup, run `runewarp server cert init --hostname ...` on the machine that will run the Server and `runewarp client identity init` on the machine that will run the Client, then place the resulting material in the usual config and data locations described in [`docs/usage.md`](../../docs/usage.md) and [`docs/configuration.md`](../../docs/configuration.md). The example helper just stages those same artifacts into `examples/docker/generated` so Compose can mount them read-only.
+This helper is intentionally example-specific. For a normal operator setup, run `runewarp relay cert --hostname ...` on the machine that will run the Relay and `runewarp identity init` on the machine that will run the Endpoint, then place the resulting material in the usual config and data locations described in [`docs/usage.md`](../../docs/usage.md) and [`docs/configuration.md`](../../docs/configuration.md). The example helper just stages those same artifacts into `examples/docker/generated` so Compose can mount them read-only.
 
 Use `./scripts/docker-example prepare --reset` when you want to discard generated state and rebuild it cleanly.
 
@@ -88,11 +86,11 @@ docker compose -f examples/docker/docker-compose.yml up -d
 
 The stack contains:
 
-- `server`: the public Runewarp **Server**
-- `client`: the Runewarp **Client**
+- `relay`: the public Runewarp **Relay** (`runewarp relay`)
+- `endpoint`: the Runewarp **Endpoint** (`runewarp serve`)
 - `caddy`: the TLS-terminating backend
 
-The example publishes only the Server's Visitor TCP listener on `localhost:8443` for local testing. Its UDP Tunnel listener stays inside the Docker network, where the example Client can reach it. A real deployment must expose the configured UDP listener to remote Clients as described in [`docs/usage.md`](../../docs/usage.md).
+The example publishes only the Relay's Visitor TCP listener on `localhost:8443` for local testing. Its UDP Tunnel listener stays inside the Docker network, where the example Endpoint can reach it. A real deployment must expose the configured UDP listener to remote Endpoints as described in [`docs/usage.md`](../../docs/usage.md).
 
 ## Verify the example
 

@@ -16,6 +16,6 @@ The manual **Relay certificate** path uses a private **Relay CA** to issue the R
 
 - ordinary Relay leaf renewal does not change Endpoint trust
 - configured private trust does not combine with the system trust store
-- operators always name the CA bundle explicitly when opting out of system roots
+- starting in v0.3, operators always name the CA bundle explicitly when opting out of system roots
 - the simple path may colocate the private Relay CA key with the public Relay in `state/`, trading stronger key separation for operational simplicity
 - **Relay ACME** remains the expected default for most publicly reachable deployments

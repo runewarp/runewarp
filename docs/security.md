@@ -168,7 +168,18 @@ Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state
 
 Warning instead of refusing is deliberate. Common deployments make these paths loose on purpose: Kubernetes Secret mounts default to `0644`, and `fsGroup` volumes are group-writable with the setgid bit. An operator-supplied key that others can read is the worst exposure in the table, and Runewarp has only ever warned about it, so refusing over a less sensitive ACME directory would be inconsistent.
 
-A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. The configured `acme.state-dir` may itself be a symlink to a directory, for example to point it at another volume. Inside it, the Relay still refuses a symlinked `owner.lock` or `committed/` entry, and any of those that isn't a real directory or regular file, because a link could redirect its writes. Both roles still refuse a state directory they can't create.
+A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. Both roles still refuse a state directory they can't create.
+
+A warning doesn't make a loose state directory safe. When group or others can write the ACME state directory, they can plant or replace ACME state in both roles, including the account key, for example by renaming `committed/` away and putting their own directory there. If that is a risk on your host, keep the directory `0700` and owned by the user Runewarp runs as.
+
+The configured `acme.state-dir` may be a symlink to a directory, for example on another volume. Beyond that, the Relay refuses a symlink, or anything that isn't a real directory or regular file, only at these points:
+
+- `owner.lock`, when it takes ACME ownership. It never creates the lock through a link.
+- `committed/` and `committed/generations/`, when it takes ownership and when it reads the committed certificate without owning the directory.
+- each file it reads under `committed/`: `current.json`, the generation files and the certificate exports.
+- the Endpoint-format `cached_account_*` and `cached_cert_*` files, when it imports them into an empty store.
+
+The Endpoint refuses no symlinks inside the state directory. It follows them when it reads its `cached_*` files. Its writes replace each file with a rename, so a link at the file's name is replaced rather than written through. The Relay checks a path and then opens it, so a link swapped in between those two steps is still followed on reads.
 
 Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
 
@@ -200,7 +211,7 @@ Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configura
 
 `[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; a loose state directory or cache file logs a warning; the directory may be a symlink, but a symlink inside it is refused (see [Private file permissions](#private-file-permissions))
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay writes it privately; a group- or other-writable state directory logs a warning and lets those users plant ACME state, so keep it `0700` if that is a risk; the directory may be a symlink, and the Relay refuses symlinks inside it only at the points listed in [Private file permissions](#private-file-permissions)
 - Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 
@@ -216,7 +227,7 @@ For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** r
 
 The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime and does not block on certificate readiness. Independent Relay-address workers and Tunnel-connection reconnects reuse that shared state; process shutdown stops and awaits the ACME tasks. Terminating hostnames without a ready ACME certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
-- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Relay, and is created with mode `0700` at startup when omitted; cache files are written `0600` and replaced atomically, and a loose state directory or cache file logs a warning (see [Private file permissions](#private-file-permissions))
+- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Relay, and is created with mode `0700` at startup when omitted; cache files are written `0600` and replaced atomically; a group- or other-writable state directory logs a warning and lets those users plant ACME state, so keep it `0700` if that is a risk; the Endpoint follows symlinks inside it (see [Private file permissions](#private-file-permissions))
 - Endpoint ACME depends on the same public TCP 443 reachability at the Relay edge because TLS-ALPN-01 challenge traffic still enters through the Relay's Visitor listener before it reaches the Endpoint
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 

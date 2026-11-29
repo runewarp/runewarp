@@ -314,7 +314,7 @@ fn prepare_raw_endpoint_config_with_defaults(
         services: raw
             .service
             .into_iter()
-            .map(|serve| prepare_endpoint_service(serve, &config_dir))
+            .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
         acme_present,
         acme: raw.acme.map(|acme| {

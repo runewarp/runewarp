@@ -54,6 +54,16 @@ impl EndpointAcmeCache {
     }
 }
 
+/// The `DirCache` account file name for `contacts` at `directory_url`.
+pub(crate) fn account_file_name(contacts: &[String], directory_url: &str) -> String {
+    cached_file_name("cached_account_", contacts, directory_url)
+}
+
+/// The `DirCache` certificate file name for `domains` at `directory_url`.
+pub(crate) fn cert_file_name(domains: &[String], directory_url: &str) -> String {
+    cached_file_name("cached_cert_", domains, directory_url)
+}
+
 /// `DirCache`'s file name: SHA-256 over each item and a NUL, then the directory URL.
 fn cached_file_name(prefix: &str, items: &[String], directory_url: &str) -> String {
     let mut digest = Sha256::new();
@@ -74,8 +84,7 @@ impl CertCache for EndpointAcmeCache {
         domains: &[String],
         directory_url: &str,
     ) -> Result<Option<Vec<u8>>, Self::EC> {
-        self.read(cached_file_name("cached_cert_", domains, directory_url))
-            .await
+        self.read(cert_file_name(domains, directory_url)).await
     }
 
     async fn store_cert(
@@ -84,11 +93,8 @@ impl CertCache for EndpointAcmeCache {
         directory_url: &str,
         cert: &[u8],
     ) -> Result<(), Self::EC> {
-        self.write(
-            cached_file_name("cached_cert_", domains, directory_url),
-            cert,
-        )
-        .await
+        self.write(cert_file_name(domains, directory_url), cert)
+            .await
     }
 }
 
@@ -101,8 +107,7 @@ impl AccountCache for EndpointAcmeCache {
         contact: &[String],
         directory_url: &str,
     ) -> Result<Option<Vec<u8>>, Self::EA> {
-        self.read(cached_file_name("cached_account_", contact, directory_url))
-            .await
+        self.read(account_file_name(contact, directory_url)).await
     }
 
     async fn store_account(
@@ -111,11 +116,8 @@ impl AccountCache for EndpointAcmeCache {
         directory_url: &str,
         account: &[u8],
     ) -> Result<(), Self::EA> {
-        self.write(
-            cached_file_name("cached_account_", contact, directory_url),
-            account,
-        )
-        .await
+        self.write(account_file_name(contact, directory_url), account)
+            .await
     }
 }
 

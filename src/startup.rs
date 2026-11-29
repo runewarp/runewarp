@@ -577,7 +577,7 @@ impl PreparedEndpoint {
 
     /// Opens one candidate Tunnel connection that must reach `expected_generation`.
     ///
-    /// Behaves like [`Self::connect_to_server_address`], except that a first event-stream
+    /// Behaves like [`Self::connect_to_relay_address`], except that a first event-stream
     /// snapshot naming another generation fails the attempt before any Visitor credit.
     pub(crate) async fn connect_candidate_to_relay_address(
         config: &EndpointConfig,

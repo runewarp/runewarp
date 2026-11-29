@@ -139,7 +139,7 @@ fn reject_unprocessed(stream: &mut ServerRequestStream) {
 
 impl RelayTunnel {
     /// Start HTTP/3 on an authenticated Tunnel connection whose event stream follows `events`.
-    /// Requests must target `server_hostname`.
+    /// Requests must target `relay_hostname`.
     pub async fn establish(
         connection: quinn::Connection,
         relay_hostname: RelayHostname,

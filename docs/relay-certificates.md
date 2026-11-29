@@ -47,7 +47,7 @@ Core issues no Service certificates. For private ones, use a local CA tool such 
 
 Relay ACME separates ordinary certificate serving from ACME driving. A replacement Relay instance can serve an immutable, validated **Relay certificate snapshot** (certificate and key only) while the previous process retains exclusive renewal ownership. Neither the snapshot nor the certificate controller carries Public hostname authorization, Endpoint identities or ACME account material. Manual Relay certificates, Endpoint ACME and customer TLS passthrough retain their own paths.
 
-## Ownership and persistence
+### Ownership and persistence
 
 Every cooperating owner on one host must share the same private local `acme.state-dir` (from `relay.toml`), including the same stable `owner.lock` inode. Core uses a nonblocking OS file lock. Ownership lasts until actual process exit, including after Managed drain, runtime cancellation or dropping a controller. Core deliberately retains its private descriptor for the process lifetime. There is no voluntary unlock, PID/age check, expiry, lease or file replacement that allows takeover. Do not unlink the lock, replace its directory, duplicate/pass its descriptor or fork an owner. Normal spawned executables do not inherit the descriptor. This is local cooperative ownership, not distributed locking or protection against nonparticipating software.
 
@@ -57,7 +57,7 @@ The state directory and its children must be private to the operator. Core creat
 
 Publication writes and syncs both complete files, atomically renames them, syncs the generation directory, then writes and syncs the manifest candidate, atomically replaces `current.json`, and syncs its directory. The prior complete generation remains referenced. Candidate names are bounded; cleanup is synced before another publication. A crash before acknowledgment can recover either the old or new complete committed generation. Reopen rechecks material, repairs a missing/corrupt current generation from the prior complete generation where available, re-establishes durability and removes uncommitted candidates. A failed publication blocks export until reopen and recovery succeed. Never copy a live mutable `DirCache` file to warm another process.
 
-## Process integration
+### Process integration
 
 The ordinary CLI Relay path uses the controller too. It automatically attempts ownership, independently validates committed material using native system trust roots, and makes a real TLS connection through `<hostname>:443` to observe the consumed challenge route before polling ACME. This path uses Let's Encrypt production, a minimum remaining lifetime of 24 hours, a one-hour certificate safety margin, a five-minute recovery timeout and one-second retry intervals. A first boot stays unready until exclusive issuance and durable validation succeed. Visitor listener bind-port warnings remain advisory because ingress can map external TCP 443 to a different local port.
 
@@ -73,7 +73,7 @@ Only then does Core create and poll ordinary rustls-acme state. Challenge TLS us
 
 `status()` reports certificate availability, ownership, driving, maintenance, fingerprint, expiry, consumed route version and sanitized failure reason. These facts are not rollout eligibility, application health or process-exit proof. Relay readiness also requires a usable certificate when Relay ACME is configured, alongside the existing Managed authorization gate. No snapshot means no ordinary Tunnel certificate and no readiness; the challenge path remains available for the sole owner's first issuance.
 
-## Drain and failure recovery
+### Drain and failure recovery
 
 Drain may interrupt acquisition or renewal. Dropping the polled rustls-acme state cancels its local futures; cache I/O workers remain covered by the process-held lock until they finish or the process exits. There is no remote cancellation, transferred order, in-flight observer or graceful quiesce guarantee. Abandoned and repeated CA orders are accepted. A drained process retains ownership until exit, and a drained Relay never reopens admission.
 
@@ -81,11 +81,11 @@ The replacement keeps its validated snapshot while ownership, storage, routing o
 
 Without a usable snapshot, including owner death before the first export, no traffic eligibility is inferred. The next process must acquire the lock, observe its consumed challenge route and successfully issue, validate and persist a certificate. Finite recovery can end in an explicit interruption and maintenance. Neither retained certificates nor these local tests establish seamless QUIC migration or general zero downtime.
 
-## Sequential migration
+### Sequential migration
 
 Before overlapping with this implementation, stop every older binary that does not participate in `owner.lock`. Preserve the existing account/certificate cache and make the state directory private to its operator. Start one participating owner sequentially. Under the lock it can import and independently validate legacy `DirCache` account/certificate material into committed generations. Confirm a usable durable export before starting overlap. Never overlap a new owner with a nonparticipating old binary, and never copy the old binary's mutable cache files while it is running.
 
-## Regression seams
+### Regression seams
 
 - `CertificateOwner` is tested in real processes because only an OS lock and process death establish exclusion across runtimes.
 - The public rustls-acme cache traits and filesystem adapter are tested with invalid material, read/write/rename/sync failures and process exit before and after publication boundaries because recovery must expose complete committed generations.

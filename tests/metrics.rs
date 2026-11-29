@@ -321,7 +321,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         }
         result = connected_and_rejected => {
             if let Err(error) = result {
-                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
+                return Err(format!("{error}\nendpoint: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
             }
         }
     }
@@ -617,7 +617,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
         }
         result = visitors => {
             if let Err(error) = result {
-                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
+                return Err(format!("{error}\nendpoint: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
             }
         }
     }

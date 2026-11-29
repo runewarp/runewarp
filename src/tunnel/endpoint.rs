@@ -65,7 +65,7 @@ pub struct EndpointTunnel {
 }
 
 impl EndpointTunnel {
-    /// Start HTTP/3 on an authenticated Tunnel connection to `server_hostname`, wait for the
+    /// Start HTTP/3 on an authenticated Tunnel connection to `relay_hostname`, wait for the
     /// Relay's first valid event-stream state, establish a WebTransport session, then offer credit.
     ///
     /// `stream_budget` is the Endpoint-instance stream-handler budget shared by every Tunnel

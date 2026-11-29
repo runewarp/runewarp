@@ -82,7 +82,7 @@ fn counts() -> serde_json::Value {
         "backend_connect_errors": BACKEND_ERROR_COUNT.load(Ordering::Relaxed),
         "first_16_backend_errors": BACKEND_ERRORS.lock().unwrap_or_else(|error| error.into_inner()).clone(),
         "first_16_open_errors": OPEN_ERRORS.lock().unwrap_or_else(|error| error.into_inner()).clone(),
-        "server_open_timeouts": OPEN_TIMEOUTS.load(Ordering::Relaxed),
+        "relay_open_timeouts": OPEN_TIMEOUTS.load(Ordering::Relaxed),
         "established_tunnel_connections": CONNECTIONS.load(Ordering::Relaxed),
         "admission_rejections": ADMISSION_REJECTIONS.load(Ordering::Relaxed),
         "admission_by_limit": ADMISSION_BY_LIMIT.each_ref().map(|v| v.load(Ordering::Relaxed)),

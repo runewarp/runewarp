@@ -62,7 +62,7 @@ impl fmt::Display for RelayRuntimeGeneration {
 
 impl fmt::Debug for RelayRuntimeGeneration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ServerRuntimeGeneration({self})")
+        write!(formatter, "RelayRuntimeGeneration({self})")
     }
 }
 
@@ -225,6 +225,14 @@ mod tests {
 
     fn generation(value: &str) -> RelayRuntimeGeneration {
         RelayRuntimeGeneration::parse(value).expect("valid generation")
+    }
+
+    #[test]
+    fn debug_names_the_relay_runtime_generation() {
+        assert_eq!(
+            format!("{:?}", generation(GENERATION)),
+            format!("RelayRuntimeGeneration({GENERATION})")
+        );
     }
 
     fn decode_wire(bytes: &[u8]) -> Result<TunnelEventState, TunnelEventError> {

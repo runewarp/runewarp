@@ -708,7 +708,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let acme_state_dir = tempdir.path().join("acme-state");
     fs::create_dir(&acme_state_dir).unwrap();
 
-    // Use server_cert PEM as trust anchor for this test
+    // Use a self-signed Relay certificate PEM as the trust anchor for this test
     let relay_ca_pem = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])
         .unwrap()
         .cert

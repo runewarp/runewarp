@@ -633,7 +633,7 @@ struct Resolver {
 }
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerCertificateResolver")
+        f.debug_struct("RelayCertificateResolver")
             .field("challenge", &self.challenge)
             .finish()
     }

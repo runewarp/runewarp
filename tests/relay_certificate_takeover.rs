@@ -36,7 +36,7 @@ fn reply(value: Value) {
     std::io::stdout().flush().unwrap();
 }
 
-// A disposable process adapter over the supported production ServerRuntime/control handle.
+// A disposable process adapter over the supported production RelayRuntime/control handle.
 #[test]
 fn certificate_process() {
     let Some(path) = std::env::var_os("RUNEWARP_TEST_CERTIFICATE_PROCESS") else {

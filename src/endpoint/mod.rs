@@ -411,6 +411,10 @@ mod tests {
             "failed to bind the QUIC socket"
         );
         assert_eq!(
+            EndpointConnectError::Connect(quinn::ConnectError::EndpointStopping).to_string(),
+            "failed to start the QUIC connection"
+        );
+        assert_eq!(
             EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut).to_string(),
             "QUIC handshake failed"
         );

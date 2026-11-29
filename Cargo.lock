@@ -1668,6 +1668,7 @@ version = "0.3.0-dev"
 dependencies = [
  "assert_cmd",
  "async-trait",
+ "base64",
  "bytes",
  "clap",
  "futures-util",

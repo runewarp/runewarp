@@ -6,11 +6,11 @@ use futures_util::StreamExt;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY;
-use rustls_acme::caches::DirCache;
 use rustls_acme::{AcmeConfig, AcmeState, CertCache, EventError, EventOk};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use x509_parser::parse_x509_certificate;
 
+use crate::acme_cache::EndpointAcmeCache;
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
 
 pub(crate) const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
@@ -28,7 +28,7 @@ pub(crate) fn build_endpoint_acme_state(
     AcmeConfig::new(hostnames)
         .contact_push(format!("mailto:{email}"))
         .directory_lets_encrypt(true)
-        .cache(DirCache::new(state_directory.to_path_buf()))
+        .cache(EndpointAcmeCache::new(state_directory.to_path_buf()))
         .state()
 }
 
@@ -168,7 +168,7 @@ async fn inspect_cached_certificate(
     state_directory: &Path,
     now: OffsetDateTime,
 ) -> CachedCertificateInspection {
-    let cache = DirCache::new(state_directory.to_path_buf());
+    let cache = EndpointAcmeCache::new(state_directory.to_path_buf());
     match cache
         .load_cert(domains, LETS_ENCRYPT_PRODUCTION_DIRECTORY)
         .await

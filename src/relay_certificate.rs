@@ -246,6 +246,8 @@ impl CertificateOwner {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
+        // Warn once per acquisition, not on every retry while another owner runs.
+        crate::private_permissions::warn_about_loose_acme_state("relay", directory);
         let file = Arc::new(file);
         PROCESS_OWNERS
             .lock()
@@ -307,21 +309,14 @@ fn private_regular_file(path: &Path) -> io::Result<()> {
     check_permissions(&metadata)
 }
 
-fn check_permissions(metadata: &fs::Metadata) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "certificate state must be private to its owner",
-            ));
-        }
+/// Private storage needs Unix permissions. A loose mode is not an error here: ownership
+/// acquisition warns about it once, through [`crate::private_permissions`]. Symlinks are
+/// refused before this check, because callers read `symlink_metadata` and accept only a
+/// real directory or regular file, so a link can never redirect a write.
+fn check_permissions(_metadata: &fs::Metadata) -> io::Result<()> {
+    if cfg!(unix) {
         Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
+    } else {
         Err(io::Error::other(
             "private certificate storage requires Unix permissions",
         ))
@@ -333,4 +328,73 @@ fn hex_digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::CertificateOwner;
+    use crate::private_permissions::test_support::captured_warnings;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_loose_state_directory_and_cache_files_warn_and_keep_their_modes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o2770)).unwrap();
+        let cached = state.join("cached_account_shared");
+        fs::write(&cached, b"account").unwrap();
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (owner, warnings) = captured_warnings(|| CertificateOwner::try_acquire(&state));
+
+        assert!(owner.unwrap().is_some());
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "relay warning: ACME state directory {} is accessible by group or others (mode 2770); restrict it with `chmod 700`",
+                    state.display()
+                ),
+                format!(
+                    "relay warning: ACME cache file {} is accessible by group or others (mode 0644); restrict it with `chmod 600`",
+                    cached.display()
+                ),
+            ]
+        );
+        assert_eq!(mode(&state), 0o2770);
+        assert_eq!(mode(&cached), 0o644);
+    }
+
+    #[test]
+    fn a_symlinked_state_directory_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let target = tempdir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tempdir.path().join("acme");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(CertificateOwner::try_acquire(&link).is_err());
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_symlinked_owner_lock_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = tempdir.path().join("elsewhere.lock");
+        fs::write(&elsewhere, b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("owner.lock")).unwrap();
+
+        assert!(CertificateOwner::try_acquire(&state).is_err());
+    }
 }

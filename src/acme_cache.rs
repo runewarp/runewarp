@@ -1,0 +1,221 @@
+//! The Endpoint's rustls-acme cache: the `DirCache` file layout with private, atomic writes.
+
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rustls_acme::{AccountCache, CertCache};
+use sha2::{Digest, Sha256};
+
+use crate::cert_file_ops::{create_directory, replace_file_atomically_with_mode};
+use crate::private_permissions::{PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE};
+
+/// Reads and writes the same `cached_account_*` and `cached_cert_*` files as rustls-acme's
+/// `DirCache`, so existing caches keep working and the Relay can import a shared account.
+///
+/// Writes replace each file atomically with mode `0600` whatever the umask, and create a
+/// missing directory with mode `0700`. Existing modes are never changed.
+#[derive(Clone, Debug)]
+pub(crate) struct EndpointAcmeCache {
+    directory: PathBuf,
+}
+
+impl EndpointAcmeCache {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    async fn read(&self, file_name: String) -> io::Result<Option<Vec<u8>>> {
+        let path = self.directory.join(file_name);
+        let result = tokio::task::spawn_blocking(move || std::fs::read(path))
+            .await
+            .map_err(io::Error::other)?;
+        match result {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn write(&self, file_name: String, contents: &[u8]) -> io::Result<()> {
+        let directory = self.directory.clone();
+        let contents = contents.to_vec();
+        tokio::task::spawn_blocking(move || {
+            create_directory(&directory, PRIVATE_DIRECTORY_MODE)?;
+            replace_file_atomically_with_mode(
+                &directory.join(file_name),
+                &contents,
+                PRIVATE_FILE_MODE,
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+/// `DirCache`'s file name: SHA-256 over each item and a NUL, then the directory URL.
+fn cached_file_name(prefix: &str, items: &[String], directory_url: &str) -> String {
+    let mut digest = Sha256::new();
+    for item in items {
+        digest.update(item.as_bytes());
+        digest.update([0]);
+    }
+    digest.update(directory_url.as_bytes());
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(digest.finalize()))
+}
+
+#[async_trait::async_trait]
+impl CertCache for EndpointAcmeCache {
+    type EC = io::Error;
+
+    async fn load_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EC> {
+        self.read(cached_file_name("cached_cert_", domains, directory_url))
+            .await
+    }
+
+    async fn store_cert(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+        cert: &[u8],
+    ) -> Result<(), Self::EC> {
+        self.write(
+            cached_file_name("cached_cert_", domains, directory_url),
+            cert,
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl AccountCache for EndpointAcmeCache {
+    type EA = io::Error;
+
+    async fn load_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+    ) -> Result<Option<Vec<u8>>, Self::EA> {
+        self.read(cached_file_name("cached_account_", contact, directory_url))
+            .await
+    }
+
+    async fn store_account(
+        &self,
+        contact: &[String],
+        directory_url: &str,
+        account: &[u8],
+    ) -> Result<(), Self::EA> {
+        self.write(
+            cached_file_name("cached_account_", contact, directory_url),
+            account,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use rustls_acme::caches::DirCache;
+    use rustls_acme::{AccountCache, CertCache};
+
+    use super::EndpointAcmeCache;
+
+    const DIRECTORY_URL: &str = "https://ca.example.test/directory";
+
+    fn names(directory: &std::path::Path) -> BTreeSet<String> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_cache_reads_and_writes_dir_cache_files() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let ours_directory = tempdir.path().join("ours");
+        let theirs_directory = tempdir.path().join("theirs");
+        let ours = EndpointAcmeCache::new(ours_directory.clone());
+        let theirs = DirCache::new(theirs_directory.clone());
+        let domains = vec!["app.example.test".to_owned()];
+        let contacts = vec!["mailto:admin@example.test".to_owned()];
+
+        ours.store_cert(&domains, DIRECTORY_URL, b"certificate")
+            .await
+            .unwrap();
+        ours.store_account(&contacts, DIRECTORY_URL, b"account")
+            .await
+            .unwrap();
+        theirs
+            .store_cert(&domains, DIRECTORY_URL, b"certificate")
+            .await
+            .unwrap();
+        theirs
+            .store_account(&contacts, DIRECTORY_URL, b"account")
+            .await
+            .unwrap();
+
+        assert_eq!(names(&ours_directory), names(&theirs_directory));
+        let from_dir_cache = DirCache::new(ours_directory);
+        assert_eq!(
+            from_dir_cache
+                .load_cert(&domains, DIRECTORY_URL)
+                .await
+                .unwrap(),
+            Some(b"certificate".to_vec())
+        );
+        let from_ours = EndpointAcmeCache::new(theirs_directory);
+        assert_eq!(
+            from_ours
+                .load_account(&contacts, DIRECTORY_URL)
+                .await
+                .unwrap(),
+            Some(b"account".to_vec())
+        );
+        assert_eq!(
+            from_ours
+                .load_cert(&["other.example.test".to_owned()], DIRECTORY_URL)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewriting_a_loose_cache_file_replaces_it_privately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let cache = EndpointAcmeCache::new(tempdir.path().to_path_buf());
+        let domains = vec!["app.example.test".to_owned()];
+        DirCache::new(tempdir.path())
+            .store_cert(&domains, DIRECTORY_URL, b"old")
+            .await
+            .unwrap();
+        let written = names(tempdir.path());
+        assert_eq!(written.len(), 1, "{written:?}");
+        let path = tempdir.path().join(written.first().unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        cache
+            .store_cert(&domains, DIRECTORY_URL, b"new")
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(names(tempdir.path()).len(), 1, "no temporary file remains");
+    }
+}

@@ -488,20 +488,6 @@ pub fn rotate_identity_key(path: &Path) -> Result<EndpointIdentity, IdentityKeyF
     Ok(key.endpoint_identity())
 }
 
-/// Whether the key file grants read access to its group or others.
-#[cfg(unix)]
-pub fn identity_key_is_group_or_world_readable(path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-
-    Ok(fs::metadata(path)?.permissions().mode() & 0o044 != 0)
-}
-
-/// Whether the key file grants read access to its group or others.
-#[cfg(not(unix))]
-pub fn identity_key_is_group_or_world_readable(_path: &Path) -> io::Result<bool> {
-    Ok(false)
-}
-
 /// Test fixture: a generated key with its in-memory Endpoint identity certificate, both as PEM.
 #[cfg(test)]
 pub(crate) struct GeneratedEndpointIdentity {
@@ -518,21 +504,6 @@ pub(crate) fn generate_endpoint_identity() -> Result<GeneratedEndpointIdentity, 
         certificate_pem: key.rcgen_certificate(IdentityRole::Endpoint)?.pem(),
         endpoint_identity: key.endpoint_identity(),
     })
-}
-
-/// Log one warning when the key at `path` is readable by its group or others.
-///
-/// Weak permissions never stop startup: Kubernetes Secret mounts default to 0644.
-pub(crate) fn warn_if_identity_key_is_shared(role: &str, path: &Path) {
-    if identity_key_is_group_or_world_readable(path).unwrap_or(false) {
-        crate::runtime_log::warning(
-            role,
-            &format!(
-                "identity key {} is readable by group or others; restrict it with `chmod 600`",
-                path.display()
-            ),
-        );
-    }
 }
 
 /// Why a peer certificate is not an acceptable identity container.
@@ -784,7 +755,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn group_or_world_readable_keys_are_detected() {
+    fn new_keys_are_private_and_loose_keys_still_load() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
@@ -792,10 +763,12 @@ mod tests {
         let super::IdentityKeyInit::Created(_) = super::init_identity_key(&path).unwrap() else {
             panic!("a new key must be created");
         };
-        assert!(!super::identity_key_is_group_or_world_readable(&path).unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(super::identity_key_is_group_or_world_readable(&path).unwrap());
         IdentityKey::read(&path).unwrap();
     }
 

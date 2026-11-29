@@ -647,10 +647,10 @@ mod tests {
     use std::time::Duration;
 
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-    use rustls_acme::caches::DirCache;
     use rustls_acme::{AccountCache, CertCache};
 
     use super::{CertificateStore, RelayCertificateSnapshot};
+    use crate::acme_cache::EndpointAcmeCache;
     use crate::relay_certificate::{CertificateOwner, CertificateValidation};
 
     const DIRECTORY_URL: &str = "https://ca.example.test/directory";
@@ -677,18 +677,22 @@ mod tests {
             .collect()
     }
 
+    fn test_issuer() -> (Issuer<'static, KeyPair>, rustls::RootCertStore) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        (Issuer::new(ca, ca_key), roots)
+    }
+
     #[tokio::test]
     async fn relay_store_and_endpoint_cache_share_one_state_directory() {
         let tempdir = tempfile::tempdir().unwrap();
         let shared = tempdir.path().join("acme");
 
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca = CertificateParams::new(Vec::new()).unwrap();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::new(ca, ca_key);
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca_cert.der().clone()).unwrap();
+        let (issuer, roots) = test_issuer();
         let relay_pem = issue(&issuer, RELAY_HOSTNAME);
         let endpoint_pem = issue(&issuer, PUBLIC_HOSTNAME);
 
@@ -699,7 +703,7 @@ mod tests {
         // The Relay takes ownership first, then the Endpoint writes its rustls-acme
         // cache into the same directory before the Relay opens its store.
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
-        let endpoint = DirCache::new(shared.clone());
+        let endpoint = EndpointAcmeCache::new(shared.clone());
         let account = rustls_acme::acme::Account::generate_key_pair();
         endpoint
             .store_account(&contacts, DIRECTORY_URL, &account)
@@ -791,5 +795,93 @@ mod tests {
                 .all(|name| !name.starts_with("cached_")),
         );
         assert!(file_names(&shared.join("committed")).contains("current.json"));
+    }
+    /// Every directory the roles create is `0700` and every file they write is `0600`,
+    /// whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn both_roles_write_acme_state_privately_under_umask_022_and_000() {
+        crate::private_permissions::test_support::run_under_umasks(
+            "relay_certificate::store::tests::both_roles_write_acme_state_privately_under_umask_022_and_000",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(write_both_roles_acme_state_and_assert_private_modes());
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    async fn write_both_roles_acme_state_and_assert_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let shared = tempdir.path().join("state/acme");
+        let (issuer, roots) = test_issuer();
+        let contacts = vec![CONTACT.to_owned()];
+
+        let endpoint = EndpointAcmeCache::new(shared.clone());
+        let account = rustls_acme::acme::Account::generate_key_pair();
+        endpoint
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+        endpoint
+            .store_cert(
+                &[PUBLIC_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, PUBLIC_HOSTNAME),
+            )
+            .await
+            .unwrap();
+        // Rewrites replace the file and keep it private.
+        endpoint
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+
+        let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
+        let policy = CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
+        relay
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+        relay
+            .store_cert(
+                &[RELAY_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, RELAY_HOSTNAME),
+            )
+            .await
+            .unwrap();
+
+        let mut pending = vec![shared.clone()];
+        let mut files = 0;
+        while let Some(directory) = pending.pop() {
+            let mode = std::fs::metadata(&directory).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{}", directory.display());
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    pending.push(path);
+                } else {
+                    files += 1;
+                    let mode = metadata.permissions().mode() & 0o7777;
+                    assert_eq!(mode, 0o600, "{}", path.display());
+                }
+            }
+        }
+        // Two Endpoint cache files, the owner lock, the manifest, and generation blobs.
+        assert!(files >= 5, "{files}");
     }
 }

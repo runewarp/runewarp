@@ -1,4 +1,5 @@
 mod acme;
+mod acme_cache;
 mod cert_file_ops;
 mod client_hello;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod managed_session;
 mod metrics;
 mod opaque_control_token;
 mod paths;
+mod private_permissions;
 mod proxy;
 mod proxy_protocol;
 mod quic;
@@ -71,7 +73,7 @@ pub use identity::{
     EndpointIdentity, IDENTITY_KEY_FILENAME, IdentityKey, IdentityKeyError, IdentityKeyFileError,
     IdentityKeyInit, IdentityRole, IdentityTlsCredentials, ParseEndpointIdentityError,
     PeerIdentityError, RELAY_IDENTITY_KEY_FILENAME, endpoint_identity_from_certificate_der,
-    identity_key_is_group_or_world_readable, init_identity_key, rotate_identity_key,
+    init_identity_key, rotate_identity_key,
 };
 #[cfg(test)]
 pub(crate) use identity::{GeneratedEndpointIdentity, generate_endpoint_identity};

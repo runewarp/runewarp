@@ -99,7 +99,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 
 There are no implicit default paths for `ca-file` or for Terminate-mode `serve[].cert-file` and `serve[].key-file`.
 
-Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. With the same `email`, both roles share one Let's Encrypt account. Each role creates a defaulted directory with mode `0700`. The Relay rejects a state directory with any group or other permission bits, so a shared `state-dir` you create by hand must be `0700`.
+Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. With the same `email`, both roles share one Let's Encrypt account. Each role creates a defaulted directory with mode `0700`. Make a shared `state-dir` you create by hand `0700` too, or both roles log a warning. See [Private file permissions](#private-file-permissions).
 
 ## Examples
 
@@ -214,7 +214,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-protocol` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
 | `visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
-| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Must have no group or other permission bits. |
+| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. A loose directory logs a warning; a symlink is refused. |
 | `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of exact **Public hostnames** routed through this Tunnel. Unique across all Tunnels after normalization; must not include `hostname`. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
 | `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
 
@@ -259,7 +259,7 @@ It performs no chain or issuer verification and reads no CA file, so any issuer 
 
 `runewarp relay cert [--hostname <HOSTNAME>] [--cert-file <PATH>] [--key-file <PATH>]` writes an ECDSA P-256 private key (unencrypted PKCS#8 PEM, mode `0600`) and a self-signed leaf certificate (PEM, mode `0644`, no CA `basicConstraints`, `notAfter = 99991231235959Z`, single DNS SAN matching the normalized Relay hostname). It refuses to overwrite if either output file exists; rotating means deleting both files and rerunning `runewarp relay cert`.
 
-When `[acme]` is enabled in `relay.toml`, Runewarp warns at startup for each `visitor-listeners` address not on TCP 443. That warning is advisory because containers and NAT may still map external TCP 443 to another local port. Relay ACME state directories must be mode `0700` (generated files use `0600`), and cooperating owners on one host share the same local lock inode and committed state directory. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
+When `[acme]` is enabled in `relay.toml`, Runewarp warns at startup for each `visitor-listeners` address not on TCP 443. That warning is advisory because containers and NAT may still map external TCP 443 to another local port. Relay ACME state directories should be mode `0700` (generated files use `0600`); a loose mode logs a warning, and a symlink is refused. Cooperating owners on one host share the same local lock inode and committed state directory. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
 
 ### Trust (`ca-file`)
 
@@ -272,6 +272,21 @@ Omitting `ca-file` selects the system trust store. Every certificate in `ca-file
 
 Because one `ca-file` applies to every Runewarp TLS peer the process dials, an Endpoint that dials both a private-CA Relay and a private-CA Control concatenates both PEM certificates into one `ca-file`.
 
+### Private file permissions
+
+Runewarp writes private keys and ACME state private, and warns at startup when group or others have any access. It never refuses to start over a loose mode and never changes an existing mode. Both roles log the same wording for the same condition.
+
+| Path | Written as | If group or others have access at startup |
+| --- | --- | --- |
+| ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
+| ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
+| Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
+| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[serve]]`) | `0600` | warn once; keep running |
+
+A loose Relay ACME state directory or cache file used to stop the Relay; it now logs a warning. The Relay still refuses symlinks in its ACME state. See [Security](security.md#private-file-permissions) for the reasoning.
+
+Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
+
 ### Identity keys
 
 An Endpoint or Managed Relay identity is one private key file (`identity-key`). Nothing else is stored on disk.
@@ -282,7 +297,7 @@ The file must be an unencrypted PKCS#8 PEM file with exactly one `PRIVATE KEY` b
 - Ed25519 keys: replace an Endpoint key with `runewarp identity rotate --key <path>` (`--key` is required when `control` is configured); replace a Relay key with `runewarp identity rotate --key <identity-key path>`
 - encrypted keys, other algorithms (such as P-384 or RSA), and multi-block PEM files
 
-A key readable by group or others logs one warning at startup and still runs (Kubernetes Secret mounts default to `0644`).
+A loose key logs one warning at startup and still runs (Kubernetes Secret mounts default to `0644`). See [Private file permissions](#private-file-permissions).
 
 The identity fingerprint (`authorized-identities` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo as 64 lowercase hex characters. Compute it without Runewarp:
 

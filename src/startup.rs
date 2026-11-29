@@ -136,6 +136,11 @@ impl PreparedRelay {
                 let cert_chain = load_certificate_chain(cert_file)?;
                 manual_certificate_expiry = cert_chain.first().and_then(certificate_expiry);
                 let private_key = load_private_key(key_file)?;
+                crate::private_permissions::warn_if_loose(
+                    "relay",
+                    crate::private_permissions::PrivatePath::TlsPrivateKey,
+                    key_file,
+                );
                 let quic_server_config =
                     make_relay_tunnel_h3_config(cert_chain, private_key, endpoint_admission)
                         .map_err(RelayStartupError::QuicConfig)?;
@@ -403,7 +408,7 @@ impl EndpointInstancePrep {
         }
         let services = validate_services(&config.services)
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
-        prepare_default_endpoint_acme_state_dir(config)?;
+        prepare_endpoint_acme_state_dir(config)?;
 
         let (termination_tls_configs, acme_runtimes) =
             load_termination_tls_configs(config)
@@ -907,21 +912,18 @@ fn prepare_default_relay_acme_state_dir(settings: &RelayConfig) -> Result<(), Re
     })
 }
 
-fn prepare_default_endpoint_acme_state_dir(
-    settings: &EndpointConfig,
-) -> Result<(), EndpointStartupError> {
+/// Create a missing Endpoint ACME state directory owner-only, then warn when the directory
+/// or a cache file inside it is loose. Only a creation failure stops startup. Config
+/// validation already requires an explicit directory to exist.
+fn prepare_endpoint_acme_state_dir(settings: &EndpointConfig) -> Result<(), EndpointStartupError> {
     let Some(EndpointAcmeConfig {
-        state_directory,
-        state_directory_was_defaulted: true,
-        ..
+        state_directory, ..
     }) = &settings.acme
     else {
         return Ok(());
     };
 
-    // The Relay shares this default directory and rejects one that group or other users
-    // can read, so every missing component is created owner-only. An existing directory
-    // keeps its mode.
+    // Every missing component is created owner-only. An existing directory keeps its mode.
     crate::relay_certificate::owner_only_dir_builder()
         .recursive(true)
         .create(state_directory)
@@ -929,7 +931,9 @@ fn prepare_default_endpoint_acme_state_dir(
             field_name: "acme.state-dir",
             path: state_directory.clone(),
             source,
-        })
+        })?;
+    crate::private_permissions::warn_about_loose_acme_state("endpoint", state_directory);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1119,6 +1123,11 @@ fn load_manual_termination_tls_configs(
             &required_hostnames,
         )
         .map_err(|error| error.to_string())?;
+        crate::private_permissions::warn_if_loose(
+            "endpoint",
+            crate::private_permissions::PrivatePath::TlsPrivateKey,
+            &certificate.key_file,
+        );
         let tls_config = Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
@@ -1676,6 +1685,63 @@ mod tests {
         assert!(configs.default_server_config("api.example.test").is_some());
     }
 
+    /// A loose TLS private key warns in both roles with one wording, and still loads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn both_roles_warn_alike_about_a_loose_tls_private_key_and_still_load_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::private_permissions::test_support::captured_warnings_async;
+
+        let tempdir = tempfile::tempdir()?;
+        write_manual_relay_certificate(tempdir.path())?;
+        let key_file = tempdir.path().join(RELAY_KEY_FILENAME);
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o640))?;
+        let occupied_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+
+        // The key loads before listeners bind, so the occupied listener ends startup after it.
+        let (relay, relay_warnings) = captured_warnings_async(PreparedRelay::bind(
+            &relay_settings(tempdir.path()),
+            occupied_listener.local_addr()?,
+            "127.0.0.1:0".parse()?,
+        ))
+        .await;
+        assert!(matches!(relay, Err(RelayStartupError::Bind(_))));
+
+        let mut settings = endpoint_settings_with_defaulted_acme_state_dir(
+            tempdir.path().join("endpoint-identity"),
+            tempdir.path().join("acme"),
+        );
+        settings.acme = None;
+        settings.services[0].public_hostnames = Some(vec![public_hostname("tunnel.example.test")]);
+        settings.services[0].tls_mode = EndpointTlsMode::Terminate;
+        settings.services[0].certificate = Some(ServiceCertificateFiles {
+            cert_file: tempdir.path().join(RELAY_CERT_FILENAME),
+            key_file: key_file.clone(),
+        });
+        let (endpoint, endpoint_warnings) =
+            captured_warnings_async(super::load_termination_tls_configs(&settings)).await;
+        assert!(endpoint.is_ok());
+
+        let expected = format!(
+            "TLS private key {} is accessible by group or others (mode 0640); restrict it with `chmod 600`",
+            key_file.display()
+        );
+        // Other startup warnings, such as the fd limit, depend on the host.
+        let relay_warnings: Vec<_> = relay_warnings
+            .into_iter()
+            .filter(|line| line.contains("TLS private key"))
+            .collect();
+        assert_eq!(relay_warnings, [format!("relay warning: {expected}")]);
+        assert_eq!(endpoint_warnings, [format!("endpoint warning: {expected}")]);
+        assert_eq!(
+            fs::metadata(&key_file)?.permissions().mode() & 0o7777,
+            0o640
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn endpoint_manual_terminate_rejects_missing_san_hostname() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1873,7 +1939,7 @@ mod tests {
             state_directory.clone(),
         );
 
-        super::prepare_default_endpoint_acme_state_dir(&settings)?;
+        super::prepare_endpoint_acme_state_dir(&settings)?;
 
         assert!(state_directory.is_dir());
         Ok(())
@@ -1893,7 +1959,7 @@ mod tests {
             state_directory.clone(),
         );
 
-        super::prepare_default_endpoint_acme_state_dir(&settings)?;
+        super::prepare_endpoint_acme_state_dir(&settings)?;
 
         for directory in [&runewarp_state, &state_directory] {
             let mode = std::fs::metadata(directory)?.permissions().mode() & 0o777;
@@ -1903,6 +1969,62 @@ mod tests {
         assert!(
             crate::relay_certificate::CertificateOwner::try_acquire(&state_directory)?.is_some()
         );
+        Ok(())
+    }
+
+    /// Both roles start with a loose ACME state directory and cache file, log the same
+    /// warnings apart from the role prefix, and leave the modes alone.
+    #[cfg(unix)]
+    #[test]
+    fn both_roles_warn_alike_about_loose_acme_state_and_keep_running()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::private_permissions::test_support::captured_warnings;
+
+        for defaulted in [true, false] {
+            let tempdir = tempfile::tempdir()?;
+            let state_directory = tempdir.path().join("acme");
+            std::fs::create_dir(&state_directory)?;
+            std::fs::set_permissions(&state_directory, std::fs::Permissions::from_mode(0o755))?;
+            let cached = state_directory.join("cached_cert_example");
+            std::fs::write(&cached, b"certificate")?;
+            std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o644))?;
+            let mut settings = endpoint_settings_with_defaulted_acme_state_dir(
+                tempdir.path().join("endpoint-identity"),
+                state_directory.clone(),
+            );
+            if let Some(acme) = settings.acme.as_mut() {
+                acme.state_directory_was_defaulted = defaulted;
+            }
+
+            let (endpoint, endpoint_warnings) =
+                captured_warnings(|| super::prepare_endpoint_acme_state_dir(&settings));
+            endpoint?;
+            let (relay, relay_warnings) = captured_warnings(|| {
+                crate::relay_certificate::CertificateOwner::try_acquire(&state_directory)
+            });
+            assert!(relay?.is_some());
+
+            let endpoint_warnings: Vec<_> = endpoint_warnings
+                .iter()
+                .map(|line| line.strip_prefix("endpoint warning: ").unwrap_or(line))
+                .collect();
+            let relay_warnings: Vec<_> = relay_warnings
+                .iter()
+                .map(|line| line.strip_prefix("relay warning: ").unwrap_or(line))
+                .collect();
+            assert_eq!(endpoint_warnings.len(), 2, "{endpoint_warnings:?}");
+            assert_eq!(endpoint_warnings, relay_warnings);
+            assert_eq!(
+                std::fs::metadata(&state_directory)?.permissions().mode() & 0o7777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(&cached)?.permissions().mode() & 0o7777,
+                0o644
+            );
+        }
         Ok(())
     }
 
@@ -1987,7 +2109,7 @@ mod tests {
             admission: crate::EndpointAdmission::Static,
         };
 
-        let error = match super::prepare_default_endpoint_acme_state_dir(&settings) {
+        let error = match super::prepare_endpoint_acme_state_dir(&settings) {
             Ok(()) => panic!("expected startup preparation to fail"),
             Err(error) => error,
         };

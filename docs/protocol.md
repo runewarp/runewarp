@@ -41,7 +41,7 @@ It must not include HTTP headers, bodies, decrypted application plaintext, or th
 
 Runtime Tunnel failures keep full detail at debug level while operator-facing warning lines remain concise. The [operator guide](usage.md#runtime-logs) specifies the INFO `relay runtime started: relay-generation=<uuid>` contract, connection correlation and existing event levels. Log correlation changes no Tunnel or Managed-session wire fields.
 
-Relay ACME uses independent ordinary-serving and challenge resolvers from initial bind. Ordinary Tunnel handshakes require a validated serving certificate; its snapshot never answers `acme-tls/1`. The challenge path serves only the process-held owner, including its fresh route-observation proof before ACME polling begins. First boot without a usable certificate stays unready. Certificate maintenance stops new handshakes and Visitor placement when finite recovery or certificate safety is exhausted. This adds no Tunnel or Managed wire fields and preserves customer TLS passthrough. See [Relay certificate ownership](server-certificates.md).
+Relay ACME uses independent ordinary-serving and challenge resolvers from initial bind. Ordinary Tunnel handshakes require a validated serving certificate; its snapshot never answers `acme-tls/1`. The challenge path serves only the process-held owner, including its fresh route-observation proof before ACME polling begins. First boot without a usable certificate stays unready. Certificate maintenance stops new handshakes and Visitor placement when finite recovery or certificate safety is exhausted. This adds no Tunnel or Managed wire fields and preserves customer TLS passthrough. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
 
 ## Drop conditions
 
@@ -89,7 +89,7 @@ Pending stream-open capacity is acquired immediately before waiting for Visitor 
 
 Tunnel handshake slots are released on every handshake success, rejection, timeout, cancellation, and listener shutdown path. Active Tunnel slots are retained for the connection lifetime, including Authorization pool realignment, and released after connection termination. If realignment combines previously admitted pools above the per-Tunnel limit, those existing healthy connections remain grandfathered; new connections are rejected until churn returns the pool below its limit. Reaching any active-connection limit during admission rejects the newest connection without evicting a healthy pool member.
 
-Transient public-listener accept failures retry after `10ms`, doubling to a maximum `1s`. A successful accept resets the backoff to `10ms` and emits recovery. Errors outside the transient socket/resource classes remain fatal: readiness drops and the Relay exits according to its existing fatal-error policy.
+Transient Visitor listener accept failures retry after `10ms`, doubling to a maximum `1s`. A successful accept resets the backoff to `10ms` and emits recovery. Errors outside the transient socket/resource classes remain fatal: readiness drops and the Relay exits according to its existing fatal-error policy.
 
 Admission saturation warnings include the active-work count and limit and are limited to one line per scope every **10 seconds**. Repetitive unauthorized-identity and QUIC handshake-failure warnings use the same bound. The first successful admission or handshake after a corresponding failure emits one recovery line. Timeout and routing rejection details remain debug-level events, while accepted and terminated Tunnel connections retain their existing lifecycle events.
 

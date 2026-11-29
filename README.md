@@ -138,7 +138,7 @@ A simple, open-source client/server tunneling tool whose config model and simple
 - [Traces](docs/traces.md): opt-in OTLP span export, sampling, and span boundaries
 - [Architecture](docs/architecture.md): system structure, data paths, and current limits
 - [Security](docs/security.md): trust boundaries, visibility, certificates, and deployment trade-offs
-- [Server certificate ownership](docs/server-certificates.md): passive serving, exclusive renewal, consumed challenge routing, and recovery
+- [Relay certificates](docs/relay-certificates.md): Relay certificate sources, Endpoint trust, Service certificates, and Relay ACME ownership
 
 ### Protocol specifications
 

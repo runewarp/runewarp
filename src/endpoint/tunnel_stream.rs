@@ -53,7 +53,7 @@ impl TunnelConnectionStreamHandler {
             service_selector: ServiceSelector::new(services),
             termination_tls_configs,
             stream_limits,
-            // Detached until a Client instance attaches its own series.
+            // Detached until an Endpoint instance attaches its own series.
             metrics: EndpointMetrics::new(false),
         }
     }
@@ -689,7 +689,7 @@ mod tests {
             fixture.relay_connection.open_stream(),
         )
         .await
-        .map_err(|_| timeout_error("server should open a stream"))?
+        .map_err(|_| timeout_error("relay should open a stream"))?
         .map_err(io::Error::other)?;
         let client_hello = build_client_hello("app.example.test")?;
         send.write_all(&internal_stream_bytes(&client_hello))
@@ -748,7 +748,7 @@ mod tests {
             fixture.relay_connection.open_stream(),
         )
         .await
-        .map_err(|_| timeout_error("server should open a stream"))?
+        .map_err(|_| timeout_error("relay should open a stream"))?
         .map_err(io::Error::other)?;
 
         send.write_all(&internal_stream_bytes(&[])).await?;
@@ -1399,13 +1399,13 @@ mod tests {
             let accept_connection = async {
                 let incoming = timeout(Duration::from_secs(1), relay_endpoint.accept())
                     .await
-                    .map_err(|_| timeout_error("server endpoint should accept a QUIC connection"))?
+                    .map_err(|_| timeout_error("relay should accept a QUIC connection"))?
                     .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "relay QUIC socket closed")
                     })?;
                 timeout(Duration::from_secs(1), incoming)
                     .await
-                    .map_err(|_| timeout_error("server should finish the QUIC handshake"))?
+                    .map_err(|_| timeout_error("relay should finish the QUIC handshake"))?
                     .map_err(io::Error::other)
             };
             let connect_endpoint = async {
@@ -1414,7 +1414,7 @@ mod tests {
                     .map_err(io::Error::other)?;
                 timeout(Duration::from_secs(1), connect)
                     .await
-                    .map_err(|_| timeout_error("client should finish the QUIC handshake"))?
+                    .map_err(|_| timeout_error("endpoint should finish the QUIC handshake"))?
                     .map_err(io::Error::other)
             };
             let (relay_connection, endpoint_connection) =
@@ -1702,7 +1702,7 @@ mod tests {
             stream_handler.handle(endpoint_stream(send, recv)).await
         });
 
-        // The tunnel sends a real TLS connection using the Public hostname CA
+        // The tunnel sends a real TLS connection that trusts the test Service certificate
         let response = request_plaintext_response_over_terminated_tunnel(
             relay_connection,
             &service_cert,
@@ -1795,7 +1795,7 @@ mod tests {
             send.shutdown().await?;
             let response = timeout(Duration::from_secs(1), read_to_end(&mut recv, 64))
                 .await
-                .map_err(|_| timeout_error("response should reach the Server"))?
+                .map_err(|_| timeout_error("response should reach the Relay"))?
                 .map_err(io::Error::other)?;
             assert_eq!(response, b"response-bytes");
             let received = backend_task
@@ -2083,7 +2083,7 @@ mod tests {
     }
 
     /// Makes a TLS connection over the QUIC tunnel stream, talks to a plain-TCP backend
-    /// (because the Client terminates TLS and forwards plaintext).
+    /// (because the Endpoint terminates TLS and forwards plaintext).
     async fn request_plaintext_response_over_terminated_tunnel(
         relay_connection: Arc<RelayTunnel>,
         service_cert: &CertificateDer<'static>,
@@ -2132,7 +2132,7 @@ mod tests {
         let terminate_hostname = "app.example.test";
         let passthrough_hostname = "api.example.test";
 
-        // TLS material for the terminating service (Client terminates, backend gets plaintext)
+        // TLS material for the terminating service (Endpoint terminates, backend gets plaintext)
         let (terminate_cert, terminate_key) = make_self_signed_cert(terminate_hostname)?;
         let tls_config = Arc::new(
             rustls::ServerConfig::builder()
@@ -2226,7 +2226,7 @@ mod tests {
                 .await
         });
 
-        // Terminating stream: Visitor sends TLS → Client decrypts → backend gets plaintext
+        // Terminating stream: Visitor sends TLS → Endpoint decrypts → backend gets plaintext
         let term_response = request_plaintext_response_over_terminated_tunnel(
             relay_conn_for_term,
             &terminate_cert,
@@ -2235,7 +2235,7 @@ mod tests {
         .await?;
         assert_eq!(term_response, *b"pong");
 
-        // Passthrough stream: Visitor sends TLS → Client forwards raw bytes → backend decrypts
+        // Passthrough stream: Visitor sends TLS → Endpoint forwards raw bytes → backend decrypts
         let pass_response = request_tls_response_over_tunnel(
             relay_conn_for_pass2,
             &pass_cert,

@@ -8,7 +8,7 @@ use crate::runtime_log;
 
 const SATURATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Client routed-stream setup policy; the instance budget is operator-configurable.
+/// Endpoint routed-stream setup policy; the instance budget is operator-configurable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EndpointStreamLimits {
     pub(crate) max_stream_handlers: usize,
@@ -22,7 +22,7 @@ pub(crate) struct EndpointStreamLimits {
 impl Default for EndpointStreamLimits {
     fn default() -> Self {
         Self {
-            // Idle Visitor credits and active streams share this Client-instance bound.
+            // Idle Visitor credits and active streams share this Endpoint-instance bound.
             max_stream_handlers: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             client_hello_timeout: Duration::from_secs(5),
             backend_connect_timeout: Duration::from_secs(5),
@@ -47,7 +47,7 @@ impl EndpointStreamLimits {
     }
 }
 
-/// Client-instance aggregate bound shared by every live Tunnel connection.
+/// Endpoint-instance aggregate bound shared by every live Tunnel connection.
 #[derive(Clone)]
 pub(crate) struct EndpointStreamBudget {
     limits: EndpointStreamLimits,
@@ -58,7 +58,7 @@ pub(crate) struct EndpointStreamBudget {
 }
 
 impl EndpointStreamBudget {
-    /// A budget with detached metrics, for library entry points without a Client runtime.
+    /// A budget with detached metrics, for library entry points without an Endpoint runtime.
     pub(crate) fn new(limits: EndpointStreamLimits) -> Self {
         Self::with_metrics(limits, EndpointMetrics::new(false))
     }

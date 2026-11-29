@@ -168,7 +168,7 @@ fn fixture(path: &Path, authority: &ca::Authority) {
     )
     .unwrap();
     let identity = generate_endpoint_identity().unwrap();
-    fs::write(path.join("client.key"), identity.private_key_pem).unwrap();
+    fs::write(path.join("endpoint.key"), identity.private_key_pem).unwrap();
     fs::create_dir(path.join("state")).unwrap();
     #[cfg(unix)]
     {
@@ -198,7 +198,7 @@ authorized-identities = ["{}"]
         r#"
 relays = ["edge.example.test"]
 ca-file = "root.pem"
-identity-key = "client.key"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "127.0.0.1:1"

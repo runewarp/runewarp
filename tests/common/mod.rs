@@ -92,14 +92,14 @@ impl RoleAdapter for AcceptingRelayAdapter {
     }
 }
 
-/// PEM material for a private Control CA, Control server leaf, and one participant identity key.
+/// PEM material for a private Control CA, Control TLS leaf, and one participant identity key.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct ControlMtlsMaterial {
     pub ca_cert_pem: String,
     pub ca_key_pem: String,
-    pub relay_cert_pem: String,
-    pub relay_key_pem: String,
+    pub control_cert_pem: String,
+    pub control_key_pem: String,
     /// P-256 PKCS#8 identity key Control admits by pinned SPKI fingerprint.
     pub endpoint_key_pem: String,
 }
@@ -109,12 +109,12 @@ pub struct ControlMtlsMaterial {
 #[allow(dead_code)]
 pub struct ControlMtlsPaths {
     pub ca_cert: PathBuf,
-    pub relay_cert: PathBuf,
-    pub relay_key: PathBuf,
+    pub control_cert: PathBuf,
+    pub control_key: PathBuf,
     pub endpoint_key: PathBuf,
 }
 
-/// Generate a Control CA, a `localhost` server leaf, and a participant identity key.
+/// Generate a Control CA, a `localhost` Control TLS leaf, and a participant identity key.
 #[allow(dead_code)]
 pub fn generate_control_mtls_material(_endpoint_common_name: &str) -> ControlMtlsMaterial {
     let not_before = OffsetDateTime::now_utc() - Duration::minutes(1);
@@ -125,15 +125,15 @@ pub fn generate_control_mtls_material(_endpoint_common_name: &str) -> ControlMtl
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_issuer = Issuer::new(ca_params, ca_key);
 
-    let relay_key = KeyPair::generate().unwrap();
-    let relay_params = control_relay_leaf_params("localhost", not_before);
-    let relay_cert = relay_params.signed_by(&relay_key, &ca_issuer).unwrap();
+    let control_key = KeyPair::generate().unwrap();
+    let control_params = control_leaf_params("localhost", not_before);
+    let control_cert = control_params.signed_by(&control_key, &ca_issuer).unwrap();
 
     ControlMtlsMaterial {
         ca_cert_pem: ca_cert.pem(),
         ca_key_pem,
-        relay_cert_pem: relay_cert.pem(),
-        relay_key_pem: relay_key.serialize_pem(),
+        control_cert_pem: control_cert.pem(),
+        control_key_pem: control_key.serialize_pem(),
         endpoint_key_pem: IdentityKey::generate().unwrap().to_pem(),
     }
 }
@@ -262,7 +262,7 @@ fn control_ca_params(not_before: OffsetDateTime) -> CertificateParams {
     ca_params
 }
 
-/// Write Control CA, Control server, and participant identity PEM files under `directory`.
+/// Write Control CA, Control TLS leaf, and participant identity PEM files under `directory`.
 #[allow(dead_code)]
 pub fn write_control_ca_and_certs(
     directory: &Path,
@@ -271,19 +271,19 @@ pub fn write_control_ca_and_certs(
     fs::create_dir_all(directory).unwrap();
     let paths = ControlMtlsPaths {
         ca_cert: directory.join("ca.crt"),
-        relay_cert: directory.join("server.crt"),
-        relay_key: directory.join("server.key"),
+        control_cert: directory.join("control.crt"),
+        control_key: directory.join("control.key"),
         endpoint_key: directory.join("endpoint.key"),
     };
     fs::write(&paths.ca_cert, &material.ca_cert_pem).unwrap();
-    fs::write(&paths.relay_cert, &material.relay_cert_pem).unwrap();
-    fs::write(&paths.relay_key, &material.relay_key_pem).unwrap();
+    fs::write(&paths.control_cert, &material.control_cert_pem).unwrap();
+    fs::write(&paths.control_key, &material.control_key_pem).unwrap();
     fs::write(&paths.endpoint_key, &material.endpoint_key_pem).unwrap();
     paths
 }
 
 #[allow(dead_code)]
-fn control_relay_leaf_params(hostname: &str, not_before: OffsetDateTime) -> CertificateParams {
+fn control_leaf_params(hostname: &str, not_before: OffsetDateTime) -> CertificateParams {
     let mut params = CertificateParams::new(vec![hostname.to_owned()]).unwrap();
     params.not_before = not_before;
     params.not_after = not_before + Duration::days(365);

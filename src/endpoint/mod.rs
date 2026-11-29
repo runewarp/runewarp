@@ -72,7 +72,7 @@ pub(crate) struct RoutedEndpointConnectConfig {
     pub(crate) quic_client_config: quinn::ClientConfig,
     pub(crate) termination_tls_configs: TerminationTlsConfigs,
     pub(crate) stream_budget: Arc<EndpointStreamBudget>,
-    /// A candidate attempt requires the Server to report this runtime generation.
+    /// A candidate attempt requires the Relay to report this runtime generation.
     pub(crate) expected_generation: Option<RelayRuntimeGeneration>,
 }
 
@@ -104,9 +104,9 @@ pub enum EndpointConnectError {
 impl fmt::Display for EndpointConnectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bind(_) => formatter.write_str("failed to bind the client endpoint"),
-            Self::Connect(_) => formatter.write_str("failed to start the client connection"),
-            Self::Handshake(_) => formatter.write_str("client QUIC handshake failed"),
+            Self::Bind(_) => formatter.write_str("failed to bind the QUIC socket"),
+            Self::Connect(_) => formatter.write_str("failed to start the QUIC connection"),
+            Self::Handshake(_) => formatter.write_str("QUIC handshake failed"),
             Self::Tunnel(error) => error.fmt(formatter),
         }
     }
@@ -236,7 +236,7 @@ impl Endpoint {
         self.endpoint.local_addr()
     }
 
-    /// Generation of the Server runtime this connection reached.
+    /// Generation of the Relay runtime this connection reached.
     pub fn relay_generation(&self) -> crate::tunnel::RelayRuntimeGeneration {
         self.connection.relay_generation()
     }
@@ -284,7 +284,7 @@ impl Endpoint {
     ///
     /// Fast shutdown, or Graceful with a zero duration, closes at once and returns `None`.
     /// Graceful withdraws this connection from placement while continuing to accept Visitors the
-    /// Server committed first, and returns the withdrawal outcome. The shared graceful deadline
+    /// Relay committed first, and returns the withdrawal outcome. The shared graceful deadline
     /// or a later Fast escalation closes the connection with an unconfirmed drain.
     pub async fn run_with_shutdown(
         mut self,
@@ -408,11 +408,11 @@ mod tests {
     fn endpoint_connect_error_display_omits_nested_transport_detail() {
         assert_eq!(
             EndpointConnectError::Bind(io::Error::other("address already in use")).to_string(),
-            "failed to bind the client endpoint"
+            "failed to bind the QUIC socket"
         );
         assert_eq!(
             EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut).to_string(),
-            "client QUIC handshake failed"
+            "QUIC handshake failed"
         );
     }
 
@@ -450,7 +450,7 @@ mod tests {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "accept timed out"))?
                 .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "relay QUIC socket closed")
                 })?;
             let _ = timeout(Duration::from_secs(1), incoming)
                 .await
@@ -485,8 +485,8 @@ mod tests {
         Ok(())
     }
 
-    /// A Server peer and a routed Client sharing `budget`; a `candidate` Client requires the
-    /// Server's generation.
+    /// A Relay peer and a routed Endpoint sharing `budget`; a `candidate` Endpoint requires the
+    /// Relay's generation.
     async fn pair(
         budget: Arc<super::EndpointStreamBudget>,
         candidate: bool,
@@ -603,7 +603,7 @@ mod tests {
         private_key_from_pem(endpoint_identity.private_key_pem.as_bytes()).map_err(|source| {
             match source {
                 PemError::NoItemsFound => {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing client private key")
+                    io::Error::new(io::ErrorKind::InvalidData, "missing endpoint private key")
                 }
                 other => io::Error::other(other),
             }

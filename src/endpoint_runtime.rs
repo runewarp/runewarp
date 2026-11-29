@@ -116,7 +116,7 @@ where
     match settings.admission {
         EndpointAdmission::Managed => {
             let control = settings.control.as_ref().ok_or_else(|| {
-                io::Error::other("managed Client admission requires Control config")
+                io::Error::other("managed Endpoint admission requires Control config")
             })?;
             run_managed_endpoint(
                 Arc::clone(&settings),
@@ -157,7 +157,7 @@ where
     }
 }
 
-/// Start Client shutdown in the signalled mode; a failed signal listener forces Fast.
+/// Start Endpoint shutdown in the signalled mode; a failed signal listener forces Fast.
 fn begin_shutdown(
     shutdown: &crate::endpoint::AddressControllerShutdown,
     mode: Option<ShutdownMode>,
@@ -321,7 +321,7 @@ where
                     shutdown.request();
                     let _ = controller.await;
                     Err(Box::new(io::Error::other(
-                        "managed Client session stopped unexpectedly",
+                        "managed Endpoint session stopped unexpectedly",
                     )))
                 }
             }
@@ -478,9 +478,9 @@ mod tests {
         let relay_task = tokio::spawn(relay.run());
 
         let tempdir = tempdir()?;
-        fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem)?;
+        fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem)?;
         fs::write(
-            tempdir.path().join("client.key"),
+            tempdir.path().join("endpoint.key"),
             &endpoint_identity.private_key_pem,
         )?;
 
@@ -501,8 +501,8 @@ mod tests {
             log_level: LogLevel::Off,
             log_format: crate::LogFormat::Text,
             trace_export: None,
-            relay_trust: crate::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-            identity_key: tempdir.path().join("client.key"),
+            relay_trust: crate::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+            identity_key: tempdir.path().join("endpoint.key"),
             services: vec![ServiceConfig {
                 public_hostnames: None,
                 backend_address: backend_address.to_string(),
@@ -529,7 +529,7 @@ mod tests {
             tokio::select! {
                 endpoint_result = &mut endpoint_future => {
                     return Err(io::Error::other(format!(
-                        "client runtime exited before healthy address served traffic: {}",
+                        "endpoint runtime exited before healthy address served traffic: {}",
                         endpoint_result.err().map(|error| error.to_string()).unwrap_or_else(|| "unexpected clean exit".to_owned())
                     )));
                 }
@@ -540,10 +540,10 @@ mod tests {
                         assert_eq!(response, *b"pong");
                         shutdown_tx
                             .send(())
-                            .map_err(|_| io::Error::other("failed to stop client runtime"))?;
+                            .map_err(|_| io::Error::other("failed to stop endpoint runtime"))?;
                         timeout(Duration::from_secs(5), &mut endpoint_future)
                             .await
-                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client shutdown timed out"))?
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "endpoint shutdown timed out"))?
                             .map_err(|error| io::Error::other(error.to_string()))?;
                         backend_task.abort();
                         relay_task.abort();
@@ -561,7 +561,7 @@ mod tests {
         let _ = relay_task.await;
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "healthy server address never became ready",
+            "healthy relay address never became ready",
         ))
     }
 
@@ -591,7 +591,7 @@ mod tests {
     }
 
     fn relay_hostname(hostname: &str) -> RelayHostname {
-        RelayHostname::try_from(hostname).expect("test server hostname should parse")
+        RelayHostname::try_from(hostname).expect("test relay hostname should parse")
     }
 
     fn private_key_from_der(der: &[u8]) -> PrivateKeyDer<'static> {
@@ -646,7 +646,7 @@ mod capacity_tests {
         for managed in [false, true] {
             let directory = tempfile::tempdir().expect("directory");
             std::fs::write(
-                directory.path().join("client.key"),
+                directory.path().join("endpoint.key"),
                 crate::IdentityKey::generate().expect("key").to_pem(),
             )
             .expect("identity key");
@@ -656,7 +656,7 @@ mod capacity_tests {
             } else {
                 "relays = [\"relay.example.test\"]\n"
             };
-            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"client.key\"\n[[serve]]\nbackend = \"localhost:8443\"\n")).expect("config");
+            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"endpoint.key\"\n[[serve]]\nbackend = \"localhost:8443\"\n")).expect("config");
             let settings = crate::load_endpoint_config(&path).expect("valid settings");
             let runtime =
                 EndpointRuntime::prepare(&settings, "127.0.0.1:0".parse().expect("address"))

@@ -44,7 +44,7 @@ use self::visitor_stream::VisitorIntake;
 
 pub const QUIC_CLOSE_FLUSH_DURATION: Duration = Duration::from_millis(100);
 
-/// Signals an unrecoverable Server failure that must exit nonzero.
+/// Signals an unrecoverable Relay failure that must exit nonzero.
 ///
 /// After an authorization commit begins, Core never restores revoked
 /// authorization. Fatal local failures drop readiness and stop the runtime so
@@ -112,7 +112,7 @@ pub struct Relay {
     readiness_metric: AbortOnDrop,
 }
 
-/// Owns a background task that must not outlive its Server, even when `run` never starts or
+/// Owns a background task that must not outlive its Relay, even when `run` never starts or
 /// is cancelled.
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -262,7 +262,7 @@ async fn accept_readiness_connections(listener: TcpListener) {
 }
 
 impl Relay {
-    /// Bind a Server and prepare process descriptor capacity. On Unix this may raise the
+    /// Bind a Relay and prepare process descriptor capacity. On Unix this may raise the
     /// process-wide soft RLIMIT_NOFILE to the hard limit, then clamp Visitor admission to fit.
     /// Embedders must account for other socket/file owners in the same process.
     pub async fn bind(config: RelayBindConfig) -> io::Result<Self> {
@@ -327,7 +327,7 @@ impl Relay {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "server bind requires at least one configured Tunnel",
+                "relay bind requires at least one configured Tunnel",
             ));
         }
         let admission_policy = RelayAdmissionPolicy::new(admission_limits);
@@ -673,7 +673,7 @@ impl Relay {
             {
                 NextRelayEvent::Fatal => {
                     terminal_error = Some(io::Error::other(
-                        "unrecoverable server failure after authorization commit",
+                        "unrecoverable relay failure after authorization commit",
                     ));
                     let _ = shutdown.begin_fast();
                     break;
@@ -731,7 +731,7 @@ impl Relay {
 
         let mode = shutdown
             .mode()
-            .expect("shutdown must be started before the server leaves the accept loop");
+            .expect("shutdown must be started before the relay leaves the accept loop");
         tunnel_router.stop_accepting_new_work();
         readiness_metric.stop().await;
         metrics.set_ready(false);
@@ -944,7 +944,7 @@ async fn register_tunnel_connection(
     let handshake = with_handshake_timeout(
         async {
             let connection = connecting.await.map_err(|error| {
-                // The pinned-identity verifier refuses unknown Clients with access_denied.
+                // The pinned-identity verifier refuses unknown Endpoints with access_denied.
                 let reason = if crate::quic::is_tls_access_denied(&error) {
                     TunnelRejectReason::Unauthorized
                 } else {

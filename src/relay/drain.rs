@@ -1,14 +1,14 @@
-//! One-way Managed drain for a running Server.
+//! One-way Managed drain for a running Relay.
 //!
-//! Control asks a Managed Server to drain with `drain: true` in its input. Drain is permanent for
-//! the process: the Server runs its bounded graceful drain without exiting, so it keeps applying
+//! Control asks a Managed Relay to drain with `drain: true` in its input. Drain is permanent for
+//! the process: the Relay runs its bounded graceful drain without exiting, so it keeps applying
 //! input and reporting state until the process is terminated.
 
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
-/// Shared drain flag set by the Managed adapter and followed by the Server runtime.
+/// Shared drain flag set by the Managed adapter and followed by the Relay runtime.
 #[derive(Clone, Debug)]
 pub(crate) struct RelayDrain {
     started: Arc<watch::Sender<bool>>,

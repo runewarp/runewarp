@@ -203,7 +203,7 @@ impl VisitorIntake {
     }
 
     /// Pre-placement intake and routing over any Visitor stream: PROXY v2 and ClientHello
-    /// intake under one deadline, then Server-hostname, certificate and Authorization checks.
+    /// intake under one deadline, then Relay-hostname, certificate and Authorization checks.
     /// The admission permit is held until this returns, or across the unauthorized alert.
     async fn route_visitor<S, Shutdown>(
         &self,
@@ -697,14 +697,14 @@ impl PlacedVisitor {
     }
 }
 
-/// A TLS-ALPN-01 challenge for the Server hostname, routed before the Visitor stream joins.
+/// A TLS-ALPN-01 challenge for the Relay hostname, routed before the Visitor stream joins.
 struct AcmeChallengeRoute {
     visitor_tls_config: Arc<rustls::ServerConfig>,
     relay_hostname: PublicHostname,
     buffered_bytes: Vec<u8>,
 }
 
-/// A TLS-ALPN-01 challenge for the Server hostname, answered with the ACME certificate.
+/// A TLS-ALPN-01 challenge for the Relay hostname, answered with the ACME certificate.
 struct AcmeChallenge {
     route: AcmeChallengeRoute,
     visitor_stream: TcpStream,
@@ -760,7 +760,7 @@ impl IntakeRejection {
     }
 }
 
-/// Root span for one Server Visitor, from accept to placement or rejection.
+/// Root span for one Relay Visitor, from accept to placement or rejection.
 fn visitor_span() -> TracedStage {
     let span = tracing::info_span!(
         target: TARGET,
@@ -1314,7 +1314,7 @@ mod tests {
         }
         let captured = crate::trace_export::test_support::CapturedSpans::new(1.0);
         let _trace = captured.set_default();
-        // The fixture has no public TLS config, as with a manual Server certificate.
+        // The fixture has no public TLS config, as with a manual Relay certificate.
         let (intake, tunnel_connection) = configured_intake_with_active_tunnel_connection().await?;
         let client_hello = build_client_hello_with_alpn(
             ServerName::try_from("tunnel.example.test").map_err(io::Error::other)?,
@@ -2352,7 +2352,7 @@ mod tests {
         let intake_task = spawn_intake_task(listener, intake);
         let visitor = TcpStream::connect(visitor_addr).await?;
         let (mut reader, mut writer) = visitor.into_split();
-        // Far more than kernel socket buffers hold: the write completes only if the Server
+        // Far more than kernel socket buffers hold: the write completes only if the Relay
         // drains it.
         let mut visitor_bytes = build_client_hello("other.example.test")?;
         visitor_bytes.resize(visitor_bytes.len() + 16 * 1024 * 1024, 0x17);
@@ -2372,7 +2372,7 @@ mod tests {
             .await
             .map_err(|_| timeout_error("rejected Visitor write should fail"))?
             .map_err(|error| join_error("writer task failed", error))?;
-        assert!(written.is_err(), "the Server must not drain trailing bytes");
+        assert!(written.is_err(), "the Relay must not drain trailing bytes");
         intake_task
             .await
             .map_err(|error| join_error("intake task failed", error))??;
@@ -2704,7 +2704,7 @@ mod tests {
         }
     }
 
-    /// A managed Server certificate controller over an empty store, so it is not serving.
+    /// A managed Relay certificate controller over an empty store, so it is not serving.
     fn certificate_controller(
         roots: RootCertStore,
     ) -> io::Result<(
@@ -3374,13 +3374,13 @@ mod tests {
             let accept_connection = async {
                 let incoming = timeout(Duration::from_secs(1), relay_endpoint.accept())
                     .await
-                    .map_err(|_| timeout_error("server endpoint should accept a QUIC connection"))?
+                    .map_err(|_| timeout_error("relay should accept a QUIC connection"))?
                     .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "relay QUIC socket closed")
                     })?;
                 timeout(Duration::from_secs(1), incoming)
                     .await
-                    .map_err(|_| timeout_error("server should finish the QUIC handshake"))?
+                    .map_err(|_| timeout_error("relay should finish the QUIC handshake"))?
                     .map_err(io::Error::other)
             };
             let connect_endpoint = async {
@@ -3389,7 +3389,7 @@ mod tests {
                     .map_err(io::Error::other)?;
                 timeout(Duration::from_secs(1), connect)
                     .await
-                    .map_err(|_| timeout_error("client should finish the QUIC handshake"))?
+                    .map_err(|_| timeout_error("endpoint should finish the QUIC handshake"))?
                     .map_err(io::Error::other)
             };
             let (relay_connection, endpoint_connection) =
@@ -3495,7 +3495,7 @@ mod tests {
         private_key_from_pem(endpoint_identity.private_key_pem.as_bytes()).map_err(|source| {
             match source {
                 PemError::NoItemsFound => {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing client private key")
+                    io::Error::new(io::ErrorKind::InvalidData, "missing endpoint private key")
                 }
                 other => io::Error::other(other),
             }

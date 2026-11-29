@@ -27,7 +27,7 @@ pub(crate) fn test_relay_h3_config(
 #[derive(Clone)]
 pub(crate) struct EndpointPeer {
     endpoint: Arc<Mutex<EndpointTunnel>>,
-    // Hold a Server peer for tests that return only the Client peer from their setup.
+    // Hold a Relay peer for tests that return only the Endpoint peer from their setup.
     _relay: Arc<RelayTunnel>,
 }
 

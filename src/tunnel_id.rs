@@ -1,4 +1,4 @@
-//! Control-owned **Tunnel ID** for Managed-mode Server tunnels.
+//! Control-owned **Tunnel ID** for Managed-mode Relay tunnels.
 
 use std::fmt;
 

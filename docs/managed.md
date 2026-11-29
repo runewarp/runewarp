@@ -74,7 +74,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 | --- | --- | --- |
 | Control (Relay role) | Relay identity key at `identity-key` in `relay.toml` | Authenticates the Relay to Control |
 | Control (Endpoint role) | Endpoint identity key at `identity-key` in `config.toml` | Authenticates the Endpoint to Control |
-| Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the Control server certificate |
+| Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the certificate Control presents |
 | Tunnel listener | Relay certificate (`[acme]` or `cert-file`/`key-file`) / Endpoint identity | Unchanged data-path trust; separate from Relay identity |
 
 **Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key but does not initialize, rotate, or watch it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
@@ -304,7 +304,7 @@ Control drains a Managed Relay by publishing an input with `drain: true`. The dr
 
 Drain is one-way for the life of the process. A later input without `drain` updates authorization and the replacement hint as usual, but the Relay never reopens its listeners or readiness. Process shutdown during a drain joins it under the drain's original deadline; a second signal still escalates to Fast shutdown. Static Relays have no Control and never drain this way.
 
-With Relay ACME, completion of drain stops local ACME polling and challenge handling, but process-held certificate ownership is retained until actual exit. A replacement must acquire that lock and observe its consumed Relay-hostname challenge route before driving ACME. A retained validated Relay certificate snapshot can support overlap; it transfers no authorization or order state. Finite certificate recovery can fast-stop the replacement without reviving the drained process. Certificate controls and caller budget obligations are described in [Relay certificate ownership](server-certificates.md); they add no fields to Managed inputs or reports.
+With Relay ACME, completion of drain stops local ACME polling and challenge handling, but process-held certificate ownership is retained until actual exit. A replacement must acquire that lock and observe its consumed Relay-hostname challenge route before driving ACME. A retained validated Relay certificate snapshot can support overlap; it transfers no authorization or order state. Finite certificate recovery can fast-stop the replacement without reviving the drained process. Certificate controls and caller budget obligations are described in [Relay certificates](relay-certificates.md#relay-acme-ownership); they add no fields to Managed inputs or reports.
 
 ## Managed Endpoint behavior
 
@@ -407,7 +407,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 ### Control must
 
 - [ ] Serve HTTPS with a certificate the runtime trusts under system roots or `ca-file`
-- [ ] Require client certificates and authorize by role identity
+- [ ] Require TLS client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
 - [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`
 - [ ] Accept exactly one SSE downlink per connection for the matching role path

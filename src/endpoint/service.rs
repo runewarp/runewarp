@@ -42,14 +42,14 @@ impl fmt::Display for EndpointServiceValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CatchAllRequiresSingleService => formatter.write_str(
-                "client.services[].public-hostnames may be omitted only when there is exactly one service",
+                "serve[].hostnames may be omitted only when there is exactly one service",
             ),
             Self::EmptyPublicHostnameList => {
-                formatter.write_str("client.services[].public-hostnames must not be empty")
+                formatter.write_str("serve[].hostnames must not be empty")
             }
             Self::DuplicatePublicHostname(hostname) => write!(
                 formatter,
-                "client.services[].public-hostnames must be unique after normalization: {hostname}"
+                "serve[].hostnames must be unique after normalization: {hostname}"
             ),
         }
     }

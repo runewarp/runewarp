@@ -1,4 +1,4 @@
-//! Candidate attempts and the replacement hint a Client follows on its primary connection.
+//! Candidate attempts and the replacement hint an Endpoint follows on its primary connection.
 
 use tokio::sync::oneshot;
 
@@ -47,7 +47,7 @@ async fn wait_for_hint(
     timeout(STEP, hint.wait_for(|current| *current == expected))
         .await
         .expect("hint arrives")
-        .expect("client follows events");
+        .expect("endpoint follows events");
 }
 
 #[tokio::test]
@@ -65,11 +65,11 @@ async fn a_candidate_offers_credit_only_once_released() {
         ),
         establish_candidate(endpoint_connection, budget.clone(), generation),
     );
-    let relay = relay.expect("server establishes");
+    let relay = relay.expect("relay establishes");
     let mut endpoint = endpoint.expect("candidate passes the generation check");
     assert_eq!(endpoint.relay_generation(), generation);
 
-    // Until joining releases it, the Server cannot place a Visitor on the candidate.
+    // Until joining releases it, the Relay cannot place a Visitor on the candidate.
     assert!(
         relay
             .open_tunnel_stream(Duration::from_millis(200))
@@ -98,7 +98,7 @@ async fn a_candidate_on_another_generation_closes_with_h3_no_error_before_the_se
         let mut connection = raw_relay(relay_connection.clone()).await;
         let (_, mut stream) = accept_raw_request(&mut connection).await;
         respond_events(&mut stream, &snapshot).await;
-        // The Client must close instead of opening the WebTransport session.
+        // The Endpoint must close instead of opening the WebTransport session.
         let next_request = connection.accept().await.unwrap_or(None).is_some();
         (next_request, relay_connection.closed().await)
     });
@@ -111,8 +111,8 @@ async fn a_candidate_on_another_generation_closes_with_h3_no_error_before_the_se
     assert!(error.is_wrong_generation(), "{error:?}");
     let (next_request, closed) = timeout(STEP, fake_relay)
         .await
-        .expect("Client closes")
-        .expect("fake server task");
+        .expect("Endpoint closes")
+        .expect("fake relay task");
     assert!(!next_request, "no request may follow a wrong generation");
     assert_eq!(
         application_close_code(&closed),
@@ -152,9 +152,9 @@ async fn the_replacement_hint_follows_snapshots_and_ignores_the_own_generation()
     let mut hint = endpoint.replacement_hint();
     assert_eq!(*hint.borrow(), ReplacementHint::default());
 
-    release_tx.send(()).expect("fake server waits");
+    release_tx.send(()).expect("fake relay waits");
     wait_for_hint(&mut hint, hint_state(Some(replacement), 0, false)).await;
-    let _relay = fake_relay.await.expect("fake server task");
+    let _relay = fake_relay.await.expect("fake relay task");
 }
 
 #[tokio::test]
@@ -189,9 +189,9 @@ async fn an_interrupted_subscription_pauses_the_hint_until_resubscribed() {
     wait_for_hint(&mut hint, hint_state(Some(replacement), 0, false)).await;
 
     wait_for_hint(&mut hint, hint_state(None, 1, true)).await;
-    release_tx.send(()).expect("fake server waits");
+    release_tx.send(()).expect("fake relay waits");
     wait_for_hint(&mut hint, hint_state(Some(replacement), 1, false)).await;
-    let _relay = fake_relay.await.expect("fake server task");
+    let _relay = fake_relay.await.expect("fake relay task");
     assert!(
         timeout(Duration::from_millis(100), endpoint.closed())
             .await
@@ -233,8 +233,8 @@ async fn goaway_keeps_the_last_hint_without_resubscribing() {
 
     let (resubscribed, _connection, _session) = timeout(STEP, fake_relay)
         .await
-        .expect("fake server finishes")
-        .expect("fake server task");
+        .expect("fake relay finishes")
+        .expect("fake relay task");
     assert!(!resubscribed, "GOAWAY forbids resubscription");
     assert_eq!(*hint.borrow(), hint_state(Some(replacement), 0, false));
 }
@@ -284,5 +284,5 @@ async fn a_failed_subscription_pauses_replacement_before_the_resubscribe_delay()
 
     // The hint stands, in case GOAWAY ended the subscription, but replacement pauses at once.
     wait_for_hint(&mut hint, hint_state(Some(replacement), 0, true)).await;
-    let _relay = fake_relay.await.expect("fake server task");
+    let _relay = fake_relay.await.expect("fake relay task");
 }

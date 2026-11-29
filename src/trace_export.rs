@@ -57,10 +57,10 @@ const EXPORT_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Which runtime exports spans. Sets the `service.name` resource attribute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TraceRole {
-    /// A Server runtime. Its generation becomes the `service.instance.id` resource attribute,
+    /// A Relay runtime. Its generation becomes the `service.instance.id` resource attribute,
     /// matching the `target_info` metric, so every exported span carries it.
     Relay(crate::RelayRuntimeGeneration),
-    /// A Client runtime. Its resource has no `service.instance.id`.
+    /// An Endpoint runtime. Its resource has no `service.instance.id`.
     Endpoint,
 }
 
@@ -356,7 +356,7 @@ fn provider_builder(
         .with_resource(resource(role))
 }
 
-/// Process resource: `service.name`, `service.version` and, for a Server, `service.instance.id`.
+/// Process resource: `service.name`, `service.version` and, for a Relay, `service.instance.id`.
 fn resource(role: TraceRole) -> Resource {
     let resource = Resource::builder_empty()
         .with_service_name(role.service_name())
@@ -592,7 +592,7 @@ pub(crate) mod test_support {
     }
 
     impl CapturedSpans {
-        /// Capture as a Server with a fresh generation.
+        /// Capture as a Relay with a fresh generation.
         pub(crate) fn new(sample_ratio: f64) -> Self {
             Self::with_role(
                 sample_ratio,

@@ -177,8 +177,8 @@ mod tests {
 
     async fn bind() -> MetricsListener {
         MetricsListener::bind(
-            "server",
-            "server.metrics-bind-address",
+            "relay",
+            "metrics-listeners",
             "127.0.0.1:0".parse().expect("literal address"),
             Arc::new(Fixed),
         )
@@ -268,13 +268,8 @@ mod tests {
     async fn bind_failure_returns_none_without_panicking() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = occupied.local_addr().expect("address");
-        let listener = MetricsListener::bind(
-            "server",
-            "server.metrics-bind-address",
-            address,
-            Arc::new(Fixed),
-        )
-        .await;
+        let listener =
+            MetricsListener::bind("relay", "metrics-listeners", address, Arc::new(Fixed)).await;
         assert!(listener.is_none());
     }
 }

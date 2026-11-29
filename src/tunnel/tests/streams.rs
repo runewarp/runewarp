@@ -56,26 +56,26 @@ async fn assignment_delivers_initial_bytes_without_an_endpoint_round_trip_and_ha
     endpoint_stream
         .write_all(b"server-hello")
         .await
-        .expect("Client bytes sent");
-    endpoint_stream.shutdown().await.expect("Client FIN");
+        .expect("Endpoint bytes sent");
+    endpoint_stream.shutdown().await.expect("Endpoint FIN");
     let mut from_endpoint = Vec::new();
     relay_stream
         .read_to_end(&mut from_endpoint)
         .await
-        .expect("Server reads to Client FIN");
+        .expect("Relay reads to Endpoint FIN");
     assert_eq!(from_endpoint, b"server-hello");
 
-    // The Server direction stays open after the Client's FIN.
+    // The Relay direction stays open after the Endpoint's FIN.
     relay_stream
         .write_all(b"late")
         .await
-        .expect("Server bytes after half-close");
-    relay_stream.shutdown().await.expect("Server FIN");
+        .expect("Relay bytes after half-close");
+    relay_stream.shutdown().await.expect("Relay FIN");
     let mut from_relay = Vec::new();
     endpoint_stream
         .read_to_end(&mut from_relay)
         .await
-        .expect("Client reads to Server FIN");
+        .expect("Endpoint reads to Relay FIN");
     assert_eq!(from_relay, b"late");
 }
 
@@ -117,7 +117,7 @@ async fn dropping_a_half_without_shutdown_resets_only_that_stream() {
     let mut received = Vec::new();
     let result = timeout(STEP, endpoint_stream.read_to_end(&mut received))
         .await
-        .expect("the Client observes the end");
+        .expect("the Endpoint observes the end");
     assert!(
         result.is_err(),
         "an aborted Visitor must not look like a clean end; read {received:?}"
@@ -150,23 +150,26 @@ async fn large_transfers_survive_a_slow_reader_in_both_directions() {
         relay_write
             .write_all(&to_endpoint)
             .await
-            .expect("Server sends");
-        relay_write.shutdown().await.expect("Server FIN");
+            .expect("Relay sends");
+        relay_write.shutdown().await.expect("Relay FIN");
     });
     let to_relay = payload.clone();
     let endpoint_sends = tokio::spawn(async move {
         endpoint_write
             .write_all(&to_relay)
             .await
-            .expect("Client sends");
-        endpoint_write.shutdown().await.expect("Client FIN");
+            .expect("Endpoint sends");
+        endpoint_write.shutdown().await.expect("Endpoint FIN");
     });
-    // The Client reads slowly, in small pieces.
+    // The Endpoint reads slowly, in small pieces.
     let endpoint_reads = tokio::spawn(async move {
         let mut received = Vec::with_capacity(SIZE);
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let read = endpoint_read.read(&mut buffer).await.expect("Client reads");
+            let read = endpoint_read
+                .read(&mut buffer)
+                .await
+                .expect("Endpoint reads");
             if read == 0 {
                 return received;
             }
@@ -182,21 +185,21 @@ async fn large_transfers_survive_a_slow_reader_in_both_directions() {
         relay_read.read_to_end(&mut relay_received),
     )
     .await
-    .expect("Server receives everything")
-    .expect("Server reads");
+    .expect("Relay receives everything")
+    .expect("Relay reads");
 
     let endpoint_received = timeout(Duration::from_secs(30), endpoint_reads)
         .await
-        .expect("Client receives everything")
-        .expect("Client reader task");
+        .expect("Endpoint receives everything")
+        .expect("Endpoint reader task");
     timeout(STEP, relay_sends)
         .await
-        .expect("Server send finishes")
-        .expect("Server send task");
+        .expect("Relay send finishes")
+        .expect("Relay send task");
     timeout(STEP, endpoint_sends)
         .await
-        .expect("Client send finishes")
-        .expect("Client send task");
+        .expect("Endpoint send finishes")
+        .expect("Endpoint send task");
     assert_eq!(Sha256::digest(&endpoint_received), expected);
     assert_eq!(Sha256::digest(&relay_received), expected);
 }
@@ -222,19 +225,19 @@ async fn shutdown_seals_placement_and_lets_open_tunnel_streams_finish() {
 
     // The already-placed Visitor still completes in both directions.
     endpoint_stream.write_all(b"still").await.expect("sent");
-    endpoint_stream.shutdown().await.expect("Client FIN");
+    endpoint_stream.shutdown().await.expect("Endpoint FIN");
     let mut received = Vec::new();
     relay_stream
         .read_to_end(&mut received)
         .await
-        .expect("Server reads");
+        .expect("Relay reads");
     assert_eq!(received, b"still");
-    relay_stream.shutdown().await.expect("Server FIN");
+    relay_stream.shutdown().await.expect("Relay FIN");
     let mut tail = Vec::new();
     endpoint_stream
         .read_to_end(&mut tail)
         .await
-        .expect("Client reads");
+        .expect("Endpoint reads");
     drop((relay_stream, endpoint_stream));
 
     timeout(STEP, shutdown)
@@ -248,13 +251,13 @@ async fn graceful_shutdown_waits_for_the_endpoint_to_consume_the_final_tail() {
     let (_fixture, relay, mut endpoint) = stream_pair(1).await;
     let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
     let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
-    local.shutdown().await.expect("Client half-close");
+    local.shutdown().await.expect("Endpoint half-close");
     remote
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Client FIN");
+        .expect("Endpoint FIN");
     remote.write_all(b"tail").await.expect("final bytes");
-    remote.shutdown().await.expect("Server FIN enqueued");
+    remote.shutdown().await.expect("Relay FIN enqueued");
     drop(remote);
     let shutdown = relay.shutdown(STEP);
     tokio::pin!(shutdown);
@@ -262,7 +265,7 @@ async fn graceful_shutdown_waits_for_the_endpoint_to_consume_the_final_tail() {
         timeout(Duration::from_millis(20), &mut shutdown)
             .await
             .is_err(),
-        "local completion must not terminate the Client's unread direction"
+        "local completion must not terminate the Endpoint's unread direction"
     );
     let mut tail = Vec::new();
     local
@@ -282,7 +285,7 @@ async fn graceful_shutdown_retains_visitors_queued_for_application_acceptance() 
     for index in 0..8 {
         let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
         remote.write_all(&[index]).await.expect("tail");
-        remote.shutdown().await.expect("Server FIN");
+        remote.shutdown().await.expect("Relay FIN");
     }
     // The intake task has reserved every handler, but the application has accepted none.
     wait_for_credit(&endpoint, 8, 0).await;
@@ -337,13 +340,13 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_i
             let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
             wait_for_credit(&endpoint, 1, total - 1 - usize::from(race_refill)).await;
             assert_eq!(permits.available_permits(), 0);
-            local.shutdown().await.expect("Client FIN");
+            local.shutdown().await.expect("Endpoint FIN");
             remote
                 .read_to_end(&mut Vec::new())
                 .await
-                .expect("Server EOF");
+                .expect("Relay EOF");
             remote.write_all(b"final tail").await.expect("tail");
-            remote.shutdown().await.expect("Server FIN enqueued");
+            remote.shutdown().await.expect("Relay FIN enqueued");
             drop(remote);
 
             let relay = Arc::new(relay);
@@ -353,7 +356,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_i
             });
             // Make the pending refill ready while shutdown and the DRAIN exchange run on other threads.
             drop(refill);
-            // A retained Client lease keeps the session alive while DRAIN releases only idle credit.
+            // A retained Endpoint lease keeps the session alive while DRAIN releases only idle credit.
             wait_for_credit(&endpoint, 1, 0).await;
             // This exact count also detects an uncancelled refill reserving a released permit.
             assert_eq!(permits.available_permits(), total - 1);
@@ -419,7 +422,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_i
                 }
             })
             .await
-            .expect("all permits recover with both Client handles retained");
+            .expect("all permits recover with both Endpoint handles retained");
             assert_eq!(endpoint.guard_rejections(), 0);
             assert_eq!(sibling_endpoint.guard_rejections(), 0);
         }
@@ -433,12 +436,12 @@ async fn graceful_shutdown_deadline_still_resets_an_endpoint_retaining_a_visitor
     let (_fixture, relay, mut endpoint) = stream_pair(1).await;
     let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
     let mut local = endpoint.accept_tunnel_stream().await.expect("handoff");
-    local.shutdown().await.expect("Client FIN");
+    local.shutdown().await.expect("Endpoint FIN");
     remote
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Server EOF");
-    remote.shutdown().await.expect("Server FIN");
+        .expect("Relay EOF");
+    remote.shutdown().await.expect("Relay FIN");
     drop(remote);
     timeout(STEP, relay.shutdown(Duration::from_millis(20)))
         .await
@@ -460,7 +463,7 @@ async fn a_closed_connection_opens_no_tunnel_streams() {
         {}
     })
     .await
-    .expect("the Server observes the closed connection");
+    .expect("the Relay observes the closed connection");
 }
 
 #[tokio::test]
@@ -484,10 +487,10 @@ async fn visitors_use_relay_opened_webtransport_streams_with_permit_backed_credi
             fast_timing()
         ),
     );
-    let _relay = relay.expect("Server");
-    let mut endpoint = endpoint.expect("Client");
+    let _relay = relay.expect("Relay");
+    let mut endpoint = endpoint.expect("Endpoint");
     // Stream 4 is the mandatory session. A raw draft07 prefix proves the carrier independently
-    // of the Server adapter and requires no new Client request for this Visitor.
+    // of the Relay adapter and requires no new Endpoint request for this Visitor.
     let (mut send, _recv) = timeout(STEP, raw_relay.open_bi())
         .await
         .expect("permit-backed QUIC credit")
@@ -544,7 +547,7 @@ async fn a_full_idle_credit_burst_and_concurrency_up_to_the_aggregate_budget_hav
             let stream = match relay.open_tunnel_stream(STEP).await {
                 Ok(stream) => stream,
                 Err(error) => panic!(
-                    "Visitor {}: {error:?}; Client active+idle={:?}, guard resets={}",
+                    "Visitor {}: {error:?}; Endpoint active+idle={:?}, guard resets={}",
                     index + 1,
                     endpoint.visitor_credit_counts(),
                     endpoint.guard_rejections()
@@ -587,17 +590,17 @@ async fn finished_visitors_release_handlers_before_replacement_work_under_normal
             .expect("Visitor credit");
         let stream = endpoint.accept_tunnel_stream().await.expect("Visitor");
         let (mut read, mut write) = stream.into_split();
-        remote.shutdown().await.expect("Server FIN");
+        remote.shutdown().await.expect("Relay FIN");
         let mut bytes = Vec::new();
-        read.read_to_end(&mut bytes).await.expect("Client EOF");
-        write.shutdown().await.expect("Client FIN");
+        read.read_to_end(&mut bytes).await.expect("Endpoint EOF");
+        write.shutdown().await.expect("Endpoint FIN");
         drop(write);
         assert_eq!(
             endpoint.visitor_credit_counts().0,
             1,
             "read half retains handler permit"
         );
-        remote.read_to_end(&mut bytes).await.expect("Server EOF");
+        remote.read_to_end(&mut bytes).await.expect("Relay EOF");
         drop((read, remote));
     }
     wait_for_credit(&endpoint, 0, 2).await;
@@ -804,16 +807,16 @@ async fn finished_transport_credit_is_guarded_until_the_handler_releases_its_per
         .accept_tunnel_stream()
         .await
         .expect("first Visitor");
-    remote.shutdown().await.expect("Server FIN");
+    remote.shutdown().await.expect("Relay FIN");
     local
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Client EOF");
-    local.shutdown().await.expect("Client FIN");
+        .expect("Endpoint EOF");
+    local.shutdown().await.expect("Endpoint FIN");
     remote
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Server EOF");
+        .expect("Relay EOF");
     // Quinn can free FIN/ACK/EOF transport state while the handler retains both handles.
     let mut excess = relay
         .open_tunnel_stream(STEP)
@@ -857,8 +860,8 @@ async fn wrong_stale_and_truncated_prefixes_never_reach_visitor_handlers() {
         ),
         EndpointTunnel::establish(endpoint_connection, &hostname, budget(4)),
     );
-    let relay = relay.expect("Server");
-    let mut endpoint = endpoint.expect("Client");
+    let relay = relay.expect("Relay");
+    let mut endpoint = endpoint.expect("Endpoint");
     wait_for_credit(&endpoint, 0, 4).await;
     // GET zero is not a session; twelve is unregistered; the final prefix truncates its ID.
     for prefix in [&[0x40, 0x41, 0][..], &[0x40, 0x41, 12], &[0x40, 0x41, 0x40]] {
@@ -932,9 +935,9 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
                         .write_all(&[worker, iteration])
                         .await
                         .expect("request");
-                    stream.shutdown().await.expect("Server FIN");
+                    stream.shutdown().await.expect("Relay FIN");
                     let mut response = Vec::new();
-                    stream.read_to_end(&mut response).await.expect("Server EOF");
+                    stream.read_to_end(&mut response).await.expect("Relay EOF");
                     assert_eq!(response, [worker, iteration]);
                     if let Some(barrier) = &barrier {
                         barrier.wait().await;
@@ -950,7 +953,7 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
                     stream = endpoint.accept_tunnel_stream() => break stream.expect("Visitor handoff"),
                     result = remote_tasks.join_next(), if !remote_tasks.is_empty() => {
                         if let Some(Err(error)) = result {
-                            panic!("Server worker failed: {error}; active+idle={:?}, guard resets={}", endpoint.visitor_credit_counts(), endpoint.guard_rejections());
+                            panic!("Relay worker failed: {error}; active+idle={:?}, guard resets={}", endpoint.visitor_credit_counts(), endpoint.guard_rejections());
                         }
                     }
                 }
@@ -959,9 +962,9 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
             handlers.spawn(async move {
                 let (mut read, mut write) = stream.into_split();
                 let mut request = Vec::new();
-                read.read_to_end(&mut request).await.expect("Client EOF");
+                read.read_to_end(&mut request).await.expect("Endpoint EOF");
                 write.write_all(&request).await.expect("response");
-                write.shutdown().await.expect("Client FIN");
+                write.shutdown().await.expect("Endpoint FIN");
                 // Exercise both final-half orders while Quinn's driver runs on other threads.
                 if request[0] % 2 == 0 {
                     drop(read);
@@ -981,7 +984,7 @@ async fn concurrent_completion(permits: usize, release_barrier: bool) {
             result.expect("handler");
         }
         while let Some(result) = remote_tasks.join_next().await {
-            result.expect("Server worker");
+            result.expect("Relay worker");
         }
         wait_for_credit(&endpoint, 0, permits).await;
         assert_eq!(endpoint.guard_rejections(), 0);
@@ -1038,7 +1041,7 @@ async fn connection_loss_releases_idle_and_active_permits_across_shared_connecti
         }
     })
     .await
-    .expect("all idle and active capacity returned with Client handles retained");
+    .expect("all idle and active capacity returned with Endpoint handles retained");
     assert_eq!(endpoint.guard_rejections(), 0);
     assert_eq!(other_endpoint.guard_rejections(), 0);
 }

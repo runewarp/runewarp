@@ -108,7 +108,7 @@ label_enum!(AcmeMetricEvent, "event", {
     ChallengeHandled => "challenge_handled",
 });
 
-/// Lock-free views of Server admission state. Per-source, per-Tunnel and per-identity limits
+/// Lock-free views of Relay admission state. Per-source, per-Tunnel and per-identity limits
 /// have no in-use series: their usage is per key, and keys are never labels.
 #[derive(Debug, Default)]
 pub(crate) struct RelayAdmissionGauges {
@@ -138,7 +138,7 @@ impl AdmissionInUse {
     }
 }
 
-/// Shared handle for one Server runtime; clones update the same series.
+/// Shared handle for one Relay runtime; clones update the same series.
 #[derive(Clone, Debug)]
 pub(crate) struct RelayMetrics(Arc<Inner>);
 
@@ -170,7 +170,7 @@ struct Inner {
 }
 
 impl RelayMetrics {
-    /// `generation` is the Server runtime generation, exported as `service.instance.id`.
+    /// `generation` is the Relay runtime generation, exported as `service.instance.id`.
     pub(crate) fn new(
         generation: impl fmt::Display,
         managed: bool,
@@ -330,7 +330,7 @@ impl VisitorTracker {
         self.finish_rejected(reason);
     }
 
-    /// A TLS-ALPN-01 challenge for the Server hostname, counted by `runewarp_acme_events_total`.
+    /// A TLS-ALPN-01 challenge for the Relay hostname, counted by `runewarp_acme_events_total`.
     pub(crate) fn acme_challenge(mut self) {
         self.stage = VisitorStage::Done;
     }

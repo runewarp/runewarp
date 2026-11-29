@@ -134,7 +134,7 @@ impl CertificateStore {
         }
         result.inner.recover_manifest()?;
         // A new owner re-establishes durability after an interrupted publication. Failure
-        // blocks ACME entirely; an already installed serving snapshot remains independent.
+        // blocks ACME entirely; an already installed Relay certificate snapshot remains independent.
         result.inner.sync_committed()?;
         result.inner.prune()?;
         Ok(result)
@@ -636,6 +636,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<File> {
 fn invalid_state() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "invalid committed Server certificate state",
+        "invalid committed Relay certificate state",
     )
 }

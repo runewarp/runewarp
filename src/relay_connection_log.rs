@@ -1,4 +1,4 @@
-//! Server connection correlation, allocated at accept and retained across owned tasks.
+//! Relay connection correlation, allocated at accept and retained across owned tasks.
 
 use std::future::Future;
 use std::io;
@@ -29,7 +29,7 @@ impl ConnectionLogContext {
         let connection_id = loop {
             let next = previous
                 .checked_add(1)
-                .ok_or_else(|| io::Error::other("Server connection IDs exhausted"))?;
+                .ok_or_else(|| io::Error::other("Relay connection IDs exhausted"))?;
             match LAST_CONNECTION_ID.compare_exchange_weak(
                 previous,
                 next,

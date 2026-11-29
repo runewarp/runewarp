@@ -81,7 +81,7 @@ impl ControlFixture {
     async fn start(material: &ControlMtlsMaterial) -> Self {
         let listener = TcpListener::bind(localhost(0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let acceptor = build_relay_acceptor(material);
+        let acceptor = build_control_acceptor(material);
         let metrics = Arc::new(FixtureMetrics::new());
         let (snapshot_tx, snapshot_rx) = mpsc::unbounded_channel();
         let snapshot_rx = Arc::new(AsyncMutex::new(snapshot_rx));
@@ -1033,19 +1033,19 @@ fn root_store_with(certificate: &CertificateDer<'static>) -> RootCertStore {
     roots
 }
 
-fn build_relay_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
+fn build_control_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
     let endpoint_verifier =
         PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]).verifier();
 
-    let relay_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(material.relay_cert_pem.as_bytes())
+    let control_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(material.control_cert_pem.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
-    let relay_key = PrivateKeyDer::from_pem_slice(material.relay_key_pem.as_bytes()).unwrap();
+    let control_key = PrivateKeyDer::from_pem_slice(material.control_key_pem.as_bytes()).unwrap();
 
     let mut config = ServerConfig::builder()
         .with_client_cert_verifier(endpoint_verifier)
-        .with_single_cert(relay_certs, relay_key)
+        .with_single_cert(control_certs, control_key)
         .unwrap();
     config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
     TlsAcceptor::from(Arc::new(config))

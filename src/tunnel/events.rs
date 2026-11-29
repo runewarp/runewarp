@@ -1,6 +1,6 @@
 //! Tunnel event-stream snapshots and their SSE wire encoding.
 //!
-//! The Server sends its full current snapshot as the first event of every subscription and again
+//! The Relay sends its full current snapshot as the first event of every subscription and again
 //! whenever it changes. There is no event history, `Last-Event-ID`, or acknowledgment: a new
 //! subscription always starts from the current snapshot.
 
@@ -27,17 +27,17 @@ pub(crate) const TUNNEL_EVENT_SSE_LIMITS: SseLimits = SseLimits {
 /// Comment frame that keeps a quiet event stream observably alive.
 pub(crate) const KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
 
-/// Opaque identifier of one Server process incarnation.
+/// Opaque identifier of one Relay process incarnation.
 ///
-/// A Server mints a fresh UUIDv7 at startup. It is neither a credential nor enrollment identity;
-/// Clients only compare values to tell one runtime generation of the same Server from another.
+/// A Relay mints a fresh UUIDv7 at startup. It is neither a credential nor enrollment identity;
+/// Endpoints only compare values to tell one runtime generation of the same Relay from another.
 /// UUIDv7 embeds its millisecond mint time, which it reveals. Generations from different processes
 /// sort by that timestamp only to the millisecond; Core never relies on their order.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct RelayRuntimeGeneration(Uuid);
 
 impl RelayRuntimeGeneration {
-    /// Mint a fresh generation for a starting Server process.
+    /// Mint a fresh generation for a starting Relay process.
     pub fn generate() -> Self {
         Self(Uuid::now_v7())
     }
@@ -66,13 +66,13 @@ impl fmt::Debug for RelayRuntimeGeneration {
     }
 }
 
-/// Full Server snapshot delivered on the Tunnel event stream.
+/// Full Relay snapshot delivered on the Tunnel event stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TunnelEventState {
-    /// Generation of the Server runtime serving this connection.
+    /// Generation of the Relay runtime serving this connection.
     pub relay_generation: RelayRuntimeGeneration,
-    /// Replacement hint: another runtime generation behind the same Server address that Clients
-    /// may open a candidate connection to. `None` when the Server advertises no replacement.
+    /// Replacement hint: another runtime generation behind the same Relay address that Endpoints
+    /// may open a candidate connection to. `None` when the Relay advertises no replacement.
     pub replacement_generation: Option<RelayRuntimeGeneration>,
 }
 
@@ -116,7 +116,7 @@ impl TunnelEventError {
 }
 
 impl TunnelEventState {
-    /// Snapshot of a Server running `relay_generation` with no replacement hint.
+    /// Snapshot of a Relay running `relay_generation` with no replacement hint.
     pub(crate) fn current(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
             relay_generation,
@@ -163,9 +163,9 @@ impl TunnelEventState {
     }
 }
 
-/// Server-wide source of the current Tunnel event-stream snapshot.
+/// Relay-wide source of the current Tunnel event-stream snapshot.
 ///
-/// Every Tunnel connection of one Server runtime follows the same source. Publishing a new
+/// Every Tunnel connection of one Relay runtime follows the same source. Publishing a new
 /// replacement hint wakes each live subscription, which writes only the latest snapshot: a
 /// subscription blocked on flow control coalesces intermediate changes instead of queueing them.
 #[derive(Clone, Debug)]
@@ -174,7 +174,7 @@ pub struct RelayTunnelEvents {
 }
 
 impl RelayTunnelEvents {
-    /// Source for a Server running `relay_generation`, starting with no replacement hint.
+    /// Source for a Relay running `relay_generation`, starting with no replacement hint.
     pub fn new(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
             snapshot: Arc::new(watch::Sender::new(TunnelEventState::current(
@@ -183,7 +183,7 @@ impl RelayTunnelEvents {
         }
     }
 
-    /// Generation of this Server runtime.
+    /// Generation of this Relay runtime.
     pub fn relay_generation(&self) -> RelayRuntimeGeneration {
         self.snapshot.borrow().relay_generation
     }

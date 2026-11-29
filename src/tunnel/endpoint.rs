@@ -1,4 +1,4 @@
-//! Client side of an HTTP/3 Tunnel connection.
+//! Endpoint side of an HTTP/3 Tunnel connection.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -26,24 +26,24 @@ use super::{
 type ClientSendRequest = SendRequest<h3_quinn::OpenStreams, Bytes>;
 type ClientRequestStream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-/// Client-owned HTTP/3 Tunnel connection whose Server passed the event-stream gate.
+/// Endpoint-owned HTTP/3 Tunnel connection whose Relay passed the event-stream gate.
 ///
-/// Establishment waits for the Server's first valid snapshot and WebTransport session CONNECT, so a
+/// Establishment waits for the Relay's first valid snapshot and WebTransport session CONNECT, so a
 /// caller may offer availability as soon as it holds this handle. The subscription follows the
 /// connection lifetime: it resubscribes after an end, failure, or silence while the connection
 /// remains usable, and stops once GOAWAY forbids new requests. An incompatible event or a changed
 /// generation closes the connection with `H3_GENERAL_PROTOCOL_ERROR`.
 ///
 /// After the gate and WebTransport session establishment it keeps up to [`MAX_IDLE_VISITOR_CREDIT`]
-/// idle credits reserved, each holding one permit from the Client-instance stream budget, and
+/// idle credits reserved, each holding one permit from the Endpoint-instance stream budget, and
 /// replenishes credit as permits become available until WebTransport DRAIN releases idle capacity.
 /// GOAWAY alone preserves reservations for committed Visitors. Visitor streams are delivered by
 /// [`EndpointTunnel::accept_tunnel_stream`]. [`EndpointTunnel::withdrawal`] withdraws the
-/// connection from placement during graceful Client shutdown.
+/// connection from placement during graceful Endpoint shutdown.
 ///
 /// A candidate attempt ([`EndpointTunnel::establish_candidate`]) additionally requires the first
 /// snapshot to name an expected generation before it opens the WebTransport session.
-/// [`EndpointTunnel::replacement_hint`] reports the replacement hint the Client may act on.
+/// [`EndpointTunnel::replacement_hint`] reports the replacement hint the Endpoint may act on.
 ///
 /// Dropping the handle closes the connection immediately with `H3_NO_ERROR`.
 pub struct EndpointTunnel {
@@ -66,9 +66,9 @@ pub struct EndpointTunnel {
 
 impl EndpointTunnel {
     /// Start HTTP/3 on an authenticated Tunnel connection to `server_hostname`, wait for the
-    /// Server's first valid event-stream state, establish a WebTransport session, then offer credit.
+    /// Relay's first valid event-stream state, establish a WebTransport session, then offer credit.
     ///
-    /// `stream_budget` is the Client-instance stream-handler budget shared by every Tunnel
+    /// `stream_budget` is the Endpoint-instance stream-handler budget shared by every Tunnel
     /// connection; each idle credit or active stream holds one permit until its Tunnel stream drops.
     pub async fn establish(
         connection: quinn::Connection,
@@ -106,7 +106,7 @@ impl EndpointTunnel {
         .await
     }
 
-    /// Production establishment reporting Client-instance budget saturation to `observer`, with
+    /// Production establishment reporting Endpoint-instance budget saturation to `observer`, with
     /// an optional candidate generation check.
     pub(crate) async fn establish_with_budget_observer(
         connection: quinn::Connection,
@@ -237,7 +237,7 @@ impl EndpointTunnel {
             }
         };
         // A candidate that reached another runtime, including the primary's, is not a failure of
-        // the Server; it closes cleanly before any session or credit exists.
+        // the Relay; it closes cleanly before any session or credit exists.
         if expected_generation.is_some_and(|expected| expected != initial.relay_generation) {
             close_connection(&connection, Code::H3_NO_ERROR);
             return Err(TunnelError::WrongGeneration);
@@ -247,7 +247,7 @@ impl EndpointTunnel {
             .method(Method::CONNECT)
             .uri(format!("https://{relay_hostname}{TUNNEL_SESSION_PATH}"))
             .body(())
-            .expect("a Server hostname forms a valid WebTransport session URI");
+            .expect("a Relay hostname forms a valid WebTransport session URI");
         // Apply the same duration policy separately to the event gate and WebTransport CONNECT.
         let session = match timeout(timing.initial_state_deadline, wt_client.connect(request)).await
         {
@@ -265,7 +265,7 @@ impl EndpointTunnel {
             }
         };
         // Intake never waits for handlers. Every queued stream owns a budget permit, which
-        // bounds this queue by the Client-instance budget despite its unbounded channel API.
+        // bounds this queue by the Endpoint-instance budget despite its unbounded channel API.
         let (assigned_sender, assigned) = mpsc::unbounded_channel();
         let credits = super::credit::VisitorCredits::new(
             connection.clone(),
@@ -338,7 +338,7 @@ impl EndpointTunnel {
                             Some(stream) => stream,
                             None => {
                                 let _ = session.close(0, "").await;
-                                // The Server owns whole-Tunnel close after our completion ack.
+                                // The Relay owns whole-Tunnel close after our completion ack.
                                 session_connection.closed().await;
                                 break;
                             }
@@ -423,7 +423,7 @@ impl EndpointTunnel {
         }
     }
 
-    /// Wait for a Server-opened Visitor stream on this connection's WebTransport session.
+    /// Wait for a Relay-opened Visitor stream on this connection's WebTransport session.
     ///
     /// Returns `None` once the connection closes or session intake ends. GOAWAY alone keeps the
     /// session alive so already-placed Visitors can finish.
@@ -437,10 +437,10 @@ impl EndpointTunnel {
     /// Withdraw this connection from placement and close it.
     ///
     /// Idle Visitor credit replenishment stops at once, but offered credit stays reserved so
-    /// Visitors the Server commits before its withdrawal commit keep their permits. The returned
+    /// Visitors the Relay commits before its withdrawal commit keep their permits. The returned
     /// future sends bodyless `PUT /v1/tunnel/withdrawal`, retrying once on a fresh request stream
     /// after a response-less failure or `408`. A bodyless `204` with FIN is recorded at once (see
-    /// [`Self::withdrawal_confirmed`]) and releases idle permits to the Client-instance budget;
+    /// [`Self::withdrawal_confirmed`]) and releases idle permits to the Endpoint-instance budget;
     /// the future then waits for local Visitor leases to drain, so final bytes already in flight
     /// reach their handlers. It always ends by closing the connection with `H3_NO_ERROR`; dropping
     /// it early leaves closing to the caller.
@@ -482,28 +482,28 @@ impl EndpointTunnel {
         }
     }
 
-    /// Whether the Server has confirmed withdrawal quiescence with `204`, even if local Visitor
+    /// Whether the Relay has confirmed withdrawal quiescence with `204`, even if local Visitor
     /// leases are still draining.
     pub fn withdrawal_confirmed(&self) -> bool {
         *self.withdrawal_confirmed.borrow()
     }
 
-    /// Close immediately when the Client runtime stops.
+    /// Close immediately when the Endpoint runtime stops.
     pub fn close(&self) {
         close_connection(&self.connection, Code::H3_NO_ERROR);
     }
 
-    /// Runtime generation of the Server this connection reached.
+    /// Runtime generation of the Relay this connection reached.
     pub fn relay_generation(&self) -> RelayRuntimeGeneration {
         self.state.borrow().relay_generation
     }
 
-    /// Latest Server event-stream state.
+    /// Latest Relay event-stream state.
     pub fn event_state(&self) -> watch::Receiver<TunnelEventState> {
         self.state.clone()
     }
 
-    /// Replacement hint the Client may act on for this connection.
+    /// Replacement hint the Endpoint may act on for this connection.
     ///
     /// The sender drops when event following stops: after connection loss, an incompatible
     /// event, or GOAWAY. GOAWAY keeps the last valid hint.
@@ -554,20 +554,20 @@ impl Drop for EndpointTunnel {
 struct EstablishOptions {
     timing: TunnelTiming,
     budget_observer: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    /// Client-instance credit gauges; tests and library callers get detached ones.
+    /// Endpoint-instance credit gauges; tests and library callers get detached ones.
     credit_gauges: crate::metrics::CreditGauges,
     /// Candidate attempts require the first snapshot to name this generation.
     expected_generation: Option<RelayRuntimeGeneration>,
 }
 
-/// The replacement hint a Client may act on for one connection.
+/// The replacement hint an Endpoint may act on for one connection.
 ///
 /// `generation` is the current subscription's hint. It is `None` when the snapshot carries no
-/// hint, when the hint names this connection's own generation, and while the Client resubscribes
+/// hint, when the hint names this connection's own generation, and while the Endpoint resubscribes
 /// after an interrupted subscription. `interruptions` counts those interruptions, so an observer
 /// that misses the cleared value still sees that one happened.
 ///
-/// `paused` is set as soon as a subscription ends, before the Client knows why. A resubscription
+/// `paused` is set as soon as a subscription ends, before the Endpoint knows why. A resubscription
 /// GOAWAY refuses clears it and leaves `generation` standing, because GOAWAY is not an
 /// interruption. Any other resubscription counts an interruption, and the next valid snapshot
 /// clears the pause. Replacement must not join a candidate while paused.
@@ -581,30 +581,30 @@ pub struct ReplacementHint {
 /// How placement withdrawal on one connection ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WithdrawalOutcome {
-    /// The Server confirmed quiescence with a bodyless `204`.
+    /// The Relay confirmed quiescence with a bodyless `204`.
     Confirmed,
     /// Quiescence was not confirmed; active Visitors may have been terminated.
     Unconfirmed(UnconfirmedDrain),
-    /// The Server rejected a correct request or sent a malformed confirmation.
+    /// The Relay rejected a correct request or sent a malformed confirmation.
     ProtocolFailure(ProtocolFailure),
 }
 
 /// Why a withdrawal drain stayed unconfirmed. Ordinary network uncertainty, not a failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnconfirmedDrain {
-    /// The connection closed before confirmation, including Server revocation and shutdown.
+    /// The connection closed before confirmation, including Relay revocation and shutdown.
     ConnectionLost,
     /// The one same-connection retry also failed without a response or with `408`.
     RetryExhausted,
     /// GOAWAY forbids new requests on this connection.
     RequestsForbidden,
-    /// The Client-instance graceful-shutdown deadline expired.
+    /// The Endpoint-instance graceful-shutdown deadline expired.
     Deadline,
     /// Fast shutdown superseded the withdrawal.
     FastShutdown,
 }
 
-/// A withdrawal protocol-contract violation by the Server.
+/// A withdrawal protocol-contract violation by the Relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProtocolFailure {
     /// A final status other than `204` or a retryable `408`.
@@ -750,7 +750,7 @@ async fn subscribe(
     let request = Request::get(events_uri)
         .header(header::ACCEPT, "text/event-stream")
         .body(())
-        .map_err(|_| TunnelError::Incompatible("invalid-server-hostname"))?;
+        .map_err(|_| TunnelError::Incompatible("invalid-relay-hostname"))?;
     let mut stream = send_request
         .send_request(request)
         .await
@@ -897,7 +897,7 @@ impl EventFollower {
     }
 
     /// Resubscribe until a valid subscription starts. `None` when the connection closed, GOAWAY
-    /// forbids new requests, or the Server became incompatible.
+    /// forbids new requests, or the Relay became incompatible.
     ///
     /// The first request GOAWAY does not refuse clears the replacement hint and counts an
     /// interruption, so replacement never acts on a hint from a subscription that failed.

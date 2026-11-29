@@ -7,7 +7,7 @@ use crate::identity::{
     spki_fingerprint, write_lowercase_hex,
 };
 
-/// Stable pinned-public-key Server identity used to authenticate to Control.
+/// Stable pinned-public-key Relay identity used to authenticate to Control.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RelayIdentity([u8; 32]);
 
@@ -51,11 +51,11 @@ impl fmt::Display for ParseRelayIdentityError {
         match self {
             Self::WrongLength => write!(
                 formatter,
-                "server identity must be 64 lowercase hex characters"
+                "relay identity must be 64 lowercase hex characters"
             ),
             Self::InvalidHex => write!(
                 formatter,
-                "server identity must use lowercase hex without separators"
+                "relay identity must use lowercase hex without separators"
             ),
         }
     }
@@ -63,7 +63,7 @@ impl fmt::Display for ParseRelayIdentityError {
 
 impl std::error::Error for ParseRelayIdentityError {}
 
-/// Read the externally provisioned Server identity key and derive its fingerprint.
+/// Read the externally provisioned Relay identity key and derive its fingerprint.
 pub fn read_relay_identity(path: &Path) -> Result<RelayIdentity, IdentityKeyFileError> {
     Ok(IdentityKey::read(path)?.relay_identity())
 }

@@ -36,7 +36,7 @@ label_enum!(BackendDirection, "direction", {
     FromBackend => "from_backend",
 });
 
-/// Shared handle for one Client instance; clones update the same series.
+/// Shared handle for one Endpoint instance; clones update the same series.
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointMetrics(Arc<Inner>);
 
@@ -52,14 +52,14 @@ struct Inner {
     backend_bytes: LabelledCounter<BackendDirection>,
 }
 
-/// Visitor credit state across every Tunnel connection of one Client instance.
+/// Visitor credit state across every Tunnel connection of one Endpoint instance.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreditGauges {
-    /// Idle permit-backed credit currently offered to Servers.
+    /// Idle permit-backed credit currently offered to Relays.
     pub(crate) available: Gauge,
     /// Visitor streams holding a permit, from stream accept until both stream halves drop.
     pub(crate) active: Gauge,
-    /// Every Visitor stream a Server opened that reached this Client instance.
+    /// Every Visitor stream a Relay opened that reached this Endpoint instance.
     visitors_handled: Counter,
     visitors_rejected: Arc<LabelledCounter<EndpointVisitorRejectReason>>,
 }

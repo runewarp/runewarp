@@ -118,7 +118,7 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
                 .is_err(),
             "257th Visitor must wait at configured capacity"
         );
-        // Keep all admitted Visitors held through the Server's real five-second open deadline.
+        // Keep all admitted Visitors held through the Relay's real five-second open deadline.
         // This checks admission, continued forwarding and the actual guard counter.
         // Single-release saturation recovery is not guaranteed; see runewarp/runewarp#267.
         let elapsed = Instant::now();
@@ -137,7 +137,7 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
     tokio::pin!(work);
     let (work, endpoint_finished) = tokio::select! {
         result = &mut work => (result, false),
-        result = &mut endpoint => (Err(format!("Client exited early: {result:?}").into()), true),
+        result = &mut endpoint => (Err(format!("Endpoint exited early: {result:?}").into()), true),
     };
     let _ = stop.send(());
     shutdown.begin_fast();

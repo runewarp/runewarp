@@ -150,7 +150,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
             "setup" => {
                 setup(&directory)?;
             }
-            "server" => {
+            "relay" => {
                 let generation = crate::RelayRuntimeGeneration::generate();
                 install_logger(crate::TraceRole::Relay(generation))?;
                 let id = std::env::var("RUNEWARP_BENCH_ID")?;
@@ -158,8 +158,8 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                 let relay =
                     crate::RelayRuntime::prepare(&config, address(0), tunnel_bind, generation)
                         .await?;
-                write_json(&directory.join(format!("server-{id}.ready")), serde_json::json!({
-                    "public": relay.visitor_addr()?.to_string(), "tunnel": relay.tunnel_addr()?.to_string(),
+                write_json(&directory.join(format!("relay-{id}.ready")), serde_json::json!({
+                    "visitor": relay.visitor_addr()?.to_string(), "tunnel": relay.tunnel_addr()?.to_string(),
                     "metrics": relay.metrics_addr().map(|address| address.to_string())
                 }))?;
                 let shutdown = relay.shutdown();
@@ -167,18 +167,18 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                     result = relay.run() => result?,
                     _ = stopping(&directory) => { shutdown.begin_fast(); }
                 }
-                write_json(&directory.join(format!("server-{id}.counts.json")), counts())?;
+                write_json(&directory.join(format!("relay-{id}.counts.json")), counts())?;
             }
-            "client" => {
+            "endpoint" => {
                 install_logger(crate::TraceRole::Endpoint)?;
                 let config = crate::load_endpoint_config(&directory.join("config.toml"))?;
                 let endpoint = crate::EndpointRuntime::prepare(&config, tunnel_bind).await?;
-                write_json(&directory.join("client.ready"), serde_json::json!({
+                write_json(&directory.join("endpoint.ready"), serde_json::json!({
                     "metrics": endpoint.metrics_addr().map(|address| address.to_string())
                 }))?;
                 let announce = async {
                     loop {
-                        write_json(&directory.join("client.counts.json"), counts()).expect("write counts");
+                        write_json(&directory.join("endpoint.counts.json"), counts()).expect("write counts");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 };
@@ -186,7 +186,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                     result = endpoint.run(async { stopping(&directory).await; Ok(crate::ShutdownMode::Fast) }) => result?,
                     _ = announce => {}
                 }
-                write_json(&directory.join("client.counts.json"), counts())?;
+                write_json(&directory.join("endpoint.counts.json"), counts())?;
             }
             "backend" => {
                 let listener = TcpListener::bind("[::1]:0").await?;

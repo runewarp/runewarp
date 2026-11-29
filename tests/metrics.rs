@@ -1,4 +1,4 @@
-//! Scrape real Server and Client runtimes after Tunnel connect, reject and close.
+//! Scrape real Relay and Endpoint runtimes after Tunnel connect, reject and close.
 
 mod common;
 
@@ -164,7 +164,7 @@ impl Fixture {
     }
 }
 
-/// One free UDP port bound on both loopback families, so `localhost` reaches the Server
+/// One free UDP port bound on both loopback families, so `localhost` reaches the Relay
 /// whichever address the resolver returns first.
 fn dual_stack_tunnel_addrs() -> Result<Vec<SocketAddr>> {
     let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -202,8 +202,8 @@ fn endpoint_config_with_backend(
     metrics_bind_address: SocketAddr,
     backend_address: &str,
 ) -> Result<EndpointConfig> {
-    fs::write(directory.join("server-ca.pem"), fixture.cert.cert.pem())?;
-    let identity_key = directory.join("client.key");
+    fs::write(directory.join("relay-ca.pem"), fixture.cert.cert.pem())?;
+    let identity_key = directory.join("endpoint.key");
     fs::write(&identity_key, &fixture.authorized.private_key_pem)?;
     let relay_address = RelayAddress::parse(&format!("localhost:{tunnel_port}"))?;
     Ok(EndpointConfig {
@@ -216,7 +216,7 @@ fn endpoint_config_with_backend(
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(directory.join("server-ca.pem")),
+        relay_trust: runewarp::RelayTrust::CaFile(directory.join("relay-ca.pem")),
         identity_key,
         services: vec![ServiceConfig {
             public_hostnames: None,
@@ -237,7 +237,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     let fixture = Fixture::new()?;
     let tunnel_addrs = dual_stack_tunnel_addrs()?;
     let relay = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
-    let relay_metrics = relay.metrics_addr().expect("server metrics bound");
+    let relay_metrics = relay.metrics_addr().expect("relay metrics bound");
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
     let relay_shutdown = shutdown.clone();
     let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
@@ -250,7 +250,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         Some(0.0)
     );
 
-    // Connect: a real Client runtime reaches the Server and offers credit.
+    // Connect: a real Endpoint runtime reaches the Relay and offers credit.
     let directory = tempfile::tempdir()?;
     let settings = endpoint_config(
         directory.path(),
@@ -261,7 +261,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     // Dual-stack wildcard: `localhost` may resolve to either loopback family.
     let endpoint =
         EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
-    let endpoint_metrics = endpoint.metrics_addr().expect("client metrics bound");
+    let endpoint_metrics = endpoint.metrics_addr().expect("endpoint metrics bound");
     let (endpoint_stop, endpoint_stopped) = oneshot::channel::<()>();
     let endpoint_run = endpoint.run(async move {
         let _ = endpoint_stopped.await;
@@ -317,7 +317,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     };
     tokio::select! {
         result = &mut endpoint_run => {
-            return Err(format!("client exited early: {:?}", result.err().map(|e| e.to_string())).into());
+            return Err(format!("endpoint exited early: {:?}", result.err().map(|e| e.to_string())).into());
         }
         result = connected_and_rejected => {
             if let Err(error) = result {
@@ -326,10 +326,10 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         }
     }
 
-    // Close: graceful Client shutdown withdraws and closes its connection.
+    // Close: graceful Endpoint shutdown withdraws and closes its connection.
     endpoint_stop
         .send(())
-        .map_err(|()| "client already stopped")?;
+        .map_err(|()| "endpoint already stopped")?;
     timeout(Duration::from_secs(10), endpoint_run)
         .await?
         .map_err(|error| error.to_string())?;
@@ -497,7 +497,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
     let fixture = Fixture::new()?;
     let tunnel_addrs = dual_stack_tunnel_addrs()?;
     let relay = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
-    let relay_metrics = relay.metrics_addr().expect("server metrics bound");
+    let relay_metrics = relay.metrics_addr().expect("relay metrics bound");
     let public = relay.visitor_addr()?;
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
     let relay_shutdown = shutdown.clone();
@@ -525,7 +525,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
     )?;
     let endpoint =
         EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
-    let endpoint_metrics = endpoint.metrics_addr().expect("client metrics bound");
+    let endpoint_metrics = endpoint.metrics_addr().expect("endpoint metrics bound");
     let (endpoint_stop, endpoint_stopped) = oneshot::channel::<()>();
     let endpoint_run = endpoint.run(async move {
         let _ = endpoint_stopped.await;
@@ -613,7 +613,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
     };
     tokio::select! {
         result = &mut endpoint_run => {
-            return Err(format!("client exited early: {:?}", result.err().map(|e| e.to_string())).into());
+            return Err(format!("endpoint exited early: {:?}", result.err().map(|e| e.to_string())).into());
         }
         result = visitors => {
             if let Err(error) = result {
@@ -624,7 +624,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
 
     endpoint_stop
         .send(())
-        .map_err(|()| "client already stopped")?;
+        .map_err(|()| "endpoint already stopped")?;
     timeout(Duration::from_secs(10), endpoint_run)
         .await?
         .map_err(|error| error.to_string())?;

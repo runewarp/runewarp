@@ -44,7 +44,7 @@ async fn relay_with_raw_endpoint(
         ),
         raw_endpoint(endpoint_connection),
     );
-    (relay.expect("server establishes"), send_request, driver)
+    (relay.expect("relay establishes"), send_request, driver)
 }
 
 #[tokio::test]
@@ -88,7 +88,7 @@ async fn a_blocked_subscription_receives_only_the_latest_snapshot() {
     let fixture = Fixture::new().expect("fixture");
     let generation = RelayRuntimeGeneration::generate();
     let events = RelayTunnelEvents::new(generation);
-    // A tiny Client stream receive window lets keepalives fill the subscription's flow control
+    // A tiny Endpoint stream receive window lets keepalives fill the subscription's flow control
     // while nothing reads it.
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(512_u32.into());
@@ -98,7 +98,7 @@ async fn a_blocked_subscription_receives_only_the_latest_snapshot() {
             roots
                 .add(
                     certificate_chain_from_pem(fixture.relay_certificate_pem.as_bytes())
-                        .expect("server certificate")
+                        .expect("relay certificate")
                         .remove(0),
                 )
                 .expect("root");
@@ -107,7 +107,7 @@ async fn a_blocked_subscription_receives_only_the_latest_snapshot() {
         certificate_chain_from_pem(fixture.endpoint_certificate_pem.as_bytes()).expect("chain"),
         private_key_from_pem(fixture.endpoint_key_pem.as_bytes()).expect("key"),
     )
-    .expect("client config");
+    .expect("endpoint config");
     endpoint_config.transport_config(Arc::new(transport));
     let connection = fixture
         .connect_with(endpoint_config)
@@ -161,7 +161,7 @@ async fn endpoint_tolerates_hints_and_keeps_its_connection() {
     )
     .await
     .expect("hint arrives")
-    .expect("client follows events");
+    .expect("endpoint follows events");
 
     assert_eq!(endpoint.relay_generation(), generation);
     assert!(
@@ -193,7 +193,7 @@ async fn endpoint_requests_event_streams_with_accept_text_event_stream() {
     let (request, _stream, _connection) = timeout(STEP, fake_relay)
         .await
         .expect("events request arrives")
-        .expect("fake server task");
+        .expect("fake relay task");
     assert_eq!(request.uri().path(), TUNNEL_EVENTS_PATH);
     assert_eq!(
         request

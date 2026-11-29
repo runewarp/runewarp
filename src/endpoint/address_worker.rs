@@ -1,10 +1,10 @@
-//! Production **Retiring** / reconnect-vs-exit policy for one **Server address** worker.
+//! Production **Retiring** / reconnect-vs-exit policy for one **Relay address** worker.
 //!
 //! The **Address controller** owns worker slots and maintenance intent. This module owns
 //! the Connected-tunnel policy every production factory must follow: Retire cancels
 //! Establishing / Reconnecting work immediately, leaves a live Connected tunnel until
 //! remote close or process **Infrastructure drain**, re-adopts without a duplicate dial,
-//! and observes connect/disconnect for **Client assignment convergence**.
+//! and observes connect/disconnect for **Endpoint assignment convergence**.
 //!
 //! While a primary connection is live, the worker also owns at most one **Candidate Tunnel
 //! connection** for its address. A replacement hint on the primary starts a candidate after a
@@ -186,7 +186,7 @@ where
             crate::runtime_log::endpoint_assignment_convergence(status);
         }
 
-        // Every active connection observes process shutdown through the shared Client-instance
+        // Every active connection observes process shutdown through the shared Endpoint-instance
         // mode and deadline. Candidates and Retire logging continue alongside until the last
         // active connection ends.
         let run_result = ConnectedAddress {
@@ -829,9 +829,7 @@ mod tests {
         addresses: Vec<RelayAddress>,
     ) {
         adapter
-            .apply(EndpointManagedInput {
-                relay_addresses: addresses,
-            })
+            .apply(EndpointManagedInput { relays: addresses })
             .await
             .expect("apply ok");
     }

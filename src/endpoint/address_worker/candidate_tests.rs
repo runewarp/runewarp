@@ -629,9 +629,7 @@ async fn static_readiness_fires_once_across_a_join_and_handover() {
 
 async fn apply(adapter: &mut crate::EndpointAssignmentAdapter, addresses: Vec<RelayAddress>) {
     adapter
-        .apply(EndpointManagedInput {
-            relay_addresses: addresses,
-        })
+        .apply(EndpointManagedInput { relays: addresses })
         .await
         .expect("apply ok");
 }

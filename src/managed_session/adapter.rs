@@ -2,7 +2,7 @@
 //!
 //! The shared session owns reconnect and applied-revision memory. Each
 //! connection lifecycle owns transport and state acknowledgment. Role-specific
-//! apply behavior lives behind this trait so Server and Client do not duplicate
+//! apply behavior lives behind this trait so Relay and Endpoint do not duplicate
 //! those concerns.
 
 use std::fmt;

@@ -1,4 +1,4 @@
-//! Client assignment convergence for managed Client Server-address maintenance.
+//! Endpoint assignment convergence for managed Endpoint Relay-address maintenance.
 //!
 //! Convergence is separate from applied revision. Retiring connections are
 //! excluded: only currently assigned addresses contribute to the aggregate.
@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use crate::RelayAddress;
 use crate::tunnel::RelayRuntimeGeneration;
 
-/// Aggregate progress of the current managed Client assignment.
+/// Aggregate progress of the current managed Endpoint assignment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndpointAssignmentConvergence {
     /// None of a non-empty assignment are connected.
@@ -230,7 +230,7 @@ mod tests {
     use crate::RelayAddress;
 
     fn address(value: &str) -> RelayAddress {
-        RelayAddress::parse(value).expect("test server address should parse")
+        RelayAddress::parse(value).expect("test Relay address should parse")
     }
 
     #[test]

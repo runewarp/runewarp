@@ -1,4 +1,4 @@
-//! Black-box integration tests for managed Server authorization apply (#155)
+//! Black-box integration tests for managed Relay authorization apply (#155)
 //! and revocation/drain semantics (#156).
 
 mod common;
@@ -222,7 +222,7 @@ impl ManagedRelayHarness {
 
     async fn start_inner(shutdown: Option<OrderlyShutdown>) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
-        let material = generate_control_mtls_material("runewarp-server-a");
+        let material = generate_control_mtls_material("runewarp-relay-a");
         let control = ControlFixture::start(&material).await;
 
         let relay_hostname = RelayHostname::try_from(RELAY_HOSTNAME).unwrap();
@@ -267,18 +267,18 @@ tunnel-listeners = ["127.0.0.1:0"]
             settings.tunnel_connection_bind_addresses.clone(),
         )
         .await
-        .expect("managed Server must bind with empty authorization");
+        .expect("managed Relay must bind with empty authorization");
 
         let visitor_addr = relay.visitor_addr().unwrap();
         let tunnel_addr = relay.tunnel_addr().unwrap();
         let readiness_addr = relay
             .readiness_addr()
-            .expect("managed Server must expose readiness");
+            .expect("managed Relay must expose readiness");
 
         let trusted_endpoint = generate_endpoint_identity().unwrap();
         let second_endpoint = generate_endpoint_identity().unwrap();
-        write_endpoint_identity_material(&tempdir.path().join("client-one"), &trusted_endpoint);
-        write_endpoint_identity_material(&tempdir.path().join("client-two"), &second_endpoint);
+        write_endpoint_identity_material(&tempdir.path().join("endpoint-one"), &trusted_endpoint);
+        write_endpoint_identity_material(&tempdir.path().join("endpoint-two"), &second_endpoint);
 
         let (app_backend_cert, app_backend_key) = make_self_signed_cert(APP_HOSTNAME);
         let (api_backend_cert, api_backend_key) = make_self_signed_cert(API_HOSTNAME);
@@ -298,7 +298,7 @@ tunnel-listeners = ["127.0.0.1:0"]
         .unwrap();
         let mut adapter = relay
             .authorization_adapter()
-            .expect("managed Server exposes authorization adapter");
+            .expect("managed Relay exposes authorization adapter");
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         // Match production: keep the Managed session through graceful drain, but
@@ -458,7 +458,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -466,9 +466,9 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     wait_for_state_revision(&harness.control.metrics, "rev-1").await;
 
     harness
-        .spawn_endpoint("client-one", app_backend.0)
+        .spawn_endpoint("endpoint-one", app_backend.0)
         .await
-        .expect("authorized tunnel client must connect after first apply");
+        .expect("authorized Endpoint must connect after first apply");
     sleep(Duration::from_millis(50)).await;
 
     let response = visitor_ping(
@@ -489,16 +489,16 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t2","public_hostnames":["{API_HOSTNAME}"],"client_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
     wait_for_state_revision(&harness.control.metrics, "rev-2").await;
 
     harness
-        .spawn_endpoint("client-two", api_backend.0)
+        .spawn_endpoint("endpoint-two", api_backend.0)
         .await
-        .expect("replacement authorization must admit the new client identity");
+        .expect("replacement authorization must admit the new Endpoint identity");
     sleep(Duration::from_millis(50)).await;
 
     let api_response = visitor_ping(
@@ -523,7 +523,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
         .await
         .expect("empty authorization must answer unrecognized_name");
     if harness
-        .spawn_endpoint("client-two", api_backend.0)
+        .spawn_endpoint("endpoint-two", api_backend.0)
         .await
         .is_ok()
     {
@@ -541,7 +541,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-bad",
         &format!(
-            r#"{{"tunnels":[{{"id":"bad-tunnel","public_hostnames":["{RELAY_HOSTNAME}"],"client_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"bad-tunnel","hostnames":["{RELAY_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
         ),
     );
     wait_for_rejected(&mut harness.event_rx, "rev-bad").await;
@@ -568,12 +568,12 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
     harness
-        .spawn_endpoint("client-one", app_backend.0)
+        .spawn_endpoint("endpoint-one", app_backend.0)
         .await
         .expect("rollback must restore tunnel admission");
     sleep(Duration::from_millis(50)).await;
@@ -667,7 +667,7 @@ async fn managed_relay_advertises_replacement_hints_and_reports_its_generation()
     let mut harness = ManagedRelayHarness::start().await;
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let tunnels = format!(
-        r#"[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]"#
+        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]"#
     );
 
     harness.push_authorization("rev-1", &format!(r#"{{"tunnels":{tunnels}}}"#));
@@ -748,7 +748,7 @@ async fn managed_relay_state_document_reports_tunnel_connections_and_visitors() 
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}},{{"id":"t2","public_hostnames":["{API_HOSTNAME}"],"client_identities":["{second}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -771,7 +771,7 @@ async fn managed_relay_state_document_reports_tunnel_connections_and_visitors() 
             .unwrap()
             .iter()
             .any(|body| body == expected.as_bytes()),
-        "exact Server state document {expected}"
+        "exact Relay state document {expected}"
     );
 
     // Moving the identity to t2 rehomes its connection: one document counts it exactly once.
@@ -779,7 +779,7 @@ async fn managed_relay_state_document_reports_tunnel_connections_and_visitors() 
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{second}"]}},{{"id":"t2","public_hostnames":["{API_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -826,15 +826,15 @@ async fn assert_relay_drain_finishes_at_visitor_completion(managed_drain: bool) 
     .await;
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let tunnels = format!(
-        r#"[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]"#
+        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]"#
     );
     harness.push_authorization("rev-live", &format!(r#"{{"tunnels":{tunnels}}}"#));
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
     wait_for_readiness_open(harness.readiness_addr).await;
     harness
-        .spawn_endpoint("client-one", backend_addr)
+        .spawn_endpoint("endpoint-one", backend_addr)
         .await
-        .expect("authorized tunnel client must connect");
+        .expect("authorized Endpoint must connect");
 
     // One Visitor stays in flight until the backend is released.
     let connector = TlsConnector::from(Arc::new(
@@ -895,7 +895,7 @@ async fn assert_relay_drain_finishes_at_visitor_completion(managed_drain: bool) 
     let mut relay_task = harness
         .relay_task
         .take()
-        .expect("harness owns the server task");
+        .expect("harness owns the Relay task");
     assert!(
         timeout(Duration::from_millis(100), &mut relay_task)
             .await
@@ -908,17 +908,17 @@ async fn assert_relay_drain_finishes_at_visitor_completion(managed_drain: bool) 
         APP_HOSTNAME,
     )
     .await
-    .expect("a draining Server places no new Visitors");
+    .expect("a draining Relay places no new Visitors");
     assert!(
         !matches!(
             timeout(
                 Duration::from_secs(1),
-                harness.spawn_endpoint("client-one", backend_addr)
+                harness.spawn_endpoint("endpoint-one", backend_addr)
             )
             .await,
             Ok(Ok(()))
         ),
-        "a draining Server refuses new Tunnel connections"
+        "a draining Relay refuses new Tunnel connections"
     );
 
     // Finishing the backend response alone leaves the Visitor's TCP write direction open.
@@ -950,7 +950,7 @@ async fn assert_relay_drain_finishes_at_visitor_completion(managed_drain: bool) 
     timeout(Duration::from_secs(3), &mut relay_task)
         .await
         .expect("drain completes at quiescence without waiting for the deadline")
-        .expect("server task")
+        .expect("Relay task")
         .expect("drain is not a failure");
     if managed_drain {
         wait_for_managed_state_document(&harness.control.metrics, "quiescent", |body| {
@@ -989,16 +989,16 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
     wait_for_readiness_open(harness.readiness_addr).await;
 
     harness
-        .spawn_endpoint("client-one", app_backend.0)
+        .spawn_endpoint("endpoint-one", app_backend.0)
         .await
-        .expect("authorized tunnel client must connect");
+        .expect("authorized Endpoint must connect");
     sleep(Duration::from_millis(50)).await;
     let response = visitor_ping(
         harness.visitor_addr,
@@ -1009,11 +1009,11 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     .expect("authorized visitor traffic must succeed");
     assert_eq!(response, *b"pong");
 
-    // Replace authorization while client-one is still connected.
+    // Replace authorization while endpoint-one is still connected.
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -1027,7 +1027,7 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     )
     .await
     .expect("revoked identity live visitor traffic must fail");
-    match connect_running_endpoint(&harness, "client-one", app_backend.0).await {
+    match connect_running_endpoint(&harness, "endpoint-one", app_backend.0).await {
         Err(_) => {}
         Ok(handle) => {
             // QUIC may surface ApplicationVerificationFailure after connect returns.
@@ -1045,7 +1045,7 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     }
 
     harness
-        .spawn_endpoint("client-two", app_backend.0)
+        .spawn_endpoint("endpoint-two", app_backend.0)
         .await
         .expect("replacement identity must connect");
     sleep(Duration::from_millis(50)).await;
@@ -1086,16 +1086,16 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
     harness.push_authorization(
         "rev-both",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-both").await;
     wait_for_readiness_open(harness.readiness_addr).await;
 
     harness
-        .spawn_dual_hostname_endpoint("client-one", app_backend.0, api_backend_addr)
+        .spawn_dual_hostname_endpoint("endpoint-one", app_backend.0, api_backend_addr)
         .await
-        .expect("dual-hostname tunnel client must connect");
+        .expect("dual-hostname Endpoint must connect");
     sleep(Duration::from_millis(50)).await;
 
     let app_response = visitor_ping(
@@ -1127,7 +1127,7 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
     harness.push_authorization(
         "rev-app-only",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-app-only").await;
@@ -1159,7 +1159,7 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
         APP_HOSTNAME,
     )
     .await
-    .expect("retained hostname must keep working on the same connected client");
+    .expect("retained hostname must keep working on the same connected Endpoint");
     assert_eq!(still_app, *b"pong");
 
     app_backend.1.abort();
@@ -1190,20 +1190,20 @@ async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     harness.push_authorization(
         "rev-both",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{first_identity}"]}},{{"id":"t2","public_hostnames":["{API_HOSTNAME}"],"client_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-both").await;
     wait_for_readiness_open(harness.readiness_addr).await;
 
     harness
-        .spawn_endpoint("client-one", app_backend.0)
+        .spawn_endpoint("endpoint-one", app_backend.0)
         .await
-        .expect("client-one must connect");
+        .expect("endpoint-one must connect");
     harness
-        .spawn_endpoint("client-two", api_backend.0)
+        .spawn_endpoint("endpoint-two", api_backend.0)
         .await
-        .expect("client-two must connect");
+        .expect("endpoint-two must connect");
     sleep(Duration::from_millis(50)).await;
 
     assert_eq!(
@@ -1230,7 +1230,7 @@ async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     harness.push_authorization(
         "rev-drop-one",
         &format!(
-            r#"{{"tunnels":[{{"id":"t2","public_hostnames":["{API_HOSTNAME}"],"client_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-drop-one").await;
@@ -1242,14 +1242,14 @@ async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
         APP_HOSTNAME,
     )
     .await
-    .expect("revoked client-one/APP must fail");
+    .expect("revoked endpoint-one/APP must fail");
     let api_still = visitor_ping(
         harness.visitor_addr,
         &harness.api_backend_cert,
         API_HOSTNAME,
     )
     .await
-    .expect("unrelated client-two/API must survive targeted revocation");
+    .expect("unrelated endpoint-two/API must survive targeted revocation");
     assert_eq!(api_still, *b"pong");
 
     app_backend.1.abort();
@@ -1271,7 +1271,7 @@ async fn managed_relay_retains_authorization_through_control_session_loss() {
 
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let auth_input = format!(
-        r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
     );
     harness.push_authorization("rev-1", &auth_input);
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -1279,9 +1279,9 @@ async fn managed_relay_retains_authorization_through_control_session_loss() {
     wait_for_state_revision(&harness.control.metrics, "rev-1").await;
 
     harness
-        .spawn_endpoint("client-one", app_backend.0)
+        .spawn_endpoint("endpoint-one", app_backend.0)
         .await
-        .expect("authorized tunnel client must connect");
+        .expect("authorized Endpoint must connect");
     sleep(Duration::from_millis(50)).await;
     assert_eq!(
         visitor_ping(
@@ -1362,16 +1362,16 @@ async fn managed_relay_applies_authorization_change_during_graceful_drain() {
     harness.push_authorization(
         "rev-live",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
     wait_for_readiness_open(harness.readiness_addr).await;
 
     harness
-        .spawn_endpoint("client-one", backend_addr)
+        .spawn_endpoint("endpoint-one", backend_addr)
         .await
-        .expect("authorized tunnel client must connect");
+        .expect("authorized Endpoint must connect");
     sleep(Duration::from_millis(50)).await;
 
     let connector = TlsConnector::from(Arc::new(
@@ -1403,7 +1403,7 @@ async fn managed_relay_applies_authorization_change_during_graceful_drain() {
     let mut relay_task = harness
         .relay_task
         .take()
-        .expect("graceful drain harness owns the server task");
+        .expect("graceful drain harness owns the Relay task");
     assert!(
         timeout(Duration::from_millis(100), &mut relay_task)
             .await
@@ -1425,9 +1425,9 @@ async fn managed_relay_applies_authorization_change_during_graceful_drain() {
 
     timeout(Duration::from_secs(2), &mut relay_task)
         .await
-        .expect("server should complete after revocation clears active streams")
-        .expect("server task should join cleanly")
-        .expect("server shutdown should succeed");
+        .expect("Relay should complete after revocation clears active streams")
+        .expect("Relay task should join cleanly")
+        .expect("Relay shutdown should succeed");
 
     backend_task.abort();
     let _ = backend_task.await;
@@ -1441,7 +1441,7 @@ async fn managed_relay_closes_managed_session_immediately_on_fast_shutdown() {
     harness.push_authorization(
         "rev-live",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","public_hostnames":["{APP_HOSTNAME}"],"client_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
@@ -1487,12 +1487,12 @@ async fn managed_relay_closes_managed_session_immediately_on_fast_shutdown() {
     let mut relay_task = harness
         .relay_task
         .take()
-        .expect("fast shutdown harness owns the server task");
+        .expect("fast shutdown harness owns the Relay task");
     timeout(Duration::from_secs(2), &mut relay_task)
         .await
-        .expect("fast shutdown must complete Server runtime promptly")
-        .expect("server task should join cleanly")
-        .expect("server shutdown should succeed");
+        .expect("fast shutdown must complete Relay runtime promptly")
+        .expect("Relay task should join cleanly")
+        .expect("Relay shutdown should succeed");
 
     // After the session closes, Control must not receive further applied-state writes.
     sleep(Duration::from_millis(100)).await;
@@ -1511,7 +1511,7 @@ fn write_endpoint_identity_material(
     identity: &GeneratedEndpointIdentity,
 ) {
     fs::create_dir_all(directory).unwrap();
-    fs::write(directory.join("client.key"), &identity.private_key_pem).unwrap();
+    fs::write(directory.join("endpoint.key"), &identity.private_key_pem).unwrap();
 }
 
 fn write_endpoint_config(
@@ -1526,7 +1526,7 @@ fn write_endpoint_config(
             r#"
 relays = ["{RELAY_HOSTNAME}"]
 ca-file = "relay-cert/relay.crt"
-identity-key = "{identity_dir}/client.key"
+identity-key = "{identity_dir}/endpoint.key"
 
 [[serve]]
 backend = "{backend_addr}"
@@ -1550,7 +1550,7 @@ fn write_dual_hostname_endpoint_config(
             r#"
 relays = ["{RELAY_HOSTNAME}"]
 ca-file = "relay-cert/relay.crt"
-identity-key = "{identity_dir}/client.key"
+identity-key = "{identity_dir}/endpoint.key"
 
 [[serve]]
 hostnames = ["{APP_HOSTNAME}"]
@@ -1699,7 +1699,7 @@ async fn wait_for_managed_state_document_after(
     })
 }
 
-/// Wait for a state document reporting `revision` and return the Server generation it reports.
+/// Wait for a state document reporting `revision` and return the Relay generation it reports.
 async fn wait_for_state_revision(metrics: &FixtureMetrics, revision: &str) -> String {
     let body = timeout(Duration::from_secs(5), async {
         loop {
@@ -1724,7 +1724,7 @@ async fn wait_for_state_revision(metrics: &FixtureMetrics, revision: &str) -> St
     assert_eq!(
         keys,
         ["draining", "generation", "revision", "tunnels", "visitors"],
-        "Server state document fields: {body}"
+        "Relay state document fields: {body}"
     );
     let generation = fields["generation"]
         .as_str()

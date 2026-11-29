@@ -1,18 +1,18 @@
 # Managed session protocol
 
-This is the Core contract for **Managed mode**: how a Runewarp **Server** or **Client instance** talks to a **Control** endpoint, applies versioned full-input snapshots, and reports its state, including the successfully applied opaque revision.
+This is the Core contract for **Managed mode**: how a Runewarp **Relay** or **Endpoint instance** talks to a **Control** service, applies versioned full-input snapshots, and reports its state, including the successfully applied opaque revision.
 
-Use it when you operate managed Server or Client runtimes, or when you implement a compatible Control service. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`CONTEXT.md`](../CONTEXT.md).
+Use it when you operate managed Relay or Endpoint runtimes, or when you implement a compatible Control service. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`CONTEXT.md`](../CONTEXT.md).
 
 This document describes what Core implements today. Product policy (lifecycle labels, persistence, certificate issuance, identity cardinality) is out of scope and called out explicitly.
 
 ## Contract at a glance
 
 - **Audience:** Control implementers and Core runtime integrators
-- **Session:** one mutually authenticated HTTP/2 connection per Server or Client runtime
+- **Session:** one mutually authenticated HTTP/2 connection per Relay or Endpoint runtime
 - **Downlink:** one role-specific SSE stream carrying versioned full snapshots, with one required `runewarp-session-id` response header echoed on every state PUT
 - **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; no periodic heartbeat
-- **Role inputs:** Server authorization and Client Server-address assignment use separate schemas
+- **Role inputs:** Relay authorization and Endpoint Relay-address assignment use separate schemas
 - **Failure model:** protocol or reporting failure replaces the session; reconnect retains last-applied in-memory state after the first successful apply
 
 ## Related documentation
@@ -32,20 +32,20 @@ This document describes what Core implements today. Product policy (lifecycle la
 
 | Term | Role in managed mode |
 | --- | --- |
-| **Control** | HTTPS endpoint that publishes desired inputs and observes applied revisions |
+| **Control** | HTTPS service that publishes desired inputs and observes applied revisions |
 | **Control address** | DNS hostname with optional port; HTTPS is mandatory and inferred |
 | **Managed mode** | Startup-selected shape when an effective Control address is present |
-| **Managed session** | Authenticated live relationship between one Server instance or Client instance and Control for versioned snapshots and **Managed state documents**; Core implements it as one mutually authenticated HTTP/2 connection behind the `ManagedSession` domain seam |
-| **Server instance** / **Client instance** | Running processes that open a Managed session; they still own the data-path listeners and Tunnel connections |
-| **Tunnel connection** | QUIC data-path session between Client instance and Server instance; separate from the Managed session |
-| **Authorization snapshot** | Server-side Public-hostname routing plus trusted Client identities applied from Control; managed tunnels are keyed by **Tunnel ID** |
-| **Tunnel ID** | Control-owned opaque identifier for one managed Server **Tunnel**; continuity key for live pools; absent in static mode |
-| **Managed state document** | Complete current state a Managed Server instance or Client instance sends with `PUT .../state`, carrying its applied **Revision** and current role facts |
-| **Client assignment convergence** | Client aggregate of whether assigned Server addresses are Connected (separate from the reported revision) |
-| **Retiring** | Connected address removed from assignment intent: reconnect stops; live Tunnel connection stays until remote Server closure |
-| **Server readiness** | Ingress-admission signal; gated on first successful Server input apply in managed mode |
-| **Managed drain** | One-way, bounded drain of a running Managed Server instance, requested by `drain: true` in its input; the Server instance keeps running and reporting until the process is terminated |
-| **Reported quiescence** | A live Managed Server instance's report in its **Managed state document** that it is draining with zero in-flight Visitors |
+| **Managed session** | Authenticated live relationship between one Relay instance or Endpoint instance and Control for versioned snapshots and **Managed state documents**; Core implements it as one mutually authenticated HTTP/2 connection behind the `ManagedSession` domain seam |
+| **Relay instance** / **Endpoint instance** | Running processes that open a Managed session; they still own the data-path listeners and Tunnel connections |
+| **Tunnel connection** | QUIC data-path session between Endpoint instance and Relay instance; separate from the Managed session |
+| **Authorization snapshot** | Relay-side Public-hostname routing plus trusted Endpoint identities applied from Control; managed tunnels are keyed by **Tunnel ID** |
+| **Tunnel ID** | Control-owned opaque identifier for one managed Relay **Tunnel**; continuity key for live pools; absent in static mode |
+| **Managed state document** | Complete current state a Managed Relay instance or Endpoint instance sends with `PUT .../state`, carrying its applied **Revision** and current role facts |
+| **Endpoint assignment convergence** | Endpoint aggregate of whether assigned Relay addresses are Connected (separate from the reported revision) |
+| **Retiring** | Connected address removed from assignment intent: reconnect stops; live Tunnel connection stays until remote Relay closure |
+| **Relay readiness** | Ingress-admission signal; gated on first successful Relay input apply in managed mode |
+| **Managed drain** | One-way, bounded drain of a running Managed Relay instance, requested by `drain: true` in its input; the Relay instance keeps running and reporting until the process is terminated |
+| **Reported quiescence** | A live Managed Relay instance's report in its **Managed state document** that it is draining with zero in-flight Visitors |
 
 Visitor TLS and Tunnel QUIC traffic never share the Control connection.
 
@@ -77,7 +77,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 | Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the Control server certificate |
 | Tunnel listener | Relay certificate (`[acme]` or `cert-file`/`key-file`) / Endpoint identity | Unchanged data-path trust; separate from Relay identity |
 
-**Server identity** is not the **Server certificate**. Core validates and loads the Server identity key but does not initialize, rotate, or watch it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
+**Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key but does not initialize, rotate, or watch it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
 
 ## Transport contract
 
@@ -92,24 +92,24 @@ Each Managed session:
 
 Core does not follow redirects, honor `Retry-After`, or attach runtime-instance IDs or hostname selectors to requests. The credential and role path select the input. The session incarnation only correlates reports to the accepted downlink.
 
-## Endpoints
+## Paths
 
 | Role | Method | Path | Success | Notes |
 | --- | --- | --- | --- | --- |
-| Server | `GET` | `/v1/server/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` | Core sends `Accept: text/event-stream`, which Control ignores; empty body |
-| Client | `GET` | `/v1/client/events` | same | same |
-| Server | `PUT` | `/v1/server/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Server state document |
-| Client | `PUT` | `/v1/client/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Client state document |
+| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` | Core sends `Accept: text/event-stream`, which Control ignores; empty body |
+| Endpoint | `GET` | `/v1/endpoint/events` | same | same |
+| Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
+| Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
 
 SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, and wrong media types all fail the session and trigger reconnect. A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
 
 ## Session incarnation
 
-Control mints a fresh UUIDv7 for every admitted Server or Client downlink, including reconnects on the same process or HTTP/2 connection and after Control restart. It sends exactly one `runewarp-session-id` response header on a successful events GET. The value must be lowercase, hyphenated, 36-character UUIDv7 with the RFC variant, for example `01928f3e-7b6a-7c3d-8e4f-0123456789ab`. Missing, duplicate, comma-joined, uppercase, other-version and other noncanonical forms fail the connection before Core accepts snapshots, applies input or sends state. Validation remains inside the existing 60-second connection/first-snapshot deadline and reconnect policy. There is no compatibility fallback.
+Control mints a fresh UUIDv7 for every admitted Relay or Endpoint downlink, including reconnects on the same process or HTTP/2 connection and after Control restart. It sends exactly one `runewarp-session-id` response header on a successful events GET. The value must be lowercase, hyphenated, 36-character UUIDv7 with the RFC variant, for example `01928f3e-7b6a-7c3d-8e4f-0123456789ab`. Missing, duplicate, comma-joined, uppercase, other-version and other noncanonical forms fail the connection before Core accepts snapshots, applies input or sends state. Validation remains inside the existing 60-second connection/first-snapshot deadline and reconnect policy. There is no compatibility fallback.
 
 Every state PUT echoes exactly one `runewarp-session-id` for that successful downlink, including fact changes, repeated revisions and the first report after reconnect. The connection owns this value; retaining an applied revision never retains the old ID. Control must atomically compare the exact incarnation before revision, generation or report mutation, while preserving identity, role and source-connection checks. A missing, malformed, duplicate, stale or nonmatching request ID receives an ended empty `409` without modifying or closing the current session. Ordinary malformed-report handling may use `400`; a stale ID must never close a current recipient for an unknown revision.
 
-The incarnation identifies a session, not a process. It grants no authentication, authorization, timestamp ordering, replacement or rollout authority. It belongs in HTTP headers, outside the revisioned input and report bodies, so snapshot revisions remain unchanged. UUIDv7 reveals its mint time and must not be treated as a secret. Compatible Control, Server and Client versions must upgrade together; older peers cannot bypass the requirement. Static mode has no Managed-session handshake and keeps its existing behavior.
+The incarnation identifies a session, not a process. It grants no authentication, authorization, timestamp ordering, replacement or rollout authority. It belongs in HTTP headers, outside the revisioned input and report bodies, so snapshot revisions remain unchanged. UUIDv7 reveals its mint time and must not be treated as a secret. Compatible Control, Relay and Endpoint versions must upgrade together; older peers cannot bypass the requirement. Static mode has no Managed-session handshake and keeps its existing behavior.
 
 ## SSE framing
 
@@ -134,15 +134,15 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version.
 
-### Server `input`
+### Relay `input`
 
 ```json
 {
   "tunnels": [
     {
       "id": "<opaque Tunnel ID>",
-      "public_hostnames": ["app.example.com"],
-      "client_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+      "hostnames": ["app.example.com"],
+      "authorized_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
     }
   ],
   "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
@@ -153,29 +153,29 @@ Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control m
 Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
-- each entry requires non-empty `id`, plural `public_hostnames`, and `client_identities` (no singular aliases)
+- each entry requires non-empty `id`, plural `hostnames`, and `authorized_identities` (no singular aliases)
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
-- normalized Public hostnames and Client identities must be unique across the whole set
-- cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, and 4,096 Client identities total / 64 per Tunnel
+- normalized Public hostnames and Endpoint identities must be unique across the whole set
+- cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, and 4,096 Endpoint identities total / 64 per Tunnel
 - unknown per-tunnel JSON fields are ignored
-- `replacement_generation` is optional. It is a **Replacement hint** naming another **Server runtime generation** behind the same Server address, in the same canonical UUIDv7 form as the Tunnel event stream (see [`protocol.md`](protocol.md#tunnel-events)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.
+- `replacement_generation` is optional. It is a **Replacement hint** naming another **Relay runtime generation** behind the same Relay address, in the same canonical UUIDv7 form as the Tunnel event stream (see [`protocol.md`](protocol.md#tunnel-events)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.
 - `drain` is optional and must be a boolean. `true` starts a [Managed drain](#managed-drain). Drain is one-way: a later input with `false` or without `drain` is applied as usual but does not resume serving. Any other JSON type makes the input `Rejected`.
-- a `replacement_generation` equal to the Server's own generation means no hint on that runtime, so Control can publish the same input to the old and new runtime. Any other value is advertised on every live Tunnel event stream of that runtime (see [`protocol.md`](protocol.md#tunnel-events)). Omitting or changing the value advertises a new full snapshot.
+- a `replacement_generation` equal to the Relay's own generation means no hint on that runtime, so Control can publish the same input to the old and new runtime. Any other value is advertised on every live Tunnel event stream of that runtime (see [`protocol.md`](protocol.md#tunnel-events)). Omitting or changing the value advertises a new full snapshot.
 
-### Client `input`
+### Endpoint `input`
 
 ```json
 {
-  "server_addresses": ["tunnel-a.example.com", "tunnel-b.example.com:8443"]
+  "relays": ["tunnel-a.example.com", "tunnel-b.example.com:8443"]
 }
 ```
 
 Rules (as implemented):
 
-- `server_addresses` is required and may be `[]`
+- `relays` is required and may be `[]`
 - each entry is a DNS hostname with optional port (default `443`); IP literals and URL schemes are rejected
 - addresses must be unique after normalization
-- at most 256 Server addresses (see [Input and reporting limits](#input-and-reporting-limits))
+- at most 256 Relay addresses (see [Input and reporting limits](#input-and-reporting-limits))
 
 ## Revision and reconciliation
 
@@ -183,7 +183,7 @@ Rules (as implemented):
 | --- | --- |
 | Opacity | Revisions and Tunnel IDs are opaque strings; Core compares equality only |
 | Immutability expectation | A revision always names one complete role input; changed input needs a changed revision (Control responsibility) |
-| Tunnel ID | Required on every managed Server tunnel; keys live Tunnel pools across applies; static mode has no Tunnel ID |
+| Tunnel ID | Required on every managed Relay tunnel; keys live Tunnel pools across applies; static mode has no Tunnel ID |
 | Desired versus applied | Control owns desired publication and any drift comparison; Core reports the applied revision in every state document |
 | Equal while idle | Skip apply; report the snapshot again |
 | Rollback | Previously applied non-current revisions remain valid candidates |
@@ -191,7 +191,7 @@ Rules (as implemented):
 | Invalid input / apply error | Emit `Rejected`; do not report the revision; keep SSE open; retain prior applied revision and live state |
 | Memory-only | Applied revision does not survive process restart |
 
-Runtime reconciliation events (no status endpoint):
+Runtime reconciliation events (no status API):
 
 | Event | Meaning |
 | --- | --- |
@@ -202,31 +202,31 @@ Runtime reconciliation events (no status endpoint):
 | `Superseded` | A queued snapshot was discarded for a newer candidate |
 | `Reconnecting` | The Managed session is replacing the HTTP/2 connection |
 
-A Server state document reports a revision only after the atomic authorization swap, dispatch of required local revocation work, publication of the input's replacement hint to Tunnel event streams, and the start of any requested drain, without awaiting peer closure, event writes, or drain completion. A Client state document reports a revision after Address-controller maintenance intent is replaced, without awaiting DNS, handshake, or connection success.
+A Relay state document reports a revision only after the atomic authorization swap, dispatch of required local revocation work, publication of the input's replacement hint to Tunnel event streams, and the start of any requested drain, without awaiting peer closure, event writes, or drain completion. An Endpoint state document reports a revision after Address-controller maintenance intent is replaced, without awaiting DNS, handshake, or connection success.
 
 ## Managed state documents
 
 `PUT .../state` carries the peer's full current **Managed state document**. There is no separate acknowledgment or heartbeat: the document reports the applied **Revision** together with the role's facts.
 
-Server document:
+Relay document:
 
 ```json
-{"revision":"srv-42","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","draining":false,"tunnels":{"<tunnel id>":2},"visitors":17}
+{"revision":"rly-42","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","draining":false,"tunnels":{"<tunnel id>":2},"visitors":17}
 ```
 
-- `generation` is the **Server runtime generation** as a canonical lowercase hyphenated UUIDv7.
+- `generation` is the **Relay runtime generation** as a canonical lowercase hyphenated UUIDv7.
 - `draining` is `true` from the start of a [Managed drain](#managed-drain) until the process ends.
-- `tunnels` maps every authorized **Tunnel ID** to the number of its open Tunnel connections that have established their WebTransport session, which is when a Client offers Visitor credit. A Tunnel with no such connection reports `0`. Connections leave the count when they close, not at GOAWAY or withdrawal.
-- `visitors` counts in-flight Visitors placed on this Server instance.
+- `tunnels` maps every authorized **Tunnel ID** to the number of its open Tunnel connections that have established their WebTransport session, which is when an Endpoint offers Visitor credit. A Tunnel with no such connection reports `0`. Connections leave the count when they close, not at GOAWAY or withdrawal.
+- `visitors` counts in-flight Visitors placed on this Relay instance.
 - **Reported quiescence** is `draining` with `visitors` equal to `0`.
 
-Client document:
+Endpoint document:
 
 ```json
-{"revision":"cli-7","servers":{"tunnel-a.example.com:443":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}
+{"revision":"ep-7","relays":{"tunnel-a.example.com:443":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}
 ```
 
-- `servers` maps every assigned **Server address**, written as normalized `host:port` with the port always present, to the sorted generations of its Tunnel connections that are carrying Visitor credit. An assigned address with no such connection reports `[]`. Retiring addresses are not assigned and are not reported.
+- `relays` maps every assigned **Relay address**, written as normalized `host:port` with the port always present, to the sorted generations of its Tunnel connections that are carrying Visitor credit. An assigned address with no such connection reports `[]`. Retiring addresses are not assigned and are not reported.
 - A connection carries credit from the moment it starts offering credit until it ends. A validated candidate counts once it joins; an unvalidated candidate never counts.
 
 Both documents put `revision` first, then the role facts in the order shown. Their size is bounded by the existing Authorization and assignment limits. Control must ignore unknown fields: later `/v1/` versions may add facts.
@@ -240,7 +240,7 @@ Sending rules:
 5. Treat exact `204` with an already-ended empty body as success. Non-204 and body-bearing responses are rejected without collecting an unbounded body.
 6. On any state-write failure or deadline miss, replace the whole Managed session while retaining the latest successfully applied revision in memory for reporting after reconnect.
 
-Rejected and superseded revisions are never reported. Documents never include desired revision, **Server readiness**, the **Client assignment convergence** aggregate, or rejection reasons. Control health and staleness classification remain outside this protocol. SSE reads, snapshot application, silence/first-snapshot timers, and Authorization revocations stay responsive while a state request is slow or failed.
+Rejected and superseded revisions are never reported. Documents never include desired revision, **Relay readiness**, the **Endpoint assignment convergence** aggregate, or rejection reasons. Control health and staleness classification remain outside this protocol. SSE reads, snapshot application, silence/first-snapshot timers, and Authorization revocations stay responsive while a state request is slow or failed.
 
 ## Input and reporting limits
 
@@ -253,12 +253,12 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 | Revision / Tunnel ID | **128** Unicode scalars |
 | Tunnels | **4,096** |
 | Public hostnames (total / per Tunnel) | **4,096 / 256** |
-| Client identities (total / per Tunnel) | **4,096 / 64** |
-| Server addresses | **256** |
+| Endpoint identities (total / per Tunnel) | **4,096 / 64** |
+| Relay addresses | **256** |
 | State request deadline (through response headers) | **5 s** |
 | State response deadline (ended body) | **5 s** |
 
-Static Client configuration uses the same production ceiling of 256 Server addresses to bound assigned-address fanout, with a minimum of one. Managed assignments still allow an empty list.
+Static Endpoint configuration uses the same production ceiling of 256 Relay addresses to bound assigned-address fanout, with a minimum of one. Managed assignments still allow an empty list.
 
 Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Rejection logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads.
 
@@ -276,52 +276,52 @@ Limit violations fail the entire Managed session and reconnect; Core never parti
 
 Any downlink or state-document failure closes the whole connection. That connection carries only the downlink and its state documents, so replacing it costs no traffic. A Tunnel event-stream failure only resubscribes, because the Tunnel connection carries live Visitors. Reconnect backoff resets after a valid snapshot envelope establishes the new session, even when its role input is later rejected. On reconnection, the first fresh full snapshot must confirm currency: an equal already-applied revision is acknowledged without reconciliation churn.
 
-## Managed Server behavior
+## Managed Relay behavior
 
-1. Startup validates local credentials and binds listeners, but **Server readiness** stays unavailable and no Tunnel or Visitor work is admitted until the first successful Server input apply. Server ACME additionally requires a usable validated Server certificate.
-2. Authorization replacement is one Server operation on managed authorization: a candidate is validated beside the live **Authorization snapshot**, then committed atomically across Public-hostname routing and Client-identity handshake admission, Tunnel-ID-keyed pool realignment, selective live-work revocation, and first-success **Server readiness**. Static authorization is startup-only and has no Tunnel IDs. Config validation prepares Server admission (static vs managed) once; startup builds Authorization and readiness from that outcome. The Managed Server role adapter supplies validated input and observes success or failure; it does not coordinate those phases.
-3. A valid empty `tunnels` collection may keep **Server readiness** available while authorizing no work.
-4. Live continuity uses **Tunnel ID** for pool identity, plus Client identity and Public hostname facts for admission and revocation:
+1. Startup validates local credentials and binds listeners, but **Relay readiness** stays unavailable and no Tunnel or Visitor work is admitted until the first successful Relay input apply. Relay ACME additionally requires a usable validated Relay certificate.
+2. Authorization replacement is one Relay operation on managed authorization: a candidate is validated beside the live **Authorization snapshot**, then committed atomically across Public-hostname routing and Endpoint-identity handshake admission, Tunnel-ID-keyed pool realignment, selective live-work revocation, and first-success **Relay readiness**. Static authorization is startup-only and has no Tunnel IDs. Config validation prepares Relay admission (static vs managed) once; startup builds Authorization and readiness from that outcome. The Managed Relay role adapter supplies validated input and observes success or failure; it does not coordinate those phases.
+3. A valid empty `tunnels` collection may keep **Relay readiness** available while authorizing no work.
+4. Live continuity uses **Tunnel ID** for pool identity, plus Endpoint identity and Public hostname facts for admission and revocation:
    - surviving Tunnel pools are rematched by Tunnel ID when Control reorders tunnels
-   - a Client identity that moves to another Tunnel ID is rehomed without closing the live Tunnel connection
-   - removing a Client identity denies new handshakes and closes that identity's live Tunnel connections and streams
+   - an Endpoint identity that moves to another Tunnel ID is rehomed without closing the live Tunnel connection
+   - removing an Endpoint identity denies new handshakes and closes that identity's live Tunnel connections and streams
    - removing only a Public hostname resets matching Visitor streams
    - unrelated authorized work survives
-5. After the first successful apply, Control loss retains the last authorization and readiness while the session reconnects, subject to the independent Server ACME certificate safety gate.
-6. The Server role runtime owns Server and Managed-session completion together. **Graceful shutdown** drops readiness immediately but keeps the Managed session, snapshot application, and state documents active through bounded drain so Authorization changes still apply; the session ends when the HTTP/2 connection closes at final process exit. **Fast shutdown** may close the session immediately.
+5. After the first successful apply, Control loss retains the last authorization and readiness while the session reconnects, subject to the independent Relay ACME certificate safety gate.
+6. The Relay role runtime owns Relay and Managed-session completion together. **Graceful shutdown** drops readiness immediately but keeps the Managed session, snapshot application, and state documents active through bounded drain so Authorization changes still apply; the session ends when the HTTP/2 connection closes at final process exit. **Fast shutdown** may close the session immediately.
 7. A [Managed drain](#managed-drain) runs the graceful shutdown steps without ending the process.
 8. A pre-commit failure retains prior authorization. An unrecoverable failure after commit begins never restores revoked authorization: readiness drops and the process exits nonzero.
 
 ## Managed drain
 
-Control drains a Managed Server by publishing an input with `drain: true`. The drain starts once that input applies, before the state document reports its revision. The Server then:
+Control drains a Managed Relay by publishing an input with `drain: true`. The drain starts once that input applies, before the state document reports its revision. The Relay then:
 
 1. stops admitting new Tunnel connections and new Visitor placement, before any state document reports `draining: true`, so `draining` with zero `visitors` always means no Visitor can still land;
-2. drops **Server readiness** and closes its public and Tunnel listeners, as graceful shutdown does;
-3. sends GOAWAY on every Tunnel connection, so Clients leave it under the Server-drain rules in [`protocol.md`](protocol.md);
+2. drops **Relay readiness** and closes its public and Tunnel listeners, as graceful shutdown does;
+3. sends GOAWAY on every Tunnel connection, so Endpoints leave it under the Relay-drain rules in [`protocol.md`](protocol.md);
 4. lets in-flight Visitors finish within `graceful-shutdown-duration` (from `relay.toml`), measured from the start of the drain, then closes the remaining Tunnel connections;
 5. keeps running, applying input, and sending Managed state documents until the process is terminated. `tunnels` falls to `0` per Tunnel as connections close, and `visitors` reaching `0` marks **Reported quiescence**.
 
-Drain is one-way for the life of the process. A later input without `drain` updates authorization and the replacement hint as usual, but the Server never reopens its listeners or readiness. Process shutdown during a drain joins it under the drain's original deadline; a second signal still escalates to Fast shutdown. Static Servers have no Control and never drain this way.
+Drain is one-way for the life of the process. A later input without `drain` updates authorization and the replacement hint as usual, but the Relay never reopens its listeners or readiness. Process shutdown during a drain joins it under the drain's original deadline; a second signal still escalates to Fast shutdown. Static Relays have no Control and never drain this way.
 
-With Server ACME, completion of drain stops local ACME polling and challenge handling, but process-held certificate ownership is retained until actual exit. A replacement must acquire that lock and observe its consumed Server-hostname challenge route before driving ACME. A retained validated serving snapshot can support overlap; it transfers no authorization or order state. Finite certificate recovery can fast-stop the replacement without reviving the drained process. Certificate controls and caller budget obligations are described in [Server certificate ownership](server-certificates.md); they add no fields to Managed inputs or reports.
+With Relay ACME, completion of drain stops local ACME polling and challenge handling, but process-held certificate ownership is retained until actual exit. A replacement must acquire that lock and observe its consumed Relay-hostname challenge route before driving ACME. A retained validated Relay certificate snapshot can support overlap; it transfers no authorization or order state. Finite certificate recovery can fast-stop the replacement without reviving the drained process. Certificate controls and caller budget obligations are described in [Relay certificate ownership](server-certificates.md); they add no fields to Managed inputs or reports.
 
-## Managed Client behavior
+## Managed Endpoint behavior
 
-1. Before the first successful Client apply, the Client maintains no Server connections.
-2. Each apply atomically replaces Address-controller maintenance intent for the complete `server_addresses` set.
+1. Before the first successful Endpoint apply, the Endpoint maintains no Relay connections.
+2. Each apply atomically replaces Address-controller maintenance intent for the complete `relays` set.
 3. Added addresses start independent connect/reconnect loops.
 4. Removing an Establishing or Reconnecting address cancels unresolved DNS, handshake, or backoff work immediately.
-5. Removing a Connected address marks it **Retiring** without local closure; remote Server shutdown owns Tunnel-connection closure. Assignment removal is not **Infrastructure drain**.
+5. Removing a Connected address marks it **Retiring** without local closure; remote Relay shutdown owns Tunnel-connection closure. Assignment removal is not **Infrastructure drain**.
 6. Re-adding a Retiring address before remote closure re-adopts that connection without duplicate dialing.
 7. A valid empty assignment applies and is Converged; it does not locally close Retiring connections.
-8. **Client assignment convergence** is separate from applied revision: Unconverged / Partially converged / Converged; empty assignments are Converged; Retiring connections are excluded.
-9. Healthy assigned Servers keep serving during partial convergence; one unavailable address never blocks others.
+8. **Endpoint assignment convergence** is separate from applied revision: Unconverged / Partially converged / Converged; empty assignments are Converged; Retiring connections are excluded.
+9. Healthy assigned Relays keep serving during partial convergence; one unavailable address never blocks others.
 10. After the first successful apply, Control loss retains the last assignment and independent reconnect loops while the session reconnects.
 11. Process restart restores no managed input or applied revision and dials nothing until a fresh snapshot applies.
-12. Managed Client mode emits per-address Establishing, Connected, Reconnecting, Retiring, Closed, and failed-attempt events plus convergence transitions. It does not emit the Static-mode one-shot Client readiness event.
+12. Managed Endpoint mode emits per-address Establishing, Connected, Reconnecting, Retiring, Closed, and failed-attempt events plus convergence transitions. It does not emit the Static-mode one-shot Endpoint readiness event.
 
-Service selection, Services, Local backends, and TLS mode remain Client-local configuration.
+Service selection, Services, Local backends, and TLS mode remain Endpoint-local configuration.
 
 ## Failure taxonomy
 
@@ -332,28 +332,28 @@ Service selection, Services, Local backends, and TLS mode remain Client-local co
 | Invalid snapshot input or apply error | `Rejected`; SSE stays open; prior live state retained |
 | State `PUT` failure | Close HTTP/2 connection; reconnect in-process; report the new connection's first snapshot |
 | Post-start TLS material reload failure | Recoverable in-process via reconnect |
-| Per-address DNS / connect / authorization failures (Client) | Isolated worker retry |
-| Unrecoverable Client controller or worker-task failure | Exit nonzero |
-| Unrecoverable Server failure after authorization commit begins | Drop readiness; exit nonzero |
+| Per-address DNS / connect / authorization failures (Endpoint) | Isolated worker retry |
+| Unrecoverable Endpoint controller or worker-task failure | Exit nonzero |
+| Unrecoverable Relay failure after authorization commit begins | Drop readiness; exit nonzero |
 | Control loss after first apply | Retain last authorization / assignment; reconnect |
 
 Before the first successful apply, remote and protocol failures keep the process alive but inactive or Unready. After apply, Managed-session failure preserves last-applied data-plane behavior while reconnecting.
 
 ## Wire examples
 
-### Server snapshot
+### Relay snapshot
 
 ```text
 event: snapshot
-data: {"revision":"srv-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","public_hostnames":["app.example.com"],"client_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 
-### Client snapshot
+### Endpoint snapshot
 
 ```text
 event: snapshot
-data: {"revision":"cli-7","input":{"server_addresses":["tunnel.example.com"]}}
+data: {"revision":"ep-7","input":{"relays":["tunnel.example.com"]}}
 
 ```
 
@@ -367,21 +367,21 @@ data: {"revision":"cli-7","input":{"server_addresses":["tunnel.example.com"]}}
 ### Managed state documents
 
 ```http
-PUT /v1/server/state HTTP/2
+PUT /v1/relay/state HTTP/2
 Host: control.example.com
 runewarp-session-id: 01928f3e-7b6a-7c3d-8e4f-0123456789ab
 Content-Type: application/json
 
-{"revision":"srv-42","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","draining":false,"tunnels":{"550e8400-e29b-41d4-a716-446655440000":2},"visitors":17}
+{"revision":"rly-42","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","draining":false,"tunnels":{"550e8400-e29b-41d4-a716-446655440000":2},"visitors":17}
 ```
 
 ```http
-PUT /v1/client/state HTTP/2
+PUT /v1/endpoint/state HTTP/2
 Host: control.example.com
 runewarp-session-id: 01928f3e-7b6a-7c3d-8e4f-0123456789ab
 Content-Type: application/json
 
-{"revision":"cli-7","servers":{"tunnel.example.com:443":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}
+{"revision":"ep-7","relays":{"tunnel.example.com:443":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}
 ```
 
 Successful response: `204` with an empty body.
@@ -391,8 +391,8 @@ Successful response: `204` with an empty body.
 | Example | Core behavior | Covered by |
 | --- | --- | --- |
 | `event: patch` | Session failure → reconnect | Black-box / integration fixtures |
-| Client `server_addresses` containing an IP literal | `Rejected`; SSE stays open | `tests/managed_session_apply.rs` |
-| Server `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_relay_authorization.rs` |
+| Endpoint `relays` containing an IP literal | `Rejected`; SSE stays open | `tests/managed_session_apply.rs` |
+| Relay `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_relay_authorization.rs` |
 | SSE response `307` redirect | Session failure → reconnect (redirects not followed) | `tests/managed_session_downlink.rs` |
 | State response `500` | Session failure → reconnect; equal first snapshot is reported again without re-apply | `tests/managed_session_apply.rs` |
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
@@ -409,7 +409,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Serve HTTPS with a certificate the runtime trusts under system roots or `ca-file`
 - [ ] Require client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
-- [ ] Expose exact paths `/v1/server/events`, `/v1/client/events`, `/v1/server/state`, `/v1/client/state`
+- [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`
 - [ ] Accept exactly one SSE downlink per connection for the matching role path
 - [ ] Respond to SSE with status `200` and `Content-Type: text/event-stream`, ignoring `Accept`
 - [ ] Mint one fresh canonical UUIDv7 `runewarp-session-id` per accepted downlink and require its exact echo alongside identity/source binding on every state PUT
@@ -417,16 +417,16 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Emit `event: snapshot` full documents only (no v1 patches)
 - [ ] Send a current full snapshot as the first data event on every connection
 - [ ] Use non-empty opaque `revision` values that identify immutable complete inputs (max 128 Unicode scalars; no ASCII whitespace or controls)
-- [ ] Require unique opaque `tunnels[].id` (**Tunnel ID**) on every managed Server tunnel (same opaque-string rules as revision)
-- [ ] Use plural-only Server fields `tunnels[].public_hostnames` / `tunnels[].client_identities` and Client field `server_addresses`
-- [ ] Allow empty overall `tunnels` / `server_addresses` collections
-- [ ] Send Server `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
-- [ ] Send Server `drain` only as a boolean, and treat drain as one-way: a drained Server never serves again
+- [ ] Require unique opaque `tunnels[].id` (**Tunnel ID**) on every managed Relay tunnel (same opaque-string rules as revision)
+- [ ] Use plural-only Relay fields `tunnels[].hostnames` / `tunnels[].authorized_identities` and Endpoint field `relays`
+- [ ] Allow empty overall `tunnels` / `relays` collections
+- [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
+- [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again
 - [ ] Emit SSE comment keepalives often enough that silence stays under 60 s (20 s cadence recommended)
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body
-- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 1 MiB snapshot / event data, 2 MiB decoded allocation, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Client identities, 256 Server addresses)
-- [ ] Accept the Server and Client state documents shown above, and ignore unknown fields
+- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 1 MiB snapshot / event data, 2 MiB decoded allocation, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 256 Relay addresses)
+- [ ] Accept the Relay and Endpoint state documents shown above, and ignore unknown fields
 - [ ] Do not rely on Core following redirects or honoring `Retry-After`
 - [ ] Do not rely on SSE `id` / `retry` / Last-Event-ID replay
 
@@ -441,14 +441,14 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Report only successfully applied revisions
 - [ ] Send a state document when a reported fact changes, keeping one request in flight, one pending, and at most one start per second, off the reconciliation critical path
 - [ ] Send no periodic state heartbeat
-- [ ] Gate managed Server readiness on the first successful apply; retain authorization through later Control loss
-- [ ] Keep **Server readiness** available for a valid empty Tunnel collection while authorizing no work
-- [ ] Maintain managed Client assignments independently per address; Retire removals without local close; re-adopt on re-add
+- [ ] Gate managed Relay readiness on the first successful apply; retain authorization through later Control loss
+- [ ] Keep **Relay readiness** available for a valid empty Tunnel collection while authorizing no work
+- [ ] Maintain managed Endpoint assignments independently per address; Retire removals without local close; re-adopt on re-add
 - [ ] Keep applied state memory-only across process restart
-- [ ] Keep the Managed session active through Server graceful shutdown until final process exit, and after a Managed drain until the process is terminated
+- [ ] Keep the Managed session active through Relay graceful shutdown until final process exit, and after a Managed drain until the process is terminated
 - [ ] Finish a Managed drain within `graceful-shutdown-duration` (from `relay.toml`) of its start
 - [ ] Leave desired-versus-applied drift comparison and health classification to Control; report only the applied revision and the documented role facts
-- [ ] Suppress a Server `replacement_generation` equal to the Server's own generation; publish any other hint to Tunnel event streams before reporting the revision
+- [ ] Suppress a Relay `replacement_generation` equal to the Relay's own generation; publish any other hint to Tunnel event streams before reporting the revision
 
 ## Outside the Core contract
 
@@ -457,7 +457,7 @@ The following remain outside this contract and must not be assumed from Core:
 - hosting topology, persistence, publication transactions, and desired-versus-applied comparison
 - Warming / Degraded / staleness product labels and health classification
 - Certificate issuance, enrollment, offline/delete APIs, and identity-cardinality policy
-- Lifecycle classification, capacity ownership, and the policy for when to drain a Server
+- Lifecycle classification, capacity ownership, and the policy for when to drain a Relay
 - v1 patch events, capability negotiation, HTTP/3 Control, and browser EventSource compatibility
 
 Process termination still uses Core's graceful process shutdown path. A Managed drain reuses those steps without ending the process.

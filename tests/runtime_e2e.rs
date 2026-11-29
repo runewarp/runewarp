@@ -3514,8 +3514,8 @@ impl ReplaceableRelay {
         let mut input = serde_json::json!({
             "tunnels": [{
                 "id": "app",
-                "public_hostnames": ["app.example.test", "api.example.test"],
-                "client_identities": [identity.endpoint_identity.to_string()],
+                "hostnames": ["app.example.test", "api.example.test"],
+                "authorized_identities": [identity.endpoint_identity.to_string()],
             }],
         });
         if let Some(replacement) = replacement {

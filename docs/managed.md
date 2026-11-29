@@ -23,7 +23,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | [`protocol.md`](protocol.md) | Tunnel/QUIC wire behavior and stream lifecycle |
 | [`sse.md`](sse.md) | SSE profile shared by the downlink and the Tunnel event stream |
 | [`security.md`](security.md) | Authentication and revocation boundaries |
-| [`configuration.md`](configuration.md) | `[control]`, identity keys, and validation |
+| [`configuration.md`](configuration.md) | Root `control`, `ca-file`, identity keys, and validation |
 | [`usage.md`](usage.md) | Operator workflows and static-first setup |
 | [`CONTEXT.md`](../CONTEXT.md) | Canonical domain vocabulary |
 | [`roadmap.md`](roadmap.md) | Forward-looking work outside this implemented contract |
@@ -55,27 +55,27 @@ Managed mode is enabled when an effective Control address is present after confi
 
 | Concern | Behavior |
 | --- | --- |
-| Config key | `control.address` under `[control]` |
-| Runtime override | `runewarp server --control-address` / `runewarp client --control-address` (runtime commands only) |
+| Config key | Root `control` in `relay.toml` or `config.toml` |
+| Runtime override | `runewarp relay --control` / `runewarp serve --control` (runtime commands only) |
 | Precedence | CLI flag, then config |
 | Address shape | DNS hostname with optional port; default port `443`; schemes, paths, and IP literals rejected |
-| Trust | `control.trust = "system"` (default) or `"ca-file"` with exclusive `control.ca-file` |
-| Static exclusivity | Managed Server forbids `[[server.tunnels]]`; managed Client forbids `client.server-address`, `client.server-addresses`, and `--server-address` |
-| Server identity | Managed Server requires a valid key at `server.identity-key` (or the XDG default path) |
-| Client identity | Managed Client reuses the `client.identity-key` key for Tunnel and Control mTLS |
+| Trust | System roots by default, or exclusive PEM bundle via root `ca-file` / `--ca-file` (no implicit default CA path; on `serve`, `ca-file` governs both Control and Relays) |
+| Static exclusivity | Managed Relay forbids `[[tunnel]]`; Managed Endpoint forbids `relays` and `--relay` |
+| Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (defaults to `$XDG_DATA_HOME/runewarp/relay/identity.key`) |
+| Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (defaults to `$XDG_DATA_HOME/runewarp/endpoint/identity.key`) for Tunnel and Control mTLS |
 | Mode switch | Static↔managed requires config replacement plus process restart; no in-process switch or static fallback |
 | Restart | Applied input and revision are memory-only; a fresh process waits for a new first snapshot |
 
-Relative Control CA and identity paths resolve from the selected config file. Omitted paths use the XDG defaults in [`configuration.md`](configuration.md).
+Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md).
 
 ## Trust and identities
 
 | Plane | Credential | Purpose |
 | --- | --- | --- |
-| Control (Server role) | **Server identity** key at `server.identity-key` | Authenticates the Server to Control |
-| Control (Client role) | Client identity key at `client.identity-key` | Authenticates the Client to Control |
-| Control endpoint | `control.trust` / `control.ca-file` | Validates the Control server certificate |
-| Tunnel endpoint | **Server certificate** / Client identity | Unchanged data-path trust; separate from Control |
+| Control (Relay role) | Relay identity key at `identity-key` in `relay.toml` | Authenticates the Relay to Control |
+| Control (Endpoint role) | Endpoint identity key at `identity-key` in `config.toml` | Authenticates the Endpoint to Control |
+| Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the Control server certificate |
+| Tunnel listener | Relay certificate (`[acme]` or `cert-file`/`key-file`) / Endpoint identity | Unchanged data-path trust; separate from Relay identity |
 
 **Server identity** is not the **Server certificate**. Core validates and loads the Server identity key but does not initialize, rotate, or watch it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
 
@@ -299,7 +299,7 @@ Control drains a Managed Server by publishing an input with `drain: true`. The d
 1. stops admitting new Tunnel connections and new Visitor placement, before any state document reports `draining: true`, so `draining` with zero `visitors` always means no Visitor can still land;
 2. drops **Server readiness** and closes its public and Tunnel listeners, as graceful shutdown does;
 3. sends GOAWAY on every Tunnel connection, so Clients leave it under the Server-drain rules in [`protocol.md`](protocol.md);
-4. lets in-flight Visitors finish within `server.graceful-shutdown-duration`, measured from the start of the drain, then closes the remaining Tunnel connections;
+4. lets in-flight Visitors finish within `graceful-shutdown-duration` (from `relay.toml`), measured from the start of the drain, then closes the remaining Tunnel connections;
 5. keeps running, applying input, and sending Managed state documents until the process is terminated. `tunnels` falls to `0` per Tunnel as connections close, and `visitors` reaching `0` marks **Reported quiescence**.
 
 Drain is one-way for the life of the process. A later input without `drain` updates authorization and the replacement hint as usual, but the Server never reopens its listeners or readiness. Process shutdown during a drain joins it under the drain's original deadline; a second signal still escalates to Fast shutdown. Static Servers have no Control and never drain this way.
@@ -392,13 +392,13 @@ Successful response: `204` with an empty body.
 | --- | --- | --- |
 | `event: patch` | Session failure → reconnect | Black-box / integration fixtures |
 | Client `server_addresses` containing an IP literal | `Rejected`; SSE stays open | `tests/managed_session_apply.rs` |
-| Server `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_server_authorization.rs` |
+| Server `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_relay_authorization.rs` |
 | SSE response `307` redirect | Session failure → reconnect (redirects not followed) | `tests/managed_session_downlink.rs` |
 | State response `500` | Session failure → reconnect; equal first snapshot is reported again without re-apply | `tests/managed_session_apply.rs` |
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
 | Snapshot with empty `"revision":""` | Session failure → reconnect | Unit coverage in `src/managed_session/snapshot.rs` |
 
-Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_server_authorization.rs`, and `tests/managed_client_assignment.rs` are the executable reference for session, Server, and Client outcomes.
+Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
 
 ## Interoperability checklist for Control
 
@@ -406,7 +406,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 
 ### Control must
 
-- [ ] Serve HTTPS with a certificate the runtime trusts under `control.trust`
+- [ ] Serve HTTPS with a certificate the runtime trusts under system roots or `ca-file`
 - [ ] Require client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
 - [ ] Expose exact paths `/v1/server/events`, `/v1/client/events`, `/v1/server/state`, `/v1/client/state`
@@ -446,7 +446,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Maintain managed Client assignments independently per address; Retire removals without local close; re-adopt on re-add
 - [ ] Keep applied state memory-only across process restart
 - [ ] Keep the Managed session active through Server graceful shutdown until final process exit, and after a Managed drain until the process is terminated
-- [ ] Finish a Managed drain within `server.graceful-shutdown-duration` of its start
+- [ ] Finish a Managed drain within `graceful-shutdown-duration` (from `relay.toml`) of its start
 - [ ] Leave desired-versus-applied drift comparison and health classification to Control; report only the applied revision and the documented role facts
 - [ ] Suppress a Server `replacement_generation` equal to the Server's own generation; publish any other hint to Tunnel event streams before reporting the revision
 

@@ -12,7 +12,7 @@
   </p>
 </div>
 
-Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Client or exposing its public IP, while preserving end-to-end TLS by default in passthrough mode.
+Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, while preserving end-to-end TLS by default in passthrough mode.
 
 ## Install
 
@@ -35,52 +35,54 @@ Choose the path that matches what you want to do:
 
 - **Evaluate locally:** follow the tested [Docker example](examples/docker/README.md)
 - **Operate a self-hosted deployment:** use the [operator guide](docs/usage.md), then the [configuration reference](docs/configuration.md)
+- **Copy a starter config:** pick from [`examples/static-relay.toml`](examples/static-relay.toml), [`examples/static-endpoint.toml`](examples/static-endpoint.toml), [`examples/managed-relay.toml`](examples/managed-relay.toml), or [`examples/managed-endpoint.toml`](examples/managed-endpoint.toml)
+- **Upgrade from v0.2:** follow the [v0.2 to v0.3 upgrade guide](docs/upgrading-v0.2-to-v0.3.md)
 - **Understand the design:** start with [architecture](docs/architecture.md) and [security](docs/security.md)
 
 ## Goals
 
-- **TLS passthrough ingress tunneling** — Server routes traffic by SNI without terminating TLS
-- **Privacy-respecting by design** — Server never sees HTTP headers or application plaintext
-- **Traverse NAT and firewalls** — Client uses outbound QUIC, so no port forwarding or public IP is required
-- **Self-hostable and operator-controlled** — single Rust binary for both Client and Server
-- **Remain operationally simple** — TOML config, a handful of CLI commands, and no companion daemon or database
+- **TLS passthrough ingress tunneling:** the Relay routes traffic by SNI without terminating TLS
+- **Privacy-respecting by design:** the Relay never sees HTTP headers or application plaintext
+- **Traverse NAT and firewalls:** the Endpoint uses outbound QUIC, so no port forwarding or public IP is required
+- **Self-hostable and operator-controlled:** single Rust binary for both Endpoint (`runewarp serve`) and Relay (`runewarp relay`)
+- **Remain operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database
 
 ## Non-goals
 
-- **Server TLS termination** — Server never decrypts or re-encrypts Visitor traffic
-- **HTTP-layer routing** — no path-based routing, header inspection, or Layer 7 awareness of any kind
+- **Relay TLS termination:** the Relay never decrypts or re-encrypts Visitor traffic
+- **HTTP-layer routing:** no path-based routing, header inspection, or Layer 7 awareness of any kind
 
 ## Compatibility
 
-Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes.
+Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes. If you are upgrading from v0.2, see [`docs/upgrading-v0.2-to-v0.3.md`](docs/upgrading-v0.2-to-v0.3.md).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     V[Visitor]
-    C["Client instance"]
+    E["Endpoint instance"]
     B["Local backend"]
 
-    subgraph S["Server"]
+    subgraph R["Relay"]
         direction TB
-        P["Public listener<br/>TCP 443 by default / Visitor TLS"]
-        R["SNI router<br/>select Tunnel by Public hostname"]
+        P["Visitor listener<br/>TCP 443 by default / Visitor TLS"]
+        S["SNI router<br/>select Tunnel by Public hostname"]
         U["Tunnel listener<br/>UDP 443 by default / QUIC/TLS"]
         T["Active Tunnel connection"]
 
-        P -->|"read ClientHello + SNI"| R
+        P -->|"read ClientHello + SNI"| S
         U -->|"accept and authenticate"| T
-        R -->|"open stream"| T
+        S -->|"open stream"| T
     end
 
     V -->|"Visitor TLS for a Public hostname"| P
-    C -->|"establish QUIC/TLS"| U
-    T -->|"deliver encrypted stream"| C
-    C -->|"select Service and proxy"| B
+    E -->|"establish QUIC/TLS"| U
+    T -->|"deliver encrypted stream"| E
+    E -->|"select Service and proxy"| B
 ```
 
-Visitors connect to the public server over TLS, and each client instance keeps one or more long-lived QUIC tunnel connections back to one or more configured server addresses. The server routes by SNI and forwards the encrypted stream to the selected client, which then proxies it to the local backend. A service can opt into terminate mode when the client, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. Server bind keys use a singular `-bind-address` string or a mutually exclusive plural `-bind-addresses` array of 1 to 8 distinct addresses, sharing the same runtime and admission limits; see the [configuration reference](docs/configuration.md).
+Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. Relay listener keys (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`) take an array of 1 to 8 distinct socket addresses sharing the same runtime and admission limits; see the [configuration reference](docs/configuration.md).
 
 ## Comparison
 
@@ -90,61 +92,69 @@ How Runewarp compares to other tunnel tools:
 
 A managed gateway focused on developer workflows, edge routing, and traffic policy.
 
-- **Runewarp Server only operates on TLS:** no edge traffic policy, header inspection, or request transformation on the public Server.
+- **Runewarp Relay only operates on TLS:** no edge traffic policy, header inspection, or request transformation on the public Relay.
 - **ngrok edge-side workflows:** managed policy, routing, and developer ergonomics are part of the platform.
 
 ### vs [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/)
 
 A managed connector into Cloudflare's edge, with routing and platform features built around that edge.
 
-- **Runewarp is fully operator-run:** open source on both the Client and Server, self-hosted public ingress.
+- **Runewarp is fully operator-run:** open source on both the Endpoint and Relay, self-hosted public ingress.
 - **Cloudflare fits managed-edge workflows:** CDN, WAF, Access, DDoS protection, and other platform features come with the service.
 
 ### vs [Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel)
 
 A tailnet-based way to publish a local service publicly without exposing the device IP.
 
-- **Runewarp works with custom domains:** explicit Server-side hostname ownership and no dependency on a tailnet, the Tailscale daemon, or `*.ts.net` names.
+- **Runewarp works with custom domains:** explicit Relay-side hostname ownership and no dependency on a tailnet, the Tailscale daemon, or `*.ts.net` names.
 - **Funnel for existing Tailscale users:** the relay stays out of plaintext and the workflow is convenient when you already use that ecosystem.
 
 ### vs [rathole](https://github.com/rathole-org/rathole)
 
 A simple, open-source client/server tunneling tool whose config model and simple client/server architecture helped inspire Runewarp.
 
-- **Runewarp keeps routing explicit:** one QUIC/TLS Tunnel connection per effective Server address and Server-authoritative routing by Public hostname. Configuration may be static or delivered over a separate Managed session to Control; Visitor traffic never shares that session.
+- **Runewarp keeps routing explicit:** one QUIC/TLS Tunnel connection per effective Relay address and Relay-authoritative routing by Public hostname. Configuration may be static or delivered over a separate Managed session to Control; Visitor traffic never shares that session.
 - **rathole supports more protocols today:** service tokens, UDP forwarding, and more transport options.
 
 ## Documentation
 
 ### Start here
 
-- [Docker example](examples/docker/README.md) — verify the complete topology locally
-- [Operator guide](docs/usage.md) — install, configure, start, verify, and troubleshoot
+- [Docker example](examples/docker/README.md): verify the complete topology locally
+- [Operator guide](docs/usage.md): install, configure, start, verify, and troubleshoot
+- [Upgrading from v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md): CLI, flat config, path, and certificate migration steps
+
+### Examples
+
+- [`examples/static-relay.toml`](examples/static-relay.toml): standalone Static Relay config
+- [`examples/static-endpoint.toml`](examples/static-endpoint.toml): standalone Static Endpoint config
+- [`examples/managed-relay.toml`](examples/managed-relay.toml): standalone Managed Relay config
+- [`examples/managed-endpoint.toml`](examples/managed-endpoint.toml): standalone Managed Endpoint config
 
 ### Operators
 
-- [Configuration reference](docs/configuration.md) — config shapes, keys, defaults, and validation
-- [Metrics](docs/metrics.md) — opt-in Prometheus series, labels, and boundaries
-- [Traces](docs/traces.md) — opt-in OTLP span export, sampling, and span boundaries
-- [Architecture](docs/architecture.md) — system structure, data paths, and current limits
-- [Security](docs/security.md) — trust boundaries, visibility, certificates, and deployment trade-offs
-- [Server certificate ownership](docs/server-certificates.md) for passive serving, exclusive renewal, consumed challenge routing and recovery
+- [Configuration reference](docs/configuration.md): config shapes, keys, defaults, and validation
+- [Metrics](docs/metrics.md): opt-in Prometheus series, labels, and boundaries
+- [Traces](docs/traces.md): opt-in OTLP span export, sampling, and span boundaries
+- [Architecture](docs/architecture.md): system structure, data paths, and current limits
+- [Security](docs/security.md): trust boundaries, visibility, certificates, and deployment trade-offs
+- [Server certificate ownership](docs/server-certificates.md): passive serving, exclusive renewal, consumed challenge routing, and recovery
 
 ### Protocol specifications
 
-- [Tunnel protocol](docs/protocol.md) — Tunnel wire behavior and runtime invariants
-- [Managed-session protocol](docs/managed.md) — normative Control contract and interoperability checklist
-- [SSE profile](docs/sse.md) — event-stream rules shared by the Tunnel and Managed-session links
+- [Tunnel protocol](docs/protocol.md): Tunnel wire behavior and runtime invariants
+- [Managed-session protocol](docs/managed.md): normative Control contract and interoperability checklist
+- [SSE profile](docs/sse.md): event-stream rules shared by the Tunnel and Managed-session links
 
 ### Contributors and maintainers
 
-- [Contributing](CONTRIBUTING.md) — development checks and documentation expectations
-- [Release guide](docs/release-guide.md) — human release and recovery runbook
-- [Release automation](docs/release-automation.md) — CI, publication gates, and artifact lineage
+- [Contributing](CONTRIBUTING.md): development checks and documentation expectations
+- [Release guide](docs/release-guide.md): human release and recovery runbook
+- [Release automation](docs/release-automation.md): CI, publication gates, and artifact lineage
 
 ### Roadmap
 
-- [Roadmap](docs/roadmap.md) — forward-looking themes and live work
+- [Roadmap](docs/roadmap.md): forward-looking themes and live work
 
 ## License
 

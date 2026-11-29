@@ -2813,7 +2813,7 @@ mod tests {
                 configured_relay_addr,
                 resolved_relay_addr,
                 5,
-                "client QUIC handshake failed: timed out",
+                "QUIC handshake failed: timed out",
             );
             endpoint_tunnel_resolution_failed(
                 EndpointTunnelPhase::Reconnecting,
@@ -2828,7 +2828,7 @@ mod tests {
             "ERROR endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Relay hostname"
         ));
         assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
         ));
         assert!(output.contains(
             "WARN endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=retry next-retry-delay=5s: failed to resolve the Relay hostname"
@@ -2856,7 +2856,7 @@ mod tests {
                 configured_relay_addr,
                 resolved_relay_addr,
                 5,
-                "client QUIC handshake failed: timed out",
+                "QUIC handshake failed: timed out",
             );
         });
 
@@ -2867,10 +2867,10 @@ mod tests {
             "DEBUG endpoint tunnel resolution failed detail: relay-address=tunnel.example.test:443 retry=initial: failed to resolve the Relay hostname: failed to lookup address information: nodename nor servname provided, or not known"
         ));
         assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: client QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
         ));
         assert!(output.contains(
-            "DEBUG endpoint tunnel connection failed detail: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial: client QUIC handshake failed: timed out"
+            "DEBUG endpoint tunnel connection failed detail: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial: QUIC handshake failed: timed out"
         ));
     }
 
@@ -2971,7 +2971,7 @@ mod tests {
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
                 1,
-                "client QUIC handshake failed: peer doesn't support any known protocol",
+                "QUIC handshake failed: peer doesn't support any known protocol",
             );
             relay_tunnel_connection_unauthorized(&endpoint_identity);
         });
@@ -2994,12 +2994,12 @@ mod tests {
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
                 1,
-                "client QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure",
+                "QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure",
             );
         });
 
         assert!(debug_output.contains(
-            "DEBUG endpoint tunnel connection unauthorized detail: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=1s: client QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure"
+            "DEBUG endpoint tunnel connection unauthorized detail: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=1s: QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure"
         ));
     }
 }

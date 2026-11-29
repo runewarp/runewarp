@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn atomic_replace_updates_existing_material_without_temp_leaks() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("server.crt");
+        let path = dir.path().join("relay.crt");
         fs::write(&path, b"old").unwrap();
 
         replace_file_atomically_with_mode(&path, b"new", 0o644).unwrap();
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn atomic_replace_applies_mode_to_new_files() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("server.key");
+        let path = dir.path().join("relay.key");
 
         replace_file_atomically_with_mode(&path, b"secret", 0o600).unwrap();
 

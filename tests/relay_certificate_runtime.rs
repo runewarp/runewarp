@@ -103,12 +103,12 @@ async fn runtime_case(expire: bool) {
     let snapshot = RelayCertificateSnapshot::validate(&pem, &policy, SystemTime::now()).unwrap();
     let text = std::str::from_utf8(&pem).unwrap();
     fs::write(
-        path.join("server-ca.pem"),
+        path.join("relay-ca.pem"),
         &text[text.find("-----BEGIN CERTIFICATE-----").unwrap()..],
     )
     .unwrap();
     let identity = generate_endpoint_identity().unwrap();
-    fs::write(path.join("client.key"), identity.private_key_pem).unwrap();
+    fs::write(path.join("endpoint.key"), identity.private_key_pem).unwrap();
     fs::create_dir(path.join("acme")).unwrap();
     #[cfg(unix)]
     {
@@ -138,8 +138,8 @@ authorized-identities = ["{}"]
         path.join("config.toml"),
         r#"
 relays = ["edge.example.test"]
-ca-file = "server-ca.pem"
-identity-key = "client.key"
+ca-file = "relay-ca.pem"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "127.0.0.1:1"

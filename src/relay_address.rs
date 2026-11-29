@@ -4,7 +4,7 @@ use crate::{RelayHostname, RelayHostnameError};
 
 pub(crate) const DEFAULT_RELAY_PORT: u16 = 443;
 
-/// Production Server-address ceiling shared by static Client config and Managed assignments.
+/// Production Relay-address ceiling shared by static Endpoint config and Managed assignments.
 pub(crate) const MAX_ENDPOINT_RELAY_ADDRESSES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

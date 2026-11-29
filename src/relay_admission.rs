@@ -1,6 +1,6 @@
-//! Server admission decided once during Config preparation.
+//! Relay admission decided once during Config preparation.
 
-/// How the Server admits authorization and readiness at bind time.
+/// How the Relay admits authorization and readiness at bind time.
 ///
 /// Config validation sets this once from Control address presence. Startup and
 /// Authorization construction consume that prepared outcome instead of

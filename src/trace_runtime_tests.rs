@@ -1,4 +1,4 @@
-//! Span export and log correlation through real in-process Server and Client runtimes.
+//! Span export and log correlation through real in-process Relay and Endpoint runtimes.
 use crate::capacity_benchmark::{address, client_hello, connect_visitor, setup};
 use crate::runtime_log::test_support::{JsonLogs, ids};
 use crate::trace_export::OUTCOME;
@@ -15,7 +15,7 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     ) {
         return Ok(());
     }
-    // The Server mints its generation before trace export starts, as `runewarp server` does.
+    // The Relay mints its generation before trace export starts, as `runewarp relay` does.
     let generation = crate::RelayRuntimeGeneration::generate();
     let captured = CapturedSpans::with_role(1.0, crate::TraceRole::Relay(generation));
     let logs = JsonLogs::install(captured.provider());
@@ -83,7 +83,7 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     };
     let visitor = tokio::select! {
         visitor = ready => visitor?,
-        result = &mut endpoint => return Err(format!("Client exited early: {result:?}").into()),
+        result = &mut endpoint => return Err(format!("Endpoint exited early: {result:?}").into()),
     };
 
     // The echoing Visitor is still open, so every span below ended before Visitor close.

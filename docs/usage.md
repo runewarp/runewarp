@@ -68,7 +68,7 @@ runewarp relay cert --hostname relay.example.com
 
 This writes `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key` by default (override with `--cert-file` and `--key-file`, or root `cert-file`/`key-file` in `relay.toml`). When `hostname` is already in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set, `--hostname` can be omitted. `runewarp relay cert` refuses to overwrite existing files; to rotate, delete both files, rerun `runewarp relay cert`, and distribute the new `relay.crt` to Endpoints.
 
-Relay ACME first boot stays unready until one exclusive owner has working Relay-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. See [Server certificate ownership](server-certificates.md).
+Relay ACME first boot stays unready until one exclusive owner has working Relay-hostname TCP 443 challenge routing and a durable validated certificate. Protect the state directory with mode `0700`. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
 
 ### 3. Create the Endpoint identity
 

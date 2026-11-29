@@ -1,10 +1,10 @@
-//! Atomically replaceable Server authorization state.
+//! Atomically replaceable Relay authorization state.
 //!
-//! Public-hostname routing and Client-identity handshake admission consult one
+//! Public-hostname routing and Endpoint-identity handshake admission consult one
 //! immutable **Authorization snapshot**. Live **Authorization replacement** is
 //! owned by the Tunnel router: validate a candidate beside the live snapshot,
 //! commit routing and admission together, realign Tunnel pools, revoke selective
-//! live work, and open first-success Server readiness.
+//! live work, and open first-success Relay readiness.
 //!
 //! Continuity is first-class at construction: static snapshots have no Tunnel
 //! IDs (startup-only, ordinal pools); managed snapshots carry Tunnel IDs (live
@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 use crate::quic::EndpointIdentityAdmission;
 use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig, TunnelId};
 
-/// Shared Server authorization handle used by routing and QUIC handshake admission.
+/// Shared Relay authorization handle used by routing and QUIC handshake admission.
 #[derive(Clone, Debug)]
 pub struct RelayAuthorization {
     state: Arc<AuthorizationState>,
@@ -109,7 +109,7 @@ impl AuthorizationSnapshot {
         if tunnels.iter().any(|tunnel| tunnel.id.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "static Server authorization must not include Tunnel IDs",
+                "static Relay authorization must not include Tunnel IDs",
             ));
         }
         let maps = build_authorization_maps(relay_hostname, tunnels)?;
@@ -132,13 +132,13 @@ impl AuthorizationSnapshot {
             let Some(id) = tunnel.id.clone() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "managed Server authorization requires a Tunnel ID on every tunnel",
+                    "managed Relay authorization requires a Tunnel ID on every tunnel",
                 ));
             };
             if !seen_tunnel_ids.insert(id.clone()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Tunnel IDs must be unique across all Server Tunnels: {id}"),
+                    format!("Tunnel IDs must be unique across all Relay Tunnels: {id}"),
                 ));
             }
             tunnel_ids.push(id);
@@ -242,7 +242,7 @@ fn build_authorization_maps(
         if tunnel.public_hostnames.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "server.tunnels[].public-hostnames must not be empty",
+                "tunnel[].hostnames must not be empty",
             ));
         }
         for endpoint_identity in &tunnel.authorized_endpoint_identities {
@@ -250,7 +250,7 @@ fn build_authorization_maps(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "authorized Client identities must be unique across all Server Tunnels: {}",
+                        "authorized Endpoint identities must be unique across all Relay Tunnels: {}",
                         endpoint_identity
                     ),
                 ));
@@ -261,17 +261,13 @@ fn build_authorization_maps(
             if hostname.as_str() == relay_hostname.as_str() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "server.tunnels[].public-hostnames must not include server.hostname `{relay_hostname}`"
-                    ),
+                    format!("tunnel[].hostnames must not include hostname `{relay_hostname}`"),
                 ));
             }
             if !seen_public_hostnames.insert(hostname.clone()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "server.tunnels[].public-hostnames must be unique after normalization: {hostname}"
-                    ),
+                    format!("tunnel[].hostnames must be unique after normalization: {hostname}"),
                 ));
             }
             public_hostname_to_tunnel.insert(hostname.clone(), index);
@@ -348,7 +344,7 @@ impl AuthorizationState {
             AuthorizationContinuity::Static => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "static Server authorization does not support live replacement",
+                    "static Relay authorization does not support live replacement",
                 ));
             }
             AuthorizationContinuity::Managed(_) => {}
@@ -454,7 +450,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("static Server authorization must not include Tunnel IDs")
+                .contains("static Relay authorization must not include Tunnel IDs")
         );
     }
 
@@ -502,7 +498,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("managed Server authorization requires a Tunnel ID on every tunnel")
+                .contains("managed Relay authorization requires a Tunnel ID on every tunnel")
         );
     }
 
@@ -530,7 +526,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("server.tunnels[].public-hostnames must be unique after normalization")
+                .contains("tunnel[].hostnames must be unique after normalization")
         );
     }
 }

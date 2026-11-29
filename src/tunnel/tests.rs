@@ -55,20 +55,20 @@ fn fast_timing() -> TunnelTiming {
     }
 }
 
-/// A Client stream budget with no permits: the Client offers no Visitor credit.
+/// An Endpoint stream budget with no permits: the Endpoint offers no Visitor credit.
 fn no_credit() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(0))
 }
 
 fn relay_hostname() -> RelayHostname {
-    RelayHostname::try_from(RELAY_NAME).expect("valid Server hostname")
+    RelayHostname::try_from(RELAY_NAME).expect("valid Relay hostname")
 }
 
 fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// Server and Client material plus endpoints for authenticated loopback connections.
+/// Relay and Endpoint material plus endpoints for authenticated loopback connections.
 struct Fixture {
     relay_endpoint: Endpoint,
     endpoint_quic: Endpoint,
@@ -84,7 +84,7 @@ impl Fixture {
         Self::with_admitted(None)
     }
 
-    /// Admit only `admitted`, or the fixture's own Client identity when `None`.
+    /// Admit only `admitted`, or the fixture's own Endpoint identity when `None`.
     fn with_admitted(admitted: Option<EndpointIdentity>) -> io::Result<Self> {
         let relay =
             generate_simple_self_signed(vec![RELAY_NAME.to_owned(), "localhost".to_owned()])
@@ -130,12 +130,12 @@ impl Fixture {
         })
     }
 
-    /// Complete one authenticated QUIC handshake: `(server side, client side)`.
+    /// Complete one authenticated QUIC handshake: `(Relay side, Endpoint side)`.
     async fn connect(&self) -> io::Result<(quinn::Connection, quinn::Connection)> {
         self.connect_inner(None).await
     }
 
-    /// Like [`Self::connect`], with a test-specific Client QUIC configuration.
+    /// Like [`Self::connect`], with a test-specific Endpoint QUIC configuration.
     async fn connect_with(
         &self,
         client_config: quinn::ClientConfig,
@@ -153,7 +153,7 @@ impl Fixture {
                 .relay_endpoint
                 .accept()
                 .await
-                .ok_or_else(|| io::Error::other("server endpoint closed"))?;
+                .ok_or_else(|| io::Error::other("relay QUIC socket closed"))?;
             incoming.await.map_err(io::Error::other)
         };
         let connect = async {
@@ -200,8 +200,8 @@ async fn establish_pair(
     .await
     .expect("establishment finishes");
     (
-        relay.expect("server establishes"),
-        endpoint.expect("client passes the gate"),
+        relay.expect("relay establishes"),
+        endpoint.expect("endpoint passes the gate"),
     )
 }
 
@@ -385,8 +385,8 @@ async fn endpoint_rejects_an_incompatible_event_stream_and_closes_the_connection
         );
         let closed = timeout(STEP, fake_relay)
             .await
-            .expect("server sees close")
-            .expect("fake server task");
+            .expect("relay sees close")
+            .expect("fake relay task");
         assert_eq!(
             application_close_code(&closed),
             Some(Code::H3_GENERAL_PROTOCOL_ERROR.value()),
@@ -494,7 +494,7 @@ async fn endpoint_resubscribes_after_an_end_or_silence_and_keeps_the_connection(
         // Second subscription goes silent after its state.
         let (_, mut second) = accept_raw_request(&mut connection).await;
         respond_events(&mut second, &state).await;
-        // Third subscription proves the Client resubscribed after silence.
+        // Third subscription proves the Endpoint resubscribed after silence.
         let (request, mut third) = accept_raw_request(&mut connection).await;
         respond_events(&mut third, &state).await;
         (request, connection, second, third, session)
@@ -512,8 +512,8 @@ async fn endpoint_resubscribes_after_an_end_or_silence_and_keeps_the_connection(
     let (request, _connection, _second, _third, _session) =
         timeout(Duration::from_secs(3), fake_relay)
             .await
-            .expect("Client resubscribes twice")
-            .expect("fake server task");
+            .expect("Endpoint resubscribes twice")
+            .expect("fake relay task");
     assert_eq!(request.method(), Method::GET);
     assert_eq!(request.uri().path(), TUNNEL_EVENTS_PATH);
     assert_eq!(endpoint.relay_generation(), generation);
@@ -555,8 +555,8 @@ async fn endpoint_closes_when_the_generation_changes_on_one_connection() {
 
     let closed = timeout(STEP, fake_relay)
         .await
-        .expect("Client closes")
-        .expect("fake server task");
+        .expect("Endpoint closes")
+        .expect("fake relay task");
     assert_eq!(
         application_close_code(&closed),
         Some(Code::H3_GENERAL_PROTOCOL_ERROR.value())
@@ -578,7 +578,7 @@ async fn relay_sends_state_first_then_keepalives_and_supersedes_older_subscripti
         ),
         raw_endpoint(endpoint_connection),
     );
-    let _relay = relay.expect("server establishes");
+    let _relay = relay.expect("relay establishes");
     let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
 
     let (response, mut first) = raw_request(&mut send_request, Method::GET, &uri).await;
@@ -628,7 +628,7 @@ async fn relay_answers_other_requests_with_bodyless_statuses() {
         ),
         raw_endpoint(endpoint_connection),
     );
-    let _relay = relay.expect("server establishes");
+    let _relay = relay.expect("relay establishes");
 
     for (method, uri, status, allow) in [
         (
@@ -681,7 +681,7 @@ async fn shutdown_sends_goaway_ends_the_event_stream_and_closes_cleanly() {
         ),
         raw_endpoint(endpoint_connection.clone()),
     );
-    let relay = relay.expect("server establishes");
+    let relay = relay.expect("relay establishes");
     let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
     let (_, mut events) = raw_request(&mut send_request, Method::GET, &uri).await;
     assert!(read_event_block(&mut events).await.is_some());
@@ -737,7 +737,7 @@ struct RequestShape {
     finish: bool,
 }
 
-/// The Server's answer: a final status, or a stream reset with its H3 code.
+/// The Relay's answer: a final status, or a stream reset with its H3 code.
 #[derive(Debug, PartialEq)]
 enum RequestOutcome {
     Status(StatusCode),
@@ -772,7 +772,7 @@ async fn send_shaped_events_request(
     }
     match timeout(Duration::from_secs(3), stream.recv_response())
         .await
-        .expect("the Server answers")
+        .expect("the Relay answers")
     {
         Ok(response) => RequestOutcome::Status(response.status()),
         Err(h3::error::StreamError::RemoteTerminate { code, .. }) => RequestOutcome::Reset(code),
@@ -793,7 +793,7 @@ async fn event_stream_requests_must_be_complete_and_bodyless() {
         ),
         raw_endpoint(endpoint_connection),
     );
-    let _relay = relay.expect("server establishes");
+    let _relay = relay.expect("relay establishes");
     let shape = |content_length, data, trailers, finish| RequestShape {
         content_length,
         data,
@@ -914,7 +914,7 @@ async fn both_peers_advertise_a_16_kib_header_section_bound() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server establishes");
+    .expect("Relay establishes");
     assert_eq!(advertised_header_bound(&endpoint_connection).await, 16_384);
     drop(relay);
 
@@ -936,12 +936,12 @@ async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server establishes");
-    // Send before polling the raw Client driver, so its cached SETTINGS cannot prevent this
-    // deliberately over-limit request from reaching the Server.
+    .expect("Relay establishes");
+    // Send before polling the raw Endpoint driver, so its cached SETTINGS cannot prevent this
+    // deliberately over-limit request from reaching the Relay.
     let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(endpoint_connection))
         .await
-        .expect("raw Client");
+        .expect("raw Endpoint");
     let request = Request::get(format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"))
         .header("x-padding", "a".repeat(16_384))
         .body(())
@@ -949,7 +949,7 @@ async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_
     let mut stream = timeout(STEP, sender.send_request(request))
         .await
         .expect("request opens promptly")
-        .expect("raw Client has not received SETTINGS");
+        .expect("raw Endpoint has not received SETTINGS");
     stream.finish().await.expect("request FIN");
     let driver = tokio::spawn(async move {
         let _ = poll_fn(|context| driver.poll_close(context)).await;
@@ -998,7 +998,7 @@ async fn a_stalled_header_section_does_not_block_other_requests() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server establishes");
+    .expect("Relay establishes");
     let (mut stalled_send, _stalled_recv) =
         endpoint_connection.open_bi().await.expect("raw stream");
     // HEADERS type with no length or payload, kept open beyond the valid request's deadline.
@@ -1019,7 +1019,7 @@ async fn a_stalled_header_section_does_not_block_other_requests() {
     driver.abort();
 }
 
-/// Accept the mandatory session while a fake Server exercises event-stream behavior.
+/// Accept the mandatory session while a fake Relay exercises event-stream behavior.
 async fn accept_raw_session(connection: &mut RawServerConnection) -> RawServerStream {
     let (request, mut stream) = accept_raw_request(connection).await;
     assert_eq!(request.method(), Method::CONNECT);

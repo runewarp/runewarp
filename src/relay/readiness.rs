@@ -1,7 +1,7 @@
-//! Probe-only Server readiness gate.
+//! Probe-only Relay readiness gate.
 //!
-//! Marks when the Server should start accepting readiness probes. The listener
-//! task owns port reservation and emits `server_readiness_gained` only after
+//! Marks when the Relay should start accepting readiness probes. The listener
+//! task owns port reservation and emits `relay_readiness_gained` only after
 //! `listen()` succeeds. Authorization replacement opens the gate on first
 //! successful Managed apply.
 

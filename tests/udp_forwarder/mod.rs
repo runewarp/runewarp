@@ -1,6 +1,6 @@
-//! A UDP forwarder standing in for one Server address in front of replaceable runtimes.
+//! A UDP forwarder standing in for one Relay address in front of replaceable runtimes.
 //!
-//! Each new Client source address becomes a flow pinned to the target current at its first
+//! Each new Endpoint source address becomes a flow pinned to the target current at its first
 //! datagram, like a load balancer with connection affinity. Changing the target moves only new
 //! flows, so a candidate on a fresh socket reaches the new runtime while the primary stays put.
 
@@ -83,7 +83,7 @@ impl UdpForwarder {
         *self.target.lock().unwrap() = target;
     }
 
-    /// Number of Client source addresses seen so far: one per connection attempt socket.
+    /// Number of Endpoint source addresses seen so far: one per connection attempt socket.
     pub fn flows(&self) -> usize {
         self.flows.load(Ordering::SeqCst)
     }

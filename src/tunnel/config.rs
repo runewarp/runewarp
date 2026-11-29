@@ -29,16 +29,16 @@ const STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 /// other bodyless signaling requests.
 const SIGNALING_REQUEST_STREAMS: u32 = 8;
 
-/// Client-initiated request streams the Server admits concurrently on one Tunnel connection.
+/// Endpoint-initiated request streams the Relay admits concurrently on one Tunnel connection.
 pub(crate) const MAX_TUNNEL_REQUEST_STREAMS: u32 = SIGNALING_REQUEST_STREAMS;
 
 /// Unidirectional streams each peer admits: the HTTP/3 control stream, both QPACK streams, and
 /// headroom for reserved stream types that peers may send and receivers must ignore.
 const MAX_H3_UNI_STREAMS: u32 = 8;
 
-/// Server QUIC configuration for HTTP/3 Tunnel connections.
+/// Relay QUIC configuration for HTTP/3 Tunnel connections.
 ///
-/// Requires a Client certificate whose pinned identity `admission` authorizes, negotiates ALPN
+/// Requires an Endpoint identity certificate whose pinned identity `admission` authorizes, negotiates ALPN
 /// `h3`, and never accepts application early data.
 pub fn make_relay_tunnel_h3_config(
     cert_chain: Vec<CertificateDer<'static>>,
@@ -49,7 +49,7 @@ pub fn make_relay_tunnel_h3_config(
     relay_config(server_crypto)
 }
 
-/// Server HTTP/3 configuration with a live certificate resolver, including ACME.
+/// Relay HTTP/3 configuration with a live certificate resolver, including ACME.
 pub fn make_relay_tunnel_h3_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     admission: Arc<dyn EndpointIdentityAdmission>,
@@ -69,9 +69,9 @@ fn relay_config(
     Ok(relay_config)
 }
 
-/// Client QUIC configuration for HTTP/3 Tunnel connections.
+/// Endpoint QUIC configuration for HTTP/3 Tunnel connections.
 ///
-/// Presents the Client identity certificate, negotiates ALPN `h3`, and never sends application
+/// Presents the Endpoint identity certificate, negotiates ALPN `h3`, and never sends application
 /// early data. Session resumption may remain; every connection still waits for a fresh handshake.
 pub fn make_endpoint_tunnel_h3_config(
     roots: RootCertStore,
@@ -93,14 +93,14 @@ pub fn make_endpoint_tunnel_h3_config(
 fn server_transport_config() -> TransportConfig {
     let mut transport_config = base_transport_config();
     transport_config.max_concurrent_bidi_streams(MAX_TUNNEL_REQUEST_STREAMS.into());
-    // Only the Client sends keepalives; the Server relies on received traffic and idle timeout.
+    // Only the Endpoint sends keepalives; the Relay relies on received traffic and idle timeout.
     transport_config.keep_alive_interval(None);
     transport_config
 }
 
 fn client_transport_config() -> TransportConfig {
     let mut transport_config = base_transport_config();
-    // Grant no Server stream credit until an established session reserves handler permits.
+    // Grant no Relay stream credit until an established session reserves handler permits.
     transport_config.max_concurrent_bidi_streams(0_u8.into());
     transport_config.keep_alive_interval(Some(KEEPALIVE_INTERVAL));
     transport_config

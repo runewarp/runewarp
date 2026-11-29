@@ -1,4 +1,4 @@
-//! Permit-backed QUIC Visitor credit on one Client connection.
+//! Permit-backed QUIC Visitor credit on one Endpoint connection.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -161,9 +161,9 @@ impl VisitorCredits {
         self.release_idle(&mut self.state());
     }
 
-    /// Placement withdrawal stops replenishment but keeps idle permits reserved: the Server may
+    /// Placement withdrawal stops replenishment but keeps idle permits reserved: the Relay may
     /// still commit Visitors on credit it already holds until its withdrawal commit, which the
-    /// Client first observes as `204`. [`Self::stop_idle`] then releases them.
+    /// Endpoint first observes as `204`. [`Self::stop_idle`] then releases them.
     pub(super) fn stop_replenishing(&self) {
         self.state().maintaining = false;
         self.idle_stopped.send_replace(true);

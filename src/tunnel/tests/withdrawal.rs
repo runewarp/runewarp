@@ -1,4 +1,4 @@
-//! Placement withdrawal: commit point, quiescence, duplicates, statuses, close and Client retries.
+//! Placement withdrawal: commit point, quiescence, duplicates, statuses, close and Endpoint retries.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -81,16 +81,16 @@ async fn finish_visitor(
     mut remote: super::super::RelayTunnelStream,
     mut local: super::super::EndpointTunnelStream,
 ) {
-    local.write_all(b"done").await.expect("Client bytes");
-    local.shutdown().await.expect("Client FIN");
+    local.write_all(b"done").await.expect("Endpoint bytes");
+    local.shutdown().await.expect("Endpoint FIN");
     let mut received = Vec::new();
-    remote.read_to_end(&mut received).await.expect("Server EOF");
+    remote.read_to_end(&mut received).await.expect("Relay EOF");
     assert_eq!(received, b"done");
-    remote.shutdown().await.expect("Server FIN");
+    remote.shutdown().await.expect("Relay FIN");
     local
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Client EOF");
+        .expect("Endpoint EOF");
     drop((remote, local));
 }
 
@@ -202,7 +202,7 @@ async fn duplicates_share_quiescence_and_never_extend_the_close_timeout() {
     let mut late = send_withdrawal(&mut sender).await;
     expect_confirmed(&mut late).await;
 
-    timeout(STEP, relay.closed()).await.expect("Server closes");
+    timeout(STEP, relay.closed()).await.expect("Relay closes");
     let elapsed = confirmed_at.elapsed();
     assert!(
         elapsed < fast_timing().post_quiescence_close + Duration::from_millis(150),
@@ -220,7 +220,7 @@ async fn relay_closes_a_quiescent_connection_the_endpoint_leaves_open() {
 
     let error = timeout(STEP, endpoint.closed())
         .await
-        .expect("Server enforces the close");
+        .expect("Relay enforces the close");
     let elapsed = confirmed_at.elapsed();
     assert!(
         elapsed >= fast_timing().post_quiescence_close - Duration::from_millis(20),
@@ -295,7 +295,7 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
     .await
     .expect("credit converges");
 
-    // Withdrawal stops replenishment, but offered credit stays reserved until the Server
+    // Withdrawal stops replenishment, but offered credit stays reserved until the Relay
     // confirms: a Visitor it commits first must still find its permit, even if a sibling is
     // waiting on the budget and the withdrawal request has not been sent yet.
     let withdrawal = endpoint.withdrawal();
@@ -322,10 +322,10 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
         .expect("withdrawal finishes")
         .expect("task");
     assert_eq!(outcome, WithdrawalOutcome::Confirmed);
-    // The Client closes right after 204, well before the Server's post-quiescence close.
+    // The Endpoint closes right after 204, well before the Relay's post-quiescence close.
     timeout(fast_timing().post_quiescence_close / 2, relay.closed())
         .await
-        .expect("the Client closes the connection");
+        .expect("the Endpoint closes the connection");
     assert_eq!(budget.available_permits(), 8);
 }
 
@@ -333,13 +333,13 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
 async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
     let (_fixture, relay, mut endpoint) = pair(4).await;
     let (mut remote, mut local) = active_visitor(&relay, &mut endpoint).await;
-    // The Server-side Visitor ends while the Client handler still holds its lease.
-    local.shutdown().await.expect("Client FIN");
+    // The Relay-side Visitor ends while the Endpoint handler still holds its lease.
+    local.shutdown().await.expect("Endpoint FIN");
     remote
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Server EOF");
-    remote.shutdown().await.expect("Server FIN");
+        .expect("Relay EOF");
+    remote.shutdown().await.expect("Relay FIN");
     drop(remote);
 
     let withdrawal = tokio::spawn(endpoint.withdrawal());
@@ -358,7 +358,7 @@ async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
     local
         .read_to_end(&mut Vec::new())
         .await
-        .expect("Client EOF");
+        .expect("Endpoint EOF");
     drop(local);
     assert_eq!(
         timeout(STEP, withdrawal)
@@ -403,7 +403,7 @@ async fn relay_goaway_leaves_a_later_withdrawal_unconfirmed() {
     })
     .await
     .expect("GOAWAY sent");
-    // Give the Client time to process GOAWAY before it withdraws.
+    // Give the Endpoint time to process GOAWAY before it withdraws.
     sleep(Duration::from_millis(50)).await;
 
     let outcome = timeout(STEP, endpoint.withdrawal())
@@ -432,7 +432,7 @@ enum Scripted {
     ConfirmationWithLength,
 }
 
-/// A raw Server that passes the gate, accepts the session and answers withdrawals from `script`.
+/// A raw Relay that passes the gate, accepts the session and answers withdrawals from `script`.
 async fn scripted_endpoint(
     script: Vec<Scripted>,
 ) -> (EndpointTunnel, Arc<AtomicUsize>, JoinHandle<()>) {
@@ -502,7 +502,7 @@ async fn scripted_endpoint(
         fast_timing(),
     )
     .await
-    .expect("Client establishes");
+    .expect("Endpoint establishes");
     (endpoint, withdrawals, task)
 }
 
@@ -552,7 +552,7 @@ async fn endpoint_retries_once_after_a_response_less_failure_or_408() {
         assert_eq!(withdrawals.load(Ordering::SeqCst), attempts);
         timeout(STEP, endpoint.closed())
             .await
-            .expect("Client closes");
+            .expect("Endpoint closes");
         task.abort();
     }
 }
@@ -597,7 +597,7 @@ async fn endpoint_maps_explicit_rejections_and_malformed_confirmations_to_protoc
         assert_eq!(withdrawals.load(Ordering::SeqCst), 1, "never retried");
         timeout(STEP, endpoint.closed())
             .await
-            .expect("Client closes");
+            .expect("Endpoint closes");
         task.abort();
     }
 }

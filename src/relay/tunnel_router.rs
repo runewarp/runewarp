@@ -46,7 +46,7 @@ pub(crate) enum TunnelRegistrationOutcome {
     Rejected(AdmissionRejection),
     /// The router stopped accepting connections for shutdown.
     Closed,
-    /// The Client identity maps to no Tunnel under the current authorization.
+    /// The Endpoint identity maps to no Tunnel under the current authorization.
     Unmapped,
 }
 
@@ -400,7 +400,7 @@ impl TunnelRouter {
         };
 
         // Managed continuity rematches pools by Tunnel ID. Surviving members are
-        // always rehomed by Client identity under the new snapshot.
+        // always rehomed by Endpoint identity under the new snapshot.
         let mut taken = Vec::new();
         for pool in pools.iter() {
             taken.extend(pool.take_members().await);
@@ -490,18 +490,18 @@ impl TunnelRouter {
 
     pub(crate) async fn register(&self, connection: Arc<RelayTunnel>) -> TunnelRegistrationOutcome {
         if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
-            connection.close(b"server shutting down");
+            connection.close(b"relay shutting down");
             return TunnelRegistrationOutcome::Closed;
         }
         // Same pools-before-authorization lock order as route_tunnel_connection.
         let pools = self.tunnel_pools.read().await;
         let Some((tunnel_index, endpoint_identity)) = self.tunnel_registration_context(&connection)
         else {
-            connection.close(b"unmapped client identity");
+            connection.close(b"unmapped endpoint identity");
             return TunnelRegistrationOutcome::Unmapped;
         };
         let Some(pool) = pools.get(tunnel_index).cloned() else {
-            connection.close(b"unmapped client identity");
+            connection.close(b"unmapped endpoint identity");
             return TunnelRegistrationOutcome::Unmapped;
         };
         drop(pools);
@@ -515,7 +515,7 @@ impl TunnelRouter {
                 TunnelRegistrationOutcome::Registered
             }
             Err(rejection) => {
-                connection.close(b"server tunnel admission saturated");
+                connection.close(b"relay tunnel admission saturated");
                 TunnelRegistrationOutcome::Rejected(rejection)
             }
         }
@@ -724,7 +724,7 @@ impl TunnelRouter {
             .len()
     }
 
-    /// Signals that a fact a Managed Server reports may have changed: a Visitor started or
+    /// Signals that a fact a Managed Relay reports may have changed: a Visitor started or
     /// finished, or a Tunnel connection established its session or closed.
     pub(crate) fn reported_state_changed(&self) -> Arc<Notify> {
         self.visitor_work.reported_state_changed.clone()
@@ -1296,7 +1296,7 @@ mod tests {
             .await;
         assert!(
             matches!(routed, TunnelRouteOutcome::Connected(_)),
-            "surviving Client identity must remain routable after lower Tunnel index is removed"
+            "surviving Endpoint identity must remain routable after lower Tunnel index is removed"
         );
         assert!(matches!(
             router
@@ -2004,7 +2004,7 @@ mod tests {
                 .authorization()
                 .current()
                 .authorizes_endpoint_identity(&first.endpoint_identity),
-            "failed prepare must never restore a revoked Client identity"
+            "failed prepare must never restore a revoked Endpoint identity"
         );
         assert!(
             router
@@ -2043,7 +2043,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("static Server authorization does not support live replacement")
+                .contains("static Relay authorization does not support live replacement")
         );
         assert!(
             router
@@ -2126,7 +2126,7 @@ mod tests {
             .await?;
         assert!(
             gate.is_ready(),
-            "valid empty authorization must open Server readiness on first success"
+            "valid empty authorization must open Relay readiness on first success"
         );
         assert_eq!(router.pool_count().await, 0);
         assert_eq!(router.authorization().current().tunnel_count(), 0);
@@ -2287,7 +2287,7 @@ mod tests {
         private_key_from_pem(endpoint_identity.private_key_pem.as_bytes()).map_err(|source| {
             match source {
                 PemError::NoItemsFound => {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing client private key")
+                    io::Error::new(io::ErrorKind::InvalidData, "missing endpoint private key")
                 }
                 other => io::Error::other(other),
             }
@@ -2337,7 +2337,7 @@ mod tests {
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "accept timed out"))?
                     .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "relay QUIC socket closed")
                     })?;
                 timeout(Duration::from_secs(1), incoming)
                     .await

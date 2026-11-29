@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Inputs owned by the embedding process. Default CLI operation observes the public
-/// Server-hostname TCP 443 route itself. Controlled operation requests ownership only
+/// Relay-hostname TCP 443 route itself. Controlled operation requests ownership only
 /// when its caller has committed to takeover and supplies an external routing witness.
 #[derive(Clone)]
 pub struct RelayAcmeOptions {
@@ -61,7 +61,7 @@ impl RelayAcmeOptions {
         }
         if roots.is_empty() {
             return Err(io::Error::other(
-                "no Server certificate trust roots available",
+                "no Relay certificate trust roots available",
             ));
         }
         let roots = Arc::new(roots);
@@ -123,12 +123,12 @@ struct Controller {
     running: AtomicBool,
     notify: Notify,
     ready: watch::Sender<bool>,
-    /// The bound Server runtime's metrics, attached once at bind.
+    /// The bound Relay runtime's metrics, attached once at bind.
     metrics: std::sync::OnceLock<crate::metrics::RelayMetrics>,
 }
 
-/// Shared handle used by Server startup, TLS resolvers and the owning rollout caller.
-/// It grants no rollout authority and never resumes a drained Server.
+/// Shared handle used by Relay startup, TLS resolvers and the owning rollout caller.
+/// It grants no rollout authority and never resumes a drained Relay.
 #[derive(Clone)]
 pub struct RelayCertificateController {
     inner: Arc<Controller>,
@@ -151,7 +151,10 @@ impl RelayCertificateController {
             options.validation.now(),
         ) {
             Ok(snapshot) => (snapshot, None),
-            Err(_) => (None, Some("committed serving snapshot unavailable")),
+            Err(_) => (
+                None,
+                Some("committed Relay certificate snapshot unavailable"),
+            ),
         };
         let ready = snapshot.is_some();
         let requested = options.request_ownership_on_start;
@@ -219,7 +222,7 @@ impl RelayCertificateController {
         Ok(())
     }
 
-    /// Report certificate expiry and ACME events to the bound Server runtime. Later calls are
+    /// Report certificate expiry and ACME events to the bound Relay runtime. Later calls are
     /// ignored: one controller serves one runtime.
     pub(crate) fn attach_metrics(&self, metrics: crate::metrics::RelayMetrics) {
         let state = self
@@ -274,7 +277,7 @@ impl RelayCertificateController {
         self.inner.notify.notify_one();
     }
 
-    /// The pre-drain gate. Failure leaves the running Server and its last-good serving
+    /// The pre-drain gate. Failure leaves the running Relay and its last-good serving
     /// certificate untouched. This does not promise completion of an in-flight renewal.
     pub fn export_snapshot(
         &self,
@@ -630,7 +633,7 @@ struct Resolver {
 }
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerCertificateResolver")
+        f.debug_struct("RelayCertificateResolver")
             .field("challenge", &self.challenge)
             .finish()
     }

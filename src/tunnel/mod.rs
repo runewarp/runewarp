@@ -3,13 +3,13 @@
 //! This module owns HTTP/3 on one authenticated Tunnel connection, built on the git-pinned
 //! `runewarp/h3` fork's HTTP/3 and WebTransport drivers over Quinn and rustls:
 //!
-//! - ALPN `h3` with a required, pinned Client identity certificate and no application 0-RTT;
-//! - the Tunnel event stream, a Client-opened `GET /v1/tunnel/events` whose first valid `snapshot`
+//! - ALPN `h3` with a required, pinned Endpoint identity certificate and no application 0-RTT;
+//! - the Tunnel event stream, an Endpoint-opened `GET /v1/tunnel/events` whose first valid `snapshot`
 //!   event is the compatibility gate (there is no Runewarp-specific SETTINGS marker);
-//! - one draft07 WebTransport session after that gate, carrying Server-opened Visitor streams;
-//! - Client placement withdrawal, a bodyless `PUT /v1/tunnel/withdrawal` answered with a delayed
+//! - one draft07 WebTransport session after that gate, carrying Relay-opened Visitor streams;
+//! - Endpoint placement withdrawal, a bodyless `PUT /v1/tunnel/withdrawal` answered with a delayed
 //!   bodyless `204` once the connection is quiescent;
-//! - Server orderly shutdown through GOAWAY, with Runewarp enforcing the first-unprocessed
+//! - Relay orderly shutdown through GOAWAY, with Runewarp enforcing the first-unprocessed
 //!   request-stream boundary;
 //! - bodyless status mapping for misdirected, unknown, or malformed signaling requests.
 //!
@@ -52,37 +52,37 @@ pub use stream::{
 /// ALPN for HTTP/3 Tunnel connections. There is no fallback to `runewarp/1`.
 pub const TUNNEL_H3_ALPN: &[u8] = b"h3";
 
-/// Idle Visitor credits one Client connection reserves from its aggregate handler budget.
+/// Idle Visitor credits one Endpoint connection reserves from its aggregate handler budget.
 ///
-/// Each credit lets the Server start one Visitor without a Client acceptance exchange. Active
+/// Each credit lets the Relay start one Visitor without an Endpoint acceptance exchange. Active
 /// streams keep their permits separately, so concurrency can exceed this burst allowance.
 pub const MAX_IDLE_VISITOR_CREDIT: usize = 256;
 
-/// Tunnel event-stream resource on the Server hostname's HTTPS origin.
+/// Tunnel event-stream resource on the Relay hostname's HTTPS origin.
 pub const TUNNEL_EVENTS_PATH: &str = "/v1/tunnel/events";
 
-/// Placement-withdrawal resource on the Server hostname's HTTPS origin.
+/// Placement-withdrawal resource on the Relay hostname's HTTPS origin.
 pub const TUNNEL_WITHDRAWAL_PATH: &str = "/v1/tunnel/withdrawal";
 
-/// WebTransport session resource on the Server hostname's HTTPS origin.
+/// WebTransport session resource on the Relay hostname's HTTPS origin.
 pub const TUNNEL_SESSION_PATH: &str = "/v1/tunnel/session";
 
 /// Fixed runtime-owned deadlines for Tunnel HTTP/3 signaling.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TunnelTiming {
-    /// Server bound for receiving a complete signaling request: HEADERS through request FIN.
+    /// Relay bound for receiving a complete signaling request: HEADERS through request FIN.
     pub request_deadline: Duration,
-    /// Server interval between comment keepalives on a quiet event stream.
+    /// Relay interval between comment keepalives on a quiet event stream.
     pub keepalive_comment_interval: Duration,
-    /// Server bound for one event-stream write blocked by flow control.
+    /// Relay bound for one event-stream write blocked by flow control.
     pub blocked_write_deadline: Duration,
-    /// Client bound for receiving the first valid snapshot of a subscription.
+    /// Endpoint bound for receiving the first valid snapshot of a subscription.
     pub initial_state_deadline: Duration,
-    /// Client bound for silence on an established subscription.
+    /// Endpoint bound for silence on an established subscription.
     pub silence_deadline: Duration,
-    /// Client pause before resubscribing after a subscription ends or fails.
+    /// Endpoint pause before resubscribing after a subscription ends or fails.
     pub resubscribe_delay: Duration,
-    /// Server wait for the Client to close a withdrawn, quiescent connection, measured from the
+    /// Relay wait for the Endpoint to close a withdrawn, quiescent connection, measured from the
     /// first locally completed `204`.
     pub post_quiescence_close: Duration,
 }
@@ -104,7 +104,7 @@ impl Default for TunnelTiming {
 /// Why an HTTP/3 Tunnel connection could not be established.
 #[derive(Debug)]
 pub enum TunnelError {
-    /// The authenticated connection exposed no pinned Client identity.
+    /// The authenticated connection exposed no pinned Endpoint identity.
     MissingEndpointIdentity,
     /// QUIC connection ended during HTTP/3 establishment.
     Transport(quinn::ConnectionError),
@@ -122,9 +122,9 @@ pub enum TunnelError {
     EventStreamEnded,
     /// No valid first state arrived within the initial-state deadline.
     InitialStateTimeout,
-    /// The Server's event stream does not speak this Runewarp protocol.
+    /// The Relay's event stream does not speak this Runewarp protocol.
     Incompatible(&'static str),
-    /// A candidate's first snapshot named a Server runtime generation other than the hinted one.
+    /// A candidate's first snapshot named a Relay runtime generation other than the hinted one.
     WrongGeneration,
 }
 
@@ -133,7 +133,7 @@ impl TunnelError {
         matches!(self, Self::Transport(error) if crate::quic::is_tls_access_denied(error))
     }
 
-    /// Whether a candidate reached a Server runtime generation other than the hinted one.
+    /// Whether a candidate reached a Relay runtime generation other than the hinted one.
     pub fn is_wrong_generation(&self) -> bool {
         matches!(self, Self::WrongGeneration)
     }
@@ -143,7 +143,7 @@ impl fmt::Display for TunnelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingEndpointIdentity => {
-                formatter.write_str("tunnel connection has no pinned client identity")
+                formatter.write_str("tunnel connection has no pinned endpoint identity")
             }
             Self::Transport(_) => {
                 formatter.write_str("tunnel connection closed during HTTP/3 establishment")
@@ -165,7 +165,7 @@ impl fmt::Display for TunnelError {
                 write!(formatter, "incompatible tunnel event stream: {reason}")
             }
             Self::WrongGeneration => {
-                formatter.write_str("tunnel candidate reached an unexpected server generation")
+                formatter.write_str("tunnel candidate reached an unexpected relay generation")
             }
         }
     }

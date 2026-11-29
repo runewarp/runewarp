@@ -1,4 +1,4 @@
-//! Server side of an HTTP/3 Tunnel connection.
+//! Relay side of an HTTP/3 Tunnel connection.
 
 use std::fmt;
 use std::future::Future;
@@ -30,12 +30,12 @@ type SessionAcceptor = h3_webtransport::server::Acceptor<h3_quinn::Connection, B
 type ServerSession = h3_webtransport::server::Session<h3_quinn::Connection, Bytes>;
 type ServerRequestStream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-/// Server-owned HTTP/3 Tunnel connection.
+/// Relay-owned HTTP/3 Tunnel connection.
 ///
 /// Serves the Tunnel event stream and opens one WebTransport stream per placed Visitor using
 /// permit-backed QUIC credit. One detached WebTransport session owns connection lifetime.
 /// A valid placement withdrawal permanently ends new placement and is answered with `204` once
-/// no Visitor work remains; the Server closes the connection a fixed time later if the Client
+/// no Visitor work remains; the Relay closes the connection a fixed time later if the Endpoint
 /// has not. Other signaling requests get bodyless statuses. Dropping the handle closes the
 /// connection immediately with `H3_NO_ERROR`.
 pub struct RelayTunnel {
@@ -52,7 +52,7 @@ pub struct RelayTunnel {
 pub enum OpenTunnelStreamError {
     /// No WebTransport stream credit arrived before the deadline.
     TimedOut,
-    /// GOAWAY was sent, the Client withdrew placement, or the connection ended; it accepts no
+    /// GOAWAY was sent, the Endpoint withdrew placement, or the connection ended; it accepts no
     /// new Visitors.
     Closed,
 }
@@ -139,7 +139,7 @@ fn reject_unprocessed(stream: &mut ServerRequestStream) {
 
 impl RelayTunnel {
     /// Start HTTP/3 on an authenticated Tunnel connection whose event stream follows `events`.
-    /// Requests must target `server_hostname`.
+    /// Requests must target `relay_hostname`.
     pub async fn establish(
         connection: quinn::Connection,
         relay_hostname: RelayHostname,
@@ -222,13 +222,13 @@ impl RelayTunnel {
         self.log_context
     }
 
-    /// Pinned Client identity authenticated by this connection.
+    /// Pinned Endpoint identity authenticated by this connection.
     pub fn endpoint_identity(&self) -> &EndpointIdentity {
         &self.endpoint_identity
     }
 
     /// Whether this connection has established its WebTransport session and is still open: the
-    /// point at which a Client offers Visitor credit. Managed Servers report these connections.
+    /// point at which an Endpoint offers Visitor credit. Managed Relays report these connections.
     pub(crate) fn has_open_session(&self) -> bool {
         self.shared.session.borrow().is_some() && self.connection.close_reason().is_none()
     }
@@ -262,7 +262,7 @@ impl RelayTunnel {
             && self.connection.close_reason().is_none()
     }
 
-    /// Open one Server-assigned Visitor stream, waiting for permit-backed QUIC credit until
+    /// Open one Relay-assigned Visitor stream, waiting for permit-backed QUIC credit until
     /// `deadline`. The session opener writes its prefix immediately. Callers then write the
     /// PROXY v2 envelope and buffered ClientHello without a per-Visitor acceptance exchange.
     pub async fn open_tunnel_stream(
@@ -324,7 +324,7 @@ impl RelayTunnel {
                 return Err(OpenFailure::closed("goaway-after-open"));
             }
             // Placement commitment. Holding this read lock excludes the withdrawal commit, so
-            // credit the Server already held is never used after withdrawal commits.
+            // credit the Relay already held is never used after withdrawal commits.
             let withdrawn = self.shared.withdrawn.borrow();
             if *withdrawn {
                 stream.reset(Code::H3_REQUEST_REJECTED.value());
@@ -364,8 +364,8 @@ impl RelayTunnel {
 
     /// Orderly shutdown: send GOAWAY carrying the first unprocessed request-stream ID, reject
     /// requests at or above it with `H3_REQUEST_REJECTED`, seal new Visitor opens, end the
-    /// event stream, then ask the Client to drain once local Visitors and earlier requests finish.
-    /// The Client releases its Visitors and sends CLOSE before the whole Tunnel ends with
+    /// event stream, then ask the Endpoint to drain once local Visitors and earlier requests finish.
+    /// The Endpoint releases its Visitors and sends CLOSE before the whole Tunnel ends with
     /// `H3_NO_ERROR`. Closes immediately when `deadline` expires.
     pub async fn shutdown(&self, deadline: Duration) {
         let signal = self
@@ -377,7 +377,7 @@ impl RelayTunnel {
             let _ = signal.send(());
         }
         let _ = timeout(deadline, self.connection.closed()).await;
-        self.close(b"server shutdown");
+        self.close(b"relay shutdown");
     }
 
     /// Close immediately, including revocation and fast shutdown.
@@ -434,7 +434,7 @@ async fn serve_connection(
                     drain_sent = true;
                     let session = shared.session.borrow().clone();
                     if let Some(session) = session {
-                        // FIN only queues bytes. Keep the session live until the Client releases
+                        // FIN only queues bytes. Keep the session live until the Endpoint releases
                         // its Visitors, including any final bytes it has not consumed yet.
                         if session.drain().await.is_err() { break; }
                     } else {
@@ -486,11 +486,11 @@ async fn send_goaway(h3_connection: &mut ServerConnection, shared: &Shared) {
     let _ = h3_connection.shutdown(1).await;
 }
 
-/// Wait until a withdrawn connection is quiescent and the Client has had the fixed
+/// Wait until a withdrawn connection is quiescent and the Endpoint has had the fixed
 /// post-quiescence time to close it.
 ///
 /// The timer starts when the first `204` completes locally, or once every valid waiter has
-/// given up before any `204` could complete. Later duplicates never restart it. Server shutdown
+/// given up before any `204` could complete. Later duplicates never restart it. Relay shutdown
 /// still closes at its own deadline, so this never extends shutdown.
 async fn close_after_quiescence(shared: &Shared) {
     let _ = shared
@@ -694,7 +694,7 @@ enum Route {
 
 /// Map a signaling request to its resource or a bodyless status.
 ///
-/// Only the normalized `:authority` host binds to the Server hostname; any port is ignored so
+/// Only the normalized `:authority` host binds to the Relay hostname; any port is ignored so
 /// NAT and port mapping cannot cause false mismatches.
 fn route(request: &Request<()>, relay_hostname: &RelayHostname) -> Route {
     let uri = request.uri();

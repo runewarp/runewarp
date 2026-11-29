@@ -1,4 +1,4 @@
-//! Server certificate serving and process-held ACME ownership.
+//! Relay certificate serving and process-held ACME ownership.
 
 mod controller;
 mod route;
@@ -202,7 +202,7 @@ impl RelayCertificateSnapshot {
 fn invalid_certificate() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Server certificate failed identity, key, trust or lifetime validation",
+        "Relay certificate failed identity, key, trust or lifetime validation",
     )
 }
 

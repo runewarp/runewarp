@@ -53,7 +53,7 @@ impl PreparedRelay {
         .await
     }
 
-    /// Prepare all listeners as one Server runtime with shared admission and shutdown.
+    /// Prepare all listeners as one Relay runtime with shared admission and shutdown.
     pub async fn bind_listeners(
         config: &RelayConfig,
         visitor_bind_addrs: Vec<SocketAddr>,
@@ -69,8 +69,8 @@ impl PreparedRelay {
         .await
     }
 
-    /// Bind the actual Server listeners with caller-owned certificate and route policy, as
-    /// Server runtime `generation`. Mint a fresh generation for every start, and pass the same
+    /// Bind the actual Relay listeners with caller-owned certificate and route policy, as
+    /// Relay runtime `generation`. Mint a fresh generation for every start, and pass the same
     /// value to trace export so `service.instance.id` matches.
     pub async fn bind_listeners_with_acme(
         config: &RelayConfig,
@@ -89,7 +89,7 @@ impl PreparedRelay {
         .await
     }
 
-    /// Bind as Server runtime `generation`.
+    /// Bind as Relay runtime `generation`.
     pub(crate) async fn bind_with_acme_options(
         config: &RelayConfig,
         visitor_bind_addrs: Vec<SocketAddr>,
@@ -101,7 +101,7 @@ impl PreparedRelay {
             && !matches!(config.certificate, RelayCertificateConfig::Acme { .. })
         {
             return Err(RelayStartupError::Bind(io::Error::other(
-                "ACME controller requires Server ACME configuration",
+                "ACME controller requires Relay ACME configuration",
             )));
         }
         crate::config::validate_bind_addresses("visitor-listeners", &visitor_bind_addrs)
@@ -165,7 +165,7 @@ impl PreparedRelay {
                 };
                 if options.validation.hostname() != &config.hostname {
                     return Err(RelayStartupError::Bind(io::Error::other(
-                        "certificate policy hostname does not match Server hostname",
+                        "certificate policy hostname does not match Relay hostname",
                     )));
                 }
                 let controller = RelayCertificateController::new(
@@ -266,9 +266,9 @@ impl PreparedRelay {
         self.acme_runtime.clone()
     }
 
-    /// Managed-session Server authorization adapter shared with the bound runtime.
+    /// Managed-session Relay authorization adapter shared with the bound runtime.
     ///
-    /// Returns `None` for static Servers.
+    /// Returns `None` for static Relays.
     pub fn authorization_adapter(&self) -> Option<crate::RelayAuthorizationAdapter> {
         self.managed.then(|| self.relay.authorization_adapter())
     }
@@ -357,9 +357,9 @@ fn certificate_expiry(
     Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
 }
 
-/// Client-instance preparation shared across independent Tunnel-connection workers.
+/// Endpoint-instance preparation shared across independent Tunnel-connection workers.
 ///
-/// Owns validated Services, Terminate-mode TLS resolver state, and Client ACME
+/// Owns validated Services, Terminate-mode TLS resolver state, and Endpoint ACME
 /// managers for the process lifetime. Address workers reload trust and identity
 /// material on each Tunnel connection attempt but consume this shared state
 /// instead of rebuilding it.
@@ -378,7 +378,7 @@ enum EndpointAcmeDrive {
 }
 
 impl EndpointInstancePrep {
-    /// Validates Services and builds Terminate-mode TLS / Client ACME state once.
+    /// Validates Services and builds Terminate-mode TLS / Endpoint ACME state once.
     pub async fn prepare(config: &EndpointConfig) -> Result<Arc<Self>, EndpointStartupError> {
         let effective = crate::fd_capacity::endpoint(config);
         crate::runtime_log::endpoint_visitor_capacity(config.max_visitor_streams, effective);
@@ -398,7 +398,7 @@ impl EndpointInstancePrep {
     ) -> Result<Arc<Self>, EndpointStartupError> {
         if config.services.is_empty() {
             return Err(EndpointStartupError::InvalidSettings(
-                "client config must include at least one Service".to_owned(),
+                "endpoint config must include at least one Service".to_owned(),
             ));
         }
         let services = validate_services(&config.services)
@@ -441,12 +441,12 @@ impl EndpointInstancePrep {
         self.stream_budget.clone()
     }
 
-    /// Starts Client ACME tasks at most once for this Client instance.
+    /// Starts Endpoint ACME tasks at most once for this Endpoint instance.
     pub fn start_acme_once(&self) {
         let mut guard = self
             .acme
             .lock()
-            .expect("Client ACME drive lock should not be poisoned");
+            .expect("Endpoint ACME drive lock should not be poisoned");
         let EndpointAcmeDrive::Idle(_) = &*guard else {
             return;
         };
@@ -466,13 +466,13 @@ impl EndpointInstancePrep {
         *guard = EndpointAcmeDrive::Running(handles);
     }
 
-    /// Stops supervised Client ACME tasks and awaits their exit.
+    /// Stops supervised Endpoint ACME tasks and awaits their exit.
     pub async fn stop_acme(&self) {
         let handles = {
             let mut guard = self
                 .acme
                 .lock()
-                .expect("Client ACME drive lock should not be poisoned");
+                .expect("Endpoint ACME drive lock should not be poisoned");
             match std::mem::replace(&mut *guard, EndpointAcmeDrive::Stopped) {
                 EndpointAcmeDrive::Running(handles) => handles,
                 EndpointAcmeDrive::Idle(_) | EndpointAcmeDrive::Stopped => return,
@@ -553,10 +553,10 @@ impl PreparedEndpoint {
         .await
     }
 
-    /// Opens one Tunnel connection using Client-instance preparation shared across workers.
+    /// Opens one Tunnel connection using Endpoint-instance preparation shared across workers.
     ///
-    /// Reloads Server trust roots and Client identity material for this attempt. Does not
-    /// rebuild validated Services, Terminate-mode TLS state, or Client ACME managers.
+    /// Reloads Relay trust roots and Endpoint identity material for this attempt. Does not
+    /// rebuild validated Services, Terminate-mode TLS state, or Endpoint ACME managers.
     pub async fn connect_to_relay_address(
         config: &EndpointConfig,
         instance: &Arc<EndpointInstancePrep>,
@@ -577,7 +577,7 @@ impl PreparedEndpoint {
 
     /// Opens one candidate Tunnel connection that must reach `expected_generation`.
     ///
-    /// Behaves like [`Self::connect_to_server_address`], except that a first event-stream
+    /// Behaves like [`Self::connect_to_relay_address`], except that a first event-stream
     /// snapshot naming another generation fails the attempt before any Visitor credit.
     pub(crate) async fn connect_candidate_to_relay_address(
         config: &EndpointConfig,
@@ -849,14 +849,14 @@ impl fmt::Display for EndpointStartupError {
                 formatter.write_str("failed to add a trusted CA certificate")
             }
             Self::QuicConfig(source) => write!(formatter, "{source}"),
-            Self::Resolve(_) => formatter.write_str("failed to resolve the Server hostname"),
+            Self::Resolve(_) => formatter.write_str("failed to resolve the Relay hostname"),
             Self::NoConfiguredRelayAddress => {
-                formatter.write_str("client config does not include any Server addresses")
+                formatter.write_str("endpoint config does not include any Relay addresses")
             }
             Self::MissingRelayAddress { relay_hostname } => {
                 write!(
                     formatter,
-                    "the Server hostname did not resolve to any addresses: {relay_hostname}"
+                    "the Relay hostname did not resolve to any addresses: {relay_hostname}"
                 )
             }
             Self::Connect(source) => write!(formatter, "{source}"),
@@ -1240,14 +1240,14 @@ mod tests {
     fn configured_relay_ca_file_still_loads_without_native_roots() {
         let tempdir = tempfile::tempdir().unwrap();
         let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-        fs::write(tempdir.path().join("server-ca.pem"), extra_ca.cert.pem()).unwrap();
+        fs::write(tempdir.path().join("relay-ca.pem"), extra_ca.cert.pem()).unwrap();
 
         let loaded = build_root_store(
             NativeRootsLoad {
                 certs: Vec::new(),
                 error_count: 2,
             },
-            Some(tempdir.path().join("server-ca.pem").as_path()),
+            Some(tempdir.path().join("relay-ca.pem").as_path()),
         )
         .unwrap();
 
@@ -1259,7 +1259,7 @@ mod tests {
     fn exclusive_relay_ca_never_requests_native_roots() {
         let tempdir = tempfile::tempdir().unwrap();
         let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-        let relay_ca_file = tempdir.path().join("server-ca.pem");
+        let relay_ca_file = tempdir.path().join("relay-ca.pem");
         fs::write(&relay_ca_file, extra_ca.cert.pem()).unwrap();
         let native_roots_requested = AtomicBool::new(false);
 
@@ -1280,7 +1280,7 @@ mod tests {
     fn exclusive_relay_ca_is_reloaded_for_each_attempt() {
         let tempdir = tempfile::tempdir().unwrap();
         let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-        let relay_ca_file = tempdir.path().join("server-ca.pem");
+        let relay_ca_file = tempdir.path().join("relay-ca.pem");
         let trust = crate::RelayTrust::CaFile(relay_ca_file.clone());
         fs::write(&relay_ca_file, extra_ca.cert.pem()).unwrap();
 
@@ -1296,7 +1296,7 @@ mod tests {
     #[test]
     fn endpoint_identity_key_is_reloaded_for_each_attempt() {
         let tempdir = tempfile::tempdir().unwrap();
-        let key_path = tempdir.path().join("client.key");
+        let key_path = tempdir.path().join("endpoint.key");
         fs::write(&key_path, crate::IdentityKey::generate().unwrap().to_pem()).unwrap();
 
         load_endpoint_identity_material(&key_path).unwrap();
@@ -1314,14 +1314,14 @@ mod tests {
         let native_ca =
             generate_simple_self_signed(vec!["native.example.test".to_owned()]).unwrap();
         let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-        fs::write(tempdir.path().join("server-ca.pem"), extra_ca.cert.pem()).unwrap();
+        fs::write(tempdir.path().join("relay-ca.pem"), extra_ca.cert.pem()).unwrap();
 
         let loaded = build_root_store(
             NativeRootsLoad {
                 certs: vec![CertificateDer::from(native_ca.cert)],
                 error_count: 1,
             },
-            Some(tempdir.path().join("server-ca.pem").as_path()),
+            Some(tempdir.path().join("relay-ca.pem").as_path()),
         )
         .unwrap();
 
@@ -1368,7 +1368,7 @@ mod tests {
     fn startup_error_display_includes_bind_address_and_os_detail() {
         assert_eq!(
             EndpointStartupError::Resolve(io::Error::other("lookup failed")).to_string(),
-            "failed to resolve the Server hostname"
+            "failed to resolve the Relay hostname"
         );
         assert_eq!(
             RelayStartupError::Bind(io::Error::other(
@@ -1426,7 +1426,7 @@ mod tests {
 
         assert!(
             hostnames.is_empty(),
-            "Catch-all Services must not contribute Client ACME hostnames"
+            "Catch-all Services must not contribute Endpoint ACME hostnames"
         );
     }
 
@@ -1755,7 +1755,7 @@ mod tests {
         }
     }
 
-    /// Regression for #193: multi-address workers and reconnects must not rebuild Client ACME.
+    /// Regression for #193: multi-address workers and reconnects must not rebuild Endpoint ACME.
     #[tokio::test]
     async fn endpoint_instance_prep_owns_acme_once_across_shared_tunnel_connects() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1763,7 +1763,7 @@ mod tests {
 
         let instance = EndpointInstancePrep::prepare(&settings)
             .await
-            .expect("Client-instance preparation should succeed without contacting ACME");
+            .expect("Endpoint-instance preparation should succeed without contacting ACME");
         assert_eq!(instance.acme_manager_count(), 1);
 
         // Shared workers must reuse the same Terminate-mode TLS resolver state.
@@ -1787,7 +1787,7 @@ mod tests {
         ));
 
         // Rebuilding termination TLS (the old per-worker / per-reconnect path) yields a
-        // separate manager set; Client-instance ownership keeps the live count at one.
+        // separate manager set; Endpoint-instance ownership keeps the live count at one.
         let (_configs, duplicated) = super::load_termination_tls_configs(&settings)
             .await
             .expect("second load still builds without network");
@@ -2084,7 +2084,7 @@ mod tests {
         ));
         assert_eq!(
             connect_error.to_string(),
-            "client config does not include any Server addresses"
+            "endpoint config does not include any Relay addresses"
         );
 
         let connect_to_error = match PreparedEndpoint::connect_to(

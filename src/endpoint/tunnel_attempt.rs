@@ -1,4 +1,4 @@
-//! One production **Tunnel connection** attempt for a Client **Server address**.
+//! One production **Tunnel connection** attempt for an Endpoint **Relay address**.
 //!
 //! DNS is the only internal seam: production uses the system resolver while deterministic
 //! tests script results. Resolution order, material reload, QUIC establishment, connection-end
@@ -18,7 +18,7 @@ use crate::{EndpointInstancePrep, PreparedEndpoint, RelayAddress};
 
 /// Runs one authenticated Tunnel connection until remote close or process shutdown.
 ///
-/// The argument is the Client-instance [`crate::OrderlyShutdown`]: Graceful withdraws the
+/// The argument is the Endpoint-instance [`crate::OrderlyShutdown`]: Graceful withdraws the
 /// connection under its shared deadline, and Fast closes it at once.
 pub type TunnelConnectionRun = Box<
     dyn FnOnce(crate::OrderlyShutdown) -> BoxFuture<'static, Result<(), TunnelConnectionEnd>>
@@ -32,7 +32,7 @@ pub enum TunnelAttemptOutcome {
         run: TunnelConnectionRun,
         /// Replacement hint the address worker follows while this connection is its primary.
         hints: watch::Receiver<ReplacementHint>,
-        /// Generation of the Server runtime this connection reached.
+        /// Generation of the Relay runtime this connection reached.
         generation: crate::tunnel::RelayRuntimeGeneration,
     },
     Retryable(TunnelAttemptFailure),
@@ -49,7 +49,7 @@ enum AttemptFailureKind {
     Resolution(AttemptContext),
     Unauthorized(AttemptContext),
     Transport(AttemptContext, SocketAddr),
-    /// A candidate reached a Server runtime generation other than the hinted one.
+    /// A candidate reached a Relay runtime generation other than the hinted one.
     WrongGeneration,
     Unclassified,
 }
@@ -64,7 +64,7 @@ enum ConnectionEndKind {
     Clean(ConnectionContext),
     Unauthorized(ConnectionContext),
     Transport(ConnectionContext),
-    /// The Server violated the withdrawal contract during graceful shutdown.
+    /// The Relay violated the withdrawal contract during graceful shutdown.
     WithdrawalProtocolFailure,
     Unclassified,
 }
@@ -247,7 +247,7 @@ impl TunnelResolver for SystemTunnelResolver {
     }
 }
 
-/// Reusable production attempt for one Client **Server address** worker.
+/// Reusable production attempt for one Endpoint **Relay address** worker.
 pub struct EndpointTunnelAttempt {
     settings: Arc<crate::EndpointConfig>,
     instance: Arc<EndpointInstancePrep>,
@@ -535,7 +535,7 @@ fn endpoint_tunnel_attempt_kind(
     }
 }
 
-/// Operator-facing `host:port` form of a Server address, bracketing IPv6 literals.
+/// Operator-facing `host:port` form of a Relay address, bracketing IPv6 literals.
 pub(crate) fn display_relay_address(address: &RelayAddress) -> String {
     configured_relay_addr(address.hostname().as_str(), address.port())
 }
@@ -836,7 +836,7 @@ mod tests {
                 rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
             std::fs::write(directory.path().join("ca.pem"), certificate.cert.pem()).unwrap();
             std::fs::write(
-                directory.path().join("client.key"),
+                directory.path().join("endpoint.key"),
                 &identity.private_key_pem,
             )
             .unwrap();
@@ -845,7 +845,7 @@ mod tests {
                 r#"
 relays = ["tunnel.example.test"]
 ca-file = "ca.pem"
-identity-key = "client.key"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "127.0.0.1:443"

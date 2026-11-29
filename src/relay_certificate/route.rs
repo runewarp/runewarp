@@ -8,7 +8,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-/// A fresh owner-only TLS proof for the exact Server-hostname challenge path.
+/// A fresh owner-only TLS proof for the exact Relay-hostname challenge path.
 /// An external routing controller must observe this fingerprint at the consumed
 /// destination, not infer it from a desired configuration or a handling log.
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub struct ConsumedChallengeRoute {
 }
 
 /// Production integration with an externally consumed challenge route. Implementations
-/// must observe the exact Server-hostname TCP/acme-tls/1 path to this runtime. A config
+/// must observe the exact Relay-hostname TCP/acme-tls/1 path to this runtime. A config
 /// write, Visitor/Tunnel promotion or boolean readiness flag is insufficient evidence.
 pub trait ChallengeRouteObserver: Send + Sync {
     fn observe(
@@ -37,7 +37,7 @@ pub trait ChallengeRouteObserver: Send + Sync {
 }
 
 /// Observe consumed routing by making a real TLS connection through an ingress address.
-/// The default uses the Server hostname on TCP 443. Routed deployments can supply an
+/// The default uses the Relay hostname on TCP 443. Routed deployments can supply an
 /// observer operating from their external witness and returning its consumed route version.
 pub struct TcpChallengeRoute {
     target: Option<SocketAddr>,

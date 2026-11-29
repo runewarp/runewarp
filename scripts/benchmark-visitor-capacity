@@ -27,7 +27,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--cooldown-seconds', type=float, default=32)
 parser.add_argument('--scrape-interval-ms', type=float, default=0,
-                    help='scrape every Server and Client metrics endpoint at this interval during load; 0 disables metrics listeners')
+                    help='scrape every Relay and Endpoint metrics listener at this interval during load; 0 disables metrics listeners')
 parser.add_argument('--scenarios', nargs='+', choices=['subcapacity', 'hold-one', 'burst', 'hold-two', 'throughput', 'slow-reader'], default=['subcapacity', 'hold-one', 'burst', 'hold-two', 'throughput', 'slow-reader'])
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=False)
@@ -126,11 +126,11 @@ def scenario(name, count, batch, connections, slow=False, transfer=False):
         launch('setup', **({'RUNEWARP_BENCH_METRICS': '1'} if scraping else {})).wait(timeout=30)
         backend = launch('backend')
         backend_address = wait_json(directory / 'backend.ready')['address']
-        servers = []
+        relays = []
         for i in range(connections):
-            launch('server', str(i))
-            servers.append(wait_json(directory / f'server-{i}.ready'))
-        addresses = ', '.join(json.dumps('localhost:' + s['tunnel'].split(':')[-1]) for s in servers)
+            launch('relay', str(i))
+            relays.append(wait_json(directory / f'relay-{i}.ready'))
+        addresses = ', '.join(json.dumps('localhost:' + s['tunnel'].split(':')[-1]) for s in relays)
         metrics_line = 'metrics-listeners = ["127.0.0.1:0"]\n' if scraping else ''
         (directory / 'config.toml').write_text(f'''{metrics_line}relays = [{addresses}]
 ca-file = "cert/relay.crt"
@@ -139,12 +139,12 @@ identity-key = "identity.key"
 [[serve]]
 backend = "{backend_address}"
 ''')
-        launch('client')
-        wait_json(directory / 'client.counts.json', lambda value: value['established_tunnel_connections'] == connections)
+        launch('endpoint')
+        wait_json(directory / 'endpoint.counts.json', lambda value: value['established_tunnel_connections'] == connections)
         # Session completion is observed directly. Allow the independent idle-credit task to fill.
         time.sleep(0.25)
         if scraping:
-            targets = [s['metrics'] for s in servers] + [wait_json(directory / 'client.ready')['metrics']]
+            targets = [s['metrics'] for s in relays] + [wait_json(directory / 'endpoint.ready')['metrics']]
             scrapes.update(interval_ms=args.scrape_interval_ms, ok=0, failed=0,
                            ok_during_load={target: 0 for target in targets})
 
@@ -165,7 +165,7 @@ backend = "{backend_address}"
             scraper.start()
         loading.set()
         load = launch('load', RUNEWARP_BENCH_COUNT=str(count), RUNEWARP_BENCH_BATCH=str(batch),
-                      RUNEWARP_BENCH_TARGETS=','.join(s['public'] for s in servers), RUNEWARP_BENCH_SLOW=str(int(slow)), RUNEWARP_BENCH_TRANSFER=str(int(transfer)))
+                      RUNEWARP_BENCH_TARGETS=','.join(s['visitor'] for s in relays), RUNEWARP_BENCH_SLOW=str(int(slow)), RUNEWARP_BENCH_TRANSFER=str(int(transfer)))
         load.wait(timeout=90)
         loading.clear()
         if scraping and (scrapes['failed'] or not all(scrapes['ok_during_load'].values())):

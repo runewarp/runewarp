@@ -1,4 +1,4 @@
-//! Participant identity keys for Clients and Servers.
+//! Participant identity keys for Endpoints and Relays.
 //!
 //! An identity is one ECDSA P-256 private key stored as unencrypted PKCS#8 PEM. The identity
 //! fingerprint is SHA-256 over the key's DER SubjectPublicKeyInfo (SPKI), always encoded with the
@@ -78,11 +78,11 @@ impl fmt::Display for ParseEndpointIdentityError {
         match self {
             Self::WrongLength => write!(
                 formatter,
-                "client identity must be 64 lowercase hex characters"
+                "endpoint identity must be 64 lowercase hex characters"
             ),
             Self::InvalidHex => write!(
                 formatter,
-                "client identity must use lowercase hex without separators"
+                "endpoint identity must use lowercase hex without separators"
             ),
         }
     }
@@ -499,7 +499,7 @@ pub fn identity_key_is_group_or_world_readable(_path: &Path) -> io::Result<bool>
     Ok(false)
 }
 
-/// Test fixture: a generated key with its in-memory Client certificate, both as PEM.
+/// Test fixture: a generated key with its in-memory Endpoint identity certificate, both as PEM.
 #[cfg(test)]
 pub(crate) struct GeneratedEndpointIdentity {
     pub private_key_pem: String,
@@ -785,7 +785,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("client.key");
+        let path = directory.path().join("endpoint.key");
         let super::IdentityKeyInit::Created(_) = super::init_identity_key(&path).unwrap() else {
             panic!("a new key must be created");
         };

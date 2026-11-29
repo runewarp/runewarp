@@ -135,7 +135,7 @@ impl ControlFixture {
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
-        let acceptor = build_relay_acceptor(material, &admission);
+        let acceptor = build_control_acceptor(material, &admission);
         let metrics = Arc::new(FixtureMetrics::new());
         let behavior = Arc::new(Mutex::new(behavior));
         let shutdown = Arc::new(Notify::new());
@@ -235,25 +235,25 @@ fn key_fingerprint(key_pem: &str) -> String {
         .to_string()
 }
 
-fn build_relay_acceptor(
+fn build_control_acceptor(
     material: &ControlMtlsMaterial,
     admission: &PinnedSpkiAdmission,
 ) -> TlsAcceptor {
     let endpoint_verifier = admission.verifier();
 
-    let relay_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(material.relay_cert_pem.as_bytes())
+    let control_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(material.control_cert_pem.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
-    let relay_key = PrivateKeyDer::from_pem_slice(material.relay_key_pem.as_bytes()).unwrap();
+    let control_key = PrivateKeyDer::from_pem_slice(material.control_key_pem.as_bytes()).unwrap();
 
-    let mut relay_config = ServerConfig::builder()
+    let mut control_config = ServerConfig::builder()
         .with_client_cert_verifier(endpoint_verifier)
-        .with_single_cert(relay_certs, relay_key)
+        .with_single_cert(control_certs, control_key)
         .unwrap();
-    relay_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+    control_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
 
-    TlsAcceptor::from(Arc::new(relay_config))
+    TlsAcceptor::from(Arc::new(control_config))
 }
 
 type ResponseBody = HttpBoxBody<Bytes, Infallible>;

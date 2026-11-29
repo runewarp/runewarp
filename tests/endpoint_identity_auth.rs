@@ -52,7 +52,7 @@ async fn rsa_endpoint_identity_is_rejected_even_when_authorized() -> io::Result<
 
 #[tokio::test]
 async fn new_endpoint_identity_authenticates_to_an_older_relay_verifier() -> io::Result<()> {
-    // Older Servers pinned the leaf SPKI and accepted every signature scheme the provider supports.
+    // Older Relays pinned the leaf SPKI and accepted every signature scheme the provider supports.
     let endpoint_identity = generate_endpoint_identity().map_err(io::Error::other)?;
     let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
     let mut server_crypto = rustls::ServerConfig::builder()
@@ -74,9 +74,10 @@ async fn new_endpoint_identity_authenticates_to_an_older_relay_verifier() -> io:
     )?;
     let relay_addr = relay_endpoint.local_addr()?;
     let accept = tokio::spawn(async move {
-        let incoming = relay_endpoint.accept().await.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
-        })?;
+        let incoming = relay_endpoint
+            .accept()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay endpoint closed"))?;
         incoming.await.map_err(io::Error::other)
     });
 
@@ -175,7 +176,7 @@ impl rustls::server::danger::ClientCertVerifier for OlderRelayVerifier {
 }
 
 fn self_signed_identity(key: KeyPair) -> GeneratedEndpointIdentity {
-    let certificate = rcgen::CertificateParams::new(vec!["runewarp-client".to_owned()])
+    let certificate = rcgen::CertificateParams::new(vec!["runewarp-endpoint".to_owned()])
         .unwrap()
         .self_signed(&key)
         .unwrap();
@@ -218,9 +219,9 @@ async fn assert_handshake_rejected(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rejection timed out"))?;
     // Setup failures (binding, TLS config, Tunnel establishment) are not rejections: only a QUIC
-    // close carrying a TLS (crypto) error code proves the Server refused the handshake.
+    // close carrying a TLS (crypto) error code proves the Relay refused the handshake.
     let error = outcome.expect_err(
-        "the Server must reject non-P-256 identities even when their fingerprint is authorized",
+        "the Relay must reject non-P-256 identities even when their fingerprint is authorized",
     );
     let detail = format!("{error:?}");
     assert!(
@@ -276,9 +277,7 @@ async fn complete_authorized_tunnel_handshake(
         let incoming = timeout(Duration::from_secs(1), relay_endpoint.accept())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "accept timed out"))?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "relay endpoint closed"))?;
         let connection = timeout(Duration::from_secs(1), incoming)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))?

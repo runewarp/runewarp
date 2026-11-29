@@ -25,7 +25,7 @@ pub(crate) fn relay_capacity(configured: [usize; 3], nofile: u64, reserve: u64) 
 }
 
 /// Fixed descriptor headroom for runtime polling, QUIC, configuration/certificates, logs and ACME.
-/// Client startup additionally reserves one UDP endpoint per configured address, or the Managed
+/// Endpoint startup additionally reserves one UDP endpoint per configured address, or the Managed
 /// snapshot address cap. This sizes Visitor sockets, not arbitrary files opened by library callers.
 #[cfg(unix)]
 const FD_RESERVE: u64 = 512;

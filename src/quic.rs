@@ -17,7 +17,7 @@ use crate::{
     EndpointIdentity, PeerIdentityError, endpoint_identity_from_certificate_der, runtime_log,
 };
 
-/// Live Client-identity handshake admission consulted by the QUIC verifier.
+/// Live Endpoint-identity handshake admission consulted by the QUIC verifier.
 pub trait EndpointIdentityAdmission: Send + Sync + fmt::Debug {
     fn authorizes_endpoint_identity(&self, identity: &EndpointIdentity) -> bool;
 }
@@ -63,7 +63,7 @@ impl From<quinn::crypto::rustls::NoInitialCipherSuite> for QuicConfigError {
     }
 }
 
-/// Server TLS that requires a Client certificate whose pinned identity `admission` authorizes.
+/// Relay TLS that requires an Endpoint identity certificate whose pinned identity `admission` authorizes.
 ///
 /// Callers set ALPN and wrap it in their QUIC transport configuration.
 pub(crate) fn pinned_endpoint_auth_tls_crypto(
@@ -88,7 +88,7 @@ pub(crate) fn pinned_endpoint_auth_tls_builder(
         .with_client_cert_verifier(Arc::new(verifier)))
 }
 
-/// Pinned Client identity of an authenticated QUIC connection's leaf certificate.
+/// Pinned Endpoint identity of an authenticated QUIC connection's leaf certificate.
 pub(crate) fn peer_endpoint_identity(connection: &quinn::Connection) -> Option<EndpointIdentity> {
     let identity = connection.peer_identity()?;
     let certificate_chain = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
@@ -357,7 +357,7 @@ mod tests {
         let mut compressed = vec![2 + (uncompressed[64] & 1)];
         compressed.extend_from_slice(&uncompressed[1..33]);
         let compressed = CompressedPublicKey(compressed);
-        let params = rcgen::CertificateParams::new(vec!["runewarp-client".to_owned()]).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["runewarp-endpoint".to_owned()]).unwrap();
         let issuer = rcgen::Issuer::new(params.clone(), &key);
         let certificate = params.signed_by(&compressed, &issuer).unwrap();
         let pinned = crate::EndpointIdentity::from_subject_public_key_info(

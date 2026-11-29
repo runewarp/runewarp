@@ -91,7 +91,7 @@ async fn relay_accepts_session_four_rejects_duplicate_and_wrong_path_and_keeps_s
         fast_timing(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
     let (_, mut events) = raw_request(
         &mut sender,
@@ -152,7 +152,7 @@ async fn endpoint_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() 
         fast_timing(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let mut session = session_request(&mut sender, "/v1/tunnel/session").await;
     assert_eq!(
@@ -165,7 +165,7 @@ async fn endpoint_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() 
         .expect("close capsule");
     let error = timeout(STEP, endpoint_connection.closed())
         .await
-        .expect("Server observes session close");
+        .expect("Relay observes session close");
     assert_eq!(
         application_close_code(&error),
         Some(Code::H3_NO_ERROR.value())
@@ -198,14 +198,14 @@ async fn relay_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
         .await
         .expect("established")
         .expect("task")
-        .expect("Client");
+        .expect("Endpoint");
     session
         .send_data(Bytes::from_static(CLOSE_CAPSULE))
         .await
         .expect("close capsule");
     let error = timeout(STEP, relay_connection.closed())
         .await
-        .expect("Client observes session close");
+        .expect("Endpoint observes session close");
     assert_eq!(
         application_close_code(&error),
         Some(Code::H3_NO_ERROR.value())
@@ -223,7 +223,7 @@ async fn stalled_classifiers_are_evicted_at_the_signaling_deadline_and_connectio
         fast_timing(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     // One byte of a two-byte frame type is enough to leave a classifier waiting.
     let (mut send, mut recv) = endpoint_connection.open_bi().await.expect("raw stream");
@@ -265,7 +265,7 @@ async fn a_request_below_goaway_can_finish_headers_after_a_classifier_gap() {
             fast_timing(),
         )
         .await
-        .expect("Server"),
+        .expect("Relay"),
     );
     let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let (response, _) = raw_request(
@@ -350,7 +350,7 @@ async fn session_endpoint(
         .webtransport_drafts([h3::ext::WebTransportDraft::Draft07])
         .build(h3_quinn::Connection::new(connection))
         .await
-        .expect("H3 Client");
+        .expect("H3 Endpoint");
     let (mut driver, mut endpoint) = h3_webtransport::client::new(
         core,
         sender,
@@ -404,7 +404,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
         admission: crate::RelayAdmission::Managed,
     })
     .await
-    .expect("bind Server");
+    .expect("bind Relay");
     let address = relay.tunnel_addr().expect("Tunnel address");
     let mut authorization = relay.authorization_adapter();
     authorization
@@ -420,7 +420,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             drain: false,
         })
         .await
-        .expect("authorize Client");
+        .expect("authorize Endpoint");
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let relay = tokio::spawn(relay.run_until_shutdown(async {
         let _ = stopped.await;
@@ -440,7 +440,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             drain: false,
         })
         .await
-        .expect("revoke Client");
+        .expect("revoke Endpoint");
     let error = timeout(STEP, connection.closed())
         .await
         .expect("revocation closes connection");
@@ -457,9 +457,9 @@ async fn authorization_revocation_ends_the_session_and_connection() {
     stop.send(()).expect("shutdown");
     timeout(STEP, relay)
         .await
-        .expect("Server shutdown")
+        .expect("Relay shutdown")
         .expect("task")
-        .expect("Server");
+        .expect("Relay");
     driver.abort();
 }
 
@@ -487,7 +487,7 @@ async fn session_relay(connection: quinn::Connection) -> (ServerSession, JoinHan
             }
         }
     });
-    (received.await.expect("Server session"), task)
+    (received.await.expect("Relay session"), task)
 }
 
 #[tokio::test]
@@ -500,17 +500,17 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (_sender, session, driver) = session_endpoint(endpoint_connection.clone()).await;
     let shared = relay.shared_state_for_test();
     endpoint_connection.close(0x100_u32.into(), b"connection loss");
     timeout(STEP, relay.closed())
         .await
-        .expect("Server connection ends");
+        .expect("Relay connection ends");
     assert!(
         timeout(STEP, session.closed())
             .await
-            .expect("Client session ends")
+            .expect("Endpoint session ends")
             .is_err()
     );
     timeout(STEP, async {
@@ -520,7 +520,7 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
         }
     })
     .await
-    .expect("Server driver and WebTransport session observer release connection state");
+    .expect("Relay driver and WebTransport session observer release connection state");
     driver.abort();
 
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
@@ -530,20 +530,20 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
         EndpointTunnel::establish(endpoint_connection.clone(), &hostname, no_credit()),
     );
     let (session, driver) = session;
-    let mut endpoint = endpoint.expect("Client");
+    let mut endpoint = endpoint.expect("Endpoint");
     relay_connection.close(0x100_u32.into(), b"connection loss");
     timeout(STEP, endpoint.closed())
         .await
-        .expect("Client connection ends");
+        .expect("Endpoint connection ends");
     assert!(
         timeout(STEP, session.closed())
             .await
-            .expect("Server session ends")
+            .expect("Relay session ends")
             .is_err()
     );
     timeout(STEP, endpoint.session_observer_stopped_for_test())
         .await
-        .expect("Client WebTransport session observer exits while its handle is retained");
+        .expect("Endpoint WebTransport session observer exits while its handle is retained");
     driver.abort();
 }
 
@@ -563,7 +563,7 @@ async fn production_address_worker_reconnects_after_session_close_or_connect_fin
                 .next()
                 .expect("localhost address");
             let endpoint = Endpoint::server(fixture.server_config.clone(), bind)
-                .expect("runtime Server endpoint");
+                .expect("runtime Relay endpoint");
             let target = format!(
                 "localhost:{}",
                 endpoint.local_addr().expect("address").port()
@@ -571,7 +571,7 @@ async fn production_address_worker_reconnects_after_session_close_or_connect_fin
             let directory = tempfile::tempdir().expect("material directory");
             for (name, contents) in [
                 ("ca.pem", fixture.relay_certificate_pem.as_str()),
-                ("client.key", fixture.endpoint_key_pem.as_str()),
+                ("endpoint.key", fixture.endpoint_key_pem.as_str()),
             ] {
                 std::fs::write(directory.path().join(name), contents).expect("test material");
             }
@@ -581,24 +581,24 @@ async fn production_address_worker_reconnects_after_session_close_or_connect_fin
                     r#"
 relays = ["{target}"]
 ca-file = "ca.pem"
-identity-key = "client.key"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "127.0.0.1:443"
 "#
                 ),
             )
-            .expect("Client config");
+            .expect("Endpoint config");
             let settings = Arc::new(
                 crate::load_endpoint_config(&directory.path().join("config.toml")).expect("config"),
             );
             let instance = crate::EndpointInstancePrep::prepare(&settings)
                 .await
-                .expect("Client preparation");
+                .expect("Endpoint preparation");
             let dial = Arc::new(EndpointTunnelAttempt::new(settings, instance, bind));
             let mut controller = AddressController::new();
             controller.add(
-                crate::RelayAddress::parse(&target).expect("Server address"),
+                crate::RelayAddress::parse(&target).expect("Relay address"),
                 move |address, control| {
                     run_address_worker(
                         address,
@@ -623,7 +623,7 @@ backend = "127.0.0.1:443"
             )
             .await;
             let mut session = accept_raw_session(&mut core).await;
-            // Server bidi credit is granted only after production session establishment.
+            // Relay bidi credit is granted only after production session establishment.
             let (mut visitor_send, mut visitor_recv) =
                 connection.open_bi().await.expect("Visitor credit");
             visitor_send
@@ -788,7 +788,7 @@ async fn both_peers_advertise_only_draft07_and_one_session() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     assert_profile(advertised_settings(&endpoint_connection).await);
     drop(relay);
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
@@ -809,7 +809,7 @@ async fn invalid_session_requests_are_bodyless_and_do_not_reserve_a_session() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
     for (uri, subprotocol, status) in [
         (
@@ -871,17 +871,17 @@ async fn endpoint_connect_fin_closes_the_whole_tunnel_without_error() {
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let mut session = session_request(&mut sender, "/v1/tunnel/session").await;
     assert_eq!(
         session.recv_response().await.expect("accepted").status(),
         StatusCode::OK
     );
-    session.finish().await.expect("Client CONNECT FIN");
+    session.finish().await.expect("Endpoint CONNECT FIN");
     let error = timeout(STEP, endpoint_connection.closed())
         .await
-        .expect("Server observes CONNECT end");
+        .expect("Relay observes CONNECT end");
     assert_eq!(
         application_close_code(&error),
         Some(Code::H3_NO_ERROR.value())
@@ -901,7 +901,7 @@ async fn endpoint_session_close_resets_an_active_visitor_and_closes_the_tunnel()
         RelayRuntimeGeneration::generate(),
     )
     .await
-    .expect("Server");
+    .expect("Relay");
     let (_sender, session, driver) = session_endpoint(endpoint_connection.clone()).await;
     endpoint_connection.set_max_concurrent_bi_streams(1_u8.into());
     let mut visitor = relay
@@ -916,10 +916,10 @@ async fn endpoint_session_close_resets_an_active_visitor_and_closes_the_tunnel()
     session
         .close(0, "test")
         .await
-        .expect("Client closes session");
+        .expect("Endpoint closes session");
     let error = timeout(STEP, endpoint_connection.closed())
         .await
-        .expect("Server closes Tunnel");
+        .expect("Relay closes Tunnel");
     assert_eq!(
         application_close_code(&error),
         Some(Code::H3_NO_ERROR.value())
@@ -927,12 +927,12 @@ async fn endpoint_session_close_resets_an_active_visitor_and_closes_the_tunnel()
     assert!(
         timeout(STEP, visitor.read_u8())
             .await
-            .expect("Server Visitor resets")
+            .expect("Relay Visitor resets")
             .is_err()
     );
     assert!(
         std::future::poll_fn(|cx| recv.poll_data(cx)).await.is_err(),
-        "Client Visitor terminates"
+        "Endpoint Visitor terminates"
     );
     driver.abort();
 }

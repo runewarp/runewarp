@@ -19,11 +19,11 @@ enum RelayRuntimeMode {
     },
 }
 
-/// One running Server process.
+/// One running Relay process.
 ///
 /// The caller mints the runtime `generation`, so trace export can tag spans before the runtime
 /// exists. Mint a fresh [`RelayRuntimeGeneration`] for every start and pass the same value to
-/// [`crate::TraceRole::Relay`]. The runtime reports it to Clients, in logs and in metrics.
+/// [`crate::TraceRole::Relay`]. The runtime reports it to Endpoints, in logs and in metrics.
 pub struct RelayRuntime {
     relay: PreparedRelay,
     shutdown: OrderlyShutdown,
@@ -46,7 +46,7 @@ impl RelayRuntime {
         .await
     }
 
-    /// Prepare all listeners as one Server runtime with shared admission and shutdown.
+    /// Prepare all listeners as one Relay runtime with shared admission and shutdown.
     pub async fn prepare_listeners(
         config: &RelayConfig,
         visitor_bind_addrs: Vec<SocketAddr>,
@@ -91,7 +91,7 @@ impl RelayRuntime {
     ) -> Result<Self, Box<dyn Error>> {
         let session = if let Some(control) = config.control.as_ref() {
             let identity = config.identity.as_ref().ok_or_else(|| {
-                io::Error::other("managed Server admission requires Server identity")
+                io::Error::other("managed Relay admission requires Relay identity")
             })?;
             crate::identity::warn_if_identity_key_is_shared("relay", &identity.key_path);
             let material = SessionMaterial {
@@ -126,7 +126,7 @@ impl RelayRuntime {
         let mode = if let Some(session) = session {
             let adapter = relay
                 .authorization_adapter()
-                .expect("managed Server preparation constructs an authorization adapter");
+                .expect("managed Relay preparation constructs an authorization adapter");
             RelayRuntimeMode::Managed {
                 session,
                 adapter: Box::new(adapter),
@@ -312,7 +312,7 @@ mod tests {
         let observed_finished = Arc::clone(&session_finished);
 
         let result = coordinate_managed_relay(
-            async { Err(io::Error::other("server failed")) },
+            async { Err(io::Error::other("relay failed")) },
             async move {
                 let _ = stop_rx.await;
                 observed_finished.store(true, Ordering::SeqCst);
@@ -322,7 +322,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result.unwrap_err().to_string(), "server failed");
+        assert_eq!(result.unwrap_err().to_string(), "relay failed");
         assert!(session_finished.load(Ordering::SeqCst));
     }
 

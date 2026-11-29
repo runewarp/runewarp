@@ -23,7 +23,7 @@ struct PoolMember {
     lifecycle: MemberLifecycle,
 }
 
-/// Why the Server itself closed a member, set before the close so the watcher can report it.
+/// Why the Relay itself closed a member, set before the close so the watcher can report it.
 const CLOSE_CAUSE_NONE: u8 = 0;
 const CLOSE_CAUSE_SHUTDOWN: u8 = 1;
 const CLOSE_CAUSE_REPLACED: u8 = 2;
@@ -69,7 +69,7 @@ impl MemberLifecycle {
 /// HTTP/3 `H3_NO_ERROR`, which both peers use for every orderly Tunnel close.
 const H3_NO_ERROR: u32 = 0x100;
 
-/// A close the Server did not cause: clean only without an error code.
+/// A close the Relay did not cause: clean only without an error code.
 fn classify_close(error: &quinn::ConnectionError) -> TunnelCloseReason {
     match error {
         quinn::ConnectionError::ApplicationClosed(close)
@@ -161,7 +161,7 @@ pub(crate) struct TakenPoolMember {
 }
 
 impl TakenPoolMember {
-    /// Keep global and Client-identity capacity charged while a revoked
+    /// Keep global and Endpoint-identity capacity charged while a revoked
     /// connection finishes closing after it has left every Tunnel pool.
     pub(crate) fn release_admission_after_close(self) {
         let connection = self.connection;
@@ -320,7 +320,7 @@ impl TunnelPool {
             .expect("default test admission limits should accept the connection");
     }
 
-    /// Every member's connection, each marked as ending for Server shutdown.
+    /// Every member's connection, each marked as ending for Relay shutdown.
     pub(crate) async fn connections_for_shutdown(&self) -> Vec<Arc<RelayTunnel>> {
         self.members
             .read()
@@ -342,7 +342,7 @@ impl TunnelPool {
             .collect()
     }
 
-    /// Close every member for Server shutdown.
+    /// Close every member for Relay shutdown.
     pub(crate) async fn close_all_connections(&self, reason: &'static [u8]) -> usize {
         let connections = self.connections_for_shutdown().await;
         for connection in &connections {
@@ -379,7 +379,7 @@ impl TunnelPool {
     ///
     /// Used when Tunnel indices change across an authorization commit so
     /// surviving connections can be adopted into the pool that matches their
-    /// Client identity under the new snapshot. The caller's `adopt_member`
+    /// Endpoint identity under the new snapshot. The caller's `adopt_member`
     /// aborts the previous close watcher; members that are not adopted keep
     /// their watcher so revocation still logs termination against the empty
     /// prior pool list.
@@ -952,7 +952,7 @@ mod tests {
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "accept timed out"))?
                     .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "server endpoint closed")
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "relay QUIC socket closed")
                     })?;
                 timeout(Duration::from_secs(1), incoming)
                     .await
@@ -1016,7 +1016,7 @@ mod tests {
         private_key_from_pem(endpoint_identity.private_key_pem.as_bytes()).map_err(|source| {
             match source {
                 PemError::NoItemsFound => {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing client private key")
+                    io::Error::new(io::ErrorKind::InvalidData, "missing endpoint private key")
                 }
                 other => io::Error::other(other),
             }

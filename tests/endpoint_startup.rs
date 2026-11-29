@@ -83,10 +83,10 @@ async fn prepared_endpoint_connects_from_validated_settings() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem).unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -94,8 +94,8 @@ async fn prepared_endpoint_connects_from_validated_settings() {
         tempdir.path().join("config.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-ca.pem"
-identity-key = "client-identity/client.key"
+ca-file = "relay-ca.pem"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 backend = "localhost:443"
@@ -154,10 +154,10 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem).unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -166,8 +166,8 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
         format!(
             r#"
 relays = ["localhost:{}"]
-ca-file = "server-ca.pem"
-identity-key = "client-identity/client.key"
+ca-file = "relay-ca.pem"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 backend = "localhost:443"
@@ -236,9 +236,9 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem).unwrap();
     fs::write(
-        tempdir.path().join("client.key"),
+        tempdir.path().join("endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -253,8 +253,8 @@ async fn prepared_endpoint_rejects_settings_without_services() {
         log_level: LogLevel::Info,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint.key"),
         services: Vec::new(),
         acme: None,
         control: None,
@@ -268,13 +268,13 @@ async fn prepared_endpoint_rejects_settings_without_services() {
 
     let error = match join {
         Ok(Err(error)) => error,
-        Ok(Ok(_)) => panic!("expected client startup to reject missing services"),
-        Err(error) => panic!("expected a client startup error, got panic: {error}"),
+        Ok(Ok(_)) => panic!("expected endpoint startup to reject missing services"),
+        Err(error) => panic!("expected an endpoint startup error, got panic: {error}"),
     };
     assert!(
         error
             .to_string()
-            .contains("client config must include at least one Service")
+            .contains("endpoint config must include at least one Service")
     );
 
     relay_task.abort();
@@ -287,14 +287,14 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
     fs::write(
-        tempdir.path().join("server-ca.pem"),
+        tempdir.path().join("relay-ca.pem"),
         certified_relay.cert.pem(),
     )
     .unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -309,8 +309,8 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
         log_level: LogLevel::Info,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
                 public_hostnames: None,
@@ -333,13 +333,15 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
     };
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
-        Ok(_) => panic!("expected client startup to reject a multi-service catch-all shape"),
+        Ok(_) => panic!("expected endpoint startup to reject a multi-service catch-all shape"),
         Err(error) => error,
     };
 
-    assert!(error.to_string().contains(
-        "client.services[].public-hostnames may be omitted only when there is exactly one service"
-    ));
+    assert!(
+        error
+            .to_string()
+            .contains("serve[].hostnames may be omitted only when there is exactly one service")
+    );
 }
 
 #[tokio::test]
@@ -348,14 +350,14 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
     fs::write(
-        tempdir.path().join("server-ca.pem"),
+        tempdir.path().join("relay-ca.pem"),
         certified_relay.cert.pem(),
     )
     .unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -370,8 +372,8 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         log_level: LogLevel::Info,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("App.Example.Test.")]),
@@ -394,22 +396,24 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     };
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
-        Ok(_) => panic!("expected client startup to reject duplicate service hostnames"),
+        Ok(_) => panic!("expected endpoint startup to reject duplicate service hostnames"),
         Err(error) => error,
     };
 
-    assert!(error.to_string().contains(
-        "client.services[].public-hostnames must be unique after normalization: app.example.test"
-    ));
+    assert!(
+        error
+            .to_string()
+            .contains("serve[].hostnames must be unique after normalization: app.example.test")
+    );
 }
 
 #[tokio::test]
 async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating_service() {
     let tempdir = tempdir().unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -428,7 +432,7 @@ async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
         relay_trust: runewarp::RelayTrust::System,
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:443".to_owned(),
@@ -496,9 +500,9 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -509,7 +513,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
         .unwrap()
         .cert
         .pem();
-    let relay_ca_path = tempdir.path().join("server-ca.pem");
+    let relay_ca_path = tempdir.path().join("relay-ca.pem");
     fs::write(&relay_ca_path, relay_cert_pem).unwrap();
 
     let settings = EndpointConfig {
@@ -523,7 +527,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
         relay_trust: runewarp::RelayTrust::CaFile(relay_ca_path),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:443".to_owned(),
@@ -595,9 +599,9 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -615,7 +619,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
         relay_trust: runewarp::RelayTrust::System,
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
@@ -653,7 +657,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     let _ = relay_task.await;
 }
 
-/// Client in ACME mode should connect immediately without blocking on certificate readiness.
+/// Endpoint in ACME mode should connect immediately without blocking on certificate readiness.
 /// The ACME resolver is created with no ready certs; startup must still succeed.
 #[tokio::test]
 async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
@@ -694,9 +698,9 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -704,12 +708,12 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let acme_state_dir = tempdir.path().join("acme-state");
     fs::create_dir(&acme_state_dir).unwrap();
 
-    // Use server_cert PEM as trust anchor for this test
+    // Use a self-signed Relay certificate PEM as the trust anchor for this test
     let relay_ca_pem = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])
         .unwrap()
         .cert
         .pem();
-    fs::write(tempdir.path().join("server-ca.pem"), relay_ca_pem).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_ca_pem).unwrap();
 
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
@@ -721,8 +725,8 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:80".to_owned(),
@@ -740,14 +744,14 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     };
 
     // Startup must succeed without blocking — the ACME resolver starts with no cert loaded,
-    // but the client does not wait for cert acquisition before connecting.
+    // but the endpoint does not wait for cert acquisition before connecting.
     let result = PreparedEndpoint::connect_to(&settings, localhost(0), tunnel_addr).await;
     match result {
         Err(runewarp::EndpointStartupError::InvalidSettings(msg)) => {
-            panic!("ACME client startup must not fail with InvalidSettings: {msg}")
+            panic!("Endpoint ACME startup must not fail with InvalidSettings: {msg}")
         }
         Err(runewarp::EndpointStartupError::TlsMaterial(e)) => {
-            panic!("ACME client startup must not fail with TlsMaterial: {e}")
+            panic!("Endpoint ACME startup must not fail with TlsMaterial: {e}")
         }
         _ => {} // connection errors (wrong CA) are acceptable; we only check startup
     }
@@ -756,7 +760,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     let _ = relay_task.await;
 }
 
-/// Shared Client-instance preparation survives reconnect-style redials without duplicating
+/// Shared Endpoint-instance preparation survives reconnect-style redials without duplicating
 /// Terminate-mode TLS / ACME ownership (#193).
 #[tokio::test]
 async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
@@ -797,10 +801,10 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem).unwrap();
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -819,8 +823,8 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:443".to_owned(),
@@ -885,7 +889,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
 }
 
 /// Each Tunnel connection attempt reads the identity key again, so a replaced key is presented on
-/// the next attempt without restarting the Client.
+/// the next attempt without restarting the Endpoint.
 #[tokio::test]
 async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let tempdir = tempdir().unwrap();
@@ -925,8 +929,8 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::write(tempdir.path().join("server-ca.pem"), relay_cert_pem).unwrap();
-    let key_path = tempdir.path().join("client.key");
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_cert_pem).unwrap();
+    let key_path = tempdir.path().join("endpoint.key");
     fs::write(&key_path, &authorized.private_key_pem).unwrap();
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
@@ -938,7 +942,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: key_path.clone(),
         services: vec![ServiceConfig {
             public_hostnames: None,
@@ -1022,9 +1026,9 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     fs::write(
-        tempdir.path().join("client-identity/client.key"),
+        tempdir.path().join("endpoint-identity/endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -1036,7 +1040,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         .unwrap()
         .cert
         .pem();
-    fs::write(tempdir.path().join("server-ca.pem"), relay_ca_pem).unwrap();
+    fs::write(tempdir.path().join("relay-ca.pem"), relay_ca_pem).unwrap();
 
     // Two services: one terminating (ACME-managed), one passthrough (no cert needed).
     let settings = EndpointConfig {
@@ -1049,8 +1053,8 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-ca.pem")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
@@ -1081,11 +1085,11 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
     match result {
         Err(runewarp::EndpointStartupError::InvalidSettings(msg)) => {
             panic!(
-                "ACME client startup must not fail with InvalidSettings for mixed services: {msg}"
+                "Endpoint ACME startup must not fail with InvalidSettings for mixed services: {msg}"
             )
         }
         Err(runewarp::EndpointStartupError::TlsMaterial(e)) => {
-            panic!("ACME client startup must not fail with TlsMaterial for mixed services: {e}")
+            panic!("Endpoint ACME startup must not fail with TlsMaterial for mixed services: {e}")
         }
         _ => {}
     }

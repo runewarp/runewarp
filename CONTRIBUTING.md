@@ -1,6 +1,6 @@
 # Contributing
 
-Runewarp welcomes focused changes to the open-source Client, Server, protocols, tooling, and documentation. Track requested work in [GitHub Issues](https://github.com/runewarp/runewarp/issues); pull requests are implementation and review surfaces, not feature-request substitutes.
+Runewarp welcomes focused changes to the open-source Endpoint, Relay, protocols, tooling, and documentation. Track requested work in [GitHub Issues](https://github.com/runewarp/runewarp/issues); pull requests are implementation and review surfaces, not feature-request substitutes.
 
 ## Before changing code
 

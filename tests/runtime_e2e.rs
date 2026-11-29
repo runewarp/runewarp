@@ -172,14 +172,17 @@ async fn forwards_tls_passthrough_end_to_end() {
 async fn forwards_tls_passthrough_end_to_end_with_manual_private_ca_material() {
     let tempdir = tempdir().unwrap();
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -193,12 +196,12 @@ async fn forwards_tls_passthrough_end_to_end_with_manual_private_ca_material() {
     .await;
 
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -209,11 +212,11 @@ authorized-identities = ["{}"]
     )
     .unwrap();
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 backend = "__BACKEND_ADDRESS__"
@@ -222,7 +225,7 @@ backend = "__BACKEND_ADDRESS__"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
@@ -230,7 +233,7 @@ backend = "__BACKEND_ADDRESS__"
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -253,14 +256,17 @@ backend = "__BACKEND_ADDRESS__"
 async fn trusted_proxy_v2_ingress_reaches_opted_in_passthrough_backend() {
     let tempdir = tempdir().unwrap();
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -279,12 +285,12 @@ async fn trusted_proxy_v2_ingress_reaches_opted_in_passthrough_backend() {
     .await;
 
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["127.0.0.0/8"]
 
@@ -297,11 +303,11 @@ authorized-identities = ["{}"]
     )
     .unwrap();
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 backend = "__BACKEND_ADDRESS__"
@@ -311,7 +317,7 @@ proxy-protocol = "v2"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
@@ -319,7 +325,7 @@ proxy-protocol = "v2"
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -347,14 +353,17 @@ proxy-protocol = "v2"
 async fn direct_ingress_synthesizes_proxy_v2_for_opted_in_passthrough_backend() {
     let tempdir = tempdir().unwrap();
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -367,12 +376,12 @@ async fn direct_ingress_synthesizes_proxy_v2_for_opted_in_passthrough_backend() 
     )
     .await;
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -383,11 +392,11 @@ authorized-identities = ["{}"]
     )
     .unwrap();
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 backend = "__BACKEND_ADDRESS__"
@@ -397,14 +406,14 @@ proxy-protocol = "v2"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
     let visitor_addr = relay.visitor_addr().unwrap();
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -432,14 +441,17 @@ async fn resolver_built_catch_all_settings_forward_end_to_end()
 -> Result<(), Box<dyn std::error::Error>> {
     let tempdir = tempdir()?;
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )?;
 
     let endpoint_identity = generate_endpoint_identity()?;
-    std::fs::create_dir(tempdir.path().join("client-identity"))?;
+    std::fs::create_dir(tempdir.path().join("endpoint-identity"))?;
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )?;
 
@@ -452,12 +464,12 @@ async fn resolver_built_catch_all_settings_forward_end_to_end()
     .await;
 
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -467,21 +479,21 @@ authorized-identities = ["{}"]
         ),
     )?;
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 "#,
     )?;
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml"))?;
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml"))?;
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0)).await?;
     let visitor_addr = relay.visitor_addr()?;
     let tunnel_addr = relay.tunnel_addr()?;
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = resolve_selected_endpoint_config(
-        SelectedEndpointConfig::Explicit(tempdir.path().join("client.toml")),
+        SelectedEndpointConfig::Explicit(tempdir.path().join("endpoint.toml")),
         &EndpointRuntimeArgs {
             relay_addresses: vec!["tunnel.example.test".to_owned()],
             backend_address: Some(backend.0.to_string()),
@@ -725,7 +737,7 @@ async fn swapped_relay_certificates_only_apply_to_new_tunnel_handshakes() {
     let tempdir = tempdir().unwrap();
     let trusted_endpoint = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client.key"),
+        tempdir.path().join("endpoint.key"),
         &trusted_endpoint.private_key_pem,
     )
     .unwrap();
@@ -772,13 +784,13 @@ async fn swapped_relay_certificates_only_apply_to_new_tunnel_handshakes() {
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    std::fs::write(tempdir.path().join("server-a.pem"), relay_pem_a).unwrap();
+    std::fs::write(tempdir.path().join("relay-a.pem"), relay_pem_a).unwrap();
     std::fs::write(
-        tempdir.path().join("client-a.toml"),
+        tempdir.path().join("endpoint-a.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-a.pem"
-identity-key = "client.key"
+ca-file = "relay-a.pem"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "__BACKEND_ADDRESS__"
@@ -786,7 +798,8 @@ backend = "__BACKEND_ADDRESS__"
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
     .unwrap();
-    let endpoint_a_settings = load_endpoint_config(&tempdir.path().join("client-a.toml")).unwrap();
+    let endpoint_a_settings =
+        load_endpoint_config(&tempdir.path().join("endpoint-a.toml")).unwrap();
     let endpoint_a = PreparedEndpoint::connect_to(&endpoint_a_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -805,13 +818,13 @@ backend = "__BACKEND_ADDRESS__"
         .unwrap();
     assert_eq!(second_response, *b"pong");
 
-    std::fs::write(tempdir.path().join("server-b.pem"), relay_pem_b).unwrap();
+    std::fs::write(tempdir.path().join("relay-b.pem"), relay_pem_b).unwrap();
     std::fs::write(
-        tempdir.path().join("client-b.toml"),
+        tempdir.path().join("endpoint-b.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-b.pem"
-identity-key = "client.key"
+ca-file = "relay-b.pem"
+identity-key = "endpoint.key"
 
 [[serve]]
 backend = "__BACKEND_ADDRESS__"
@@ -819,7 +832,8 @@ backend = "__BACKEND_ADDRESS__"
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
     .unwrap();
-    let endpoint_b_settings = load_endpoint_config(&tempdir.path().join("client-b.toml")).unwrap();
+    let endpoint_b_settings =
+        load_endpoint_config(&tempdir.path().join("endpoint-b.toml")).unwrap();
     let endpoint_b =
         PreparedEndpoint::connect_to(&endpoint_b_settings, localhost(0), tunnel_addr).await;
 
@@ -890,7 +904,7 @@ async fn rejects_tunnel_endpoints_that_do_not_present_an_endpoint_certificate() 
     .await;
     assert!(
         matches!(visitor_result, Ok(Err(_))),
-        "an unauthenticated client must never become the active tunnel"
+        "an unauthenticated endpoint must never become the active tunnel"
     );
 
     backend.1.abort();
@@ -971,15 +985,17 @@ async fn relay_bind_rejects_duplicate_configured_tunnel_hostnames() {
     .expect_err("duplicate Public hostnames must be rejected");
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains(
-        "server.tunnels[].public-hostnames must be unique after normalization: app.example.test"
-    ));
+    assert!(
+        error
+            .to_string()
+            .contains("tunnel[].hostnames must be unique after normalization: app.example.test")
+    );
 }
 
 #[tokio::test]
 async fn relay_bind_rejects_duplicate_configured_tunnel_endpoint_identities() {
     let shared_endpoint =
-        generate_endpoint_identity().expect("shared client identity should generate");
+        generate_endpoint_identity().expect("shared endpoint identity should generate");
 
     let error = RelayAuthorization::from_static_tunnels(
         &relay_hostname("tunnel.example.test"),
@@ -988,13 +1004,13 @@ async fn relay_bind_rejects_duplicate_configured_tunnel_endpoint_identities() {
             configured_tunnel(&["api.example.test"], &shared_endpoint),
         ],
     )
-    .expect_err("duplicate Client identities must be rejected");
+    .expect_err("duplicate Endpoint identities must be rejected");
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(
         error
             .to_string()
-            .contains("authorized Client identities must be unique across all Server Tunnels")
+            .contains("authorized Endpoint identities must be unique across all Relay Tunnels")
     );
 }
 
@@ -1025,14 +1041,14 @@ async fn relay_bind_rejects_empty_configured_tunnels() {
     })
     .await
     {
-        Ok(_) => panic!("expected server bind to reject an empty configured tunnel set"),
+        Ok(_) => panic!("expected relay bind to reject an empty configured tunnel set"),
         Err(error) => error,
     };
 
     assert!(
         error
             .to_string()
-            .contains("server bind requires at least one configured Tunnel")
+            .contains("relay bind requires at least one configured Tunnel")
     );
 }
 
@@ -1054,7 +1070,7 @@ async fn latest_endpoint_instance_serves_subsequent_visitor_connections() {
 
     let (tunnel_cert, tunnel_key) = make_self_signed_cert("tunnel.example.test");
     let shared_endpoint =
-        generate_endpoint_identity().expect("shared client identity should generate");
+        generate_endpoint_identity().expect("shared endpoint identity should generate");
     let authorization = RelayAuthorization::from_static_tunnels(
         &relay_hostname("tunnel.example.test"),
         &[configured_tunnel(&["app.example.test"], &shared_endpoint)],
@@ -1076,10 +1092,10 @@ async fn latest_endpoint_instance_serves_subsequent_visitor_connections() {
         admission: RelayAdmission::Static,
     })
     .await
-    .expect("server should bind");
+    .expect("relay should bind");
     let visitor_addr = relay
         .visitor_addr()
-        .expect("public listener should have an address");
+        .expect("Visitor listener should have an address");
     let tunnel_addr = relay
         .tunnel_addr()
         .expect("tunnel listener should have an address");
@@ -1093,14 +1109,14 @@ async fn latest_endpoint_instance_serves_subsequent_visitor_connections() {
         quic_client_config: make_authenticated_endpoint_h3_config(&tunnel_cert, &shared_endpoint),
     })
     .await
-    .expect("client should connect");
+    .expect("endpoint should connect");
     let endpoint_one_task = tokio::spawn(endpoint_one.run());
 
     sleep(Duration::from_millis(50)).await;
 
     let first_response = request_tls_response(visitor_addr, &backend_cert, "app.example.test")
         .await
-        .expect("public TLS request should succeed");
+        .expect("Visitor TLS request should succeed");
     assert_eq!(first_response, *b"one!");
 
     let endpoint_two = Endpoint::connect(EndpointConnectConfig {
@@ -1164,10 +1180,10 @@ async fn drops_public_tls_after_the_active_endpoint_instance_disconnects() {
         admission: RelayAdmission::Static,
     })
     .await
-    .expect("server should bind");
+    .expect("relay should bind");
     let visitor_addr = relay
         .visitor_addr()
-        .expect("public listener should have an address");
+        .expect("Visitor listener should have an address");
     let tunnel_addr = relay
         .tunnel_addr()
         .expect("tunnel listener should have an address");
@@ -1181,12 +1197,12 @@ async fn drops_public_tls_after_the_active_endpoint_instance_disconnects() {
         quic_client_config: make_authenticated_endpoint_h3_config(&tunnel_cert, &shared_endpoint),
     })
     .await
-    .expect("client should connect");
+    .expect("endpoint should connect");
     let endpoint_task = tokio::spawn(endpoint.run());
 
     let response = wait_for_tls_response(visitor_addr, &backend_cert, "app.example.test")
         .await
-        .expect("public TLS request should succeed");
+        .expect("Visitor TLS request should succeed");
     assert_eq!(response, *b"pong");
 
     endpoint_task.abort();
@@ -1268,16 +1284,16 @@ async fn drops_public_tls_after_the_endpoint_gracefully_shuts_down() {
 
     shutdown_tx
         .send(())
-        .expect("client shutdown signal should be delivered");
+        .expect("endpoint shutdown signal should be delivered");
     timeout(Duration::from_secs(1), endpoint_task)
         .await
-        .expect("client should finish graceful shutdown")
-        .expect("client task should join cleanly")
-        .expect("client shutdown path should return success");
+        .expect("endpoint should finish graceful shutdown")
+        .expect("endpoint task should join cleanly")
+        .expect("endpoint shutdown path should return success");
 
     wait_for_tls_failure(visitor_addr, &backend_cert, "app.example.test")
         .await
-        .expect("public TLS should fail once the client exits gracefully");
+        .expect("Visitor TLS should fail once the endpoint exits gracefully");
 
     backend.1.abort();
     relay_task.abort();
@@ -1296,7 +1312,7 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
     .await;
     let (tunnel_cert, tunnel_key) = make_self_signed_cert("tunnel.example.test");
     let shared_endpoint =
-        generate_endpoint_identity().expect("shared client identity should generate");
+        generate_endpoint_identity().expect("shared endpoint identity should generate");
 
     let authorization = RelayAuthorization::from_static_tunnels(
         &relay_hostname("tunnel.example.test"),
@@ -1319,10 +1335,10 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
         admission: RelayAdmission::Static,
     })
     .await
-    .expect("server should bind");
+    .expect("relay should bind");
     let visitor_addr = relay
         .visitor_addr()
-        .expect("public listener should have an address");
+        .expect("Visitor listener should have an address");
     let tunnel_addr = relay
         .tunnel_addr()
         .expect("tunnel listener should have an address");
@@ -1348,27 +1364,27 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
     };
     let endpoint = Endpoint::connect(endpoint_config.clone())
         .await
-        .expect("client should connect");
+        .expect("endpoint should connect");
     let endpoint_task = tokio::spawn(endpoint.run());
 
     let response = wait_for_tls_response(visitor_addr, &backend_cert, "app.example.test")
         .await
-        .expect("public TLS request should succeed");
+        .expect("Visitor TLS request should succeed");
     assert_eq!(response, *b"pong");
 
     shutdown_tx
         .send(())
-        .expect("server shutdown signal should be delivered");
+        .expect("relay shutdown signal should be delivered");
     timeout(Duration::from_secs(1), relay_task)
         .await
-        .expect("server should finish graceful shutdown")
-        .expect("server task should join cleanly")
-        .expect("server shutdown path should return success");
+        .expect("relay should finish graceful shutdown")
+        .expect("relay task should join cleanly")
+        .expect("relay shutdown path should return success");
 
     let endpoint_error = timeout(Duration::from_secs(1), endpoint_task)
         .await
-        .expect("client should observe the remote graceful close")
-        .expect("client task should join cleanly")
+        .expect("endpoint should observe the remote graceful close")
+        .expect("endpoint task should join cleanly")
         .expect_err("remote graceful close should still surface as a disconnect");
     assert!(matches!(
         endpoint_error,
@@ -1377,7 +1393,7 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
 
     wait_for_tcp_connect_failure(visitor_addr)
         .await
-        .expect("server should stop accepting new public TCP connections");
+        .expect("relay should stop accepting new Visitor TCP connections");
     let reconnect_result = timeout(
         Duration::from_millis(250),
         Endpoint::connect(endpoint_config),
@@ -1385,7 +1401,7 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
     .await;
     assert!(
         !matches!(reconnect_result, Ok(Ok(_))),
-        "server shutdown should not admit a new tunnel connection"
+        "relay shutdown should not admit a new tunnel connection"
     );
 
     backend.1.abort();
@@ -1484,9 +1500,9 @@ async fn graceful_relay_shutdown_keeps_already_landed_streams_until_they_finish(
 
     timeout(Duration::from_secs(2), relay_task)
         .await
-        .expect("server should complete graceful shutdown")
-        .expect("server task should join cleanly")
-        .expect("server shutdown should succeed");
+        .expect("relay should complete graceful shutdown")
+        .expect("relay task should join cleanly")
+        .expect("relay shutdown should succeed");
 
     endpoint_task.abort();
     let _ = endpoint_task.await;
@@ -1676,14 +1692,17 @@ async fn forwards_tls_terminate_end_to_end() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -1692,7 +1711,7 @@ async fn forwards_tls_terminate_end_to_end() {
     let service_cert_dir = tempdir.path().join("service-cert");
     let public_ca_cert = write_service_cert(&service_cert_dir, "app.example.test");
 
-    // Plain TCP backend — receives decrypted traffic after Client terminates TLS
+    // Plain TCP backend — receives decrypted traffic after Endpoint terminates TLS
     let backend_listener = TcpListener::bind(localhost(0)).await.unwrap();
     let backend_address = backend_listener.local_addr().unwrap();
     let backend_task = tokio::spawn(async move {
@@ -1705,12 +1724,12 @@ async fn forwards_tls_terminate_end_to_end() {
     });
 
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -1721,11 +1740,11 @@ authorized-identities = ["{}"]
     )
     .unwrap();
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 hostnames = ["app.example.test"]
@@ -1738,7 +1757,7 @@ key-file = "service-cert/service.key"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
@@ -1746,7 +1765,7 @@ key-file = "service-cert/service.key"
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -1769,14 +1788,17 @@ key-file = "service-cert/service.key"
 async fn trusted_proxy_v2_ingress_reaches_opted_in_terminate_backend() {
     let tempdir = tempdir().unwrap();
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -1803,12 +1825,12 @@ async fn trusted_proxy_v2_ingress_reaches_opted_in_terminate_backend() {
     });
 
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["127.0.0.0/8"]
 
@@ -1821,11 +1843,11 @@ authorized-identities = ["{}"]
     )
     .unwrap();
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 hostnames = ["app.example.test"]
@@ -1839,14 +1861,14 @@ proxy-protocol = "v2"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
     let visitor_addr = relay.visitor_addr().unwrap();
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
@@ -1879,15 +1901,18 @@ async fn forwards_mixed_tls_terminate_and_passthrough_end_to_end() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -1915,12 +1940,12 @@ async fn forwards_mixed_tls_terminate_and_passthrough_end_to_end() {
 
     // Relay: one tunnel covers both hostnames under one endpoint identity
     std::fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test", "api.example.test"]
@@ -1933,12 +1958,12 @@ authorized-identities = ["{}"]
 
     // Endpoint: two services — one terminate, one passthrough
     std::fs::write(
-        tempdir.path().join("client.toml"),
+        tempdir.path().join("endpoint.toml"),
         format!(
             r#"
 relays = ["tunnel.example.test"]
-ca-file = "server-cert/relay.crt"
-identity-key = "client-identity/client.key"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
 
 [[serve]]
 hostnames = ["app.example.test"]
@@ -1958,7 +1983,7 @@ tls-mode = "passthrough"
     )
     .unwrap();
 
-    let relay_settings = load_relay_config(&tempdir.path().join("server.toml")).unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
     let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
         .await
         .unwrap();
@@ -1966,20 +1991,20 @@ tls-mode = "passthrough"
     let tunnel_addr = relay.tunnel_addr().unwrap();
     let relay_task = tokio::spawn(relay.run());
 
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("client.toml")).unwrap();
+    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
         .unwrap();
     let endpoint_task = tokio::spawn(endpoint.run());
 
-    // Visitor 1: terminating service — Client decrypts, backend gets plaintext
+    // Visitor 1: terminating service — Endpoint decrypts, backend gets plaintext
     let term_response = wait_for_tls_response(visitor_addr, &terminate_ca_cert, "app.example.test")
         .await
         .unwrap();
     assert_eq!(term_response, *b"pong");
     term_backend_task.await.unwrap();
 
-    // Visitor 2: passthrough service — Client proxies raw TLS, backend decrypts
+    // Visitor 2: passthrough service — Endpoint proxies raw TLS, backend decrypts
     let pass_response = wait_for_tls_response(visitor_addr, &pass_cert, "api.example.test")
         .await
         .unwrap();
@@ -1996,27 +2021,30 @@ fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// The Server routes `acme-tls/1` challenges for public hostnames to the Client unchanged —
-/// the Server only intercepts `acme-tls/1` for its own `server.hostname`.
-/// This test uses a Client in ACME termination mode and verifies that:
-/// 1. The challenge connection is forwarded through the tunnel to the Client.
-/// 2. The Client attempts the TLS handshake (it fails closed with no cert acquired yet).
-/// The TCP connection reaching the TLS layer — rather than being dropped at the server —
-/// is the observable proof that the Server forwarded rather than terminated it.
+/// The Relay routes `acme-tls/1` challenges for public hostnames to the Endpoint unchanged —
+/// the Relay only intercepts `acme-tls/1` for its own `hostname`.
+/// This test uses an Endpoint in ACME termination mode and verifies that:
+/// 1. The challenge connection is forwarded through the tunnel to the Endpoint.
+/// 2. The Endpoint attempts the TLS handshake (it fails closed with no cert acquired yet).
+/// The TCP connection reaching the TLS layer — rather than being dropped at the relay —
+/// is the observable proof that the Relay forwarded rather than terminated it.
 #[tokio::test]
 async fn relay_forwards_acme_tls_alpn_challenges_for_public_hostnames_to_endpoint() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -2025,14 +2053,14 @@ async fn relay_forwards_acme_tls_alpn_challenges_for_public_hostnames_to_endpoin
     std::fs::create_dir(&acme_state_dir).unwrap();
 
     let relay_settings = load_relay_config(&{
-        let path = tempdir.path().join("server.toml");
+        let path = tempdir.path().join("relay.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -2063,8 +2091,8 @@ authorized-identities = ["{}"]
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-cert/relay.crt")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:80".to_owned(),
@@ -2087,9 +2115,9 @@ authorized-identities = ["{}"]
 
     sleep(Duration::from_millis(50)).await;
 
-    // Connect with acme-tls/1 ALPN for the public hostname (not the server hostname).
-    // The Server must forward it to the Client through the tunnel; it must NOT terminate it.
-    // Since the Client has no cert acquired yet, the TLS handshake will fail — but the
+    // Connect with acme-tls/1 ALPN for the public hostname (not the relay hostname).
+    // The Relay must forward it to the Endpoint through the tunnel; it must NOT terminate it.
+    // Since the Endpoint has no cert acquired yet, the TLS handshake will fail — but the
     // failure is a TLS-layer failure, not a connection refusal, proving routing occurred.
     let mut challenge_endpoint_config = rustls::ClientConfig::builder()
         .with_root_certificates({
@@ -2104,8 +2132,8 @@ authorized-identities = ["{}"]
     // TCP must connect (public port is open).
     let tcp_stream = TcpStream::connect(visitor_addr).await.unwrap();
 
-    // TLS handshake fails (no cert ready), but the attempt reaches the Client.
-    // A dropped connection at the Server side would also fail here, so we additionally
+    // TLS handshake fails (no cert ready), but the attempt reaches the Endpoint.
+    // A dropped connection at the Relay side would also fail here, so we additionally
     // verify: a connection attempt that never enters the TLS layer gives a different
     // kind of failure than one that does reach TLS negotiation. The connector will return
     // an io::Error; we only assert that the TCP connect succeeds and the connection is
@@ -2129,7 +2157,7 @@ authorized-identities = ["{}"]
     let _ = endpoint_task.await;
 }
 
-/// An ACME-mode terminating Client fails closed for all managed hostnames until
+/// An ACME-mode terminating Endpoint fails closed for all managed hostnames until
 /// Let's Encrypt issues a certificate.  A Visitor connecting before any cert is
 /// acquired must receive a TLS error, not be silently dropped or accepted.
 #[tokio::test]
@@ -2137,15 +2165,18 @@ async fn acme_terminating_endpoint_serves_https_with_cached_certificate() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -2180,14 +2211,14 @@ async fn acme_terminating_endpoint_serves_https_with_cached_certificate() {
     });
 
     let relay_settings = load_relay_config(&{
-        let path = tempdir.path().join("server.toml");
+        let path = tempdir.path().join("relay.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -2218,8 +2249,8 @@ authorized-identities = ["{}"]
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-cert/relay.crt")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: backend_address.to_string(),
@@ -2268,22 +2299,25 @@ authorized-identities = ["{}"]
     let _ = endpoint_task.await;
 }
 
-/// #193: one Client-instance ACME manager set serves multi-address dials and reconnect
+/// #193: one Endpoint-instance ACME manager set serves multi-address dials and reconnect
 /// redials while real terminating Visitor traffic still succeeds.
 #[tokio::test]
 async fn shared_endpoint_instance_acme_serves_multi_address_and_reconnect_traffic() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -2320,14 +2354,14 @@ async fn shared_endpoint_instance_acme_serves_multi_address_and_reconnect_traffi
     });
 
     let relay_settings = load_relay_config(&{
-        let path = tempdir.path().join("server.toml");
+        let path = tempdir.path().join("relay.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -2361,8 +2395,8 @@ authorized-identities = ["{}"]
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-cert/relay.crt")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: backend_address.to_string(),
@@ -2427,7 +2461,7 @@ authorized-identities = ["{}"]
     );
     assert_eq!(instance.acme_manager_count(), 1);
 
-    // Reconnect-style redial reuses the same Client-instance ACME managers.
+    // Reconnect-style redial reuses the same Endpoint-instance ACME managers.
     first_task.abort();
     let _ = first_task.await;
     assert_eq!(instance.acme_manager_count(), 1);
@@ -2486,15 +2520,18 @@ async fn acme_terminating_endpoint_fails_closed_before_cert_is_acquired() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -2503,14 +2540,14 @@ async fn acme_terminating_endpoint_fails_closed_before_cert_is_acquired() {
     std::fs::create_dir(&acme_state_dir).unwrap();
 
     let relay_settings = load_relay_config(&{
-        let path = tempdir.path().join("server.toml");
+        let path = tempdir.path().join("relay.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -2541,8 +2578,8 @@ authorized-identities = ["{}"]
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-cert/relay.crt")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: "localhost:80".to_owned(),
@@ -2575,7 +2612,7 @@ authorized-identities = ["{}"]
 
     assert!(
         matches!(tls_result, Ok(Err(_))),
-        "ACME terminating client must fail closed when no cert is ready yet"
+        "ACME Terminate-mode Endpoint must fail closed when no cert is ready yet"
     );
 
     relay_task.abort();
@@ -2589,15 +2626,18 @@ async fn acme_tls_alpn_challenge_for_public_hostname_does_not_reach_backend() {
     let tempdir = tempdir().unwrap();
 
     write_relay_cert(
-        tempdir.path().join("server-cert").as_path(),
+        tempdir.path().join("relay-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
 
     let endpoint_identity = generate_endpoint_identity().unwrap();
-    std::fs::create_dir(tempdir.path().join("client-identity")).unwrap();
+    std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
     std::fs::write(
-        tempdir.path().join("client-identity").join("client.key"),
+        tempdir
+            .path()
+            .join("endpoint-identity")
+            .join("endpoint.key"),
         &endpoint_identity.private_key_pem,
     )
     .unwrap();
@@ -2630,14 +2670,14 @@ async fn acme_tls_alpn_challenge_for_public_hostname_does_not_reach_backend() {
     });
 
     let relay_settings = load_relay_config(&{
-        let path = tempdir.path().join("server.toml");
+        let path = tempdir.path().join("relay.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
 hostname = "tunnel.example.test"
-cert-file = "server-cert/relay.crt"
-key-file = "server-cert/relay.key"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -2668,8 +2708,8 @@ authorized-identities = ["{}"]
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("server-cert/relay.crt")),
-        identity_key: tempdir.path().join("client-identity/client.key"),
+        relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
+        identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test")]),
             backend_address: backend_address.to_string(),
@@ -3241,13 +3281,13 @@ async fn relay_shutdown_seals_placement_while_a_placed_visitor_finishes() {
         ));
     })
     .await
-    .expect("Server shutdown and Visitor completion are bounded");
+    .expect("Relay shutdown and Visitor completion are bounded");
 }
 
 type EndpointRun =
     tokio::task::JoinHandle<Result<Option<runewarp::WithdrawalOutcome>, quinn::ConnectionError>>;
 
-/// A running Server and Client with one Visitor that has received the backend's first chunk.
+/// A running Relay and Endpoint with one Visitor that has received the backend's first chunk.
 struct InFlightVisitor {
     visitor_addr: SocketAddr,
     backend_cert: CertificateDer<'static>,
@@ -3357,9 +3397,9 @@ impl InFlightVisitor {
 async fn endpoint_outcome(task: &mut EndpointRun) -> Option<runewarp::WithdrawalOutcome> {
     timeout(Duration::from_secs(2), task)
         .await
-        .expect("Client run finishes")
-        .expect("Client task joins")
-        .expect("Client run ends by shutdown")
+        .expect("Endpoint run finishes")
+        .expect("Endpoint task joins")
+        .expect("Endpoint run ends by shutdown")
 }
 
 #[tokio::test]
@@ -3457,7 +3497,7 @@ async fn zero_endpoint_graceful_duration_closes_without_withdrawal() {
     visitor.stop().await;
 }
 
-/// A Managed Server runtime behind a shared Server address, applying its input directly.
+/// A Managed Relay runtime behind a shared Relay address, applying its input directly.
 struct ReplaceableRelay {
     visitor_addr: SocketAddr,
     tunnel_addr: SocketAddr,
@@ -3503,12 +3543,12 @@ impl ReplaceableRelay {
         }
     }
 
-    /// The runtime generation this Server reports in its state documents.
+    /// The runtime generation this Relay reports in its state documents.
     fn generation(&self) -> String {
         self.adapter.relay_generation().to_string()
     }
 
-    /// Apply a Server input exactly as Control would publish it.
+    /// Apply a Relay input exactly as Control would publish it.
     async fn apply(&self, identity: &GeneratedEndpointIdentity, replacement: Option<String>) {
         use runewarp::RoleAdapter;
         let mut input = serde_json::json!({
@@ -3525,7 +3565,7 @@ impl ReplaceableRelay {
             input,
             &runewarp::ManagedSessionLimits::default(),
         )
-        .expect("valid Server input");
+        .expect("valid Relay input");
         let mut adapter = self.adapter.clone();
         adapter.apply(input).await.expect("input applies");
     }
@@ -3539,9 +3579,9 @@ impl ReplaceableRelay {
 /// How the old runtime leaves after the candidate joined.
 #[derive(Clone, Copy, Debug)]
 enum OldRuntimeLeaves {
-    /// Graceful Server shutdown: GOAWAY, then drain.
+    /// Graceful Relay shutdown: GOAWAY, then drain.
     Drain,
-    /// Fast Server shutdown closes the old connection at once.
+    /// Fast Relay shutdown closes the old connection at once.
     Abruptly,
 }
 
@@ -3576,7 +3616,7 @@ async fn replacement_scenario(leaves: OldRuntimeLeaves) {
         let new = ReplaceableRelay::start(&tunnel_cert, &tunnel_key).await;
         old.apply(&identity, None).await;
         new.apply(&identity, None).await;
-        // One Server address in front of both runtimes. Flows keep their first runtime.
+        // One Relay address in front of both runtimes. Flows keep their first runtime.
         let resolved_localhost = tokio::net::lookup_host("localhost:0")
             .await
             .unwrap()
@@ -3586,14 +3626,14 @@ async fn replacement_scenario(leaves: OldRuntimeLeaves) {
 
         let directory = tempdir.path();
         std::fs::write(directory.join("ca.pem"), &tunnel_pem).unwrap();
-        std::fs::write(directory.join("client.key"), &identity.private_key_pem).unwrap();
+        std::fs::write(directory.join("endpoint.key"), &identity.private_key_pem).unwrap();
         std::fs::write(
-            directory.join("client.toml"),
+            directory.join("endpoint.toml"),
             format!(
                 r#"
 relays = ["localhost:{port}"]
 ca-file = "ca.pem"
-identity-key = "client.key"
+identity-key = "endpoint.key"
 graceful-shutdown-duration = "10s"
 [[serve]]
 hostnames = ["app.example.test"]
@@ -3606,7 +3646,7 @@ backend = "{api_addr}"
             ),
         )
         .unwrap();
-        let settings = Arc::new(load_endpoint_config(&directory.join("client.toml")).unwrap());
+        let settings = Arc::new(load_endpoint_config(&directory.join("endpoint.toml")).unwrap());
         let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
         let endpoint_bind_addr = SocketAddr::new(resolved_localhost.ip(), 0);
         let factory: runewarp::AddressWorkerFactory = {
@@ -3725,7 +3765,7 @@ backend = "{api_addr}"
         endpoint_shutdown.begin(ShutdownMode::Graceful);
         timeout(Duration::from_secs(5), endpoint)
             .await
-            .expect("Client drains")
+            .expect("Endpoint drains")
             .unwrap()
             .unwrap();
         old.stop().await;

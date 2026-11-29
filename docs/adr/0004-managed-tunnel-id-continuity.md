@@ -2,15 +2,15 @@
 
 ## Status
 
-Accepted
+Accepted (terminology updated per [ADR 0010](0010-rename-server-and-client-to-relay-and-endpoint.md))
 
 ## Context
 
-Managed Server snapshots can reorder or replace Tunnels while live Tunnel pools continue serving traffic. Ordinal position is not a durable continuity key.
+Managed Relay snapshots can reorder or replace Tunnels while live Tunnel pools continue serving traffic. Ordinal position is not a durable continuity key.
 
 ## Decision
 
-Managed Server Tunnels require a Control-owned opaque **Tunnel ID** (`tunnels[].id`) that Core uses as the live-pool continuity key across snapshot applies. Admission and revocation remain grounded in Client identity and Public hostname facts. Static mode has no Tunnel ID.
+Managed Relay Tunnels require a Control-owned opaque **Tunnel ID** (`tunnels[].id`) that Core uses as the live-pool continuity key across snapshot applies. Admission and revocation remain grounded in Endpoint identity and Public hostname facts. Static mode has no Tunnel ID.
 
 ## Consequences
 

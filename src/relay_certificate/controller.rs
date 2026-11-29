@@ -204,12 +204,9 @@ impl RelayCertificateController {
             .is_none_or(|current| current.fingerprint() != snapshot.fingerprint())
         {
             tracing::info!(
-                target: "runewarp::server_certificate::controller",
-                {
-                    "server_hostname" = %self.inner.options.validation.hostname,
-                    fingerprint = snapshot.fingerprint(),
-                    expires_at = ?snapshot.expires_at(),
-                },
+                "server_hostname" = %self.inner.options.validation.hostname,
+                fingerprint = snapshot.fingerprint(),
+                expires_at = ?snapshot.expires_at(),
                 "Server serving certificate validated"
             );
             self.record(crate::metrics::AcmeMetricEvent::CertificateInstalled);
@@ -408,8 +405,7 @@ impl RelayCertificateController {
                 .owner = true;
             self.record(crate::metrics::AcmeMetricEvent::OwnershipAcquired);
             tracing::info!(
-                target: "runewarp::server_certificate::controller",
-                { "server_hostname" = %self.inner.options.validation.hostname },
+                "server_hostname" = %self.inner.options.validation.hostname,
                 "Server certificate ownership acquired"
             );
         }
@@ -592,8 +588,8 @@ impl RelayCertificateController {
         state.driving = false;
         state.failure = Some(reason);
         tracing::warn!(
-            target: "runewarp::server_certificate::controller",
-            { "server_hostname" = %self.inner.options.validation.hostname, reason },
+            "server_hostname" = %self.inner.options.validation.hostname,
+            reason,
             "Server certificate maintenance started"
         );
         drop(state);

@@ -847,32 +847,61 @@ mod tests {
             max_relay_addresses: 1,
             ..default_limits()
         };
+        let error = parse_endpoint_input(
+            json!({
+                "server_addresses": ["a.example.test", "b.example.test"]
+            }),
+            &limits,
+        )
+        .unwrap_err();
         assert_eq!(
-            parse_endpoint_input(
-                json!({
-                    "server_addresses": ["a.example.test", "b.example.test"]
-                }),
-                &limits,
-            )
-            .unwrap_err(),
+            error,
             InputError::LimitExceeded {
                 limit: ManagedSessionLimitKind::RelayAddresses,
                 value: 2,
                 max: 1,
             }
         );
+        assert_eq!(
+            error.to_string(),
+            "input relay-addresses limit exceeded: value=2 max=1"
+        );
     }
 
     #[test]
     fn limit_exceeded_display_includes_kind_and_counts() {
-        let error = InputError::LimitExceeded {
-            limit: ManagedSessionLimitKind::Tunnels,
-            value: 3,
-            max: 1,
-        };
-        assert_eq!(
-            error.to_string(),
-            "input tunnels limit exceeded: value=3 max=1"
-        );
+        for (limit, expected) in [
+            (
+                ManagedSessionLimitKind::Tunnels,
+                "input tunnels limit exceeded: value=3 max=1",
+            ),
+            (
+                ManagedSessionLimitKind::PublicHostnamesTotal,
+                "input hostnames-total limit exceeded: value=3 max=1",
+            ),
+            (
+                ManagedSessionLimitKind::PublicHostnamesPerTunnel,
+                "input hostnames-per-tunnel limit exceeded: value=3 max=1",
+            ),
+            (
+                ManagedSessionLimitKind::EndpointIdentitiesTotal,
+                "input authorized-identities-total limit exceeded: value=3 max=1",
+            ),
+            (
+                ManagedSessionLimitKind::EndpointIdentitiesPerTunnel,
+                "input authorized-identities-per-tunnel limit exceeded: value=3 max=1",
+            ),
+            (
+                ManagedSessionLimitKind::RelayAddresses,
+                "input relay-addresses limit exceeded: value=3 max=1",
+            ),
+        ] {
+            let error = InputError::LimitExceeded {
+                limit,
+                value: 3,
+                max: 1,
+            };
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

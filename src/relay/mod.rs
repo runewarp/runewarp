@@ -213,7 +213,7 @@ impl ReadinessProbe {
                         runtime_log::emit(
                             runtime_log::EventLevel::Error,
                             &format!(
-                                "failed to listen on server readiness address {bind_address}: {error}"
+                                "failed to listen on relay readiness address {bind_address}: {error}"
                             ),
                         );
                         accept_gate.mark_not_ready();
@@ -243,7 +243,7 @@ impl ReadinessProbe {
     }
 }
 
-/// Mirror the readiness gate into `runewarp_server_ready` until the Server stops accepting.
+/// Mirror the readiness gate into `runewarp_relay_ready` until the Relay stops accepting.
 async fn track_readiness(gate: ReadinessGate, metrics: RelayMetrics) {
     gate.watch(|ready| metrics.set_ready(ready)).await;
 }
@@ -466,13 +466,9 @@ impl Relay {
         // each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for bind_addr in config.metrics_bind_addrs {
-            if let Some(listener) = MetricsListener::bind(
-                "server",
-                "metrics-listeners",
-                bind_addr,
-                metrics.collector(),
-            )
-            .await
+            if let Some(listener) =
+                MetricsListener::bind("relay", "metrics-listeners", bind_addr, metrics.collector())
+                    .await
             {
                 metrics_listeners.push(listener);
             }
@@ -915,13 +911,13 @@ fn handshake_span() -> TracedStage {
         parent: None,
         "tunnel_connection.handshake",
         runewarp.outcome = tracing::field::Empty,
-        "runewarp.server_generation" = tracing::field::Empty,
+        "runewarp.relay_generation" = tracing::field::Empty,
     );
     if !span.is_disabled()
         && let Some(context) = crate::relay_connection_log::current()
     {
         span.record(
-            "runewarp.server_generation",
+            "runewarp.relay_generation",
             tracing::field::display(context.generation),
         );
     }

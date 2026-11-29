@@ -325,14 +325,14 @@ mod tests {
         assert!(
             output.contains(
                 format!(
-                    "WARN server tunnel connection unauthorized: client-identity={endpoint_identity}"
+                    "WARN relay tunnel connection unauthorized: endpoint-identity={endpoint_identity}"
                 )
                 .as_str()
             )
         );
         assert_eq!(
             output
-                .matches("WARN server tunnel connection unauthorized")
+                .matches("WARN relay tunnel connection unauthorized")
                 .count(),
             1
         );

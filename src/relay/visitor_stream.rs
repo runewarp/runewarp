@@ -178,7 +178,7 @@ impl VisitorIntake {
         let direct_addresses = match VisitorTcpAddresses::from_socket(&visitor_stream) {
             Ok(addresses) => addresses,
             Err(error) => {
-                runtime_log::warning("server", &format!("rejected Visitor stream: {error}"));
+                runtime_log::warning("relay", &format!("rejected Visitor stream: {error}"));
                 admitted.visitor.reject(VisitorRejectReason::ParseFailed);
                 admitted.trace.finish("rejected");
                 return None;
@@ -288,7 +288,7 @@ impl VisitorIntake {
             Ok(parsed) => parsed,
             Err(rejection) => {
                 if let Some(error) = rejection.error {
-                    runtime_log::warning("server", &format!("rejected Visitor stream: {error}"));
+                    runtime_log::warning("relay", &format!("rejected Visitor stream: {error}"));
                 }
                 visitor.reject(rejection.reason);
                 trace.finish("rejected");
@@ -767,13 +767,13 @@ fn visitor_span() -> TracedStage {
         parent: None,
         "visitor",
         runewarp.outcome = tracing::field::Empty,
-        "runewarp.server_generation" = tracing::field::Empty,
+        "runewarp.relay_generation" = tracing::field::Empty,
     );
     if !span.is_disabled()
         && let Some(context) = crate::relay_connection_log::current()
     {
         span.record(
-            "runewarp.server_generation",
+            "runewarp.relay_generation",
             tracing::field::display(context.generation),
         );
     }
@@ -1090,7 +1090,7 @@ mod tests {
             assert_eq!(child.span_context.trace_id(), root.span_context.trace_id());
         }
         // The placement line runs inside the span, so it carries the Visitor's IDs.
-        let forwarded = logs.containing("server route forwarded");
+        let forwarded = logs.containing("relay route forwarded");
         assert_eq!(forwarded.len(), 1, "{:?}", logs.lines());
         assert_eq!(
             crate::runtime_log::test_support::ids(&forwarded[0]),
@@ -1224,7 +1224,7 @@ mod tests {
         let root = wait_for_span(&captured, "visitor").await?;
         let stream_open = captured.span("stream_open").expect("stage span");
         let failed = logs.containing("Visitor stream open failed");
-        let route = logs.containing("server route unavailable");
+        let route = logs.containing("relay route unavailable");
         assert_eq!(failed.len(), 1, "{:?}", logs.lines());
         assert_eq!(route.len(), 1, "{:?}", logs.lines());
         // The stage line carries the nearest span, the stage; the route line its Visitor.
@@ -1295,7 +1295,7 @@ mod tests {
         .map_err(|_| timeout_error("both visitor spans should be exported"))?;
         visitors.sort_by_key(|span| span.start_time);
         let first_line = logs.containing("rejected Visitor stream");
-        let second_line = logs.containing("server route rejected");
+        let second_line = logs.containing("relay route rejected");
         assert_eq!(first_line.len(), 1, "{:?}", logs.lines());
         assert_eq!(second_line.len(), 1, "{:?}", logs.lines());
         assert_eq!(ids(&first_line[0]), Some(span_ids(&visitors[0])));
@@ -1464,7 +1464,7 @@ mod tests {
 
         eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_rejected_total{reason="admission_visitor_source"}"#,
+            r#"runewarp_relay_visitors_rejected_total{reason="admission_visitor_source"}"#,
             1.0,
         )
         .await?;
@@ -1927,11 +1927,11 @@ mod tests {
         // A challenge is neither placed nor rejected.
         let text = metrics.render();
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_accepted_total"),
+            sample(&text, "runewarp_relay_visitors_accepted_total"),
             Some(1.0)
         );
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_placed_total"),
+            sample(&text, "runewarp_relay_visitors_placed_total"),
             Some(0.0)
         );
         assert_eq!(
@@ -1943,7 +1943,7 @@ mod tests {
         );
         for reason in VisitorRejectReason::ALL {
             let series = format!(
-                r#"runewarp_server_visitors_rejected_total{{reason="{}"}}"#,
+                r#"runewarp_relay_visitors_rejected_total{{reason="{}"}}"#,
                 reason.as_str()
             );
             assert_eq!(sample(&text, &series), Some(0.0), "{series}");
@@ -1955,7 +1955,7 @@ mod tests {
     async fn relay_acme_challenge_logs_as_acme_handling_not_routing() -> io::Result<()> {
         let output = capture_logs_with_wait(
             LogLevel::Debug,
-            "DEBUG server acme challenge handled: server-hostname=tunnel.example.test",
+            "DEBUG relay acme challenge handled: relay-hostname=tunnel.example.test",
             async {
                 let router = TunnelRouter::single(vec![public_hostname("app.example.test")])?;
                 let (certificate, visitor_tls_config) =
@@ -1998,11 +1998,10 @@ mod tests {
         .await?;
 
         assert!(
-            output.contains(
-                "DEBUG server acme challenge handled: server-hostname=tunnel.example.test"
-            )
+            output
+                .contains("DEBUG relay acme challenge handled: relay-hostname=tunnel.example.test")
         );
-        assert!(!output.contains("server route acme-challenge"));
+        assert!(!output.contains("relay route acme-challenge"));
         assert!(!output.contains("public-hostname=tunnel.example.test"));
         Ok(())
     }
@@ -2636,7 +2635,7 @@ mod tests {
             for _ in 0..100_000 {
                 if sample(
                     &metrics.render(),
-                    r#"runewarp_server_visitors_rejected_total{reason="unauthorized_hostname"}"#,
+                    r#"runewarp_relay_visitors_rejected_total{reason="unauthorized_hostname"}"#,
                 ) == Some(1.0)
                 {
                     break;
@@ -2700,7 +2699,7 @@ mod tests {
         let text = metrics.render();
         for direction in ["from_visitor", "to_visitor"] {
             let series =
-                format!(r#"runewarp_server_visitor_bytes_total{{direction="{direction}"}}"#);
+                format!(r#"runewarp_relay_visitor_bytes_total{{direction="{direction}"}}"#);
             assert_eq!(sample(&text, &series), Some(0.0), "{series}\n{text}");
         }
     }
@@ -2823,10 +2822,10 @@ mod tests {
         assert_eq!(forwarded.len(), client_hello.len() + b"request".len());
         let text = metrics.render();
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_placed_total"),
+            sample(&text, "runewarp_relay_visitors_placed_total"),
             Some(1.0)
         );
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(1.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(1.0));
 
         tunnel_send
             .write_all(b"response-bytes")
@@ -2844,7 +2843,7 @@ mod tests {
 
         let text = eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_closed_total{outcome="ok"}"#,
+            r#"runewarp_relay_visitors_closed_total{outcome="ok"}"#,
             1.0,
         )
         .await?;
@@ -2852,26 +2851,26 @@ mod tests {
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_bytes_total{direction="from_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="from_visitor"}"#
             ),
             Some((client_hello.len() + b"request".len()) as f64)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_bytes_total{direction="to_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="to_visitor"}"#
             ),
             Some(b"response-bytes".len() as f64)
         );
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(0.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(0.0));
         assert_eq!(
-            sample(&text, "runewarp_server_visitor_duration_seconds_count"),
+            sample(&text, "runewarp_relay_visitor_duration_seconds_count"),
             Some(1.0)
         );
         assert_eq!(
             sample(
                 &text,
-                "runewarp_server_visitor_stream_open_duration_seconds_count"
+                "runewarp_relay_visitor_stream_open_duration_seconds_count"
             ),
             Some(1.0)
         );
@@ -2897,7 +2896,7 @@ mod tests {
         crate::proxy_protocol::read_proxy_v2(&mut tunnel_recv)
             .await
             .map_err(io::Error::other)?;
-        eventually_metric(&metrics, "runewarp_server_visitors_active", 1.0).await?;
+        eventually_metric(&metrics, "runewarp_relay_visitors_active", 1.0).await?;
         // Dropping both halves without FIN resets the stream in both directions.
         drop(tunnel_send);
         drop(tunnel_recv);
@@ -2909,15 +2908,15 @@ mod tests {
 
         let text = eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_closed_total{outcome="error"}"#,
+            r#"runewarp_relay_visitors_closed_total{outcome="error"}"#,
             1.0,
         )
         .await?;
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(0.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(0.0));
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_closed_total{outcome="ok"}"#
+                r#"runewarp_relay_visitors_closed_total{outcome="ok"}"#
             ),
             Some(0.0)
         );
@@ -2943,7 +2942,7 @@ mod tests {
         crate::proxy_protocol::read_proxy_v2(&mut recv)
             .await
             .map_err(io::Error::other)?;
-        eventually_metric(&metrics, "runewarp_server_visitors_active", 1.0).await?;
+        eventually_metric(&metrics, "runewarp_relay_visitors_active", 1.0).await?;
         router.close_all(b"graceful shutdown").await;
         // The closed Tunnel fails the response direction; finishing the request lets the
         // proxy return that error instead of waiting on the Visitor.
@@ -2954,14 +2953,14 @@ mod tests {
             .map_err(|error| join_error("intake task failed", error))??;
         let text = eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_closed_total{outcome="cancelled"}"#,
+            r#"runewarp_relay_visitors_closed_total{outcome="cancelled"}"#,
             1.0,
         )
         .await?;
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitors_closed_total{outcome="error"}"#
+                r#"runewarp_relay_visitors_closed_total{outcome="error"}"#
             ),
             Some(0.0)
         );
@@ -3003,14 +3002,14 @@ mod tests {
             .map_err(|error| join_error("intake task failed", error))??;
         let text = eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_closed_total{outcome="ok"}"#,
+            r#"runewarp_relay_visitors_closed_total{outcome="ok"}"#,
             1.0,
         )
         .await?;
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_bytes_total{direction="from_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="from_visitor"}"#
             ),
             Some(client_hello.len() as f64)
         );
@@ -3088,25 +3087,25 @@ mod tests {
 
         let text = eventually_metric(
             &metrics,
-            r#"runewarp_server_visitors_closed_total{outcome="cancelled"}"#,
+            r#"runewarp_relay_visitors_closed_total{outcome="cancelled"}"#,
             1.0,
         )
         .await?;
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_bytes_total{direction="from_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="from_visitor"}"#
             ),
             Some(client_hello.len() as f64)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_server_visitor_bytes_total{direction="to_visitor"}"#
+                r#"runewarp_relay_visitor_bytes_total{direction="to_visitor"}"#
             ),
             Some(7.0)
         );
-        assert_eq!(sample(&text, "runewarp_server_visitors_active"), Some(0.0));
+        assert_eq!(sample(&text, "runewarp_relay_visitors_active"), Some(0.0));
         Ok(())
     }
 
@@ -3296,25 +3295,25 @@ mod tests {
         expected: VisitorRejectReason,
     ) -> io::Result<()> {
         let series = format!(
-            r#"runewarp_server_visitors_rejected_total{{reason="{}"}}"#,
+            r#"runewarp_relay_visitors_rejected_total{{reason="{}"}}"#,
             expected.as_str()
         );
         let text = eventually_metric(metrics, &series, 1.0).await?;
         for reason in VisitorRejectReason::ALL {
             if *reason != expected {
                 let other = format!(
-                    r#"runewarp_server_visitors_rejected_total{{reason="{}"}}"#,
+                    r#"runewarp_relay_visitors_rejected_total{{reason="{}"}}"#,
                     reason.as_str()
                 );
                 assert_eq!(sample(&text, &other), Some(0.0), "{other}\n{text}");
             }
         }
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_accepted_total"),
+            sample(&text, "runewarp_relay_visitors_accepted_total"),
             Some(1.0)
         );
         assert_eq!(
-            sample(&text, "runewarp_server_visitors_placed_total"),
+            sample(&text, "runewarp_relay_visitors_placed_total"),
             Some(0.0)
         );
         Ok(())

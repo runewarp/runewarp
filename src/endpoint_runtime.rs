@@ -21,13 +21,13 @@ impl EndpointRuntime {
         local_bind_addr: SocketAddr,
     ) -> Result<Self, crate::EndpointStartupError> {
         let settings = Arc::new(settings.clone());
-        crate::identity::warn_if_identity_key_is_shared("client", &settings.identity_key);
+        crate::identity::warn_if_identity_key_is_shared("endpoint", &settings.identity_key);
         let instance = EndpointInstancePrep::prepare(settings.as_ref()).await?;
         // Never fatal: each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for &bind_addr in &settings.metrics_bind_addresses {
             if let Some(listener) = crate::metrics::MetricsListener::bind(
-                "client",
+                "endpoint",
                 "metrics-listeners",
                 bind_addr,
                 instance.stream_budget().metrics().collector(),

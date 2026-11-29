@@ -123,19 +123,68 @@ impl ManagedSessionLimitKind {
             Self::DecodedAllocationBytes => "decoded-allocation-bytes",
             Self::RevisionChars => "revision-chars",
             Self::Tunnels => "tunnels",
-            Self::PublicHostnamesTotal => "public-hostnames-total",
-            Self::PublicHostnamesPerTunnel => "public-hostnames-per-tunnel",
-            Self::EndpointIdentitiesTotal => "client-identities-total",
-            Self::EndpointIdentitiesPerTunnel => "client-identities-per-tunnel",
-            Self::RelayAddresses => "server-addresses",
+            Self::PublicHostnamesTotal => "hostnames-total",
+            Self::PublicHostnamesPerTunnel => "hostnames-per-tunnel",
+            Self::EndpointIdentitiesTotal => "authorized-identities-total",
+            Self::EndpointIdentitiesPerTunnel => "authorized-identities-per-tunnel",
+            Self::RelayAddresses => "relay-addresses",
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ManagedSessionLimits;
+    use super::{ManagedSessionLimitKind, ManagedSessionLimits};
     use crate::opaque_control_token::OPAQUE_CONTROL_TOKEN_MAX_CHARS;
+
+    #[test]
+    fn limit_kind_labels() {
+        assert_eq!(
+            ManagedSessionLimitKind::SseLineBytes.as_str(),
+            "sse-line-bytes"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::SseEventTypeBytes.as_str(),
+            "sse-event-type-bytes"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::SseEventDataBytes.as_str(),
+            "sse-event-data-bytes"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::SnapshotBytes.as_str(),
+            "snapshot-bytes"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::DecodedAllocationBytes.as_str(),
+            "decoded-allocation-bytes"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::RevisionChars.as_str(),
+            "revision-chars"
+        );
+        assert_eq!(ManagedSessionLimitKind::Tunnels.as_str(), "tunnels");
+        assert_eq!(
+            ManagedSessionLimitKind::PublicHostnamesTotal.as_str(),
+            "hostnames-total"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::PublicHostnamesPerTunnel.as_str(),
+            "hostnames-per-tunnel"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::EndpointIdentitiesTotal.as_str(),
+            "authorized-identities-total"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::EndpointIdentitiesPerTunnel.as_str(),
+            "authorized-identities-per-tunnel"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::RelayAddresses.as_str(),
+            "relay-addresses"
+        );
+    }
 
     #[test]
     fn production_defaults_match_documented_powers_of_two() {

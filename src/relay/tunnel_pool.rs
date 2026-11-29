@@ -597,11 +597,11 @@ mod tests {
         let first_remote_addr = first_fixture.relay_connection.remote_address();
         let second_remote_addr = second_fixture.relay_connection.remote_address();
         let expected_first_log = format!(
-            "server tunnel connection accepted: client-identity={}",
+            "relay tunnel connection accepted: endpoint-identity={}",
             endpoint_identity.endpoint_identity
         );
         let expected_second_log = format!(
-            "server tunnel connection accepted: client-identity={}",
+            "relay tunnel connection accepted: endpoint-identity={}",
             endpoint_identity.endpoint_identity
         );
         let pool_for_registration = pool.clone();
@@ -815,7 +815,7 @@ mod tests {
         let pool = TunnelPool::new();
         let remote_addr = fixture.relay_connection.remote_address();
         let expected_closed_log = format!(
-            "server tunnel connection closed: client-identity={}",
+            "relay tunnel connection closed: endpoint-identity={}",
             endpoint_identity.endpoint_identity
         );
         let pool_for_registration = pool.clone();

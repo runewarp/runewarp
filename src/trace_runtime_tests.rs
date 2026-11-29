@@ -96,16 +96,16 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
             .collect::<Vec<_>>()
     };
     assert!(outcome("tunnel_connection.handshake").contains(&"accepted".to_owned()));
-    assert!(outcome("client.tunnel_connect").contains(&"connected".to_owned()));
+    assert!(outcome("endpoint.tunnel_connect").contains(&"connected".to_owned()));
     assert!(outcome("visitor").contains(&"placed".to_owned()));
-    assert!(outcome("client.visitor").contains(&"connected".to_owned()));
+    assert!(outcome("endpoint.visitor").contains(&"connected".to_owned()));
     let handshake = spans
         .iter()
         .find(|span| span.name == "tunnel_connection.handshake")
         .ok_or("handshake span")?;
     // The resource tags every exported span with the generation, children included.
     assert_eq!(
-        attribute(handshake, "runewarp.server_generation"),
+        attribute(handshake, "runewarp.relay_generation"),
         Some(generation.to_string())
     );
     assert_eq!(
@@ -115,21 +115,21 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     // Lines logged during each span's work carry its IDs.
     for (text, name, outcome) in [
         (
-            "server tunnel connection accepted",
+            "relay tunnel connection accepted",
             "tunnel_connection.handshake",
             "accepted",
         ),
         (
-            "client tunnel connection connecting",
-            "client.tunnel_connect",
+            "endpoint tunnel connection connecting",
+            "endpoint.tunnel_connect",
             "connected",
         ),
         (
-            "client tunnel connection connected",
-            "client.tunnel_connect",
+            "endpoint tunnel connection connected",
+            "endpoint.tunnel_connect",
             "connected",
         ),
-        ("server route forwarded", "visitor", "placed"),
+        ("relay route forwarded", "visitor", "placed"),
     ] {
         let lines = logs.containing(text);
         assert!(!lines.is_empty(), "no {text:?} line in {:?}", logs.lines());
@@ -148,6 +148,21 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
             "missing {child} span"
         );
     }
+    let mut exported_names: Vec<&str> = spans.iter().map(|span| span.name.as_ref()).collect();
+    exported_names.sort_unstable();
+    exported_names.dedup();
+    assert_eq!(
+        exported_names,
+        [
+            "endpoint.tunnel_connect",
+            "endpoint.visitor",
+            "intake",
+            "route",
+            "stream_open",
+            "tunnel_connection.handshake",
+            "visitor",
+        ]
+    );
     assert_safe_attributes(
         &spans,
         &[

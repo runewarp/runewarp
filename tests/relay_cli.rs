@@ -511,8 +511,8 @@ tunnel-listeners = ["127.0.0.1:0"]
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
     assert!(
-        stderr.contains("server public listener ready")
-            || stderr.contains("server tunnel listener ready"),
+        stderr.contains("relay visitor listener ready")
+            || stderr.contains("relay tunnel listener ready"),
         "managed Relay should bind before Control reconnect loops: {stderr}"
     );
     assert!(!stderr.contains("configured.example.test"));

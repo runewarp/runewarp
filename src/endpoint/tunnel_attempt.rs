@@ -418,7 +418,7 @@ impl EndpointTunnelAttempt {
             let span = crate::trace_export::TracedStage::new(tracing::info_span!(
                     target: crate::trace_export::TARGET,
             parent: None,
-                    "client.tunnel_connect",
+                    "endpoint.tunnel_connect",
                     runewarp.outcome = tracing::field::Empty,
                     runewarp.candidate = candidate,
                 ));

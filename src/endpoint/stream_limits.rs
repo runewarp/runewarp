@@ -158,7 +158,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || budget.note_saturation());
         let output = String::from_utf8(buffer.0.lock().expect("buffer").clone()).expect("UTF-8");
         assert!(
-            output.contains("client stream handlers saturated: active-work=1 limit=2"),
+            output.contains("endpoint stream handlers saturated: active-work=1 limit=2"),
             "{output}"
         );
     }

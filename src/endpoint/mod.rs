@@ -181,7 +181,7 @@ impl Endpoint {
                 server_name.clone(),
             ))
         })?;
-        // The drivers outlive the `client.tunnel_connect` span, so they must not adopt it.
+        // The drivers outlive the `endpoint.tunnel_connect` span, so they must not adopt it.
         let (endpoint, connecting) = crate::trace_export::outside_spans(|| {
             let mut endpoint =
                 quinn::Endpoint::client(local_bind_addr).map_err(EndpointConnectError::Bind)?;

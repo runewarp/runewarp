@@ -44,14 +44,14 @@ Runtime diagnostics follow the same boundary.
 
 - normalized **Public hostname**
 - routing outcome, connection timing, and transport errors
-- Server runtime generation and process-local connection IDs for log correlation, never authentication; the UUIDv7 generation reveals its mint time
-- effective Client `server-address` values plus resolved socket addresses on connection-attempt lines
-- rejected or authenticated **Client identity** values on tunnel-auth warnings
-- Client `backend-address` values in routing diagnostics
+- Relay runtime generation and process-local connection IDs for log correlation, never authentication; the UUIDv7 generation reveals its mint time
+- effective Endpoint `relay-address` values plus resolved socket addresses on connection-attempt lines
+- rejected or authenticated **Endpoint identity** values (`endpoint-identity`) on tunnel-auth warnings
+- Endpoint `backend-address` values in routing diagnostics
 - graceful-shutdown lifecycle lines
 - Managed-session role and reconnect outcome
-- `server acme challenge handled` with `server-hostname=...` for `acme-tls/1` traffic on the **Server hostname**
-- distinct Client ACME challenge-handling lines for terminating **Public hostnames**
+- `relay acme challenge handled` with `relay-hostname=...` for `acme-tls/1` traffic on the **Relay hostname**
+- distinct Endpoint ACME challenge-handling lines for terminating **Public hostnames**
 
 **Must not be logged**
 

@@ -2095,8 +2095,8 @@ async fn applies_export_managed_apply_spans_with_role_revision_and_outcome() {
     assert_eq!(
         applies,
         vec![
-            (some("client"), some("rev-1"), some("applied")),
-            (some("client"), some("rev-2"), some("rejected")),
+            (some("endpoint"), some("rev-1"), some("applied")),
+            (some("endpoint"), some("rev-2"), some("rejected")),
         ]
     );
 

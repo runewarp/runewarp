@@ -1,4 +1,4 @@
-//! Client runtime metrics: `runewarp_client_*`, build and target info.
+//! Endpoint runtime metrics: `runewarp_endpoint_*`, build and target info.
 
 use std::fmt;
 use std::sync::Arc;
@@ -76,10 +76,10 @@ impl EndpointMetrics {
     pub(crate) fn new(managed: bool) -> Self {
         Self(Arc::new(Inner {
             identity: RuntimeIdentity {
-                role: "client",
+                role: "endpoint",
                 mode: super::admission_mode(managed),
-                service_name: "runewarp-client",
-                // A Client instance has no Server-issued generation; mint a per-process one.
+                service_name: "runewarp-endpoint",
+                // An Endpoint instance has no Relay-issued generation; mint a per-process one.
                 instance_id: uuid::Uuid::now_v7().to_string(),
             },
             tunnel_connections: Gauge::default(),
@@ -171,63 +171,63 @@ impl Collector for Inner {
         self.identity.encode(e)?;
         encode_gauge(
             e,
-            "runewarp_client_tunnel_connections",
+            "runewarp_endpoint_tunnel_connections",
             "Live established Tunnel connections, including candidates.",
             None,
             self.tunnel_connections.get(),
         )?;
         self.tunnel_connection_attempts.encode(
             e,
-            "runewarp_client_tunnel_connection_attempts",
+            "runewarp_endpoint_tunnel_connection_attempts",
             "Tunnel connection attempts, by outcome.",
         )?;
         encode_gauge(
             e,
-            "runewarp_client_visitor_credit_available",
-            "Idle Visitor credit offered to Servers.",
+            "runewarp_endpoint_visitor_credit_available",
+            "Idle Visitor credit offered to Relays.",
             None,
             self.credit.available.get(),
         )?;
         encode_gauge(
             e,
-            "runewarp_client_stream_handlers_active",
+            "runewarp_endpoint_stream_handlers_active",
             "Visitor streams currently holding a stream-handler permit.",
             None,
             self.credit.active.get(),
         )?;
         encode_counter(
             e,
-            "runewarp_client_visitors_handled",
-            "Visitor streams that reached this Client instance.",
+            "runewarp_endpoint_visitors_handled",
+            "Visitor streams that reached this Endpoint instance.",
             &self.credit.visitors_handled,
         )?;
         self.credit.visitors_rejected.encode(
             e,
-            "runewarp_client_visitors_rejected",
+            "runewarp_endpoint_visitors_rejected",
             "Visitor streams dropped before reaching a backend, by reason.",
         )?;
         encode_gauge(
             e,
-            "runewarp_client_visitors_active",
+            "runewarp_endpoint_visitors_active",
             "Visitor streams inside a stream handler.",
             None,
             self.visitors_active.get(),
         )?;
         self.backend_connect_duration.encode(
             e,
-            "runewarp_client_backend_connect_duration",
+            "runewarp_endpoint_backend_connect_duration",
             "Time to connect to the Local backend, for successful connects.",
             &Unit::Seconds,
         )?;
         encode_counter(
             e,
-            "runewarp_client_backend_connect_failures",
+            "runewarp_endpoint_backend_connect_failures",
             "Local backend connects that failed or timed out.",
             &self.backend_connect_failures,
         )?;
         self.backend_bytes.encode(
             e,
-            "runewarp_client_backend_bytes",
+            "runewarp_endpoint_backend_bytes",
             "Bytes moved through the Local backend socket, by direction.",
         )
     }
@@ -235,7 +235,7 @@ impl Collector for Inner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{label_values, sample};
+    use super::super::test_support::{families, label_values, sample};
     use super::*;
 
     #[test]
@@ -244,9 +244,26 @@ mod tests {
         metrics.tunnel_connection_attempt(EndpointTunnelAttemptOutcome::Unauthorized);
         let text = metrics.render();
         assert_eq!(
+            families(&text),
+            [
+                "runewarp_build",
+                "target",
+                "runewarp_endpoint_tunnel_connections",
+                "runewarp_endpoint_tunnel_connection_attempts",
+                "runewarp_endpoint_visitor_credit_available",
+                "runewarp_endpoint_stream_handlers_active",
+                "runewarp_endpoint_visitors_handled",
+                "runewarp_endpoint_visitors_rejected",
+                "runewarp_endpoint_visitors_active",
+                "runewarp_endpoint_backend_connect_duration_seconds",
+                "runewarp_endpoint_backend_connect_failures",
+                "runewarp_endpoint_backend_bytes",
+            ]
+        );
+        assert_eq!(
             label_values(
                 &text,
-                "runewarp_client_tunnel_connection_attempts_total",
+                "runewarp_endpoint_tunnel_connection_attempts_total",
                 "outcome"
             ),
             [
@@ -260,7 +277,7 @@ mod tests {
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_client_tunnel_connection_attempts_total{outcome="unauthorized"}"#
+                r#"runewarp_endpoint_tunnel_connection_attempts_total{outcome="unauthorized"}"#
             ),
             Some(1.0)
         );
@@ -270,7 +287,7 @@ mod tests {
     fn visitor_series_expose_exactly_their_code_enumerated_values() {
         let text = EndpointMetrics::new(false).render();
         assert_eq!(
-            label_values(&text, "runewarp_client_visitors_rejected_total", "reason"),
+            label_values(&text, "runewarp_endpoint_visitors_rejected_total", "reason"),
             [
                 "no_service",
                 "intake_timeout",
@@ -280,13 +297,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            label_values(&text, "runewarp_client_backend_bytes_total", "direction"),
+            label_values(&text, "runewarp_endpoint_backend_bytes_total", "direction"),
             ["to_backend", "from_backend"]
         );
         assert_eq!(
             label_values(
                 &text,
-                "runewarp_client_backend_connect_duration_seconds_bucket",
+                "runewarp_endpoint_backend_connect_duration_seconds_bucket",
                 "le"
             ),
             [
@@ -295,7 +312,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            sample(&text, "runewarp_client_backend_connect_failures_total"),
+            sample(&text, "runewarp_endpoint_backend_connect_failures_total"),
             Some(0.0)
         );
     }
@@ -305,20 +322,23 @@ mod tests {
         let metrics = EndpointMetrics::new(false);
         let visitor = metrics.visitor_handled();
         assert_eq!(
-            sample(&metrics.render(), "runewarp_client_visitors_active"),
+            sample(&metrics.render(), "runewarp_endpoint_visitors_active"),
             Some(1.0)
         );
         visitor.reject(EndpointVisitorRejectReason::NoService);
         let text = metrics.render();
-        assert_eq!(sample(&text, "runewarp_client_visitors_active"), Some(0.0));
         assert_eq!(
-            sample(&text, "runewarp_client_visitors_handled_total"),
+            sample(&text, "runewarp_endpoint_visitors_active"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&text, "runewarp_endpoint_visitors_handled_total"),
             Some(1.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_client_visitors_rejected_total{reason="no_service"}"#
+                r#"runewarp_endpoint_visitors_rejected_total{reason="no_service"}"#
             ),
             Some(1.0)
         );
@@ -331,23 +351,26 @@ mod tests {
         credit.reject_unassigned(EndpointVisitorRejectReason::Saturated);
         let text = metrics.render();
         assert_eq!(
-            sample(&text, "runewarp_client_visitors_handled_total"),
+            sample(&text, "runewarp_endpoint_visitors_handled_total"),
             Some(1.0)
         );
         assert_eq!(
             sample(
                 &text,
-                r#"runewarp_client_visitors_rejected_total{reason="saturated"}"#
+                r#"runewarp_endpoint_visitors_rejected_total{reason="saturated"}"#
             ),
             Some(1.0)
         );
-        assert_eq!(sample(&text, "runewarp_client_visitors_active"), Some(0.0));
+        assert_eq!(
+            sample(&text, "runewarp_endpoint_visitors_active"),
+            Some(0.0)
+        );
     }
 
     #[test]
     fn tunnel_connection_guard_counts_until_dropped() {
         let metrics = EndpointMetrics::new(true);
-        let series = "runewarp_client_tunnel_connections";
+        let series = "runewarp_endpoint_tunnel_connections";
         let first = metrics.tunnel_connection_opened();
         let second = metrics.tunnel_connection_opened();
         assert_eq!(sample(&metrics.render(), series), Some(2.0));
@@ -360,8 +383,11 @@ mod tests {
     #[test]
     fn identity_series_name_the_endpoint_role() {
         let text = EndpointMetrics::new(true).render();
-        assert!(text.contains(r#"role="client""#), "{text}");
+        assert!(text.contains(r#"role="endpoint""#), "{text}");
         assert!(text.contains(r#"mode="managed""#), "{text}");
-        assert!(text.contains(r#"service_name="runewarp-client""#), "{text}");
+        assert!(
+            text.contains(r#"service_name="runewarp-endpoint""#),
+            "{text}"
+        );
     }
 }

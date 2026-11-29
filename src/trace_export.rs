@@ -1,13 +1,13 @@
-//! Optional OTLP/HTTP span export for one Server or Client process.
+//! Optional OTLP/HTTP span export for one Relay or Endpoint process.
 //!
-//! Runewarp creates a few spans under [`TARGET`]: the Server `visitor` span and its `intake`,
-//! `route` and `stream_open` children, `tunnel_connection.handshake`, the Client
-//! `client.tunnel_connect` and `client.visitor` spans, and `managed.apply` on both roles. With
+//! Runewarp creates a few spans under [`TARGET`]: the Relay `visitor` span and its `intake`,
+//! `route` and `stream_open` children, `tunnel_connection.handshake`, the Endpoint
+//! `endpoint.tunnel_connect` and `endpoint.visitor` spans, and `managed.apply` on both roles. With
 //! no `otlp-traces-endpoint`, no layer enables that target, so the span macros are disabled at
 //! their callsites and cost one cached interest check.
 //!
 //! Span attributes come only from code-enumerated values and runtime generations or Control
-//! revisions. Hostnames, IP addresses, Client identities and Tunnel IDs never become attributes,
+//! revisions. Hostnames, IP addresses, Endpoint identities and Tunnel IDs never become attributes,
 //! and log events are never attached to spans. JSON log lines inside a sampled span carry its
 //! trace and span IDs, through [`log_ids`].
 
@@ -67,15 +67,15 @@ pub enum TraceRole {
 impl TraceRole {
     fn service_name(self) -> &'static str {
         match self {
-            Self::Relay(_) => "runewarp-server",
-            Self::Endpoint => "runewarp-client",
+            Self::Relay(_) => "runewarp-relay",
+            Self::Endpoint => "runewarp-endpoint",
         }
     }
 
     pub(crate) fn log_role(self) -> &'static str {
         match self {
-            Self::Relay(_) => "server",
-            Self::Endpoint => "client",
+            Self::Relay(_) => "relay",
+            Self::Endpoint => "endpoint",
         }
     }
 }
@@ -685,7 +685,7 @@ pub(crate) mod test_support {
         super::OUTCOME,
         "runewarp.role",
         "runewarp.revision",
-        "runewarp.server_generation",
+        "runewarp.relay_generation",
         "runewarp.candidate",
     ];
 
@@ -857,14 +857,14 @@ mod tests {
         );
         assert_eq!(
             relay.resource_attribute("service.name").as_deref(),
-            Some("runewarp-server")
+            Some("runewarp-relay")
         );
 
         let endpoint = CapturedSpans::with_role(1.0, TraceRole::Endpoint);
         assert_eq!(endpoint.resource_attribute("service.instance.id"), None);
         assert_eq!(
             endpoint.resource_attribute("service.name").as_deref(),
-            Some("runewarp-client")
+            Some("runewarp-endpoint")
         );
     }
 
@@ -885,7 +885,7 @@ mod tests {
                 runewarp.outcome = tracing::field::Empty
             ));
             let _entered = stage.span().clone().entered();
-            tracing::info!("server routed Visitor stream: public-hostname=app.example.test");
+            tracing::info!("relay routed Visitor stream: public-hostname=app.example.test");
             tracing::info_span!("untargeted").in_scope(|| {});
             drop(_entered);
             stage.finish("placed");
@@ -1131,7 +1131,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.clone())
             .finish();
-        let exporter = ReportingExporter::new(FailingExporter, "server");
+        let exporter = ReportingExporter::new(FailingExporter, "relay");
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..3 {
                 let result = futures_util::FutureExt::now_or_never(exporter.export(Vec::new()));
@@ -1144,7 +1144,7 @@ mod tests {
         assert!(lines[0].contains("DEBUG"), "{output}");
         assert!(
             lines[0].ends_with(
-                "server trace export failed: Operation failed: collector unreachable suppressed=0"
+                "relay trace export failed: Operation failed: collector unreachable suppressed=0"
             ),
             "{output}"
         );

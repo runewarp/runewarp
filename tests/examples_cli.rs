@@ -204,7 +204,7 @@ fn static_endpoint_example_validates_and_boots_via_serve_cli() {
             "--log-format",
             "json",
         ],
-        &["client Visitor capacity", "localhost:"],
+        &["endpoint Visitor capacity", "localhost:"],
     );
 }
 
@@ -264,7 +264,7 @@ fn managed_endpoint_example_validates_and_boots_via_serve_cli() {
             "--log-format",
             "json",
         ],
-        &["client Visitor capacity"],
+        &["endpoint Visitor capacity"],
     );
 }
 
@@ -338,9 +338,9 @@ async fn static_relay_example_validates_and_boots_offline_via_relay_cli() {
             "json",
         ],
         &[
-            "server runtime started",
-            "server public listener ready",
-            "server tunnel listener ready",
+            "relay runtime started",
+            "relay visitor listener ready",
+            "relay tunnel listener ready",
         ],
     );
 }
@@ -436,11 +436,11 @@ async fn managed_relay_example_validates_and_boots_offline_via_relay_cli() {
             "json",
         ],
         &[
-            "server runtime started",
-            "server public listener ready",
-            "server tunnel listener ready",
-            "server readiness listener enabled",
-            "server metrics listener enabled",
+            "relay runtime started",
+            "relay visitor listener ready",
+            "relay tunnel listener ready",
+            "relay readiness listener enabled",
+            "relay metrics listener enabled",
         ],
     );
 }

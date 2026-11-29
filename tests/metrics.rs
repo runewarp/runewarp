@@ -243,10 +243,10 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
     let idle = scrape(relay_metrics).await?;
-    assert_eq!(sample(&idle, "runewarp_server_ready"), Some(1.0));
-    assert_eq!(sample(&idle, "runewarp_server_draining"), Some(0.0));
+    assert_eq!(sample(&idle, "runewarp_relay_ready"), Some(1.0));
+    assert_eq!(sample(&idle, "runewarp_relay_draining"), Some(0.0));
     assert_eq!(
-        sample(&idle, "runewarp_server_tunnel_connections"),
+        sample(&idle, "runewarp_relay_tunnel_connections"),
         Some(0.0)
     );
 
@@ -272,11 +272,11 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         eventually(
             relay_metrics,
             &[
-                ("runewarp_server_tunnel_connections_accepted_total", 1.0),
-                ("runewarp_server_tunnel_connections", 1.0),
-                ("runewarp_server_tunnels_connected", 1.0),
+                ("runewarp_relay_tunnel_connections_accepted_total", 1.0),
+                ("runewarp_relay_tunnel_connections", 1.0),
+                ("runewarp_relay_tunnels_connected", 1.0),
                 (
-                    r#"runewarp_server_admission_in_use{limit="tunnel_connection_global"}"#,
+                    r#"runewarp_relay_admission_in_use{limit="tunnel_connection_global"}"#,
                     1.0,
                 ),
             ],
@@ -286,12 +286,12 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
             endpoint_metrics,
             &[
                 (
-                    r#"runewarp_client_tunnel_connection_attempts_total{outcome="connected"}"#,
+                    r#"runewarp_endpoint_tunnel_connection_attempts_total{outcome="connected"}"#,
                     1.0,
                 ),
-                ("runewarp_client_tunnel_connections", 1.0),
-                ("runewarp_client_visitor_credit_available", 256.0),
-                ("runewarp_client_stream_handlers_active", 0.0),
+                ("runewarp_endpoint_tunnel_connections", 1.0),
+                ("runewarp_endpoint_visitor_credit_available", 256.0),
+                ("runewarp_endpoint_stream_handlers_active", 0.0),
             ],
         )
         .await?;
@@ -308,7 +308,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         eventually(
             relay_metrics,
             &[(
-                r#"runewarp_server_tunnel_connections_rejected_total{reason="unauthorized"}"#,
+                r#"runewarp_relay_tunnel_connections_rejected_total{reason="unauthorized"}"#,
                 1.0,
             )],
         )
@@ -337,17 +337,17 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         relay_metrics,
         &[
             (
-                r#"runewarp_server_tunnel_connections_closed_total{reason="closed"}"#,
+                r#"runewarp_relay_tunnel_connections_closed_total{reason="closed"}"#,
                 1.0,
             ),
-            ("runewarp_server_tunnel_connections", 0.0),
-            ("runewarp_server_tunnels_connected", 0.0),
+            ("runewarp_relay_tunnel_connections", 0.0),
+            ("runewarp_relay_tunnels_connected", 0.0),
             (
-                "runewarp_server_tunnel_connection_duration_seconds_count",
+                "runewarp_relay_tunnel_connection_duration_seconds_count",
                 1.0,
             ),
             (
-                r#"runewarp_server_admission_in_use{limit="tunnel_connection_global"}"#,
+                r#"runewarp_relay_admission_in_use{limit="tunnel_connection_global"}"#,
                 0.0,
             ),
         ],
@@ -355,12 +355,12 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     .await?;
     for reason in ["handshake_failed", "pool_full", "shutdown"] {
         let series =
-            format!(r#"runewarp_server_tunnel_connections_rejected_total{{reason="{reason}"}}"#);
+            format!(r#"runewarp_relay_tunnel_connections_rejected_total{{reason="{reason}"}}"#);
         assert_eq!(sample(&closed, &series), Some(0.0), "{series}");
     }
     for reason in ["dropped", "replaced", "shutdown"] {
         let series =
-            format!(r#"runewarp_server_tunnel_connections_closed_total{{reason="{reason}"}}"#);
+            format!(r#"runewarp_relay_tunnel_connections_closed_total{{reason="{reason}"}}"#);
         assert_eq!(sample(&closed, &series), Some(0.0), "{series}");
     }
 
@@ -401,7 +401,7 @@ async fn metrics_bind_failure_logs_an_error_and_keeps_serving() -> Result<()> {
     drop(tunnel);
 
     let expected = format!(
-        "ERROR server metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
+        "ERROR relay metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
     );
     assert!(logs.read().contains(&expected), "{}", logs.read());
     relay_shutdown.begin_fast();
@@ -428,10 +428,10 @@ async fn multi_listener_metrics_disables_only_occupied_listener_and_serves_other
     let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
     let relay_scrape = scrape(bound_relay_metrics[0]).await?;
-    assert_eq!(sample(&relay_scrape, "runewarp_server_ready"), Some(1.0));
+    assert_eq!(sample(&relay_scrape, "runewarp_relay_ready"), Some(1.0));
     assert!(
         logs.read().contains(&format!(
-            "ERROR server metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
+            "ERROR relay metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
         )),
         "{}",
         logs.read()
@@ -458,12 +458,12 @@ async fn multi_listener_metrics_disables_only_occupied_listener_and_serves_other
         scraped = scrape(bound_endpoint_metrics[0]) => scraped?,
     };
     assert_eq!(
-        sample(&endpoint_scrape, "runewarp_client_tunnel_connections"),
+        sample(&endpoint_scrape, "runewarp_endpoint_tunnel_connections"),
         Some(0.0)
     );
     assert!(
         logs.read().contains(&format!(
-            "ERROR client metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
+            "ERROR endpoint metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
         )),
         "{}",
         logs.read()
@@ -535,7 +535,7 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
 
     let hello = client_hello("app.example.test")?;
     let visitors = async {
-        eventually(relay_metrics, &[("runewarp_server_tunnels_connected", 1.0)]).await?;
+        eventually(relay_metrics, &[("runewarp_relay_tunnels_connected", 1.0)]).await?;
 
         // An unauthorized hostname is rejected with a typed reason.
         let mut stranger = TcpStream::connect(public).await?;
@@ -558,28 +558,25 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
         let relay_text = eventually(
             relay_metrics,
             &[
-                ("runewarp_server_visitors_accepted_total", 2.0),
+                ("runewarp_relay_visitors_accepted_total", 2.0),
                 (
-                    r#"runewarp_server_visitors_rejected_total{reason="unauthorized_hostname"}"#,
+                    r#"runewarp_relay_visitors_rejected_total{reason="unauthorized_hostname"}"#,
                     1.0,
                 ),
-                ("runewarp_server_visitors_placed_total", 1.0),
+                ("runewarp_relay_visitors_placed_total", 1.0),
+                (r#"runewarp_relay_visitors_closed_total{outcome="ok"}"#, 1.0),
+                ("runewarp_relay_visitors_active", 0.0),
                 (
-                    r#"runewarp_server_visitors_closed_total{outcome="ok"}"#,
-                    1.0,
-                ),
-                ("runewarp_server_visitors_active", 0.0),
-                (
-                    r#"runewarp_server_visitor_bytes_total{direction="from_visitor"}"#,
+                    r#"runewarp_relay_visitor_bytes_total{direction="from_visitor"}"#,
                     visitor_bytes,
                 ),
                 (
-                    r#"runewarp_server_visitor_bytes_total{direction="to_visitor"}"#,
+                    r#"runewarp_relay_visitor_bytes_total{direction="to_visitor"}"#,
                     4.0,
                 ),
-                ("runewarp_server_visitor_duration_seconds_count", 1.0),
+                ("runewarp_relay_visitor_duration_seconds_count", 1.0),
                 (
-                    "runewarp_server_visitor_stream_open_duration_seconds_count",
+                    "runewarp_relay_visitor_stream_open_duration_seconds_count",
                     1.0,
                 ),
             ],
@@ -587,26 +584,26 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
         .await?;
         let rejected: f64 = relay_text
             .lines()
-            .filter(|line| line.starts_with("runewarp_server_visitors_rejected_total{"))
+            .filter(|line| line.starts_with("runewarp_relay_visitors_rejected_total{"))
             .filter_map(|line| line.rsplit_once(' ')?.1.parse::<f64>().ok())
             .sum();
         assert_eq!(rejected, 1.0, "{relay_text}");
         eventually(
             endpoint_metrics,
             &[
-                ("runewarp_client_visitors_handled_total", 1.0),
-                ("runewarp_client_visitors_active", 0.0),
+                ("runewarp_endpoint_visitors_handled_total", 1.0),
+                ("runewarp_endpoint_visitors_active", 0.0),
                 (
-                    "runewarp_client_backend_connect_duration_seconds_count",
+                    "runewarp_endpoint_backend_connect_duration_seconds_count",
                     1.0,
                 ),
-                ("runewarp_client_backend_connect_failures_total", 0.0),
+                ("runewarp_endpoint_backend_connect_failures_total", 0.0),
                 (
-                    r#"runewarp_client_backend_bytes_total{direction="to_backend"}"#,
+                    r#"runewarp_endpoint_backend_bytes_total{direction="to_backend"}"#,
                     visitor_bytes,
                 ),
                 (
-                    r#"runewarp_client_backend_bytes_total{direction="from_backend"}"#,
+                    r#"runewarp_endpoint_backend_bytes_total{direction="from_backend"}"#,
                     4.0,
                 ),
             ],

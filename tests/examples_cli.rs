@@ -165,7 +165,7 @@ fn static_endpoint_example_validates_and_boots_via_serve_cli() {
 
     // Validate the unmodified example through the CLI config resolution seam.
     let defaults = EndpointConfigResolutionDefaults {
-        identity_key: xdg_data.join("runewarp/endpoint/identity.key"),
+        identity_key: xdg_data.join("runewarp/identity.key"),
     };
     let resolved = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(config_path),
@@ -217,7 +217,7 @@ fn managed_endpoint_example_validates_and_boots_via_serve_cli() {
     let config_path = tempdir.path().join("managed-endpoint.toml");
     fs::copy(repo_example("managed-endpoint.toml"), &config_path).unwrap();
 
-    let key_path = xdg_data.join("runewarp/endpoint/identity.key");
+    let key_path = xdg_data.join("runewarp/identity.key");
     fs::create_dir_all(key_path.parent().unwrap()).unwrap();
     fs::write(&key_path, IdentityKey::generate().unwrap().to_pem()).unwrap();
 

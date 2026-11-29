@@ -263,6 +263,20 @@ impl CertificateOwner {
     }
 }
 
+/// A directory builder whose new directories are private to their owner on Unix.
+///
+/// The Relay and the Endpoint share the default ACME state directory, so both create it
+/// through this builder.
+pub(crate) fn owner_only_dir_builder() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
 pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
     if !path.try_exists()? {
         let parent = path
@@ -272,13 +286,7 @@ pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
         if !parent.try_exists()? {
             private_directory(parent)?;
         }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(path) {
+        match owner_only_dir_builder().create(path) {
             Ok(()) => File::open(parent)?.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

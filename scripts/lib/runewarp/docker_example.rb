@@ -83,10 +83,10 @@ module Runewarp
 
       {
         generated_dir: generated_dir,
-        relay_runtime_dir: File.join(relay_service_dir, "data", "runewarp", "relay"),
+        relay_runtime_dir: File.join(relay_service_dir, "data", "runewarp"),
         relay_config_path: File.join(relay_service_dir, "config", "runewarp", "relay.toml"),
-        endpoint_runtime_dir: File.join(endpoint_service_dir, "data", "runewarp", "endpoint"),
-        endpoint_trust_path: File.join(endpoint_service_dir, "data", "runewarp", "endpoint", "relay.crt"),
+        endpoint_runtime_dir: File.join(endpoint_service_dir, "data", "runewarp"),
+        endpoint_trust_path: File.join(endpoint_service_dir, "data", "runewarp", "relay.crt"),
         endpoint_config_path: File.join(endpoint_service_dir, "config", "runewarp", "config.toml"),
         caddy_data_dir: File.join(caddy_service_dir, "data"),
         caddy_config_dir: File.join(caddy_service_dir, "config")
@@ -162,7 +162,7 @@ module Runewarp
       run_runewarp_in_temp_container(image_tag, "relay", "cert", "--hostname", "tunnel.example.test") do |container_id|
         install_container_files(
           container_id,
-          "#{CONTAINER_XDG_DATA_HOME}/runewarp/relay",
+          "#{CONTAINER_XDG_DATA_HOME}/runewarp",
           paths[:relay_runtime_dir],
           RELAY_RUNTIME_FILES
         )
@@ -180,7 +180,7 @@ module Runewarp
       run_runewarp_in_temp_container(image_tag, "identity", "init") do |container_id|
         install_container_files(
           container_id,
-          "#{CONTAINER_XDG_DATA_HOME}/runewarp/endpoint",
+          "#{CONTAINER_XDG_DATA_HOME}/runewarp",
           paths[:endpoint_runtime_dir],
           ENDPOINT_RUNTIME_FILES
         )

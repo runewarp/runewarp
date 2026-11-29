@@ -14,7 +14,7 @@ This is a hard break. There are no CLI aliases, config compatibility shims, or a
 | v0.2 command | v0.3 command | Notes |
 | --- | --- | --- |
 | `runewarp client` | `runewarp serve` | Starts the Endpoint runtime |
-| `runewarp client identity init` | `runewarp identity init` | Writes `$XDG_DATA_HOME/runewarp/endpoint/identity.key` (`0600`) |
+| `runewarp client identity init` | `runewarp identity init` | Writes `$XDG_DATA_HOME/runewarp/identity.key` (`0600`) |
 | `runewarp client identity show` | `runewarp identity show` | Prints the 64-character hex Endpoint identity fingerprint |
 | `runewarp client identity rotate` | `runewarp identity rotate` | Replaces the Endpoint identity key atomically and prints the new fingerprint |
 | `runewarp client public-cert {init,renew,rotate-ca}` | Removed | Core no longer runs a Service CA; each Terminate-mode `[[serve]]` uses `[acme]` or its own `cert-file` and `key-file` |
@@ -60,12 +60,12 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | `client.server-address`, `client.server-addresses` | `relays` | Root array of 1..=256 `hostname[:port]` strings; mutually exclusive with `control` |
 | `client.server-trust`, `control.trust` | Removed | Presence of `ca-file` (or `--ca-file`) selects Exclusive CA trust; omission selects system roots |
 | `client.server-ca-file`, `control.ca-file` | `ca-file` | Root path; applies to every Runewarp TLS peer `serve` dials (Relays and Control); no implicit default path |
-| `client.identity-dir` / `client.identity-key` | `identity-key` | Root path to one unencrypted PKCS#8 ECDSA P-256 PEM file; defaults to `$XDG_DATA_HOME/runewarp/endpoint/identity.key` |
+| `client.identity-dir` / `client.identity-key` | `identity-key` | Root path to one unencrypted PKCS#8 ECDSA P-256 PEM file; defaults to `$XDG_DATA_HOME/runewarp/identity.key` |
 | `client.public-cert-dir` | Removed | Replaced by per-Service `serve[].cert-file` and `serve[].key-file` |
 | `client.max-visitor-streams` | `max-visitor-streams` | Root integer (`256..=1048576`, default `16384`) |
 | `client.graceful-shutdown-duration` | `graceful-shutdown-duration` | Root duration string (default `"60s"`) |
 | `client.metrics-bind-address` | `metrics-listeners` | Root array of 1..=8 literal `ip:port` addresses |
-| `[client.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/endpoint/acme/` |
+| `[client.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/acme/` |
 | `[[client.services]]` | `[[serve]]` | Each block defines one Service |
 | `client.services[].public-hostnames` | `serve[].hostnames` | Array of DNS hostnames; omit only on a sole Catch-all Service |
 | `client.services[].backend-address` | `serve[].backend` | TCP `ip:port` or `host:port` |
@@ -82,8 +82,8 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | `control.trust` | Removed | Presence of `ca-file` (or `--ca-file`) selects Exclusive CA trust; omission selects system roots |
 | `control.ca-file` | `ca-file` | Root path; selects Exclusive CA trust for Control; no implicit default path |
 | `server.hostname` | `hostname` | Root DNS hostname |
-| `server.cert-dir` | `cert-file`, `key-file` | Root paths; default to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key` when `[acme]` is absent |
-| `server.identity-dir` / `server.identity-key` | `identity-key` | Managed mode only; defaults to `$XDG_DATA_HOME/runewarp/relay/identity.key` |
+| `server.cert-dir` | `cert-file`, `key-file` | Root paths; default to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key` when `[acme]` is absent |
+| `server.identity-dir` / `server.identity-key` | `identity-key` | Managed mode only; defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key` |
 | `server.public-bind-address`, `server.public-bind-addresses` | `visitor-listeners` | Array of 1..=8 literal `ip:port` addresses (default `["0.0.0.0:443"]`) |
 | `server.tunnel-bind-address`, `server.tunnel-bind-addresses` | `tunnel-listeners` | Array of 1..=8 literal `ip:port` addresses (default `["0.0.0.0:443"]`) |
 | `server.readiness-bind-address` | `readiness-listeners` | Array of 1..=8 literal `ip:port` addresses (default unset) |
@@ -91,7 +91,7 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | `server.graceful-shutdown-duration` | `graceful-shutdown-duration` | Root duration string (default `"60s"`) |
 | `server.visitor-proxy-protocol` | `visitor-proxy-protocol` | Optional `"v2"` |
 | `server.visitor-proxy-trusted-networks` | `visitor-proxy-trusted-networks` | Array of canonical IPv4/IPv6 CIDRs when `visitor-proxy-protocol = "v2"` |
-| `[server.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/relay/acme/` |
+| `[server.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/acme/` |
 | `[[server.tunnels]]` | `[[tunnel]]` | Required non-empty in Static mode; forbidden in Managed mode |
 | `server.tunnels[].public-hostnames` | `tunnel[].hostnames` | Array of DNS hostnames |
 | `server.tunnels[].client-identity`, `server.tunnels[].client-identities` | `tunnel[].authorized-identities` | Array of 64-character lowercase hex SPKI fingerprints |
@@ -102,14 +102,14 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | --- | --- | --- |
 | Endpoint config | `$XDG_CONFIG_HOME/runewarp/config.toml` | `$XDG_CONFIG_HOME/runewarp/config.toml` (flat format) |
 | Relay config | `$XDG_CONFIG_HOME/runewarp/config.toml` | `$XDG_CONFIG_HOME/runewarp/relay.toml` |
-| Relay certificate | `$XDG_DATA_HOME/runewarp/server/cert/server.crt` | `$XDG_DATA_HOME/runewarp/relay/relay.crt` |
-| Relay certificate key | `$XDG_DATA_HOME/runewarp/server/cert/server.key` | `$XDG_DATA_HOME/runewarp/relay/relay.key` |
+| Relay certificate | `$XDG_DATA_HOME/runewarp/server/cert/server.crt` | `$XDG_DATA_HOME/runewarp/relay.crt` |
+| Relay certificate key | `$XDG_DATA_HOME/runewarp/server/cert/server.key` | `$XDG_DATA_HOME/runewarp/relay.key` |
 | Relay CA and renewal state | `$XDG_DATA_HOME/runewarp/server/cert/server-ca.crt`, `state/` | Removed |
-| Relay identity key (Managed) | `$XDG_DATA_HOME/runewarp/server/identity/server.key` | `$XDG_DATA_HOME/runewarp/relay/identity.key` |
-| Relay ACME state | `$XDG_STATE_HOME/runewarp/server/acme/` | `$XDG_STATE_HOME/runewarp/relay/acme/` |
-| Endpoint identity key | `$XDG_DATA_HOME/runewarp/client/identity/client.key` | `$XDG_DATA_HOME/runewarp/endpoint/identity.key` |
+| Relay identity key (Managed) | `$XDG_DATA_HOME/runewarp/server/identity/server.key` | `$XDG_DATA_HOME/runewarp/relay-identity.key` |
+| Relay ACME state | `$XDG_STATE_HOME/runewarp/server/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
+| Endpoint identity key | `$XDG_DATA_HOME/runewarp/client/identity/client.key` | `$XDG_DATA_HOME/runewarp/identity.key` |
 | Manual Service certificates | `$XDG_DATA_HOME/runewarp/client/public-cert/{host}/public.{crt,key}` | Removed (set `serve[].cert-file` and `serve[].key-file` per Service) |
-| Endpoint ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` | `$XDG_STATE_HOME/runewarp/endpoint/acme/` |
+| Endpoint ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
 | Implicit CA bundles | `client/server-ca.crt`, `control/ca.crt` | Removed (set `ca-file` or `--ca-file` explicitly) |
 
 ## Certificate migration
@@ -120,7 +120,7 @@ Core no longer runs a Relay CA or a Service CA and never renews file-based certi
 
 You have two options when upgrading a v0.2 private-CA Relay (`server/cert/server.crt`, `server.key`, `server-ca.crt`):
 
-- **Option A: keep your existing CA-signed Relay certificate during migration.** Point `cert-file` and `key-file` in `relay.toml` at your existing `server.crt` and `server.key` (or copy them to `$XDG_DATA_HOME/runewarp/relay/relay.crt` and `relay.key`). On every Endpoint, set root `ca-file` explicitly to your existing `server-ca.crt`, because Runewarp no longer falls back to an implicit CA path. Runewarp no longer renews that certificate, so renewing it before expiry becomes your job.
+- **Option A: keep your existing CA-signed Relay certificate during migration.** Point `cert-file` and `key-file` in `relay.toml` at your existing `server.crt` and `server.key` (or copy them to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`). On every Endpoint, set root `ca-file` explicitly to your existing `server-ca.crt`, because Runewarp no longer falls back to an implicit CA path. Runewarp no longer renews that certificate, so renewing it before expiry becomes your job.
 - **Option B: replace it with a self-signed Relay certificate from `runewarp relay cert`.** Generate a new ECDSA P-256 certificate and key with no expiration date (`notAfter = 99991231235959Z`), then copy `relay.crt` to each Endpoint and point root `ca-file` at it:
 
 ```bash
@@ -159,7 +159,7 @@ Reference `app.crt` and `app.key` from the Service's `cert-file` and `key-file` 
 
 ### 4. Relay identity is separate from the Relay certificate
 
-In Managed mode, `runewarp relay cert` creates only the **Relay certificate** (`cert-file` / `key-file`) that Endpoints check on the Tunnel listener. The **Relay identity** (`identity-key`, default `$XDG_DATA_HOME/runewarp/relay/identity.key`) is a separate ECDSA P-256 private key that Control checks over HTTPS. Neither file is derived from the other, and rotating one does not affect the other.
+In Managed mode, `runewarp relay cert` creates only the **Relay certificate** (`cert-file` / `key-file`) that Endpoints check on the Tunnel listener. The **Relay identity** (`identity-key`, default `$XDG_DATA_HOME/runewarp/relay-identity.key`) is a separate ECDSA P-256 private key that Control checks over HTTPS. Neither file is derived from the other, and rotating one does not affect the other. There is no `relay identity` command: create a new Relay identity key with `runewarp identity init --key ~/.local/share/runewarp/relay-identity.key`, or migrate the v0.2 key as shown below.
 
 ## Step-by-step upgrade procedure
 
@@ -180,26 +180,26 @@ Copy your v0.2.0 PKCS#8 ECDSA P-256 private key to the v0.3 path so your fingerp
 - **Endpoint:**
 
 ```bash
-install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint"
+install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp"
 install -m 0600 \
   "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/client/identity/client.key" \
-  "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint/identity.key"
+  "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
 ```
 
 - **Managed Relay (skip for Static Relays):**
 
 ```bash
-install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay"
+install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp"
 install -m 0600 \
   "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/identity/server.key" \
-  "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay/identity.key"
+  "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay-identity.key"
 ```
 
 If an existing key is in SEC1 (`BEGIN EC PRIVATE KEY`) format, convert it to unencrypted PKCS#8 without changing the key or fingerprint:
 
 ```bash
-openssl pkcs8 -topk8 -nocrypt -in old.key -out "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint/identity.key"
-chmod 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/endpoint/identity.key"
+openssl pkcs8 -topk8 -nocrypt -in old.key -out "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
+chmod 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
 ```
 
 Verify the Endpoint fingerprint matches the authorized value on your Relay:
@@ -213,24 +213,29 @@ runewarp identity show
 - **Manual Relay certificate (Option A, keeping v0.2 CA-signed cert):**
 
 ```bash
-install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay"
-install -m 0644 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/cert/server.crt" "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay/relay.crt"
-install -m 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/cert/server.key" "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay/relay.key"
+install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp"
+install -m 0644 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/cert/server.crt" "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay.crt"
+install -m 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/cert/server.key" "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/relay.key"
 ```
 
 Or follow Option B above to generate a fresh self-signed `relay.crt` and `relay.key` with `runewarp relay cert --hostname <relay-hostname>`.
 
-- **ACME state (if using `[server.acme]` or `[client.acme]`):** copy the existing state directory while keeping mode `0700`:
+- **ACME state (if using `[server.acme]` or `[client.acme]`):** both roles now default to one shared directory, `$XDG_STATE_HOME/runewarp/acme/`. Create it with mode `0700`, because the Relay rejects a state directory with any group or other permission bits, then copy the contents of each old directory into it:
 
 ```bash
+install -d -m 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme"
+
 # Relay host:
-cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/server/acme" "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/relay/acme"
-chmod 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/relay/acme"
+cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/server/acme/." "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme/"
 
 # Endpoint host:
-cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/client/acme" "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/endpoint/acme"
-chmod 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/endpoint/acme"
+cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/client/acme/." "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme/"
+
+# cp -a carries over the old directory's mode, so restore 0700:
+chmod 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme"
 ```
+
+On a host that runs both roles, run both copies. Certificates are keyed by hostname, so they never overwrite each other. If both roles used the same email, their account files share a name and the second copy wins, so both roles then use that one Let's Encrypt account.
 
 ### 4. Rewrite configuration files
 

@@ -919,13 +919,17 @@ fn prepare_default_endpoint_acme_state_dir(
         return Ok(());
     };
 
-    std::fs::create_dir_all(state_directory).map_err(|source| {
-        EndpointStartupError::CreateDirectory {
+    // The Relay shares this default directory and rejects one that group or other users
+    // can read, so every missing component is created owner-only. An existing directory
+    // keeps its mode.
+    crate::relay_certificate::owner_only_dir_builder()
+        .recursive(true)
+        .create(state_directory)
+        .map_err(|source| EndpointStartupError::CreateDirectory {
             field_name: "acme.state-dir",
             path: state_directory.clone(),
             source,
-        }
-    })
+        })
 }
 
 #[derive(Debug)]
@@ -1488,7 +1492,7 @@ mod tests {
     fn defaulted_relay_acme_state_dir_is_created_during_startup()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempfile::tempdir()?;
-        let state_directory = tempdir.path().join("relay/acme");
+        let state_directory = tempdir.path().join("acme");
         let settings = RelayConfig {
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
@@ -1826,12 +1830,11 @@ mod tests {
         instance.stop_acme().await;
     }
 
-    #[test]
-    fn defaulted_endpoint_acme_state_dir_is_created_during_startup()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tempdir = tempfile::tempdir()?;
-        let state_directory = tempdir.path().join("endpoint/acme");
-        let settings = EndpointConfig {
+    fn endpoint_settings_with_defaulted_acme_state_dir(
+        identity_key: std::path::PathBuf,
+        state_directory: std::path::PathBuf,
+    ) -> EndpointConfig {
+        EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -1842,7 +1845,7 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: tempdir.path().join("endpoint-identity"),
+            identity_key,
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:443".to_owned(),
@@ -1852,16 +1855,54 @@ mod tests {
             }],
             acme: Some(EndpointAcmeConfig {
                 email: "admin@example.test".to_owned(),
-                state_directory: state_directory.clone(),
+                state_directory,
                 state_directory_was_defaulted: true,
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
-        };
+        }
+    }
+
+    #[test]
+    fn defaulted_endpoint_acme_state_dir_is_created_during_startup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tempdir = tempfile::tempdir()?;
+        let state_directory = tempdir.path().join("acme");
+        let settings = endpoint_settings_with_defaulted_acme_state_dir(
+            tempdir.path().join("endpoint-identity"),
+            state_directory.clone(),
+        );
 
         super::prepare_default_endpoint_acme_state_dir(&settings)?;
 
         assert!(state_directory.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn defaulted_endpoint_acme_state_dir_passes_the_relay_permission_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir()?;
+        let runewarp_state = tempdir.path().join("state/runewarp");
+        let state_directory = runewarp_state.join("acme");
+        let settings = endpoint_settings_with_defaulted_acme_state_dir(
+            tempdir.path().join("endpoint-identity"),
+            state_directory.clone(),
+        );
+
+        super::prepare_default_endpoint_acme_state_dir(&settings)?;
+
+        for directory in [&runewarp_state, &state_directory] {
+            let mode = std::fs::metadata(directory)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", directory.display());
+        }
+        crate::relay_certificate::private_directory(&state_directory)?;
+        assert!(
+            crate::relay_certificate::CertificateOwner::try_acquire(&state_directory)?.is_some()
+        );
         Ok(())
     }
 

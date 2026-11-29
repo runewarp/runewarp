@@ -15,7 +15,7 @@ hostname = "relay.example.com"
 
 [acme]
 email = "admin@example.com"
-# state-dir = "/var/lib/runewarp/relay/acme"
+# state-dir = "/var/lib/runewarp/acme"
 
 [[tunnel]]
 hostnames = ["app.example.com", "api.example.com", "admin.example.com"]

@@ -182,8 +182,8 @@ fn relay_cert_uses_xdg_defaults_when_paths_omitted_and_ignores_endpoint_config_t
         .assert()
         .success();
 
-    let cert_path = xdg_data_home.join("runewarp/relay/relay.crt");
-    let key_path = xdg_data_home.join("runewarp/relay/relay.key");
+    let cert_path = xdg_data_home.join("runewarp/relay.crt");
+    let key_path = xdg_data_home.join("runewarp/relay.key");
     assert_exists(&cert_path);
     assert_exists(&key_path);
     let (sans, _, _) = parse_cert_sans_and_expiry(&cert_path);

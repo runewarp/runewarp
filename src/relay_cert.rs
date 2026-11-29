@@ -192,8 +192,8 @@ mod tests {
     #[test]
     fn generates_p256_self_signed_end_entity_cert_with_no_expiry_and_san() {
         let dir = tempdir().unwrap();
-        let cert_path = dir.path().join("relay/relay.crt");
-        let key_path = dir.path().join("relay/relay.key");
+        let cert_path = dir.path().join("runewarp/relay.crt");
+        let key_path = dir.path().join("runewarp/relay.key");
         let hostname = RelayHostname::try_from("Relay.Example.Com.").unwrap();
 
         generate_self_signed_relay_certificate(&cert_path, &key_path, &hostname).unwrap();

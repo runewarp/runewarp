@@ -24,8 +24,11 @@ use x509_parser::parse_x509_certificate;
 
 use crate::cert_file_ops;
 
-/// Default identity key filename inside each role's XDG data directory.
+/// Default Endpoint identity key filename inside the Runewarp XDG data directory.
 pub const IDENTITY_KEY_FILENAME: &str = "identity.key";
+
+/// Default managed Relay identity key filename inside the Runewarp XDG data directory.
+pub const RELAY_IDENTITY_KEY_FILENAME: &str = "relay-identity.key";
 
 const IDENTITY_KEY_MODE: u32 = 0o600;
 const PKCS8_PEM_LABEL: &str = "PRIVATE KEY";

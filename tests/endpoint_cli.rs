@@ -90,7 +90,7 @@ fn serve_uses_xdg_default_config_toml_and_rejects_legacy_tables() {
         xdg_runewarp_dir.join("config.toml"),
         r#"
 relays = ["tunnel.example.test"]
-identity-key = "missing-endpoint/identity.key"
+identity-key = "missing-key-dir/identity.key"
 
 [[serve]]
 backend = "127.0.0.1:443"
@@ -107,7 +107,7 @@ backend = "127.0.0.1:443"
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-endpoint"), "{stderr}");
+    assert!(stderr.contains("missing-key-dir"), "{stderr}");
     assert!(stderr.contains("Hint: runewarp identity init"), "{stderr}");
     assert!(!stderr.contains("cwd-ignored"));
     assert!(!stderr.contains("--config"));
@@ -139,7 +139,7 @@ fn serve_uses_a_custom_config_path_and_includes_config_in_hint() {
         tempdir.path().join("custom.toml"),
         r#"
 relays = ["tunnel.example.test"]
-identity-key = "missing-endpoint/identity.key"
+identity-key = "missing-key-dir/identity.key"
 
 [[serve]]
 backend = "127.0.0.1:443"
@@ -155,7 +155,7 @@ backend = "127.0.0.1:443"
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-endpoint"), "{stderr}");
+    assert!(stderr.contains("missing-key-dir"), "{stderr}");
     assert!(
         stderr.contains("Hint: runewarp identity init --config custom.toml"),
         "{stderr}"
@@ -241,7 +241,7 @@ fn discovered_config_remains_authoritative_when_runtime_flags_are_present()
     fs::create_dir_all(&xdg_runewarp_dir)?;
     fs::write(
         xdg_runewarp_dir.join("config.toml"),
-        "identity-key = \"missing-endpoint/identity.key\"\n",
+        "identity-key = \"missing-key-dir/identity.key\"\n",
     )?;
 
     let assert = Command::cargo_bin("runewarp")?
@@ -260,7 +260,7 @@ fn discovered_config_remains_authoritative_when_runtime_flags_are_present()
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
 
-    assert!(stderr.contains("missing-endpoint"), "{stderr}");
+    assert!(stderr.contains("missing-key-dir"), "{stderr}");
     assert!(stderr.contains("Hint: runewarp identity init"), "{stderr}");
     assert!(!stderr.contains("failed to read"));
     Ok(())

@@ -639,3 +639,157 @@ fn invalid_state() -> io::Error {
         "invalid committed Relay certificate state",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls_acme::caches::DirCache;
+    use rustls_acme::{AccountCache, CertCache};
+
+    use super::{CertificateStore, RelayCertificateSnapshot};
+    use crate::relay_certificate::{CertificateOwner, CertificateValidation};
+
+    const DIRECTORY_URL: &str = "https://ca.example.test/directory";
+    const CONTACT: &str = "mailto:admin@example.test";
+    const RELAY_HOSTNAME: &str = "tunnel.example.test";
+    const PUBLIC_HOSTNAME: &str = "app.example.test";
+
+    /// One CA signs both roles' leaves, so the Relay policy would accept the Endpoint
+    /// certificate on trust alone. Only its hostname keeps it out of the Relay store.
+    fn issue(issuer: &Issuer<'_, KeyPair>, hostname: &str) -> Vec<u8> {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![hostname.to_owned()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::days(90);
+        let leaf = params.signed_by(&key, issuer).unwrap();
+        format!("{}{}", key.serialize_pem(), leaf.pem()).into_bytes()
+    }
+
+    fn file_names(directory: &std::path::Path) -> BTreeSet<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn relay_store_and_endpoint_cache_share_one_state_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let shared = tempdir.path().join("acme");
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let relay_pem = issue(&issuer, RELAY_HOSTNAME);
+        let endpoint_pem = issue(&issuer, PUBLIC_HOSTNAME);
+
+        let relay_domains = vec![RELAY_HOSTNAME.to_owned()];
+        let endpoint_domains = vec![PUBLIC_HOSTNAME.to_owned()];
+        let contacts = vec![CONTACT.to_owned()];
+
+        // The Relay takes ownership first, then the Endpoint writes its rustls-acme
+        // cache into the same directory before the Relay opens its store.
+        let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
+        let endpoint = DirCache::new(shared.clone());
+        let account = rustls_acme::acme::Account::generate_key_pair();
+        endpoint
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+        endpoint
+            .store_cert(&endpoint_domains, DIRECTORY_URL, &endpoint_pem)
+            .await
+            .unwrap();
+
+        let policy = CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let relay = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
+        relay.import_legacy().await.unwrap();
+
+        // Legacy import ignores the Endpoint certificate. The account is shared on
+        // purpose: one email means one Let's Encrypt account for both roles.
+        assert_eq!(
+            relay
+                .load_cert(&relay_domains, DIRECTORY_URL)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            relay.load_account(&contacts, DIRECTORY_URL).await.unwrap(),
+            Some(account.clone())
+        );
+
+        relay
+            .store_cert(&relay_domains, DIRECTORY_URL, &relay_pem)
+            .await
+            .unwrap();
+
+        // Neither role reads the other's certificate.
+        assert_eq!(
+            endpoint
+                .load_cert(&relay_domains, DIRECTORY_URL)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            endpoint
+                .load_cert(&endpoint_domains, DIRECTORY_URL)
+                .await
+                .unwrap(),
+            Some(endpoint_pem)
+        );
+        assert!(
+            relay
+                .load_cert(&endpoint_domains, DIRECTORY_URL)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            relay
+                .export_snapshot(Duration::from_secs(7200))
+                .unwrap()
+                .fingerprint(),
+            RelayCertificateSnapshot::validate(&relay_pem, &policy, policy.now())
+                .unwrap()
+                .fingerprint()
+        );
+
+        let top_level = file_names(&shared);
+        let relay_entries: BTreeSet<String> = ["committed", "owner.lock"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let endpoint_entries: BTreeSet<String> =
+            top_level.difference(&relay_entries).cloned().collect();
+        assert!(relay_entries.is_subset(&top_level), "{top_level:?}");
+        assert_eq!(endpoint_entries.len(), 2, "{top_level:?}");
+        assert!(
+            endpoint_entries
+                .iter()
+                .all(|name| name.starts_with("cached_account_") || name.starts_with("cached_cert_")),
+            "{top_level:?}"
+        );
+        assert!(
+            file_names(&shared.join("committed"))
+                .iter()
+                .all(|name| !name.starts_with("cached_")),
+        );
+        assert!(file_names(&shared.join("committed")).contains("current.json"));
+    }
+}

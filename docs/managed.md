@@ -61,12 +61,12 @@ Managed mode is enabled when an effective Control address is present after confi
 | Address shape | DNS hostname with optional port; default port `443`; schemes, paths, and IP literals rejected |
 | Trust | System roots by default, or exclusive PEM bundle via root `ca-file` / `--ca-file` (no implicit default CA path; on `serve`, `ca-file` governs both Control and Relays) |
 | Static exclusivity | Managed Relay forbids `[[tunnel]]`; Managed Endpoint forbids `relays` and `--relay` |
-| Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (defaults to `$XDG_DATA_HOME/runewarp/relay/identity.key`) |
-| Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (defaults to `$XDG_DATA_HOME/runewarp/endpoint/identity.key`) for Tunnel and Control mTLS |
+| Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key`); create it with `runewarp identity init --key <path>` |
+| Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (defaults to `$XDG_DATA_HOME/runewarp/identity.key`) for Tunnel and Control mTLS |
 | Mode switch | Static↔managed requires config replacement plus process restart; no in-process switch or static fallback |
 | Restart | Applied input and revision are memory-only; a fresh process waits for a new first snapshot |
 
-Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md).
+Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md). The two roles keep separate key files, so a Relay and an Endpoint on one host never share an identity fingerprint. See [Managed Relay setup](usage.md#managed-relay-setup) for creating the Relay key.
 
 ## Trust and identities
 

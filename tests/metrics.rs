@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use runewarp::{
-    ClientAdmission, ClientConfig, ClientRuntime, ClientTlsMode, LogLevel, OrderlyShutdown, Server,
-    ServerAddress, ServerAdmission, ServerAuthorization, ServerBindConfig, ServerTunnelConfig,
+    EndpointAdmission, EndpointConfig, EndpointRuntime, EndpointTlsMode, LogLevel, OrderlyShutdown,
+    Relay, RelayAddress, RelayAdmission, RelayAuthorization, RelayBindConfig, RelayTunnelConfig,
     ServiceConfig, ShutdownMode,
 };
 use rustls::pki_types::pem::PemObject;
@@ -90,23 +90,23 @@ async fn eventually(address: SocketAddr, expected: &[(&str, f64)]) -> Result<Str
 }
 
 struct Fixture {
-    hostname: runewarp::ServerHostname,
+    hostname: runewarp::RelayHostname,
     cert: rcgen::CertifiedKey<rcgen::KeyPair>,
-    authorized: common::GeneratedClientIdentity,
-    authorization: ServerAuthorization,
+    authorized: common::GeneratedEndpointIdentity,
+    authorization: RelayAuthorization,
 }
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let hostname: runewarp::ServerHostname = "localhost".try_into().expect("literal hostname");
-        let authorized = common::generate_client_identity()?;
+        let hostname: runewarp::RelayHostname = "localhost".try_into().expect("literal hostname");
+        let authorized = common::generate_endpoint_identity()?;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-        let authorization = ServerAuthorization::from_static_tunnels(
+        let authorization = RelayAuthorization::from_static_tunnels(
             &hostname,
-            &[ServerTunnelConfig {
+            &[RelayTunnelConfig {
                 id: None,
                 public_hostnames: vec!["app.example.test".try_into().expect("literal hostname")],
-                authorized_client_identities: vec![authorized.client_identity.clone()],
+                authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
             }],
         )?;
         Ok(Self {
@@ -121,32 +121,32 @@ impl Fixture {
         &self,
         tunnel_bind_addrs: Vec<SocketAddr>,
         metrics_bind_addr: SocketAddr,
-    ) -> Result<Server> {
-        Ok(Server::bind(ServerBindConfig {
-            public_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+    ) -> Result<Relay> {
+        Ok(Relay::bind(RelayBindConfig {
+            visitor_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
             tunnel_connection_bind_addrs: tunnel_bind_addrs,
             readiness_bind_addr: None,
             metrics_bind_addr: Some(metrics_bind_addr),
-            server_hostname: self.hostname.clone(),
+            relay_hostname: self.hostname.clone(),
             authorization: self.authorization.clone(),
-            public_tls_config: None,
-            quic_server_config: runewarp::make_server_tunnel_h3_config(
+            visitor_tls_config: None,
+            quic_server_config: runewarp::make_relay_tunnel_h3_config(
                 vec![self.cert.cert.der().clone()],
                 PrivatePkcs8KeyDer::from(self.cert.signing_key.serialize_der()).into(),
                 Arc::new(self.authorization.clone()),
             )?,
-            admission: ServerAdmission::Static,
+            admission: RelayAdmission::Static,
         })
         .await?)
     }
 
     fn quic_client_config(
         &self,
-        identity: &common::GeneratedClientIdentity,
+        identity: &common::GeneratedEndpointIdentity,
     ) -> Result<quinn::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert.cert.der().clone())?;
-        Ok(runewarp::make_client_tunnel_h3_config(
+        Ok(runewarp::make_endpoint_tunnel_h3_config(
             roots,
             CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
                 .collect::<std::result::Result<_, _>>()?,
@@ -171,13 +171,13 @@ fn ephemeral() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
 
-fn client_config(
+fn endpoint_config(
     directory: &std::path::Path,
     fixture: &Fixture,
     tunnel_port: u16,
     metrics_bind_address: SocketAddr,
-) -> Result<ClientConfig> {
-    client_config_with_backend(
+) -> Result<EndpointConfig> {
+    endpoint_config_with_backend(
         directory,
         fixture,
         tunnel_port,
@@ -186,38 +186,38 @@ fn client_config(
     )
 }
 
-fn client_config_with_backend(
+fn endpoint_config_with_backend(
     directory: &std::path::Path,
     fixture: &Fixture,
     tunnel_port: u16,
     metrics_bind_address: SocketAddr,
     backend_address: &str,
-) -> Result<ClientConfig> {
+) -> Result<EndpointConfig> {
     fs::write(directory.join("server-ca.pem"), fixture.cert.cert.pem())?;
     let identity_key = directory.join("client.key");
     fs::write(&identity_key, &fixture.authorized.private_key_pem)?;
-    let server_address = ServerAddress::parse(&format!("localhost:{tunnel_port}"))?;
-    Ok(ClientConfig {
+    let relay_address = RelayAddress::parse(&format!("localhost:{tunnel_port}"))?;
+    Ok(EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: Duration::from_secs(5),
         metrics_bind_address: Some(metrics_bind_address),
-        server_hostname: server_address.hostname().clone(),
-        server_port: server_address.port(),
-        server_addresses: vec![server_address],
+        relay_hostname: relay_address.hostname().clone(),
+        relay_port: relay_address.port(),
+        relay_addresses: vec![relay_address],
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        server_trust: runewarp::ClientServerTrust::CaFile(directory.join("server-ca.pem")),
+        relay_trust: runewarp::RelayTrust::CaFile(directory.join("server-ca.pem")),
         identity_key,
         services: vec![ServiceConfig {
             public_hostnames: None,
             backend_address: backend_address.to_owned(),
-            tls_mode: ClientTlsMode::Passthrough,
+            tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
         }],
-        public_cert_config: None,
+        service_cert_config: None,
         control: None,
-        admission: ClientAdmission::Static,
+        admission: EndpointAdmission::Static,
     })
 }
 
@@ -226,13 +226,13 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
     logs();
     let fixture = Fixture::new()?;
     let tunnel_addrs = dual_stack_tunnel_addrs()?;
-    let server = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
-    let server_metrics = server.metrics_addr().expect("server metrics bound");
+    let relay = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
+    let relay_metrics = relay.metrics_addr().expect("server metrics bound");
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
-    let server_shutdown = shutdown.clone();
-    let server_task = tokio::spawn(async move { server.run_with_shutdown(&shutdown).await });
+    let relay_shutdown = shutdown.clone();
+    let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
-    let idle = scrape(server_metrics).await?;
+    let idle = scrape(relay_metrics).await?;
     assert_eq!(sample(&idle, "runewarp_server_ready"), Some(1.0));
     assert_eq!(sample(&idle, "runewarp_server_draining"), Some(0.0));
     assert_eq!(
@@ -242,25 +242,25 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
 
     // Connect: a real Client runtime reaches the Server and offers credit.
     let directory = tempfile::tempdir()?;
-    let settings = client_config(
+    let settings = endpoint_config(
         directory.path(),
         &fixture,
         tunnel_addrs[0].port(),
         ephemeral(),
     )?;
     // Dual-stack wildcard: `localhost` may resolve to either loopback family.
-    let client =
-        ClientRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
-    let client_metrics = client.metrics_addr().expect("client metrics bound");
-    let (client_stop, client_stopped) = oneshot::channel::<()>();
-    let client_run = client.run(async move {
-        let _ = client_stopped.await;
+    let endpoint =
+        EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
+    let endpoint_metrics = endpoint.metrics_addr().expect("client metrics bound");
+    let (endpoint_stop, endpoint_stopped) = oneshot::channel::<()>();
+    let endpoint_run = endpoint.run(async move {
+        let _ = endpoint_stopped.await;
         Ok(ShutdownMode::Graceful)
     });
-    tokio::pin!(client_run);
+    tokio::pin!(endpoint_run);
     let connected_and_rejected = async {
         eventually(
-            server_metrics,
+            relay_metrics,
             &[
                 ("runewarp_server_tunnel_connections_accepted_total", 1.0),
                 ("runewarp_server_tunnel_connections", 1.0),
@@ -273,7 +273,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         )
         .await?;
         eventually(
-            client_metrics,
+            endpoint_metrics,
             &[
                 (
                     r#"runewarp_client_tunnel_connection_attempts_total{outcome="connected"}"#,
@@ -287,7 +287,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         .await?;
 
         // Reject: an identity no Tunnel authorizes fails the pinned-identity handshake.
-        let stranger = common::generate_client_identity()?;
+        let stranger = common::generate_endpoint_identity()?;
         let mut endpoint = quinn::Endpoint::client(ephemeral())?;
         endpoint.set_default_client_config(fixture.quic_client_config(&stranger)?);
         let _ = timeout(
@@ -296,7 +296,7 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         )
         .await?;
         eventually(
-            server_metrics,
+            relay_metrics,
             &[(
                 r#"runewarp_server_tunnel_connections_rejected_total{reason="unauthorized"}"#,
                 1.0,
@@ -306,25 +306,25 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::select! {
-        result = &mut client_run => {
+        result = &mut endpoint_run => {
             return Err(format!("client exited early: {:?}", result.err().map(|e| e.to_string())).into());
         }
         result = connected_and_rejected => {
             if let Err(error) = result {
-                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(client_metrics).await?, logs().read()).into());
+                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
             }
         }
     }
 
     // Close: graceful Client shutdown withdraws and closes its connection.
-    client_stop
+    endpoint_stop
         .send(())
         .map_err(|()| "client already stopped")?;
-    timeout(Duration::from_secs(10), client_run)
+    timeout(Duration::from_secs(10), endpoint_run)
         .await?
         .map_err(|error| error.to_string())?;
     let closed = eventually(
-        server_metrics,
+        relay_metrics,
         &[
             (
                 r#"runewarp_server_tunnel_connections_closed_total{reason="closed"}"#,
@@ -354,8 +354,8 @@ async fn scrapes_track_tunnel_connect_reject_and_close_on_both_roles() -> Result
         assert_eq!(sample(&closed, &series), Some(0.0), "{series}");
     }
 
-    server_shutdown.begin_fast();
-    timeout(Duration::from_secs(5), server_task).await???;
+    relay_shutdown.begin_fast();
+    timeout(Duration::from_secs(5), relay_task).await???;
     Ok(())
 }
 
@@ -365,12 +365,12 @@ async fn metrics_bind_failure_logs_an_error_and_keeps_serving() -> Result<()> {
     let fixture = Fixture::new()?;
     let occupied = std::net::TcpListener::bind(ephemeral())?;
     let taken = occupied.local_addr()?;
-    let server = fixture.bind(vec![ephemeral()], taken).await?;
-    assert_eq!(server.metrics_addr(), None);
-    let tunnel_addr = server.tunnel_addr()?;
+    let relay = fixture.bind(vec![ephemeral()], taken).await?;
+    assert_eq!(relay.metrics_addr(), None);
+    let tunnel_addr = relay.tunnel_addr()?;
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
-    let server_shutdown = shutdown.clone();
-    let server_task = tokio::spawn(async move { server.run_with_shutdown(&shutdown).await });
+    let relay_shutdown = shutdown.clone();
+    let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
     let mut endpoint = quinn::Endpoint::client(ephemeral())?;
     endpoint.set_default_client_config(fixture.quic_client_config(&fixture.authorized)?);
@@ -381,7 +381,7 @@ async fn metrics_bind_failure_logs_an_error_and_keeps_serving() -> Result<()> {
     .await??;
     let tunnel = timeout(
         Duration::from_secs(5),
-        runewarp::tunnel::ClientTunnel::establish(
+        runewarp::tunnel::EndpointTunnel::establish(
             connection,
             &fixture.hostname,
             Arc::new(tokio::sync::Semaphore::new(8)),
@@ -394,8 +394,8 @@ async fn metrics_bind_failure_logs_an_error_and_keeps_serving() -> Result<()> {
         "ERROR server metrics listener disabled: config-key=server.metrics-bind-address bind-address={taken}: bind failed:"
     );
     assert!(logs.read().contains(&expected), "{}", logs.read());
-    server_shutdown.begin_fast();
-    timeout(Duration::from_secs(5), server_task).await???;
+    relay_shutdown.begin_fast();
+    timeout(Duration::from_secs(5), relay_task).await???;
     Ok(())
 }
 
@@ -417,12 +417,12 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
     logs();
     let fixture = Fixture::new()?;
     let tunnel_addrs = dual_stack_tunnel_addrs()?;
-    let server = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
-    let server_metrics = server.metrics_addr().expect("server metrics bound");
-    let public = server.public_addr()?;
+    let relay = fixture.bind(tunnel_addrs.clone(), ephemeral()).await?;
+    let relay_metrics = relay.metrics_addr().expect("server metrics bound");
+    let public = relay.visitor_addr()?;
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
-    let server_shutdown = shutdown.clone();
-    let server_task = tokio::spawn(async move { server.run_with_shutdown(&shutdown).await });
+    let relay_shutdown = shutdown.clone();
+    let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
     // A plain TCP backend: passthrough forwards the Visitor's bytes untouched.
     let backend = tokio::net::TcpListener::bind(ephemeral()).await?;
@@ -437,30 +437,26 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
     });
 
     let directory = tempfile::tempdir()?;
-    let settings = client_config_with_backend(
+    let settings = endpoint_config_with_backend(
         directory.path(),
         &fixture,
         tunnel_addrs[0].port(),
         ephemeral(),
         &backend_address,
     )?;
-    let client =
-        ClientRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
-    let client_metrics = client.metrics_addr().expect("client metrics bound");
-    let (client_stop, client_stopped) = oneshot::channel::<()>();
-    let client_run = client.run(async move {
-        let _ = client_stopped.await;
+    let endpoint =
+        EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await?;
+    let endpoint_metrics = endpoint.metrics_addr().expect("client metrics bound");
+    let (endpoint_stop, endpoint_stopped) = oneshot::channel::<()>();
+    let endpoint_run = endpoint.run(async move {
+        let _ = endpoint_stopped.await;
         Ok(ShutdownMode::Fast)
     });
-    tokio::pin!(client_run);
+    tokio::pin!(endpoint_run);
 
     let hello = client_hello("app.example.test")?;
     let visitors = async {
-        eventually(
-            server_metrics,
-            &[("runewarp_server_tunnels_connected", 1.0)],
-        )
-        .await?;
+        eventually(relay_metrics, &[("runewarp_server_tunnels_connected", 1.0)]).await?;
 
         // An unauthorized hostname is rejected with a typed reason.
         let mut stranger = TcpStream::connect(public).await?;
@@ -480,8 +476,8 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
         assert_eq!(received, hello.len() + 4);
 
         let visitor_bytes = (hello.len() + 4) as f64;
-        let server_text = eventually(
-            server_metrics,
+        let relay_text = eventually(
+            relay_metrics,
             &[
                 ("runewarp_server_visitors_accepted_total", 2.0),
                 (
@@ -510,14 +506,14 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
             ],
         )
         .await?;
-        let rejected: f64 = server_text
+        let rejected: f64 = relay_text
             .lines()
             .filter(|line| line.starts_with("runewarp_server_visitors_rejected_total{"))
             .filter_map(|line| line.rsplit_once(' ')?.1.parse::<f64>().ok())
             .sum();
-        assert_eq!(rejected, 1.0, "{server_text}");
+        assert_eq!(rejected, 1.0, "{relay_text}");
         eventually(
-            client_metrics,
+            endpoint_metrics,
             &[
                 ("runewarp_client_visitors_handled_total", 1.0),
                 ("runewarp_client_visitors_active", 0.0),
@@ -540,23 +536,23 @@ async fn scrapes_track_visitor_stages_latency_and_bytes_on_both_roles() -> Resul
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::select! {
-        result = &mut client_run => {
+        result = &mut endpoint_run => {
             return Err(format!("client exited early: {:?}", result.err().map(|e| e.to_string())).into());
         }
         result = visitors => {
             if let Err(error) = result {
-                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(client_metrics).await?, logs().read()).into());
+                return Err(format!("{error}\nclient: {}\nlogs: {}", scrape(endpoint_metrics).await?, logs().read()).into());
             }
         }
     }
 
-    client_stop
+    endpoint_stop
         .send(())
         .map_err(|()| "client already stopped")?;
-    timeout(Duration::from_secs(10), client_run)
+    timeout(Duration::from_secs(10), endpoint_run)
         .await?
         .map_err(|error| error.to_string())?;
-    server_shutdown.begin_fast();
-    timeout(Duration::from_secs(5), server_task).await???;
+    relay_shutdown.begin_fast();
+    timeout(Duration::from_secs(5), relay_task).await???;
     Ok(())
 }

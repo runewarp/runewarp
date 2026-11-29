@@ -34,9 +34,9 @@ pub(crate) const KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
 /// UUIDv7 embeds its millisecond mint time, which it reveals. Generations from different processes
 /// sort by that timestamp only to the millisecond; Core never relies on their order.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub struct ServerRuntimeGeneration(Uuid);
+pub struct RelayRuntimeGeneration(Uuid);
 
-impl ServerRuntimeGeneration {
+impl RelayRuntimeGeneration {
     /// Mint a fresh generation for a starting Server process.
     pub fn generate() -> Self {
         Self(Uuid::now_v7())
@@ -54,13 +54,13 @@ impl ServerRuntimeGeneration {
     }
 }
 
-impl fmt::Display for ServerRuntimeGeneration {
+impl fmt::Display for RelayRuntimeGeneration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0.hyphenated(), formatter)
     }
 }
 
-impl fmt::Debug for ServerRuntimeGeneration {
+impl fmt::Debug for RelayRuntimeGeneration {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "ServerRuntimeGeneration({self})")
     }
@@ -70,10 +70,10 @@ impl fmt::Debug for ServerRuntimeGeneration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TunnelEventState {
     /// Generation of the Server runtime serving this connection.
-    pub server_generation: ServerRuntimeGeneration,
+    pub relay_generation: RelayRuntimeGeneration,
     /// Replacement hint: another runtime generation behind the same Server address that Clients
     /// may open a candidate connection to. `None` when the Server advertises no replacement.
-    pub replacement_generation: Option<ServerRuntimeGeneration>,
+    pub replacement_generation: Option<RelayRuntimeGeneration>,
 }
 
 #[derive(Serialize)]
@@ -117,23 +117,23 @@ impl TunnelEventError {
 
 impl TunnelEventState {
     /// Snapshot of a Server running `server_generation` with no replacement hint.
-    pub(crate) fn current(server_generation: ServerRuntimeGeneration) -> Self {
+    pub(crate) fn current(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
-            server_generation,
+            relay_generation,
             replacement_generation: None,
         }
     }
 
     /// The replacement hint, unless it names this snapshot's own generation.
-    pub(crate) fn hinted_replacement(&self) -> Option<ServerRuntimeGeneration> {
+    pub(crate) fn hinted_replacement(&self) -> Option<RelayRuntimeGeneration> {
         self.replacement_generation
-            .filter(|replacement| *replacement != self.server_generation)
+            .filter(|replacement| *replacement != self.relay_generation)
     }
 
     /// One complete `snapshot` SSE event.
     pub(crate) fn encode_sse(&self) -> Bytes {
         let wire = WireSnapshotOut {
-            generation: self.server_generation.to_string(),
+            generation: self.relay_generation.to_string(),
             replacement_generation: self.replacement_generation.map(|value| value.to_string()),
         };
         let data = serde_json::to_string(&wire)
@@ -148,16 +148,16 @@ impl TunnelEventState {
         }
         let wire: WireSnapshotIn =
             serde_json::from_str(data).map_err(|_| TunnelEventError::MalformedState)?;
-        let server_generation = ServerRuntimeGeneration::parse(&wire.generation)
+        let relay_generation = RelayRuntimeGeneration::parse(&wire.generation)
             .ok_or(TunnelEventError::InvalidGeneration)?;
         let replacement_generation = wire
             .replacement_generation
             .map(|value| {
-                ServerRuntimeGeneration::parse(&value).ok_or(TunnelEventError::MalformedState)
+                RelayRuntimeGeneration::parse(&value).ok_or(TunnelEventError::MalformedState)
             })
             .transpose()?;
         Ok(Self {
-            server_generation,
+            relay_generation,
             replacement_generation,
         })
     }
@@ -169,32 +169,32 @@ impl TunnelEventState {
 /// replacement hint wakes each live subscription, which writes only the latest snapshot: a
 /// subscription blocked on flow control coalesces intermediate changes instead of queueing them.
 #[derive(Clone, Debug)]
-pub struct ServerTunnelEvents {
+pub struct RelayTunnelEvents {
     snapshot: Arc<watch::Sender<TunnelEventState>>,
 }
 
-impl ServerTunnelEvents {
+impl RelayTunnelEvents {
     /// Source for a Server running `server_generation`, starting with no replacement hint.
-    pub fn new(server_generation: ServerRuntimeGeneration) -> Self {
+    pub fn new(relay_generation: RelayRuntimeGeneration) -> Self {
         Self {
             snapshot: Arc::new(watch::Sender::new(TunnelEventState::current(
-                server_generation,
+                relay_generation,
             ))),
         }
     }
 
     /// Generation of this Server runtime.
-    pub fn server_generation(&self) -> ServerRuntimeGeneration {
-        self.snapshot.borrow().server_generation
+    pub fn relay_generation(&self) -> RelayRuntimeGeneration {
+        self.snapshot.borrow().relay_generation
     }
 
     /// Advertise `replacement` to every live subscription, or clear the hint with `None`.
     ///
     /// A hint naming this runtime's own generation is suppressed, so one input can be published
     /// to both the old and new runtime. Publishing the advertised value again wakes nobody.
-    pub fn set_replacement_generation(&self, replacement: Option<ServerRuntimeGeneration>) {
+    pub fn set_replacement_generation(&self, replacement: Option<RelayRuntimeGeneration>) {
         self.snapshot.send_if_modified(|snapshot| {
-            let advertised = replacement.filter(|value| *value != snapshot.server_generation);
+            let advertised = replacement.filter(|value| *value != snapshot.relay_generation);
             let changed = snapshot.replacement_generation != advertised;
             snapshot.replacement_generation = advertised;
             changed
@@ -206,16 +206,16 @@ impl ServerTunnelEvents {
     }
 }
 
-impl From<ServerRuntimeGeneration> for ServerTunnelEvents {
-    fn from(server_generation: ServerRuntimeGeneration) -> Self {
-        Self::new(server_generation)
+impl From<RelayRuntimeGeneration> for RelayTunnelEvents {
+    fn from(relay_generation: RelayRuntimeGeneration) -> Self {
+        Self::new(relay_generation)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ServerRuntimeGeneration, ServerTunnelEvents, TUNNEL_EVENT_SSE_LIMITS, TunnelEventError,
+        RelayRuntimeGeneration, RelayTunnelEvents, TUNNEL_EVENT_SSE_LIMITS, TunnelEventError,
         TunnelEventState,
     };
     use crate::sse::{SseParseItem, SseParser};
@@ -223,8 +223,8 @@ mod tests {
     const GENERATION: &str = "01928f3e-7b6a-7c3d-8e4f-0123456789ab";
     const REPLACEMENT: &str = "01928f3e-9c1d-7fed-9cba-9876543210fe";
 
-    fn generation(value: &str) -> ServerRuntimeGeneration {
-        ServerRuntimeGeneration::parse(value).expect("valid generation")
+    fn generation(value: &str) -> RelayRuntimeGeneration {
+        RelayRuntimeGeneration::parse(value).expect("valid generation")
     }
 
     fn decode_wire(bytes: &[u8]) -> Result<TunnelEventState, TunnelEventError> {
@@ -238,8 +238,8 @@ mod tests {
 
     #[test]
     fn generations_are_time_ordered_uuidv7s_in_canonical_form() {
-        let first = ServerRuntimeGeneration::generate();
-        let second = ServerRuntimeGeneration::generate();
+        let first = RelayRuntimeGeneration::generate();
+        let second = RelayRuntimeGeneration::generate();
 
         assert_ne!(first, second);
         let rendered = first.to_string();
@@ -259,12 +259,12 @@ mod tests {
             rendered < second.to_string(),
             "later generations sort after earlier ones"
         );
-        assert_eq!(ServerRuntimeGeneration::parse(&rendered), Some(first));
+        assert_eq!(RelayRuntimeGeneration::parse(&rendered), Some(first));
     }
 
     #[test]
     fn generation_parsing_accepts_only_the_canonical_uuidv7_form() {
-        assert!(ServerRuntimeGeneration::parse(GENERATION).is_some());
+        assert!(RelayRuntimeGeneration::parse(GENERATION).is_some());
         for invalid in [
             "",
             "01928F3E-7B6A-7C3D-8E4F-0123456789AB",
@@ -277,7 +277,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef",
             "00000000-0000-0000-0000-000000000000",
         ] {
-            assert_eq!(ServerRuntimeGeneration::parse(invalid), None, "{invalid}");
+            assert_eq!(RelayRuntimeGeneration::parse(invalid), None, "{invalid}");
         }
     }
 
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn snapshot_with_a_hint_has_the_documented_wire_bytes_and_round_trips() {
         let state = TunnelEventState {
-            server_generation: generation(GENERATION),
+            relay_generation: generation(GENERATION),
             replacement_generation: Some(generation(REPLACEMENT)),
         };
 
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn published_hints_wake_subscribers_except_self_and_repeated_hints() {
-        let events = ServerTunnelEvents::new(generation(GENERATION));
+        let events = RelayTunnelEvents::new(generation(GENERATION));
         let mut subscriber = events.subscribe();
         subscriber.mark_unchanged();
 

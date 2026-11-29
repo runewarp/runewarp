@@ -23,47 +23,47 @@ Examples:
   runewarp server
   runewarp client";
 
-const SERVER_EXAMPLES: &str = "\
+const RELAY_EXAMPLES: &str = "\
 Examples:
   runewarp server
   runewarp server cert init --hostname tunnel.example.com";
 
-const SERVER_CERT_EXAMPLES: &str = "\
+const RELAY_CERT_EXAMPLES: &str = "\
 Examples:
   runewarp server cert init --hostname tunnel.example.com
   runewarp server cert renew";
 
-const CLIENT_EXAMPLES: &str = "\
+const ENDPOINT_EXAMPLES: &str = "\
 Examples:
   runewarp client
   runewarp client --server-address tunnel.example.com --backend-address 127.0.0.1:443
   runewarp client --server-address tunnel-a.example.com --server-address tunnel-b.example.com --backend-address 127.0.0.1:443";
 
-const CLIENT_IDENTITY_EXAMPLES: &str = "\
+const ENDPOINT_IDENTITY_EXAMPLES: &str = "\
 Examples:
   runewarp client identity init
   runewarp client identity show";
 
-const CLIENT_IDENTITY_LEAF_EXAMPLES: &str = "\
+const ENDPOINT_IDENTITY_LEAF_EXAMPLES: &str = "\
 Examples:
   runewarp client identity init --key ./client.key
   runewarp client identity show";
 
-const CLIENT_PUBLIC_CERT_EXAMPLES: &str = "\
+const SERVICE_CERT_EXAMPLES: &str = "\
 Examples:
   runewarp client public-cert init --hostname app.example.com
   runewarp client public-cert renew --hostname app.example.com";
 
-const CLIENT_PUBLIC_CERT_ROTATE_CA_EXAMPLES: &str = "\
+const SERVICE_CERT_ROTATE_CA_EXAMPLES: &str = "\
 Examples:
   runewarp client public-cert rotate-ca
   runewarp client -c client.toml public-cert rotate-ca";
 
-const SERVER_HEADER: &str = "Runewarp Server";
-const SERVER_CERT_HEADER: &str = "Runewarp Server Certificates";
-const CLIENT_HEADER: &str = "Runewarp Client";
-const CLIENT_IDENTITY_HEADER: &str = "Runewarp Client Identity";
-const CLIENT_PUBLIC_CERT_HEADER: &str = "Runewarp Public Hostname Certificates";
+const RELAY_HEADER: &str = "Runewarp Server";
+const RELAY_CERT_HEADER: &str = "Runewarp Server Certificates";
+const ENDPOINT_HEADER: &str = "Runewarp Client";
+const ENDPOINT_IDENTITY_HEADER: &str = "Runewarp Client Identity";
+const SERVICE_CERT_HEADER: &str = "Runewarp Public Hostname Certificates";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,19 +81,21 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum TopLevelCommand {
     /// Operate the Server runtime and setup commands.
-    Server(ServerArgs),
+    #[command(name = "server")]
+    Relay(RelayArgs),
     /// Operate the Client runtime and setup commands.
-    Client(ClientArgs),
+    #[command(name = "client")]
+    Endpoint(EndpointArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(
     about = "Operate the Server runtime and setup commands",
     long_about = None,
-    before_help = SERVER_HEADER,
-    after_help = SERVER_EXAMPLES
+    before_help = RELAY_HEADER,
+    after_help = RELAY_EXAMPLES
 )]
-pub struct ServerArgs {
+pub struct RelayArgs {
     /// Use an explicit config file instead of the default Runewarp config path.
     #[arg(short = 'c', long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
@@ -108,42 +110,42 @@ pub struct ServerArgs {
     #[arg(long, value_enum, value_name = "FORMAT")]
     pub log_format: Option<LogFormatArg>,
     #[command(subcommand)]
-    pub command: Option<ServerSubcommand>,
+    pub command: Option<RelaySubcommand>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ServerSubcommand {
+pub enum RelaySubcommand {
     /// Manage Server certificates.
-    Cert(ServerCertArgs),
+    Cert(RelayCertArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(
     about = "Manage Server certificates",
     long_about = None,
-    before_help = SERVER_CERT_HEADER,
+    before_help = RELAY_CERT_HEADER,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = SERVER_CERT_EXAMPLES
+    after_help = RELAY_CERT_EXAMPLES
 )]
-pub struct ServerCertArgs {
+pub struct RelayCertArgs {
     #[command(subcommand)]
-    pub command: ServerCertSubcommand,
+    pub command: RelayCertSubcommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ServerCertSubcommand {
+pub enum RelayCertSubcommand {
     /// Initialize Server certificates.
-    Init(ServerCertInitArgs),
+    Init(RelayCertInitArgs),
     /// Renew Server certificates.
-    Renew(ServerCertDirArgs),
+    Renew(RelayCertDirArgs),
     /// Rotate the Server CA.
-    RotateCa(ServerCertInitArgs),
+    RotateCa(RelayCertInitArgs),
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = SERVER_CERT_HEADER, after_help = SERVER_CERT_EXAMPLES)]
-pub struct ServerCertInitArgs {
+#[command(before_help = RELAY_CERT_HEADER, after_help = RELAY_CERT_EXAMPLES)]
+pub struct RelayCertInitArgs {
     /// Write certificate material into this directory.
     #[arg(long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
@@ -154,8 +156,8 @@ pub struct ServerCertInitArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = SERVER_CERT_HEADER, after_help = SERVER_CERT_EXAMPLES)]
-pub struct ServerCertDirArgs {
+#[command(before_help = RELAY_CERT_HEADER, after_help = RELAY_CERT_EXAMPLES)]
+pub struct RelayCertDirArgs {
     /// Read and write certificate material in this directory.
     #[arg(long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
@@ -165,16 +167,16 @@ pub struct ServerCertDirArgs {
 #[command(
     about = "Operate the Client runtime and setup commands",
     long_about = None,
-    before_help = CLIENT_HEADER,
-    after_help = CLIENT_EXAMPLES
+    before_help = ENDPOINT_HEADER,
+    after_help = ENDPOINT_EXAMPLES
 )]
-pub struct ClientArgs {
+pub struct EndpointArgs {
     /// Use an explicit config file instead of the default Runewarp config path.
     #[arg(short = 'c', long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
     /// Override the configured Server address for the runtime Client command.
-    #[arg(long, value_name = "HOSTNAME[:PORT]")]
-    pub server_address: Vec<String>,
+    #[arg(long = "server-address", value_name = "HOSTNAME[:PORT]")]
+    pub relay_address: Vec<String>,
     /// Supply a catch-all backend address for the runtime Client command.
     #[arg(long, value_name = "ADDRESS")]
     pub backend_address: Option<String>,
@@ -185,44 +187,45 @@ pub struct ClientArgs {
     #[arg(long, value_enum, value_name = "FORMAT")]
     pub log_format: Option<LogFormatArg>,
     #[command(subcommand)]
-    pub command: Option<ClientSubcommand>,
+    pub command: Option<EndpointSubcommand>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ClientSubcommand {
+pub enum EndpointSubcommand {
     /// Manage Client identity.
-    Identity(ClientIdentityArgs),
+    Identity(EndpointIdentityArgs),
     /// Manage Public hostname certificates.
-    PublicCert(ClientPublicCertArgs),
+    #[command(name = "public-cert")]
+    ServiceCert(ServiceCertArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(
     about = "Manage Public hostname certificates",
     long_about = None,
-    before_help = CLIENT_PUBLIC_CERT_HEADER,
+    before_help = SERVICE_CERT_HEADER,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = CLIENT_PUBLIC_CERT_EXAMPLES
+    after_help = SERVICE_CERT_EXAMPLES
 )]
-pub struct ClientPublicCertArgs {
+pub struct ServiceCertArgs {
     #[command(subcommand)]
-    pub command: ClientPublicCertSubcommand,
+    pub command: ServiceCertSubcommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ClientPublicCertSubcommand {
+pub enum ServiceCertSubcommand {
     /// Initialize Public hostname certificates.
-    Init(ClientPublicCertInitArgs),
+    Init(ServiceCertInitArgs),
     /// Renew Public hostname certificates.
-    Renew(ClientPublicCertRenewArgs),
+    Renew(ServiceCertRenewArgs),
     /// Rotate the Public hostname CA.
-    RotateCa(ClientPublicCertDirArgs),
+    RotateCa(ServiceCertDirArgs),
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = CLIENT_PUBLIC_CERT_HEADER, after_help = CLIENT_PUBLIC_CERT_EXAMPLES)]
-pub struct ClientPublicCertInitArgs {
+#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_EXAMPLES)]
+pub struct ServiceCertInitArgs {
     /// Write Public hostname certificate material into this directory.
     #[arg(long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
@@ -232,8 +235,8 @@ pub struct ClientPublicCertInitArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = CLIENT_PUBLIC_CERT_HEADER, after_help = CLIENT_PUBLIC_CERT_EXAMPLES)]
-pub struct ClientPublicCertRenewArgs {
+#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_EXAMPLES)]
+pub struct ServiceCertRenewArgs {
     /// Read and write Public hostname certificate material in this directory.
     #[arg(long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
@@ -244,8 +247,8 @@ pub struct ClientPublicCertRenewArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = CLIENT_PUBLIC_CERT_HEADER, after_help = CLIENT_PUBLIC_CERT_ROTATE_CA_EXAMPLES)]
-pub struct ClientPublicCertDirArgs {
+#[command(before_help = SERVICE_CERT_HEADER, after_help = SERVICE_CERT_ROTATE_CA_EXAMPLES)]
+pub struct ServiceCertDirArgs {
     /// Read and write Public hostname certificate material in this directory.
     #[arg(long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
@@ -255,29 +258,29 @@ pub struct ClientPublicCertDirArgs {
 #[command(
     about = "Manage Client identity",
     long_about = None,
-    before_help = CLIENT_IDENTITY_HEADER,
+    before_help = ENDPOINT_IDENTITY_HEADER,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = CLIENT_IDENTITY_EXAMPLES
+    after_help = ENDPOINT_IDENTITY_EXAMPLES
 )]
-pub struct ClientIdentityArgs {
+pub struct EndpointIdentityArgs {
     #[command(subcommand)]
-    pub command: ClientIdentitySubcommand,
+    pub command: EndpointIdentitySubcommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ClientIdentitySubcommand {
+pub enum EndpointIdentitySubcommand {
     /// Initialize Client identity.
-    Init(ClientIdentityKeyArgs),
+    Init(EndpointIdentityKeyArgs),
     /// Rotate Client identity.
-    Rotate(ClientIdentityKeyArgs),
+    Rotate(EndpointIdentityKeyArgs),
     /// Show the Client identity fingerprint.
-    Show(ClientIdentityKeyArgs),
+    Show(EndpointIdentityKeyArgs),
 }
 
 #[derive(Debug, Args)]
-#[command(before_help = CLIENT_IDENTITY_HEADER, after_help = CLIENT_IDENTITY_LEAF_EXAMPLES)]
-pub struct ClientIdentityKeyArgs {
+#[command(before_help = ENDPOINT_IDENTITY_HEADER, after_help = ENDPOINT_IDENTITY_LEAF_EXAMPLES)]
+pub struct EndpointIdentityKeyArgs {
     /// Read and write the Client identity key at this path.
     #[arg(long = "key", value_name = "PATH")]
     pub key: Option<PathBuf>,

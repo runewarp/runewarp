@@ -5,10 +5,10 @@
 //! a scrape only loads atomics and never takes a lock or walks Tunnel pools. Labels come from
 //! code-enumerated values only, so the series count is fixed per role. See `docs/metrics.md`.
 
-mod client;
 mod counted_io;
 mod endpoint;
-mod server;
+mod listener;
+mod relay;
 
 use std::fmt;
 use std::sync::Arc;
@@ -21,14 +21,14 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::{Registry, Unit};
 
-pub(crate) use self::client::{
-    BackendDirection, ClientMetrics, ClientTunnelAttemptOutcome, ClientVisitor,
-    ClientVisitorRejectReason, CreditGauges,
-};
 pub(crate) use self::counted_io::CountedIo;
-pub(crate) use self::endpoint::MetricsEndpoint;
-pub(crate) use self::server::{
-    AcmeMetricEvent, AdmissionInUse, ServerAdmissionGauges, ServerMetrics, TunnelCloseReason,
+pub(crate) use self::endpoint::{
+    BackendDirection, CreditGauges, EndpointMetrics, EndpointTunnelAttemptOutcome, EndpointVisitor,
+    EndpointVisitorRejectReason,
+};
+pub(crate) use self::listener::MetricsListener;
+pub(crate) use self::relay::{
+    AcmeMetricEvent, AdmissionInUse, RelayAdmissionGauges, RelayMetrics, TunnelCloseReason,
     TunnelRejectReason, VisitorCloseOutcome, VisitorDirection, VisitorRejectReason, VisitorTracker,
 };
 

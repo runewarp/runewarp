@@ -5,38 +5,38 @@ use super::*;
 #[tokio::test]
 async fn session_opens_only_after_the_gate_and_establishment_waits_for_connect() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let mut server = raw_server(server_connection).await;
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let mut relay = raw_relay(relay_connection).await;
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             no_credit(),
             fast_timing(),
         )
         .await
     });
-    let (request, mut events) = accept_raw_request(&mut server).await;
+    let (request, mut events) = accept_raw_request(&mut relay).await;
     assert_eq!(request.method(), Method::GET);
     assert_eq!(events.id().into_inner(), 0);
     respond_events(&mut events, b": keepalive\n\n").await;
     assert!(
-        timeout(Duration::from_millis(50), server.accept())
+        timeout(Duration::from_millis(50), relay.accept())
             .await
             .is_err()
     );
-    assert!(!client.is_finished(), "comments do not pass the gate");
+    assert!(!endpoint.is_finished(), "comments do not pass the gate");
 
     events
-        .send_data(TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse())
+        .send_data(TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse())
         .await
         .expect("valid state");
-    let (request, mut session) = accept_raw_request(&mut server).await;
+    let (request, mut session) = accept_raw_request(&mut relay).await;
     assert_eq!(request.method(), Method::CONNECT);
     assert_eq!(request.uri().path(), "/v1/tunnel/session");
     assert_eq!(
         request.uri().authority().expect("authority").host(),
-        SERVER_NAME
+        RELAY_NAME
     );
     assert_eq!(
         request.extensions().get::<h3::ext::Protocol>(),
@@ -48,7 +48,7 @@ async fn session_opens_only_after_the_gate_and_establishment_waits_for_connect()
         "session uses the full CONNECT ID"
     );
     assert!(
-        !client.is_finished(),
+        !endpoint.is_finished(),
         "CONNECT response is part of establishment"
     );
     session
@@ -60,18 +60,18 @@ async fn session_opens_only_after_the_gate_and_establishment_waits_for_connect()
         )
         .await
         .expect("accept session");
-    let client = timeout(STEP, client)
+    let endpoint = timeout(STEP, endpoint)
         .await
         .expect("established")
         .expect("task")
         .expect("session established");
-    drop(client);
+    drop(endpoint);
 }
 
 async fn session_request(sender: &mut RawSendRequest, path: &str) -> RawClientStream {
     let mut request = Request::builder()
         .method(Method::CONNECT)
-        .uri(format!("https://{SERVER_NAME}{path}"))
+        .uri(format!("https://{RELAY_NAME}{path}"))
         .body(())
         .expect("session request");
     request
@@ -81,22 +81,22 @@ async fn session_request(sender: &mut RawSendRequest, path: &str) -> RawClientSt
 }
 
 #[tokio::test]
-async fn server_accepts_session_four_rejects_duplicate_and_wrong_path_and_keeps_serving() {
+async fn relay_accepts_session_four_rejects_duplicate_and_wrong_path_and_keeps_serving() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish_with_timing(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish_with_timing(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
         fast_timing(),
     )
     .await
     .expect("Server");
-    let (mut sender, driver) = raw_client(client_connection).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
     let (_, mut events) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}"),
+        &format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"),
     )
     .await;
     assert!(read_event_block(&mut events).await.is_some());
@@ -129,12 +129,12 @@ async fn server_accepts_session_four_rejects_duplicate_and_wrong_path_and_keeps_
         let (response, _) = raw_request(
             &mut sender,
             Method::GET,
-            &format!("https://{SERVER_NAME}/unknown"),
+            &format!("https://{RELAY_NAME}/unknown"),
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    server.close(b"test complete");
+    relay.close(b"test complete");
     driver.abort();
 }
 
@@ -142,18 +142,18 @@ async fn server_accepts_session_four_rejects_duplicate_and_wrong_path_and_keeps_
 const CLOSE_CAPSULE: &[u8] = &[0x68, 0x43, 0x04, 0, 0, 0, 0];
 
 #[tokio::test]
-async fn client_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
+async fn endpoint_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let _server = ServerTunnel::establish_with_timing(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let _relay = RelayTunnel::establish_with_timing(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
         fast_timing(),
     )
     .await
     .expect("Server");
-    let (mut sender, driver) = raw_client(client_connection.clone()).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let mut session = session_request(&mut sender, "/v1/tunnel/session").await;
     assert_eq!(
         session.recv_response().await.expect("accepted").status(),
@@ -163,7 +163,7 @@ async fn client_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
         .send_data(Bytes::from_static(CLOSE_CAPSULE))
         .await
         .expect("close capsule");
-    let error = timeout(STEP, client_connection.closed())
+    let error = timeout(STEP, endpoint_connection.closed())
         .await
         .expect("Server observes session close");
     assert_eq!(
@@ -174,27 +174,27 @@ async fn client_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
 }
 
 #[tokio::test]
-async fn server_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
+async fn relay_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let mut server = raw_server(server_connection.clone()).await;
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let mut relay = raw_relay(relay_connection.clone()).await;
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             no_credit(),
             fast_timing(),
         )
         .await
     });
-    let (_, mut events) = accept_raw_request(&mut server).await;
+    let (_, mut events) = accept_raw_request(&mut relay).await;
     respond_events(
         &mut events,
-        &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+        &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
     )
     .await;
-    let mut session = accept_raw_session(&mut server).await;
-    let _client = timeout(STEP, client)
+    let mut session = accept_raw_session(&mut relay).await;
+    let _endpoint = timeout(STEP, endpoint)
         .await
         .expect("established")
         .expect("task")
@@ -203,7 +203,7 @@ async fn server_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
         .send_data(Bytes::from_static(CLOSE_CAPSULE))
         .await
         .expect("close capsule");
-    let error = timeout(STEP, server_connection.closed())
+    let error = timeout(STEP, relay_connection.closed())
         .await
         .expect("Client observes session close");
     assert_eq!(
@@ -215,18 +215,18 @@ async fn server_session_close_capsule_closes_tunnel_even_if_fin_is_withheld() {
 #[tokio::test]
 async fn stalled_classifiers_are_evicted_at_the_signaling_deadline_and_connection_keeps_serving() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let _server = ServerTunnel::establish_with_timing(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let _relay = RelayTunnel::establish_with_timing(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
         fast_timing(),
     )
     .await
     .expect("Server");
-    let (mut sender, driver) = raw_client(client_connection.clone()).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     // One byte of a two-byte frame type is enough to leave a classifier waiting.
-    let (mut send, mut recv) = client_connection.open_bi().await.expect("raw stream");
+    let (mut send, mut recv) = endpoint_connection.open_bi().await.expect("raw stream");
     send.write_all(&[0x40]).await.expect("incomplete prefix");
     assert!(
         timeout(STEP, send.stopped())
@@ -244,7 +244,7 @@ async fn stalled_classifiers_are_evicted_at_the_signaling_deadline_and_connectio
     let (response, _) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}/unknown"),
+        &format!("https://{RELAY_NAME}/unknown"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -256,37 +256,37 @@ async fn a_request_below_goaway_can_finish_headers_after_a_classifier_gap() {
     use h3::proto::varint::VarInt;
     use h3::qpack::{HeaderField, encode_stateless};
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = Arc::new(
-        ServerTunnel::establish_with_timing(
-            server_connection,
-            server_hostname(),
-            ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = Arc::new(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
             fast_timing(),
         )
         .await
         .expect("Server"),
     );
-    let (mut sender, driver) = raw_client(client_connection.clone()).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let (response, _) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}/unknown"),
+        &format!("https://{RELAY_NAME}/unknown"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let (mut stalled, _stalled_recv) = client_connection.open_bi().await.expect("stream four");
+    let (mut stalled, _stalled_recv) = endpoint_connection.open_bi().await.expect("stream four");
     stalled
         .write_all(&[0x40])
         .await
         .expect("incomplete classifier");
     let (mut second_stalled, _second_recv) =
-        client_connection.open_bi().await.expect("stream eight");
+        endpoint_connection.open_bi().await.expect("stream eight");
     second_stalled
         .write_all(&[0x40])
         .await
         .expect("second incomplete classifier");
-    let (mut send, mut recv) = client_connection.open_bi().await.expect("request twelve");
+    let (mut send, mut recv) = endpoint_connection.open_bi().await.expect("request twelve");
     assert_eq!(send.id().index(), 3);
     let mut block = Vec::new();
     encode_stateless(
@@ -294,7 +294,7 @@ async fn a_request_below_goaway_can_finish_headers_after_a_classifier_gap() {
         [
             HeaderField::new(":method", "GET"),
             HeaderField::new(":scheme", "https"),
-            HeaderField::new(":authority", SERVER_NAME),
+            HeaderField::new(":authority", RELAY_NAME),
             HeaderField::new(":path", "/unknown"),
         ],
     )
@@ -309,13 +309,13 @@ async fn a_request_below_goaway_can_finish_headers_after_a_classifier_gap() {
     let (response, _) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}/unknown"),
+        &format!("https://{RELAY_NAME}/unknown"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let shutdown = tokio::spawn({
-        let server = server.clone();
-        async move { server.shutdown(STEP).await }
+        let relay = relay.clone();
+        async move { relay.shutdown(STEP).await }
     });
     // Eviction observes shutdown without depending on a timer or task scheduling.
     timeout(STEP, stalled.stopped())
@@ -339,7 +339,7 @@ async fn a_request_below_goaway_can_finish_headers_after_a_classifier_gap() {
 type ClientSession =
     h3_webtransport::client::WebTransportSession<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-async fn session_client(
+async fn session_endpoint(
     connection: quinn::Connection,
 ) -> (RawSendRequest, ClientSession, JoinHandle<()>) {
     let (core, sender) = h3::client::builder()
@@ -351,7 +351,7 @@ async fn session_client(
         .build(h3_quinn::Connection::new(connection))
         .await
         .expect("H3 Client");
-    let (mut driver, mut client) = h3_webtransport::client::new(
+    let (mut driver, mut endpoint) = h3_webtransport::client::new(
         core,
         sender,
         h3_webtransport::client::Limits {
@@ -362,19 +362,19 @@ async fn session_client(
     let task = tokio::spawn(async move {
         let _ = driver.wait_idle().await;
     });
-    let mut sender = client.send_request();
+    let mut sender = endpoint.send_request();
     let (_, mut events) = raw_request(
         &mut sender,
         Method::GET,
-        &format!("https://{SERVER_NAME}{TUNNEL_EVENTS_PATH}"),
+        &format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"),
     )
     .await;
     read_event_block(&mut events).await.expect("gate");
-    let session = client
+    let session = endpoint
         .connect(
             Request::builder()
                 .method(Method::CONNECT)
-                .uri(format!("https://{SERVER_NAME}/v1/tunnel/session"))
+                .uri(format!("https://{RELAY_NAME}/v1/tunnel/session"))
                 .body(())
                 .expect("CONNECT"),
         )
@@ -392,29 +392,29 @@ async fn session_client(
 async fn authorization_revocation_ends_the_session_and_connection() {
     use crate::RoleAdapter;
     let fixture = Fixture::new().expect("fixture");
-    let server = crate::Server::bind(crate::ServerBindConfig {
-        public_bind_addrs: vec![localhost(0)],
+    let relay = crate::Relay::bind(crate::RelayBindConfig {
+        visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
         readiness_bind_addr: None,
         metrics_bind_addr: None,
-        server_hostname: server_hostname(),
-        authorization: crate::ServerAuthorization::empty_managed(),
-        public_tls_config: None,
+        relay_hostname: relay_hostname(),
+        authorization: crate::RelayAuthorization::empty_managed(),
+        visitor_tls_config: None,
         quic_server_config: fixture.server_config.clone(),
-        admission: crate::ServerAdmission::Managed,
+        admission: crate::RelayAdmission::Managed,
     })
     .await
     .expect("bind Server");
-    let address = server.tunnel_addr().expect("Tunnel address");
-    let mut authorization = server.authorization_adapter();
+    let address = relay.tunnel_addr().expect("Tunnel address");
+    let mut authorization = relay.authorization_adapter();
     authorization
-        .apply(crate::ServerManagedInput {
-            tunnels: vec![crate::ServerTunnelConfig {
+        .apply(crate::RelayManagedInput {
+            tunnels: vec![crate::RelayTunnelConfig {
                 id: Some(crate::TunnelId::parse("test").expect("Tunnel ID")),
                 public_hostnames: vec![
                     crate::PublicHostname::try_from("app.example.test").expect("hostname"),
                 ],
-                authorized_client_identities: vec![fixture.client_identity.clone()],
+                authorized_endpoint_identities: vec![fixture.endpoint_identity.clone()],
             }],
             replacement_generation: None,
             drain: false,
@@ -422,19 +422,19 @@ async fn authorization_revocation_ends_the_session_and_connection() {
         .await
         .expect("authorize Client");
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(server.run_until_shutdown(async {
+    let relay = tokio::spawn(relay.run_until_shutdown(async {
         let _ = stopped.await;
         crate::ShutdownMode::Fast
     }));
     let connection = fixture
-        .client_endpoint
-        .connect(address, SERVER_NAME)
+        .endpoint_quic
+        .connect(address, RELAY_NAME)
         .expect("connect")
         .await
         .expect("mTLS");
-    let (_sender, session, driver) = session_client(connection.clone()).await;
+    let (_sender, session, driver) = session_endpoint(connection.clone()).await;
     authorization
-        .apply(crate::ServerManagedInput {
+        .apply(crate::RelayManagedInput {
             tunnels: vec![],
             replacement_generation: None,
             drain: false,
@@ -455,7 +455,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             .is_err()
     );
     stop.send(()).expect("shutdown");
-    timeout(STEP, server)
+    timeout(STEP, relay)
         .await
         .expect("Server shutdown")
         .expect("task")
@@ -465,8 +465,8 @@ async fn authorization_revocation_ends_the_session_and_connection() {
 
 type ServerSession = h3_webtransport::server::Session<h3_quinn::Connection, Bytes>;
 
-async fn session_server(connection: quinn::Connection) -> (ServerSession, JoinHandle<()>) {
-    let core = raw_server(connection).await;
+async fn session_relay(connection: quinn::Connection) -> (ServerSession, JoinHandle<()>) {
+    let core = raw_relay(connection).await;
     let (mut driver, acceptor) = h3_webtransport::server::new(core, Default::default());
     let (send, received) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -477,7 +477,7 @@ async fn session_server(connection: quinn::Connection) -> (ServerSession, JoinHa
             if request.method() == Method::GET {
                 respond_events(
                     &mut stream,
-                    &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+                    &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
                 )
                 .await;
                 events.push(stream);
@@ -493,18 +493,18 @@ async fn session_server(connection: quinn::Connection) -> (ServerSession, JoinHa
 #[tokio::test]
 async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection.clone(),
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection.clone(),
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server");
-    let (_sender, session, driver) = session_client(client_connection.clone()).await;
-    let shared = server.shared_state_for_test();
-    client_connection.close(0x100_u32.into(), b"connection loss");
-    timeout(STEP, server.closed())
+    let (_sender, session, driver) = session_endpoint(endpoint_connection.clone()).await;
+    let shared = relay.shared_state_for_test();
+    endpoint_connection.close(0x100_u32.into(), b"connection loss");
+    timeout(STEP, relay.closed())
         .await
         .expect("Server connection ends");
     assert!(
@@ -523,16 +523,16 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
     .expect("Server driver and WebTransport session observer release connection state");
     driver.abort();
 
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let hostname = server_hostname();
-    let (session, client) = tokio::join!(
-        session_server(server_connection.clone()),
-        ClientTunnel::establish(client_connection.clone(), &hostname, no_credit()),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let hostname = relay_hostname();
+    let (session, endpoint) = tokio::join!(
+        session_relay(relay_connection.clone()),
+        EndpointTunnel::establish(endpoint_connection.clone(), &hostname, no_credit()),
     );
     let (session, driver) = session;
-    let mut client = client.expect("Client");
-    server_connection.close(0x100_u32.into(), b"connection loss");
-    timeout(STEP, client.closed())
+    let mut endpoint = endpoint.expect("Client");
+    relay_connection.close(0x100_u32.into(), b"connection loss");
+    timeout(STEP, endpoint.closed())
         .await
         .expect("Client connection ends");
     assert!(
@@ -541,7 +541,7 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
             .expect("Server session ends")
             .is_err()
     );
-    timeout(STEP, client.session_observer_stopped_for_test())
+    timeout(STEP, endpoint.session_observer_stopped_for_test())
         .await
         .expect("Client WebTransport session observer exits while its handle is retained");
     driver.abort();
@@ -549,8 +549,8 @@ async fn connection_loss_ends_the_session_on_both_runewarp_peers() {
 
 #[tokio::test]
 async fn production_address_worker_reconnects_after_session_close_or_connect_fin() {
-    use crate::client::{
-        AddressController, ClientTunnelAttempt, FixedBackoff, SilentAddressWorkerHooks,
+    use crate::endpoint::{
+        AddressController, EndpointTunnelAttempt, FixedBackoff, SilentAddressWorkerHooks,
         run_address_worker,
     };
     for capsule in [true, false] {
@@ -570,8 +570,8 @@ async fn production_address_worker_reconnects_after_session_close_or_connect_fin
             );
             let directory = tempfile::tempdir().expect("material directory");
             for (name, contents) in [
-                ("ca.pem", fixture.server_certificate_pem.as_str()),
-                ("client.key", fixture.client_key_pem.as_str()),
+                ("ca.pem", fixture.relay_certificate_pem.as_str()),
+                ("client.key", fixture.endpoint_key_pem.as_str()),
             ] {
                 std::fs::write(directory.path().join(name), contents).expect("test material");
             }
@@ -591,15 +591,15 @@ backend-address = "127.0.0.1:443"
             )
             .expect("Client config");
             let settings = Arc::new(
-                crate::load_client_config(&directory.path().join("config.toml")).expect("config"),
+                crate::load_endpoint_config(&directory.path().join("config.toml")).expect("config"),
             );
-            let instance = crate::ClientInstancePrep::prepare(&settings)
+            let instance = crate::EndpointInstancePrep::prepare(&settings)
                 .await
                 .expect("Client preparation");
-            let dial = Arc::new(ClientTunnelAttempt::new(settings, instance, bind));
+            let dial = Arc::new(EndpointTunnelAttempt::new(settings, instance, bind));
             let mut controller = AddressController::new();
             controller.add(
-                crate::ServerAddress::parse(&target).expect("Server address"),
+                crate::RelayAddress::parse(&target).expect("Server address"),
                 move |address, control| {
                     run_address_worker(
                         address,
@@ -616,11 +616,11 @@ backend-address = "127.0.0.1:443"
                 .expect("first dial")
                 .await
                 .expect("mTLS");
-            let mut core = raw_server(connection.clone()).await;
+            let mut core = raw_relay(connection.clone()).await;
             let (_, mut events) = accept_raw_request(&mut core).await;
             respond_events(
                 &mut events,
-                &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+                &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
             )
             .await;
             let mut session = accept_raw_session(&mut core).await;
@@ -654,10 +654,10 @@ backend-address = "127.0.0.1:443"
                 .expect("normal worker redials")
                 .await
                 .expect("replacement mTLS");
-            let replacement = ServerTunnel::establish(
+            let replacement = RelayTunnel::establish(
                 replacement,
-                crate::ServerHostname::try_from("localhost").expect("hostname"),
-                ServerRuntimeGeneration::generate(),
+                crate::RelayHostname::try_from("localhost").expect("hostname"),
+                RelayRuntimeGeneration::generate(),
             )
             .await
             .expect("replacement H3");
@@ -679,24 +679,24 @@ backend-address = "127.0.0.1:443"
 #[tokio::test]
 async fn rejected_session_fails_establishment_without_offering_visitor_credit() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let mut server = raw_server(server_connection.clone()).await;
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let mut relay = raw_relay(relay_connection.clone()).await;
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             Arc::new(Semaphore::new(1)),
             fast_timing(),
         )
         .await
     });
-    let (_, mut events) = accept_raw_request(&mut server).await;
+    let (_, mut events) = accept_raw_request(&mut relay).await;
     respond_events(
         &mut events,
-        &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+        &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
     )
     .await;
-    let (request, mut session) = accept_raw_request(&mut server).await;
+    let (request, mut session) = accept_raw_request(&mut relay).await;
     assert_eq!(request.uri().path(), "/v1/tunnel/session");
     session
         .send_response(
@@ -708,7 +708,7 @@ async fn rejected_session_fails_establishment_without_offering_visitor_credit() 
         .await
         .expect("response");
     session.finish().await.expect("bodyless");
-    let result = timeout(STEP, client)
+    let result = timeout(STEP, endpoint)
         .await
         .expect("attempt fails")
         .expect("task");
@@ -718,7 +718,7 @@ async fn rejected_session_fails_establishment_without_offering_visitor_credit() 
             h3_webtransport::client::ConnectError::Rejected(StatusCode::TOO_MANY_REQUESTS)
         ))
     ));
-    let error = timeout(STEP, server_connection.closed())
+    let error = timeout(STEP, relay_connection.closed())
         .await
         .expect("attempt closes connection");
     assert_eq!(
@@ -726,7 +726,7 @@ async fn rejected_session_fails_establishment_without_offering_visitor_credit() 
         Some(Code::H3_NO_ERROR.value())
     );
     assert!(
-        server.accept().await.unwrap_or(None).is_none(),
+        relay.accept().await.unwrap_or(None).is_none(),
         "failed establishment offers no Visitor credit"
     );
 }
@@ -734,27 +734,27 @@ async fn rejected_session_fails_establishment_without_offering_visitor_credit() 
 #[tokio::test]
 async fn transport_close_during_session_connect_preserves_the_peer_reason() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let mut server = raw_server(server_connection.clone()).await;
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish_with_timing(
-            client_connection,
-            &server_hostname(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let mut relay = raw_relay(relay_connection.clone()).await;
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
             no_credit(),
             fast_timing(),
         )
         .await
     });
-    let (_, mut events) = accept_raw_request(&mut server).await;
+    let (_, mut events) = accept_raw_request(&mut relay).await;
     respond_events(
         &mut events,
-        &TunnelEventState::current(ServerRuntimeGeneration::generate()).encode_sse(),
+        &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
     )
     .await;
-    let (request, _session) = accept_raw_request(&mut server).await;
+    let (request, _session) = accept_raw_request(&mut relay).await;
     assert_eq!(request.uri().path(), "/v1/tunnel/session");
-    server_connection.close(0x1234_u32.into(), b"peer transport close during CONNECT");
-    let result = timeout(STEP, client)
+    relay_connection.close(0x1234_u32.into(), b"peer transport close during CONNECT");
+    let result = timeout(STEP, endpoint)
         .await
         .expect("attempt ends")
         .expect("task");
@@ -782,39 +782,39 @@ async fn both_peers_advertise_only_draft07_and_one_session() {
         }
     }
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server");
-    assert_profile(advertised_settings(&client_connection).await);
-    drop(server);
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let client = tokio::spawn(async move {
-        ClientTunnel::establish(client_connection, &server_hostname(), no_credit()).await
+    assert_profile(advertised_settings(&endpoint_connection).await);
+    drop(relay);
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish(endpoint_connection, &relay_hostname(), no_credit()).await
     });
-    assert_profile(advertised_settings(&server_connection).await);
-    client.abort();
+    assert_profile(advertised_settings(&relay_connection).await);
+    endpoint.abort();
 }
 
 #[tokio::test]
 async fn invalid_session_requests_are_bodyless_and_do_not_reserve_a_session() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let _server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let _relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server");
-    let (mut sender, driver) = raw_client(client_connection).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
     for (uri, subprotocol, status) in [
         (
-            format!("https://{SERVER_NAME}/wrong"),
+            format!("https://{RELAY_NAME}/wrong"),
             false,
             StatusCode::NOT_FOUND,
         ),
@@ -824,7 +824,7 @@ async fn invalid_session_requests_are_bodyless_and_do_not_reserve_a_session() {
             StatusCode::MISDIRECTED_REQUEST,
         ),
         (
-            format!("https://{SERVER_NAME}/v1/tunnel/session"),
+            format!("https://{RELAY_NAME}/v1/tunnel/session"),
             true,
             StatusCode::BAD_REQUEST,
         ),
@@ -863,24 +863,24 @@ async fn invalid_session_requests_are_bodyless_and_do_not_reserve_a_session() {
 }
 
 #[tokio::test]
-async fn client_connect_fin_closes_the_whole_tunnel_without_error() {
+async fn endpoint_connect_fin_closes_the_whole_tunnel_without_error() {
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let _server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let _relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server");
-    let (mut sender, driver) = raw_client(client_connection.clone()).await;
+    let (mut sender, driver) = raw_endpoint(endpoint_connection.clone()).await;
     let mut session = session_request(&mut sender, "/v1/tunnel/session").await;
     assert_eq!(
         session.recv_response().await.expect("accepted").status(),
         StatusCode::OK
     );
     session.finish().await.expect("Client CONNECT FIN");
-    let error = timeout(STEP, client_connection.closed())
+    let error = timeout(STEP, endpoint_connection.closed())
         .await
         .expect("Server observes CONNECT end");
     assert_eq!(
@@ -891,21 +891,21 @@ async fn client_connect_fin_closes_the_whole_tunnel_without_error() {
 }
 
 #[tokio::test]
-async fn client_session_close_resets_an_active_visitor_and_closes_the_tunnel() {
+async fn endpoint_session_close_resets_an_active_visitor_and_closes_the_tunnel() {
     use h3::quic::{BidiStream, RecvStream};
     use tokio::io::AsyncReadExt;
     let fixture = Fixture::new().expect("fixture");
-    let (server_connection, client_connection) = fixture.connect().await.expect("handshake");
-    let server = ServerTunnel::establish(
-        server_connection,
-        server_hostname(),
-        ServerRuntimeGeneration::generate(),
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let relay = RelayTunnel::establish(
+        relay_connection,
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
     )
     .await
     .expect("Server");
-    let (_sender, session, driver) = session_client(client_connection.clone()).await;
-    client_connection.set_max_concurrent_bi_streams(1_u8.into());
-    let mut visitor = server
+    let (_sender, session, driver) = session_endpoint(endpoint_connection.clone()).await;
+    endpoint_connection.set_max_concurrent_bi_streams(1_u8.into());
+    let mut visitor = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("active Visitor");
@@ -918,7 +918,7 @@ async fn client_session_close_resets_an_active_visitor_and_closes_the_tunnel() {
         .close(0, "test")
         .await
         .expect("Client closes session");
-    let error = timeout(STEP, client_connection.closed())
+    let error = timeout(STEP, endpoint_connection.closed())
         .await
         .expect("Server closes Tunnel");
     assert_eq!(

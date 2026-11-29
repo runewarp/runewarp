@@ -22,10 +22,10 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use runewarp::{
-    ApplyError, ClientManagedInput, ControlAddress, ControlRoleIdentityMaterial, ControlTrust,
-    ManagedSession, ManagedSessionEvent, ManagedSessionLimits, ManagedSessionRole, RoleAdapter,
-    RoleState, ServerManagedInput, SessionMaterial, StateFields, parse_client_input,
-    parse_server_input,
+    ApplyError, ControlAddress, ControlRoleIdentityMaterial, ControlTrust, EndpointManagedInput,
+    ManagedSession, ManagedSessionEvent, ManagedSessionLimits, ManagedSessionRole,
+    RelayManagedInput, RoleAdapter, RoleState, SessionMaterial, StateFields, parse_endpoint_input,
+    parse_relay_input,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -39,8 +39,8 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use common::{
-    AcceptingClientAdapter, CLIENT_EVENTS_PATH, CLIENT_STATE_PATH, CONTROL_ALPN_H2,
-    ControlMtlsMaterial, PinnedSpkiAdmission, SERVER_EVENTS_PATH, SERVER_STATE_PATH,
+    AcceptingEndpointAdapter, CONTROL_ALPN_H2, ControlMtlsMaterial, ENDPOINT_EVENTS_PATH,
+    ENDPOINT_STATE_PATH, PinnedSpkiAdmission, RELAY_EVENTS_PATH, RELAY_STATE_PATH,
     generate_control_mtls_material, write_control_ca_and_certs,
 };
 
@@ -119,7 +119,7 @@ impl ControlFixture {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let acceptor = build_server_acceptor(material);
+        let acceptor = build_relay_acceptor(material);
         let metrics = Arc::new(FixtureMetrics::new());
         let (snapshot_tx, snapshot_rx) = tokio::sync::mpsc::unbounded_channel();
         for snapshot in initial_snapshots {
@@ -209,20 +209,20 @@ impl ControlFixture {
     }
 }
 
-fn build_server_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
-    let client_verifier =
-        PinnedSpkiAdmission::for_keys(&[material.client_key_pem.as_str()]).verifier();
-    let server_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(material.server_cert_pem.as_bytes())
+fn build_relay_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
+    let endpoint_verifier =
+        PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]).verifier();
+    let relay_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(material.relay_cert_pem.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
-    let server_key = PrivateKeyDer::from_pem_slice(material.server_key_pem.as_bytes()).unwrap();
-    let mut server_config = ServerConfig::builder()
-        .with_client_cert_verifier(client_verifier)
-        .with_single_cert(server_certs, server_key)
+    let relay_key = PrivateKeyDer::from_pem_slice(material.relay_key_pem.as_bytes()).unwrap();
+    let mut relay_config = ServerConfig::builder()
+        .with_client_cert_verifier(endpoint_verifier)
+        .with_single_cert(relay_certs, relay_key)
         .unwrap();
-    server_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
-    TlsAcceptor::from(Arc::new(server_config))
+    relay_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+    TlsAcceptor::from(Arc::new(relay_config))
 }
 
 type ResponseBody = HttpBoxBody<Bytes, Infallible>;
@@ -267,7 +267,7 @@ async fn handle_request(
         .unwrap()
         .push(format!("{method} {path}"));
 
-    if path == CLIENT_EVENTS_PATH || path == SERVER_EVENTS_PATH {
+    if path == ENDPOINT_EVENTS_PATH || path == RELAY_EVENTS_PATH {
         metrics.session_ids.lock().unwrap().push(session_id.clone());
         metrics.begin_stream();
         let metrics_drop = metrics.clone();
@@ -284,7 +284,7 @@ async fn handle_request(
             .unwrap());
     }
 
-    if path == CLIENT_STATE_PATH || path == SERVER_STATE_PATH {
+    if path == ENDPOINT_STATE_PATH || path == RELAY_STATE_PATH {
         let ids: Vec<_> = request
             .headers()
             .get_all("runewarp-session-id")
@@ -399,16 +399,16 @@ impl Drop for SnapshotFeedStream {
     }
 }
 
-fn session_material(ca_cert: &std::path::Path, client_key: &std::path::Path) -> SessionMaterial {
+fn session_material(ca_cert: &std::path::Path, endpoint_key: &std::path::Path) -> SessionMaterial {
     SessionMaterial {
         control_hostname: "localhost".to_owned(),
         trust: ControlTrust::CaFile(ca_cert.to_path_buf()),
-        identity: ControlRoleIdentityMaterial::client(client_key.to_path_buf()),
+        identity: ControlRoleIdentityMaterial::endpoint(endpoint_key.to_path_buf()),
     }
 }
 
 struct RecordingAdapter {
-    applied: Mutex<Vec<ClientManagedInput>>,
+    applied: Mutex<Vec<EndpointManagedInput>>,
 }
 
 impl RecordingAdapter {
@@ -420,13 +420,13 @@ impl RecordingAdapter {
 }
 
 impl RoleAdapter for RecordingAdapter {
-    type Input = ClientManagedInput;
+    type Input = EndpointManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        parse_client_input(input, limits)
+        parse_endpoint_input(input, limits)
     }
 
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
@@ -453,9 +453,9 @@ impl GatedAdapter {
         }
     }
 
-    fn label(input: &ClientManagedInput) -> String {
+    fn label(input: &EndpointManagedInput) -> String {
         input
-            .server_addresses
+            .relay_addresses
             .first()
             .map(|address| address.hostname().as_str().to_owned())
             .unwrap_or_else(|| "empty".to_owned())
@@ -463,13 +463,13 @@ impl GatedAdapter {
 }
 
 impl RoleAdapter for GatedAdapter {
-    type Input = ClientManagedInput;
+    type Input = EndpointManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        parse_client_input(input, limits)
+        parse_endpoint_input(input, limits)
     }
 
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
@@ -522,13 +522,13 @@ struct FactReportingAdapter {
 const REPORTED_GENERATION: &str = "01928f3e-7b6a-7c3d-8e4f-0123456789ab";
 
 impl RoleAdapter for FactReportingAdapter {
-    type Input = ServerManagedInput;
+    type Input = RelayManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        parse_server_input(input, limits)
+        parse_relay_input(input, limits)
     }
 
     async fn apply(&mut self, _input: Self::Input) -> Result<(), ApplyError> {
@@ -560,10 +560,10 @@ async fn state_documents_carry_role_facts_and_coalesce_changes_to_one_per_second
         ControlFixture::start(&material, vec![snapshot_sse("srv-42", "{\"tunnels\":[]}")]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Server,
+        ManagedSessionRole::Relay,
         session_material,
     )
     .unwrap();
@@ -621,7 +621,7 @@ async fn state_documents_carry_role_facts_and_coalesce_changes_to_one_per_second
             .lock()
             .unwrap()
             .iter()
-            .any(|path| path == &format!("PUT {SERVER_STATE_PATH}"))
+            .any(|path| path == &format!("PUT {RELAY_STATE_PATH}"))
     );
 
     let _ = stop_tx.send(());
@@ -639,10 +639,10 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -699,12 +699,12 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
         assert!(
             paths
                 .iter()
-                .any(|path| path == &format!("GET {CLIENT_EVENTS_PATH}"))
+                .any(|path| path == &format!("GET {ENDPOINT_EVENTS_PATH}"))
         );
         assert!(
             paths
                 .iter()
-                .any(|path| path == &format!("PUT {CLIENT_STATE_PATH}"))
+                .any(|path| path == &format!("PUT {ENDPOINT_STATE_PATH}"))
         );
         assert_eq!(fixture.metrics.tls_accepts.load(Ordering::SeqCst), 1);
         assert!(
@@ -732,14 +732,14 @@ async fn applied_revision_is_not_repeated_without_another_snapshot() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let metrics = fixture.metrics.clone();
     let runner = tokio::spawn(async move {
@@ -787,14 +787,14 @@ async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
     fixture.set_state_behavior(StateBehavior::FailOnceThenSuccess);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let metrics = fixture.metrics.clone();
@@ -882,14 +882,14 @@ async fn state_acknowledgment_timeout_reconnects_session() {
     fixture.set_state_behavior(StateBehavior::HangOnceThenSuccess);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -965,10 +965,10 @@ async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -1040,10 +1040,10 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -1149,10 +1149,10 @@ async fn rollback_to_previously_applied_revision_is_applied() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -1242,10 +1242,10 @@ async fn mid_apply_collapses_to_newest() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -1385,10 +1385,10 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
     let fixture = ControlFixture::start(&material, Vec::new()).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -1416,7 +1416,7 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
         loop {
             let opened = {
                 let paths = fixture.metrics.request_paths.lock().unwrap();
-                paths.iter().any(|path| path.contains(CLIENT_EVENTS_PATH))
+                paths.iter().any(|path| path.contains(ENDPOINT_EVENTS_PATH))
             };
             if opened {
                 break;
@@ -1481,14 +1481,14 @@ async fn body_bearing_204_reconnects_session() {
     fixture.set_state_behavior(StateBehavior::BodyBearing204);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1553,14 +1553,14 @@ async fn stalled_report_does_not_block_later_snapshot_apply() {
     fixture.set_state_behavior(StateBehavior::HangOnceThenSuccess);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1638,19 +1638,19 @@ async fn cardinality_limit_violation_replaces_session() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let limits = ManagedSessionLimits {
-        max_server_addresses: 1,
+        max_relay_addresses: 1,
         ..ManagedSessionLimits::default()
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
         limits,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1705,14 +1705,14 @@ async fn reporting_coalesces_to_latest_pending_revision() {
     fixture.set_state_behavior(StateBehavior::HoldUntil(release.clone()));
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1819,19 +1819,19 @@ async fn fragmented_sse_line_limit_replaces_session() {
     let fixture = ControlFixture::start(&material, Vec::new()).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let limits = ManagedSessionLimits {
         max_sse_line_bytes: 8,
         ..ManagedSessionLimits::default()
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
         limits,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1901,7 +1901,7 @@ async fn snapshot_byte_limit_replaces_session() {
     let fixture = ControlFixture::start(&material, vec![oversized]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let limits = ManagedSessionLimits {
         max_snapshot_bytes: 64,
         max_sse_event_data_bytes: 1024,
@@ -1909,12 +1909,12 @@ async fn snapshot_byte_limit_replaces_session() {
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
         limits,
     )
     .unwrap();
-    let mut adapter = AcceptingClientAdapter;
+    let mut adapter = AcceptingEndpointAdapter;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1961,17 +1961,17 @@ async fn snapshot_byte_limit_replaces_session() {
 struct EmptyOnlyAdapter;
 
 impl RoleAdapter for EmptyOnlyAdapter {
-    type Input = ClientManagedInput;
+    type Input = EndpointManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        parse_client_input(input, limits)
+        parse_endpoint_input(input, limits)
     }
 
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
-        if input.server_addresses.is_empty() {
+        if input.relay_addresses.is_empty() {
             Ok(())
         } else {
             Err(ApplyError::new("addresses refused"))
@@ -2019,10 +2019,10 @@ async fn applies_export_managed_apply_spans_with_role_revision_and_outcome() {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -2147,10 +2147,10 @@ async fn shutdown_during_the_rejection_callback_keeps_the_rejected_error_span() 
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Client,
+        ManagedSessionRole::Endpoint,
         session_material,
     )
     .unwrap();
@@ -2244,10 +2244,10 @@ async fn collect_otlp(listener: TcpListener, bodies: tokio::sync::mpsc::Unbounde
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn server_managed_apply_spans_export_with_the_runtime_generation_resource() {
+async fn relay_managed_apply_spans_export_with_the_runtime_generation_resource() {
     // Installs the process-wide logger, so it runs alone in a child process.
     const CHILD: &str = "RUNEWARP_TRACE_TEST_CHILD";
-    const NAME: &str = "server_managed_apply_spans_export_with_the_runtime_generation_resource";
+    const NAME: &str = "relay_managed_apply_spans_export_with_the_runtime_generation_resource";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--test-threads=1"])
@@ -2266,13 +2266,13 @@ async fn server_managed_apply_spans_export_with_the_runtime_generation_resource(
     let endpoint = format!("http://{}", collector.local_addr().unwrap());
     let (body_tx, mut body_rx) = tokio::sync::mpsc::unbounded_channel();
     let collector = tokio::spawn(collect_otlp(collector, body_tx));
-    let generation = runewarp::ServerRuntimeGeneration::generate();
+    let generation = runewarp::RelayRuntimeGeneration::generate();
     let trace_export = runewarp::TraceExportConfig::new(&endpoint, None).unwrap();
     runewarp::runtime_log::install_with_trace_export(
         runewarp::LogLevel::Error,
         runewarp::LogFormat::Text,
         Some(&trace_export),
-        runewarp::TraceRole::Server(generation),
+        runewarp::TraceRole::Relay(generation),
     )
     .unwrap();
 
@@ -2284,10 +2284,10 @@ async fn server_managed_apply_spans_export_with_the_runtime_generation_resource(
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Server,
+        ManagedSessionRole::Relay,
         session_material,
     )
     .unwrap();
@@ -2451,7 +2451,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
         runewarp::LogLevel::Info,
         runewarp::LogFormat::Json,
         export.then_some(&trace_export),
-        runewarp::TraceRole::Server(runewarp::ServerRuntimeGeneration::generate()),
+        runewarp::TraceRole::Relay(runewarp::RelayRuntimeGeneration::generate()),
     )
     .unwrap();
 
@@ -2463,10 +2463,10 @@ async fn reject_one_apply_with_json_logs(export: bool) {
     .await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.client_key);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Server,
+        ManagedSessionRole::Relay,
         session_material,
     )
     .unwrap();
@@ -2481,7 +2481,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
                     async move {
                         // Log each event as the Server runtime does.
                         runewarp::runtime_log::managed_session_event(
-                            ManagedSessionRole::Server,
+                            ManagedSessionRole::Relay,
                             &event,
                         );
                         let _ = event_tx.send(event);

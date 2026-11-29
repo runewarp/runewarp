@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use crate::opaque_control_token::OPAQUE_CONTROL_TOKEN_MAX_CHARS;
-use crate::server_address::MAX_CLIENT_SERVER_ADDRESSES;
+use crate::relay_address::MAX_ENDPOINT_RELAY_ADDRESSES;
 use crate::sse::{SseLimitKind, SseLimits};
 
 /// Production and injectable budgets for one Managed session.
@@ -32,11 +32,11 @@ pub struct ManagedSessionLimits {
     /// Maximum Public hostnames on one tunnel.
     pub max_public_hostnames_per_tunnel: usize,
     /// Maximum Client identities across all tunnels.
-    pub max_client_identities_total: usize,
+    pub max_endpoint_identities_total: usize,
     /// Maximum Client identities on one tunnel.
-    pub max_client_identities_per_tunnel: usize,
+    pub max_endpoint_identities_per_tunnel: usize,
     /// Maximum Server addresses in one Client snapshot.
-    pub max_server_addresses: usize,
+    pub max_relay_addresses: usize,
     /// Deadline for an applied-state request through response headers.
     pub state_request_deadline: Duration,
     /// Deadline for classifying an applied-state response body.
@@ -55,9 +55,9 @@ impl Default for ManagedSessionLimits {
             max_tunnels: 4_096,
             max_public_hostnames_total: 4_096,
             max_public_hostnames_per_tunnel: 256,
-            max_client_identities_total: 4_096,
-            max_client_identities_per_tunnel: 64,
-            max_server_addresses: MAX_CLIENT_SERVER_ADDRESSES,
+            max_endpoint_identities_total: 4_096,
+            max_endpoint_identities_per_tunnel: 64,
+            max_relay_addresses: MAX_ENDPOINT_RELAY_ADDRESSES,
             state_request_deadline: Duration::from_secs(5),
             state_response_deadline: Duration::from_secs(5),
         }
@@ -98,9 +98,9 @@ pub enum ManagedSessionLimitKind {
     Tunnels,
     PublicHostnamesTotal,
     PublicHostnamesPerTunnel,
-    ClientIdentitiesTotal,
-    ClientIdentitiesPerTunnel,
-    ServerAddresses,
+    EndpointIdentitiesTotal,
+    EndpointIdentitiesPerTunnel,
+    RelayAddresses,
 }
 
 impl From<SseLimitKind> for ManagedSessionLimitKind {
@@ -125,9 +125,9 @@ impl ManagedSessionLimitKind {
             Self::Tunnels => "tunnels",
             Self::PublicHostnamesTotal => "public-hostnames-total",
             Self::PublicHostnamesPerTunnel => "public-hostnames-per-tunnel",
-            Self::ClientIdentitiesTotal => "client-identities-total",
-            Self::ClientIdentitiesPerTunnel => "client-identities-per-tunnel",
-            Self::ServerAddresses => "server-addresses",
+            Self::EndpointIdentitiesTotal => "client-identities-total",
+            Self::EndpointIdentitiesPerTunnel => "client-identities-per-tunnel",
+            Self::RelayAddresses => "server-addresses",
         }
     }
 }
@@ -149,9 +149,9 @@ mod tests {
         assert_eq!(limits.max_tunnels, 4_096);
         assert_eq!(limits.max_public_hostnames_total, 4_096);
         assert_eq!(limits.max_public_hostnames_per_tunnel, 256);
-        assert_eq!(limits.max_client_identities_total, 4_096);
-        assert_eq!(limits.max_client_identities_per_tunnel, 64);
-        assert_eq!(limits.max_server_addresses, 256);
+        assert_eq!(limits.max_endpoint_identities_total, 4_096);
+        assert_eq!(limits.max_endpoint_identities_per_tunnel, 64);
+        assert_eq!(limits.max_relay_addresses, 256);
         assert_eq!(limits.state_request_deadline.as_secs(), 5);
         assert_eq!(limits.state_response_deadline.as_secs(), 5);
     }

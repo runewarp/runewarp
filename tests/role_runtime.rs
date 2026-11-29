@@ -3,8 +3,8 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use runewarp::{
-    ClientAdmission, ClientConfig, ClientRuntime, ClientTlsMode, LogLevel, ServerAddress,
-    ServerRuntime, ServiceConfig, initialize_manual_server_certificate, load_server_config,
+    EndpointAdmission, EndpointConfig, EndpointRuntime, EndpointTlsMode, LogLevel, RelayAddress,
+    RelayRuntime, ServiceConfig, initialize_manual_relay_certificate, load_relay_config,
 };
 use tempfile::tempdir;
 
@@ -13,31 +13,33 @@ fn localhost(port: u16) -> SocketAddr {
 }
 
 #[tokio::test]
-async fn client_runtime_tears_down_after_shutdown_signal_failure() {
-    let server_address = ServerAddress::parse("localhost:9").unwrap();
-    let config = ClientConfig {
+async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
+    let relay_address = RelayAddress::parse("localhost:9").unwrap();
+    let config = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_address: None,
-        server_hostname: server_address.hostname().clone(),
-        server_port: server_address.port(),
-        server_addresses: vec![server_address],
+        relay_hostname: relay_address.hostname().clone(),
+        relay_port: relay_address.port(),
+        relay_addresses: vec![relay_address],
         log_level: LogLevel::Off,
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
-        server_trust: runewarp::ClientServerTrust::System,
+        relay_trust: runewarp::RelayTrust::System,
         identity_key: "/missing/client.key".into(),
         services: vec![ServiceConfig {
             public_hostnames: None,
             backend_address: "127.0.0.1:443".to_owned(),
-            tls_mode: ClientTlsMode::Passthrough,
+            tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
         }],
-        public_cert_config: None,
+        service_cert_config: None,
         control: None,
-        admission: ClientAdmission::Static,
+        admission: EndpointAdmission::Static,
     };
-    let runtime = ClientRuntime::prepare(&config, localhost(0)).await.unwrap();
+    let runtime = EndpointRuntime::prepare(&config, localhost(0))
+        .await
+        .unwrap();
 
     let error = runtime
         .run(async { Err(io::Error::other("signal adapter failed")) })
@@ -48,9 +50,9 @@ async fn client_runtime_tears_down_after_shutdown_signal_failure() {
 }
 
 #[tokio::test]
-async fn server_runtime_owns_preparation_and_orderly_shutdown() {
+async fn relay_runtime_owns_preparation_and_orderly_shutdown() {
     let directory = tempdir().unwrap();
-    initialize_manual_server_certificate(
+    initialize_manual_relay_certificate(
         &directory.path().join("server-cert"),
         "tunnel.example.test",
     )
@@ -68,16 +70,16 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 "#,
     )
     .unwrap();
-    let config = load_server_config(&directory.path().join("config.toml")).unwrap();
-    let runtime = ServerRuntime::prepare(
+    let config = load_relay_config(&directory.path().join("config.toml")).unwrap();
+    let runtime = RelayRuntime::prepare(
         &config,
         localhost(0),
         localhost(0),
-        runewarp::ServerRuntimeGeneration::generate(),
+        runewarp::RelayRuntimeGeneration::generate(),
     )
     .await
     .unwrap();
-    assert_ne!(runtime.public_addr().unwrap().port(), 0);
+    assert_ne!(runtime.visitor_addr().unwrap().port(), 0);
     assert_ne!(runtime.tunnel_addr().unwrap().port(), 0);
 
     runtime.shutdown().begin_fast();

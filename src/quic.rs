@@ -13,11 +13,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
-use crate::{ClientIdentity, PeerIdentityError, client_identity_from_certificate_der, runtime_log};
+use crate::{
+    EndpointIdentity, PeerIdentityError, endpoint_identity_from_certificate_der, runtime_log,
+};
 
 /// Live Client-identity handshake admission consulted by the QUIC verifier.
-pub trait ClientIdentityAdmission: Send + Sync + fmt::Debug {
-    fn authorizes_client_identity(&self, identity: &ClientIdentity) -> bool;
+pub trait EndpointIdentityAdmission: Send + Sync + fmt::Debug {
+    fn authorizes_endpoint_identity(&self, identity: &EndpointIdentity) -> bool;
 }
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,34 +66,34 @@ impl From<quinn::crypto::rustls::NoInitialCipherSuite> for QuicConfigError {
 /// Server TLS that requires a Client certificate whose pinned identity `admission` authorizes.
 ///
 /// Callers set ALPN and wrap it in their QUIC transport configuration.
-pub(crate) fn pinned_client_auth_server_crypto(
+pub(crate) fn pinned_endpoint_auth_tls_crypto(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
-    admission: Arc<dyn ClientIdentityAdmission>,
+    admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<rustls::ServerConfig, QuicConfigError> {
-    Ok(pinned_client_auth_server_builder(admission)?.with_single_cert(cert_chain, private_key)?)
+    Ok(pinned_endpoint_auth_tls_builder(admission)?.with_single_cert(cert_chain, private_key)?)
 }
 
-pub(crate) fn pinned_client_auth_server_builder(
-    admission: Arc<dyn ClientIdentityAdmission>,
+pub(crate) fn pinned_endpoint_auth_tls_builder(
+    admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<
     rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
     QuicConfigError,
 > {
     let provider = server_crypto_provider();
     let verifier =
-        PinnedClientCertVerifier::new(admission, provider.signature_verification_algorithms);
+        PinnedEndpointCertVerifier::new(admission, provider.signature_verification_algorithms);
     Ok(rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(Arc::new(verifier)))
 }
 
 /// Pinned Client identity of an authenticated QUIC connection's leaf certificate.
-pub(crate) fn peer_client_identity(connection: &quinn::Connection) -> Option<ClientIdentity> {
+pub(crate) fn peer_endpoint_identity(connection: &quinn::Connection) -> Option<EndpointIdentity> {
     let identity = connection.peer_identity()?;
     let certificate_chain = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let certificate = certificate_chain.first()?;
-    client_identity_from_certificate_der(certificate.as_ref()).ok()
+    endpoint_identity_from_certificate_der(certificate.as_ref()).ok()
 }
 
 pub(crate) fn is_tls_access_denied(error: &quinn::ConnectionError) -> bool {
@@ -126,37 +128,37 @@ fn server_crypto_provider() -> Arc<CryptoProvider> {
 
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct StaticClientIdentityAdmission {
-    trusted_client_identities: HashSet<ClientIdentity>,
+pub(crate) struct StaticEndpointIdentityAdmission {
+    trusted_endpoint_identities: HashSet<EndpointIdentity>,
 }
 
 #[cfg(test)]
-impl StaticClientIdentityAdmission {
-    pub(crate) fn from_identities(trusted_client_identities: &[ClientIdentity]) -> Self {
+impl StaticEndpointIdentityAdmission {
+    pub(crate) fn from_identities(trusted_endpoint_identities: &[EndpointIdentity]) -> Self {
         Self {
-            trusted_client_identities: trusted_client_identities.iter().cloned().collect(),
+            trusted_endpoint_identities: trusted_endpoint_identities.iter().cloned().collect(),
         }
     }
 }
 
 #[cfg(test)]
-impl ClientIdentityAdmission for StaticClientIdentityAdmission {
-    fn authorizes_client_identity(&self, identity: &ClientIdentity) -> bool {
-        self.trusted_client_identities.contains(identity)
+impl EndpointIdentityAdmission for StaticEndpointIdentityAdmission {
+    fn authorizes_endpoint_identity(&self, identity: &EndpointIdentity) -> bool {
+        self.trusted_endpoint_identities.contains(identity)
     }
 }
 
 #[derive(Debug)]
-struct PinnedClientCertVerifier {
-    admission: Arc<dyn ClientIdentityAdmission>,
+struct PinnedEndpointCertVerifier {
+    admission: Arc<dyn EndpointIdentityAdmission>,
     supported_algorithms: WebPkiSupportedAlgorithms,
     root_hint_subjects: Vec<DistinguishedName>,
     last_unauthorized_log: Mutex<Option<Instant>>,
 }
 
-impl PinnedClientCertVerifier {
+impl PinnedEndpointCertVerifier {
     fn new(
-        admission: Arc<dyn ClientIdentityAdmission>,
+        admission: Arc<dyn EndpointIdentityAdmission>,
         supported_algorithms: WebPkiSupportedAlgorithms,
     ) -> Self {
         Self {
@@ -183,7 +185,7 @@ impl PinnedClientCertVerifier {
     }
 }
 
-impl ClientCertVerifier for PinnedClientCertVerifier {
+impl ClientCertVerifier for PinnedEndpointCertVerifier {
     fn offer_client_auth(&self) -> bool {
         true
     }
@@ -202,8 +204,8 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let client_identity = client_identity_from_certificate_der(end_entity.as_ref()).map_err(
-            |error| match error {
+        let endpoint_identity = endpoint_identity_from_certificate_der(end_entity.as_ref())
+            .map_err(|error| match error {
                 PeerIdentityError::ParseCertificate => {
                     rustls::Error::InvalidCertificate(CertificateError::BadEncoding)
                 }
@@ -212,13 +214,15 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
                         Arc::new(error),
                     )))
                 }
-            },
-        )?;
-        if self.admission.authorizes_client_identity(&client_identity) {
+            })?;
+        if self
+            .admission
+            .authorizes_endpoint_identity(&endpoint_identity)
+        {
             Ok(ClientCertVerified::assertion())
         } else {
             if self.should_log_unauthorized() {
-                runtime_log::server_tunnel_connection_unauthorized(&client_identity);
+                runtime_log::relay_tunnel_connection_unauthorized(&endpoint_identity);
             }
             Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -275,7 +279,9 @@ mod tests {
     use tracing_subscriber::fmt::writer::MakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
 
-    use super::{PinnedClientCertVerifier, StaticClientIdentityAdmission, with_handshake_timeout};
+    use super::{
+        PinnedEndpointCertVerifier, StaticEndpointIdentityAdmission, with_handshake_timeout,
+    };
     use crate::{IdentityKey, IdentityRole};
 
     #[tokio::test]
@@ -293,17 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_client_identity_verification_rate_limits_warn_logs() {
+    fn unauthorized_endpoint_identity_verification_rate_limits_warn_logs() {
         let key = IdentityKey::generate().unwrap();
         let certificate = key
-            .tls_credentials(IdentityRole::Client)
+            .tls_credentials(IdentityRole::Endpoint)
             .unwrap()
             .cert_chain
             .remove(0);
-        let client_identity = key.client_identity();
+        let endpoint_identity = key.endpoint_identity();
         let provider = rustls::crypto::ring::default_provider();
-        let verifier = PinnedClientCertVerifier::new(
-            Arc::new(StaticClientIdentityAdmission::from_identities(&[])),
+        let verifier = PinnedEndpointCertVerifier::new(
+            Arc::new(StaticEndpointIdentityAdmission::from_identities(&[])),
             provider.signature_verification_algorithms,
         );
 
@@ -319,7 +325,7 @@ mod tests {
         assert!(
             output.contains(
                 format!(
-                    "WARN server tunnel connection unauthorized: client-identity={client_identity}"
+                    "WARN server tunnel connection unauthorized: client-identity={endpoint_identity}"
                 )
                 .as_str()
             )
@@ -354,11 +360,11 @@ mod tests {
         let params = rcgen::CertificateParams::new(vec!["runewarp-client".to_owned()]).unwrap();
         let issuer = rcgen::Issuer::new(params.clone(), &key);
         let certificate = params.signed_by(&compressed, &issuer).unwrap();
-        let pinned = crate::ClientIdentity::from_subject_public_key_info(
+        let pinned = crate::EndpointIdentity::from_subject_public_key_info(
             &rcgen::PublicKeyData::subject_public_key_info(&compressed),
         );
-        let verifier = PinnedClientCertVerifier::new(
-            Arc::new(StaticClientIdentityAdmission::from_identities(&[pinned])),
+        let verifier = PinnedEndpointCertVerifier::new(
+            Arc::new(StaticEndpointIdentityAdmission::from_identities(&[pinned])),
             rustls::crypto::ring::default_provider().signature_verification_algorithms,
         );
 
@@ -370,8 +376,8 @@ mod tests {
 
     #[test]
     fn verifier_advertises_only_the_p256_signature_scheme() {
-        let verifier = PinnedClientCertVerifier::new(
-            Arc::new(StaticClientIdentityAdmission::from_identities(&[])),
+        let verifier = PinnedEndpointCertVerifier::new(
+            Arc::new(StaticEndpointIdentityAdmission::from_identities(&[])),
             rustls::crypto::ring::default_provider().signature_verification_algorithms,
         );
 

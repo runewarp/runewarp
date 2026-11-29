@@ -59,23 +59,23 @@ const EXPORT_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub enum TraceRole {
     /// A Server runtime. Its generation becomes the `service.instance.id` resource attribute,
     /// matching the `target_info` metric, so every exported span carries it.
-    Server(crate::ServerRuntimeGeneration),
+    Relay(crate::RelayRuntimeGeneration),
     /// A Client runtime. Its resource has no `service.instance.id`.
-    Client,
+    Endpoint,
 }
 
 impl TraceRole {
     fn service_name(self) -> &'static str {
         match self {
-            Self::Server(_) => "runewarp-server",
-            Self::Client => "runewarp-client",
+            Self::Relay(_) => "runewarp-server",
+            Self::Endpoint => "runewarp-client",
         }
     }
 
     pub(crate) fn log_role(self) -> &'static str {
         match self {
-            Self::Server(_) => "server",
-            Self::Client => "client",
+            Self::Relay(_) => "server",
+            Self::Endpoint => "client",
         }
     }
 }
@@ -365,10 +365,10 @@ fn resource(role: TraceRole) -> Resource {
             crate::metrics::SERVICE_VERSION,
         ));
     match role {
-        TraceRole::Server(generation) => {
+        TraceRole::Relay(generation) => {
             resource.with_attribute(KeyValue::new("service.instance.id", generation.to_string()))
         }
-        TraceRole::Client => resource,
+        TraceRole::Endpoint => resource,
     }
     .build()
 }
@@ -480,7 +480,7 @@ type HyperClient = hyper_util::client::legacy::Client<
 /// request runs as a Tokio task and the exporter thread only waits for it.
 struct TokioHttpClient {
     runtime: tokio::runtime::Handle,
-    client: HyperClient,
+    endpoint: HyperClient,
 }
 
 impl fmt::Debug for TokioHttpClient {
@@ -510,10 +510,10 @@ impl TokioHttpClient {
             .https_or_http()
             .enable_http1()
             .build();
-        let client =
+        let endpoint =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build(connector);
-        Ok(Self { runtime, client })
+        Ok(Self { runtime, endpoint })
     }
 }
 
@@ -528,12 +528,12 @@ fn system_roots() -> rustls::RootCertStore {
 #[async_trait::async_trait]
 impl HttpClient for TokioHttpClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        let client = self.client.clone();
+        let endpoint = self.endpoint.clone();
         let task = self.runtime.spawn(async move {
             let (parts, body) = request.into_parts();
             let request = Request::from_parts(parts, Full::new(body));
             let send = async {
-                let response = client.request(request).await?;
+                let response = endpoint.request(request).await?;
                 let (parts, body) = response.into_parts();
                 let body = Limited::new(body, MAX_RESPONSE_BODY_BYTES)
                     .collect()
@@ -596,7 +596,7 @@ pub(crate) mod test_support {
         pub(crate) fn new(sample_ratio: f64) -> Self {
             Self::with_role(
                 sample_ratio,
-                super::TraceRole::Server(crate::ServerRuntimeGeneration::generate()),
+                super::TraceRole::Relay(crate::RelayRuntimeGeneration::generate()),
             )
         }
 
@@ -848,22 +848,22 @@ mod tests {
     }
 
     #[test]
-    fn server_resource_carries_the_runtime_generation_and_client_resource_has_no_instance() {
-        let generation = crate::ServerRuntimeGeneration::generate();
-        let server = CapturedSpans::with_role(1.0, TraceRole::Server(generation));
+    fn relay_resource_carries_the_runtime_generation_and_endpoint_resource_has_no_instance() {
+        let generation = crate::RelayRuntimeGeneration::generate();
+        let relay = CapturedSpans::with_role(1.0, TraceRole::Relay(generation));
         assert_eq!(
-            server.resource_attribute("service.instance.id"),
+            relay.resource_attribute("service.instance.id"),
             Some(generation.to_string())
         );
         assert_eq!(
-            server.resource_attribute("service.name").as_deref(),
+            relay.resource_attribute("service.name").as_deref(),
             Some("runewarp-server")
         );
 
-        let client = CapturedSpans::with_role(1.0, TraceRole::Client);
-        assert_eq!(client.resource_attribute("service.instance.id"), None);
+        let endpoint = CapturedSpans::with_role(1.0, TraceRole::Endpoint);
+        assert_eq!(endpoint.resource_attribute("service.instance.id"), None);
         assert_eq!(
-            client.resource_attribute("service.name").as_deref(),
+            endpoint.resource_attribute("service.name").as_deref(),
             Some("runewarp-client")
         );
     }
@@ -985,7 +985,7 @@ mod tests {
         let config = TraceExportConfig::new(&endpoint, None)?;
         let provider = otlp_provider(
             &config,
-            TraceRole::Client,
+            TraceRole::Endpoint,
             tokio::runtime::Handle::current(),
         )?;
 
@@ -1011,7 +1011,7 @@ mod tests {
         let config = TraceExportConfig::new(&endpoint, None)?;
         let provider = otlp_provider(
             &config,
-            TraceRole::Server(crate::ServerRuntimeGeneration::generate()),
+            TraceRole::Relay(crate::RelayRuntimeGeneration::generate()),
             tokio::runtime::Handle::current(),
         )?;
 
@@ -1070,7 +1070,7 @@ mod tests {
             started,
             release: Mutex::new(Some(release)),
         };
-        let role = TraceRole::Server(crate::ServerRuntimeGeneration::generate());
+        let role = TraceRole::Relay(crate::RelayRuntimeGeneration::generate());
         let provider = provider_builder(1.0, role)
             .with_span_processor(batch_processor(exporter, role))
             .build();

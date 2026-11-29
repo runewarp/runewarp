@@ -54,18 +54,18 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let server_settings = crate::load_server_config(&directory.path().join("server.toml"))?;
-    let server = crate::ServerRuntime::prepare(
-        &server_settings,
+    let relay_settings = crate::load_relay_config(&directory.path().join("server.toml"))?;
+    let relay = crate::RelayRuntime::prepare(
+        &relay_settings,
         address(0),
         tunnel_bind,
-        crate::ServerRuntimeGeneration::generate(),
+        crate::RelayRuntimeGeneration::generate(),
     )
     .await?;
-    let public = server.public_addr()?;
-    let port = server.tunnel_addr()?.port();
-    let shutdown = server.shutdown();
-    let server = tokio::spawn(server.run());
+    let public = relay.visitor_addr()?;
+    let port = relay.tunnel_addr()?.port();
+    let shutdown = relay.shutdown();
+    let relay = tokio::spawn(relay.run());
     let config_path = directory.path().join("client.toml");
     std::fs::write(
         &config_path,
@@ -73,14 +73,14 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
             "[client]\nserver-address = \"localhost:{port}\"\nmax-visitor-streams = 256\nserver-trust = \"ca-file\"\nserver-ca-file = \"cert/server-ca.crt\"\nidentity-key = \"identity.key\"\n[[client.services]]\nbackend-address = \"{backend_address}\"\n"
         ),
     )?;
-    let settings = crate::load_client_config(&config_path)?;
-    let runtime = crate::ClientRuntime::prepare(&settings, tunnel_bind).await?;
+    let settings = crate::load_endpoint_config(&config_path)?;
+    let runtime = crate::EndpointRuntime::prepare(&settings, tunnel_bind).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let client = runtime.run(async {
+    let endpoint = runtime.run(async {
         let _ = stopped.await;
         Ok(crate::ShutdownMode::Fast)
     });
-    tokio::pin!(client);
+    tokio::pin!(endpoint);
     let work = async {
         let mut sockets = Vec::new();
         // The first successful full echo is readiness, not a guessed sleep or an attempted socket.
@@ -135,16 +135,16 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
         Ok(())
     };
     tokio::pin!(work);
-    let (work, client_finished) = tokio::select! {
+    let (work, endpoint_finished) = tokio::select! {
         result = &mut work => (result, false),
-        result = &mut client => (Err(format!("Client exited early: {result:?}").into()), true),
+        result = &mut endpoint => (Err(format!("Client exited early: {result:?}").into()), true),
     };
     let _ = stop.send(());
     shutdown.begin_fast();
-    if !client_finished {
-        tokio::time::timeout(Duration::from_secs(5), client).await??;
+    if !endpoint_finished {
+        tokio::time::timeout(Duration::from_secs(5), endpoint).await??;
     }
-    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    tokio::time::timeout(Duration::from_secs(5), relay).await???;
     backend.abort();
     let _ = backend.await;
     work

@@ -64,53 +64,53 @@ impl From<PublicHostname> for String {
     }
 }
 
-pub type ServerHostnameError = PublicHostnameError;
+pub type RelayHostnameError = PublicHostnameError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ServerHostname(String);
+pub struct RelayHostname(String);
 
-impl ServerHostname {
+impl RelayHostname {
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for ServerHostname {
+impl AsRef<str> for RelayHostname {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl Borrow<str> for ServerHostname {
+impl Borrow<str> for RelayHostname {
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
-impl fmt::Display for ServerHostname {
+impl fmt::Display for RelayHostname {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl TryFrom<&str> for ServerHostname {
-    type Error = ServerHostnameError;
+impl TryFrom<&str> for RelayHostname {
+    type Error = RelayHostnameError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         validate_public_hostname(value).map(Self)
     }
 }
 
-impl TryFrom<String> for ServerHostname {
-    type Error = ServerHostnameError;
+impl TryFrom<String> for RelayHostname {
+    type Error = RelayHostnameError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::try_from(value.as_str())
     }
 }
 
-impl From<ServerHostname> for String {
-    fn from(value: ServerHostname) -> Self {
+impl From<RelayHostname> for String {
+    fn from(value: RelayHostname) -> Self {
         value.0
     }
 }
@@ -185,7 +185,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        PublicHostname, PublicHostnameError, ServerHostname, normalize_public_hostname,
+        PublicHostname, PublicHostnameError, RelayHostname, normalize_public_hostname,
         validate_public_hostname,
     };
 
@@ -267,8 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn server_hostnames_share_the_public_hostname_canonical_form() {
-        let hostname = ServerHostname::try_from("Tunnel.Example.Test.").unwrap();
+    fn relay_hostnames_share_the_public_hostname_canonical_form() {
+        let hostname = RelayHostname::try_from("Tunnel.Example.Test.").unwrap();
 
         assert_eq!(hostname.as_str(), "tunnel.example.test");
     }

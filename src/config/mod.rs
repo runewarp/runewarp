@@ -7,34 +7,32 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-pub mod client;
+pub mod endpoint;
 mod preparation;
-pub mod server;
+pub mod relay;
 
 use self::preparation::PreparedDirectory;
-use self::preparation::client::{
-    PreparedClientAcmeConfig, PreparedClientConfig, PreparedClientServiceConfig,
-    PreparedClientTlsMode, PreparedClientTrust,
-};
 use self::preparation::control::PreparedControlTrust;
-use self::preparation::server::{
-    PreparedServerAcmeConfig, PreparedServerConfig, PreparedServerTunnelConfig,
+use self::preparation::endpoint::{
+    PreparedEndpointAcmeConfig, PreparedEndpointConfig, PreparedEndpointServiceConfig,
+    PreparedEndpointTlsMode, PreparedEndpointTrust,
+};
+use self::preparation::relay::{
+    PreparedRelayAcmeConfig, PreparedRelayConfig, PreparedRelayTunnelConfig,
 };
 use crate::control_address::ControlAddress;
-use crate::server_address::{MAX_CLIENT_SERVER_ADDRESSES, ServerAddress};
-use crate::server_identity::ServerIdentity;
-use crate::tls_material::{
-    SERVER_CERT_FILENAME, SERVER_KEY_FILENAME, validate_server_tls_material,
-};
+use crate::relay_address::{MAX_ENDPOINT_RELAY_ADDRESSES, RelayAddress};
+use crate::relay_identity::RelayIdentity;
+use crate::tls_material::{RELAY_CERT_FILENAME, RELAY_KEY_FILENAME, validate_relay_tls_material};
 use crate::{
-    ClientIdentity, IdentityKey, IdentityKeyFileError, ProxyProtocolVersion, PublicHostname,
-    SERVER_CA_FILENAME, ServerHostname, TrustedNetwork, XdgPathError,
+    EndpointIdentity, IdentityKey, IdentityKeyFileError, ProxyProtocolVersion, PublicHostname,
+    RELAY_CA_FILENAME, RelayHostname, TrustedNetwork, XdgPathError,
 };
 
 pub use self::preparation::material::MaterialDirectoryError;
-pub use self::preparation::server::{ServerCertHostnameError, ServerRuntimeArgs};
+pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs};
 
-pub const SERVER_HOSTNAME_ENV_VAR: &str = "RUNEWARP_SERVER_HOSTNAME";
+pub const RELAY_HOSTNAME_ENV_VAR: &str = "RUNEWARP_SERVER_HOSTNAME";
 
 pub use crate::trust::ControlTrust;
 
@@ -45,9 +43,9 @@ pub struct ControlConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerIdentityConfig {
+pub struct RelayIdentityConfig {
     pub key_path: PathBuf,
-    pub identity: ServerIdentity,
+    pub identity: RelayIdentity,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -87,14 +85,14 @@ pub(crate) struct GlobalLogConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerConfig {
-    pub hostname: ServerHostname,
+pub struct RelayConfig {
+    pub hostname: RelayHostname,
     pub log_level: LogLevel,
     pub log_format: LogFormat,
     /// Optional OTLP span export; unset exports nothing.
     pub trace_export: Option<crate::TraceExportConfig>,
-    pub certificate: ServerCertificateConfig,
-    pub public_bind_addresses: Vec<SocketAddr>,
+    pub certificate: RelayCertificateConfig,
+    pub visitor_bind_addresses: Vec<SocketAddr>,
     pub tunnel_connection_bind_addresses: Vec<SocketAddr>,
     pub readiness_bind_address: Option<SocketAddr>,
     /// Optional Prometheus scrape listener; unset keeps metrics off.
@@ -102,25 +100,25 @@ pub struct ServerConfig {
     pub graceful_shutdown_duration: std::time::Duration,
     pub visitor_proxy_protocol: Option<ProxyProtocolVersion>,
     pub visitor_proxy_trusted_networks: Vec<TrustedNetwork>,
-    pub tunnels: Vec<ServerTunnelConfig>,
+    pub tunnels: Vec<RelayTunnelConfig>,
     pub control: Option<ControlConfig>,
-    pub identity: Option<ServerIdentityConfig>,
+    pub identity: Option<RelayIdentityConfig>,
     /// Prepared once during config validation from Control address presence.
     /// Startup and Authorization construction consume this instead of
     /// re-deriving Managed vs static from `control`.
-    pub admission: crate::ServerAdmission,
+    pub admission: crate::RelayAdmission,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerTunnelConfig {
+pub struct RelayTunnelConfig {
     /// Control-owned continuity key in Managed mode; always `None` in static mode.
     pub id: Option<crate::TunnelId>,
     pub public_hostnames: Vec<PublicHostname>,
-    pub authorized_client_identities: Vec<ClientIdentity>,
+    pub authorized_endpoint_identities: Vec<EndpointIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServerCertificateConfig {
+pub enum RelayCertificateConfig {
     Manual {
         directory: PathBuf,
     },
@@ -132,7 +130,7 @@ pub enum ServerCertificateConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClientConfig {
+pub struct EndpointConfig {
     /// Aggregate idle-credit and active-Visitor capacity across this Client instance.
     pub max_visitor_streams: usize,
     /// Client-instance-wide deadline for withdrawing every Tunnel connection during graceful
@@ -140,24 +138,24 @@ pub struct ClientConfig {
     pub graceful_shutdown_duration: std::time::Duration,
     /// Optional Prometheus scrape listener; unset keeps metrics off.
     pub metrics_bind_address: Option<SocketAddr>,
-    pub server_addresses: Vec<ServerAddress>,
-    pub server_hostname: ServerHostname,
-    pub server_port: u16,
+    pub relay_addresses: Vec<RelayAddress>,
+    pub relay_hostname: RelayHostname,
+    pub relay_port: u16,
     pub log_level: LogLevel,
     pub log_format: LogFormat,
     /// Optional OTLP span export; unset exports nothing.
     pub trace_export: Option<crate::TraceExportConfig>,
-    pub server_trust: crate::trust::ClientServerTrust,
+    pub relay_trust: crate::trust::RelayTrust,
     pub identity_key: PathBuf,
     pub services: Vec<ServiceConfig>,
-    pub public_cert_config: Option<ClientPublicCertConfig>,
+    pub service_cert_config: Option<ServiceCertConfig>,
     pub control: Option<ControlConfig>,
     /// Prepared static-vs-managed outcome for Address-controller wiring.
-    pub admission: crate::ClientAdmission,
+    pub admission: crate::EndpointAdmission,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClientPublicCertConfig {
+pub enum ServiceCertConfig {
     Manual {
         directory: PathBuf,
     },
@@ -172,12 +170,12 @@ pub enum ClientPublicCertConfig {
 pub struct ServiceConfig {
     pub public_hostnames: Option<Vec<PublicHostname>>,
     pub backend_address: String,
-    pub tls_mode: ClientTlsMode,
+    pub tls_mode: EndpointTlsMode,
     pub proxy_protocol: Option<ProxyProtocolVersion>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum ClientTlsMode {
+pub enum EndpointTlsMode {
     #[default]
     Passthrough,
     Terminate,
@@ -194,16 +192,16 @@ struct ValidatedOptionalPublicHostnames {
     is_valid: bool,
 }
 
-struct ValidatedServerTunnel {
-    settings: Option<ServerTunnelConfig>,
+struct ValidatedRelayTunnel {
+    settings: Option<RelayTunnelConfig>,
     public_hostnames: Vec<PublicHostname>,
-    authorized_client_identities: Vec<ClientIdentity>,
+    authorized_endpoint_identities: Vec<EndpointIdentity>,
 }
 
-struct ValidatedClientService {
+struct ValidatedEndpointService {
     settings: Option<ServiceConfig>,
     public_hostnames: Vec<PublicHostname>,
-    parsed_tls_mode: Option<ClientTlsMode>,
+    parsed_tls_mode: Option<EndpointTlsMode>,
 }
 
 struct ValidatedAcmeStateDirectory {
@@ -266,12 +264,12 @@ impl std::error::Error for ConfigFileError {
 }
 
 #[derive(Debug)]
-pub enum ServerConfigResolutionError {
+pub enum RelayConfigResolutionError {
     XdgPath(XdgPathError),
     ConfigFile(ConfigFileError),
 }
 
-impl ServerConfigResolutionError {
+impl RelayConfigResolutionError {
     pub fn selected_config_path(&self) -> Option<&Path> {
         match self {
             Self::ConfigFile(ConfigFileError::Read { path, .. })
@@ -289,7 +287,7 @@ impl ServerConfigResolutionError {
     }
 }
 
-impl fmt::Display for ServerConfigResolutionError {
+impl fmt::Display for RelayConfigResolutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::XdgPath(error) => write!(formatter, "{error}"),
@@ -298,7 +296,7 @@ impl fmt::Display for ServerConfigResolutionError {
     }
 }
 
-impl std::error::Error for ServerConfigResolutionError {
+impl std::error::Error for RelayConfigResolutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::XdgPath(error) => Some(error),
@@ -307,62 +305,62 @@ impl std::error::Error for ServerConfigResolutionError {
     }
 }
 
-pub fn load_server_config(path: &Path) -> Result<ServerConfig, ConfigFileError> {
-    let prepared = preparation::server::prepare_server_config_from_path(path)?;
-    validate_prepared_server_config(path, prepared)
+pub fn load_relay_config(path: &Path) -> Result<RelayConfig, ConfigFileError> {
+    let prepared = preparation::relay::prepare_relay_config_from_path(path)?;
+    validate_prepared_relay_config(path, prepared)
 }
 
-pub fn resolve_server_config_from_cli(
+pub fn resolve_relay_config_from_cli(
     config: Option<PathBuf>,
-    runtime: ServerRuntimeArgs,
-) -> Result<ServerConfig, ServerConfigResolutionError> {
-    let config_path = preparation::server::select_server_config_path(config)
-        .map_err(ServerConfigResolutionError::XdgPath)?;
-    let prepared = preparation::server::prepare_server_config_from_cli(&config_path, runtime)
-        .map_err(ServerConfigResolutionError::ConfigFile)?;
-    validate_prepared_server_config(&config_path, prepared)
-        .map_err(ServerConfigResolutionError::ConfigFile)
+    runtime: RelayRuntimeArgs,
+) -> Result<RelayConfig, RelayConfigResolutionError> {
+    let config_path = preparation::relay::select_relay_config_path(config)
+        .map_err(RelayConfigResolutionError::XdgPath)?;
+    let prepared = preparation::relay::prepare_relay_config_from_cli(&config_path, runtime)
+        .map_err(RelayConfigResolutionError::ConfigFile)?;
+    validate_prepared_relay_config(&config_path, prepared)
+        .map_err(RelayConfigResolutionError::ConfigFile)
 }
 
-pub fn load_client_config(path: &Path) -> Result<ClientConfig, ConfigFileError> {
-    let prepared = preparation::client::prepare_client_config_from_path(path)?;
-    validate_prepared_client_config(path, prepared)
+pub fn load_endpoint_config(path: &Path) -> Result<EndpointConfig, ConfigFileError> {
+    let prepared = preparation::endpoint::prepare_endpoint_config_from_path(path)?;
+    validate_prepared_endpoint_config(path, prepared)
 }
 
-pub fn resolve_server_cert_material_dir_from_config(
+pub fn resolve_relay_cert_material_dir_from_config(
     path: &Path,
 ) -> Result<Option<PathBuf>, ConfigFileError> {
-    preparation::server::project_server_cert_material_dir(path)
+    preparation::relay::project_relay_cert_material_dir(path)
 }
 
-pub fn resolve_server_hostname_from_config(
+pub fn resolve_relay_hostname_from_config(
     path: &Path,
-) -> Result<Option<ServerHostname>, ConfigFileError> {
-    preparation::server::project_server_hostname(path)
+) -> Result<Option<RelayHostname>, ConfigFileError> {
+    preparation::relay::project_relay_hostname(path)
 }
 
-pub fn resolve_server_hostname_runtime_override(hostname: Option<String>) -> Option<String> {
-    preparation::server::resolve_server_hostname_runtime_override(hostname)
+pub fn resolve_relay_hostname_runtime_override(hostname: Option<String>) -> Option<String> {
+    preparation::relay::resolve_relay_hostname_runtime_override(hostname)
 }
 
-pub fn resolve_server_cert_material_dir(
+pub fn resolve_relay_cert_material_dir(
     config: Option<PathBuf>,
     directory: Option<PathBuf>,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::server::resolve_server_cert_material_dir(config, directory)
+    preparation::relay::resolve_relay_cert_material_dir(config, directory)
 }
 
-pub fn resolve_server_cert_hostname(
+pub fn resolve_relay_cert_hostname(
     config: Option<PathBuf>,
     hostname: Option<String>,
-) -> Result<String, ServerCertHostnameError> {
-    preparation::server::resolve_server_cert_hostname(config, hostname)
+) -> Result<String, RelayCertHostnameError> {
+    preparation::relay::resolve_relay_cert_hostname(config, hostname)
 }
 
-pub fn resolve_client_public_cert_material_dir_from_config(
+pub fn resolve_service_cert_material_dir_from_config(
     path: &Path,
 ) -> Result<Option<PathBuf>, ConfigFileError> {
-    preparation::client::project_client_public_cert_material_dir(path)
+    preparation::endpoint::project_service_cert_material_dir(path)
 }
 
 /// Returns the deduplicated, normalized list of `public-hostnames` from every
@@ -371,27 +369,27 @@ pub fn resolve_client_public_cert_material_dir_from_config(
 pub fn resolve_terminating_hostnames_from_config(
     path: &Path,
 ) -> Result<Option<Vec<PublicHostname>>, ConfigFileError> {
-    preparation::client::project_terminating_hostnames(path)
+    preparation::endpoint::project_terminating_hostnames(path)
 }
 
-pub fn resolve_client_identity_key_path_from_config(
+pub fn resolve_endpoint_identity_key_path_from_config(
     path: &Path,
 ) -> Result<Option<PathBuf>, ConfigFileError> {
-    preparation::client::project_client_identity_key_path(path)
+    preparation::endpoint::project_endpoint_identity_key_path(path)
 }
 
-pub fn resolve_client_identity_key_path(
+pub fn resolve_endpoint_identity_key_path(
     config: Option<PathBuf>,
     directory: Option<PathBuf>,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::client::resolve_client_identity_key_path(config, directory)
+    preparation::endpoint::resolve_endpoint_identity_key_path(config, directory)
 }
 
-pub fn resolve_client_public_cert_material_dir(
+pub fn resolve_service_cert_material_dir(
     config: Option<PathBuf>,
     directory: Option<PathBuf>,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::client::resolve_client_public_cert_material_dir(config, directory)
+    preparation::endpoint::resolve_service_cert_material_dir(config, directory)
 }
 
 pub(crate) fn load_optional_selected_section_value(
@@ -468,17 +466,17 @@ where
         })
 }
 
-fn validate_prepared_server_config(
+fn validate_prepared_relay_config(
     path: &Path,
-    prepared: PreparedServerConfig,
-) -> Result<ServerConfig, ConfigFileError> {
-    let PreparedServerConfig {
+    prepared: PreparedRelayConfig,
+) -> Result<RelayConfig, ConfigFileError> {
+    let PreparedRelayConfig {
         hostname,
         log_level,
         log_format,
         trace_export,
-        public_bind_address,
-        public_bind_addresses,
+        visitor_bind_address,
+        visitor_bind_addresses,
         tunnel_bind_address,
         tunnel_bind_addresses,
         readiness_bind_address,
@@ -504,9 +502,7 @@ fn validate_prepared_server_config(
     }
 
     let hostname = match hostname {
-        Some(hostname) => {
-            validate_server_hostname_field("server.hostname", hostname, &mut messages)
-        }
+        Some(hostname) => validate_relay_hostname_field("server.hostname", hostname, &mut messages),
         None => {
             messages.push("server.hostname is required".to_owned());
             None
@@ -520,7 +516,7 @@ fn validate_prepared_server_config(
         manual_certificate_directory
             .and_then(|directory| directory.into_option(&mut messages))
             .and_then(|directory| {
-                validate_prepared_server_manual_cert_settings(
+                validate_prepared_relay_manual_cert_settings(
                     directory,
                     hostname.as_ref(),
                     &mut messages,
@@ -530,26 +526,26 @@ fn validate_prepared_server_config(
         None
     };
     let acme = if acme_present && !manual_cert_present {
-        acme.and_then(|acme| validate_prepared_server_acme_settings(acme, &mut messages))
+        acme.and_then(|acme| validate_prepared_relay_acme_settings(acme, &mut messages))
     } else {
         None
     };
     let certificate = match acme_present {
-        false => manual.map(|directory| ServerCertificateConfig::Manual { directory }),
-        true => acme.map(|(email, state_directory)| ServerCertificateConfig::Acme {
+        false => manual.map(|directory| RelayCertificateConfig::Manual { directory }),
+        true => acme.map(|(email, state_directory)| RelayCertificateConfig::Acme {
             email,
             state_directory: state_directory.path,
             state_directory_was_defaulted: state_directory.was_defaulted,
         }),
     };
 
-    let public_bind_addresses = validate_server_bind_address_pair(
+    let visitor_bind_addresses = validate_relay_bind_address_pair(
         "server.public-bind-address",
-        public_bind_address,
-        public_bind_addresses,
+        visitor_bind_address,
+        visitor_bind_addresses,
         &mut messages,
     );
-    let tunnel_connection_bind_addresses = validate_server_bind_address_pair(
+    let tunnel_connection_bind_addresses = validate_relay_bind_address_pair(
         "server.tunnel-bind-address",
         tunnel_bind_address,
         tunnel_bind_addresses,
@@ -607,11 +603,11 @@ fn validate_prepared_server_config(
         }
         let validated = tunnels
             .into_iter()
-            .map(|tunnel| validate_prepared_server_tunnel(tunnel, &mut messages))
+            .map(|tunnel| validate_prepared_relay_tunnel(tunnel, &mut messages))
             .collect::<Vec<_>>();
-        validate_unique_client_identities(&validated, &mut messages);
+        validate_unique_endpoint_identities(&validated, &mut messages);
         if let Some(hostname) = hostname.as_ref() {
-            validate_unique_server_hostnames(hostname, &validated, &mut messages);
+            validate_unique_relay_hostnames(hostname, &validated, &mut messages);
         }
         validated
             .into_iter()
@@ -624,8 +620,8 @@ fn validate_prepared_server_config(
             .and_then(|path| path.into_option(&mut messages))
             .and_then(|path| {
                 let key = validate_identity_key_file("server.identity-key", &path, &mut messages)?;
-                Some(ServerIdentityConfig {
-                    identity: key.server_identity(),
+                Some(RelayIdentityConfig {
+                    identity: key.relay_identity(),
                     key_path: path,
                 })
             })
@@ -651,17 +647,17 @@ fn validate_prepared_server_config(
 
     if messages.is_empty() {
         let admission = if managed {
-            crate::ServerAdmission::Managed
+            crate::RelayAdmission::Managed
         } else {
-            crate::ServerAdmission::Static
+            crate::RelayAdmission::Static
         };
-        Ok(ServerConfig {
+        Ok(RelayConfig {
             hostname: hostname.expect("validated server.hostname"),
             log_level,
             log_format,
             trace_export,
             certificate: certificate.expect("validated server certificate settings"),
-            public_bind_addresses,
+            visitor_bind_addresses,
             tunnel_connection_bind_addresses,
             readiness_bind_address,
             metrics_bind_address,
@@ -683,24 +679,24 @@ fn validate_prepared_server_config(
     }
 }
 
-pub(crate) fn validate_prepared_client_config(
+pub(crate) fn validate_prepared_endpoint_config(
     path: &Path,
-    prepared: PreparedClientConfig,
-) -> Result<ClientConfig, ConfigFileError> {
-    let PreparedClientConfig {
+    prepared: PreparedEndpointConfig,
+) -> Result<EndpointConfig, ConfigFileError> {
+    let PreparedEndpointConfig {
         max_visitor_streams,
         graceful_shutdown_duration,
         metrics_bind_address,
-        server_address,
-        server_addresses,
+        relay_address,
+        relay_addresses,
         log_level,
         log_format,
         trace_export,
         trust,
         identity_key,
         services,
-        manual_public_cert_present,
-        manual_public_cert_directory,
+        manual_service_cert_present,
+        manual_service_cert_directory,
         acme_present,
         acme,
         unknown_field_messages,
@@ -729,77 +725,72 @@ pub(crate) fn validate_prepared_client_config(
     }
 
     if !managed
-        && server_addresses
+        && relay_addresses
             .as_ref()
-            .is_some_and(|addresses| addresses.len() > MAX_CLIENT_SERVER_ADDRESSES)
+            .is_some_and(|addresses| addresses.len() > MAX_ENDPOINT_RELAY_ADDRESSES)
     {
-        messages.push(format!("client.server-addresses must contain at most {MAX_CLIENT_SERVER_ADDRESSES} entries in static mode"));
+        messages.push(format!("client.server-addresses must contain at most {MAX_ENDPOINT_RELAY_ADDRESSES} entries in static mode"));
     }
 
-    let mut validated_server_addresses = Vec::new();
+    let mut validated_relay_addresses = Vec::new();
     if managed {
-        if server_address.is_some() || server_addresses.is_some() {
+        if relay_address.is_some() || relay_addresses.is_some() {
             messages.push(
                 "client.server-address and client.server-addresses may not be configured in managed mode"
                     .to_owned(),
             );
         }
-        if let Some(server_address) = server_address {
-            let _ = validate_server_address_field(
-                "client.server-address",
-                server_address,
-                &mut messages,
-            );
+        if let Some(relay_address) = relay_address {
+            let _ =
+                validate_relay_address_field("client.server-address", relay_address, &mut messages);
         }
-        if let Some(server_addresses) = server_addresses {
-            for (index, server_address) in server_addresses.into_iter().enumerate() {
+        if let Some(relay_addresses) = relay_addresses {
+            for (index, relay_address) in relay_addresses.into_iter().enumerate() {
                 let field = format!("client.server-addresses[{index}]");
-                let _ = validate_server_address_field(&field, server_address, &mut messages);
+                let _ = validate_relay_address_field(&field, relay_address, &mut messages);
             }
         }
-    } else if server_address.is_some() && server_addresses.is_some() {
+    } else if relay_address.is_some() && relay_addresses.is_some() {
         messages.push(
             "client.server-address and client.server-addresses are mutually exclusive".to_owned(),
         );
-        if let (Some(server_address), Some(server_addresses)) = (server_address, server_addresses) {
-            if let Some(server_address) = validate_server_address_field(
-                "client.server-address",
-                server_address,
-                &mut messages,
-            ) {
-                validated_server_addresses.push(server_address);
+        if let (Some(relay_address), Some(relay_addresses)) = (relay_address, relay_addresses) {
+            if let Some(relay_address) =
+                validate_relay_address_field("client.server-address", relay_address, &mut messages)
+            {
+                validated_relay_addresses.push(relay_address);
             }
-            for (index, server_address) in server_addresses.into_iter().enumerate() {
+            for (index, relay_address) in relay_addresses.into_iter().enumerate() {
                 let field = format!("client.server-addresses[{index}]");
-                if let Some(server_address) =
-                    validate_server_address_field(&field, server_address, &mut messages)
+                if let Some(relay_address) =
+                    validate_relay_address_field(&field, relay_address, &mut messages)
                 {
-                    validated_server_addresses.push(server_address);
+                    validated_relay_addresses.push(relay_address);
                 }
             }
         }
     } else {
-        match (server_address, server_addresses) {
-            (Some(server_address), None) => {
-                if let Some(server_address) = validate_server_address_field(
+        match (relay_address, relay_addresses) {
+            (Some(relay_address), None) => {
+                if let Some(relay_address) = validate_relay_address_field(
                     "client.server-address",
-                    server_address,
+                    relay_address,
                     &mut messages,
                 ) {
-                    validated_server_addresses.push(server_address);
+                    validated_relay_addresses.push(relay_address);
                 }
             }
-            (None, Some(server_addresses)) => {
-                if server_addresses.is_empty() {
+            (None, Some(relay_addresses)) => {
+                if relay_addresses.is_empty() {
                     messages
                         .push("client.server-addresses must contain at least one entry".to_owned());
                 }
-                for (index, server_address) in server_addresses.into_iter().enumerate() {
+                for (index, relay_address) in relay_addresses.into_iter().enumerate() {
                     let field = format!("client.server-addresses[{index}]");
-                    if let Some(server_address) =
-                        validate_server_address_field(&field, server_address, &mut messages)
+                    if let Some(relay_address) =
+                        validate_relay_address_field(&field, relay_address, &mut messages)
                     {
-                        validated_server_addresses.push(server_address);
+                        validated_relay_addresses.push(relay_address);
                     }
                 }
             }
@@ -808,42 +799,42 @@ pub(crate) fn validate_prepared_client_config(
                     "client.server-address or client.server-addresses is required".to_owned(),
                 );
             }
-            (Some(server_address), Some(server_addresses)) => {
-                if let Some(server_address) = validate_server_address_field(
+            (Some(relay_address), Some(relay_addresses)) => {
+                if let Some(relay_address) = validate_relay_address_field(
                     "client.server-address",
-                    server_address,
+                    relay_address,
                     &mut messages,
                 ) {
-                    validated_server_addresses.push(server_address);
+                    validated_relay_addresses.push(relay_address);
                 }
-                for (index, server_address) in server_addresses.into_iter().enumerate() {
+                for (index, relay_address) in relay_addresses.into_iter().enumerate() {
                     let field = format!("client.server-addresses[{index}]");
-                    if let Some(server_address) =
-                        validate_server_address_field(&field, server_address, &mut messages)
+                    if let Some(relay_address) =
+                        validate_relay_address_field(&field, relay_address, &mut messages)
                     {
-                        validated_server_addresses.push(server_address);
+                        validated_relay_addresses.push(relay_address);
                     }
                 }
             }
         }
-        validate_unique_server_addresses(&validated_server_addresses, &mut messages);
+        validate_unique_relay_addresses(&validated_relay_addresses, &mut messages);
     }
 
-    let server_trust = match trust {
-        PreparedClientTrust::System => Some(crate::trust::ClientServerTrust::System),
-        PreparedClientTrust::CaFile(server_ca_file) => server_ca_file
+    let relay_trust = match trust {
+        PreparedEndpointTrust::System => Some(crate::trust::RelayTrust::System),
+        PreparedEndpointTrust::CaFile(relay_ca_file) => relay_ca_file
             .into_option(&mut messages)
-            .and_then(|server_ca_file| {
-                validate_existing_file("client.server-ca-file", server_ca_file, &mut messages)
+            .and_then(|relay_ca_file| {
+                validate_existing_file("client.server-ca-file", relay_ca_file, &mut messages)
             })
-            .map(crate::trust::ClientServerTrust::CaFile),
-        PreparedClientTrust::InvalidMode(value) => {
+            .map(crate::trust::RelayTrust::CaFile),
+        PreparedEndpointTrust::InvalidMode(value) => {
             messages.push(format!(
                 "client.server-trust must be one of `system` or `ca-file`, got `{value}`"
             ));
             None
         }
-        PreparedClientTrust::UnexpectedServerCaFile => {
+        PreparedEndpointTrust::UnexpectedRelayCaFile => {
             messages.push(
                 "client.server-ca-file may be set only when client.server-trust = \"ca-file\""
                     .to_owned(),
@@ -855,12 +846,12 @@ pub(crate) fn validate_prepared_client_config(
         validate_identity_key_file("client.identity-key", path, &mut messages).is_some()
     });
 
-    if manual_public_cert_present && acme_present {
+    if manual_service_cert_present && acme_present {
         messages.push("[client.acme] and client.public-cert-dir are mutually exclusive".to_owned());
     }
-    let manual_cert_selected = manual_public_cert_directory.is_some() && !acme_present;
+    let manual_cert_selected = manual_service_cert_directory.is_some() && !acme_present;
     let manual_cert = if !acme_present {
-        manual_public_cert_directory.and_then(|directory| {
+        manual_service_cert_directory.and_then(|directory| {
             directory.into_option(&mut messages).and_then(|directory| {
                 validate_existing_directory_path("client.public-cert-dir", directory, &mut messages)
             })
@@ -868,14 +859,14 @@ pub(crate) fn validate_prepared_client_config(
     } else {
         None
     };
-    let acme = if acme_present && !manual_public_cert_present {
-        acme.and_then(|acme| validate_prepared_client_acme_settings(acme, &mut messages))
+    let acme = if acme_present && !manual_service_cert_present {
+        acme.and_then(|acme| validate_prepared_endpoint_acme_settings(acme, &mut messages))
     } else {
         None
     };
-    let public_cert_config = match acme_present {
-        false => manual_cert.map(|directory| ClientPublicCertConfig::Manual { directory }),
-        true => acme.map(|(email, state_directory)| ClientPublicCertConfig::Acme {
+    let service_cert_config = match acme_present {
+        false => manual_cert.map(|directory| ServiceCertConfig::Manual { directory }),
+        true => acme.map(|(email, state_directory)| ServiceCertConfig::Acme {
             email,
             state_directory: state_directory.path,
             state_directory_was_defaulted: state_directory.was_defaulted,
@@ -892,25 +883,25 @@ pub(crate) fn validate_prepared_client_config(
     }
     let validated_services = services
         .into_iter()
-        .map(|service| validate_prepared_client_service(service, &mut messages))
+        .map(|service| validate_prepared_endpoint_service(service, &mut messages))
         .collect::<Vec<_>>();
-    validate_client_service_shapes(
+    validate_endpoint_service_shapes(
         service_count,
         omitted_service_public_hostnames,
         &mut messages,
     );
-    validate_unique_client_service_hostnames(&validated_services, &mut messages);
+    validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
 
     let has_terminating_service = validated_services
         .iter()
-        .any(|s| s.parsed_tls_mode == Some(ClientTlsMode::Terminate));
-    if has_terminating_service && public_cert_config.is_none() && !manual_cert_selected {
+        .any(|s| s.parsed_tls_mode == Some(EndpointTlsMode::Terminate));
+    if has_terminating_service && service_cert_config.is_none() && !manual_cert_selected {
         messages.push(
             "client.public-cert-dir or [client.acme] is required when any service uses tls-mode = \"terminate\""
                 .to_owned(),
         );
     }
-    if (manual_public_cert_present || acme_present) && !has_terminating_service {
+    if (manual_service_cert_present || acme_present) && !has_terminating_service {
         messages.push(
             "client.public-cert-dir and [client.acme] require at least one service with tls-mode = \"terminate\""
                 .to_owned(),
@@ -936,38 +927,38 @@ pub(crate) fn validate_prepared_client_config(
     };
 
     if messages.is_empty() {
-        let (server_hostname, server_port) = match validated_server_addresses.first() {
+        let (relay_hostname, relay_port) = match validated_relay_addresses.first() {
             Some(first) => (first.hostname().clone(), first.port()),
             None => {
                 // Managed mode starts with an empty Server-address assignment. These
                 // legacy single-target fields stay unused until addresses are applied.
                 (
-                    ServerHostname::try_from("unassigned.invalid")
+                    RelayHostname::try_from("unassigned.invalid")
                         .expect("literal hostname is valid by construction"),
-                    crate::server_address::DEFAULT_SERVER_PORT,
+                    crate::relay_address::DEFAULT_RELAY_PORT,
                 )
             }
         };
-        Ok(ClientConfig {
+        Ok(EndpointConfig {
             max_visitor_streams,
             graceful_shutdown_duration: graceful_shutdown_duration
                 .expect("validated client.graceful-shutdown-duration"),
             metrics_bind_address,
-            server_addresses: validated_server_addresses,
-            server_hostname,
-            server_port,
+            relay_addresses: validated_relay_addresses,
+            relay_hostname,
+            relay_port,
             log_level,
             log_format,
             trace_export,
-            server_trust: server_trust.expect("validated client.server-trust"),
+            relay_trust: relay_trust.expect("validated client.server-trust"),
             identity_key: identity_key.expect("validated client.identity-key"),
             services,
-            public_cert_config,
+            service_cert_config,
             control: control_config,
             admission: if managed {
-                crate::ClientAdmission::Managed
+                crate::EndpointAdmission::Managed
             } else {
-                crate::ClientAdmission::Static
+                crate::EndpointAdmission::Static
             },
         })
     } else {
@@ -979,8 +970,8 @@ pub(crate) fn validate_prepared_client_config(
     }
 }
 
-fn validate_prepared_client_acme_settings(
-    raw: PreparedClientAcmeConfig,
+fn validate_prepared_endpoint_acme_settings(
+    raw: PreparedEndpointAcmeConfig,
     messages: &mut Vec<String>,
 ) -> Option<(String, ValidatedAcmeStateDirectory)> {
     let email = raw.email.unwrap_or_else(|| {
@@ -1000,29 +991,25 @@ fn validate_prepared_client_acme_settings(
     Some((email, state_directory.expect("validated state directory")))
 }
 
-fn validate_prepared_server_manual_cert_settings(
+fn validate_prepared_relay_manual_cert_settings(
     directory: PathBuf,
-    server_hostname: Option<&ServerHostname>,
+    relay_hostname: Option<&RelayHostname>,
     messages: &mut Vec<String>,
 ) -> Option<PathBuf> {
     let directory = validate_existing_directory_path("server.cert-dir", directory, messages)?;
-    let cert_path = validate_directory_file(
-        "server.cert-dir",
-        &directory,
-        SERVER_CERT_FILENAME,
-        messages,
-    );
+    let cert_path =
+        validate_directory_file("server.cert-dir", &directory, RELAY_CERT_FILENAME, messages);
     let key_path =
-        validate_directory_file("server.cert-dir", &directory, SERVER_KEY_FILENAME, messages);
+        validate_directory_file("server.cert-dir", &directory, RELAY_KEY_FILENAME, messages);
     let ca_path =
-        validate_directory_file("server.cert-dir", &directory, SERVER_CA_FILENAME, messages);
+        validate_directory_file("server.cert-dir", &directory, RELAY_CA_FILENAME, messages);
     if let (Some(cert_path), Some(key_path), Some(ca_path)) = (
         cert_path.as_deref(),
         key_path.as_deref(),
         ca_path.as_deref(),
-    ) && let Some(server_hostname) = server_hostname
+    ) && let Some(relay_hostname) = relay_hostname
         && let Err(error) =
-            validate_server_tls_material(cert_path, key_path, ca_path, server_hostname.as_str())
+            validate_relay_tls_material(cert_path, key_path, ca_path, relay_hostname.as_str())
     {
         messages.push(format!("server TLS material is invalid: {error}"));
         return None;
@@ -1031,8 +1018,8 @@ fn validate_prepared_server_manual_cert_settings(
     Some(directory)
 }
 
-fn validate_prepared_server_acme_settings(
-    raw: PreparedServerAcmeConfig,
+fn validate_prepared_relay_acme_settings(
+    raw: PreparedRelayAcmeConfig,
     messages: &mut Vec<String>,
 ) -> Option<(String, ValidatedAcmeStateDirectory)> {
     let email = raw.email.unwrap_or_else(|| {
@@ -1117,14 +1104,14 @@ fn validate_directory_file(
     Some(path)
 }
 
-fn validate_prepared_server_tunnel(
-    raw: PreparedServerTunnelConfig,
+fn validate_prepared_relay_tunnel(
+    raw: PreparedRelayTunnelConfig,
     messages: &mut Vec<String>,
-) -> ValidatedServerTunnel {
-    let PreparedServerTunnelConfig {
+) -> ValidatedRelayTunnel {
+    let PreparedRelayTunnelConfig {
         public_hostnames,
-        client_identity,
-        client_identities,
+        endpoint_identity,
+        endpoint_identities,
     } = raw;
     let public_hostnames = validate_required_public_hostnames(
         "server.tunnels[].public-hostnames",
@@ -1132,35 +1119,35 @@ fn validate_prepared_server_tunnel(
         messages,
     );
 
-    let authorized_client_identities = validate_server_tunnel_authorized_client_identities(
-        client_identity,
-        client_identities,
+    let authorized_endpoint_identities = validate_relay_tunnel_authorized_endpoint_identities(
+        endpoint_identity,
+        endpoint_identities,
         messages,
     );
 
     let settings = if public_hostnames.is_valid {
-        (!authorized_client_identities.is_empty()).then(|| ServerTunnelConfig {
+        (!authorized_endpoint_identities.is_empty()).then(|| RelayTunnelConfig {
             id: None,
             public_hostnames: public_hostnames.values.clone(),
-            authorized_client_identities: authorized_client_identities.clone(),
+            authorized_endpoint_identities: authorized_endpoint_identities.clone(),
         })
     } else {
         None
     };
 
-    ValidatedServerTunnel {
+    ValidatedRelayTunnel {
         settings,
         public_hostnames: public_hostnames.values,
-        authorized_client_identities,
+        authorized_endpoint_identities,
     }
 }
 
-fn validate_server_tunnel_authorized_client_identities(
-    client_identity: Option<String>,
-    client_identities: Option<Vec<String>>,
+fn validate_relay_tunnel_authorized_endpoint_identities(
+    endpoint_identity: Option<String>,
+    endpoint_identities: Option<Vec<String>>,
     messages: &mut Vec<String>,
-) -> Vec<ClientIdentity> {
-    if client_identity.is_some() && client_identities.is_some() {
+) -> Vec<EndpointIdentity> {
+    if endpoint_identity.is_some() && endpoint_identities.is_some() {
         messages.push(
             "server.tunnels[].client-identity and server.tunnels[].client-identities are mutually exclusive"
                 .to_owned(),
@@ -1168,17 +1155,17 @@ fn validate_server_tunnel_authorized_client_identities(
         return Vec::new();
     }
 
-    if let Some(client_identities) = client_identities {
-        return validate_client_identity_list(
+    if let Some(endpoint_identities) = endpoint_identities {
+        return validate_endpoint_identity_list(
             "server.tunnels[].client-identities",
-            client_identities,
+            endpoint_identities,
             messages,
         );
     }
 
-    match client_identity {
-        Some(client_identity) => match client_identity.parse::<ClientIdentity>() {
-            Ok(client_identity) => vec![client_identity],
+    match endpoint_identity {
+        Some(endpoint_identity) => match endpoint_identity.parse::<EndpointIdentity>() {
+            Ok(endpoint_identity) => vec![endpoint_identity],
             Err(error) => {
                 messages.push(format!(
                     "server.tunnels[].client-identity is invalid: {error}"
@@ -1196,24 +1183,24 @@ fn validate_server_tunnel_authorized_client_identities(
     }
 }
 
-fn validate_client_identity_list(
+fn validate_endpoint_identity_list(
     field_name: &str,
-    client_identities: Vec<String>,
+    endpoint_identities: Vec<String>,
     messages: &mut Vec<String>,
-) -> Vec<ClientIdentity> {
-    if client_identities.is_empty() {
+) -> Vec<EndpointIdentity> {
+    if endpoint_identities.is_empty() {
         messages.push(format!("{field_name} must not be empty"));
         return Vec::new();
     }
 
-    client_identities
+    endpoint_identities
         .into_iter()
         .filter_map(
-            |client_identity| match client_identity.parse::<ClientIdentity>() {
-                Ok(client_identity) => Some(client_identity),
+            |endpoint_identity| match endpoint_identity.parse::<EndpointIdentity>() {
+                Ok(endpoint_identity) => Some(endpoint_identity),
                 Err(error) => {
                     messages.push(format!(
-                        "{field_name} contains invalid identity `{client_identity}`: {error}"
+                        "{field_name} contains invalid identity `{endpoint_identity}`: {error}"
                     ));
                     None
                 }
@@ -1222,10 +1209,10 @@ fn validate_client_identity_list(
         .collect()
 }
 
-fn validate_prepared_client_service(
-    raw: PreparedClientServiceConfig,
+fn validate_prepared_endpoint_service(
+    raw: PreparedEndpointServiceConfig,
     messages: &mut Vec<String>,
-) -> ValidatedClientService {
+) -> ValidatedEndpointService {
     let public_hostnames = validate_optional_public_hostnames(
         "client.services[].public-hostnames",
         raw.public_hostnames,
@@ -1251,9 +1238,9 @@ fn validate_prepared_client_service(
     };
 
     let parsed_tls_mode = match raw.tls_mode {
-        PreparedClientTlsMode::Passthrough => Some(ClientTlsMode::Passthrough),
-        PreparedClientTlsMode::Terminate => Some(ClientTlsMode::Terminate),
-        PreparedClientTlsMode::Invalid(_) => {
+        PreparedEndpointTlsMode::Passthrough => Some(EndpointTlsMode::Passthrough),
+        PreparedEndpointTlsMode::Terminate => Some(EndpointTlsMode::Terminate),
+        PreparedEndpointTlsMode::Invalid(_) => {
             messages.push(
                 "client.services[].tls-mode must be \"passthrough\" or \"terminate\"".to_owned(),
             );
@@ -1269,7 +1256,7 @@ fn validate_prepared_client_service(
         }
     };
 
-    if parsed_tls_mode == Some(ClientTlsMode::Terminate) && public_hostnames.values.is_none() {
+    if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
         messages.push(
             "client.services[].tls-mode = \"terminate\" requires explicit public-hostnames"
                 .to_owned(),
@@ -1288,7 +1275,7 @@ fn validate_prepared_client_service(
             None
         };
 
-    ValidatedClientService {
+    ValidatedEndpointService {
         settings,
         public_hostnames: public_hostnames.valid_hostnames,
         parsed_tls_mode,
@@ -1355,12 +1342,12 @@ fn validate_identity_key_file(
     }
 }
 
-fn validate_server_hostname_field(
+fn validate_relay_hostname_field(
     field_name: &str,
     hostname: String,
     messages: &mut Vec<String>,
-) -> Option<ServerHostname> {
-    match ServerHostname::try_from(hostname.as_str()) {
+) -> Option<RelayHostname> {
+    match RelayHostname::try_from(hostname.as_str()) {
         Ok(hostname) => Some(hostname),
         Err(error) => {
             messages.push(format!("{field_name} is invalid: {error}"));
@@ -1369,13 +1356,13 @@ fn validate_server_hostname_field(
     }
 }
 
-fn validate_server_address_field(
+fn validate_relay_address_field(
     field_name: &str,
-    server_address: String,
+    relay_address: String,
     messages: &mut Vec<String>,
-) -> Option<ServerAddress> {
-    match ServerAddress::parse(&server_address) {
-        Ok(server_address) => Some(server_address),
+) -> Option<RelayAddress> {
+    match RelayAddress::parse(&relay_address) {
+        Ok(relay_address) => Some(relay_address),
         Err(error) => {
             messages.push(format!("{field_name} is invalid: {error}"));
             None
@@ -1383,16 +1370,13 @@ fn validate_server_address_field(
     }
 }
 
-fn validate_unique_server_addresses(
-    server_addresses: &[ServerAddress],
-    messages: &mut Vec<String>,
-) {
+fn validate_unique_relay_addresses(relay_addresses: &[RelayAddress], messages: &mut Vec<String>) {
     let mut seen = HashSet::new();
-    for server_address in server_addresses {
+    for relay_address in relay_addresses {
         let rendered = format!(
             "{}:{}",
-            server_address.hostname().as_str(),
-            server_address.port()
+            relay_address.hostname().as_str(),
+            relay_address.port()
         );
         if !seen.insert(rendered.clone()) {
             messages.push(format!(
@@ -1402,7 +1386,7 @@ fn validate_unique_server_addresses(
     }
 }
 
-fn validate_server_bind_address_pair(
+fn validate_relay_bind_address_pair(
     singular_field: &str,
     address: Option<String>,
     addresses: Option<Vec<String>>,
@@ -1551,13 +1535,13 @@ fn validate_public_hostnames(
     }
 }
 
-fn validate_unique_client_identities(
-    tunnels: &[ValidatedServerTunnel],
+fn validate_unique_endpoint_identities(
+    tunnels: &[ValidatedRelayTunnel],
     messages: &mut Vec<String>,
 ) {
     let mut seen = HashSet::new();
     for tunnel in tunnels {
-        for identity in &tunnel.authorized_client_identities {
+        for identity in &tunnel.authorized_endpoint_identities {
             let identity = identity.to_string();
             if !seen.insert(identity.clone()) {
                 messages.push(format!(
@@ -1568,17 +1552,17 @@ fn validate_unique_client_identities(
     }
 }
 
-fn validate_unique_server_hostnames(
-    server_hostname: &ServerHostname,
-    tunnels: &[ValidatedServerTunnel],
+fn validate_unique_relay_hostnames(
+    relay_hostname: &RelayHostname,
+    tunnels: &[ValidatedRelayTunnel],
     messages: &mut Vec<String>,
 ) {
     let mut seen = HashSet::new();
     for tunnel in tunnels {
         for hostname in &tunnel.public_hostnames {
-            if hostname.as_str() == server_hostname.as_str() {
+            if hostname.as_str() == relay_hostname.as_str() {
                 messages.push(format!(
-                    "server.tunnels[].public-hostnames must not include server.hostname `{server_hostname}`"
+                    "server.tunnels[].public-hostnames must not include server.hostname `{relay_hostname}`"
                 ));
             }
             if !seen.insert(hostname.clone()) {
@@ -1590,7 +1574,7 @@ fn validate_unique_server_hostnames(
     }
 }
 
-fn validate_client_service_shapes(
+fn validate_endpoint_service_shapes(
     service_count: usize,
     omitted_service_public_hostnames: usize,
     messages: &mut Vec<String>,
@@ -1603,8 +1587,8 @@ fn validate_client_service_shapes(
     }
 }
 
-fn validate_unique_client_service_hostnames(
-    services: &[ValidatedClientService],
+fn validate_unique_endpoint_service_hostnames(
+    services: &[ValidatedEndpointService],
     messages: &mut Vec<String>,
 ) {
     let mut seen = HashSet::new();
@@ -1670,14 +1654,14 @@ fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
     }
 }
 
-pub(crate) fn collect_server_unknown_field_messages(section_value: &toml::Value) -> Vec<String> {
+pub(crate) fn collect_relay_unknown_field_messages(section_value: &toml::Value) -> Vec<String> {
     let mut messages = Vec::new();
-    let Some(server) = section_value.as_table() else {
+    let Some(relay) = section_value.as_table() else {
         return messages;
     };
 
     push_unknown_table_fields(
-        server,
+        relay,
         &[
             "hostname",
             "cert-dir",
@@ -1697,11 +1681,11 @@ pub(crate) fn collect_server_unknown_field_messages(section_value: &toml::Value)
         &mut messages,
     );
 
-    if let Some(acme) = server.get("acme").and_then(toml::Value::as_table) {
+    if let Some(acme) = relay.get("acme").and_then(toml::Value::as_table) {
         push_unknown_table_fields(acme, &["email", "state-dir"], &mut messages);
     }
 
-    if let Some(tunnels) = server.get("tunnels").and_then(toml::Value::as_array) {
+    if let Some(tunnels) = relay.get("tunnels").and_then(toml::Value::as_array) {
         for tunnel in tunnels {
             if let Some(tunnel) = tunnel.as_table() {
                 push_unknown_table_fields(
@@ -1727,33 +1711,35 @@ pub(crate) fn collect_control_unknown_field_messages(section_value: &toml::Value
     messages
 }
 
-pub fn is_managed_client_config(path: &Path) -> Result<bool, ConfigFileError> {
-    preparation::client::is_managed_client_config(path)
+pub fn is_managed_endpoint_config(path: &Path) -> Result<bool, ConfigFileError> {
+    preparation::endpoint::is_managed_endpoint_config(path)
 }
 
-pub fn is_managed_selected_client_config(
+pub fn is_managed_selected_endpoint_config(
     config: Option<PathBuf>,
-) -> Result<bool, crate::config::client::ClientConfigResolutionError> {
-    preparation::client::is_managed_selected_client_config(config)
+) -> Result<bool, crate::config::endpoint::EndpointConfigResolutionError> {
+    preparation::endpoint::is_managed_selected_endpoint_config(config)
 }
 
-pub use preparation::client::SelectedTerminatingHostnames;
+pub use preparation::endpoint::SelectedTerminatingHostnames;
 
 pub fn resolve_selected_terminating_hostnames(
     config: Option<PathBuf>,
-) -> Result<Option<SelectedTerminatingHostnames>, crate::config::client::ClientConfigResolutionError>
-{
-    preparation::client::resolve_selected_terminating_hostnames(config)
+) -> Result<
+    Option<SelectedTerminatingHostnames>,
+    crate::config::endpoint::EndpointConfigResolutionError,
+> {
+    preparation::endpoint::resolve_selected_terminating_hostnames(config)
 }
 
-pub(crate) fn collect_client_unknown_field_messages(section_value: &toml::Value) -> Vec<String> {
+pub(crate) fn collect_endpoint_unknown_field_messages(section_value: &toml::Value) -> Vec<String> {
     let mut messages = Vec::new();
-    let Some(client) = section_value.as_table() else {
+    let Some(endpoint) = section_value.as_table() else {
         return messages;
     };
 
     push_unknown_table_fields(
-        client,
+        endpoint,
         &[
             "max-visitor-streams",
             "graceful-shutdown-duration",
@@ -1770,11 +1756,11 @@ pub(crate) fn collect_client_unknown_field_messages(section_value: &toml::Value)
         &mut messages,
     );
 
-    if let Some(acme) = client.get("acme").and_then(toml::Value::as_table) {
+    if let Some(acme) = endpoint.get("acme").and_then(toml::Value::as_table) {
         push_unknown_table_fields(acme, &["email", "state-dir"], &mut messages);
     }
 
-    if let Some(services) = client.get("services").and_then(toml::Value::as_array) {
+    if let Some(services) = endpoint.get("services").and_then(toml::Value::as_array) {
         for service in services {
             if let Some(service) = service.as_table() {
                 push_unknown_table_fields(
@@ -1816,13 +1802,15 @@ pub(crate) struct RawControlConfig {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawServerConfig {
+pub(crate) struct RawRelayConfig {
     pub(crate) hostname: Option<String>,
     pub(crate) cert_dir: Option<PathBuf>,
     pub(crate) identity_key: Option<PathBuf>,
-    pub(crate) acme: Option<RawServerAcmeConfig>,
-    pub(crate) public_bind_address: Option<String>,
-    pub(crate) public_bind_addresses: Option<Vec<String>>,
+    pub(crate) acme: Option<RawRelayAcmeConfig>,
+    #[serde(rename = "public-bind-address")]
+    pub(crate) visitor_bind_address: Option<String>,
+    #[serde(rename = "public-bind-addresses")]
+    pub(crate) visitor_bind_addresses: Option<Vec<String>>,
     pub(crate) tunnel_bind_address: Option<String>,
     pub(crate) tunnel_bind_addresses: Option<Vec<String>>,
     pub(crate) readiness_bind_address: Option<String>,
@@ -1831,51 +1819,58 @@ pub(crate) struct RawServerConfig {
     pub(crate) visitor_proxy_protocol: Option<String>,
     pub(crate) visitor_proxy_trusted_networks: Option<Vec<String>>,
     #[serde(default)]
-    pub(crate) tunnels: Vec<RawServerTunnelConfig>,
+    pub(crate) tunnels: Vec<RawRelayTunnelConfig>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawServerAcmeConfig {
+pub(crate) struct RawRelayAcmeConfig {
     pub(crate) email: Option<String>,
     pub(crate) state_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawServerTunnelConfig {
+pub(crate) struct RawRelayTunnelConfig {
     pub(crate) public_hostnames: Option<Vec<String>>,
-    pub(crate) client_identity: Option<String>,
-    pub(crate) client_identities: Option<Vec<String>>,
+    #[serde(rename = "client-identity")]
+    pub(crate) endpoint_identity: Option<String>,
+    #[serde(rename = "client-identities")]
+    pub(crate) endpoint_identities: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawClientConfig {
+pub(crate) struct RawEndpointConfig {
     pub(crate) max_visitor_streams: Option<usize>,
     pub(crate) graceful_shutdown_duration: Option<String>,
     pub(crate) metrics_bind_address: Option<String>,
-    pub(crate) server_address: Option<String>,
-    pub(crate) server_addresses: Option<Vec<String>>,
-    pub(crate) server_trust: Option<String>,
-    pub(crate) server_ca_file: Option<PathBuf>,
+    #[serde(rename = "server-address")]
+    pub(crate) relay_address: Option<String>,
+    #[serde(rename = "server-addresses")]
+    pub(crate) relay_addresses: Option<Vec<String>>,
+    #[serde(rename = "server-trust")]
+    pub(crate) relay_trust: Option<String>,
+    #[serde(rename = "server-ca-file")]
+    pub(crate) relay_ca_file: Option<PathBuf>,
     pub(crate) identity_key: Option<PathBuf>,
-    pub(crate) public_cert_dir: Option<PathBuf>,
-    pub(crate) acme: Option<RawClientAcmeConfig>,
+    #[serde(rename = "public-cert-dir")]
+    pub(crate) service_cert_dir: Option<PathBuf>,
+    pub(crate) acme: Option<RawEndpointAcmeConfig>,
     #[serde(default)]
-    pub(crate) services: Vec<RawClientServiceConfig>,
+    pub(crate) services: Vec<RawEndpointServiceConfig>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawClientAcmeConfig {
+pub(crate) struct RawEndpointAcmeConfig {
     pub(crate) email: Option<String>,
     pub(crate) state_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawClientServiceConfig {
+pub(crate) struct RawEndpointServiceConfig {
     pub(crate) public_hostnames: Option<Vec<String>>,
     pub(crate) backend_address: Option<String>,
     pub(crate) tls_mode: Option<String>,

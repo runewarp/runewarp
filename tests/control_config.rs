@@ -2,28 +2,28 @@ use std::fs;
 use std::path::Path;
 
 use runewarp::{
-    ControlTrust, LogLevel, ServerAdmission, ServerCertificateConfig, ServerConfigResolutionError,
-    ServerRuntimeArgs, initialize_manual_server_certificate, load_server_config,
-    resolve_server_config_from_cli,
+    ControlTrust, LogLevel, RelayAdmission, RelayCertificateConfig, RelayConfigResolutionError,
+    RelayRuntimeArgs, initialize_manual_relay_certificate, load_relay_config,
+    resolve_relay_config_from_cli,
 };
 use tempfile::tempdir;
 
 mod common;
 
-fn write_managed_server_material(
+fn write_managed_relay_material(
     base: &Path,
     cert_dir: &str,
     identity_dir: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    initialize_manual_server_certificate(&base.join(cert_dir), "tunnel.example.test")?;
-    common::write_server_identity_key(&base.join(identity_dir).join("server.key"));
+    initialize_manual_relay_certificate(&base.join(cert_dir), "tunnel.example.test")?;
+    common::write_relay_identity_key(&base.join(identity_dir).join("server.key"));
     Ok(())
 }
 
 #[test]
-fn server_loads_managed_config_with_control_identity_and_empty_tunnels() {
+fn relay_loads_managed_config_with_control_identity_and_empty_tunnels() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -39,10 +39,10 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let settings = load_server_config(&tempdir.path().join("config.toml")).unwrap();
+    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
 
     assert_eq!(settings.log_level, LogLevel::Info);
-    assert_eq!(settings.admission, ServerAdmission::Managed);
+    assert_eq!(settings.admission, RelayAdmission::Managed);
     assert!(settings.tunnels.is_empty());
     let control = settings.control.expect("managed server control config");
     assert_eq!(control.address.to_string(), "control.example.test");
@@ -54,11 +54,11 @@ identity-key = "server-identity/server.key"
     );
     assert_eq!(
         identity.identity,
-        runewarp::read_server_identity(&identity.key_path).unwrap()
+        runewarp::read_relay_identity(&identity.key_path).unwrap()
     );
     assert_eq!(
         settings.certificate,
-        ServerCertificateConfig::Manual {
+        RelayCertificateConfig::Manual {
             directory: tempdir.path().join("server-cert"),
         }
     );
@@ -67,7 +67,7 @@ identity-key = "server-identity/server.key"
 #[test]
 fn unknown_control_keys_are_rejected() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -83,7 +83,7 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("unknown field `unexpected`"));
 }
@@ -98,7 +98,7 @@ fn invalid_control_addresses_are_rejected() {
 
     for (address, label) in cases {
         let tempdir = tempdir().unwrap();
-        write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+        write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
         fs::write(
             tempdir.path().join("config.toml"),
             format!(
@@ -115,7 +115,7 @@ identity-key = "server-identity/server.key"
         )
         .unwrap();
 
-        let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+        let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
         let message = error.to_string();
         assert!(
             message.contains("control.address is invalid"),
@@ -125,9 +125,9 @@ identity-key = "server-identity/server.key"
 }
 
 #[test]
-fn managed_server_rejects_tunnels() {
+fn managed_relay_rejects_tunnels() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -146,7 +146,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     )
     .unwrap();
 
-    let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
     assert!(
         error
             .to_string()
@@ -155,9 +155,9 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn static_server_rejects_identity_key() {
+fn static_relay_rejects_identity_key() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_server_certificate(
+    initialize_manual_relay_certificate(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -177,7 +177,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     )
     .unwrap();
 
-    let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
     assert!(
         error
             .to_string()
@@ -186,9 +186,9 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn server_identity_dir_is_rejected_as_unknown() {
+fn relay_identity_dir_is_rejected_as_unknown() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -203,7 +203,7 @@ identity-dir = "server-identity"
     )
     .unwrap();
 
-    let message = load_server_config(&tempdir.path().join("config.toml"))
+    let message = load_relay_config(&tempdir.path().join("config.toml"))
         .unwrap_err()
         .to_string();
     assert!(
@@ -213,14 +213,14 @@ identity-dir = "server-identity"
 }
 
 #[test]
-fn server_identity_key_inside_the_cert_dir_is_accepted() {
+fn relay_identity_key_inside_the_cert_dir_is_accepted() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_server_certificate(
+    initialize_manual_relay_certificate(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
     .unwrap();
-    common::write_server_identity_key(&tempdir.path().join("server-cert/identity.key"));
+    common::write_relay_identity_key(&tempdir.path().join("server-cert/identity.key"));
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -235,13 +235,13 @@ identity-key = "server-cert/identity.key"
     )
     .unwrap();
 
-    load_server_config(&tempdir.path().join("config.toml")).unwrap();
+    load_relay_config(&tempdir.path().join("config.toml")).unwrap();
 }
 
 #[test]
-fn managed_server_rejects_missing_or_invalid_identity_keys() {
+fn managed_relay_rejects_missing_or_invalid_identity_keys() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_server_certificate(
+    initialize_manual_relay_certificate(
         tempdir.path().join("server-cert").as_path(),
         "tunnel.example.test",
     )
@@ -261,7 +261,7 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let missing = load_server_config(&config).unwrap_err().to_string();
+    let missing = load_relay_config(&config).unwrap_err().to_string();
     assert!(
         missing.contains("server.identity-key file not found"),
         "{missing}"
@@ -273,7 +273,7 @@ identity-key = "server-identity/server.key"
         "not a key",
     )
     .unwrap();
-    let invalid = load_server_config(&config).unwrap_err().to_string();
+    let invalid = load_relay_config(&config).unwrap_err().to_string();
     assert!(
         invalid.contains("server.identity-key is invalid"),
         "{invalid}"
@@ -283,7 +283,7 @@ identity-key = "server-identity/server.key"
 #[test]
 fn control_ca_file_trust_defaults_and_resolves_relative_paths() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::create_dir_all(tempdir.path().join("trust")).unwrap();
     fs::write(tempdir.path().join("trust/control-ca.pem"), "ca").unwrap();
     fs::write(
@@ -302,7 +302,7 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let settings = load_server_config(&tempdir.path().join("config.toml")).unwrap();
+    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
     let control = settings.control.expect("control config");
     assert_eq!(
         control.trust,
@@ -313,7 +313,7 @@ identity-key = "server-identity/server.key"
 #[test]
 fn control_ca_file_is_rejected_with_system_trust() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -330,7 +330,7 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
     assert!(
         error
             .to_string()
@@ -341,7 +341,7 @@ identity-key = "server-identity/server.key"
 #[test]
 fn present_control_without_address_is_rejected_unless_cli_overrides() {
     let tempdir = tempdir().unwrap();
-    write_managed_server_material(tempdir.path(), "server-cert", "server-identity").unwrap();
+    write_managed_relay_material(tempdir.path(), "server-cert", "server-identity").unwrap();
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
@@ -356,14 +356,14 @@ identity-key = "server-identity/server.key"
     )
     .unwrap();
 
-    let error = load_server_config(&tempdir.path().join("config.toml")).unwrap_err();
+    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
     assert!(error.to_string().contains("control.address is required"));
 
-    let settings = resolve_server_config_from_cli(
+    let settings = resolve_relay_config_from_cli(
         Some(tempdir.path().join("config.toml")),
-        ServerRuntimeArgs {
+        RelayRuntimeArgs {
             control_address: Some("control.example.test".to_owned()),
-            ..ServerRuntimeArgs::default()
+            ..RelayRuntimeArgs::default()
         },
     )
     .expect("CLI control address should satisfy managed config");
@@ -376,10 +376,10 @@ identity-key = "server-identity/server.key"
         "control.example.test"
     );
     assert!(matches!(
-        resolve_server_config_from_cli(
+        resolve_relay_config_from_cli(
             Some(tempdir.path().join("config.toml")),
-            ServerRuntimeArgs::default(),
+            RelayRuntimeArgs::default(),
         ),
-        Err(ServerConfigResolutionError::ConfigFile(_))
+        Err(RelayConfigResolutionError::ConfigFile(_))
     ));
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::XdgPathError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClientServerTrust {
+pub enum RelayTrust {
     System,
     CaFile(PathBuf),
 }
@@ -17,20 +17,20 @@ pub enum ControlTrust {
 }
 
 #[derive(Debug)]
-pub enum ResolveClientServerTrustError {
+pub enum ResolveRelayTrustError {
     InvalidMode { value: String },
-    UnexpectedServerCaFile,
+    UnexpectedRelayCaFile,
     DefaultCaPath(XdgPathError),
 }
 
-impl fmt::Display for ResolveClientServerTrustError {
+impl fmt::Display for ResolveRelayTrustError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidMode { value } => write!(
                 formatter,
                 "client.server-trust must be one of `system` or `ca-file`, got `{value}`"
             ),
-            Self::UnexpectedServerCaFile => formatter.write_str(
+            Self::UnexpectedRelayCaFile => formatter.write_str(
                 "client.server-ca-file may be set only when client.server-trust = \"ca-file\"",
             ),
             Self::DefaultCaPath(source) => write!(formatter, "{source}"),
@@ -38,11 +38,11 @@ impl fmt::Display for ResolveClientServerTrustError {
     }
 }
 
-impl std::error::Error for ResolveClientServerTrustError {
+impl std::error::Error for ResolveRelayTrustError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::DefaultCaPath(source) => Some(source),
-            Self::InvalidMode { .. } | Self::UnexpectedServerCaFile => None,
+            Self::InvalidMode { .. } | Self::UnexpectedRelayCaFile => None,
         }
     }
 }
@@ -77,17 +77,17 @@ impl std::error::Error for ResolveControlTrustError {
     }
 }
 
-pub(crate) fn resolve_client_server_trust_with_default(
+pub(crate) fn resolve_relay_trust_with_default(
     trust_mode: Option<&str>,
-    server_ca_file: Option<PathBuf>,
+    relay_ca_file: Option<PathBuf>,
     config_dir: &Path,
     default_ca_path: impl FnOnce() -> Result<PathBuf, XdgPathError>,
-) -> Result<ClientServerTrust, ResolveClientServerTrustError> {
+) -> Result<RelayTrust, ResolveRelayTrustError> {
     let trust_mode = match trust_mode.unwrap_or("system") {
         "system" => TrustMode::System,
         "ca-file" => TrustMode::CaFile,
         value => {
-            return Err(ResolveClientServerTrustError::InvalidMode {
+            return Err(ResolveRelayTrustError::InvalidMode {
                 value: value.to_owned(),
             });
         }
@@ -95,14 +95,14 @@ pub(crate) fn resolve_client_server_trust_with_default(
 
     match trust_mode {
         TrustMode::System => {
-            if server_ca_file.is_some() {
-                return Err(ResolveClientServerTrustError::UnexpectedServerCaFile);
+            if relay_ca_file.is_some() {
+                return Err(ResolveRelayTrustError::UnexpectedRelayCaFile);
             }
-            Ok(ClientServerTrust::System)
+            Ok(RelayTrust::System)
         }
-        TrustMode::CaFile => Ok(ClientServerTrust::CaFile(match server_ca_file {
-            Some(server_ca_file) => resolve_path(config_dir, &server_ca_file),
-            None => default_ca_path().map_err(ResolveClientServerTrustError::DefaultCaPath)?,
+        TrustMode::CaFile => Ok(RelayTrust::CaFile(match relay_ca_file {
+            Some(relay_ca_file) => resolve_path(config_dir, &relay_ca_file),
+            None => default_ca_path().map_err(ResolveRelayTrustError::DefaultCaPath)?,
         })),
     }
 }
@@ -156,13 +156,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        ClientServerTrust, ControlTrust, ResolveClientServerTrustError, ResolveControlTrustError,
-        resolve_client_server_trust_with_default, resolve_control_trust_with_default,
+        ControlTrust, RelayTrust, ResolveControlTrustError, ResolveRelayTrustError,
+        resolve_control_trust_with_default, resolve_relay_trust_with_default,
     };
 
     #[test]
     fn defaults_to_system_trust() {
-        let trust = resolve_client_server_trust_with_default(
+        let trust = resolve_relay_trust_with_default(
             None,
             None,
             PathBuf::from("/tmp/runewarp").as_path(),
@@ -170,12 +170,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(trust, ClientServerTrust::System);
+        assert_eq!(trust, RelayTrust::System);
     }
 
     #[test]
     fn ca_file_trust_uses_the_default_ca_path_when_no_explicit_file_is_set() {
-        let trust = resolve_client_server_trust_with_default(
+        let trust = resolve_relay_trust_with_default(
             Some("ca-file"),
             None,
             PathBuf::from("/tmp/runewarp").as_path(),
@@ -185,13 +185,13 @@ mod tests {
 
         assert_eq!(
             trust,
-            ClientServerTrust::CaFile(PathBuf::from("/xdg-data/runewarp/client/server-ca.crt"))
+            RelayTrust::CaFile(PathBuf::from("/xdg-data/runewarp/client/server-ca.crt"))
         );
     }
 
     #[test]
     fn ca_file_trust_resolves_relative_paths_from_the_config_directory() {
-        let trust = resolve_client_server_trust_with_default(
+        let trust = resolve_relay_trust_with_default(
             Some("ca-file"),
             Some(PathBuf::from("server-ca.pem")),
             PathBuf::from("/tmp/runewarp").as_path(),
@@ -201,13 +201,13 @@ mod tests {
 
         assert_eq!(
             trust,
-            ClientServerTrust::CaFile(PathBuf::from("/tmp/runewarp/server-ca.pem"))
+            RelayTrust::CaFile(PathBuf::from("/tmp/runewarp/server-ca.pem"))
         );
     }
 
     #[test]
-    fn system_trust_rejects_server_ca_files() {
-        let error = resolve_client_server_trust_with_default(
+    fn system_trust_rejects_relay_ca_files() {
+        let error = resolve_relay_trust_with_default(
             Some("system"),
             Some(PathBuf::from("server-ca.pem")),
             PathBuf::from("/tmp/runewarp").as_path(),
@@ -217,13 +217,13 @@ mod tests {
 
         assert!(matches!(
             error,
-            ResolveClientServerTrustError::UnexpectedServerCaFile
+            ResolveRelayTrustError::UnexpectedRelayCaFile
         ));
     }
 
     #[test]
     fn rejects_unknown_trust_modes() {
-        let error = resolve_client_server_trust_with_default(
+        let error = resolve_relay_trust_with_default(
             Some("hybrid"),
             None,
             PathBuf::from("/tmp/runewarp").as_path(),
@@ -233,7 +233,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            ResolveClientServerTrustError::InvalidMode { value } if value == "hybrid"
+            ResolveRelayTrustError::InvalidMode { value } if value == "hybrid"
         ));
     }
 

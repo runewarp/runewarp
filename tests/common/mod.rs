@@ -8,8 +8,8 @@ use rcgen::{
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData,
 };
 use runewarp::{
-    ClientIdentity, ClientManagedInput, IdentityKey, IdentityRole, ManagedSessionLimits,
-    RoleAdapter, ServerIdentity, ServerManagedInput,
+    EndpointIdentity, EndpointManagedInput, IdentityKey, IdentityRole, ManagedSessionLimits,
+    RelayIdentity, RelayManagedInput, RoleAdapter,
 };
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
@@ -25,19 +25,19 @@ pub const CONTROL_ALPN_H2: &[u8] = b"h2";
 
 /// Exact Client SSE downlink path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const CLIENT_EVENTS_PATH: &str = "/v1/client/events";
+pub const ENDPOINT_EVENTS_PATH: &str = "/v1/client/events";
 
 /// Exact Server SSE downlink path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const SERVER_EVENTS_PATH: &str = "/v1/server/events";
+pub const RELAY_EVENTS_PATH: &str = "/v1/server/events";
 
 /// Exact Client applied-state path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const CLIENT_STATE_PATH: &str = "/v1/client/state";
+pub const ENDPOINT_STATE_PATH: &str = "/v1/client/state";
 
 /// Exact Server applied-state path from the Managed-session wire contract.
 #[allow(dead_code)]
-pub const SERVER_STATE_PATH: &str = "/v1/server/state";
+pub const RELAY_STATE_PATH: &str = "/v1/server/state";
 
 /// Documented Managed-session silence window (bytes inactivity).
 #[allow(dead_code)]
@@ -46,16 +46,16 @@ pub const MANAGED_SESSION_SILENCE_TIMEOUT: std::time::Duration = std::time::Dura
 /// Accepting Client role adapter for Managed-session protocol tests.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
-pub struct AcceptingClientAdapter;
+pub struct AcceptingEndpointAdapter;
 
-impl RoleAdapter for AcceptingClientAdapter {
-    type Input = ClientManagedInput;
+impl RoleAdapter for AcceptingEndpointAdapter {
+    type Input = EndpointManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        runewarp::parse_client_input(input, limits)
+        runewarp::parse_endpoint_input(input, limits)
     }
 
     async fn apply(&mut self, _input: Self::Input) -> Result<(), runewarp::ApplyError> {
@@ -66,16 +66,16 @@ impl RoleAdapter for AcceptingClientAdapter {
 /// Accepting Server role adapter for Managed-session protocol tests.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
-pub struct AcceptingServerAdapter;
+pub struct AcceptingRelayAdapter;
 
-impl RoleAdapter for AcceptingServerAdapter {
-    type Input = ServerManagedInput;
+impl RoleAdapter for AcceptingRelayAdapter {
+    type Input = RelayManagedInput;
 
     fn parse_input(
         input: Value,
         limits: &ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
-        runewarp::parse_server_input(input, limits)
+        runewarp::parse_relay_input(input, limits)
     }
 
     async fn apply(&mut self, _input: Self::Input) -> Result<(), runewarp::ApplyError> {
@@ -89,10 +89,10 @@ impl RoleAdapter for AcceptingServerAdapter {
 pub struct ControlMtlsMaterial {
     pub ca_cert_pem: String,
     pub ca_key_pem: String,
-    pub server_cert_pem: String,
-    pub server_key_pem: String,
+    pub relay_cert_pem: String,
+    pub relay_key_pem: String,
     /// P-256 PKCS#8 identity key Control admits by pinned SPKI fingerprint.
-    pub client_key_pem: String,
+    pub endpoint_key_pem: String,
 }
 
 /// Paths for Control mTLS material written under `directory`.
@@ -100,14 +100,14 @@ pub struct ControlMtlsMaterial {
 #[allow(dead_code)]
 pub struct ControlMtlsPaths {
     pub ca_cert: PathBuf,
-    pub server_cert: PathBuf,
-    pub server_key: PathBuf,
-    pub client_key: PathBuf,
+    pub relay_cert: PathBuf,
+    pub relay_key: PathBuf,
+    pub endpoint_key: PathBuf,
 }
 
 /// Generate a Control CA, a `localhost` server leaf, and a participant identity key.
 #[allow(dead_code)]
-pub fn generate_control_mtls_material(_client_common_name: &str) -> ControlMtlsMaterial {
+pub fn generate_control_mtls_material(_endpoint_common_name: &str) -> ControlMtlsMaterial {
     let not_before = OffsetDateTime::now_utc() - Duration::minutes(1);
 
     let ca_key = KeyPair::generate().unwrap();
@@ -116,22 +116,22 @@ pub fn generate_control_mtls_material(_client_common_name: &str) -> ControlMtlsM
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_issuer = Issuer::new(ca_params, ca_key);
 
-    let server_key = KeyPair::generate().unwrap();
-    let server_params = control_server_leaf_params("localhost", not_before);
-    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+    let relay_key = KeyPair::generate().unwrap();
+    let relay_params = control_relay_leaf_params("localhost", not_before);
+    let relay_cert = relay_params.signed_by(&relay_key, &ca_issuer).unwrap();
 
     ControlMtlsMaterial {
         ca_cert_pem: ca_cert.pem(),
         ca_key_pem,
-        server_cert_pem: server_cert.pem(),
-        server_key_pem: server_key.serialize_pem(),
-        client_key_pem: IdentityKey::generate().unwrap().to_pem(),
+        relay_cert_pem: relay_cert.pem(),
+        relay_key_pem: relay_key.serialize_pem(),
+        endpoint_key_pem: IdentityKey::generate().unwrap().to_pem(),
     }
 }
 
 /// Generate a fresh participant identity key PEM.
 #[allow(dead_code)]
-pub fn generate_control_client_identity() -> String {
+pub fn generate_control_endpoint_identity() -> String {
     IdentityKey::generate().unwrap().to_pem()
 }
 
@@ -140,7 +140,7 @@ pub fn generate_control_client_identity() -> String {
 pub fn identity_key_fingerprint(key_pem: &str) -> [u8; 32] {
     *IdentityKey::from_pem(key_pem)
         .unwrap()
-        .client_identity()
+        .endpoint_identity()
         .as_bytes()
 }
 
@@ -196,7 +196,7 @@ impl ClientCertVerifier for PinnedSpkiVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let identity = runewarp::client_identity_from_certificate_der(end_entity.as_ref())
+        let identity = runewarp::endpoint_identity_from_certificate_der(end_entity.as_ref())
             .map_err(|_| {
                 rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
             })?;
@@ -262,19 +262,19 @@ pub fn write_control_ca_and_certs(
     fs::create_dir_all(directory).unwrap();
     let paths = ControlMtlsPaths {
         ca_cert: directory.join("ca.crt"),
-        server_cert: directory.join("server.crt"),
-        server_key: directory.join("server.key"),
-        client_key: directory.join("client.key"),
+        relay_cert: directory.join("server.crt"),
+        relay_key: directory.join("server.key"),
+        endpoint_key: directory.join("client.key"),
     };
     fs::write(&paths.ca_cert, &material.ca_cert_pem).unwrap();
-    fs::write(&paths.server_cert, &material.server_cert_pem).unwrap();
-    fs::write(&paths.server_key, &material.server_key_pem).unwrap();
-    fs::write(&paths.client_key, &material.client_key_pem).unwrap();
+    fs::write(&paths.relay_cert, &material.relay_cert_pem).unwrap();
+    fs::write(&paths.relay_key, &material.relay_key_pem).unwrap();
+    fs::write(&paths.endpoint_key, &material.endpoint_key_pem).unwrap();
     paths
 }
 
 #[allow(dead_code)]
-fn control_server_leaf_params(hostname: &str, not_before: OffsetDateTime) -> CertificateParams {
+fn control_relay_leaf_params(hostname: &str, not_before: OffsetDateTime) -> CertificateParams {
     let mut params = CertificateParams::new(vec![hostname.to_owned()]).unwrap();
     params.not_before = not_before;
     params.not_after = not_before + Duration::days(365);
@@ -293,24 +293,25 @@ fn control_server_leaf_params(hostname: &str, not_before: OffsetDateTime) -> Cer
 /// Test fixture: a generated identity key with its in-memory Client certificate as PEM.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
-pub struct GeneratedClientIdentity {
+pub struct GeneratedEndpointIdentity {
     pub private_key_pem: String,
     pub certificate_pem: String,
-    pub client_identity: ClientIdentity,
+    pub endpoint_identity: EndpointIdentity,
 }
 
 /// Generate an identity key and the in-memory certificate Core builds from it.
 #[allow(dead_code)]
-pub fn generate_client_identity() -> Result<GeneratedClientIdentity, runewarp::IdentityKeyError> {
+pub fn generate_endpoint_identity() -> Result<GeneratedEndpointIdentity, runewarp::IdentityKeyError>
+{
     let key = IdentityKey::generate()?;
     let certificate = key
-        .tls_credentials(IdentityRole::Client)?
+        .tls_credentials(IdentityRole::Endpoint)?
         .cert_chain
         .remove(0);
-    Ok(GeneratedClientIdentity {
+    Ok(GeneratedEndpointIdentity {
         private_key_pem: key.to_pem(),
         certificate_pem: certificate_pem(certificate.as_ref()),
-        client_identity: key.client_identity(),
+        endpoint_identity: key.endpoint_identity(),
     })
 }
 
@@ -354,7 +355,7 @@ fn pem_encode(label: &str, der: &[u8]) -> String {
 /// the fixed 1970-01-01 to 9999-12-31 validity. Callers that also need key/fingerprint agreement
 /// assert that separately.
 #[allow(dead_code)]
-pub fn assert_generated_client_identity_certificate_profile(certificate_der: &[u8]) {
+pub fn assert_generated_endpoint_identity_certificate_profile(certificate_der: &[u8]) {
     let (_, parsed) = x509_parser::parse_x509_certificate(certificate_der)
         .expect("parse generated Client identity certificate");
 
@@ -407,7 +408,7 @@ pub fn assert_generated_client_identity_certificate_profile(certificate_der: &[u
 /// Validity is backdated so `not_after` is already in the past. Callers that claim to exercise
 /// expired material should assert that before relying on the fixture.
 #[allow(dead_code)]
-pub fn expired_client_identity_material() -> (ClientIdentity, String, String) {
+pub fn expired_endpoint_identity_material() -> (EndpointIdentity, String, String) {
     let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let not_before = OffsetDateTime::now_utc() - Duration::days(120);
     let mut certificate_params =
@@ -415,11 +416,11 @@ pub fn expired_client_identity_material() -> (ClientIdentity, String, String) {
     certificate_params.not_before = not_before;
     certificate_params.not_after = not_before + Duration::days(90);
     let certificate = certificate_params.self_signed(&signing_key).unwrap();
-    let client_identity =
-        ClientIdentity::from_subject_public_key_info(&signing_key.subject_public_key_info());
+    let endpoint_identity =
+        EndpointIdentity::from_subject_public_key_info(&signing_key.subject_public_key_info());
 
     (
-        client_identity,
+        endpoint_identity,
         certificate.pem(),
         signing_key.serialize_pem(),
     )
@@ -430,7 +431,7 @@ pub fn expired_client_identity_material() -> (ClientIdentity, String, String) {
 /// This locks pin-only Tunnel authentication: purpose metadata is emitted for new identities but
 /// is not required for exact-SPKI authorization of existing material.
 #[allow(dead_code)]
-pub fn legacy_p256_client_identity_without_eku() -> GeneratedClientIdentity {
+pub fn legacy_p256_endpoint_identity_without_eku() -> GeneratedEndpointIdentity {
     let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let not_before = OffsetDateTime::now_utc() - Duration::minutes(1);
     let mut certificate_params =
@@ -438,38 +439,38 @@ pub fn legacy_p256_client_identity_without_eku() -> GeneratedClientIdentity {
     certificate_params.not_before = not_before;
     certificate_params.not_after = not_before + Duration::days(36_500);
     let certificate = certificate_params.self_signed(&signing_key).unwrap();
-    let client_identity =
-        ClientIdentity::from_subject_public_key_info(&signing_key.subject_public_key_info());
+    let endpoint_identity =
+        EndpointIdentity::from_subject_public_key_info(&signing_key.subject_public_key_info());
 
-    GeneratedClientIdentity {
+    GeneratedEndpointIdentity {
         private_key_pem: signing_key.serialize_pem(),
         certificate_pem: certificate.pem(),
-        client_identity,
+        endpoint_identity,
     }
 }
 
 /// Write a freshly generated Server identity key to `path` and return its identity.
 #[allow(dead_code)]
-pub fn write_server_identity_key(path: &Path) -> ServerIdentity {
+pub fn write_relay_identity_key(path: &Path) -> RelayIdentity {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
     let key = IdentityKey::generate().unwrap();
     fs::write(path, key.to_pem()).unwrap();
-    key.server_identity()
+    key.relay_identity()
 }
 
 /// Write the Control fixture's participant key as a Server identity key at `path`.
 #[allow(dead_code)]
-pub fn write_control_client_as_server_identity(
+pub fn write_control_endpoint_as_relay_identity(
     path: &Path,
     material: &ControlMtlsMaterial,
-) -> ServerIdentity {
+) -> RelayIdentity {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(path, &material.client_key_pem).unwrap();
-    IdentityKey::from_pem(&material.client_key_pem)
+    fs::write(path, &material.endpoint_key_pem).unwrap();
+    IdentityKey::from_pem(&material.endpoint_key_pem)
         .unwrap()
-        .server_identity()
+        .relay_identity()
 }

@@ -36,9 +36,9 @@ const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
 
 /// SHA-256 fingerprint of a participant's DER SubjectPublicKeyInfo.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ClientIdentity([u8; 32]);
+pub struct EndpointIdentity([u8; 32]);
 
-impl ClientIdentity {
+impl EndpointIdentity {
     pub fn from_subject_public_key_info(subject_public_key_info: &[u8]) -> Self {
         Self(spki_fingerprint(subject_public_key_info))
     }
@@ -48,32 +48,32 @@ impl ClientIdentity {
     }
 }
 
-impl fmt::Display for ClientIdentity {
+impl fmt::Display for EndpointIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_lowercase_hex(formatter, &self.0)
     }
 }
 
-impl FromStr for ClientIdentity {
-    type Err = ParseClientIdentityError;
+impl FromStr for EndpointIdentity {
+    type Err = ParseEndpointIdentityError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_lowercase_hex_fingerprint(value)
             .map(Self)
             .map_err(|error| match error {
-                HexFingerprintError::WrongLength => ParseClientIdentityError::WrongLength,
-                HexFingerprintError::InvalidHex => ParseClientIdentityError::InvalidHex,
+                HexFingerprintError::WrongLength => ParseEndpointIdentityError::WrongLength,
+                HexFingerprintError::InvalidHex => ParseEndpointIdentityError::InvalidHex,
             })
     }
 }
 
 #[derive(Debug)]
-pub enum ParseClientIdentityError {
+pub enum ParseEndpointIdentityError {
     WrongLength,
     InvalidHex,
 }
 
-impl fmt::Display for ParseClientIdentityError {
+impl fmt::Display for ParseEndpointIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongLength => write!(
@@ -88,20 +88,20 @@ impl fmt::Display for ParseClientIdentityError {
     }
 }
 
-impl std::error::Error for ParseClientIdentityError {}
+impl std::error::Error for ParseEndpointIdentityError {}
 
 /// Role whose in-memory certificate is built from an identity key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdentityRole {
-    Client,
-    Server,
+    Endpoint,
+    Relay,
 }
 
 impl IdentityRole {
     fn subject_alt_name(self) -> &'static str {
         match self {
-            Self::Client => "runewarp-client",
-            Self::Server => "runewarp-server",
+            Self::Endpoint => "runewarp-client",
+            Self::Relay => "runewarp-server",
         }
     }
 }
@@ -116,7 +116,7 @@ impl fmt::Debug for IdentityKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("IdentityKey")
-            .field("fingerprint", &self.client_identity().to_string())
+            .field("fingerprint", &self.endpoint_identity().to_string())
             .finish_non_exhaustive()
     }
 }
@@ -187,12 +187,12 @@ impl IdentityKey {
         &self.subject_public_key_info
     }
 
-    pub fn client_identity(&self) -> ClientIdentity {
-        ClientIdentity::from_subject_public_key_info(&self.subject_public_key_info)
+    pub fn endpoint_identity(&self) -> EndpointIdentity {
+        EndpointIdentity::from_subject_public_key_info(&self.subject_public_key_info)
     }
 
-    pub fn server_identity(&self) -> crate::ServerIdentity {
-        crate::ServerIdentity::from_subject_public_key_info(&self.subject_public_key_info)
+    pub fn relay_identity(&self) -> crate::RelayIdentity {
+        crate::RelayIdentity::from_subject_public_key_info(&self.subject_public_key_info)
     }
 
     /// Build an in-memory self-signed certificate for `role` and pair it with the private key.
@@ -405,8 +405,8 @@ impl std::error::Error for IdentityKeyFileError {
 /// Outcome of [`init_identity_key`].
 #[derive(Debug)]
 pub enum IdentityKeyInit {
-    Created(ClientIdentity),
-    Existing(ClientIdentity),
+    Created(EndpointIdentity),
+    Existing(EndpointIdentity),
 }
 
 /// Create a new identity key at `path` with mode 0600, or keep an existing valid key.
@@ -416,7 +416,7 @@ pub fn init_identity_key(path: &Path) -> Result<IdentityKeyInit, IdentityKeyFile
     match fs::symlink_metadata(path) {
         Ok(_) => {
             return IdentityKey::read(path)
-                .map(|key| IdentityKeyInit::Existing(key.client_identity()))
+                .map(|key| IdentityKeyInit::Existing(key.endpoint_identity()))
                 .map_err(|source| IdentityKeyFileError::InvalidExisting {
                     path: path.to_path_buf(),
                     source: Box::new(source),
@@ -451,13 +451,13 @@ pub fn init_identity_key(path: &Path) -> Result<IdentityKeyInit, IdentityKeyFile
             path: path.to_path_buf(),
             source,
         })?;
-    Ok(IdentityKeyInit::Created(key.client_identity()))
+    Ok(IdentityKeyInit::Created(key.endpoint_identity()))
 }
 
 /// Atomically replace the identity key at `path` with a new P-256 key.
 ///
 /// The existing file must exist but need not be a valid key, so unsupported keys can be replaced.
-pub fn rotate_identity_key(path: &Path) -> Result<ClientIdentity, IdentityKeyFileError> {
+pub fn rotate_identity_key(path: &Path) -> Result<EndpointIdentity, IdentityKeyFileError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -482,7 +482,7 @@ pub fn rotate_identity_key(path: &Path) -> Result<ClientIdentity, IdentityKeyFil
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(key.client_identity())
+    Ok(key.endpoint_identity())
 }
 
 /// Whether the key file grants read access to its group or others.
@@ -501,19 +501,19 @@ pub fn identity_key_is_group_or_world_readable(_path: &Path) -> io::Result<bool>
 
 /// Test fixture: a generated key with its in-memory Client certificate, both as PEM.
 #[cfg(test)]
-pub(crate) struct GeneratedClientIdentity {
+pub(crate) struct GeneratedEndpointIdentity {
     pub private_key_pem: String,
     pub certificate_pem: String,
-    pub client_identity: ClientIdentity,
+    pub endpoint_identity: EndpointIdentity,
 }
 
 #[cfg(test)]
-pub(crate) fn generate_client_identity() -> Result<GeneratedClientIdentity, IdentityKeyError> {
+pub(crate) fn generate_endpoint_identity() -> Result<GeneratedEndpointIdentity, IdentityKeyError> {
     let key = IdentityKey::generate()?;
-    Ok(GeneratedClientIdentity {
+    Ok(GeneratedEndpointIdentity {
         private_key_pem: key.to_pem(),
-        certificate_pem: key.rcgen_certificate(IdentityRole::Client)?.pem(),
-        client_identity: key.client_identity(),
+        certificate_pem: key.rcgen_certificate(IdentityRole::Endpoint)?.pem(),
+        endpoint_identity: key.endpoint_identity(),
     })
 }
 
@@ -558,9 +558,9 @@ impl std::error::Error for PeerIdentityError {}
 /// Pinned identity of a peer certificate, enforcing the P-256 uncompressed-SPKI policy.
 ///
 /// Only the SPKI is read. Issuer, validity, extensions and signature carry no meaning.
-pub fn client_identity_from_certificate_der(
+pub fn endpoint_identity_from_certificate_der(
     certificate_der: &[u8],
-) -> Result<ClientIdentity, PeerIdentityError> {
+) -> Result<EndpointIdentity, PeerIdentityError> {
     let (remainder, certificate) =
         parse_x509_certificate(certificate_der).map_err(|_| PeerIdentityError::ParseCertificate)?;
     if !remainder.is_empty() {
@@ -581,7 +581,7 @@ pub fn client_identity_from_certificate_der(
     if point.len() != UNCOMPRESSED_P256_POINT_LEN || point[0] != UNCOMPRESSED_POINT_TAG {
         return Err(PeerIdentityError::NonCanonicalPoint);
     }
-    Ok(ClientIdentity::from_subject_public_key_info(spki.raw))
+    Ok(EndpointIdentity::from_subject_public_key_info(spki.raw))
 }
 
 pub(crate) fn spki_fingerprint(subject_public_key_info: &[u8]) -> [u8; 32] {
@@ -643,14 +643,14 @@ mod tests {
     use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384, PKCS_ED25519};
 
     use super::{
-        ClientIdentity, IdentityKey, IdentityKeyError, IdentityRole, PeerIdentityError,
-        client_identity_from_certificate_der,
+        EndpointIdentity, IdentityKey, IdentityKeyError, IdentityRole, PeerIdentityError,
+        endpoint_identity_from_certificate_der,
     };
 
     #[test]
-    fn parses_lowercase_hex_client_identities() {
+    fn parses_lowercase_hex_endpoint_identities() {
         let identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-            .parse::<ClientIdentity>()
+            .parse::<EndpointIdentity>()
             .unwrap();
 
         assert_eq!(
@@ -660,15 +660,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_lowercase_hex_client_identities() {
+    fn rejects_non_lowercase_hex_endpoint_identities() {
         assert!(
             "00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
-                .parse::<ClientIdentity>()
+                .parse::<EndpointIdentity>()
                 .is_err()
         );
         assert!(
             "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff0011223344556677"
-                .parse::<ClientIdentity>()
+                .parse::<EndpointIdentity>()
                 .is_err()
         );
     }
@@ -678,7 +678,7 @@ mod tests {
         let key = IdentityKey::generate().unwrap();
         let reloaded = IdentityKey::from_pem(&key.to_pem()).unwrap();
 
-        assert_eq!(reloaded.client_identity(), key.client_identity());
+        assert_eq!(reloaded.endpoint_identity(), key.endpoint_identity());
         assert_eq!(key.subject_public_key_info()[..].len(), 91);
     }
 
@@ -704,11 +704,11 @@ mod tests {
     #[test]
     fn in_memory_certificates_carry_the_key_identity() {
         let key = IdentityKey::generate().unwrap();
-        for role in [IdentityRole::Client, IdentityRole::Server] {
+        for role in [IdentityRole::Endpoint, IdentityRole::Relay] {
             let credentials = key.tls_credentials(role).unwrap();
             let identity =
-                client_identity_from_certificate_der(credentials.cert_chain[0].as_ref()).unwrap();
-            assert_eq!(identity, key.client_identity());
+                endpoint_identity_from_certificate_der(credentials.cert_chain[0].as_ref()).unwrap();
+            assert_eq!(identity, key.endpoint_identity());
         }
     }
 
@@ -721,7 +721,7 @@ mod tests {
                 .self_signed(&key)
                 .unwrap();
             assert_eq!(
-                client_identity_from_certificate_der(certificate.der()),
+                endpoint_identity_from_certificate_der(certificate.der()),
                 Err(PeerIdentityError::UnsupportedAlgorithm)
             );
         }
@@ -748,7 +748,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
         #[test]
-        fn client_identities_round_trip_through_lowercase_hex(
+        fn endpoint_identities_round_trip_through_lowercase_hex(
             bytes in proptest::array::uniform32(any::<u8>()),
         ) {
             let encoded = bytes
@@ -756,7 +756,7 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
 
-            let parsed = encoded.parse::<ClientIdentity>().unwrap();
+            let parsed = encoded.parse::<EndpointIdentity>().unwrap();
 
             prop_assert_eq!(parsed.to_string(), encoded);
         }

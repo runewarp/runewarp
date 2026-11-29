@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustls::ClientConfig;
 use rustls::RootCertStore;
 
 use crate::tls_material::load_certificate_chain;
@@ -32,7 +31,7 @@ pub struct SessionMaterial {
 
 /// Loaded rustls client config for one Control connection attempt.
 pub(crate) struct ControlTlsMaterial {
-    pub client_config: Arc<ClientConfig>,
+    pub client_config: Arc<rustls::ClientConfig>,
     pub server_name: String,
 }
 
@@ -106,7 +105,7 @@ pub(crate) fn load_control_tls_material(
         .tls_credentials(material.identity.role)
         .map_err(|error| ControlTlsMaterialError::Identity(error.to_string()))?;
 
-    let mut client_config = ClientConfig::builder()
+    let mut client_config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
         .map_err(ControlTlsMaterialError::ClientAuth)?;
@@ -155,16 +154,16 @@ fn load_control_root_store(trust: &ControlTrust) -> Result<RootCertStore, TrustL
 }
 
 impl ControlRoleIdentityMaterial {
-    pub fn client(key_path: PathBuf) -> Self {
+    pub fn endpoint(key_path: PathBuf) -> Self {
         Self {
-            role: IdentityRole::Client,
+            role: IdentityRole::Endpoint,
             key_path,
         }
     }
 
-    pub fn server(key_path: PathBuf) -> Self {
+    pub fn relay(key_path: PathBuf) -> Self {
         Self {
-            role: IdentityRole::Server,
+            role: IdentityRole::Relay,
             key_path,
         }
     }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{ServerHostname, ServerHostnameError};
+use crate::{RelayHostname, RelayHostnameError};
 
 pub(crate) const DEFAULT_CONTROL_PORT: u16 = 443;
 
@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_CONTROL_PORT: u16 = 443;
 /// HTTPS is mandatory and inferred; schemes, paths, and IP literals are rejected.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ControlAddress {
-    hostname: ServerHostname,
+    hostname: RelayHostname,
     port: u16,
 }
 
@@ -37,14 +37,14 @@ impl ControlAddress {
         }
 
         let hostname =
-            ServerHostname::try_from(raw_hostname).map_err(ControlAddressError::InvalidHostname)?;
+            RelayHostname::try_from(raw_hostname).map_err(ControlAddressError::InvalidHostname)?;
         if port == 0 {
             return Err(ControlAddressError::InvalidPort);
         }
         Ok(Self { hostname, port })
     }
 
-    pub fn hostname(&self) -> &ServerHostname {
+    pub fn hostname(&self) -> &RelayHostname {
         &self.hostname
     }
 
@@ -69,7 +69,7 @@ pub enum ControlAddressError {
     InvalidPort,
     Scheme,
     Path,
-    InvalidHostname(ServerHostnameError),
+    InvalidHostname(RelayHostnameError),
 }
 
 impl fmt::Display for ControlAddressError {

@@ -12,30 +12,30 @@ use serde_json::Value;
 
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
-use crate::config::ServerTunnelConfig;
-use crate::tunnel::ServerRuntimeGeneration;
-use crate::{ClientIdentity, PublicHostname, ServerAddress, TunnelId};
+use crate::config::RelayTunnelConfig;
+use crate::tunnel::RelayRuntimeGeneration;
+use crate::{EndpointIdentity, PublicHostname, RelayAddress, TunnelId};
 
 /// Validated Server role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ServerManagedInput {
-    pub tunnels: Vec<ServerTunnelConfig>,
+pub struct RelayManagedInput {
+    pub tunnels: Vec<RelayTunnelConfig>,
     /// Replacement hint to advertise on Tunnel event streams; `None` clears it.
-    pub replacement_generation: Option<ServerRuntimeGeneration>,
+    pub replacement_generation: Option<RelayRuntimeGeneration>,
     /// Start the one-way drain. `false` or absent leaves the Server as it is.
     pub drain: bool,
 }
 
 /// Validated Client role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClientManagedInput {
-    pub server_addresses: Vec<ServerAddress>,
+pub struct EndpointManagedInput {
+    pub relay_addresses: Vec<RelayAddress>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InputError {
     MissingTunnels,
-    MissingServerAddresses,
+    MissingRelayAddresses,
     InvalidShape(String),
     LimitExceeded {
         limit: ManagedSessionLimitKind,
@@ -48,7 +48,7 @@ impl fmt::Display for InputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingTunnels => formatter.write_str("server input omitted tunnels"),
-            Self::MissingServerAddresses => {
+            Self::MissingRelayAddresses => {
                 formatter.write_str("client input omitted server_addresses")
             }
             Self::InvalidShape(message) => formatter.write_str(message),
@@ -64,20 +64,22 @@ impl fmt::Display for InputError {
 impl std::error::Error for InputError {}
 
 #[derive(Debug, Deserialize)]
-struct RawServerInput {
-    tunnels: Option<Vec<RawServerTunnel>>,
+struct RawRelayInput {
+    tunnels: Option<Vec<RawRelayTunnel>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawServerTunnel {
+struct RawRelayTunnel {
     id: Option<String>,
     public_hostnames: Option<Vec<String>>,
-    client_identities: Option<Vec<String>>,
+    #[serde(rename = "client_identities")]
+    endpoint_identities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawClientInput {
-    server_addresses: Option<Vec<String>>,
+struct RawEndpointInput {
+    #[serde(rename = "server_addresses")]
+    relay_addresses: Option<Vec<String>>,
 }
 
 fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> InputError {
@@ -85,10 +87,10 @@ fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> I
 }
 
 /// Parse and validate Server snapshot `input`.
-pub fn parse_server_input(
+pub fn parse_relay_input(
     input: Value,
     limits: &ManagedSessionLimits,
-) -> Result<ServerManagedInput, InputError> {
+) -> Result<RelayManagedInput, InputError> {
     match input.get("tunnels") {
         None => return Err(InputError::MissingTunnels),
         Some(Value::Array(tunnels)) if tunnels.len() > limits.max_tunnels => {
@@ -111,7 +113,7 @@ pub fn parse_server_input(
         Some(value) => Some(
             value
                 .as_str()
-                .and_then(ServerRuntimeGeneration::parse)
+                .and_then(RelayRuntimeGeneration::parse)
                 .ok_or_else(|| {
                     InputError::InvalidShape(
                         "server input replacement_generation was not a canonical lowercase \
@@ -132,7 +134,7 @@ pub fn parse_server_input(
         }
     };
 
-    let raw: RawServerInput = serde_json::from_value(input).map_err(|_| {
+    let raw: RawRelayInput = serde_json::from_value(input).map_err(|_| {
         InputError::InvalidShape("server input was not a JSON object with tunnel entries".into())
     })?;
     let Some(raw_tunnels) = raw.tunnels else {
@@ -141,22 +143,22 @@ pub fn parse_server_input(
 
     let mut tunnels = Vec::with_capacity(raw_tunnels.len());
     let mut total_public_hostnames = 0usize;
-    let mut total_client_identities = 0usize;
+    let mut total_endpoint_identities = 0usize;
     for (index, tunnel) in raw_tunnels.into_iter().enumerate() {
-        tunnels.push(parse_server_tunnel(
+        tunnels.push(parse_relay_tunnel(
             index,
             tunnel,
             limits,
             &mut total_public_hostnames,
-            &mut total_client_identities,
+            &mut total_endpoint_identities,
         )?);
     }
 
     validate_unique_tunnel_ids(&tunnels)?;
     validate_unique_public_hostnames(&tunnels)?;
-    validate_unique_client_identities(&tunnels)?;
+    validate_unique_endpoint_identities(&tunnels)?;
 
-    Ok(ServerManagedInput {
+    Ok(RelayManagedInput {
         tunnels,
         replacement_generation,
         drain,
@@ -164,17 +166,17 @@ pub fn parse_server_input(
 }
 
 /// Parse and validate Client snapshot `input`.
-pub fn parse_client_input(
+pub fn parse_endpoint_input(
     input: Value,
     limits: &ManagedSessionLimits,
-) -> Result<ClientManagedInput, InputError> {
+) -> Result<EndpointManagedInput, InputError> {
     match input.get("server_addresses") {
-        None => return Err(InputError::MissingServerAddresses),
-        Some(Value::Array(addresses)) if addresses.len() > limits.max_server_addresses => {
+        None => return Err(InputError::MissingRelayAddresses),
+        Some(Value::Array(addresses)) if addresses.len() > limits.max_relay_addresses => {
             return Err(limit_exceeded(
-                ManagedSessionLimitKind::ServerAddresses,
+                ManagedSessionLimitKind::RelayAddresses,
                 addresses.len(),
-                limits.max_server_addresses,
+                limits.max_relay_addresses,
             ));
         }
         Some(Value::Array(_)) => {}
@@ -185,34 +187,34 @@ pub fn parse_client_input(
         }
     }
 
-    let raw: RawClientInput = serde_json::from_value(input).map_err(|_| {
+    let raw: RawEndpointInput = serde_json::from_value(input).map_err(|_| {
         InputError::InvalidShape("client input was not a JSON object with server_addresses".into())
     })?;
-    let Some(raw_addresses) = raw.server_addresses else {
-        return Err(InputError::MissingServerAddresses);
+    let Some(raw_addresses) = raw.relay_addresses else {
+        return Err(InputError::MissingRelayAddresses);
     };
 
-    let mut server_addresses = Vec::with_capacity(raw_addresses.len());
+    let mut relay_addresses = Vec::with_capacity(raw_addresses.len());
     for (index, address) in raw_addresses.into_iter().enumerate() {
-        let parsed = ServerAddress::parse(&address).map_err(|error| {
+        let parsed = RelayAddress::parse(&address).map_err(|error| {
             InputError::InvalidShape(format!(
                 "server_addresses[{index}] is invalid `{address}`: {error}"
             ))
         })?;
-        server_addresses.push(parsed);
+        relay_addresses.push(parsed);
     }
 
-    validate_unique_server_addresses(&server_addresses)?;
-    Ok(ClientManagedInput { server_addresses })
+    validate_unique_relay_addresses(&relay_addresses)?;
+    Ok(EndpointManagedInput { relay_addresses })
 }
 
-fn parse_server_tunnel(
+fn parse_relay_tunnel(
     index: usize,
-    tunnel: RawServerTunnel,
+    tunnel: RawRelayTunnel,
     limits: &ManagedSessionLimits,
     total_public_hostnames: &mut usize,
-    total_client_identities: &mut usize,
-) -> Result<ServerTunnelConfig, InputError> {
+    total_endpoint_identities: &mut usize,
+) -> Result<RelayTunnelConfig, InputError> {
     let Some(raw_id) = tunnel.id else {
         return Err(InputError::InvalidShape(format!(
             "tunnels[{index}] omitted id"
@@ -235,7 +237,7 @@ fn parse_server_tunnel(
         )));
     }
 
-    let Some(raw_identities) = tunnel.client_identities else {
+    let Some(raw_identities) = tunnel.endpoint_identities else {
         return Err(InputError::InvalidShape(format!(
             "tunnels[{index}] omitted client_identities"
         )));
@@ -253,11 +255,11 @@ fn parse_server_tunnel(
             limits.max_public_hostnames_per_tunnel,
         ));
     }
-    if raw_identities.len() > limits.max_client_identities_per_tunnel {
+    if raw_identities.len() > limits.max_endpoint_identities_per_tunnel {
         return Err(limit_exceeded(
-            ManagedSessionLimitKind::ClientIdentitiesPerTunnel,
+            ManagedSessionLimitKind::EndpointIdentitiesPerTunnel,
             raw_identities.len(),
-            limits.max_client_identities_per_tunnel,
+            limits.max_endpoint_identities_per_tunnel,
         ));
     }
 
@@ -269,12 +271,13 @@ fn parse_server_tunnel(
             limits.max_public_hostnames_total,
         ));
     }
-    let new_client_identities_total = total_client_identities.saturating_add(raw_identities.len());
-    if new_client_identities_total > limits.max_client_identities_total {
+    let new_endpoint_identities_total =
+        total_endpoint_identities.saturating_add(raw_identities.len());
+    if new_endpoint_identities_total > limits.max_endpoint_identities_total {
         return Err(limit_exceeded(
-            ManagedSessionLimitKind::ClientIdentitiesTotal,
-            new_client_identities_total,
-            limits.max_client_identities_total,
+            ManagedSessionLimitKind::EndpointIdentitiesTotal,
+            new_endpoint_identities_total,
+            limits.max_endpoint_identities_total,
         ));
     }
 
@@ -288,27 +291,27 @@ fn parse_server_tunnel(
         public_hostnames.push(parsed);
     }
 
-    let mut authorized_client_identities = Vec::with_capacity(raw_identities.len());
+    let mut authorized_endpoint_identities = Vec::with_capacity(raw_identities.len());
     for identity in raw_identities {
-        let parsed = identity.parse::<ClientIdentity>().map_err(|error| {
+        let parsed = identity.parse::<EndpointIdentity>().map_err(|error| {
             InputError::InvalidShape(format!(
                 "tunnels[{index}].client_identities contains invalid identity `{identity}`: {error}"
             ))
         })?;
-        authorized_client_identities.push(parsed);
+        authorized_endpoint_identities.push(parsed);
     }
 
     *total_public_hostnames = new_public_hostnames_total;
-    *total_client_identities = new_client_identities_total;
+    *total_endpoint_identities = new_endpoint_identities_total;
 
-    Ok(ServerTunnelConfig {
+    Ok(RelayTunnelConfig {
         id: Some(id),
         public_hostnames,
-        authorized_client_identities,
+        authorized_endpoint_identities,
     })
 }
 
-fn validate_unique_tunnel_ids(tunnels: &[ServerTunnelConfig]) -> Result<(), InputError> {
+fn validate_unique_tunnel_ids(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
     let mut seen = HashSet::new();
     for tunnel in tunnels {
         let Some(id) = tunnel.id.as_ref() else {
@@ -325,7 +328,7 @@ fn validate_unique_tunnel_ids(tunnels: &[ServerTunnelConfig]) -> Result<(), Inpu
     Ok(())
 }
 
-fn validate_unique_public_hostnames(tunnels: &[ServerTunnelConfig]) -> Result<(), InputError> {
+fn validate_unique_public_hostnames(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
     let mut seen = HashSet::new();
     for tunnel in tunnels {
         for hostname in &tunnel.public_hostnames {
@@ -339,10 +342,10 @@ fn validate_unique_public_hostnames(tunnels: &[ServerTunnelConfig]) -> Result<()
     Ok(())
 }
 
-fn validate_unique_client_identities(tunnels: &[ServerTunnelConfig]) -> Result<(), InputError> {
+fn validate_unique_endpoint_identities(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
     let mut seen = HashSet::new();
     for tunnel in tunnels {
-        for identity in &tunnel.authorized_client_identities {
+        for identity in &tunnel.authorized_endpoint_identities {
             let rendered = identity.to_string();
             if !seen.insert(rendered.clone()) {
                 return Err(InputError::InvalidShape(format!(
@@ -354,7 +357,7 @@ fn validate_unique_client_identities(tunnels: &[ServerTunnelConfig]) -> Result<(
     Ok(())
 }
 
-fn validate_unique_server_addresses(addresses: &[ServerAddress]) -> Result<(), InputError> {
+fn validate_unique_relay_addresses(addresses: &[RelayAddress]) -> Result<(), InputError> {
     let mut seen = HashSet::new();
     for address in addresses {
         let rendered = format!("{}:{}", address.hostname().as_str(), address.port());
@@ -372,10 +375,11 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ClientManagedInput, InputError, ServerManagedInput, parse_client_input, parse_server_input,
+        EndpointManagedInput, InputError, RelayManagedInput, parse_endpoint_input,
+        parse_relay_input,
     };
     use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
-    use crate::{ClientIdentity, PublicHostname, ServerAddress, ServerTunnelConfig, TunnelId};
+    use crate::{EndpointIdentity, PublicHostname, RelayAddress, RelayTunnelConfig, TunnelId};
 
     const IDENTITY_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const IDENTITY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -402,11 +406,11 @@ mod tests {
     }
 
     #[test]
-    fn server_input_accepts_empty_tunnels() {
-        let input = parse_server_input(json!({"tunnels": []}), &default_limits()).unwrap();
+    fn relay_input_accepts_empty_tunnels() {
+        let input = parse_relay_input(json!({"tunnels": []}), &default_limits()).unwrap();
         assert_eq!(
             input,
-            ServerManagedInput {
+            RelayManagedInput {
                 tunnels: vec![],
                 replacement_generation: None,
                 drain: false,
@@ -415,8 +419,8 @@ mod tests {
     }
 
     #[test]
-    fn server_input_accepts_an_optional_replacement_generation() {
-        let input = parse_server_input(
+    fn relay_input_accepts_an_optional_replacement_generation() {
+        let input = parse_relay_input(
             json!({"tunnels": [], "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"}),
             &default_limits(),
         )
@@ -428,27 +432,27 @@ mod tests {
     }
 
     #[test]
-    fn server_input_accepts_an_optional_boolean_drain() {
+    fn relay_input_accepts_an_optional_boolean_drain() {
         for (input, drain) in [
             (json!({"tunnels": []}), false),
             (json!({"tunnels": [], "drain": false}), false),
             (json!({"tunnels": [], "drain": true}), true),
         ] {
             assert_eq!(
-                parse_server_input(input, &default_limits()).unwrap().drain,
+                parse_relay_input(input, &default_limits()).unwrap().drain,
                 drain
             );
         }
         for value in [json!(null), json!("true"), json!(1)] {
             let error =
-                parse_server_input(json!({"tunnels": [], "drain": value}), &default_limits())
+                parse_relay_input(json!({"tunnels": [], "drain": value}), &default_limits())
                     .unwrap_err();
             assert!(matches!(error, InputError::InvalidShape(_)), "{value}");
         }
     }
 
     #[test]
-    fn server_input_rejects_an_invalid_replacement_generation() {
+    fn relay_input_rejects_an_invalid_replacement_generation() {
         for value in [
             json!(null),
             json!(7),
@@ -458,7 +462,7 @@ mod tests {
             json!("01928f3e-9c1d-4fed-9cba-9876543210fe"),
             json!("fedcba9876543210fedcba9876543210"),
         ] {
-            let error = parse_server_input(
+            let error = parse_relay_input(
                 json!({"tunnels": [], "replacement_generation": value}),
                 &default_limits(),
             )
@@ -468,8 +472,8 @@ mod tests {
     }
 
     #[test]
-    fn server_input_accepts_plural_fields_and_normalizes_hostnames() {
-        let input = parse_server_input(
+    fn relay_input_accepts_plural_fields_and_normalizes_hostnames() {
+        let input = parse_relay_input(
             json!({
                 "tunnels": [{
                     "id": "tunnel-a",
@@ -483,12 +487,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             input,
-            ServerManagedInput {
-                tunnels: vec![ServerTunnelConfig {
+            RelayManagedInput {
+                tunnels: vec![RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
                     public_hostnames: vec![PublicHostname::try_from("app.example.test").unwrap()],
-                    authorized_client_identities: vec![
-                        IDENTITY_A.parse::<ClientIdentity>().unwrap()
+                    authorized_endpoint_identities: vec![
+                        IDENTITY_A.parse::<EndpointIdentity>().unwrap()
                     ],
                 }],
                 replacement_generation: None,
@@ -498,13 +502,13 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_missing_or_empty_entry_collections() {
+    fn relay_input_rejects_missing_or_empty_entry_collections() {
         assert_eq!(
-            parse_server_input(json!({}), &default_limits()).unwrap_err(),
+            parse_relay_input(json!({}), &default_limits()).unwrap_err(),
             InputError::MissingTunnels
         );
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{"public_hostnames": ["app.example.test"], "client_identities": [IDENTITY_A]}]
                 }),
@@ -514,7 +518,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("omitted id")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{"id": "t1", "client_identities": [IDENTITY_A]}]
                 }),
@@ -524,7 +528,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("public_hostnames")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{"id": "t1", "public_hostnames": ["app.example.test"]}]
                 }),
@@ -534,7 +538,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("client_identities")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{"id": "t1", "public_hostnames": [], "client_identities": [IDENTITY_A]}]
                 }),
@@ -544,7 +548,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("public_hostnames must not be empty")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{"id": "t1", "public_hostnames": ["app.example.test"], "client_identities": []}]
                 }),
@@ -556,9 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_invalid_and_duplicate_tunnel_ids() {
+    fn relay_input_rejects_invalid_and_duplicate_tunnel_ids() {
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{
                         "id": "bad id",
@@ -572,7 +576,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("id is invalid")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [
                         {
@@ -595,9 +599,9 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_duplicate_hostnames_and_identities() {
+    fn relay_input_rejects_duplicate_hostnames_and_identities() {
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [
                         {
@@ -618,7 +622,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("public_hostnames must be unique")
         ));
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [
                         {
@@ -641,10 +645,10 @@ mod tests {
     }
 
     #[test]
-    fn server_input_does_not_accept_singular_aliases_as_required_fields() {
+    fn relay_input_does_not_accept_singular_aliases_as_required_fields() {
         // Singular aliases are not protocol fields; omitting plurals fails closed.
         assert!(matches!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{
                         "id": "t1",
@@ -660,13 +664,13 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_tunnel_count_over_limit() {
+    fn relay_input_rejects_tunnel_count_over_limit() {
         let limits = ManagedSessionLimits {
             max_tunnels: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_server_input(two_tunnel_json(), &limits).unwrap_err(),
+            parse_relay_input(two_tunnel_json(), &limits).unwrap_err(),
             InputError::LimitExceeded {
                 limit: ManagedSessionLimitKind::Tunnels,
                 value: 2,
@@ -676,13 +680,13 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_public_hostnames_per_tunnel_over_limit() {
+    fn relay_input_rejects_public_hostnames_per_tunnel_over_limit() {
         let limits = ManagedSessionLimits {
             max_public_hostnames_per_tunnel: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{
                         "id": "t1",
@@ -702,13 +706,13 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_client_identities_per_tunnel_over_limit() {
+    fn relay_input_rejects_endpoint_identities_per_tunnel_over_limit() {
         let limits = ManagedSessionLimits {
-            max_client_identities_per_tunnel: 1,
+            max_endpoint_identities_per_tunnel: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_server_input(
+            parse_relay_input(
                 json!({
                     "tunnels": [{
                         "id": "t1",
@@ -720,7 +724,7 @@ mod tests {
             )
             .unwrap_err(),
             InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::ClientIdentitiesPerTunnel,
+                limit: ManagedSessionLimitKind::EndpointIdentitiesPerTunnel,
                 value: 2,
                 max: 1,
             }
@@ -728,13 +732,13 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_public_hostnames_total_over_limit() {
+    fn relay_input_rejects_public_hostnames_total_over_limit() {
         let limits = ManagedSessionLimits {
             max_public_hostnames_total: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_server_input(two_tunnel_json(), &limits).unwrap_err(),
+            parse_relay_input(two_tunnel_json(), &limits).unwrap_err(),
             InputError::LimitExceeded {
                 limit: ManagedSessionLimitKind::PublicHostnamesTotal,
                 value: 2,
@@ -744,15 +748,15 @@ mod tests {
     }
 
     #[test]
-    fn server_input_rejects_client_identities_total_over_limit() {
+    fn relay_input_rejects_endpoint_identities_total_over_limit() {
         let limits = ManagedSessionLimits {
-            max_client_identities_total: 1,
+            max_endpoint_identities_total: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_server_input(two_tunnel_json(), &limits).unwrap_err(),
+            parse_relay_input(two_tunnel_json(), &limits).unwrap_err(),
             InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::ClientIdentitiesTotal,
+                limit: ManagedSessionLimitKind::EndpointIdentitiesTotal,
                 value: 2,
                 max: 1,
             }
@@ -760,19 +764,20 @@ mod tests {
     }
 
     #[test]
-    fn client_input_accepts_empty_server_addresses() {
-        let input = parse_client_input(json!({"server_addresses": []}), &default_limits()).unwrap();
+    fn endpoint_input_accepts_empty_relay_addresses() {
+        let input =
+            parse_endpoint_input(json!({"server_addresses": []}), &default_limits()).unwrap();
         assert_eq!(
             input,
-            ClientManagedInput {
-                server_addresses: vec![]
+            EndpointManagedInput {
+                relay_addresses: vec![]
             }
         );
     }
 
     #[test]
-    fn client_input_parses_dns_optional_port_and_defaults_to_443() {
-        let input = parse_client_input(
+    fn endpoint_input_parses_dns_optional_port_and_defaults_to_443() {
+        let input = parse_endpoint_input(
             json!({
                 "server_addresses": ["Tunnel.Example.Test.", "other.example.test:8443"],
                 "ignored": 1
@@ -781,23 +786,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            input.server_addresses,
+            input.relay_addresses,
             vec![
-                ServerAddress::parse("tunnel.example.test").unwrap(),
-                ServerAddress::parse("other.example.test:8443").unwrap(),
+                RelayAddress::parse("tunnel.example.test").unwrap(),
+                RelayAddress::parse("other.example.test:8443").unwrap(),
             ]
         );
-        assert_eq!(input.server_addresses[0].port(), 443);
+        assert_eq!(input.relay_addresses[0].port(), 443);
     }
 
     #[test]
-    fn client_input_rejects_missing_duplicates_and_invalid_values() {
+    fn endpoint_input_rejects_missing_duplicates_and_invalid_values() {
         assert_eq!(
-            parse_client_input(json!({}), &default_limits()).unwrap_err(),
-            InputError::MissingServerAddresses
+            parse_endpoint_input(json!({}), &default_limits()).unwrap_err(),
+            InputError::MissingRelayAddresses
         );
         assert!(matches!(
-            parse_client_input(
+            parse_endpoint_input(
                 json!({
                     "server_addresses": ["tunnel.example.test", "Tunnel.Example.Test."]
                 }),
@@ -807,7 +812,7 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("duplicate")
         ));
         assert!(matches!(
-            parse_client_input(
+            parse_endpoint_input(
                 json!({"server_addresses": ["127.0.0.1"]}),
                 &default_limits()
             )
@@ -815,7 +820,7 @@ mod tests {
             InputError::InvalidShape(_)
         ));
         assert!(matches!(
-            parse_client_input(
+            parse_endpoint_input(
                 json!({"server_addresses": ["https://tunnel.example.test"]}),
                 &default_limits(),
             )
@@ -825,25 +830,25 @@ mod tests {
     }
 
     #[test]
-    fn client_input_does_not_accept_singular_alias_as_required_field() {
+    fn endpoint_input_does_not_accept_singular_alias_as_required_field() {
         assert_eq!(
-            parse_client_input(
+            parse_endpoint_input(
                 json!({"server_address": "tunnel.example.test"}),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::MissingServerAddresses
+            InputError::MissingRelayAddresses
         );
     }
 
     #[test]
-    fn client_input_rejects_server_address_count_over_limit() {
+    fn endpoint_input_rejects_relay_address_count_over_limit() {
         let limits = ManagedSessionLimits {
-            max_server_addresses: 1,
+            max_relay_addresses: 1,
             ..default_limits()
         };
         assert_eq!(
-            parse_client_input(
+            parse_endpoint_input(
                 json!({
                     "server_addresses": ["a.example.test", "b.example.test"]
                 }),
@@ -851,7 +856,7 @@ mod tests {
             )
             .unwrap_err(),
             InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::ServerAddresses,
+                limit: ManagedSessionLimitKind::RelayAddresses,
                 value: 2,
                 max: 1,
             }

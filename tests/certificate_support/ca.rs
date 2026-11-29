@@ -137,14 +137,14 @@ impl FakeCa {
             fail_orders: AtomicBool::new(false),
             target,
         });
-        let server = state.clone();
+        let relay = state.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     accept = listener.accept() => {
                         let (stream, _) = accept.unwrap();
-                        let acceptor = acceptor.clone(); let state = server.clone();
+                        let acceptor = acceptor.clone(); let state = relay.clone();
                         connections.spawn(async move {
                             let Ok(tls) = acceptor.accept(stream).await else { return };
                             let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tls), service_fn(move |request| handle(state.clone(), request))).await;

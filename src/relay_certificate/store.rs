@@ -11,8 +11,8 @@ use rustls_acme::{AccountCache, CertCache};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CertificateOwner, CertificateValidation, RelayCertificateSnapshot, hex_digest,
-    private_directory, private_regular_file,
+    CertificateOwner, CertificateValidation, RelayCertificateSnapshot, existing_real_directory,
+    hex_digest, private_directory, private_regular_file,
 };
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -179,6 +179,12 @@ impl CertificateStore {
         now: SystemTime,
     ) -> io::Result<Option<RelayCertificateSnapshot>> {
         let path = directory.join("committed");
+        // A passive reader writes nothing, so it only checks: a symlinked directory could
+        // point the reader at another certificate and key.
+        if !existing_real_directory(&path)? {
+            return Ok(None);
+        }
+        existing_real_directory(&path.join("generations"))?;
         // Readers can race a later owner's garbage collection. Re-read the atomic
         // manifest rather than copying a mutable file or accepting a partial generation.
         for _ in 0..3 {
@@ -912,5 +918,69 @@ mod tests {
             "certificate directory is not a directory"
         );
         assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
+
+    /// A passive Relay reads committed state without owning the directory. It must refuse a
+    /// symlinked `committed/` instead of serving the certificate and key behind the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_passive_read_refuses_a_symlinked_committed_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (issuer, roots) = test_issuer();
+        let policy = CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let elsewhere = tempdir.path().join("elsewhere");
+        let owner = CertificateOwner::try_acquire(&elsewhere).unwrap().unwrap();
+        let store = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
+        store
+            .store_cert(
+                &[RELAY_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, RELAY_HOSTNAME),
+            )
+            .await
+            .unwrap();
+        let now = policy.now();
+        assert!(
+            CertificateStore::read_snapshot(&elsewhere, &policy, now)
+                .unwrap()
+                .is_some()
+        );
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("committed"), state.join("committed")).unwrap();
+
+        let error = CertificateStore::read_snapshot(&state, &policy, now).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_passive_read_of_missing_state_writes_nothing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir(&state).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        let snapshot = CertificateStore::read_snapshot(&state, &policy, policy.now()).unwrap();
+
+        assert!(snapshot.is_none());
+        assert!(std::fs::read_dir(&state).unwrap().next().is_none());
     }
 }

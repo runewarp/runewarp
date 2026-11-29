@@ -331,9 +331,24 @@ fn prepare_directory(
         }
     }
     if !metadata(path)?.is_dir() {
-        return Err(io::Error::other("certificate directory is not a directory"));
+        return Err(not_a_directory());
     }
     require_unix_permissions()
+}
+
+/// Whether a directory inside the ACME state directory exists, without creating it. A
+/// symlink or any other non-directory is refused, like [`private_directory`] does.
+pub(crate) fn existing_real_directory(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => require_unix_permissions().map(|()| true),
+        Ok(_) => Err(not_a_directory()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn not_a_directory() -> io::Error {
+    io::Error::other("certificate directory is not a directory")
 }
 
 fn private_regular_file(path: &Path) -> io::Result<()> {

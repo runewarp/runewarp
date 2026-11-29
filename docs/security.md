@@ -148,10 +148,35 @@ An Endpoint identity and a Relay identity are each one ECDSA P-256 private key f
 - The Relay's pinned Endpoint verifier authorizes the exact SPKI fingerprint. It ignores issuer, chain, SAN, validity, revocation, key usage and extended key usage, so no certificate detail can widen access.
 - The verifier accepts only ECDSA P-256 public keys and advertises and accepts only the `ecdsa_secp256r1_sha256` signature scheme. Ed25519, RSA, P-384 and other keys fail the handshake even when their fingerprint is authorized.
 - The canonical SPKI uses the uncompressed point, which Core always derives from the private key, so one key has one fingerprint. The verifier rejects a peer SPKI with a compressed point.
-- A key readable by group or others logs a startup warning but still runs.
+- A loose key logs a startup warning but still runs. See [Private file permissions](#private-file-permissions).
 - `runewarp identity rotate` replaces the key atomically and therefore changes the identity.
 
 Control should enforce the same P-256 and uncompressed-SPKI rules when it admits identities.
+
+### Private file permissions
+
+Both roles follow one rule for private keys and ACME state: Runewarp writes them private and warns when they are loose. It never refuses to start over a loose mode, and it never changes the mode of an existing file or directory. "Loose" means any group or other permission bit is set.
+
+| Path | Written as | If group or others have access at startup |
+| --- | --- | --- |
+| ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
+| ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
+| Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
+| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[serve]]`) | `0600` | warn once; keep running |
+
+Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state at startup. The Relay checks its ACME state when it takes ACME ownership, which in the default CLI mode is at startup; a Relay that only serves an existing snapshot warns once it becomes the owner. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
+
+Warning instead of refusing is deliberate. Common deployments make these paths loose on purpose: Kubernetes Secret mounts default to `0644`, and `fsGroup` volumes are group-writable with the setgid bit. An operator-supplied key that others can read is the worst exposure in the table, and Runewarp has only ever warned about it, so refusing over a less sensitive ACME directory would be inconsistent.
+
+A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. Both roles still refuse a state directory they can't create.
+
+A warning doesn't make a loose state directory safe. When group or others can write the ACME state directory, they can plant or replace ACME state in both roles, including the account key, for example by renaming `committed/` away and putting their own directory there. If that is a risk on your host, keep the directory `0700` and owned by the user Runewarp runs as.
+
+Both roles follow one symlink rule. Runewarp writes ACME state privately, warns when it's loose, and refuses symlinks inside the state directory. The configured `state-dir` itself may be a symlink. Inside it, each role refuses a symlink, or anything that isn't a real directory or regular file, wherever it reads or writes: the Relay at `owner.lock`, `committed/`, `committed/generations/` and the files in them, and the Endpoint at its `cached_account_*` and `cached_cert_*` files. Neither role creates or truncates a file through a link: new files are created with `create_new`, and replacements are renamed into place. Identity keys and TLS private keys may be symlinks, because Kubernetes Secret mounts are.
+
+One limit remains. Runewarp checks a path and then opens it, so a link swapped in between those two steps is still followed when it reads state or opens an existing `owner.lock`, and the Relay opens its certificate exports for syncing without a check.
+
+Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
 
 ### Relay certificate
 
@@ -181,13 +206,13 @@ Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configura
 
 `[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay rejects a state directory with any group or other permission bits
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay writes it privately; a group- or other-writable state directory logs a warning and lets those users plant ACME state, so keep it `0700` if that is a risk; the directory may be a symlink, but symlinks inside it are refused (see [Private file permissions](#private-file-permissions))
 - Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 
 Relay ACME requires one stable local process-held owner lock and private atomic durable cache generations. Passive serving opens only the separate immutable certificate/key export, validates hostname, key match, trusted chain, time and remaining lifetime, and never drives ACME or writes owner state. A replacement retains that validated certificate until a durable independently validated active candidate is available. A certificate snapshot never answers a challenge.
 
-Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls/1` route reaches its fresh ephemeral TLS proof. That proof has no CA authorization extension and is never used for ordinary Tunnel serving. Routed callers supply an external consumed-route observer; config writes and Visitor/Tunnel promotion cannot substitute for that observation. Ownership lasts until process exit, including after drain or cancellation. In-flight orders may be abandoned and retried. Finite recovery and certificate safety checks terminate admission rather than reviving a drained Relay. Upgrade nonparticipating older binaries sequentially before overlap. See [Relay certificates](relay-certificates.md#relay-acme-ownership) for filesystem assumptions, defaults, controls and limits.
+Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls/1` route reaches its fresh ephemeral TLS proof. That proof has no CA authorization extension and is never used for ordinary Tunnel serving. Routed callers supply an external consumed-route observer; config writes and Visitor/Tunnel promotion cannot substitute for that observation. Ownership lasts until process exit, including after drain or cancellation. In-flight orders may be abandoned and retried. Finite recovery and certificate safety checks terminate admission rather than reviving a drained Relay. See [Relay certificates](relay-certificates.md#relay-acme-ownership) for filesystem assumptions, defaults, controls and limits.
 
 ### Endpoint ACME
 
@@ -197,7 +222,7 @@ For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** r
 
 The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime and does not block on certificate readiness. Independent Relay-address workers and Tunnel-connection reconnects reuse that shared state; process shutdown stops and awaits the ACME tasks. Terminating hostnames without a ready ACME certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
-- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Relay, and is created with mode `0700` at startup when omitted
+- `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Relay, and is created with mode `0700` at startup when omitted; cache files are written `0600` and replaced atomically; a group- or other-writable state directory logs a warning and lets those users plant ACME state, so keep it `0700` if that is a risk; the directory may be a symlink, but symlinks inside it are refused (see [Private file permissions](#private-file-permissions))
 - Endpoint ACME depends on the same public TCP 443 reachability at the Relay edge because TLS-ALPN-01 challenge traffic still enters through the Relay's Visitor listener before it reaches the Endpoint
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 

@@ -225,11 +225,9 @@ backend = "127.0.0.1:1"
             .is_err()
         );
     } else {
+        // A symlinked lock could redirect writes, so it is refused.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path.join("acme"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::os::unix::fs::symlink(path.join("relay.toml"), path.join("acme/owner.lock")).unwrap();
         controller.request_ownership();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -237,10 +235,7 @@ backend = "127.0.0.1:1"
             "an unusable lock cannot grant ownership"
         );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path.join("acme"), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        fs::remove_file(path.join("acme/owner.lock")).unwrap();
         fs::write(path.join("acme/committed"), b"blocked storage").unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(

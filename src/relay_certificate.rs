@@ -10,7 +10,7 @@ pub use route::{
 pub use store::{CertificateStore, CertificateStoreIo, LocalCertificateStoreIo, StoreOperation};
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -225,27 +225,32 @@ pub struct CertificateOwner {
 impl CertificateOwner {
     /// Attempt ownership without waiting or disturbing the current owner.
     pub fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
-        private_directory(directory)?;
+        private_state_directory(directory)?;
         let path = directory.join("owner.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match fs::symlink_metadata(&path) {
-            Ok(_) => private_regular_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let exists = match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                private_regular_file(&path)?;
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
-        }
-        let file = options.open(&path)?;
+        };
+        let file = match open_owner_lock(&path, exists) {
+            // Another process created the lock first: check what it made, then share it.
+            Err(error) if !exists && error.kind() == io::ErrorKind::AlreadyExists => {
+                private_regular_file(&path)?;
+                open_owner_lock(&path, true)?
+            }
+            result => result?,
+        };
         private_regular_file(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
+        // Warn once per acquisition, not on every retry while another owner runs.
+        crate::private_permissions::warn_about_loose_acme_state("relay", directory);
         let file = Arc::new(file);
         PROCESS_OWNERS
             .lock()
@@ -263,6 +268,24 @@ impl CertificateOwner {
     }
 }
 
+/// Open the lock without ever creating a file through a symlink. A lock the lstat found
+/// missing is created with `create_new`, which fails on any existing name, including a
+/// dangling link planted after the lstat. An existing lock is opened without `create`, and
+/// the caller checks it again after opening.
+fn open_owner_lock(path: &Path, exists: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if !exists {
+        options.create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+    }
+    options.open(path)
+}
+
 /// A directory builder whose new directories are private to their owner on Unix.
 ///
 /// The Relay and the Endpoint share the default ACME state directory, so both create it
@@ -277,7 +300,22 @@ pub(crate) fn owner_only_dir_builder() -> fs::DirBuilder {
     builder
 }
 
+/// Prepare the configured ACME state directory. The path itself may be a symlink to a
+/// directory, so operators can point it at another volume. Entries inside it never may.
+pub(crate) fn private_state_directory(path: &Path) -> io::Result<()> {
+    prepare_directory(path, |path| fs::metadata(path))
+}
+
+/// Prepare a directory inside the ACME state directory. A symlink is refused, because it
+/// could redirect writes.
 pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
+    prepare_directory(path, |path| fs::symlink_metadata(path))
+}
+
+fn prepare_directory(
+    path: &Path,
+    metadata: fn(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<()> {
     if !path.try_exists()? {
         let parent = path
             .parent()
@@ -292,36 +330,63 @@ pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(io::Error::other("certificate directory is not a directory"));
+    if !metadata(path)?.is_dir() {
+        return Err(not_a_directory());
     }
-    check_permissions(&metadata)
+    require_unix_permissions()
+}
+
+/// Whether a directory inside the ACME state directory exists, without creating it. A
+/// symlink or any other non-directory is refused, like [`private_directory`] does.
+pub(crate) fn existing_real_directory(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => require_unix_permissions().map(|()| true),
+        Ok(_) => Err(not_a_directory()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn not_a_directory() -> io::Error {
+    io::Error::other("certificate directory is not a directory")
 }
 
 fn private_regular_file(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("certificate state is not a regular file"));
-    }
-    check_permissions(&metadata)
+    require_regular_file(path)?;
+    require_unix_permissions()
 }
 
-fn check_permissions(metadata: &fs::Metadata) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "certificate state must be private to its owner",
-            ));
-        }
-        Ok(())
+fn require_regular_file(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("certificate state is not a regular file"));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
+    Ok(())
+}
+
+/// Read a file inside the ACME state directory, at most `limit` bytes. Both roles read
+/// their cache through this, so both refuse a symlink or other non-regular file with one
+/// wording. A missing file is `NotFound`.
+pub(crate) fn read_state_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    require_regular_file(path)?;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "certificate state is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Private storage needs Unix permissions. A loose mode is not an error here: ownership
+/// acquisition warns about it once, through [`crate::private_permissions`]. Symlinks inside
+/// the state directory are refused before this check, because callers read
+/// `symlink_metadata` and accept only a real directory or regular file.
+fn require_unix_permissions() -> io::Result<()> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
         Err(io::Error::other(
             "private certificate storage requires Unix permissions",
         ))
@@ -333,4 +398,104 @@ fn hex_digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::CertificateOwner;
+    use crate::private_permissions::test_support::captured_warnings;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_loose_state_directory_and_cache_files_warn_and_keep_their_modes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o2770)).unwrap();
+        let cached = state.join("cached_account_shared");
+        fs::write(&cached, b"account").unwrap();
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (owner, warnings) = captured_warnings(|| CertificateOwner::try_acquire(&state));
+
+        assert!(owner.unwrap().is_some());
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "relay warning: ACME state directory {} is accessible by group or others (mode 2770); restrict it with `chmod 700`",
+                    state.display()
+                ),
+                format!(
+                    "relay warning: ACME cache file {} is accessible by group or others (mode 0644); restrict it with `chmod 600`",
+                    cached.display()
+                ),
+            ]
+        );
+        assert_eq!(mode(&state), 0o2770);
+        assert_eq!(mode(&cached), 0o644);
+    }
+
+    #[test]
+    fn a_symlinked_state_directory_is_followed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let target = tempdir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tempdir.path().join("acme");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(CertificateOwner::try_acquire(&link).unwrap().is_some());
+        assert!(target.join("owner.lock").is_file());
+    }
+
+    #[test]
+    fn a_symlinked_owner_lock_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = tempdir.path().join("elsewhere.lock");
+        fs::write(&elsewhere, b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("owner.lock")).unwrap();
+
+        let error = CertificateOwner::try_acquire(&state).unwrap_err();
+        assert_eq!(error.to_string(), "certificate state is not a regular file");
+    }
+
+    /// The lstat and the open can race: a dangling link planted after the lstat found
+    /// nothing must never create a file at the link's target.
+    #[test]
+    fn a_dangling_owner_lock_link_planted_after_the_check_creates_nothing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        let target = tempdir.path().join("planted");
+        let lock = state.join("owner.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+
+        let error = super::open_owner_lock(&lock, false).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!target.exists(), "the link target must not be created");
+    }
+
+    #[test]
+    fn a_dangling_owner_lock_link_is_refused_without_creating_its_target() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = tempdir.path().join("planted");
+        std::os::unix::fs::symlink(&target, state.join("owner.lock")).unwrap();
+
+        assert!(CertificateOwner::try_acquire(&state).is_err());
+        assert!(!target.exists(), "the link target must not be created");
+    }
 }

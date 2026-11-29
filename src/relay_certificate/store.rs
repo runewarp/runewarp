@@ -1,18 +1,17 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use futures_util::future::BoxFuture;
-use rustls_acme::caches::DirCache;
 use rustls_acme::{AccountCache, CertCache};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CertificateOwner, CertificateValidation, RelayCertificateSnapshot, hex_digest,
-    private_directory, private_regular_file,
+    CertificateOwner, CertificateValidation, RelayCertificateSnapshot, existing_real_directory,
+    hex_digest, private_directory, private_regular_file, read_state_file,
 };
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -140,38 +139,6 @@ impl CertificateStore {
         Ok(result)
     }
 
-    pub(super) async fn import_legacy(&self) -> io::Result<()> {
-        let directory = self.inner.directory();
-        if !tokio::task::spawn_blocking(move || read_manifest(&directory))
-            .await
-            .map_err(io::Error::other)??
-            .generations
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let legacy = DirCache::new(self.inner.owner.directory.clone());
-        let contacts = vec![self.inner.contact.clone()];
-        let domains = vec![self.inner.policy.hostname.as_str().to_owned()];
-        if let Some(account) = legacy
-            .load_account(&contacts, &self.inner.directory_url)
-            .await?
-        {
-            self.store_account(&contacts, &self.inner.directory_url, &account)
-                .await?;
-        }
-        if let Some(pem) = legacy
-            .load_cert(&domains, &self.inner.directory_url)
-            .await?
-            && RelayCertificateSnapshot::validate(&pem, &self.inner.policy, self.inner.policy.now())
-                .is_ok()
-        {
-            self.store_cert(&domains, &self.inner.directory_url, &pem)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Read committed immutable material without acquiring ownership or writing any file.
     pub fn read_snapshot(
         directory: &Path,
@@ -179,6 +146,12 @@ impl CertificateStore {
         now: SystemTime,
     ) -> io::Result<Option<RelayCertificateSnapshot>> {
         let path = directory.join("committed");
+        // A passive reader writes nothing, so it only checks: a symlinked directory could
+        // point the reader at another certificate and key.
+        if !existing_real_directory(&path)? {
+            return Ok(None);
+        }
+        existing_real_directory(&path.join("generations"))?;
         // Readers can race a later owner's garbage collection. Re-read the atomic
         // manifest rather than copying a mutable file or accepting a partial generation.
         for _ in 0..3 {
@@ -606,13 +579,8 @@ fn read_generation_with_io(
 }
 
 fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    private_regular_file(path)?;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(invalid_state());
-    }
-    Ok(bytes)
+    super::require_unix_permissions()?;
+    read_state_file(path, limit)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<File> {
@@ -647,10 +615,10 @@ mod tests {
     use std::time::Duration;
 
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-    use rustls_acme::caches::DirCache;
     use rustls_acme::{AccountCache, CertCache};
 
     use super::{CertificateStore, RelayCertificateSnapshot};
+    use crate::acme_cache::EndpointAcmeCache;
     use crate::relay_certificate::{CertificateOwner, CertificateValidation};
 
     const DIRECTORY_URL: &str = "https://ca.example.test/directory";
@@ -677,18 +645,32 @@ mod tests {
             .collect()
     }
 
+    fn test_issuer() -> (Issuer<'static, KeyPair>, rustls::RootCertStore) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        (Issuer::new(ca, ca_key), roots)
+    }
+
+    fn test_policy(roots: rustls::RootCertStore) -> CertificateValidation {
+        CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn relay_store_and_endpoint_cache_share_one_state_directory() {
         let tempdir = tempfile::tempdir().unwrap();
         let shared = tempdir.path().join("acme");
 
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca = CertificateParams::new(Vec::new()).unwrap();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::new(ca, ca_key);
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca_cert.der().clone()).unwrap();
+        let (issuer, roots) = test_issuer();
         let relay_pem = issue(&issuer, RELAY_HOSTNAME);
         let endpoint_pem = issue(&issuer, PUBLIC_HOSTNAME);
 
@@ -696,10 +678,10 @@ mod tests {
         let endpoint_domains = vec![PUBLIC_HOSTNAME.to_owned()];
         let contacts = vec![CONTACT.to_owned()];
 
-        // The Relay takes ownership first, then the Endpoint writes its rustls-acme
-        // cache into the same directory before the Relay opens its store.
+        // The Relay takes ownership first, then the Endpoint writes its cache into the
+        // same directory before the Relay opens its store.
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
-        let endpoint = DirCache::new(shared.clone());
+        let endpoint = EndpointAcmeCache::new(shared.clone());
         let account = rustls_acme::acme::Account::generate_key_pair();
         endpoint
             .store_account(&contacts, DIRECTORY_URL, &account)
@@ -710,18 +692,10 @@ mod tests {
             .await
             .unwrap();
 
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
         let relay = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
-        relay.import_legacy().await.unwrap();
 
-        // Legacy import ignores the Endpoint certificate. The account is shared on
-        // purpose: one email means one Let's Encrypt account for both roles.
+        // The Relay reads none of the Endpoint's files, its account included.
         assert_eq!(
             relay
                 .load_cert(&relay_domains, DIRECTORY_URL)
@@ -731,7 +705,7 @@ mod tests {
         );
         assert_eq!(
             relay.load_account(&contacts, DIRECTORY_URL).await.unwrap(),
-            Some(account.clone())
+            None
         );
 
         relay
@@ -791,5 +765,182 @@ mod tests {
                 .all(|name| !name.starts_with("cached_")),
         );
         assert!(file_names(&shared.join("committed")).contains("current.json"));
+    }
+    /// Every directory the roles create is `0700` and every file they write is `0600`,
+    /// whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn both_roles_write_acme_state_privately_under_umask_022_and_000() {
+        crate::private_permissions::test_support::run_under_umasks(
+            "relay_certificate::store::tests::both_roles_write_acme_state_privately_under_umask_022_and_000",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(write_both_roles_acme_state_and_assert_private_modes());
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    async fn write_both_roles_acme_state_and_assert_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let shared = tempdir.path().join("state/acme");
+        let (issuer, roots) = test_issuer();
+        let contacts = vec![CONTACT.to_owned()];
+
+        let endpoint = EndpointAcmeCache::new(shared.clone());
+        let account = rustls_acme::acme::Account::generate_key_pair();
+        endpoint
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+        endpoint
+            .store_cert(
+                &[PUBLIC_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, PUBLIC_HOSTNAME),
+            )
+            .await
+            .unwrap();
+        // Rewrites replace the file and keep it private.
+        endpoint
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+
+        let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
+        let policy = test_policy(roots);
+        let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
+        relay
+            .store_account(&contacts, DIRECTORY_URL, &account)
+            .await
+            .unwrap();
+        relay
+            .store_cert(
+                &[RELAY_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, RELAY_HOSTNAME),
+            )
+            .await
+            .unwrap();
+
+        let mut pending = vec![shared.clone()];
+        let mut files = 0;
+        while let Some(directory) = pending.pop() {
+            let mode = std::fs::metadata(&directory).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{}", directory.display());
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    pending.push(path);
+                } else {
+                    files += 1;
+                    let mode = metadata.permissions().mode() & 0o7777;
+                    assert_eq!(mode, 0o600, "{}", path.display());
+                }
+            }
+        }
+        // Two Endpoint cache files, the owner lock, the manifest, and generation blobs.
+        assert!(files >= 5, "{files}");
+    }
+
+    /// A symlink inside the state directory could redirect writes, so the store refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_committed_directory_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        let owner = CertificateOwner::try_acquire(&state).unwrap().unwrap();
+        let elsewhere = tempdir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("committed")).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = test_policy(roots);
+
+        let Err(error) = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL) else {
+            panic!("a symlinked committed directory must be refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
+        );
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
+
+    /// A passive Relay reads committed state without owning the directory. It must refuse a
+    /// symlinked `committed/` instead of serving the certificate and key behind the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_passive_read_refuses_a_symlinked_committed_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (issuer, roots) = test_issuer();
+        let policy = test_policy(roots);
+        let elsewhere = tempdir.path().join("elsewhere");
+        let owner = CertificateOwner::try_acquire(&elsewhere).unwrap().unwrap();
+        let store = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
+        store
+            .store_cert(
+                &[RELAY_HOSTNAME.to_owned()],
+                DIRECTORY_URL,
+                &issue(&issuer, RELAY_HOSTNAME),
+            )
+            .await
+            .unwrap();
+        let now = policy.now();
+        assert!(
+            CertificateStore::read_snapshot(&elsewhere, &policy, now)
+                .unwrap()
+                .is_some()
+        );
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("committed"), state.join("committed")).unwrap();
+
+        let error = CertificateStore::read_snapshot(&state, &policy, now).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_passive_read_of_missing_state_writes_nothing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir(&state).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = test_policy(roots);
+
+        let snapshot = CertificateStore::read_snapshot(&state, &policy, policy.now()).unwrap();
+
+        assert!(snapshot.is_none());
+        assert!(std::fs::read_dir(&state).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_passive_read_refuses_a_symlinked_generations_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir_all(state.join("committed")).unwrap();
+        let elsewhere = tempdir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("committed/generations")).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = test_policy(roots);
+
+        let error = CertificateStore::read_snapshot(&state, &policy, policy.now()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
+        );
     }
 }

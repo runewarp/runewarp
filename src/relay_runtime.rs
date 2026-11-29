@@ -93,7 +93,11 @@ impl RelayRuntime {
             let identity = config.identity.as_ref().ok_or_else(|| {
                 io::Error::other("managed Relay admission requires Relay identity")
             })?;
-            crate::identity::warn_if_identity_key_is_shared("relay", &identity.key_path);
+            crate::private_permissions::warn_if_loose(
+                "relay",
+                crate::private_permissions::PrivatePath::IdentityKey,
+                &identity.key_path,
+            );
             let material = SessionMaterial {
                 control_hostname: control.address.hostname().as_str().to_owned(),
                 trust: control.trust.clone(),

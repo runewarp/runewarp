@@ -1,7 +1,7 @@
 {
   "revision": "ep-7",
   "input": {
-    "relay_addresses": [
+    "relays": [
       "relay-a.example.com",
       "relay-b.example.com:8443",
       "relay-c.example.com"

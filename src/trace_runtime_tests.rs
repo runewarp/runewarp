@@ -148,6 +148,21 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
             "missing {child} span"
         );
     }
+    let mut exported_names: Vec<&str> = spans.iter().map(|span| span.name.as_ref()).collect();
+    exported_names.sort_unstable();
+    exported_names.dedup();
+    assert_eq!(
+        exported_names,
+        [
+            "endpoint.tunnel_connect",
+            "endpoint.visitor",
+            "intake",
+            "route",
+            "stream_open",
+            "tunnel_connection.handshake",
+            "visitor",
+        ]
+    );
     assert_safe_attributes(
         &spans,
         &[

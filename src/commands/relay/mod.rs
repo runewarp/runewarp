@@ -87,7 +87,7 @@ async fn serve(
                 runewarp::runtime_log::emit(
                     runewarp::runtime_log::EventLevel::Error,
                     &format!(
-                        "server shutdown signal handling unavailable; forcing fast shutdown: {error}"
+                        "relay shutdown signal handling unavailable; forcing fast shutdown: {error}"
                     ),
                 );
                 let _ = shutdown_signal.begin_fast();

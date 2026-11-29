@@ -213,7 +213,7 @@ impl ReadinessProbe {
                         runtime_log::emit(
                             runtime_log::EventLevel::Error,
                             &format!(
-                                "failed to listen on server readiness address {bind_address}: {error}"
+                                "failed to listen on relay readiness address {bind_address}: {error}"
                             ),
                         );
                         accept_gate.mark_not_ready();

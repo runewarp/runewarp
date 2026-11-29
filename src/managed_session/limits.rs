@@ -138,7 +138,7 @@ mod tests {
     use crate::opaque_control_token::OPAQUE_CONTROL_TOKEN_MAX_CHARS;
 
     #[test]
-    fn limit_kind_labels_match_v03_contract() {
+    fn limit_kind_labels() {
         assert_eq!(
             ManagedSessionLimitKind::SseLineBytes.as_str(),
             "sse-line-bytes"

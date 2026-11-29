@@ -235,7 +235,7 @@ impl Collector for Inner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{label_values, sample};
+    use super::super::test_support::{families, label_values, sample};
     use super::*;
 
     #[test]
@@ -243,13 +243,8 @@ mod tests {
         let metrics = EndpointMetrics::new(false);
         metrics.tunnel_connection_attempt(EndpointTunnelAttemptOutcome::Unauthorized);
         let text = metrics.render();
-        let families: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("# TYPE "))
-            .filter_map(|rest| rest.split_whitespace().next())
-            .collect();
         assert_eq!(
-            families,
+            families(&text),
             [
                 "runewarp_build",
                 "target",

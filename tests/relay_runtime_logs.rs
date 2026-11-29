@@ -119,6 +119,29 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         }
         let unavailable = lines.iter().find(|line| line.contains("WARN relay route unavailable: public-hostname=app.example.test reason=no-active-tunnel-connection")).expect("unavailable route at INFO level");
         assert!(unavailable.contains(&format!("relay-generation={generation}")));
+        for line in &lines {
+            let body = line
+                .trim_start()
+                .split_once(' ')
+                .map_or(*line, |(_, rest)| rest);
+            assert!(
+                !body.starts_with("server ") && !body.starts_with("client "),
+                "legacy role prefix in log output: {line}"
+            );
+            assert!(
+                !body.contains("client-identity=")
+                    && !body.contains("server-address=")
+                    && !body.contains("server-hostname="),
+                "legacy log field in output: {line}"
+            );
+            for token in body.split_whitespace() {
+                if let Some((key, _)) = token.split_once('=')
+                    && key.ends_with("-generation")
+                {
+                    assert_eq!(key, "relay-generation", "unexpected generation key: {line}");
+                }
+            }
+        }
         let connection_id: u64 = unavailable
             .split("connection-id=")
             .nth(1)

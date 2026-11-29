@@ -283,6 +283,14 @@ pub(crate) mod test_support {
             })
             .collect()
     }
+
+    /// Every metric family name declared by `# TYPE` lines, in output order.
+    pub(crate) fn families(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect()
+    }
 }
 
 #[cfg(test)]

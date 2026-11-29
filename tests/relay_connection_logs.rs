@@ -266,5 +266,28 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
         assert!(!line.contains("127.0.0.1"));
         assert!(!line.contains("[::1]"));
     }
+    for line in &lines {
+        let body = line
+            .trim_start()
+            .split_once(' ')
+            .map_or(*line, |(_, rest)| rest);
+        assert!(
+            !body.starts_with("server ") && !body.starts_with("client "),
+            "legacy role prefix in log output: {line}"
+        );
+        assert!(
+            !body.contains("client-identity=")
+                && !body.contains("server-address=")
+                && !body.contains("server-hostname="),
+            "legacy log field in output: {line}"
+        );
+        for token in body.split_whitespace() {
+            if let Some((key, _)) = token.split_once('=')
+                && key.ends_with("-generation")
+            {
+                assert_eq!(key, "relay-generation", "unexpected generation key: {line}");
+            }
+        }
+    }
     Ok(())
 }

@@ -539,7 +539,7 @@ impl Collector for Inner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{label_values, sample};
+    use super::super::test_support::{families, label_values, sample};
     use super::*;
 
     fn all<L: LabelValue>() -> Vec<String> {
@@ -553,13 +553,8 @@ mod tests {
     fn labelled_series_expose_exactly_their_code_enumerated_values() {
         let metrics = RelayMetrics::new("generation", true, RelayAdmissionGauges::default());
         let text = metrics.render();
-        let families: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("# TYPE "))
-            .filter_map(|rest| rest.split_whitespace().next())
-            .collect();
         assert_eq!(
-            families,
+            families(&text),
             [
                 "runewarp_build",
                 "target",

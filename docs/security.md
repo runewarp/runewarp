@@ -181,7 +181,7 @@ Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configura
 
 `[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay rejects a state directory that group or other users can read
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; the Relay rejects a state directory with any group or other permission bits
 - Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 

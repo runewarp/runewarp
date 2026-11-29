@@ -1,7 +1,8 @@
 # Runewarp Relay (Managed mode with file-based Relay certificate)
 # Copy to ~/.config/runewarp/relay.toml or pass with: runewarp relay -c managed-relay.toml
 # Generate a self-signed Relay certificate with: runewarp relay cert -c managed-relay.toml
-# Create the Relay identity key registered with Control with: runewarp identity init --key relay-identity.key
+# Create the Relay identity key registered with Control, from the directory holding this file, with:
+#   runewarp identity init --key relay-identity.key
 
 control = "control.example.com"
 ca-file = "control-ca.crt"

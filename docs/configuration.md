@@ -99,7 +99,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 
 There are no implicit default paths for `ca-file` or for Terminate-mode `serve[].cert-file` and `serve[].key-file`.
 
-Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. With the same `email`, both roles share one Let's Encrypt account. Each role creates a defaulted directory with mode `0700`. The Relay rejects a state directory that group or other users can read, so a shared `state-dir` you create by hand must be `0700`.
+Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. With the same `email`, both roles share one Let's Encrypt account. Each role creates a defaulted directory with mode `0700`. The Relay rejects a state directory with any group or other permission bits, so a shared `state-dir` you create by hand must be `0700`.
 
 ## Examples
 
@@ -214,7 +214,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-protocol` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
 | `visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
-| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Must not be readable by group or others. |
+| `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Must have no group or other permission bits. |
 | `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of exact **Public hostnames** routed through this Tunnel. Unique across all Tunnels after normalization; must not include `hostname`. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
 | `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
 

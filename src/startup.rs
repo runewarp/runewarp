@@ -922,14 +922,8 @@ fn prepare_default_endpoint_acme_state_dir(
     // The Relay shares this default directory and rejects one that group or other users
     // can read, so every missing component is created owner-only. An existing directory
     // keeps its mode.
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
+    crate::relay_certificate::owner_only_dir_builder()
+        .recursive(true)
         .create(state_directory)
         .map_err(|source| EndpointStartupError::CreateDirectory {
             field_name: "acme.state-dir",

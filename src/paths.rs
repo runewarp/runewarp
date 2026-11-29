@@ -130,10 +130,17 @@ fn default_relay_identity_key_path_with(
 fn default_relay_acme_state_dir_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
-    Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("acme"))
+    default_acme_state_dir_with(lookup)
 }
 
 fn default_endpoint_acme_state_dir_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    default_acme_state_dir_with(lookup)
+}
+
+/// Both roles share one ACME state directory and keep their own files in it.
+fn default_acme_state_dir_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
     Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("acme"))

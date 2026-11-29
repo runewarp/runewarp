@@ -65,7 +65,8 @@ fn self_signed_ca_certificate_is_rejected_as_relay_certificate() {
     let error = verify(&certificate, RELAY_HOSTNAME).unwrap_err();
 
     assert!(
-        format!("{error:?}").contains("CaUsedAsEndEntity"),
+        matches!(error, Error::InvalidCertificate(CertificateError::Other(_)))
+            && format!("{error:?}").contains("CaUsedAsEndEntity"),
         "unexpected error: {error:?}"
     );
 }

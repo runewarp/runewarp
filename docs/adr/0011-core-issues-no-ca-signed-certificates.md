@@ -12,8 +12,8 @@ Endpoints trust a self-signed Relay certificate by putting it in `ca-file`. rust
 
 ## Consequences
 
-- `service-cert-dir`, `cert-dir`, the CA files, `state/`, and the stored Relay hostname are removed. `runewarp relay cert` refuses to overwrite existing files; rotating means deleting both files and rerunning it, then giving Endpoints the new certificate.
-- Relay startup without ACME needs only a certificate and matching key valid for the Relay hostname, from any issuer. It no longer requires a CA certificate in the bundle.
+- `client.public-cert-dir`, `server.cert-dir`, the CA files, `state/`, and the stored Relay hostname are removed. `runewarp relay cert` refuses to overwrite existing files; rotating means deleting both files and rerunning it, then giving Endpoints the new certificate.
+- Relay startup without ACME needs only a certificate whose SAN covers the Relay hostname and a matching key, from any issuer. It no longer verifies a chain or requires a CA certificate in the bundle.
 - Operators who need private Service certificates use their own CA tooling, such as `mkcert` or `step`. Runewarp never renews operator-supplied files.
 - v0.2 CA-signed Relay and Service certificates keep working as `cert-file` and `key-file`, with the old Relay CA in the Endpoint's `ca-file`, but renewing them becomes the operator's job.
 - The Relay certificate stays separate from the Managed Relay identity: Endpoints check the certificate, Control checks the identity.

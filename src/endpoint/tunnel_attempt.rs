@@ -847,7 +847,7 @@ relays = ["tunnel.example.test"]
 ca-file = "ca.pem"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
             )

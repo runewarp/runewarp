@@ -301,7 +301,7 @@ fn relay_runtime_flag_rescues_an_invalid_selected_config_value() -> Result<(), B
 }
 
 #[test]
-fn backend_runtime_flag_is_rejected_when_selected_config_already_has_serve_blocks()
+fn backend_runtime_flag_is_rejected_when_selected_config_already_has_service_blocks()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let identity_key = tempdir.path().join("endpoint-identity/identity.key");
@@ -311,7 +311,7 @@ fn backend_runtime_flag_is_rejected_when_selected_config_already_has_serve_block
         r#"
 relays = ["tunnel.example.test"]
 
-[[serve]]
+[[service]]
 backend = "backend.internal:443"
 "#,
     )?;
@@ -335,13 +335,13 @@ backend = "backend.internal:443"
     assert_eq!(messages.len(), 1);
     assert_eq!(
         messages[0],
-        "--backend may be used only when the selected config contributes no [[serve]] blocks"
+        "--backend may be used only when the selected config contributes no [[service]] blocks"
     );
     Ok(())
 }
 
 #[test]
-fn malformed_selected_serve_blocks_are_not_masked_by_backend_runtime_flags()
+fn malformed_selected_service_blocks_are_not_masked_by_backend_runtime_flags()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let identity_key = tempdir.path().join("endpoint-identity/identity.key");
@@ -351,7 +351,7 @@ fn malformed_selected_serve_blocks_are_not_masked_by_backend_runtime_flags()
         r#"
 relays = ["tunnel.example.test"]
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 "#,
     )?;
@@ -374,11 +374,11 @@ hostnames = ["app.example.test"]
         .expect("selected config validation messages");
     assert!(
         messages.contains(
-            &"--backend may be used only when the selected config contributes no [[serve]] blocks"
+            &"--backend may be used only when the selected config contributes no [[service]] blocks"
                 .to_owned()
         )
     );
-    assert!(messages.contains(&"serve[].backend is required".to_owned()));
+    assert!(messages.contains(&"service[].backend is required".to_owned()));
     Ok(())
 }
 
@@ -427,7 +427,7 @@ fn cli_ca_file_overrides_toml_ca_file_and_validates_bundle() -> Result<(), Box<d
 relays = ["tunnel.example.test"]
 ca-file = "missing-in-toml.pem"
 
-[[serve]]
+[[service]]
 backend = "backend.internal:443"
 "#,
     )?;

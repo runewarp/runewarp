@@ -1528,7 +1528,7 @@ relays = ["{RELAY_HOSTNAME}"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{backend_addr}"
 "#
         ),
@@ -1552,11 +1552,11 @@ relays = ["{RELAY_HOSTNAME}"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["{APP_HOSTNAME}"]
 backend = "{app_backend_addr}"
 
-[[serve]]
+[[service]]
 hostnames = ["{API_HOSTNAME}"]
 backend = "{api_backend_addr}"
 "#

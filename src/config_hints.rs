@@ -143,13 +143,13 @@ mod tests {
         let wrapped = super::wrap_endpoint_config_resolution_error(
             EndpointConfigResolutionError::Validation {
                 path: Some(PathBuf::from("custom.toml")),
-                messages: vec!["serve[].cert-file file not found: app.crt".to_owned()],
+                messages: vec!["service[].cert-file file not found: app.crt".to_owned()],
             },
         );
 
         assert_eq!(
             wrapped.to_string(),
-            "invalid endpoint config in custom.toml:\n- serve[].cert-file file not found: app.crt"
+            "invalid endpoint config in custom.toml:\n- service[].cert-file file not found: app.crt"
         );
     }
 }

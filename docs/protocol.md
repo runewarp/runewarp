@@ -219,14 +219,14 @@ When a WebTransport Visitor stream arrives:
 2. Validate and consume the mandatory internal PROXY v2 header, then buffer the forwarded ClientHello. Header and ClientHello intake share a **5-second** completion deadline and have separate **16 KB** caps.
 3. Extract the canonical Visitor TCP tuple from the header and the normalized SNI hostname from the ClientHello.
 4. If there is exactly one configured **Service** and it omits `hostnames`, select that **Catch-all Service**.
-5. Otherwise, match the hostname to `serve[].hostnames`.
+5. Otherwise, match the hostname to `service[].hostnames`.
 6. If no Service matches, reject the stream immediately.
 7. If the matched Service has `tls-mode = "passthrough"` (default):
-   a. Open a TCP connection to the selected `serve[].backend` with a **5-second** connect deadline.
+   a. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
 8. If the matched Service has `tls-mode = "terminate"`:
    a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). If `[acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
-   b. Open a TCP connection to the selected `serve[].backend` with a **5-second** connect deadline.
+   b. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
 
 The Endpoint-instance semaphore bounds idle Visitor credits and handler work together across every Tunnel connection. Rejecting an assigned stream drops it and resets its unfinished write direction. Successfully established proxies have no additional lifetime or idle deadline.
@@ -235,7 +235,7 @@ Notes:
 
 - the ClientHello may span multiple reads on both TCP and Tunnel streams
 - the parser must accumulate bytes until the TLS record is complete before attempting to extract SNI
-- `serve[].backend` must point at a TLS-terminating backend when `tls-mode = "passthrough"`; it receives plaintext when `tls-mode = "terminate"`
+- `service[].backend` must point at a TLS-terminating backend when `tls-mode = "passthrough"`; it receives plaintext when `tls-mode = "terminate"`
 - when `[acme]` is configured in `config.toml`, `acme-tls/1` challenge connections for **Public hostnames** arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
 - Endpoint ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
 

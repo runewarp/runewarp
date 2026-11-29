@@ -52,7 +52,7 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     std::fs::write(
         &config_path,
         format!(
-            "relays = [\"localhost:{port}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[serve]]\nbackend = \"{backend_address}\"\n"
+            "relays = [\"localhost:{port}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"{backend_address}\"\n"
         ),
     )?;
     let settings = crate::load_endpoint_config(&config_path)?;

@@ -120,7 +120,7 @@ fn endpoint_identity_key_projects_relative_path() -> Result<(), Box<dyn Error>> 
 relays = ["tunnel.example.test"]
 identity-key = "configured/identity/endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8443"
 "#,

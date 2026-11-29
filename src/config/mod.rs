@@ -753,7 +753,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         .filter(|service| service.hostnames.is_none())
         .count();
     if service_count == 0 {
-        messages.push("at least one [[serve]] entry is required".to_owned());
+        messages.push("at least one [[service]] entry is required".to_owned());
     }
     let validated_services = services
         .into_iter()
@@ -770,11 +770,12 @@ pub(crate) fn validate_prepared_endpoint_config(
         .any(|service| service.has_manual_cert_files);
 
     if acme_present && any_manual_cert_files {
-        messages.push("[acme] and serve[].cert-file/key-file are mutually exclusive".to_owned());
+        messages.push("[acme] and service[].cert-file/key-file are mutually exclusive".to_owned());
     }
     if acme_present && !has_terminating_service {
         messages.push(
-            "[acme] requires at least one [[serve]] entry with tls-mode = \"terminate\"".to_owned(),
+            "[acme] requires at least one [[service]] entry with tls-mode = \"terminate\""
+                .to_owned(),
         );
     }
 
@@ -1064,19 +1065,20 @@ fn validate_prepared_endpoint_service(
     messages: &mut Vec<String>,
 ) -> ValidatedEndpointService {
     let public_hostnames =
-        validate_optional_public_hostnames("serve[].hostnames", raw.hostnames, messages);
+        validate_optional_public_hostnames("service[].hostnames", raw.hostnames, messages);
 
     let backend_address = match raw.backend {
         Some(backend_address) => {
             if !is_valid_backend_address(&backend_address) {
-                messages.push("serve[].backend must be a TCP address or host:port pair".to_owned());
+                messages
+                    .push("service[].backend must be a TCP address or host:port pair".to_owned());
                 None
             } else {
                 Some(backend_address)
             }
         }
         None => {
-            messages.push("serve[].backend is required".to_owned());
+            messages.push("service[].backend is required".to_owned());
             None
         }
     };
@@ -1085,7 +1087,7 @@ fn validate_prepared_endpoint_service(
         PreparedEndpointTlsMode::Passthrough => Some(EndpointTlsMode::Passthrough),
         PreparedEndpointTlsMode::Terminate => Some(EndpointTlsMode::Terminate),
         PreparedEndpointTlsMode::Invalid(_) => {
-            messages.push("serve[].tls-mode must be \"passthrough\" or \"terminate\"".to_owned());
+            messages.push("service[].tls-mode must be \"passthrough\" or \"terminate\"".to_owned());
             None
         }
     };
@@ -1093,13 +1095,13 @@ fn validate_prepared_endpoint_service(
         None => Some(None),
         Some("v2") => Some(Some(ProxyProtocolVersion::V2)),
         Some(_) => {
-            messages.push("serve[].proxy-protocol must be \"v2\"".to_owned());
+            messages.push("service[].proxy-protocol must be \"v2\"".to_owned());
             None
         }
     };
 
     if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
-        messages.push("serve[].tls-mode = \"terminate\" requires explicit hostnames".to_owned());
+        messages.push("service[].tls-mode = \"terminate\" requires explicit hostnames".to_owned());
     }
 
     let has_manual_cert_files = raw.cert_file.is_some() || raw.key_file.is_some();
@@ -1109,7 +1111,7 @@ fn validate_prepared_endpoint_service(
     match (raw.cert_file, raw.key_file) {
         (Some(_), None) | (None, Some(_)) => {
             messages.push(
-                "serve[].cert-file and serve[].key-file must both be set or both omitted"
+                "service[].cert-file and service[].key-file must both be set or both omitted"
                     .to_owned(),
             );
             cert_valid = false;
@@ -1117,13 +1119,13 @@ fn validate_prepared_endpoint_service(
         (Some(cert_file), Some(key_file)) => {
             if parsed_tls_mode != Some(EndpointTlsMode::Terminate) {
                 messages.push(
-                    "serve[].cert-file and serve[].key-file are allowed only when tls-mode = \"terminate\""
+                    "service[].cert-file and service[].key-file are allowed only when tls-mode = \"terminate\""
                         .to_owned(),
                 );
                 cert_valid = false;
             } else if !acme_present {
-                let cert_file = validate_existing_file("serve[].cert-file", cert_file, messages);
-                let key_file = validate_existing_file("serve[].key-file", key_file, messages);
+                let cert_file = validate_existing_file("service[].cert-file", cert_file, messages);
+                let key_file = validate_existing_file("service[].key-file", key_file, messages);
                 match (cert_file, key_file) {
                     (Some(cert_file), Some(key_file)) => {
                         let required_hostnames: Vec<&str> = public_hostnames
@@ -1152,7 +1154,7 @@ fn validate_prepared_endpoint_service(
         (None, None) => {
             if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && !acme_present {
                 messages.push(
-                    "serve[].cert-file and serve[].key-file are required when tls-mode = \"terminate\" without [acme]"
+                    "service[].cert-file and service[].key-file are required when tls-mode = \"terminate\" without [acme]"
                         .to_owned(),
                 );
                 cert_valid = false;
@@ -1439,7 +1441,7 @@ fn validate_endpoint_service_shapes(
 ) {
     if service_count > 1 && omitted_service_hostnames > 0 {
         messages.push(
-            "serve[].hostnames may be omitted only when there is exactly one [[serve]] entry"
+            "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
                 .to_owned(),
         );
     }
@@ -1454,7 +1456,7 @@ fn validate_unique_endpoint_service_hostnames(
         for hostname in &service.public_hostnames {
             if !seen.insert(hostname.clone()) {
                 messages.push(format!(
-                    "serve[].hostnames must be unique after normalization: {hostname}"
+                    "service[].hostnames must be unique after normalization: {hostname}"
                 ));
             }
         }
@@ -1584,7 +1586,7 @@ pub(crate) fn collect_endpoint_unknown_field_messages(document: &toml::Value) ->
             "graceful-shutdown-duration",
             "metrics-listeners",
             "acme",
-            "serve",
+            "service",
         ],
         &mut messages,
     );
@@ -1593,7 +1595,7 @@ pub(crate) fn collect_endpoint_unknown_field_messages(document: &toml::Value) ->
         push_unknown_table_fields(acme, &["email", "state-dir"], &mut messages);
     }
 
-    if let Some(services) = endpoint.get("serve").and_then(toml::Value::as_array) {
+    if let Some(services) = endpoint.get("service").and_then(toml::Value::as_array) {
         for service in services {
             if let Some(service) = service.as_table() {
                 push_unknown_table_fields(
@@ -1682,12 +1684,12 @@ pub(crate) struct RawEndpointConfig {
     pub(crate) metrics_listeners: Option<Vec<String>>,
     pub(crate) acme: Option<RawAcmeConfig>,
     #[serde(default)]
-    pub(crate) serve: Vec<RawServeConfig>,
+    pub(crate) service: Vec<RawServiceConfig>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct RawServeConfig {
+pub(crate) struct RawServiceConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<String>,
     pub(crate) tls_mode: Option<String>,

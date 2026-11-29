@@ -49,7 +49,7 @@ fn endpoint_config_rejects_empty_relays() -> Result<(), Box<dyn std::error::Erro
 relays = []
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#,
     )?;
@@ -79,7 +79,7 @@ fn static_endpoint_config_limits_relays_to_256() -> Result<(), Box<dyn std::erro
 relays = [{addresses}]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#
             ),
@@ -129,7 +129,7 @@ fn endpoint_config_accepts_proxy_v2_and_rejects_v1() {
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 proxy-protocol = "v2"
 "#,
@@ -147,7 +147,7 @@ proxy-protocol = "v2"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 proxy-protocol = "v1"
 "#,
@@ -155,7 +155,7 @@ proxy-protocol = "v1"
     .unwrap();
     let error = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        error.contains("serve[].proxy-protocol must be \"v2\""),
+        error.contains("service[].proxy-protocol must be \"v2\""),
         "{error}"
     );
 }
@@ -171,7 +171,7 @@ fn endpoint_config_accepts_exact_match_services_explicit_port_and_fanout() {
 relays = ["Tunnel.Example.Test.", "backup.example.test:9443"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["App.Example.Test.", "api.example.test"]
 backend = "localhost:8443"
 "#,
@@ -222,7 +222,7 @@ fn endpoint_config_rejects_duplicate_relays_ip_literals_and_invalid_ports() {
 relays = {relays}
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#
             ),
@@ -247,7 +247,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay.crt"
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#,
     )
@@ -289,7 +289,7 @@ public-cert-dir = "certs"
 server-trust = "system"
 identity-dir = "identity"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#,
     )
@@ -325,7 +325,7 @@ fn endpoint_config_validates_terminate_per_service_cert_and_key_files() {
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test", "api.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -362,7 +362,7 @@ fn endpoint_config_rejects_invalid_terminate_cert_combinations() {
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -371,7 +371,7 @@ tls-mode = "terminate"
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        err.contains("serve[].cert-file and serve[].key-file are required when tls-mode = \"terminate\" without [acme]"),
+        err.contains("service[].cert-file and service[].key-file are required when tls-mode = \"terminate\" without [acme]"),
         "{err}"
     );
 
@@ -382,7 +382,7 @@ tls-mode = "terminate"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -400,7 +400,7 @@ cert-file = "only-app.crt"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8443"
 tls-mode = "passthrough"
@@ -426,7 +426,7 @@ identity-key = "endpoint-identity/identity.key"
 email = "admin@example.test"
 state-dir = "acme-state"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -445,7 +445,7 @@ key-file = "only-app.key"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test", "missing-san.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -465,7 +465,7 @@ key-file = "only-app.key"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -489,7 +489,7 @@ key-file = "wrong.key"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8080"
 tls-mode = "terminate"
 cert-file = "only-app.crt"
@@ -519,7 +519,7 @@ identity-key = "endpoint-identity/identity.key"
 email = "admin@example.test"
 state-dir = "acme-state"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -543,7 +543,7 @@ identity-key = "endpoint-identity/identity.key"
 email = "admin@example.test"
 state-dir = "acme-state"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8443"
 "#,
@@ -551,7 +551,9 @@ backend = "localhost:8443"
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        err.contains("[acme] requires at least one [[serve]] entry with tls-mode = \"terminate\""),
+        err.contains(
+            "[acme] requires at least one [[service]] entry with tls-mode = \"terminate\""
+        ),
         "{err}"
     );
 }
@@ -567,7 +569,7 @@ fn managed_endpoint_config_loads_without_relays_and_rejects_relays_with_control(
 control = "control.example.test"
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8443"
 "#,
@@ -588,7 +590,7 @@ control = "control.example.test"
 relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "localhost:8443"
 "#,
@@ -608,7 +610,7 @@ fn capacity_config(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     fs::write(
         &path,
         format!(
-            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[serve]]\nbackend = \"localhost:8443\"\n"
+            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[service]]\nbackend = \"localhost:8443\"\n"
         ),
     )
     .unwrap();
@@ -679,4 +681,23 @@ fn endpoint_visitor_capacity_metrics_listeners_and_shutdown_duration() {
             .to_string()
             .contains("graceful-shutdown-duration is invalid")
     );
+}
+
+#[test]
+fn endpoint_config_rejects_the_serve_block_name() {
+    let tempdir = tempdir().unwrap();
+    write_base_endpoint_identity(tempdir.path());
+    let path = tempdir.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"
+relays = ["tunnel.example.test"]
+
+[[serve]]
+backend = "localhost:8443"
+"#,
+    )
+    .unwrap();
+    let message = load_endpoint_config(&path).unwrap_err().to_string();
+    assert!(message.contains("unknown field `serve`"), "{message}");
 }

@@ -24,7 +24,7 @@ fn endpoint_config_api_uses_config_vocabulary() -> Result<(), Box<dyn Error>> {
 relays = ["Tunnel.Example.Test."]
 identity-key = "endpoint-identity/identity.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 "#,
     )?;

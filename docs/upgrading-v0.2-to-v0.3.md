@@ -17,7 +17,7 @@ This is a hard break. There are no CLI aliases, config compatibility shims, or a
 | `runewarp client identity init` | `runewarp identity init` | Writes `$XDG_DATA_HOME/runewarp/identity.key` (`0600`) |
 | `runewarp client identity show` | `runewarp identity show` | Prints the 64-character hex Endpoint identity fingerprint |
 | `runewarp client identity rotate` | `runewarp identity rotate` | Replaces the Endpoint identity key atomically and prints the new fingerprint |
-| `runewarp client public-cert {init,renew,rotate-ca}` | Removed | Core no longer runs a Service CA; each Terminate-mode `[[serve]]` uses `[acme]` or its own `cert-file` and `key-file` |
+| `runewarp client public-cert {init,renew,rotate-ca}` | Removed | Core no longer runs a Service CA; each Terminate-mode `[[service]]` uses `[acme]` or its own `cert-file` and `key-file` |
 | `runewarp server` | `runewarp relay` | Starts the Relay runtime |
 | `runewarp server cert init` | `runewarp relay cert` | Writes a self-signed Relay certificate (`relay.crt`) and key (`relay.key`) with no expiry |
 | `runewarp server cert {renew,rotate-ca}` | Removed | Core no longer runs a Relay CA; delete both files and rerun `runewarp relay cert` to rotate |
@@ -30,7 +30,7 @@ This is a hard break. There are no CLI aliases, config compatibility shims, or a
 | --- | --- | --- |
 | `server` / `client` `-c`, `--config <PATH>` | `runewarp -c`, `--config <PATH>` | Global across all subcommands; overrides `config.toml` (`serve`, `identity`) or `relay.toml` (`relay`, `relay cert`) |
 | `client --server-address <ADDR>` | `serve --relay <HOSTNAME[:PORT]>` | Repeatable; replaces root `relays` in Static mode |
-| `client --backend-address <ADDR>` | `serve --backend <ADDRESS>` | Supplies a sole Catch-all Service only when `config.toml` has no `[[serve]]` blocks |
+| `client --backend-address <ADDR>` | `serve --backend <ADDRESS>` | Supplies a sole Catch-all Service only when `config.toml` has no `[[service]]` blocks |
 | `client --control-address <ADDR>` | `serve --control <HOSTNAME[:PORT]>` | Replaces root `control` and enables Managed mode |
 | (none) | `serve --ca-file <PATH>` | Overrides root `ca-file`; selects Exclusive CA trust for all Runewarp TLS peers (Relays and Control) |
 | `client --log-format <FMT>` | `serve --log-format <text\|json>` | Replaces root `log-format` |
@@ -46,7 +46,7 @@ This is a hard break. There are no CLI aliases, config compatibility shims, or a
 
 In v0.2, one `config.toml` could hold `[control]`, `[server]`, and `[client]`. In v0.3, Endpoint and Relay have separate flat TOML schemas with strict unknown-field validation:
 
-- **Endpoint (`config.toml`):** read by `runewarp serve` and `runewarp identity`. Only `[acme]` and `[[serve]]` are nested tables.
+- **Endpoint (`config.toml`):** read by `runewarp serve` and `runewarp identity`. Only `[acme]` and `[[service]]` are nested tables.
 - **Relay (`relay.toml`):** read by `runewarp relay` and `runewarp relay cert`. Only `[acme]` and `[[tunnel]]` are nested tables. `runewarp relay` never reads `config.toml`.
 
 All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `visitor-proxy-trusted-networks`) are array-only and reject empty arrays. Singular/plural config pairs are gone.
@@ -61,17 +61,17 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | `client.server-trust`, `control.trust` | Removed | Presence of `ca-file` (or `--ca-file`) selects Exclusive CA trust; omission selects system roots |
 | `client.server-ca-file`, `control.ca-file` | `ca-file` | Root path; applies to every Runewarp TLS peer `serve` dials (Relays and Control); no implicit default path |
 | `client.identity-dir` / `client.identity-key` | `identity-key` | Root path to one unencrypted PKCS#8 ECDSA P-256 PEM file; defaults to `$XDG_DATA_HOME/runewarp/identity.key` |
-| `client.public-cert-dir` | Removed | Replaced by per-Service `serve[].cert-file` and `serve[].key-file` |
+| `client.public-cert-dir` | Removed | Replaced by per-Service `service[].cert-file` and `service[].key-file` |
 | `client.max-visitor-streams` | `max-visitor-streams` | Root integer (`256..=1048576`, default `16384`) |
 | `client.graceful-shutdown-duration` | `graceful-shutdown-duration` | Root duration string (default `"60s"`) |
 | `client.metrics-bind-address` | `metrics-listeners` | Root array of 1..=8 literal `ip:port` addresses |
 | `[client.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/acme/` |
-| `[[client.services]]` | `[[serve]]` | Each block defines one Service |
-| `client.services[].public-hostnames` | `serve[].hostnames` | Array of DNS hostnames; omit only on a sole Catch-all Service |
-| `client.services[].backend-address` | `serve[].backend` | TCP `ip:port` or `host:port` |
-| `client.services[].tls-mode` | `serve[].tls-mode` | `"passthrough"` (default) or `"terminate"` |
-| (from `public-cert-dir`) | `serve[].cert-file`, `serve[].key-file` | Required on every Terminate-mode `[[serve]]` when `[acme]` is absent; mutually exclusive with `[acme]` |
-| `client.services[].proxy-protocol` | `serve[].proxy-protocol` | Optional `"v2"` |
+| `[[client.services]]` | `[[service]]` | Each block defines one Service |
+| `client.services[].public-hostnames` | `service[].hostnames` | Array of DNS hostnames; omit only on a sole Catch-all Service |
+| `client.services[].backend-address` | `service[].backend` | TCP `ip:port` or `host:port` |
+| `client.services[].tls-mode` | `service[].tls-mode` | `"passthrough"` (default) or `"terminate"` |
+| (from `public-cert-dir`) | `service[].cert-file`, `service[].key-file` | Required on every Terminate-mode `[[service]]` when `[acme]` is absent; mutually exclusive with `[acme]` |
+| `client.services[].proxy-protocol` | `service[].proxy-protocol` | Optional `"v2"` |
 
 #### Relay (`relay.toml`) key mapping
 
@@ -108,7 +108,7 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | Relay identity key (Managed) | `$XDG_DATA_HOME/runewarp/server/identity/server.key` | `$XDG_DATA_HOME/runewarp/relay-identity.key` |
 | Relay ACME state | `$XDG_STATE_HOME/runewarp/server/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/client/identity/client.key` | `$XDG_DATA_HOME/runewarp/identity.key` |
-| Manual Service certificates | `$XDG_DATA_HOME/runewarp/client/public-cert/{host}/public.{crt,key}` | Removed (set `serve[].cert-file` and `serve[].key-file` per Service) |
+| Manual Service certificates | `$XDG_DATA_HOME/runewarp/client/public-cert/{host}/public.{crt,key}` | Removed (set `service[].cert-file` and `service[].key-file` per Service) |
 | Endpoint ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
 | Implicit CA bundles | `client/server-ca.crt`, `control/ca.crt` | Removed (set `ca-file` or `--ca-file` explicitly) |
 
@@ -131,10 +131,10 @@ Because `ca-file` treats every certificate in the bundle as a trust anchor, an E
 
 ### 2. v0.2 manual Service certificates (Terminate mode)
 
-Each Terminate-mode `[[serve]]` block no longer reads `client.public-cert-dir`. Choose one of:
+Each Terminate-mode `[[service]]` block no longer reads `client.public-cert-dir`. Choose one of:
 
-- **Reuse existing files:** copy each `$XDG_DATA_HOME/runewarp/client/public-cert/<hostname>/public.{crt,key}` pair (or point directly at it) using `cert-file` and `key-file` inside that `[[serve]]` block. Visitors that already trust your old `public-ca.crt` keep working until those leaves expire. Runewarp no longer renews them.
-- **Switch to Endpoint ACME:** remove `cert-file` and `key-file` from all `[[serve]]` blocks and add `[acme]` with `email = "..."` at the root of `config.toml`.
+- **Reuse existing files:** copy each `$XDG_DATA_HOME/runewarp/client/public-cert/<hostname>/public.{crt,key}` pair (or point directly at it) using `cert-file` and `key-file` inside that `[[service]]` block. Visitors that already trust your old `public-ca.crt` keep working until those leaves expire. Runewarp no longer renews them.
+- **Switch to Endpoint ACME:** remove `cert-file` and `key-file` from all `[[service]]` blocks and add `[acme]` with `email = "..."` at the root of `config.toml`.
 
 ### 3. Issuing new private Service certificates
 
@@ -280,7 +280,7 @@ relays = ["tunnel.example.com"]
 # Point to your existing server-ca.crt (Option A) or the new relay.crt (Option B).
 ca-file = "/etc/runewarp/server-ca.crt"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.com"]
 backend = "127.0.0.1:8443"
 ```
@@ -305,7 +305,7 @@ tls-mode = "terminate"
 ```toml
 relays = ["tunnel.example.com"]
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.com"]
 backend = "127.0.0.1:8080"
 tls-mode = "terminate"

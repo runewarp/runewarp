@@ -142,7 +142,7 @@ authorized-identities = ["{}"]
 relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
                 backend.0
@@ -671,7 +671,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -759,7 +759,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -850,7 +850,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -936,11 +936,11 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "{}"
 
-[[serve]]
+[[service]]
 hostnames = ["api.example.test"]
 backend = "{}"
 "#,
@@ -1031,7 +1031,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "{}"
 "#,
@@ -1132,7 +1132,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             app_backend.0
@@ -1147,7 +1147,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             api_backend.0
@@ -1260,7 +1260,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             app_backend_one.0
@@ -1275,7 +1275,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             app_backend_two.0
@@ -1290,7 +1290,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             api_backend.0
@@ -1434,7 +1434,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-one/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             app_backend_one.0
@@ -1449,7 +1449,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-two/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "{}"
 "#,
             app_backend_two.0
@@ -1560,7 +1560,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),

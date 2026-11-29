@@ -97,7 +97,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:443"
 "#,
     )
@@ -169,7 +169,7 @@ relays = ["localhost:{}"]
 ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "localhost:443"
 "#,
             tunnel_addr.port()
@@ -340,7 +340,7 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
     assert!(
         error
             .to_string()
-            .contains("serve[].hostnames may be omitted only when there is exactly one service")
+            .contains("service[].hostnames may be omitted only when there is exactly one service")
     );
 }
 
@@ -403,7 +403,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     assert!(
         error
             .to_string()
-            .contains("serve[].hostnames must be unique after normalization: app.example.test")
+            .contains("service[].hostnames must be unique after normalization: app.example.test")
     );
 }
 
@@ -1160,7 +1160,7 @@ relays = ["relay.example.test"]
 ca-file = "relay.crt"
 identity-key = "identity.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
     )
@@ -1180,7 +1180,7 @@ relays = ["other.example.test"]
 ca-file = "relay.crt"
 identity-key = "identity.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
     )
@@ -1237,7 +1237,7 @@ relays = ["relay.example.test"]
 ca-file = "ca-end-entity.crt"
 identity-key = "identity.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
     )

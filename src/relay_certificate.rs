@@ -227,19 +227,22 @@ impl CertificateOwner {
     pub fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
         private_state_directory(directory)?;
         let path = directory.join("owner.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match fs::symlink_metadata(&path) {
-            Ok(_) => private_regular_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let exists = match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                private_regular_file(&path)?;
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
-        }
-        let file = options.open(&path)?;
+        };
+        let file = match open_owner_lock(&path, exists) {
+            // Another process created the lock first: check what it made, then share it.
+            Err(error) if !exists && error.kind() == io::ErrorKind::AlreadyExists => {
+                private_regular_file(&path)?;
+                open_owner_lock(&path, true)?
+            }
+            result => result?,
+        };
         private_regular_file(&path)?;
         match file.try_lock() {
             Ok(()) => {}
@@ -263,6 +266,24 @@ impl CertificateOwner {
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+}
+
+/// Open the lock without ever creating a file through a symlink. A lock the lstat found
+/// missing is created with `create_new`, which fails on any existing name, including a
+/// dangling link planted after the lstat. An existing lock is opened without `create`, and
+/// the caller checks it again after opening.
+fn open_owner_lock(path: &Path, exists: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if !exists {
+        options.create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+    }
+    options.open(path)
 }
 
 /// A directory builder whose new directories are private to their owner on Unix.
@@ -411,5 +432,35 @@ mod tests {
 
         let error = CertificateOwner::try_acquire(&state).unwrap_err();
         assert_eq!(error.to_string(), "certificate state is not a regular file");
+    }
+
+    /// The lstat and the open can race: a dangling link planted after the lstat found
+    /// nothing must never create a file at the link's target.
+    #[test]
+    fn a_dangling_owner_lock_link_planted_after_the_check_creates_nothing() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        let target = tempdir.path().join("planted");
+        let lock = state.join("owner.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+
+        let error = super::open_owner_lock(&lock, false).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!target.exists(), "the link target must not be created");
+    }
+
+    #[test]
+    fn a_dangling_owner_lock_link_is_refused_without_creating_its_target() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = tempdir.path().join("planted");
+        std::os::unix::fs::symlink(&target, state.join("owner.lock")).unwrap();
+
+        assert!(CertificateOwner::try_acquire(&state).is_err());
+        assert!(!target.exists(), "the link target must not be created");
     }
 }

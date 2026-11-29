@@ -626,10 +626,9 @@ fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 /// A legacy `DirCache` file, or `None` when it is absent. A symlink is refused.
 fn read_legacy(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => read_private(path, MAX_STATE_BYTES).map(Some),
+    match read_private(path, MAX_STATE_BYTES) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        result => result.map(Some),
     }
 }
 
@@ -705,6 +704,16 @@ mod tests {
         (Issuer::new(ca, ca_key), roots)
     }
 
+    fn test_policy(roots: rustls::RootCertStore) -> CertificateValidation {
+        CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn relay_store_and_endpoint_cache_share_one_state_directory() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -732,13 +741,7 @@ mod tests {
             .await
             .unwrap();
 
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
         let relay = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
         relay.import_legacy().await.unwrap();
 
@@ -861,13 +864,7 @@ mod tests {
             .unwrap();
 
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
         let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
         relay
             .store_account(&contacts, DIRECTORY_URL, &account)
@@ -914,13 +911,7 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, state.join("committed")).unwrap();
         let (_, roots) = test_issuer();
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
 
         let Err(error) = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL) else {
             panic!("a symlinked committed directory must be refused");
@@ -939,13 +930,7 @@ mod tests {
     async fn a_passive_read_refuses_a_symlinked_committed_directory() {
         let tempdir = tempfile::tempdir().unwrap();
         let (issuer, roots) = test_issuer();
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
         let elsewhere = tempdir.path().join("elsewhere");
         let owner = CertificateOwner::try_acquire(&elsewhere).unwrap().unwrap();
         let store = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
@@ -982,13 +967,7 @@ mod tests {
         let state = tempdir.path().join("acme");
         std::fs::create_dir(&state).unwrap();
         let (_, roots) = test_issuer();
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
 
         let snapshot = CertificateStore::read_snapshot(&state, &policy, policy.now()).unwrap();
 
@@ -1015,13 +994,7 @@ mod tests {
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
         std::os::unix::fs::symlink(elsewhere.join(name), shared.join(name)).unwrap();
         let (_, roots) = test_issuer();
-        let policy = CertificateValidation::new(
-            RELAY_HOSTNAME.try_into().unwrap(),
-            Arc::new(roots),
-            Duration::from_secs(3600),
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let policy = test_policy(roots);
         let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
 
         let error = relay.import_legacy().await.unwrap_err();
@@ -1030,6 +1003,26 @@ mod tests {
         assert_eq!(
             relay.load_account(&contacts, DIRECTORY_URL).await.unwrap(),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_passive_read_refuses_a_symlinked_generations_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        std::fs::create_dir_all(state.join("committed")).unwrap();
+        let elsewhere = tempdir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("committed/generations")).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = test_policy(roots);
+
+        let error = CertificateStore::read_snapshot(&state, &policy, policy.now()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
         );
     }
 }

@@ -1,0 +1,28 @@
+{
+  "revision": "rly-42",
+  "input": {
+    "tunnels": [
+      {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "hostnames": [
+          "app.example.com",
+          "api.example.com"
+        ],
+        "authorized_identities": [
+          "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ]
+      },
+      {
+        "id": "tun-admin",
+        "hostnames": [
+          "admin.example.com"
+        ],
+        "authorized_identities": [
+          "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        ]
+      }
+    ],
+    "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"
+  }
+}

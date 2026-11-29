@@ -1,0 +1,13 @@
+{
+  "revision": "ep-7",
+  "relays": {
+    "relay-a.example.com:443": [
+      "01928f3e-7b6a-7c3d-8e4f-0123456789ab"
+    ],
+    "relay-b.example.com:8443": [
+      "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
+      "01928f3e-9c1d-7fed-9cba-9876543210fe"
+    ],
+    "relay-c.example.com:443": []
+  }
+}

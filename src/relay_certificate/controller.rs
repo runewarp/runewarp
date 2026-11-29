@@ -364,18 +364,29 @@ impl RelayCertificateController {
 
     async fn drive(&self) -> io::Result<()> {
         let mut owner = None;
+        // Retries run every `retry_interval`, so a cause is logged once per recovery episode
+        // and again only when it changes.
+        let mut logged: Option<String> = None;
         loop {
             if !self.inner.requested.load(Ordering::SeqCst) {
                 self.inner.notify.notified().await;
                 continue;
             }
-            let _result = self.activate(&mut owner).await;
+            let cause = self
+                .activate(&mut owner)
+                .await
+                .err()
+                .map(|error| crate::runtime_log::error_chain(&error));
             {
                 let mut state = self
                     .inner
                     .state
                     .lock()
                     .expect("certificate controller mutex poisoned");
+                // A cleared recovery start means a certificate was stored since the last failure.
+                if state.recovery_started.is_none() {
+                    logged = None;
+                }
                 state.challenge = None;
                 state.driving = false;
                 state.store = None;
@@ -387,6 +398,17 @@ impl RelayCertificateController {
                     .recovery_started
                     .get_or_insert_with(tokio::time::Instant::now);
             }
+            if let Some(cause) = cause
+                && logged.as_ref() != Some(&cause)
+            {
+                crate::runtime_log::acme(
+                    crate::runtime_log::AcmeRole::Relay {
+                        relay_hostname: self.inner.options.validation.hostname.as_str(),
+                    },
+                    crate::runtime_log::AcmeEvent::RecoverableFailure { error: &cause },
+                );
+                logged = Some(cause);
+            }
             tokio::time::sleep(self.inner.options.retry_interval).await;
         }
     }
@@ -396,7 +418,8 @@ impl RelayCertificateController {
             let directory = self.inner.directory.clone();
             *owner = tokio::task::spawn_blocking(move || CertificateOwner::try_acquire(&directory))
                 .await
-                .map_err(io::Error::other)??;
+                .map_err(io::Error::other)?
+                .map_err(|error| stage_error("certificate ownership unavailable", &error))?;
             if owner.is_none() {
                 self.failure("certificate owner is still running");
                 return Err(io::Error::other("certificate owner is still running"));
@@ -422,10 +445,7 @@ impl RelayCertificateController {
         })
         .await
         .map_err(io::Error::other)?
-        .map_err(|_| {
-            self.failure("certificate storage unavailable");
-            io::Error::other("certificate storage unavailable")
-        })?;
+        .map_err(|error| self.fail("certificate storage unavailable", &error))?;
         // Sequential migration only. The lock is already held; passive runtimes never
         // inspect legacy files. Old binaries must be stopped before this owner starts.
         store.import_legacy().await?;
@@ -450,10 +470,7 @@ impl RelayCertificateController {
             .route_observer
             .observe(request.clone())
             .await
-            .map_err(|_| {
-                self.failure("challenge route not consumed");
-                io::Error::other("challenge route not consumed")
-            })?;
+            .map_err(|error| self.fail("challenge route not consumed", &error))?;
         super::route::validate_version(&observation.version)?;
         if observation.fingerprint != request.fingerprint
             || self.inner.route_lost.load(Ordering::SeqCst)
@@ -526,9 +543,14 @@ impl RelayCertificateController {
                     return result;
                 }
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => {
+                Some(Err(error)) => {
+                    return Err(self.fail("ACME acquisition or persistence failed", &error));
+                }
+                None => {
                     self.failure("ACME acquisition or persistence failed");
-                    return Err(io::Error::other("ACME acquisition or persistence failed"));
+                    return Err(io::Error::other(
+                        "ACME acquisition or persistence failed: certificate manager stopped",
+                    ));
                 }
             }
         }
@@ -566,7 +588,8 @@ impl RelayCertificateController {
                         state.failed_renewal_fingerprint = None;
                     },
                     Some(Ok(_)) => {},
-                    Some(Err(_)) | None => { self.failure("ACME renewal or persistence failed"); return Err(io::Error::other("ACME renewal or persistence failed")); }
+                    Some(Err(error)) => return Err(self.fail("ACME renewal or persistence failed", &error)),
+                    None => { self.failure("ACME renewal or persistence failed"); return Err(io::Error::other("ACME renewal or persistence failed: certificate manager stopped")); }
                 },
             }
         }
@@ -579,6 +602,12 @@ impl RelayCertificateController {
             .lock()
             .expect("certificate controller mutex poisoned")
             .failure = Some(reason);
+    }
+    /// Records `reason` as the sanitized status failure and returns an error that also
+    /// carries the cause, for the activation log line.
+    fn fail(&self, reason: &'static str, cause: &(dyn std::error::Error + 'static)) -> io::Error {
+        self.failure(reason);
+        stage_error(reason, cause)
     }
     fn maintenance(&self, reason: &'static str) -> io::Result<()> {
         let mut state = self
@@ -614,6 +643,14 @@ impl Drop for Running {
         state.challenge = None;
         state.driving = false;
     }
+}
+
+/// An activation error naming its stage, with the cause and its source chain.
+fn stage_error(stage: &str, cause: &(dyn std::error::Error + 'static)) -> io::Error {
+    io::Error::other(format!(
+        "{stage}: {}",
+        crate::runtime_log::error_chain(cause)
+    ))
 }
 
 fn usable(state: &State, policy: &CertificateValidation) -> bool {

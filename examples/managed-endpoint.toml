@@ -1,0 +1,17 @@
+# Runewarp Endpoint (Managed mode)
+# Copy to ~/.config/runewarp/config.toml or pass with: runewarp serve -c managed-endpoint.toml
+# Provision the Endpoint identity key registered with Control at ~/.local/share/runewarp/endpoint/identity.key
+# (or set `identity-key`).
+
+control = "control.example.com"
+
+# Optional settings:
+# ca-file = "/etc/runewarp/control-ca.crt"
+# identity-key = "/etc/runewarp/endpoint-identity.key"
+# log-level = "info"
+# log-format = "text"
+# metrics-listeners = ["127.0.0.1:9101"]
+# graceful-shutdown-duration = "60s"
+
+[[serve]]
+backend = "127.0.0.1:443"

@@ -1,6 +1,0 @@
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-
-[[client.services]]
-backend-address = "caddy:443"

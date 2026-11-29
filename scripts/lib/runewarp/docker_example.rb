@@ -19,17 +19,17 @@ module Runewarp
 
       Core.section("Preparing Docker example state")
       prepare_directories(paths)
-      assert_complete_or_empty("server certificate material", paths[:server_runtime_dir], SERVER_RUNTIME_FILES)
-      assert_complete_or_empty("client identity material", paths[:client_runtime_dir], CLIENT_RUNTIME_FILES)
+      assert_complete_or_empty("relay certificate material", paths[:relay_runtime_dir], RELAY_RUNTIME_FILES)
+      assert_complete_or_empty("endpoint identity material", paths[:endpoint_runtime_dir], ENDPOINT_RUNTIME_FILES)
       build_image(repo_root, IMAGE_TAG) if image_ref.nil?
-      prepare_server_certificate_material(example_dir, paths, effective_image_ref)
-      prepare_client_identity_material(example_dir, paths, effective_image_ref)
+      prepare_relay_certificate_material(example_dir, paths, effective_image_ref)
+      prepare_endpoint_identity_material(example_dir, paths, effective_image_ref)
       render_runtime_configuration(paths, example_dir)
       write_compose_env(example_dir, effective_image_ref)
 
       Core.success("Docker example is ready")
       Core.note("Generated state: #{generated_dir}")
-      Core.note("Runtime material: generated/server/data and generated/client/data")
+      Core.note("Runtime material: generated/relay/data and generated/endpoint/data")
     end
 
     def smoke(example_dir:, repo_root:, image_ref: nil)
@@ -68,27 +68,26 @@ module Runewarp
 
     IMAGE_TAG = "runewarp/runewarp:local"
     CONTAINER_XDG_DATA_HOME = "/tmp/runewarp-data"
-    SERVER_RUNTIME_FILES = [
-      "server.crt",
-      "server.key",
-      "server-ca.crt"
+    RELAY_RUNTIME_FILES = [
+      "relay.crt",
+      "relay.key"
     ].freeze
-    CLIENT_IDENTITY_KEY_FILE = "identity.key"
-    CLIENT_RUNTIME_FILES = [CLIENT_IDENTITY_KEY_FILE].freeze
+    ENDPOINT_IDENTITY_KEY_FILE = "identity.key"
+    ENDPOINT_RUNTIME_FILES = [ENDPOINT_IDENTITY_KEY_FILE].freeze
 
     def layout(example_dir)
       generated_dir = File.join(example_dir, "generated")
-      server_service_dir = File.join(generated_dir, "server")
-      client_service_dir = File.join(generated_dir, "client")
+      relay_service_dir = File.join(generated_dir, "relay")
+      endpoint_service_dir = File.join(generated_dir, "endpoint")
       caddy_service_dir = File.join(generated_dir, "caddy")
 
       {
         generated_dir: generated_dir,
-        server_runtime_dir: File.join(server_service_dir, "data", "runewarp", "server", "cert"),
-        server_config_path: File.join(server_service_dir, "config", "runewarp", "config.toml"),
-        client_runtime_dir: File.join(client_service_dir, "data", "runewarp", "client"),
-        client_trust_path: File.join(client_service_dir, "data", "runewarp", "client", "server-ca.crt"),
-        client_config_path: File.join(client_service_dir, "config", "runewarp", "config.toml"),
+        relay_runtime_dir: File.join(relay_service_dir, "data", "runewarp", "relay"),
+        relay_config_path: File.join(relay_service_dir, "config", "runewarp", "relay.toml"),
+        endpoint_runtime_dir: File.join(endpoint_service_dir, "data", "runewarp", "endpoint"),
+        endpoint_trust_path: File.join(endpoint_service_dir, "data", "runewarp", "endpoint", "relay.crt"),
+        endpoint_config_path: File.join(endpoint_service_dir, "config", "runewarp", "config.toml"),
         caddy_data_dir: File.join(caddy_service_dir, "data"),
         caddy_config_dir: File.join(caddy_service_dir, "config")
       }
@@ -101,11 +100,11 @@ module Runewarp
 
     def prepare_directories(paths)
       [
-        paths[:server_runtime_dir],
-        File.dirname(paths[:server_config_path]),
-        paths[:client_runtime_dir],
-        File.dirname(paths[:client_config_path]),
-        File.dirname(paths[:client_trust_path]),
+        paths[:relay_runtime_dir],
+        File.dirname(paths[:relay_config_path]),
+        paths[:endpoint_runtime_dir],
+        File.dirname(paths[:endpoint_config_path]),
+        File.dirname(paths[:endpoint_trust_path]),
         paths[:caddy_data_dir],
         paths[:caddy_config_dir]
       ].each { |path| FileUtils.mkdir_p(path) }
@@ -152,54 +151,54 @@ module Runewarp
       end
     end
 
-    def prepare_server_certificate_material(example_dir, paths, image_tag)
-      Core.section("Preparing server certificate material")
-      if SERVER_RUNTIME_FILES.all? { |relative_path| File.file?(File.join(paths[:server_runtime_dir], relative_path)) }
-        Core.note("Reusing existing server certificate material")
+    def prepare_relay_certificate_material(example_dir, paths, image_tag)
+      Core.section("Preparing relay certificate material")
+      if RELAY_RUNTIME_FILES.all? { |relative_path| File.file?(File.join(paths[:relay_runtime_dir], relative_path)) }
+        Core.note("Reusing existing relay certificate material")
         return
       end
 
-      Core.note("Generating certificate material for tunnel.example.test")
-      run_runewarp_in_temp_container(image_tag, "server", "cert", "init", "--hostname", "tunnel.example.test") do |container_id|
+      Core.note("Generating self-signed certificate for tunnel.example.test")
+      run_runewarp_in_temp_container(image_tag, "relay", "cert", "--hostname", "tunnel.example.test") do |container_id|
         install_container_files(
           container_id,
-          "#{CONTAINER_XDG_DATA_HOME}/runewarp/server/cert",
-          paths[:server_runtime_dir],
-          SERVER_RUNTIME_FILES
+          "#{CONTAINER_XDG_DATA_HOME}/runewarp/relay",
+          paths[:relay_runtime_dir],
+          RELAY_RUNTIME_FILES
         )
       end
     end
 
-    def prepare_client_identity_material(example_dir, paths, image_tag)
-      Core.section("Preparing client identity material")
-      if CLIENT_RUNTIME_FILES.all? { |relative_path| File.file?(File.join(paths[:client_runtime_dir], relative_path)) }
-        Core.note("Reusing existing client identity material")
+    def prepare_endpoint_identity_material(example_dir, paths, image_tag)
+      Core.section("Preparing endpoint identity material")
+      if ENDPOINT_RUNTIME_FILES.all? { |relative_path| File.file?(File.join(paths[:endpoint_runtime_dir], relative_path)) }
+        Core.note("Reusing existing endpoint identity material")
         return
       end
 
-      Core.note("Generating client identity material")
-      run_runewarp_in_temp_container(image_tag, "client", "identity", "init") do |container_id|
+      Core.note("Generating endpoint identity material")
+      run_runewarp_in_temp_container(image_tag, "identity", "init") do |container_id|
         install_container_files(
           container_id,
-          "#{CONTAINER_XDG_DATA_HOME}/runewarp/client",
-          paths[:client_runtime_dir],
-          CLIENT_RUNTIME_FILES
+          "#{CONTAINER_XDG_DATA_HOME}/runewarp/endpoint",
+          paths[:endpoint_runtime_dir],
+          ENDPOINT_RUNTIME_FILES
         )
       end
     end
 
     def render_runtime_configuration(paths, example_dir)
       Core.section("Rendering Docker example configuration")
-      Core.install_readonly_copy(File.join(paths[:server_runtime_dir], "server-ca.crt"), paths[:client_trust_path])
+      Core.install_readonly_copy(File.join(paths[:relay_runtime_dir], "relay.crt"), paths[:endpoint_trust_path])
 
-      client_identity = client_identity_fingerprint(File.join(paths[:client_runtime_dir], CLIENT_IDENTITY_KEY_FILE))
-      server_template = File.read(File.join(example_dir, "server", "config.toml.template"), encoding: "utf-8")
-      File.write(paths[:server_config_path], server_template.gsub("__CLIENT_IDENTITY__", client_identity), encoding: "utf-8")
-      FileUtils.cp(File.join(example_dir, "client", "config.toml.template"), paths[:client_config_path])
+      endpoint_identity = endpoint_identity_fingerprint(File.join(paths[:endpoint_runtime_dir], ENDPOINT_IDENTITY_KEY_FILE))
+      relay_template = File.read(File.join(example_dir, "relay", "relay.toml.template"), encoding: "utf-8")
+      File.write(paths[:relay_config_path], relay_template.gsub("__ENDPOINT_IDENTITY__", endpoint_identity), encoding: "utf-8")
+      FileUtils.cp(File.join(example_dir, "endpoint", "config.toml.template"), paths[:endpoint_config_path])
     end
 
-    # SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp client identity show` prints.
-    def client_identity_fingerprint(key_path)
+    # SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp identity show` prints.
+    def endpoint_identity_fingerprint(key_path)
       Digest::SHA256.hexdigest(OpenSSL::PKey.read(File.read(key_path)).public_to_der)
     end
 
@@ -276,7 +275,7 @@ module Runewarp
       end
 
       Core.warn("Timed out waiting for #{hostname}; dumping docker compose logs")
-      system("docker", "compose", "-f", compose_file, "logs", "--no-color", "caddy", "server", "client", exception: false)
+      system("docker", "compose", "-f", compose_file, "logs", "--no-color", "caddy", "relay", "endpoint", exception: false)
       Core.die("timed out waiting for #{hostname} to respond over TLS")
     end
   end

@@ -1,0 +1,27 @@
+# Runewarp Endpoint (Static mode)
+# Copy to ~/.config/runewarp/config.toml or pass with: runewarp serve -c static-endpoint.toml
+# Initialize the Endpoint identity key once with: runewarp identity init
+
+relays = ["relay.example.com"]
+# Trust a self-signed Relay certificate from `runewarp relay cert` (or a private Relay CA).
+# Omit `ca-file` to use system roots (for example, when the Relay uses `[acme]`).
+ca-file = "relay.crt"
+
+# Optional settings:
+# log-level = "info"
+# log-format = "text"
+# identity-key = "/etc/runewarp/endpoint-identity.key"
+# metrics-listeners = ["127.0.0.1:9101"]
+# graceful-shutdown-duration = "60s"
+# max-visitor-streams = 16384
+
+[[serve]]
+hostnames = ["app.example.com", "api.example.com"]
+backend = "localhost:8443"
+
+[[serve]]
+hostnames = ["admin.example.com"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+cert-file = "admin.example.com.crt"
+key-file = "admin.example.com.key"

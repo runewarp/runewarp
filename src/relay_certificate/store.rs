@@ -884,4 +884,33 @@ mod tests {
         // Two Endpoint cache files, the owner lock, the manifest, and generation blobs.
         assert!(files >= 5, "{files}");
     }
+
+    /// A symlink inside the state directory could redirect writes, so the store refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_committed_directory_is_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        let owner = CertificateOwner::try_acquire(&state).unwrap().unwrap();
+        let elsewhere = tempdir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("committed")).unwrap();
+        let (_, roots) = test_issuer();
+        let policy = CertificateValidation::new(
+            RELAY_HOSTNAME.try_into().unwrap(),
+            Arc::new(roots),
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        let Err(error) = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL) else {
+            panic!("a symlinked committed directory must be refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "certificate directory is not a directory"
+        );
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
 }

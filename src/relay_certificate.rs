@@ -225,7 +225,7 @@ pub struct CertificateOwner {
 impl CertificateOwner {
     /// Attempt ownership without waiting or disturbing the current owner.
     pub fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
-        private_directory(directory)?;
+        private_state_directory(directory)?;
         let path = directory.join("owner.lock");
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -279,7 +279,22 @@ pub(crate) fn owner_only_dir_builder() -> fs::DirBuilder {
     builder
 }
 
+/// Prepare the configured ACME state directory. The path itself may be a symlink to a
+/// directory, so operators can point it at another volume. Entries inside it never may.
+pub(crate) fn private_state_directory(path: &Path) -> io::Result<()> {
+    prepare_directory(path, |path| fs::metadata(path))
+}
+
+/// Prepare a directory inside the ACME state directory. A symlink is refused, because it
+/// could redirect writes.
 pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
+    prepare_directory(path, |path| fs::symlink_metadata(path))
+}
+
+fn prepare_directory(
+    path: &Path,
+    metadata: fn(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<()> {
     if !path.try_exists()? {
         let parent = path
             .parent()
@@ -294,11 +309,10 @@ pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
+    if !metadata(path)?.is_dir() {
         return Err(io::Error::other("certificate directory is not a directory"));
     }
-    check_permissions(&metadata)
+    require_unix_permissions()
 }
 
 fn private_regular_file(path: &Path) -> io::Result<()> {
@@ -306,14 +320,14 @@ fn private_regular_file(path: &Path) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(io::Error::other("certificate state is not a regular file"));
     }
-    check_permissions(&metadata)
+    require_unix_permissions()
 }
 
 /// Private storage needs Unix permissions. A loose mode is not an error here: ownership
-/// acquisition warns about it once, through [`crate::private_permissions`]. Symlinks are
-/// refused before this check, because callers read `symlink_metadata` and accept only a
-/// real directory or regular file, so a link can never redirect a write.
-fn check_permissions(_metadata: &fs::Metadata) -> io::Result<()> {
+/// acquisition warns about it once, through [`crate::private_permissions`]. Symlinks inside
+/// the state directory are refused before this check, because callers read
+/// `symlink_metadata` and accept only a real directory or regular file.
+fn require_unix_permissions() -> io::Result<()> {
     if cfg!(unix) {
         Ok(())
     } else {
@@ -373,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_symlinked_state_directory_is_refused() {
+    fn a_symlinked_state_directory_is_followed() {
         let tempdir = tempfile::tempdir().unwrap();
         let target = tempdir.path().join("target");
         fs::create_dir(&target).unwrap();
@@ -381,8 +395,8 @@ mod tests {
         let link = tempdir.path().join("acme");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        assert!(CertificateOwner::try_acquire(&link).is_err());
-        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert!(CertificateOwner::try_acquire(&link).unwrap().is_some());
+        assert!(target.join("owner.lock").is_file());
     }
 
     #[test]
@@ -395,6 +409,7 @@ mod tests {
         fs::write(&elsewhere, b"").unwrap();
         std::os::unix::fs::symlink(&elsewhere, state.join("owner.lock")).unwrap();
 
-        assert!(CertificateOwner::try_acquire(&state).is_err());
+        let error = CertificateOwner::try_acquire(&state).unwrap_err();
+        assert_eq!(error.to_string(), "certificate state is not a regular file");
     }
 }

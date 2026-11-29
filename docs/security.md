@@ -168,7 +168,7 @@ Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state
 
 Warning instead of refusing is deliberate. Common deployments make these paths loose on purpose: Kubernetes Secret mounts default to `0644`, and `fsGroup` volumes are group-writable with the setgid bit. An operator-supplied key that others can read is the worst exposure in the table, and Runewarp has only ever warned about it, so refusing over a less sensitive ACME directory would be inconsistent.
 
-A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. The Relay still refuses a symlinked state directory, `owner.lock` or `committed/` entry, and any of those that isn't a real directory or regular file, because a link could redirect its writes. Both roles still refuse a state directory they can't create.
+A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. The configured `acme.state-dir` may itself be a symlink to a directory, for example to point it at another volume. Inside it, the Relay still refuses a symlinked `owner.lock` or `committed/` entry, and any of those that isn't a real directory or regular file, because a link could redirect its writes. Both roles still refuse a state directory they can't create.
 
 Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
 
@@ -200,7 +200,7 @@ Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configura
 
 `[acme]` in `relay.toml` provisions the certificate for `hostname` only. When a Visitor connects to the Relay hostname with ALPN `acme-tls/1`, the Relay handles the challenge itself. All other application traffic addressed to the Relay hostname is dropped.
 
-- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; a loose state directory or cache file logs a warning, and a symlink is refused (see [Private file permissions](#private-file-permissions))
+- when omitted, `acme.state-dir` defaults to `$XDG_STATE_HOME/runewarp/acme/`, shared with the Endpoint, and is created with mode `0700` at startup; a loose state directory or cache file logs a warning; the directory may be a symlink, but a symlink inside it is refused (see [Private file permissions](#private-file-permissions))
 - Runewarp warns for each `visitor-listeners` address not on TCP 443, but that warning stays advisory because the externally reachable port may still be 443 through container or NAT mapping
 - any explicit `acme.state-dir` should be protected like secret-bearing material
 

@@ -903,7 +903,7 @@ fn prepare_default_relay_acme_state_dir(settings: &RelayConfig) -> Result<(), Re
         return Ok(());
     };
 
-    crate::relay_certificate::private_directory(state_directory).map_err(|source| {
+    crate::relay_certificate::private_state_directory(state_directory).map_err(|source| {
         RelayStartupError::CreateDirectory {
             field_name: "acme.state-dir",
             path: state_directory.clone(),
@@ -1965,7 +1965,7 @@ mod tests {
             let mode = std::fs::metadata(directory)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{}", directory.display());
         }
-        crate::relay_certificate::private_directory(&state_directory)?;
+        crate::relay_certificate::private_state_directory(&state_directory)?;
         assert!(
             crate::relay_certificate::CertificateOwner::try_acquire(&state_directory)?.is_some()
         );

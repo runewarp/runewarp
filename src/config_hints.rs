@@ -3,7 +3,8 @@ use std::io;
 use std::path::Path;
 
 use runewarp::{
-    ConfigFileError, EndpointConfigResolutionError, RelayConfigResolutionError, default_config_path,
+    ConfigFileError, EndpointConfigResolutionError, RelayConfigResolutionError,
+    default_config_path, default_relay_config_path,
 };
 
 pub(crate) fn wrap_relay_config_resolution_error(
@@ -15,10 +16,9 @@ pub(crate) fn wrap_relay_config_resolution_error(
     {
         return Box::new(io::Error::other(format!(
             "{error}\nHint: {}",
-            error.selected_config_path().map_or_else(
-                || "runewarp server cert init".to_owned(),
-                relay_cert_init_hint,
-            )
+            error
+                .selected_config_path()
+                .map_or_else(|| "runewarp relay cert".to_owned(), relay_cert_hint)
         )));
     }
     Box::new(error)
@@ -42,10 +42,7 @@ pub(crate) fn wrap_endpoint_config_resolution_error(
 fn relay_material_missing(error: &ConfigFileError) -> bool {
     any_message_starts_with(
         config_messages(error),
-        &[
-            "server.cert-dir directory not found:",
-            "server.cert-dir file not found:",
-        ],
+        &["cert-file file not found:", "key-file file not found:"],
     )
 }
 
@@ -56,24 +53,31 @@ fn config_messages(error: &ConfigFileError) -> &[String] {
     }
 }
 
-fn relay_cert_init_hint(config_path: &Path) -> String {
-    hint_command("runewarp server cert init", config_path)
+fn relay_cert_hint(config_path: &Path) -> String {
+    hint_command(
+        "runewarp relay cert",
+        config_path,
+        default_relay_config_path().ok().as_deref(),
+    )
 }
 
 fn endpoint_identity_init_hint(config_path: &Path) -> String {
-    hint_command("runewarp client identity init", config_path)
+    hint_command(
+        "runewarp identity init",
+        config_path,
+        default_config_path().ok().as_deref(),
+    )
 }
 
 fn endpoint_identity_init_hint_from_optional_path(config_path: Option<&Path>) -> String {
     config_path.map_or_else(
-        || "runewarp client identity init".to_owned(),
+        || "runewarp identity init".to_owned(),
         endpoint_identity_init_hint,
     )
 }
 
-fn hint_command(base: &str, config_path: &Path) -> String {
-    let default_config_path = default_config_path().ok();
-    if is_nondefault_config_path(config_path, default_config_path.as_deref()) {
+fn hint_command(base: &str, config_path: &Path, default_path: Option<&Path>) -> String {
+    if is_nondefault_config_path(config_path, default_path) {
         format!("{base} --config {}", config_path.display())
     } else {
         base.to_owned()
@@ -88,7 +92,7 @@ fn is_nondefault_config_path(config_path: &Path, default_config_path: Option<&Pa
 }
 
 fn endpoint_identity_messages_missing(messages: &[String]) -> bool {
-    any_message_starts_with(messages, &["client.identity-key file not found:"])
+    any_message_starts_with(messages, &["identity-key file not found:"])
 }
 
 fn any_message_starts_with(messages: &[String], prefixes: &[&str]) -> bool {
@@ -107,15 +111,15 @@ mod tests {
     fn relay_wrapper_adds_hint_for_missing_relay_material() {
         let wrapped = super::wrap_relay_config_resolution_error(
             RelayConfigResolutionError::ConfigFile(ConfigFileError::Validation {
-                path: PathBuf::from("custom.toml"),
-                section: "server",
-                messages: vec!["server.cert-dir directory not found: custom-certs".to_owned()],
+                path: PathBuf::from("custom-relay.toml"),
+                section: "relay",
+                messages: vec!["cert-file file not found: custom/relay.crt".to_owned()],
             }),
         );
 
         assert_eq!(
             wrapped.to_string(),
-            "invalid server config in custom.toml:\n- server.cert-dir directory not found: custom-certs\nHint: runewarp server cert init --config custom.toml"
+            "invalid relay config in custom-relay.toml:\n- cert-file file not found: custom/relay.crt\nHint: runewarp relay cert --config custom-relay.toml"
         );
     }
 
@@ -124,13 +128,28 @@ mod tests {
         let wrapped = super::wrap_endpoint_config_resolution_error(
             EndpointConfigResolutionError::Validation {
                 path: Some(PathBuf::from("custom.toml")),
-                messages: vec!["client.identity-key file not found: client.key".to_owned()],
+                messages: vec!["identity-key file not found: identity.key".to_owned()],
             },
         );
 
         assert_eq!(
             wrapped.to_string(),
-            "invalid client config in custom.toml:\n- client.identity-key file not found: client.key\nHint: runewarp client identity init --config custom.toml"
+            "invalid endpoint config in custom.toml:\n- identity-key file not found: identity.key\nHint: runewarp identity init --config custom.toml"
+        );
+    }
+
+    #[test]
+    fn endpoint_wrapper_omits_hint_for_missing_service_cert_files() {
+        let wrapped = super::wrap_endpoint_config_resolution_error(
+            EndpointConfigResolutionError::Validation {
+                path: Some(PathBuf::from("custom.toml")),
+                messages: vec!["serve[].cert-file file not found: app.crt".to_owned()],
+            },
+        );
+
+        assert_eq!(
+            wrapped.to_string(),
+            "invalid endpoint config in custom.toml:\n- serve[].cert-file file not found: app.crt"
         );
     }
 }

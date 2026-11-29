@@ -122,11 +122,20 @@ impl Fixture {
         tunnel_bind_addrs: Vec<SocketAddr>,
         metrics_bind_addr: SocketAddr,
     ) -> Result<Relay> {
+        self.bind_with_metrics_addrs(tunnel_bind_addrs, vec![metrics_bind_addr])
+            .await
+    }
+
+    async fn bind_with_metrics_addrs(
+        &self,
+        tunnel_bind_addrs: Vec<SocketAddr>,
+        metrics_bind_addrs: Vec<SocketAddr>,
+    ) -> Result<Relay> {
         Ok(Relay::bind(RelayBindConfig {
             visitor_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
             tunnel_connection_bind_addrs: tunnel_bind_addrs,
-            readiness_bind_addr: None,
-            metrics_bind_addr: Some(metrics_bind_addr),
+            readiness_bind_addrs: Vec::new(),
+            metrics_bind_addrs,
             relay_hostname: self.hostname.clone(),
             authorization: self.authorization.clone(),
             visitor_tls_config: None,
@@ -200,7 +209,7 @@ fn endpoint_config_with_backend(
     Ok(EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: Duration::from_secs(5),
-        metrics_bind_address: Some(metrics_bind_address),
+        metrics_bind_addresses: vec![metrics_bind_address],
         relay_hostname: relay_address.hostname().clone(),
         relay_port: relay_address.port(),
         relay_addresses: vec![relay_address],
@@ -214,8 +223,9 @@ fn endpoint_config_with_backend(
             backend_address: backend_address.to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }],
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: EndpointAdmission::Static,
     })
@@ -391,9 +401,78 @@ async fn metrics_bind_failure_logs_an_error_and_keeps_serving() -> Result<()> {
     drop(tunnel);
 
     let expected = format!(
-        "ERROR server metrics listener disabled: config-key=server.metrics-bind-address bind-address={taken}: bind failed:"
+        "ERROR server metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
     );
     assert!(logs.read().contains(&expected), "{}", logs.read());
+    relay_shutdown.begin_fast();
+    timeout(Duration::from_secs(5), relay_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_listener_metrics_disables_only_occupied_listener_and_serves_others() -> Result<()> {
+    let logs = logs();
+    let fixture = Fixture::new()?;
+    let occupied = std::net::TcpListener::bind(ephemeral())?;
+    let taken = occupied.local_addr()?;
+    let free = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+
+    // Relay with one occupied and one free metrics listener serves on the free one.
+    let relay = fixture
+        .bind_with_metrics_addrs(vec![ephemeral()], vec![taken, free])
+        .await?;
+    let bound_relay_metrics = relay.metrics_addrs();
+    assert_eq!(bound_relay_metrics.len(), 1);
+    let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+    let relay_shutdown = shutdown.clone();
+    let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+
+    let relay_scrape = scrape(bound_relay_metrics[0]).await?;
+    assert_eq!(sample(&relay_scrape, "runewarp_server_ready"), Some(1.0));
+    assert!(
+        logs.read().contains(&format!(
+            "ERROR server metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
+        )),
+        "{}",
+        logs.read()
+    );
+
+    // Endpoint with two free metrics listeners serves /metrics on both, and with one occupied
+    // disables only the occupied one.
+    let directory = tempfile::tempdir()?;
+    let mut settings = endpoint_config(directory.path(), &fixture, 9, ephemeral())?;
+    settings.metrics_bind_addresses = vec![taken, ephemeral()];
+    let endpoint = EndpointRuntime::prepare(&settings, ephemeral()).await?;
+    let bound_endpoint_metrics = endpoint.metrics_addrs();
+    assert_eq!(bound_endpoint_metrics.len(), 1);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let endpoint_run = endpoint.run(async move {
+        let _ = stop_rx.await;
+        Ok(ShutdownMode::Fast)
+    });
+    tokio::pin!(endpoint_run);
+    let endpoint_scrape = tokio::select! {
+        result = &mut endpoint_run => {
+            return Err(format!("endpoint exited early: {:?}", result.err().map(|e| e.to_string())).into());
+        }
+        scraped = scrape(bound_endpoint_metrics[0]) => scraped?,
+    };
+    assert_eq!(
+        sample(&endpoint_scrape, "runewarp_client_tunnel_connections"),
+        Some(0.0)
+    );
+    assert!(
+        logs.read().contains(&format!(
+            "ERROR client metrics listener disabled: config-key=metrics-listeners bind-address={taken}: bind failed:"
+        )),
+        "{}",
+        logs.read()
+    );
+
+    let _ = stop_tx.send(());
+    timeout(Duration::from_secs(5), endpoint_run)
+        .await?
+        .map_err(|error| error.to_string())?;
     relay_shutdown.begin_fast();
     timeout(Duration::from_secs(5), relay_task).await???;
     Ok(())

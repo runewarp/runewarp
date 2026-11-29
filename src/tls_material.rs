@@ -2,18 +2,18 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use rustls::RootCertStore;
-use rustls::client::{VerifierBuilderError, WebPkiServerVerifier, danger::ServerCertVerifier};
 use rustls::pki_types::pem::{Error as PemError, PemObject};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
 
+use crate::hostname::normalize_public_hostname;
 use crate::quic::QuicConfigError;
 
-pub(crate) const RELAY_CERT_FILENAME: &str = "server.crt";
-pub(crate) const RELAY_KEY_FILENAME: &str = "server.key";
+pub const RELAY_CERT_FILENAME: &str = "relay.crt";
+pub const RELAY_KEY_FILENAME: &str = "relay.key";
 
 #[derive(Debug)]
 pub(crate) enum TlsMaterialError {
@@ -38,16 +38,9 @@ pub(crate) enum TlsMaterialError {
         path: PathBuf,
         source: rustls::Error,
     },
-    BuildServerVerifier(VerifierBuilderError),
-    InvalidServerName {
-        server_name: String,
-    },
-    InvalidCertificateAuthority {
-        path: PathBuf,
-    },
-    InvalidRelayCertificate {
-        server_name: String,
-        source: rustls::Error,
+    InvalidCertificateHostname {
+        cert_file: PathBuf,
+        hostname: String,
     },
     InvalidConfiguration(QuicConfigError),
 }
@@ -77,23 +70,13 @@ impl fmt::Display for TlsMaterialError {
                     path.display()
                 )
             }
-            Self::BuildServerVerifier(_) => {
-                formatter.write_str("failed to build the server certificate verifier")
-            }
-            Self::InvalidServerName { server_name } => {
-                write!(
-                    formatter,
-                    "server hostname is not a valid DNS name: {server_name}"
-                )
-            }
-            Self::InvalidCertificateAuthority { path } => write!(
+            Self::InvalidCertificateHostname {
+                cert_file,
+                hostname,
+            } => write!(
                 formatter,
-                "{} must contain a CA certificate that issued the server certificate",
-                path.display()
-            ),
-            Self::InvalidRelayCertificate { server_name, .. } => write!(
-                formatter,
-                "server certificate is not valid for {server_name}"
+                "certificate {} is not valid for hostname `{hostname}`",
+                cert_file.display()
             ),
             Self::InvalidConfiguration(source) => write!(formatter, "{source}"),
         }
@@ -106,14 +89,11 @@ impl std::error::Error for TlsMaterialError {
             Self::ReadFile { source, .. } => Some(source),
             Self::ParsePem { source, .. } => Some(source),
             Self::AddRootCertificate { source, .. } => Some(source),
-            Self::BuildServerVerifier(source) => Some(source),
-            Self::InvalidRelayCertificate { source, .. } => Some(source),
             Self::InvalidConfiguration(source) => Some(source),
             Self::MissingCertificate { .. }
             | Self::MissingPrivateKey { .. }
             | Self::ParseX509 { .. }
-            | Self::InvalidServerName { .. }
-            | Self::InvalidCertificateAuthority { .. } => None,
+            | Self::InvalidCertificateHostname { .. } => None,
         }
     }
 }
@@ -165,70 +145,248 @@ pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, Tl
     }
 }
 
-pub(crate) fn validate_relay_tls_material(
+/// Loads and validates a PEM trust bundle for Exclusive CA trust.
+///
+/// Every certificate in the bundle becomes a trust anchor whether or not it is a CA,
+/// allowing both CA certificates and self-signed Relay end-entity certificates.
+/// Empty, missing, unreadable, certificate-less, or malformed bundles fail closed.
+pub(crate) fn validate_ca_bundle(path: &Path) -> Result<RootCertStore, TlsMaterialError> {
+    let certs = load_certificate_chain(path)?;
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|source| TlsMaterialError::AddRootCertificate {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    }
+    Ok(roots)
+}
+
+/// Validates that `cert_file` and `key_file` hold a matching leaf certificate and private key,
+/// and that the leaf's DNS SANs cover every hostname in `required_hostnames`.
+///
+/// Performs no chain, issuer, or CA verification so self-signed certificates and certificates
+/// issued by any private or public CA work alike.
+pub(crate) fn validate_leaf_tls_material(
     cert_file: &Path,
     key_file: &Path,
-    ca_file: &Path,
-    relay_hostname: &str,
-) -> Result<(), TlsMaterialError> {
+    required_hostnames: &[&str],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsMaterialError> {
     let cert_chain = load_certificate_chain(cert_file)?;
     let private_key = load_private_key(key_file)?;
     rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(cert_chain.clone(), private_key)
+        .with_single_cert(cert_chain.clone(), private_key.clone_key())
         .map_err(QuicConfigError::from)
         .map_err(TlsMaterialError::InvalidConfiguration)?;
-    let ca_certificates = load_certificate_chain(ca_file)?;
-    let mut roots = RootCertStore::empty();
-    let mut has_certificate_authority = false;
-    for ca_certificate in &ca_certificates {
-        roots.add(ca_certificate.clone()).map_err(|source| {
-            TlsMaterialError::AddRootCertificate {
-                path: ca_file.to_path_buf(),
-                source,
-            }
-        })?;
-        let (_, parsed_ca) = parse_x509_certificate(ca_certificate.as_ref()).map_err(|_| {
+
+    let (remainder, parsed_leaf) =
+        parse_x509_certificate(cert_chain[0].as_ref()).map_err(|_| {
             TlsMaterialError::ParseX509 {
-                path: ca_file.to_path_buf(),
+                path: cert_file.to_path_buf(),
             }
         })?;
-        let is_certificate_authority = parsed_ca
-            .basic_constraints()
-            .ok()
-            .flatten()
-            .is_some_and(|constraints| constraints.value.ca);
-        if is_certificate_authority {
-            has_certificate_authority = true;
-        }
-    }
-    if !has_certificate_authority {
-        return Err(TlsMaterialError::InvalidCertificateAuthority {
-            path: ca_file.to_path_buf(),
+    if !remainder.is_empty() {
+        return Err(TlsMaterialError::ParseX509 {
+            path: cert_file.to_path_buf(),
         });
     }
-    if relay_hostname.is_empty() {
-        return Ok(());
-    }
-    let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(TlsMaterialError::BuildServerVerifier)?;
-    let server_name = ServerName::try_from(relay_hostname.to_owned()).map_err(|_| {
-        TlsMaterialError::InvalidServerName {
-            server_name: relay_hostname.to_owned(),
+
+    let dns_sans: Vec<String> = parsed_leaf
+        .subject_alternative_name()
+        .map_err(|_| TlsMaterialError::ParseX509 {
+            path: cert_file.to_path_buf(),
+        })?
+        .map(|extension| {
+            extension
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::DNSName(dns) => Some(normalize_public_hostname(dns)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for &hostname in required_hostnames {
+        let normalized = normalize_public_hostname(hostname);
+        if !dns_sans
+            .iter()
+            .any(|san| dns_san_matches_hostname(san, &normalized))
+        {
+            return Err(TlsMaterialError::InvalidCertificateHostname {
+                cert_file: cert_file.to_path_buf(),
+                hostname: normalized,
+            });
         }
-    })?;
-    verifier
-        .verify_server_cert(
-            &cert_chain[0],
-            &cert_chain[1..],
-            &server_name,
-            &[],
-            UnixTime::now(),
-        )
-        .map_err(|source| TlsMaterialError::InvalidRelayCertificate {
-            server_name: relay_hostname.to_owned(),
-            source,
-        })?;
+    }
+
+    Ok((cert_chain, private_key))
+}
+
+fn dns_san_matches_hostname(san: &str, hostname: &str) -> bool {
+    if san == hostname {
+        return true;
+    }
+    if let Some(suffix) = san.strip_prefix("*.") {
+        // Standard single-label wildcard matching across at least two trailing labels.
+        if suffix.contains('.')
+            && let Some((first_label, host_suffix)) = hostname.split_once('.')
+        {
+            return !first_label.is_empty() && host_suffix == suffix;
+        }
+    }
+    false
+}
+
+/// Validates a Relay leaf certificate and matching key for `relay_hostname` without CA verification.
+pub(crate) fn validate_relay_tls_material(
+    cert_file: &Path,
+    key_file: &Path,
+    relay_hostname: &str,
+) -> Result<(), TlsMaterialError> {
+    let required: Vec<&str> = if relay_hostname.is_empty() {
+        Vec::new()
+    } else {
+        vec![relay_hostname]
+    };
+    let _ = validate_leaf_tls_material(cert_file, key_file, &required)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use tempfile::tempdir;
+
+    use super::{
+        TlsMaterialError, validate_ca_bundle, validate_leaf_tls_material,
+        validate_relay_tls_material,
+    };
+
+    fn write_self_signed(
+        dir: &std::path::Path,
+        name: &str,
+        sans: &[&str],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            CertificateParams::new(sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+                .unwrap();
+        params.is_ca = IsCa::NoCa;
+        let cert = params.self_signed(&key).unwrap();
+        let cert_path = dir.join(format!("{name}.crt"));
+        let key_path = dir.join(format!("{name}.key"));
+        fs::write(&cert_path, cert.pem()).unwrap();
+        fs::write(&key_path, key.serialize_pem()).unwrap();
+        (cert_path, key_path)
+    }
+
+    #[test]
+    fn leaf_validation_accepts_self_signed_and_ca_signed_certs_without_ca_bundle() {
+        let dir = tempdir().unwrap();
+        let (cert_path, key_path) = write_self_signed(dir.path(), "relay", &["relay.example.com"]);
+        validate_relay_tls_material(&cert_path, &key_path, "Relay.Example.Com.").unwrap();
+
+        // Also accepts a leaf signed by an unknown CA without any CA bundle on disk.
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_params = CertificateParams::new(vec![
+            "app.example.com".to_owned(),
+            "api.example.com".to_owned(),
+        ])
+        .unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_cert_path = dir.path().join("service.crt");
+        let leaf_key_path = dir.path().join("service.key");
+        fs::write(&leaf_cert_path, leaf_cert.pem()).unwrap();
+        fs::write(&leaf_key_path, leaf_key.serialize_pem()).unwrap();
+
+        validate_leaf_tls_material(
+            &leaf_cert_path,
+            &leaf_key_path,
+            &["app.example.com", "api.example.com"],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn leaf_validation_matches_single_label_wildcards_only() {
+        let dir = tempdir().unwrap();
+        let (cert_path, key_path) = write_self_signed(dir.path(), "wild", &["*.example.com"]);
+
+        validate_leaf_tls_material(&cert_path, &key_path, &["app.example.com"]).unwrap();
+        assert!(matches!(
+            validate_leaf_tls_material(&cert_path, &key_path, &["example.com"]),
+            Err(TlsMaterialError::InvalidCertificateHostname { .. })
+        ));
+        assert!(matches!(
+            validate_leaf_tls_material(&cert_path, &key_path, &["a.b.example.com"]),
+            Err(TlsMaterialError::InvalidCertificateHostname { .. })
+        ));
+    }
+
+    #[test]
+    fn leaf_validation_rejects_mismatched_key_and_uncovered_hostname() {
+        let dir = tempdir().unwrap();
+        let (cert_a, _) = write_self_signed(dir.path(), "a", &["a.example.com"]);
+        let (_, key_b) = write_self_signed(dir.path(), "b", &["b.example.com"]);
+
+        assert!(matches!(
+            validate_leaf_tls_material(&cert_a, &key_b, &["a.example.com"]),
+            Err(TlsMaterialError::InvalidConfiguration(_))
+        ));
+
+        let (cert_single, key_single) =
+            write_self_signed(dir.path(), "single", &["app.example.com"]);
+        assert!(matches!(
+            validate_leaf_tls_material(
+                &cert_single,
+                &key_single,
+                &["app.example.com", "other.example.com"]
+            ),
+            Err(TlsMaterialError::InvalidCertificateHostname { hostname, .. })
+                if hostname == "other.example.com"
+        ));
+    }
+
+    #[test]
+    fn ca_bundle_validation_accepts_self_signed_and_rejects_empty_or_invalid() {
+        let dir = tempdir().unwrap();
+        let (self_signed_cert, _) = write_self_signed(dir.path(), "relay", &["relay.example.com"]);
+        validate_ca_bundle(&self_signed_cert).unwrap();
+
+        let empty = dir.path().join("empty.crt");
+        fs::write(&empty, "").unwrap();
+        assert!(matches!(
+            validate_ca_bundle(&empty),
+            Err(TlsMaterialError::MissingCertificate { .. })
+        ));
+
+        let garbage = dir.path().join("garbage.crt");
+        fs::write(
+            &garbage,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_ca_bundle(&garbage),
+            Err(TlsMaterialError::AddRootCertificate { .. })
+        ));
+
+        assert!(matches!(
+            validate_ca_bundle(&dir.path().join("missing.crt")),
+            Err(TlsMaterialError::ReadFile { .. })
+        ));
+    }
 }

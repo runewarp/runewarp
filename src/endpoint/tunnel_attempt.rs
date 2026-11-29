@@ -843,13 +843,12 @@ mod tests {
             std::fs::write(
                 directory.path().join("config.toml"),
                 r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-server-ca-file = "ca.pem"
+relays = ["tunnel.example.test"]
+ca-file = "ca.pem"
 identity-key = "client.key"
-[[client.services]]
-backend-address = "127.0.0.1:443"
+
+[[serve]]
+backend = "127.0.0.1:443"
 "#,
             )
             .unwrap();

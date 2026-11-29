@@ -2,71 +2,84 @@
 //!
 //! These assert operator-visible outcomes through the public preparation seam
 //! used by material-management commands: explicit config keys, path resolution,
-//! CLI/XDG precedence, terminating-hostname projection, and managed detection.
+//! CLI/XDG precedence, hostname precedence, and managed detection.
 
 use std::error::Error;
 use std::fs;
 
 use runewarp::{
     is_managed_endpoint_config, resolve_endpoint_identity_key_path,
-    resolve_endpoint_identity_key_path_from_config, resolve_relay_cert_hostname,
-    resolve_relay_cert_material_dir, resolve_relay_cert_material_dir_from_config,
-    resolve_relay_hostname_from_config, resolve_service_cert_material_dir,
-    resolve_service_cert_material_dir_from_config, resolve_terminating_hostnames_from_config,
+    resolve_endpoint_identity_key_path_from_config, resolve_relay_cert_file,
+    resolve_relay_cert_file_from_config, resolve_relay_cert_hostname,
+    resolve_relay_hostname_from_config, resolve_relay_key_file, resolve_relay_key_file_from_config,
 };
 use tempfile::tempdir;
 
 #[test]
-fn relay_cert_material_dir_projects_relative_configured_path() -> Result<(), Box<dyn Error>> {
+fn relay_cert_and_key_files_project_relative_configured_paths() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
+    let config_path = tempdir.path().join("relay.toml");
     fs::write(
         &config_path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "configured/server-cert"
+cert-file = "configured/relay.crt"
+key-file = "configured/relay.key"
 "#,
     )?;
 
-    let projected = resolve_relay_cert_material_dir_from_config(&config_path)?;
     assert_eq!(
-        projected,
-        Some(tempdir.path().join("configured/server-cert"))
+        resolve_relay_cert_file_from_config(&config_path)?,
+        Some(tempdir.path().join("configured/relay.crt"))
     );
-
-    let resolved = resolve_relay_cert_material_dir(Some(config_path), None)?;
-    assert_eq!(resolved, tempdir.path().join("configured/server-cert"));
+    assert_eq!(
+        resolve_relay_key_file_from_config(&config_path)?,
+        Some(tempdir.path().join("configured/relay.key"))
+    );
+    assert_eq!(
+        resolve_relay_cert_file(Some(config_path.clone()), None)?,
+        tempdir.path().join("configured/relay.crt")
+    );
+    assert_eq!(
+        resolve_relay_key_file(Some(config_path), None)?,
+        tempdir.path().join("configured/relay.key")
+    );
     Ok(())
 }
 
 #[test]
-fn relay_cert_material_dir_prefers_cli_directory_over_config() -> Result<(), Box<dyn Error>> {
+fn relay_cert_and_key_files_prefer_cli_paths_over_config() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
+    let config_path = tempdir.path().join("relay.toml");
     fs::write(
         &config_path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "configured/server-cert"
+cert-file = "configured/relay.crt"
+key-file = "configured/relay.key"
 "#,
     )?;
-    let cli_dir = tempdir.path().join("cli-dir");
+    let cli_cert = tempdir.path().join("cli/relay.crt");
+    let cli_key = tempdir.path().join("cli/relay.key");
 
-    let resolved = resolve_relay_cert_material_dir(Some(config_path), Some(cli_dir.clone()))?;
-    assert_eq!(resolved, cli_dir);
+    assert_eq!(
+        resolve_relay_cert_file(Some(config_path.clone()), Some(cli_cert.clone()))?,
+        cli_cert
+    );
+    assert_eq!(
+        resolve_relay_key_file(Some(config_path), Some(cli_key.clone()))?,
+        cli_key
+    );
     Ok(())
 }
 
 #[test]
 fn relay_hostname_projection_reads_configured_hostname() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
+    let config_path = tempdir.path().join("relay.toml");
     fs::write(
         &config_path,
         r#"
-[server]
 hostname = "Tunnel.Example.Test."
 "#,
     )?;
@@ -75,129 +88,70 @@ hostname = "Tunnel.Example.Test."
     assert_eq!(hostname.as_str(), "tunnel.example.test");
 
     let resolved = resolve_relay_cert_hostname(Some(config_path), None)?;
-    assert_eq!(resolved, "tunnel.example.test");
+    assert_eq!(resolved.as_str(), "tunnel.example.test");
     Ok(())
 }
 
 #[test]
-fn relay_cert_hostname_rejects_cli_mismatch_with_config() -> Result<(), Box<dyn Error>> {
+fn relay_cert_hostname_cli_overrides_configured_hostname_without_mismatch_error()
+-> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
+    let config_path = tempdir.path().join("relay.toml");
     fs::write(
         &config_path,
         r#"
-[server]
 hostname = "configured.example.test"
 "#,
     )?;
 
-    let error =
-        resolve_relay_cert_hostname(Some(config_path), Some("other.example.test".to_owned()))
-            .expect_err("mismatch");
-    assert!(
-        error
-            .to_string()
-            .contains("does not match configured server.hostname")
-    );
+    let resolved =
+        resolve_relay_cert_hostname(Some(config_path), Some("Other.Example.Test.".to_owned()))?;
+    assert_eq!(resolved.as_str(), "other.example.test");
     Ok(())
 }
 
 #[test]
-fn endpoint_identity_key_and_public_cert_dir_project_relative_paths() -> Result<(), Box<dyn Error>>
-{
+fn endpoint_identity_key_projects_relative_path() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let config_path = tempdir.path().join("config.toml");
     fs::write(
         &config_path,
         r#"
-[client]
-server-address = "tunnel.example.test"
-identity-key = "configured/identity/client.key"
-public-cert-dir = "configured/public-cert"
+relays = ["tunnel.example.test"]
+identity-key = "configured/identity/endpoint.key"
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "localhost:8443"
-tls-mode = "terminate"
+[[serve]]
+hostnames = ["app.example.test"]
+backend = "localhost:8443"
 "#,
     )?;
 
     assert_eq!(
         resolve_endpoint_identity_key_path_from_config(&config_path)?,
-        Some(tempdir.path().join("configured/identity/client.key"))
+        Some(tempdir.path().join("configured/identity/endpoint.key"))
     );
     assert_eq!(
-        resolve_service_cert_material_dir_from_config(&config_path)?,
-        Some(tempdir.path().join("configured/public-cert"))
-    );
-    assert_eq!(
-        resolve_endpoint_identity_key_path(Some(config_path.clone()), None)?,
-        tempdir.path().join("configured/identity/client.key")
-    );
-    assert_eq!(
-        resolve_service_cert_material_dir(Some(config_path), None)?,
-        tempdir.path().join("configured/public-cert")
+        resolve_endpoint_identity_key_path(Some(config_path), None)?,
+        tempdir.path().join("configured/identity/endpoint.key")
     );
     Ok(())
 }
 
 #[test]
-fn terminating_hostnames_are_normalized_sorted_and_deduplicated() -> Result<(), Box<dyn Error>> {
-    let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
-    fs::write(
-        &config_path,
-        r#"
-[client]
-server-address = "tunnel.example.test"
-
-[[client.services]]
-public-hostnames = ["App.Example.Test.", "other.example.test"]
-backend-address = "localhost:8443"
-tls-mode = "terminate"
-
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "localhost:9443"
-tls-mode = "terminate"
-
-[[client.services]]
-public-hostnames = ["passthrough.example.test"]
-backend-address = "localhost:10443"
-tls-mode = "passthrough"
-"#,
-    )?;
-
-    let hostnames = resolve_terminating_hostnames_from_config(&config_path)?.expect("hostnames");
-    assert_eq!(
-        hostnames
-            .iter()
-            .map(|hostname| hostname.as_str())
-            .collect::<Vec<_>>(),
-        vec!["app.example.test", "other.example.test"]
-    );
-    Ok(())
-}
-
-#[test]
-fn managed_endpoint_detection_follows_control_address_presence() -> Result<(), Box<dyn Error>> {
+fn managed_endpoint_detection_follows_control_presence() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let static_path = tempdir.path().join("static.toml");
     fs::write(
         &static_path,
         r#"
-[client]
-server-address = "tunnel.example.test"
+relays = ["tunnel.example.test"]
 "#,
     )?;
     let managed_path = tempdir.path().join("managed.toml");
     fs::write(
         &managed_path,
         r#"
-[control]
-address = "https://control.example.test"
-
-[client]
+control = "control.example.test"
 "#,
     )?;
 
@@ -210,18 +164,15 @@ address = "https://control.example.test"
 fn omitted_material_keys_project_as_none_without_requiring_full_runtime_validity()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("config.toml");
+    let config_path = tempdir.path().join("relay.toml");
     fs::write(
         &config_path,
         r#"
-[server]
 hostname = "tunnel.example.test"
 "#,
     )?;
 
-    assert_eq!(
-        resolve_relay_cert_material_dir_from_config(&config_path)?,
-        None
-    );
+    assert_eq!(resolve_relay_cert_file_from_config(&config_path)?, None);
+    assert_eq!(resolve_relay_key_file_from_config(&config_path)?, None);
     Ok(())
 }

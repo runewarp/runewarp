@@ -15,12 +15,12 @@ pub(crate) fn run(config: Option<PathBuf>, command: cli::EndpointIdentityArgs) -
             let key_path = resolve_endpoint_identity_key_path(config, args.key)?;
             match init_identity_key(&key_path)? {
                 IdentityKeyInit::Created(identity) => print_endpoint_identity_summary(
-                    "Client identity initialized",
+                    "Endpoint identity initialized",
                     &key_path,
                     identity,
                 ),
                 IdentityKeyInit::Existing(identity) => print_endpoint_identity_summary(
-                    "Client identity already exists",
+                    "Endpoint identity already exists",
                     &key_path,
                     identity,
                 ),
@@ -31,7 +31,7 @@ pub(crate) fn run(config: Option<PathBuf>, command: cli::EndpointIdentityArgs) -
             reject_managed_config_derived_identity_command(config.clone(), args.key.is_some())?;
             let key_path = resolve_endpoint_identity_key_path(config, args.key)?;
             let rotated = rotate_identity_key(&key_path)?;
-            print_endpoint_identity_summary("Client identity rotated", &key_path, rotated);
+            print_endpoint_identity_summary("Endpoint identity rotated", &key_path, rotated);
             Ok(())
         }
         cli::EndpointIdentitySubcommand::Show(args) => {
@@ -51,7 +51,7 @@ fn reject_managed_config_derived_identity_command(
     }
     if is_managed_selected_endpoint_config(config)? {
         return Err(
-            "client identity init and rotate are not supported for managed-mode configs without --key"
+            "identity init and rotate are not supported for managed-mode configs without --key"
                 .into(),
         );
     }

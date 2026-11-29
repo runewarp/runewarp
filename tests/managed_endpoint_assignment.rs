@@ -209,7 +209,7 @@ impl ManagedEndpointHarness {
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![],
             relay_hostname: RelayHostname::try_from("localhost").unwrap(),
             relay_port: 443,
@@ -223,8 +223,9 @@ impl ManagedEndpointHarness {
                 backend_address: backend_addr.to_string(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: None,
+            acme: None,
             control: Some(runewarp::ControlConfig {
                 address: ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
                 trust: ControlTrust::CaFile(control_paths.ca_cert.clone()),
@@ -355,8 +356,8 @@ impl ManagedEndpointHarness {
         let relay = Relay::bind(RelayBindConfig {
             visitor_bind_addrs: vec![localhost(0)],
             tunnel_connection_bind_addrs: vec![first_localhost_address(0).await],
-            readiness_bind_addr: None,
-            metrics_bind_addr: None,
+            readiness_bind_addrs: Vec::new(),
+            metrics_bind_addrs: Vec::new(),
             relay_hostname: RelayHostname::try_from("localhost").unwrap(),
             authorization: authorization.clone(),
             visitor_tls_config: None,

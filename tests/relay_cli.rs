@@ -1,6 +1,7 @@
 use std::fs;
 
 use assert_cmd::Command;
+use runewarp::{RelayHostname, generate_self_signed_relay_certificate};
 use tempfile::tempdir;
 
 mod common;
@@ -9,51 +10,52 @@ mod common;
 fn relay_help_prints_usage_and_subcommands() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .args(["server", "--help"])
+        .args(["relay", "--help"])
         .assert()
         .success();
 
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
 
+    assert!(stdout.starts_with("Runewarp Relay"));
     assert!(stdout.contains("Usage:"));
-    assert!(stdout.contains("runewarp server"));
+    assert!(stdout.contains("runewarp relay"));
     assert!(stdout.contains("cert"));
     assert!(stdout.contains("--config"));
     assert!(stdout.contains("--hostname"));
+    assert!(stdout.contains("--control"));
+    assert!(stdout.contains("--ca-file"));
+    assert!(stdout.contains("--log-format"));
 }
 
 #[test]
-fn relay_uses_the_xdg_default_config_path_and_ignores_endpoint_side_errors() {
+fn relay_uses_only_xdg_relay_toml_and_never_reads_config_toml() {
     let tempdir = tempdir().unwrap();
     let current_dir = tempdir.path().join("cwd");
     let xdg_config_home = tempdir.path().join("xdg-config");
     let xdg_runewarp_dir = xdg_config_home.join("runewarp");
     fs::create_dir(&current_dir).unwrap();
     fs::create_dir_all(&xdg_runewarp_dir).unwrap();
+    // Endpoint config.toml at XDG default must never be read by `relay`.
     fs::write(
-        current_dir.join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "cwd-ignored"
-
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
+        xdg_runewarp_dir.join("config.toml"),
+        "relays = [\"endpoint-ignored.example.test\"]\n",
     )
     .unwrap();
     fs::write(
-        xdg_runewarp_dir.join("config.toml"),
+        current_dir.join("relay.toml"),
+        "hostname = \"cwd-ignored.example.test\"\ncert-file = \"cwd-ignored.crt\"\nkey-file = \"cwd-ignored.key\"\n",
+    )
+    .unwrap();
+    fs::write(
+        xdg_runewarp_dir.join("relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "missing-server"
+cert-file = "missing-relay.crt"
+key-file = "missing-relay.key"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-
-[client]
-retry-interval = 0
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -62,15 +64,15 @@ retry-interval = 0
         .unwrap()
         .current_dir(&current_dir)
         .env("XDG_CONFIG_HOME", &xdg_config_home)
-        .arg("server")
+        .arg("relay")
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-server"));
-    assert!(stderr.contains("runewarp server cert init"));
+    assert!(stderr.contains("missing-relay.crt"), "{stderr}");
+    assert!(stderr.contains("Hint: runewarp relay cert"), "{stderr}");
     assert!(!stderr.contains("cwd-ignored"));
-    assert!(!stderr.contains("retry-interval"));
+    assert!(!stderr.contains("endpoint-ignored"));
     assert!(!stderr.contains("--config"));
 }
 
@@ -78,14 +80,15 @@ retry-interval = 0
 fn relay_uses_a_custom_config_path_when_requested() {
     let tempdir = tempdir().unwrap();
     fs::write(
-        tempdir.path().join("custom.toml"),
+        tempdir.path().join("custom-relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "missing-server"
+cert-file = "missing-relay.crt"
+key-file = "missing-relay.key"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -93,146 +96,67 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
-        .args(["server", "--config", "custom.toml"])
+        .args(["relay", "--config", "custom-relay.toml"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-server"));
-    assert!(stderr.contains("runewarp server cert init --config custom.toml"));
+    assert!(stderr.contains("missing-relay.crt"), "{stderr}");
+    assert!(
+        stderr.contains("Hint: runewarp relay cert --config custom-relay.toml"),
+        "{stderr}"
+    );
 }
 
 #[test]
-fn relay_runtime_hostname_override_wins_over_config_before_startup() {
+fn relay_runtime_hostname_override_wins_over_env_and_config() {
     let tempdir = tempdir().unwrap();
     fs::write(
         tempdir.path().join("custom.toml"),
         r#"
-[server]
-hostname = "configured.example.test"
-cert-dir = "missing-overridden-hostname"
+cert-file = "missing-hostname-check.crt"
+key-file = "missing-hostname-check.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
 
-    let assert = Command::cargo_bin("runewarp")
+    let missing = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
+        .env_remove("RUNEWARP_RELAY_HOSTNAME")
+        .args(["relay", "--config", "custom.toml"])
+        .assert()
+        .failure();
+    let missing_stderr = String::from_utf8(missing.get_output().stderr.clone()).unwrap();
+    assert!(
+        missing_stderr.contains("hostname is required"),
+        "{missing_stderr}"
+    );
+
+    let env_overridden = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("RUNEWARP_RELAY_HOSTNAME", "env.example.test")
+        .args(["relay", "--config", "custom.toml"])
+        .assert()
+        .failure();
+    let env_stderr = String::from_utf8(env_overridden.get_output().stderr.clone()).unwrap();
+    assert!(
+        env_stderr.contains("missing-hostname-check.crt"),
+        "{env_stderr}"
+    );
+    assert!(!env_stderr.contains("hostname is required"));
+
+    let cli_overridden = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("RUNEWARP_RELAY_HOSTNAME", "bad_env_hostname.test")
         .args([
-            "server",
-            "--config",
-            "custom.toml",
-            "--hostname",
-            "overridden.example.test",
-        ])
-        .assert()
-        .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-overridden-hostname"));
-    assert!(!stderr.contains("unexpected argument '--hostname'"));
-}
-
-#[test]
-fn relay_runtime_hostname_override_can_supply_a_missing_config_hostname() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("custom.toml"),
-        r#"
-[server]
-cert-dir = "missing-runtime-hostname"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let missing_hostname = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(tempdir.path())
-        .args(["server", "--config", "custom.toml"])
-        .assert()
-        .failure();
-
-    let missing_hostname_stderr =
-        String::from_utf8(missing_hostname.get_output().stderr.clone()).unwrap();
-    assert!(missing_hostname_stderr.contains("server.hostname is required"));
-
-    let overridden = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(tempdir.path())
-        .args([
-            "server",
-            "--config",
-            "custom.toml",
-            "--hostname",
-            "runtime.example.test",
-        ])
-        .assert()
-        .failure();
-
-    let overridden_stderr = String::from_utf8(overridden.get_output().stderr.clone()).unwrap();
-    assert!(overridden_stderr.contains("missing-runtime-hostname"));
-    assert!(!overridden_stderr.contains("server.hostname is required"));
-}
-
-#[test]
-fn relay_runtime_hostname_env_override_can_supply_a_missing_config_hostname() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("custom.toml"),
-        r#"
-[server]
-cert-dir = "missing-runtime-hostname-env"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let overridden = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(tempdir.path())
-        .env("RUNEWARP_SERVER_HOSTNAME", "runtime-env.example.test")
-        .args(["server", "--config", "custom.toml"])
-        .assert()
-        .failure();
-
-    let overridden_stderr = String::from_utf8(overridden.get_output().stderr.clone()).unwrap();
-    assert!(overridden_stderr.contains("missing-runtime-hostname-env"));
-    assert!(!overridden_stderr.contains("server.hostname is required"));
-}
-
-#[test]
-fn relay_runtime_hostname_override_wins_over_environment_override() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("custom.toml"),
-        r#"
-[server]
-cert-dir = "missing-cli-wins"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(tempdir.path())
-        .env("RUNEWARP_SERVER_HOSTNAME", "env.example.test")
-        .args([
-            "server",
+            "relay",
             "--config",
             "custom.toml",
             "--hostname",
@@ -240,64 +164,48 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
         ])
         .assert()
         .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("missing-cli-wins"));
-    assert!(!stderr.contains("server.hostname is required"));
+    let cli_stderr = String::from_utf8(cli_overridden.get_output().stderr.clone()).unwrap();
+    assert!(
+        cli_stderr.contains("missing-hostname-check.crt"),
+        "{cli_stderr}"
+    );
+    assert!(!cli_stderr.contains("hostname is invalid"));
 }
 
 #[test]
-fn relay_runtime_hostname_env_override_reuses_relay_hostname_validation() {
+fn relay_runtime_hostname_validation_rejects_invalid_env_or_cli_values() {
     let tempdir = tempdir().unwrap();
     fs::write(
         tempdir.path().join("custom.toml"),
         r#"
-[server]
-cert-dir = "missing-server"
+cert-file = "missing.crt"
+key-file = "missing.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
 
-    let assert = Command::cargo_bin("runewarp")
+    let env_assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
-        .env("RUNEWARP_SERVER_HOSTNAME", "bad_hostname.test")
-        .args(["server", "--config", "custom.toml"])
+        .env("RUNEWARP_RELAY_HOSTNAME", "bad_hostname.test")
+        .args(["relay", "--config", "custom.toml"])
         .assert()
         .failure();
+    let env_stderr = String::from_utf8(env_assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        env_stderr.contains("hostname is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens"),
+        "{env_stderr}"
+    );
 
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains(
-        "server.hostname is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens"
-    ));
-}
-
-#[test]
-fn relay_runtime_hostname_override_reuses_relay_hostname_validation() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("custom.toml"),
-        r#"
-[server]
-hostname = "configured.example.test"
-cert-dir = "missing-server"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let assert = Command::cargo_bin("runewarp")
+    let cli_assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
         .args([
-            "server",
+            "relay",
             "--config",
             "custom.toml",
             "--hostname",
@@ -305,70 +213,36 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
         ])
         .assert()
         .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains(
-        "server.hostname is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens"
-    ));
+    let cli_stderr = String::from_utf8(cli_assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        cli_stderr.contains("hostname is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens"),
+        "{cli_stderr}"
+    );
 }
 
 #[test]
-fn relay_runtime_hostname_override_is_rejected_for_cert_subcommands() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args([
-            "server",
-            "--hostname",
-            "runtime.example.test",
-            "cert",
-            "renew",
-        ])
-        .assert()
-        .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("--hostname is only supported for `runewarp server`"));
-    assert!(stderr.contains("runewarp server cert init --hostname"));
+fn relay_runtime_flags_before_cert_subcommand_are_rejected() {
+    for (flag, value) in [
+        ("--hostname", "runtime.example.test"),
+        ("--control", "control.example.test"),
+        ("--ca-file", "ca.pem"),
+        ("--log-format", "json"),
+    ] {
+        let assert = Command::cargo_bin("runewarp")
+            .unwrap()
+            .args(["relay", flag, value, "cert"])
+            .assert()
+            .failure();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert!(
+            stderr.contains(flag) && stderr.contains("runewarp relay"),
+            "expected clear rejection for `{flag}` before `cert`, got: {stderr}"
+        );
+    }
 }
 
 #[test]
-fn relay_reports_missing_material_files_with_a_recovery_hint() {
-    let tempdir = tempdir().unwrap();
-    fs::create_dir(tempdir.path().join("server-cert")).unwrap();
-    fs::write(
-        tempdir.path().join("server-cert/server.crt"),
-        "placeholder certificate",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("custom.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(tempdir.path())
-        .args(["server", "--config", "custom.toml"])
-        .assert()
-        .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("server-cert/server.key"));
-    assert!(stderr.contains("server-cert/server-ca.crt"));
-    assert!(stderr.contains("runewarp server cert init --config custom.toml"));
-}
-
-#[test]
-fn relay_uses_the_default_material_dir_when_config_omits_it() {
+fn relay_uses_default_cert_and_key_paths_when_omitted() {
     let tempdir = tempdir().unwrap();
     let xdg_config_home = tempdir.path().join("xdg-config");
     let xdg_data_home = tempdir.path().join("xdg-data");
@@ -379,23 +253,17 @@ fn relay_uses_the_default_material_dir_when_config_omits_it() {
         .current_dir(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("XDG_DATA_HOME", &xdg_data_home)
-        .args([
-            "server",
-            "cert",
-            "init",
-            "--hostname",
-            "tunnel.example.test",
-        ])
+        .args(["relay", "cert", "--hostname", "tunnel.example.test"])
         .assert()
         .success();
 
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[[tunnel]]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -405,33 +273,35 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
         .current_dir(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("XDG_DATA_HOME", &xdg_data_home)
-        .args(["server", "--config", "server.toml"])
+        .args(["relay", "--config", "relay.toml"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-
-    assert!(stderr.contains("server.tunnels[].public-hostnames is required"));
-    assert!(!stderr.contains("server.cert-dir"));
+    assert!(
+        stderr.contains("tunnel[].hostnames is required"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cert-file"));
+    assert!(!stderr.contains("key-file"));
 }
 
 #[test]
-fn relay_does_not_create_the_default_acme_state_dir_when_validation_fails() {
+fn relay_does_not_create_default_acme_state_dir_when_validation_fails() {
     let tempdir = tempdir().unwrap();
     let xdg_state_home = tempdir.path().join("xdg-state");
-    let default_state_dir = xdg_state_home.join("runewarp/server/acme");
+    let default_state_dir = xdg_state_home.join("runewarp/relay/acme");
 
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
 
-[server.acme]
+[acme]
 email = "admin@example.test"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -440,51 +310,54 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
         .unwrap()
         .current_dir(tempdir.path())
         .env("XDG_STATE_HOME", &xdg_state_home)
-        .args(["server", "--config", "server.toml"])
+        .args(["relay", "--config", "relay.toml"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-
-    assert!(stderr.contains("server.tunnels[].public-hostnames is required"));
-    assert!(!stderr.contains("server.acme.state-dir"));
+    assert!(
+        stderr.contains("tunnel[].hostnames is required"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("acme.state-dir"));
     assert!(!default_state_dir.exists());
 }
 
 #[test]
-fn relay_does_not_create_the_default_acme_state_dir_for_invalid_dual_mode_config() {
+fn relay_rejects_dual_mode_acme_and_manual_cert_files() {
     let tempdir = tempdir().unwrap();
     let xdg_state_home = tempdir.path().join("xdg-state");
-    let default_state_dir = xdg_state_home.join("runewarp/server/acme");
+    let default_state_dir = xdg_state_home.join("runewarp/relay/acme");
 
     Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
         .args([
-            "server",
+            "relay",
             "cert",
-            "init",
-            "--dir",
-            "server-cert",
             "--hostname",
             "tunnel.example.test",
+            "--cert-file",
+            "relay.crt",
+            "--key-file",
+            "relay.key",
         ])
         .assert()
         .success();
 
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 
-[server.acme]
+[acme]
 email = "admin@example.test"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -493,13 +366,15 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
         .unwrap()
         .current_dir(tempdir.path())
         .env("XDG_STATE_HOME", &xdg_state_home)
-        .args(["server", "--config", "server.toml"])
+        .args(["relay", "--config", "relay.toml"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-
-    assert!(stderr.contains("[server.acme] and server.cert-dir are mutually exclusive"));
+    assert!(
+        stderr.contains("[acme] and cert-file/key-file are mutually exclusive"),
+        "{stderr}"
+    );
     assert!(!default_state_dir.exists());
 }
 
@@ -513,98 +388,121 @@ fn relay_runtime_bind_failures_are_logged_as_runtime_errors()
     Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
         .args([
-            "server",
+            "relay",
             "cert",
-            "init",
-            "--dir",
-            "server-cert",
             "--hostname",
             "tunnel.example.test",
+            "--cert-file",
+            "relay.crt",
+            "--key-file",
+            "relay.key",
         ])
         .assert()
         .success();
 
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "{visitor_bind_address}"
-tunnel-bind-address = "127.0.0.1:0"
+cert-file = "relay.crt"
+key-file = "relay.key"
+visitor-listeners = ["{visitor_bind_address}"]
+tunnel-listeners = ["127.0.0.1:0"]
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
         ),
     )?;
 
     let assert = Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
-        .args(["server", "--config", "server.toml"])
+        .args(["relay", "--config", "relay.toml"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
 
     assert!(stderr.contains("ERROR"));
-    assert!(stderr.contains("failed to bind server.public-bind-address"));
+    assert!(
+        stderr.contains("failed to bind visitor-listeners"),
+        "{stderr}"
+    );
     Ok(())
 }
 
 #[test]
-fn relay_runtime_control_address_override_is_rejected_for_cert_subcommands() {
+fn relay_ca_file_fails_closed_even_in_static_mode() {
+    let tempdir = tempdir().unwrap();
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )
+    .unwrap();
+
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
+        .current_dir(tempdir.path())
         .args([
-            "server",
-            "--control-address",
-            "control.example.test",
-            "cert",
-            "renew",
+            "relay",
+            "--config",
+            "relay.toml",
+            "--ca-file",
+            "missing-ca.pem",
         ])
         .assert()
         .failure();
-
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("--control-address is only supported for `runewarp server`"));
+    assert!(stderr.contains("ca-file"), "{stderr}");
 }
 
 #[test]
-fn relay_runtime_cli_control_address_overrides_config() -> Result<(), Box<dyn std::error::Error>> {
+fn relay_runtime_cli_control_overrides_config() -> Result<(), Box<dyn std::error::Error>> {
     let tempdir = tempdir()?;
-    runewarp::initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
+    let hostname = RelayHostname::try_from("tunnel.example.test").map_err(|e| e.to_string())?;
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
     )?;
-    common::write_relay_identity_key(&tempdir.path().join("server-identity/server.key"));
+    common::write_relay_identity_key(&tempdir.path().join("relay-identity/identity.key"));
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         r#"
-[control]
-address = "configured.example.test"
-
-[server]
+control = "configured.example.test"
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-identity-key = "server-identity/server.key"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
+cert-file = "relay.crt"
+key-file = "relay.key"
+identity-key = "relay-identity/identity.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
 "#,
     )?;
 
-    // Managed empty authorization binds successfully, then the Managed session
-    // keeps reconnecting to Control. Bound the wait so the CLI assertion stays
-    // about address precedence rather than Control availability.
     let assert = Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
         .args([
-            "server",
+            "relay",
             "--config",
-            "server.toml",
-            "--control-address",
+            "relay.toml",
+            "--control",
             "override.example.test",
         ])
         .timeout(std::time::Duration::from_secs(2))
@@ -615,10 +513,9 @@ tunnel-bind-address = "127.0.0.1:0"
     assert!(
         stderr.contains("server public listener ready")
             || stderr.contains("server tunnel listener ready"),
-        "managed Server should bind before Control reconnect loops: {stderr}"
+        "managed Relay should bind before Control reconnect loops: {stderr}"
     );
     assert!(!stderr.contains("configured.example.test"));
-    assert!(!stderr.contains("control.address is required"));
     Ok(())
 }
 
@@ -629,13 +526,13 @@ fn relay_rejects_endpoint_credentials_without_printing_them() {
         tempdir.path().join("custom.toml"),
         r#"
 otlp-traces-endpoint = "http://collector:hunter2-marker@otel.example.test/v1/traces?token=query-marker"
-
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "missing-server"
+cert-file = "missing.crt"
+key-file = "missing.key"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -643,7 +540,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
-        .args(["server", "--config", "custom.toml"])
+        .args(["relay", "--config", "custom.toml"])
         .assert()
         .failure();
 
@@ -655,31 +552,29 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn managed_relay_reads_its_identity_key_from_the_xdg_default_path() {
+fn managed_relay_reads_its_identity_key_from_xdg_relay_default_path() {
     let tempdir = tempdir().unwrap();
     let xdg_config_home = tempdir.path().join("xdg-config");
     let xdg_data_home = tempdir.path().join("xdg-data");
     fs::create_dir_all(xdg_config_home.join("runewarp")).unwrap();
-    runewarp::initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
     )
     .unwrap();
-    // `[[server.tunnels]]` is invalid in managed mode, so validation always fails and the Server
-    // never starts; the test only observes whether the identity key was found.
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         r#"
-[control]
-address = "control.example.test"
-
-[server]
+control = "control.example.test"
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -689,26 +584,26 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
             .current_dir(tempdir.path())
             .env("XDG_CONFIG_HOME", &xdg_config_home)
             .env("XDG_DATA_HOME", &xdg_data_home)
-            .args(["server", "--config", "server.toml"])
+            .args(["relay", "--config", "relay.toml"])
             .assert()
             .failure();
         String::from_utf8(assert.get_output().stderr.clone()).unwrap()
     };
 
-    // A key left at the pre-#316 directory layout is not read.
-    common::write_relay_identity_key(&xdg_data_home.join("runewarp/server/identity/server.key"));
-    let legacy = run();
+    // Legacy v0.2 path runewarp/server/identity.key is not read.
     common::write_relay_identity_key(&xdg_data_home.join("runewarp/server/identity.key"));
+    let legacy = run();
+    common::write_relay_identity_key(&xdg_data_home.join("runewarp/relay/identity.key"));
     let current = run();
 
     assert!(
         legacy.contains(&format!(
-            "server.identity-key file not found: {}",
-            xdg_data_home.join("runewarp/server/identity.key").display()
+            "identity-key file not found: {}",
+            xdg_data_home.join("runewarp/relay/identity.key").display()
         )),
         "{legacy}"
     );
-    assert!(!current.contains("server.identity-key"), "{current}");
+    assert!(!current.contains("identity-key"), "{current}");
     assert!(
         current.contains("may not be configured in managed mode"),
         "{current}"

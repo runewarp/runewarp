@@ -1,9 +1,10 @@
 use std::error::Error;
 use std::fs;
 
+use rcgen::generate_simple_self_signed;
 use runewarp::{
     EndpointConfigResolutionDefaults, EndpointConfigResolutionError, EndpointRuntimeArgs, LogLevel,
-    SelectedEndpointConfig, ServiceCertConfig, resolve_selected_endpoint_config,
+    RelayTrust, SelectedEndpointConfig, resolve_selected_endpoint_config,
 };
 use tempfile::tempdir;
 
@@ -11,27 +12,15 @@ use tempfile::tempdir;
 fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_paths()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
-    let identity_key = directory.path().join("client-identity/client.key");
+    let identity_key = directory.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
-    let config_path = directory.path().join("client.toml");
-    fs::write(
-        &config_path,
-        "[client]\nserver-address = \"configured.example.test\"\n",
-    )?;
-    let other_role_path = directory.path().join("server.toml");
-    fs::write(
-        &other_role_path,
-        "[server]\nhostname = \"server.example.test\"\n",
-    )?;
-    let defaults = EndpointConfigResolutionDefaults {
-        identity_key,
-        service_cert_directory: directory.path().join("unused-public-cert"),
-    };
+    let config_path = directory.path().join("config.toml");
+    fs::write(&config_path, "relays = [\"configured.example.test\"]\n")?;
+    let defaults = EndpointConfigResolutionDefaults { identity_key };
     for selected in [
         SelectedEndpointConfig::None,
         SelectedEndpointConfig::Explicit(config_path.clone()),
         SelectedEndpointConfig::Discovered(config_path),
-        SelectedEndpointConfig::Explicit(other_role_path),
     ] {
         for count in [256, 257] {
             let runtime = EndpointRuntimeArgs {
@@ -40,6 +29,7 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
                     .collect(),
                 backend_address: Some("localhost:8443".to_owned()),
                 control_address: None,
+                ca_file: None,
                 log_format: None,
             };
             match resolve_selected_endpoint_config(selected.clone(), &runtime, &defaults) {
@@ -50,17 +40,15 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
                         "edge-255.example.test"
                     );
                 }
-                Ok(_) => panic!("{selected:?} must reject 257 effective static Server addresses"),
+                Ok(_) => panic!("{selected:?} must reject 257 effective static Relay addresses"),
                 Err(error) if count == 257 => {
                     let messages = error
                         .validation_messages()
                         .expect("an effective list exceeding the cap is a validation error");
                     assert!(
-                        messages
-                            .iter()
-                            .any(|message| message.contains("client.server-addresses")
-                                && message.contains("at most 256")
-                                && message.contains("static")),
+                        messages.iter().any(|message| message.contains("relays")
+                            && message.contains("at most 256")
+                            && message.contains("static")),
                         "{selected:?}: {error}"
                     );
                 }
@@ -72,16 +60,13 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
 }
 
 #[test]
-fn runtime_relay_address_overrides_replace_invalid_file_lists_before_validation()
+fn runtime_relay_overrides_replace_invalid_file_lists_before_validation()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
-    let identity_key = directory.path().join("client-identity/client.key");
+    let identity_key = directory.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
-    let path = directory.path().join("client.toml");
-    let defaults = EndpointConfigResolutionDefaults {
-        identity_key,
-        service_cert_directory: directory.path().join("unused-public-cert"),
-    };
+    let path = directory.path().join("config.toml");
+    let defaults = EndpointConfigResolutionDefaults { identity_key };
     let oversized = (0..257)
         .map(|index| format!("\"edge-{index}.example.test\""))
         .collect::<Vec<_>>()
@@ -91,11 +76,7 @@ fn runtime_relay_address_overrides_replace_invalid_file_lists_before_validation(
         r#"["invalid/address"]"#.to_owned(),
         format!("[{oversized}]"),
     ] {
-        // Both raw address keys are present and invalid until runtime overrides replace them.
-        fs::write(
-            &path,
-            format!("[client]\nserver-address = \"invalid/address\"\nserver-addresses = {list}\n"),
-        )?;
+        fs::write(&path, format!("relays = {list}\n"))?;
         for addresses in [
             vec!["Primary.Example.Test.".to_owned()],
             vec![
@@ -109,6 +90,7 @@ fn runtime_relay_address_overrides_replace_invalid_file_lists_before_validation(
                     relay_addresses: addresses.clone(),
                     backend_address: Some("localhost:8443".to_owned()),
                     control_address: None,
+                    ca_file: None,
                     log_format: None,
                 },
                 &defaults,
@@ -127,11 +109,13 @@ fn runtime_relay_address_overrides_replace_invalid_file_lists_before_validation(
 }
 
 #[test]
-fn cli_only_resolution_uses_the_runtime_owned_endpoint_retry_defaults() -> Result<(), Box<dyn Error>>
-{
+fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
+    let ca_path = tempdir.path().join("relay.crt");
+    let cert = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])?;
+    fs::write(&ca_path, cert.cert.pem())?;
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
@@ -139,18 +123,18 @@ fn cli_only_resolution_uses_the_runtime_owned_endpoint_retry_defaults() -> Resul
             relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
             backend_address: Some("localhost:8443".to_owned()),
             control_address: None,
+            ca_file: Some(ca_path.clone()),
             log_format: None,
         },
         &EndpointConfigResolutionDefaults {
             identity_key: identity_key.clone(),
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
         },
     )?;
 
     assert_eq!(settings.relay_hostname.as_str(), "tunnel.example.test");
     assert_eq!(settings.relay_port, 443);
     assert_eq!(settings.log_level, LogLevel::Info);
-    assert_eq!(settings.relay_trust, runewarp::RelayTrust::System);
+    assert_eq!(settings.relay_trust, RelayTrust::CaFile(ca_path));
     assert_eq!(settings.identity_key, identity_key);
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
@@ -159,10 +143,9 @@ fn cli_only_resolution_uses_the_runtime_owned_endpoint_retry_defaults() -> Resul
 }
 
 #[test]
-fn cli_only_resolution_requires_backend_address_without_a_selected_config()
--> Result<(), Box<dyn Error>> {
+fn cli_only_resolution_requires_backend_without_a_selected_config() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
 
     let error = resolve_selected_endpoint_config(
@@ -171,14 +154,12 @@ fn cli_only_resolution_requires_backend_address_without_a_selected_config()
             relay_addresses: vec!["tunnel.example.test".to_owned()],
             backend_address: None,
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )
-    .expect_err("expected backend-address validation error");
+    .expect_err("expected backend validation error");
 
     match error {
         EndpointConfigResolutionError::Validation {
@@ -188,7 +169,7 @@ fn cli_only_resolution_requires_backend_address_without_a_selected_config()
             assert_eq!(messages.len(), 1);
             assert_eq!(
                 messages[0],
-                "--backend-address is required when no selected client config is available"
+                "--backend is required when no endpoint config is selected"
             );
         }
         other => panic!("expected a CLI-only validation error, got {other}"),
@@ -198,10 +179,10 @@ fn cli_only_resolution_requires_backend_address_without_a_selected_config()
 }
 
 #[test]
-fn cli_only_resolution_accepts_repeated_relay_address_flags_without_a_selected_config()
+fn cli_only_resolution_accepts_repeated_relay_flags_without_a_selected_config()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
 
     let settings = resolve_selected_endpoint_config(
@@ -213,12 +194,10 @@ fn cli_only_resolution_accepts_repeated_relay_address_flags_without_a_selected_c
             ],
             backend_address: Some("localhost:8443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
     assert_eq!(settings.relay_addresses.len(), 2);
@@ -236,56 +215,41 @@ fn cli_only_resolution_accepts_repeated_relay_address_flags_without_a_selected_c
 }
 
 #[test]
-fn selected_config_without_an_endpoint_section_can_still_resolve_from_runtime_flags()
--> Result<(), Box<dyn Error>> {
+fn selected_config_rejects_relay_only_keys_under_hard_break() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
     fs::write(
         tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-"#,
+        "hostname = \"tunnel.example.test\"\n",
     )?;
 
-    let settings = resolve_selected_endpoint_config(
+    let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs {
             relay_addresses: vec!["tunnel.example.test:9443".to_owned()],
             backend_address: Some("backend.internal:443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
-    )?;
-
-    assert_eq!(settings.relay_hostname.as_str(), "tunnel.example.test");
-    assert_eq!(settings.relay_port, 9443);
-    assert_eq!(settings.log_level, LogLevel::Info);
-    assert_eq!(settings.services.len(), 1);
-    assert_eq!(settings.services[0].public_hostnames, None);
-    assert_eq!(settings.services[0].backend_address, "backend.internal:443");
+        &EndpointConfigResolutionDefaults { identity_key },
+    )
+    .expect_err("Relay-only key in config.toml must be rejected");
+    assert!(
+        error.to_string().contains("unknown field `hostname`"),
+        "{error}"
+    );
     Ok(())
 }
 
 #[test]
-fn relay_address_runtime_flag_overrides_a_selected_config_before_validation()
--> Result<(), Box<dyn Error>> {
+fn relay_runtime_flag_overrides_a_selected_config_before_validation() -> Result<(), Box<dyn Error>>
+{
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-log-level = "off"
-
-[client]
-"#,
-    )?;
+    fs::write(tempdir.path().join("config.toml"), "log-level = \"off\"\n")?;
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
@@ -293,12 +257,10 @@ log-level = "off"
             relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
             backend_address: Some("backend.internal:443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
     assert_eq!(settings.relay_hostname.as_str(), "tunnel.example.test");
@@ -311,19 +273,13 @@ log-level = "off"
 }
 
 #[test]
-fn relay_address_runtime_flag_rescues_an_invalid_selected_config_value()
--> Result<(), Box<dyn Error>> {
+fn relay_runtime_flag_rescues_an_invalid_selected_config_value() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
     fs::write(
         tempdir.path().join("config.toml"),
-        r#"
-log-level = "off"
-
-[client]
-server-address = "127.0.0.1:443"
-"#,
+        "log-level = \"off\"\nrelays = [\"127.0.0.1:443\"]\n",
     )?;
 
     let settings = resolve_selected_endpoint_config(
@@ -332,85 +288,31 @@ server-address = "127.0.0.1:443"
             relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
             backend_address: Some("backend.internal:443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
     assert_eq!(settings.relay_hostname.as_str(), "tunnel.example.test");
     assert_eq!(settings.relay_port, 443);
     assert_eq!(settings.log_level, LogLevel::Off);
-    assert_eq!(settings.services.len(), 1);
-    assert_eq!(settings.services[0].public_hostnames, None);
-    assert_eq!(settings.services[0].backend_address, "backend.internal:443");
     Ok(())
 }
 
 #[test]
-fn repeated_relay_address_runtime_flags_replace_either_config_target_shape()
+fn backend_runtime_flag_is_rejected_when_selected_config_already_has_serve_blocks()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
+relays = ["tunnel.example.test"]
 
-[[client.services]]
-backend-address = "backend.internal:443"
-"#,
-    )?;
-
-    let settings = resolve_selected_endpoint_config(
-        SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec![
-                "Tunnel.Example.Test.".to_owned(),
-                "backup.example.test:9443".to_owned(),
-            ],
-            backend_address: None,
-            control_address: None,
-            log_format: None,
-        },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
-    )?;
-
-    assert_eq!(settings.relay_addresses.len(), 2);
-    assert_eq!(
-        settings.relay_addresses[0].hostname().as_str(),
-        "tunnel.example.test"
-    );
-    assert_eq!(settings.relay_addresses[0].port(), 443);
-    assert_eq!(
-        settings.relay_addresses[1].hostname().as_str(),
-        "backup.example.test"
-    );
-    assert_eq!(settings.relay_addresses[1].port(), 9443);
-    Ok(())
-}
-
-#[test]
-fn backend_address_runtime_flag_is_rejected_when_selected_config_already_has_services()
--> Result<(), Box<dyn Error>> {
-    let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
-    write_identity_material(&identity_key)?;
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[client]
-server-address = "tunnel.example.test"
-
-[[client.services]]
-backend-address = "backend.internal:443"
+[[serve]]
+backend = "backend.internal:443"
 "#,
     )?;
 
@@ -420,14 +322,12 @@ backend-address = "backend.internal:443"
             relay_addresses: Vec::new(),
             backend_address: Some("override.internal:8443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )
-    .expect_err("expected backend-address conflict");
+    .expect_err("expected backend conflict");
 
     let messages = error
         .validation_messages()
@@ -435,25 +335,24 @@ backend-address = "backend.internal:443"
     assert_eq!(messages.len(), 1);
     assert_eq!(
         messages[0],
-        "--backend-address may be used only when the selected config contributes no [[client.services]] blocks"
+        "--backend may be used only when the selected config contributes no [[serve]] blocks"
     );
     Ok(())
 }
 
 #[test]
-fn malformed_selected_services_are_not_masked_by_backend_address_runtime_flags()
+fn malformed_selected_serve_blocks_are_not_masked_by_backend_runtime_flags()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
+relays = ["tunnel.example.test"]
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
+[[serve]]
+hostnames = ["app.example.test"]
 "#,
     )?;
 
@@ -463,30 +362,30 @@ public-hostnames = ["app.example.test"]
             relay_addresses: Vec::new(),
             backend_address: Some("override.internal:8443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("expected malformed service validation");
 
     let messages = error
         .validation_messages()
         .expect("selected config validation messages");
-    assert!(messages.contains(
-        &"--backend-address may be used only when the selected config contributes no [[client.services]] blocks"
-            .to_owned()
-    ));
-    assert!(messages.contains(&"client.services[].backend-address is required".to_owned()));
+    assert!(
+        messages.contains(
+            &"--backend may be used only when the selected config contributes no [[serve]] blocks"
+                .to_owned()
+        )
+    );
+    assert!(messages.contains(&"serve[].backend is required".to_owned()));
     Ok(())
 }
 
 #[test]
 fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
 
     let error = resolve_selected_endpoint_config(
@@ -495,12 +394,10 @@ fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dy
             relay_addresses: vec!["127.0.0.1:443".to_owned()],
             backend_address: Some("backend.internal:443".to_owned()),
             control_address: None,
+            ca_file: None,
             log_format: None,
         },
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: tempdir.path().join("unused-public-cert"),
-        },
+        &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("expected IP literal validation");
 
@@ -508,47 +405,46 @@ fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dy
         .validation_messages()
         .expect("CLI-only validation messages");
     assert!(
-        messages.contains(
-            &"client.server-address is invalid: IP literals are not supported".to_owned()
-        )
+        messages
+            .iter()
+            .any(|m| m.contains("relays") && m.contains("IP literals are not supported")),
+        "{messages:?}"
     );
     Ok(())
 }
 
 #[test]
-fn selected_config_uses_the_injected_default_public_cert_dir_for_terminate_mode()
--> Result<(), Box<dyn Error>> {
+fn cli_ca_file_overrides_toml_ca_file_and_validates_bundle() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
-    let identity_key = tempdir.path().join("client-identity/client.key");
-    let service_cert_directory = tempdir.path().join("xdg-data/client/public-cert");
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
-    fs::create_dir_all(&service_cert_directory)?;
+    let good_ca = tempdir.path().join("good-ca.pem");
+    let cert = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])?;
+    fs::write(&good_ca, cert.cert.pem())?;
     fs::write(
         tempdir.path().join("config.toml"),
         r#"
-[client]
-server-address = "tunnel.example.test"
+relays = ["tunnel.example.test"]
+ca-file = "missing-in-toml.pem"
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "backend.internal:443"
-tls-mode = "terminate"
+[[serve]]
+backend = "backend.internal:443"
 "#,
     )?;
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs::default(),
-        &EndpointConfigResolutionDefaults {
-            identity_key,
-            service_cert_directory: service_cert_directory.clone(),
+        &EndpointRuntimeArgs {
+            relay_addresses: Vec::new(),
+            backend_address: None,
+            control_address: None,
+            ca_file: Some(good_ca.clone()),
+            log_format: None,
         },
+        &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
-    assert!(matches!(
-        settings.service_cert_config,
-        Some(ServiceCertConfig::Manual { directory }) if directory == service_cert_directory
-    ));
+    assert_eq!(settings.relay_trust, RelayTrust::CaFile(good_ca));
     Ok(())
 }
 

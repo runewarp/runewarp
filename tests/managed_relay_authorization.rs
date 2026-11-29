@@ -28,7 +28,7 @@ use runewarp::{
     ControlAddress, ControlRoleIdentityMaterial, ControlTrust, ManagedSession, ManagedSessionEvent,
     ManagedSessionRole, OrderlyShutdown, PreparedEndpoint, PreparedRelay,
     QUIC_CLOSE_FLUSH_DURATION, RelayHostname, SessionMaterial, ShutdownMode,
-    initialize_manual_relay_certificate, load_endpoint_config, load_relay_config,
+    generate_self_signed_relay_certificate, load_endpoint_config, load_relay_config,
     make_endpoint_tunnel_h3_config, tunnel::EndpointTunnel,
 };
 use rustls::RootCertStore;
@@ -225,41 +225,40 @@ impl ManagedRelayHarness {
         let material = generate_control_mtls_material("runewarp-server-a");
         let control = ControlFixture::start(&material).await;
 
-        initialize_manual_relay_certificate(
-            tempdir.path().join("server-cert").as_path(),
-            RELAY_HOSTNAME,
+        let relay_hostname = RelayHostname::try_from(RELAY_HOSTNAME).unwrap();
+        generate_self_signed_relay_certificate(
+            &tempdir.path().join("relay-cert/relay.crt"),
+            &tempdir.path().join("relay-cert/relay.key"),
+            &relay_hostname,
         )
         .unwrap();
         let control_paths =
             write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
         write_control_endpoint_as_relay_identity(
-            &tempdir.path().join("server-identity/server.key"),
+            &tempdir.path().join("relay-identity/identity.key"),
             &material,
         );
 
         fs::write(
-            tempdir.path().join("config.toml"),
+            tempdir.path().join("relay.toml"),
             format!(
                 r#"
-[control]
-address = "localhost:{}"
-trust = "ca-file"
+control = "localhost:{}"
 ca-file = "control/ca.crt"
-
-[server]
 hostname = "{RELAY_HOSTNAME}"
-cert-dir = "server-cert"
-identity-key = "server-identity/server.key"
-readiness-bind-address = "127.0.0.1:0"
-public-bind-address = "127.0.0.1:0"
-tunnel-bind-address = "127.0.0.1:0"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+identity-key = "relay-identity/identity.key"
+readiness-listeners = ["127.0.0.1:0"]
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
 "#,
                 control.port
             ),
         )
         .unwrap();
 
-        let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
+        let settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
         assert!(settings.tunnels.is_empty());
 
         let relay = PreparedRelay::bind_listeners(
@@ -288,7 +287,7 @@ tunnel-bind-address = "127.0.0.1:0"
             control_hostname: "localhost".to_owned(),
             trust: ControlTrust::CaFile(control_paths.ca_cert),
             identity: ControlRoleIdentityMaterial::relay(
-                tempdir.path().join("server-identity").join("server.key"),
+                tempdir.path().join("relay-identity").join("identity.key"),
             ),
         };
         let mut session = ManagedSession::new(
@@ -621,8 +620,7 @@ async fn connect_event_follower(
 ) -> EndpointTunnel {
     let mut roots = RootCertStore::empty();
     for certificate in
-        CertificateDer::pem_file_iter(harness._tempdir.path().join("server-cert/server-ca.crt"))
-            .unwrap()
+        CertificateDer::pem_file_iter(harness._tempdir.path().join("relay-cert/relay.crt")).unwrap()
     {
         roots.add(certificate.unwrap()).unwrap();
     }
@@ -1526,14 +1524,12 @@ fn write_endpoint_config(
         &path,
         format!(
             r#"
-[client]
-server-address = "{RELAY_HOSTNAME}"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["{RELAY_HOSTNAME}"]
+ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/client.key"
 
-[[client.services]]
-backend-address = "{backend_addr}"
+[[serve]]
+backend = "{backend_addr}"
 "#
         ),
     )
@@ -1552,19 +1548,17 @@ fn write_dual_hostname_endpoint_config(
         &path,
         format!(
             r#"
-[client]
-server-address = "{RELAY_HOSTNAME}"
-server-trust = "ca-file"
-server-ca-file = "server-cert/server-ca.crt"
+relays = ["{RELAY_HOSTNAME}"]
+ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/client.key"
 
-[[client.services]]
-public-hostnames = ["{APP_HOSTNAME}"]
-backend-address = "{app_backend_addr}"
+[[serve]]
+hostnames = ["{APP_HOSTNAME}"]
+backend = "{app_backend_addr}"
 
-[[client.services]]
-public-hostnames = ["{API_HOSTNAME}"]
-backend-address = "{api_backend_addr}"
+[[serve]]
+hostnames = ["{API_HOSTNAME}"]
+backend = "{api_backend_addr}"
 "#
         ),
     )

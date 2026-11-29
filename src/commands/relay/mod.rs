@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use runewarp::{RelayRuntime, RelayRuntimeArgs, ShutdownMode, resolve_relay_config_from_cli};
 
 use crate::cli;
@@ -7,32 +9,39 @@ use crate::error_handling::logged_runtime_failure;
 
 mod cert;
 
-pub(crate) async fn run(command: cli::RelayArgs) -> CommandResult {
+pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> CommandResult {
     let runtime = RelayRuntimeArgs {
         hostname: command.hostname,
-        control_address: command.control_address,
+        control_address: command.control,
+        ca_file: command.ca_file,
         log_format: command.log_format.map(Into::into),
     };
-    let config = command.config;
     if let Some(cli::RelaySubcommand::Cert(command)) = command.command {
         if let Some(hostname) = runtime.hostname {
             return Err(format!(
-                "--hostname is only supported for `runewarp server`, not `runewarp server cert ...` \
-                 (got `{hostname}`). Use `runewarp server cert init --hostname ...` or \
-                 `runewarp server cert rotate-ca --hostname ...` for certificate commands."
+                "--hostname before `cert` is only supported for `runewarp relay`, not `runewarp relay cert` \
+                 (got `{hostname}`). Pass it after `cert`: `runewarp relay cert --hostname ...`."
             )
             .into());
         }
         if let Some(control_address) = runtime.control_address {
             return Err(format!(
-                "--control-address is only supported for `runewarp server`, not `runewarp server cert ...` \
+                "--control is only supported for `runewarp relay`, not `runewarp relay cert` \
                  (got `{control_address}`)."
+            )
+            .into());
+        }
+        if let Some(ca_file) = runtime.ca_file {
+            return Err(format!(
+                "--ca-file is only supported for `runewarp relay`, not `runewarp relay cert` \
+                 (got `{}`).",
+                ca_file.display()
             )
             .into());
         }
         if runtime.log_format.is_some() {
             return Err(
-                "--log-format is only supported for `runewarp server`, not `runewarp server cert ...`"
+                "--log-format is only supported for `runewarp relay`, not `runewarp relay cert`"
                     .into(),
             );
         }

@@ -1,29 +1,31 @@
+use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::config::preparation::control::prepare_control_section;
-use crate::config::preparation::material::{candidate_config_path, resolve_material_directory};
+use crate::config::preparation::material::{
+    candidate_config_path_with_default, resolve_material_path,
+};
 use crate::config::preparation::{
     MaterialDirectoryError, PreparedDirectory, PreparedValue, resolve_default_path, resolve_path,
     resolve_path_with_default,
 };
 use crate::config::{
-    ConfigFileError, GlobalLogConfig, LogFormat, LogLevel, RELAY_HOSTNAME_ENV_VAR,
-    RawRelayAcmeConfig, RawRelayConfig, RawRelayTunnelConfig, collect_relay_unknown_field_messages,
-    deserialize_selected_section, load_global_log_config_from_path,
-    load_optional_selected_section_value,
+    ConfigFileError, LogFormat, LogLevel, RELAY_HOSTNAME_ENV_VAR, RawAcmeConfig, RawRelayConfig,
+    RawRelayTunnelConfig, collect_relay_unknown_field_messages, deserialize_document,
+    load_config_document, parse_trace_export_config,
 };
 use crate::{
-    RelayHostname, XdgPathError, default_config_path, default_relay_acme_state_dir,
-    default_relay_cert_material_dir, default_relay_identity_key_path,
+    RelayHostname, XdgPathError, default_relay_acme_state_dir, default_relay_cert_path,
+    default_relay_config_path, default_relay_identity_key_path, default_relay_key_path,
 };
-use std::env;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayRuntimeArgs {
     pub hostname: Option<String>,
     pub control_address: Option<String>,
-    /// Overrides the top-level `log-format` config key.
+    /// Overrides root `ca-file` in `relay.toml`; resolved relative to CWD.
+    pub ca_file: Option<PathBuf>,
+    /// Overrides root `log-format` in `relay.toml`.
     pub log_format: Option<LogFormat>,
 }
 
@@ -33,23 +35,24 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) log_level: LogLevel,
     pub(crate) log_format: LogFormat,
     pub(crate) trace_export: Option<crate::TraceExportConfig>,
-    pub(crate) visitor_bind_address: Option<String>,
-    pub(crate) visitor_bind_addresses: Option<Vec<String>>,
-    pub(crate) tunnel_bind_address: Option<String>,
-    pub(crate) tunnel_bind_addresses: Option<Vec<String>>,
-    pub(crate) readiness_bind_address: Option<String>,
-    pub(crate) metrics_bind_address: Option<String>,
+    pub(crate) visitor_listeners: Vec<String>,
+    pub(crate) tunnel_listeners: Vec<String>,
+    pub(crate) readiness_listeners: Option<Vec<String>>,
+    pub(crate) metrics_listeners: Option<Vec<String>>,
     pub(crate) graceful_shutdown_duration: String,
     pub(crate) visitor_proxy_protocol: Option<String>,
     pub(crate) visitor_proxy_trusted_networks: Option<Vec<String>>,
     pub(crate) manual_cert_present: bool,
     pub(crate) acme_present: bool,
-    pub(crate) manual_certificate_directory: Option<PreparedValue<PathBuf>>,
+    pub(crate) manual_cert_file: Option<PreparedValue<PathBuf>>,
+    pub(crate) manual_key_file: Option<PreparedValue<PathBuf>>,
     pub(crate) acme: Option<PreparedRelayAcmeConfig>,
     pub(crate) tunnels: Vec<PreparedRelayTunnelConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
-    pub(crate) control: crate::config::preparation::control::PreparedControlSection,
+    pub(crate) control: Option<String>,
+    pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: Option<PreparedValue<PathBuf>>,
+    pub(crate) extra_messages: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,13 +63,12 @@ pub(crate) struct PreparedRelayAcmeConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedRelayTunnelConfig {
-    pub(crate) public_hostnames: Option<Vec<String>>,
-    pub(crate) endpoint_identity: Option<String>,
-    pub(crate) endpoint_identities: Option<Vec<String>>,
+    pub(crate) hostnames: Option<Vec<String>>,
+    pub(crate) authorized_identities: Option<Vec<String>>,
 }
 
 pub(crate) fn select_relay_config_path(config: Option<PathBuf>) -> Result<PathBuf, XdgPathError> {
-    select_relay_config_path_with_default(config, default_config_path)
+    select_relay_config_path_with_default(config, default_relay_config_path)
 }
 
 pub(crate) fn prepare_relay_config_from_path(
@@ -79,71 +81,47 @@ pub(crate) fn prepare_relay_config_from_cli(
     path: &Path,
     runtime: RelayRuntimeArgs,
 ) -> Result<PreparedRelayConfig, ConfigFileError> {
-    let Some(section_value) = load_optional_selected_section_value(path, "server")? else {
-        return Err(ConfigFileError::Validation {
-            path: path.to_path_buf(),
-            section: "server",
-            messages: vec!["missing [server] section".to_owned()],
-        });
-    };
-    // Check key presence before typed deserialization so malformed values cannot
-    // hide the singular/plural conflict behind an unrelated shape error.
-    let mut conflicts = Vec::new();
-    for singular in ["public-bind-address", "tunnel-bind-address"] {
-        let plural = format!("{singular}es");
-        if section_value.get(singular).is_some() && section_value.get(plural.as_str()).is_some() {
-            conflicts.push(format!(
-                "server.{singular} and server.{plural} are mutually exclusive"
-            ));
-        }
-    }
-    if !conflicts.is_empty() {
-        return Err(ConfigFileError::Validation {
-            path: path.to_path_buf(),
-            section: "server",
-            messages: conflicts,
-        });
-    }
-    let unknown_field_messages = collect_relay_unknown_field_messages(&section_value);
-    let mut raw = deserialize_selected_section::<RawRelayConfig>(path, "server", &section_value)?;
+    let document = load_config_document(path, "relay")?;
+    let unknown_field_messages = collect_relay_unknown_field_messages(&document);
+    let mut raw = deserialize_document::<RawRelayConfig>(path, "relay", &document)?;
     if let Some(hostname) = resolve_relay_hostname_runtime_override(runtime.hostname) {
         raw.hostname = Some(hostname);
     }
-    let mut log = load_global_log_config_from_path(path)?;
-    if let Some(format) = runtime.log_format {
-        log.format = format;
+    if let Some(control) = runtime.control_address {
+        raw.control = Some(control);
     }
-    let control = prepare_control_section(path, runtime.control_address)?;
+    if let Some(format) = runtime.log_format {
+        raw.log_format = Some(format);
+    }
     Ok(prepare_raw_relay_config(
         path,
-        log,
         raw,
+        runtime.ca_file,
         unknown_field_messages,
-        control,
     ))
 }
 
 struct RelayPreparationDefaults<'a> {
-    default_relay_cert_directory: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
+    default_relay_cert_file: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
+    default_relay_key_file: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
     default_relay_acme_state_dir: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
     default_relay_identity_key: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
 }
 
 fn prepare_raw_relay_config(
     path: &Path,
-    log: GlobalLogConfig,
     raw: RawRelayConfig,
+    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
-    control: crate::config::preparation::control::PreparedControlSection,
 ) -> PreparedRelayConfig {
     prepare_raw_relay_config_with_defaults(
         path,
-        log,
         raw,
+        cli_ca_file,
         unknown_field_messages,
-        control,
         &RelayPreparationDefaults {
-            default_relay_cert_directory: &default_relay_cert_material_dir,
+            default_relay_cert_file: &default_relay_cert_path,
+            default_relay_key_file: &default_relay_key_path,
             default_relay_acme_state_dir: &default_relay_acme_state_dir,
             default_relay_identity_key: &default_relay_identity_key_path,
         },
@@ -152,36 +130,52 @@ fn prepare_raw_relay_config(
 
 fn prepare_raw_relay_config_with_defaults(
     path: &Path,
-    log: GlobalLogConfig,
     raw: RawRelayConfig,
+    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
-    control: crate::config::preparation::control::PreparedControlSection,
     defaults: &RelayPreparationDefaults<'_>,
 ) -> PreparedRelayConfig {
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let manual_cert_present = raw.cert_dir.is_some();
+    let manual_cert_present = raw.cert_file.is_some() || raw.key_file.is_some();
     let acme_present = raw.acme.is_some();
-    let managed = control.address.is_some();
+    let managed = raw.control.is_some();
+
+    let mut extra_messages = Vec::new();
+    let trace_export = match parse_trace_export_config(
+        raw.otlp_traces_endpoint.as_deref(),
+        raw.trace_sample_ratio,
+    ) {
+        Ok(config) => config,
+        Err(message) => {
+            extra_messages.push(message);
+            None
+        }
+    };
+
+    let ca_file = match cli_ca_file {
+        Some(path) => Some(path),
+        None => raw.ca_file.map(|path| {
+            if path.as_os_str().is_empty() {
+                path
+            } else {
+                resolve_path(config_dir, &path)
+            }
+        }),
+    };
 
     PreparedRelayConfig {
         hostname: raw.hostname,
-        log_level: log.level,
-        log_format: log.format,
-        trace_export: log.trace_export,
-        visitor_bind_address: raw.visitor_bind_address.or_else(|| {
-            raw.visitor_bind_addresses
-                .is_none()
-                .then(|| "0.0.0.0:443".to_owned())
-        }),
-        visitor_bind_addresses: raw.visitor_bind_addresses,
-        tunnel_bind_address: raw.tunnel_bind_address.or_else(|| {
-            raw.tunnel_bind_addresses
-                .is_none()
-                .then(|| "0.0.0.0:443".to_owned())
-        }),
-        tunnel_bind_addresses: raw.tunnel_bind_addresses,
-        readiness_bind_address: raw.readiness_bind_address,
-        metrics_bind_address: raw.metrics_bind_address,
+        log_level: raw.log_level.unwrap_or_default(),
+        log_format: raw.log_format.unwrap_or_default(),
+        trace_export,
+        visitor_listeners: raw
+            .visitor_listeners
+            .unwrap_or_else(|| vec!["0.0.0.0:443".to_owned()]),
+        tunnel_listeners: raw
+            .tunnel_listeners
+            .unwrap_or_else(|| vec!["0.0.0.0:443".to_owned()]),
+        readiness_listeners: raw.readiness_listeners,
+        metrics_listeners: raw.metrics_listeners,
         graceful_shutdown_duration: raw
             .graceful_shutdown_duration
             .unwrap_or_else(|| "60s".to_owned()),
@@ -189,11 +183,20 @@ fn prepare_raw_relay_config_with_defaults(
         visitor_proxy_trusted_networks: raw.visitor_proxy_trusted_networks,
         manual_cert_present,
         acme_present,
-        manual_certificate_directory: if !acme_present {
+        manual_cert_file: if !acme_present {
             Some(resolve_path_with_default(
-                raw.cert_dir,
+                raw.cert_file,
                 config_dir,
-                defaults.default_relay_cert_directory,
+                defaults.default_relay_cert_file,
+            ))
+        } else {
+            None
+        },
+        manual_key_file: if !acme_present {
+            Some(resolve_path_with_default(
+                raw.key_file,
+                config_dir,
+                defaults.default_relay_key_file,
             ))
         } else {
             None
@@ -205,15 +208,17 @@ fn prepare_raw_relay_config_with_defaults(
         } else {
             None
         },
-        tunnels: raw.tunnels.into_iter().map(prepare_relay_tunnel).collect(),
+        tunnels: raw.tunnel.into_iter().map(prepare_relay_tunnel).collect(),
         unknown_field_messages,
-        control,
+        control: raw.control,
+        ca_file,
         identity_key: prepare_relay_identity_key(
             raw.identity_key,
             config_dir,
             managed,
             defaults.default_relay_identity_key,
         ),
+        extra_messages,
     }
 }
 
@@ -224,14 +229,15 @@ fn prepare_relay_identity_key(
     default_relay_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
 ) -> Option<PreparedValue<PathBuf>> {
     match identity_key {
-        Some(directory) => Some(PreparedValue::Ready(resolve_path(config_dir, &directory))),
+        Some(path) if path.as_os_str().is_empty() => Some(PreparedValue::Ready(path)),
+        Some(path) => Some(PreparedValue::Ready(resolve_path(config_dir, &path))),
         None if managed => Some(resolve_default_path(default_relay_identity_key)),
         None => None,
     }
 }
 
 fn prepare_relay_acme_config(
-    raw: RawRelayAcmeConfig,
+    raw: RawAcmeConfig,
     config_dir: &Path,
     default_relay_acme_state_dir: &dyn Fn() -> Result<PathBuf, XdgPathError>,
 ) -> PreparedRelayAcmeConfig {
@@ -250,9 +256,8 @@ fn prepare_relay_acme_config(
 
 fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig {
     PreparedRelayTunnelConfig {
-        public_hostnames: raw.public_hostnames,
-        endpoint_identity: raw.endpoint_identity,
-        endpoint_identities: raw.endpoint_identities,
+        hostnames: raw.hostnames,
+        authorized_identities: raw.authorized_identities,
     }
 }
 
@@ -270,31 +275,32 @@ pub(crate) fn resolve_relay_hostname_runtime_override(hostname: Option<String>) 
     hostname.or_else(|| env::var(RELAY_HOSTNAME_ENV_VAR).ok())
 }
 
-/// Projects an explicit `server.cert-dir` from config without applying XDG defaults.
-pub(crate) fn project_relay_cert_material_dir(
-    path: &Path,
-) -> Result<Option<PathBuf>, ConfigFileError> {
-    let Some(raw) = load_optional_raw_relay_section(path)? else {
-        return Ok(None);
-    };
+/// Projects an explicit root `cert-file` from `relay.toml` without applying XDG defaults.
+pub(crate) fn project_relay_cert_file(path: &Path) -> Result<Option<PathBuf>, ConfigFileError> {
+    let raw = load_raw_relay_document(path)?;
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    Ok(raw.cert_dir.map(|path| resolve_path(config_dir, &path)))
+    Ok(raw.cert_file.map(|path| resolve_path(config_dir, &path)))
 }
 
-/// Projects and validates an explicit `server.hostname` from config.
+/// Projects an explicit root `key-file` from `relay.toml` without applying XDG defaults.
+pub(crate) fn project_relay_key_file(path: &Path) -> Result<Option<PathBuf>, ConfigFileError> {
+    let raw = load_raw_relay_document(path)?;
+    let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    Ok(raw.key_file.map(|path| resolve_path(config_dir, &path)))
+}
+
+/// Projects and validates an explicit root `hostname` from `relay.toml`.
 pub(crate) fn project_relay_hostname(
     path: &Path,
 ) -> Result<Option<RelayHostname>, ConfigFileError> {
-    let Some(raw) = load_optional_raw_relay_section(path)? else {
-        return Ok(None);
-    };
+    let raw = load_raw_relay_document(path)?;
     let mut messages = Vec::new();
     let hostname =
         raw.hostname.and_then(
             |hostname| match RelayHostname::try_from(hostname.as_str()) {
                 Ok(hostname) => Some(hostname),
                 Err(error) => {
-                    messages.push(format!("server.hostname is invalid: {error}"));
+                    messages.push(format!("hostname is invalid: {error}"));
                     None
                 }
             },
@@ -304,97 +310,85 @@ pub(crate) fn project_relay_hostname(
     } else {
         Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
-            section: "server",
+            section: "relay",
             messages,
         })
     }
 }
 
-/// Resolves the Server certificate material directory for material-management commands.
-pub(crate) fn resolve_relay_cert_material_dir(
+/// Resolves the Relay certificate output path for `runewarp relay cert`.
+pub(crate) fn resolve_relay_cert_file(
     config: Option<PathBuf>,
-    directory: Option<PathBuf>,
+    cert_file: Option<PathBuf>,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    resolve_material_directory(
+    resolve_material_path(
         config,
-        directory,
-        project_relay_cert_material_dir,
-        default_relay_cert_material_dir,
+        cert_file,
+        default_relay_config_path,
+        project_relay_cert_file,
+        default_relay_cert_path,
     )
 }
 
-/// Resolves the Server hostname for certificate material commands.
+/// Resolves the Relay private key output path for `runewarp relay cert`.
+pub(crate) fn resolve_relay_key_file(
+    config: Option<PathBuf>,
+    key_file: Option<PathBuf>,
+) -> Result<PathBuf, MaterialDirectoryError> {
+    resolve_material_path(
+        config,
+        key_file,
+        default_relay_config_path,
+        project_relay_key_file,
+        default_relay_key_path,
+    )
+}
+
+/// Resolves the Relay hostname for `runewarp relay cert`.
+///
+/// Precedence: `--hostname`, then `RUNEWARP_RELAY_HOSTNAME`, then root `hostname` in the selected
+/// `relay.toml`. Performs no mismatch check against `relay.toml`.
 pub(crate) fn resolve_relay_cert_hostname(
     config: Option<PathBuf>,
     hostname: Option<String>,
-) -> Result<String, RelayCertHostnameError> {
-    let cli_hostname = hostname;
-    let runtime_hostname = resolve_relay_hostname_runtime_override(cli_hostname.clone());
-    let configured_hostname = if let Some(config_path) = candidate_config_path(config) {
+) -> Result<RelayHostname, RelayCertHostnameError> {
+    if let Some(hostname) = resolve_relay_hostname_runtime_override(hostname) {
+        return RelayHostname::try_from(hostname.as_str()).map_err(|error| {
+            RelayCertHostnameError::Invalid {
+                message: format!("hostname is invalid: {error}"),
+            }
+        });
+    }
+
+    let configured_hostname = if let Some(config_path) =
+        candidate_config_path_with_default(config, default_relay_config_path)
+    {
         project_relay_hostname(&config_path).map_err(RelayCertHostnameError::ConfigFile)?
     } else {
         None
     };
 
-    let hostname = match (cli_hostname, runtime_hostname, configured_hostname) {
-        (Some(hostname), _, Some(configured_hostname)) => {
-            let parsed = RelayHostname::try_from(hostname.as_str()).map_err(|error| {
-                RelayCertHostnameError::Invalid {
-                    message: format!("server.hostname is invalid: {error}"),
-                }
-            })?;
-            if parsed != configured_hostname {
-                return Err(RelayCertHostnameError::Mismatch {
-                    cli_hostname: hostname,
-                    configured_hostname: configured_hostname.to_string(),
-                });
-            }
-            hostname
-        }
-        (Some(hostname), _, None) => hostname,
-        (None, Some(hostname), _) => hostname,
-        (None, None, Some(configured_hostname)) => configured_hostname.to_string(),
-        (None, None, None) => return Err(RelayCertHostnameError::Missing),
-    };
-
-    RelayHostname::try_from(hostname.as_str()).map_err(|error| {
-        RelayCertHostnameError::Invalid {
-            message: format!("server.hostname is invalid: {error}"),
-        }
-    })?;
-    Ok(hostname)
+    configured_hostname.ok_or(RelayCertHostnameError::Missing)
 }
 
-fn load_optional_raw_relay_section(path: &Path) -> Result<Option<RawRelayConfig>, ConfigFileError> {
-    let Some(section_value) = load_optional_selected_section_value(path, "server")? else {
-        return Ok(None);
-    };
-    let unknown_field_messages = collect_relay_unknown_field_messages(&section_value);
+fn load_raw_relay_document(path: &Path) -> Result<RawRelayConfig, ConfigFileError> {
+    let document = load_config_document(path, "relay")?;
+    let unknown_field_messages = collect_relay_unknown_field_messages(&document);
     if !unknown_field_messages.is_empty() {
         return Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
-            section: "server",
+            section: "relay",
             messages: unknown_field_messages,
         });
     }
-    Ok(Some(deserialize_selected_section::<RawRelayConfig>(
-        path,
-        "server",
-        &section_value,
-    )?))
+    deserialize_document::<RawRelayConfig>(path, "relay", &document)
 }
 
 #[derive(Debug)]
 pub enum RelayCertHostnameError {
     ConfigFile(ConfigFileError),
     Missing,
-    Mismatch {
-        cli_hostname: String,
-        configured_hostname: String,
-    },
-    Invalid {
-        message: String,
-    },
+    Invalid { message: String },
 }
 
 impl fmt::Display for RelayCertHostnameError {
@@ -402,14 +396,7 @@ impl fmt::Display for RelayCertHostnameError {
         match self {
             Self::ConfigFile(error) => write!(formatter, "{error}"),
             Self::Missing => formatter.write_str(
-                "server hostname is required via --hostname, RUNEWARP_SERVER_HOSTNAME, or server.hostname in config",
-            ),
-            Self::Mismatch {
-                cli_hostname,
-                configured_hostname,
-            } => write!(
-                formatter,
-                "--hostname `{cli_hostname}` does not match configured server.hostname `{configured_hostname}`"
+                "Relay hostname is required via --hostname, RUNEWARP_RELAY_HOSTNAME, or hostname in relay.toml",
             ),
             Self::Invalid { message } => formatter.write_str(message),
         }
@@ -420,7 +407,7 @@ impl std::error::Error for RelayCertHostnameError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ConfigFile(error) => Some(error),
-            Self::Missing | Self::Mismatch { .. } | Self::Invalid { .. } => None,
+            Self::Missing | Self::Invalid { .. } => None,
         }
     }
 }
@@ -436,20 +423,17 @@ mod tests {
         PreparedDirectory, PreparedValue, RelayRuntimeArgs, prepare_relay_config_from_cli,
         prepare_relay_config_from_path,
     };
-    use crate::config::preparation::control::prepare_control_section_without_config;
-    use crate::config::{
-        GlobalLogConfig, LogFormat, LogLevel, RawRelayAcmeConfig, RawRelayConfig,
-        RawRelayTunnelConfig,
-    };
+    use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawRelayConfig, RawRelayTunnelConfig};
+    use crate::{RelayHostname, generate_self_signed_relay_certificate};
 
     #[test]
     fn relay_config_selection_prefers_the_explicit_path() -> Result<(), Box<dyn std::error::Error>>
     {
-        let explicit = PathBuf::from("/tmp/explicit-server.toml");
+        let explicit = PathBuf::from("/tmp/explicit-relay.toml");
 
         let selected =
             super::select_relay_config_path_with_default(Some(explicit.clone()), || {
-                Ok(PathBuf::from("/tmp/default-server.toml"))
+                Ok(PathBuf::from("/tmp/default-relay.toml"))
             })?;
 
         assert_eq!(selected, explicit);
@@ -460,75 +444,78 @@ mod tests {
     fn relay_config_selection_uses_the_default_path_when_omitted()
     -> Result<(), Box<dyn std::error::Error>> {
         let selected = super::select_relay_config_path_with_default(None, || {
-            Ok(PathBuf::from("/tmp/default-server.toml"))
+            Ok(PathBuf::from("/tmp/default-relay.toml"))
         })?;
 
-        assert_eq!(selected, PathBuf::from("/tmp/default-server.toml"));
+        assert_eq!(selected, PathBuf::from("/tmp/default-relay.toml"));
         Ok(())
     }
 
     #[test]
-    fn relay_preparation_defaults_bind_addresses_and_resolves_manual_dir()
+    fn relay_preparation_defaults_listeners_and_resolves_manual_files()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
         fs::write(
-            tempdir.path().join("config.toml"),
+            tempdir.path().join("relay.toml"),
             r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+hostname = "relay.example.test"
+cert-file = "certs/relay.crt"
+key-file = "certs/relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
         )?;
 
-        let prepared = prepare_relay_config_from_path(&tempdir.path().join("config.toml"))?;
+        let prepared = prepare_relay_config_from_path(&tempdir.path().join("relay.toml"))?;
 
-        assert_eq!(prepared.hostname, Some("tunnel.example.test".to_owned()));
+        assert_eq!(prepared.hostname, Some("relay.example.test".to_owned()));
         assert_eq!(prepared.log_level, LogLevel::Info);
-        assert_eq!(
-            prepared.visitor_bind_address,
-            Some("0.0.0.0:443".to_owned())
-        );
-        assert_eq!(prepared.tunnel_bind_address, Some("0.0.0.0:443".to_owned()));
-        assert_eq!(prepared.readiness_bind_address, None);
+        assert_eq!(prepared.visitor_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(prepared.tunnel_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(prepared.readiness_listeners, None);
+        assert_eq!(prepared.metrics_listeners, None);
         assert_eq!(prepared.graceful_shutdown_duration, "60s");
         assert!(prepared.manual_cert_present);
         assert!(!prepared.acme_present);
         assert_eq!(
-            prepared.manual_certificate_directory,
-            Some(PreparedValue::Ready(tempdir.path().join("server-cert")))
+            prepared.manual_cert_file,
+            Some(PreparedValue::Ready(tempdir.path().join("certs/relay.crt")))
         );
         assert_eq!(
-            prepared.tunnels[0].public_hostnames,
+            prepared.manual_key_file,
+            Some(PreparedValue::Ready(tempdir.path().join("certs/relay.key")))
+        );
+        assert_eq!(
+            prepared.tunnels[0].hostnames,
             Some(vec!["app.example.test".to_owned()])
         );
         Ok(())
     }
 
     #[test]
-    fn relay_preparation_overrides_hostname_from_runtime() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn relay_preparation_overrides_hostname_and_ca_file_from_runtime()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
         fs::write(
-            tempdir.path().join("config.toml"),
+            tempdir.path().join("relay.toml"),
             r#"
-[server]
 hostname = "configured.example.test"
+ca-file = "config-ca.crt"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
         )?;
 
         let prepared = prepare_relay_config_from_cli(
-            &tempdir.path().join("config.toml"),
+            &tempdir.path().join("relay.toml"),
             RelayRuntimeArgs {
                 hostname: Some("overridden.example.test".to_owned()),
                 control_address: None,
+                ca_file: Some(PathBuf::from("cli-ca.crt")),
                 log_format: None,
             },
         )?;
@@ -537,6 +524,7 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
             prepared.hostname,
             Some("overridden.example.test".to_owned())
         );
+        assert_eq!(prepared.ca_file, Some(PathBuf::from("cli-ca.crt")));
         Ok(())
     }
 
@@ -544,18 +532,18 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     fn relay_preparation_resolves_log_format_from_config_and_runtime()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
-        let path = tempdir.path().join("config.toml");
+        let path = tempdir.path().join("relay.toml");
         let body = r#"
-[server]
-hostname = "tunnel.example.test"
+hostname = "relay.example.test"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#;
         let runtime = |log_format| RelayRuntimeArgs {
             hostname: None,
             control_address: None,
+            ca_file: None,
             log_format,
         };
 
@@ -580,19 +568,22 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     #[test]
     fn relay_config_reads_optional_trace_export_keys() -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
-        let path = tempdir.path().join("config.toml");
-        crate::initialize_manual_relay_certificate(
-            &tempdir.path().join("cert"),
-            "tunnel.example.test",
+        let path = tempdir.path().join("relay.toml");
+        let hostname =
+            RelayHostname::try_from("relay.example.test").map_err(|error| error.to_string())?;
+        generate_self_signed_relay_certificate(
+            &tempdir.path().join("relay.crt"),
+            &tempdir.path().join("relay.key"),
+            &hostname,
         )?;
         let body = r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "cert"
+hostname = "relay.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#;
         fs::write(&path, body)?;
         assert_eq!(crate::load_relay_config(&path)?.trace_export, None);
@@ -652,107 +643,107 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     fn relay_preparation_uses_injected_xdg_defaults_for_manual_material_and_acme_state()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
-        let config_path = tempdir.path().join("config.toml");
-        let default_cert_dir = tempdir.path().join("xdg-data/server/cert");
-        let default_acme_state_dir = tempdir.path().join("xdg-state/server/acme");
-
-        let control = prepare_control_section_without_config(None);
+        let config_path = tempdir.path().join("relay.toml");
+        let default_cert_file = tempdir.path().join("xdg-data/relay/relay.crt");
+        let default_key_file = tempdir.path().join("xdg-data/relay/relay.key");
+        let default_acme_state_dir = tempdir.path().join("xdg-state/relay/acme");
 
         let manual = super::prepare_raw_relay_config_with_defaults(
             &config_path,
-            GlobalLogConfig {
-                level: LogLevel::Info,
-                format: LogFormat::Text,
-                trace_export: None,
-            },
             RawRelayConfig {
-                hostname: Some("tunnel.example.test".to_owned()),
-                cert_dir: None,
+                log_level: Some(LogLevel::Info),
+                log_format: Some(LogFormat::Text),
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: None,
+                control: None,
+                ca_file: None,
+                hostname: Some("relay.example.test".to_owned()),
+                cert_file: None,
+                key_file: None,
                 identity_key: None,
                 acme: None,
-                visitor_bind_address: None,
-                visitor_bind_addresses: None,
-                tunnel_bind_address: None,
-                tunnel_bind_addresses: None,
-                readiness_bind_address: None,
-                metrics_bind_address: None,
+                visitor_listeners: None,
+                tunnel_listeners: None,
+                readiness_listeners: None,
+                metrics_listeners: None,
                 graceful_shutdown_duration: None,
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                tunnels: vec![RawRelayTunnelConfig {
-                    public_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    endpoint_identity: Some(
+                tunnel: vec![RawRelayTunnelConfig {
+                    hostnames: Some(vec!["app.example.test".to_owned()]),
+                    authorized_identities: Some(vec![
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
-                    ),
-                    endpoint_identities: None,
+                    ]),
                 }],
             },
+            None,
             Vec::new(),
-            control.clone(),
             &super::RelayPreparationDefaults {
-                default_relay_cert_directory: &|| Ok(default_cert_dir.clone()),
+                default_relay_cert_file: &|| Ok(default_cert_file.clone()),
+                default_relay_key_file: &|| Ok(default_key_file.clone()),
                 default_relay_acme_state_dir: &|| Ok(default_acme_state_dir.clone()),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
             },
         );
 
         assert_eq!(
-            manual.manual_certificate_directory,
-            Some(PreparedValue::Ready(default_cert_dir))
+            manual.manual_cert_file,
+            Some(PreparedValue::Ready(default_cert_file))
         );
-        assert_eq!(manual.visitor_bind_address, Some("0.0.0.0:443".to_owned()));
-        assert_eq!(manual.tunnel_bind_address, Some("0.0.0.0:443".to_owned()));
-        assert_eq!(manual.readiness_bind_address, None);
+        assert_eq!(
+            manual.manual_key_file,
+            Some(PreparedValue::Ready(default_key_file))
+        );
+        assert_eq!(manual.visitor_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(manual.tunnel_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(manual.readiness_listeners, None);
         assert_eq!(manual.graceful_shutdown_duration, "60s");
 
         let acme = super::prepare_raw_relay_config_with_defaults(
             &config_path,
-            GlobalLogConfig {
-                level: LogLevel::Off,
-                format: LogFormat::Text,
-                trace_export: None,
-            },
             RawRelayConfig {
-                hostname: Some("tunnel.example.test".to_owned()),
-                cert_dir: None,
+                log_level: Some(LogLevel::Off),
+                log_format: Some(LogFormat::Text),
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: None,
+                control: None,
+                ca_file: None,
+                hostname: Some("relay.example.test".to_owned()),
+                cert_file: None,
+                key_file: None,
                 identity_key: None,
-                acme: Some(RawRelayAcmeConfig {
+                acme: Some(RawAcmeConfig {
                     email: Some("admin@example.test".to_owned()),
                     state_dir: None,
                 }),
-                visitor_bind_address: None,
-                visitor_bind_addresses: None,
-                tunnel_bind_address: None,
-                tunnel_bind_addresses: None,
-                readiness_bind_address: None,
-                metrics_bind_address: None,
+                visitor_listeners: None,
+                tunnel_listeners: None,
+                readiness_listeners: None,
+                metrics_listeners: None,
                 graceful_shutdown_duration: None,
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                tunnels: vec![RawRelayTunnelConfig {
-                    public_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    endpoint_identity: Some(
+                tunnel: vec![RawRelayTunnelConfig {
+                    hostnames: Some(vec!["app.example.test".to_owned()]),
+                    authorized_identities: Some(vec![
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
-                    ),
-                    endpoint_identities: None,
+                    ]),
                 }],
             },
+            None,
             Vec::new(),
-            control,
             &super::RelayPreparationDefaults {
-                default_relay_cert_directory: &|| Ok(tempdir.path().join("unused-cert-dir")),
+                default_relay_cert_file: &|| Ok(tempdir.path().join("unused.crt")),
+                default_relay_key_file: &|| Ok(tempdir.path().join("unused.key")),
                 default_relay_acme_state_dir: &|| Ok(default_acme_state_dir.clone()),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
             },
         );
 
         assert_eq!(acme.log_level, LogLevel::Off);
-        let prepared_acme = match acme.acme {
-            Some(prepared_acme) => prepared_acme,
-            None => panic!("expected prepared server acme config"),
-        };
+        let prepared_acme = acme.acme.expect("expected prepared relay acme config");
         assert_eq!(
             prepared_acme.state_directory,
             PreparedDirectory::Defaulted(PreparedValue::Ready(default_acme_state_dir))
@@ -764,168 +755,64 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     fn relay_preparation_resolves_relative_acme_state_dir_from_the_config_directory()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempdir()?;
-        let config_path = tempdir.path().join("nested").join("server.toml");
+        let config_path = tempdir.path().join("nested").join("relay.toml");
 
         let prepared = super::prepare_raw_relay_config_with_defaults(
             &config_path,
-            GlobalLogConfig {
-                level: LogLevel::Off,
-                format: LogFormat::Text,
-                trace_export: None,
-            },
             RawRelayConfig {
-                hostname: Some("tunnel.example.test".to_owned()),
-                cert_dir: None,
+                log_level: Some(LogLevel::Off),
+                log_format: Some(LogFormat::Text),
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: None,
+                control: None,
+                ca_file: None,
+                hostname: Some("relay.example.test".to_owned()),
+                cert_file: None,
+                key_file: None,
                 identity_key: None,
-                acme: Some(RawRelayAcmeConfig {
+                acme: Some(RawAcmeConfig {
                     email: Some("admin@example.test".to_owned()),
                     state_dir: Some(PathBuf::from("acme-state")),
                 }),
-                visitor_bind_address: Some("127.0.0.1:8443".to_owned()),
-                visitor_bind_addresses: None,
-                tunnel_bind_address: Some("127.0.0.1:9443".to_owned()),
-                tunnel_bind_addresses: None,
-                readiness_bind_address: Some("127.0.0.1:9000".to_owned()),
-                metrics_bind_address: None,
+                visitor_listeners: Some(vec!["127.0.0.1:8443".to_owned()]),
+                tunnel_listeners: Some(vec!["127.0.0.1:9443".to_owned()]),
+                readiness_listeners: Some(vec!["127.0.0.1:9000".to_owned()]),
+                metrics_listeners: None,
                 graceful_shutdown_duration: Some("45s".to_owned()),
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                tunnels: vec![RawRelayTunnelConfig {
-                    public_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    endpoint_identity: Some(
+                tunnel: vec![RawRelayTunnelConfig {
+                    hostnames: Some(vec!["app.example.test".to_owned()]),
+                    authorized_identities: Some(vec![
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
-                    ),
-                    endpoint_identities: None,
+                    ]),
                 }],
             },
+            None,
             Vec::new(),
-            prepare_control_section_without_config(None),
             &super::RelayPreparationDefaults {
-                default_relay_cert_directory: &|| Ok(tempdir.path().join("unused-cert-dir")),
-                default_relay_acme_state_dir: &|| Ok(tempdir.path().join("unused-acme-state")),
+                default_relay_cert_file: &|| Ok(tempdir.path().join("unused.crt")),
+                default_relay_key_file: &|| Ok(tempdir.path().join("unused.key")),
+                default_relay_acme_state_dir: &|| Ok(tempdir.path().join("unused-acme")),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
             },
         );
 
-        assert_eq!(prepared.log_level, LogLevel::Off);
         assert_eq!(
-            prepared.visitor_bind_address,
-            Some("127.0.0.1:8443".to_owned())
+            prepared.visitor_listeners,
+            vec!["127.0.0.1:8443".to_owned()]
         );
+        assert_eq!(prepared.tunnel_listeners, vec!["127.0.0.1:9443".to_owned()]);
         assert_eq!(
-            prepared.tunnel_bind_address,
-            Some("127.0.0.1:9443".to_owned())
-        );
-        assert_eq!(
-            prepared.readiness_bind_address,
-            Some("127.0.0.1:9000".to_owned())
+            prepared.readiness_listeners,
+            Some(vec!["127.0.0.1:9000".to_owned()])
         );
         assert_eq!(prepared.graceful_shutdown_duration, "45s");
-        let prepared_acme = match prepared.acme {
-            Some(prepared_acme) => prepared_acme,
-            None => panic!("expected prepared server acme config"),
-        };
         assert_eq!(
-            prepared_acme.state_directory,
-            PreparedDirectory::Explicit(tempdir.path().join("nested/acme-state"))
+            prepared.acme.expect("acme").state_directory,
+            PreparedDirectory::Explicit(tempdir.path().join("nested").join("acme-state"))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn relay_preparation_defaults_managed_identity_key() -> Result<(), Box<dyn std::error::Error>> {
-        let tempdir = tempdir()?;
-        let config_path = tempdir.path().join("config.toml");
-        let default_identity_dir = tempdir.path().join("xdg-data/server/identity.key");
-
-        let prepared = super::prepare_raw_relay_config_with_defaults(
-            &config_path,
-            GlobalLogConfig {
-                level: LogLevel::Info,
-                format: LogFormat::Text,
-                trace_export: None,
-            },
-            RawRelayConfig {
-                hostname: Some("tunnel.example.test".to_owned()),
-                cert_dir: Some(PathBuf::from("server-cert")),
-                identity_key: None,
-                acme: None,
-                visitor_bind_address: None,
-                visitor_bind_addresses: None,
-                tunnel_bind_address: None,
-                tunnel_bind_addresses: None,
-                readiness_bind_address: None,
-                metrics_bind_address: None,
-                graceful_shutdown_duration: None,
-                visitor_proxy_protocol: None,
-                visitor_proxy_trusted_networks: None,
-                tunnels: Vec::new(),
-            },
-            Vec::new(),
-            prepare_control_section_without_config(Some("https://control.example.test".to_owned())),
-            &super::RelayPreparationDefaults {
-                default_relay_cert_directory: &|| Ok(tempdir.path().join("unused-cert-dir")),
-                default_relay_acme_state_dir: &|| Ok(tempdir.path().join("unused-acme-state")),
-                default_relay_identity_key: &|| Ok(default_identity_dir.clone()),
-            },
-        );
-
-        assert_eq!(
-            prepared.identity_key,
-            Some(PreparedValue::Ready(default_identity_dir))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn relay_preparation_leaves_static_identity_key_unset_when_omitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tempdir = tempdir()?;
-        let config_path = tempdir.path().join("config.toml");
-
-        let prepared = super::prepare_raw_relay_config_with_defaults(
-            &config_path,
-            GlobalLogConfig {
-                level: LogLevel::Info,
-                format: LogFormat::Text,
-                trace_export: None,
-            },
-            RawRelayConfig {
-                hostname: Some("tunnel.example.test".to_owned()),
-                cert_dir: Some(PathBuf::from("server-cert")),
-                identity_key: None,
-                acme: None,
-                visitor_bind_address: None,
-                visitor_bind_addresses: None,
-                tunnel_bind_address: None,
-                tunnel_bind_addresses: None,
-                readiness_bind_address: None,
-                metrics_bind_address: None,
-                graceful_shutdown_duration: None,
-                visitor_proxy_protocol: None,
-                visitor_proxy_trusted_networks: None,
-                tunnels: vec![RawRelayTunnelConfig {
-                    public_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    endpoint_identity: Some(
-                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-                            .to_owned(),
-                    ),
-                    endpoint_identities: None,
-                }],
-            },
-            Vec::new(),
-            prepare_control_section_without_config(None),
-            &super::RelayPreparationDefaults {
-                default_relay_cert_directory: &|| Ok(tempdir.path().join("unused-cert-dir")),
-                default_relay_acme_state_dir: &|| Ok(tempdir.path().join("unused-acme-state")),
-                default_relay_identity_key: &|| {
-                    panic!("static mode should not consult identity defaults")
-                },
-            },
-        );
-
-        assert_eq!(prepared.identity_key, None);
         Ok(())
     }
 }

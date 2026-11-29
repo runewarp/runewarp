@@ -371,6 +371,7 @@ fn services_and_configs_for_route_mode(
                 backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             TerminationTlsConfigs::empty(),
             Arc::new(EndpointStreamBudget::new(EndpointStreamLimits::default())),
@@ -512,6 +513,7 @@ mod tests {
                 backend_address: "127.0.0.1:9".to_owned(),
                 tls_mode: crate::EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
             quic_client_config: make_endpoint_tunnel_h3_config(
                 root_store_with(&certificate).unwrap(),

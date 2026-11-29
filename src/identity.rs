@@ -100,8 +100,8 @@ pub enum IdentityRole {
 impl IdentityRole {
     fn subject_alt_name(self) -> &'static str {
         match self {
-            Self::Endpoint => "runewarp-client",
-            Self::Relay => "runewarp-server",
+            Self::Endpoint => "runewarp-endpoint",
+            Self::Relay => "runewarp-relay",
         }
     }
 }
@@ -315,7 +315,7 @@ impl fmt::Display for IdentityKeyError {
             Self::InvalidPkcs8 => formatter.write_str("identity key is not a valid PKCS#8 key"),
             Self::Ed25519 => formatter.write_str(
                 "identity key is Ed25519, which is no longer supported; replace it with an ECDSA \
-                 P-256 key (for a Client, run `runewarp client identity rotate --key <path>`)",
+                 P-256 key (for an Endpoint, run `runewarp identity rotate --key <path>`)",
             ),
             Self::UnsupportedAlgorithm => {
                 formatter.write_str("identity key must be ECDSA P-256 (prime256v1)")
@@ -377,12 +377,12 @@ impl fmt::Display for IdentityKeyFileError {
             Self::InvalidExisting { path, source } => write!(
                 formatter,
                 "refusing to overwrite existing identity key {}: {source}. Repair or remove it, \
-                 or run `runewarp client identity rotate` to replace it",
+                 or run `runewarp identity rotate` to replace it",
                 path.display()
             ),
             Self::Missing { path } => write!(
                 formatter,
-                "no identity key at {}; run `runewarp client identity init` first",
+                "no identity key at {}; run `runewarp identity init` first",
                 path.display()
             ),
             Self::Generate(source) => write!(formatter, "{source}"),
@@ -710,6 +710,58 @@ mod tests {
                 endpoint_identity_from_certificate_der(credentials.cert_chain[0].as_ref()).unwrap();
             assert_eq!(identity, key.endpoint_identity());
         }
+    }
+
+    #[test]
+    fn in_memory_certificates_use_v03_role_sans() {
+        use x509_parser::extensions::GeneralName;
+
+        let key = IdentityKey::generate().unwrap();
+        for (role, expected_san) in [
+            (IdentityRole::Endpoint, "runewarp-endpoint"),
+            (IdentityRole::Relay, "runewarp-relay"),
+        ] {
+            let credentials = key.tls_credentials(role).unwrap();
+            let (_, cert) =
+                x509_parser::parse_x509_certificate(credentials.cert_chain[0].as_ref()).unwrap();
+            let san = cert.subject_alternative_name().unwrap().unwrap();
+            let dns_names: Vec<&str> = san
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::DNSName(dns) => Some(*dns),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(dns_names, vec![expected_san]);
+        }
+    }
+
+    #[test]
+    fn identity_error_messages_reference_v03_commands() {
+        let path = std::path::PathBuf::from("identity.key");
+        assert!(
+            IdentityKeyError::Ed25519
+                .to_string()
+                .contains("runewarp identity rotate")
+        );
+        assert!(
+            super::IdentityKeyFileError::Missing { path: path.clone() }
+                .to_string()
+                .contains("runewarp identity init")
+        );
+        assert!(
+            super::IdentityKeyFileError::InvalidExisting {
+                path: path.clone(),
+                source: Box::new(super::IdentityKeyFileError::Parse {
+                    path,
+                    source: IdentityKeyError::NotPem,
+                }),
+            }
+            .to_string()
+            .contains("runewarp identity rotate")
+        );
     }
 
     #[test]

@@ -7,7 +7,6 @@ use crate::cli;
 use crate::error_handling::{RunError, classify_runtime_error};
 use runewarp::ShutdownMode;
 
-mod certs;
 mod endpoint;
 mod relay;
 
@@ -26,13 +25,15 @@ pub(crate) async fn run(args: impl Iterator<Item = String>) -> Result<(), RunErr
 
     let cli = cli::Cli::try_parse_from(argv).map_err(RunError::Cli)?;
     match cli.command {
-        Some(cli::TopLevelCommand::Relay(command)) => {
-            relay::run(command).await.map_err(classify_runtime_error)
+        cli::TopLevelCommand::Serve(command) => endpoint::run(cli.config, command)
+            .await
+            .map_err(classify_runtime_error),
+        cli::TopLevelCommand::Identity(command) => {
+            endpoint::identity::run(cli.config, command).map_err(classify_runtime_error)
         }
-        Some(cli::TopLevelCommand::Endpoint(command)) => {
-            endpoint::run(command).await.map_err(classify_runtime_error)
-        }
-        None => Ok(()),
+        cli::TopLevelCommand::Relay(command) => relay::run(cli.config, command)
+            .await
+            .map_err(classify_runtime_error),
     }
 }
 

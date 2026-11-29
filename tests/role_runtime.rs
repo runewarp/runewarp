@@ -4,7 +4,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use runewarp::{
     EndpointAdmission, EndpointConfig, EndpointRuntime, EndpointTlsMode, LogLevel, RelayAddress,
-    RelayRuntime, ServiceConfig, initialize_manual_relay_certificate, load_relay_config,
+    RelayHostname, RelayRuntime, ServiceConfig, generate_self_signed_relay_certificate,
+    load_relay_config,
 };
 use tempfile::tempdir;
 
@@ -18,7 +19,7 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
     let config = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
-        metrics_bind_address: None,
+        metrics_bind_addresses: Vec::new(),
         relay_hostname: relay_address.hostname().clone(),
         relay_port: relay_address.port(),
         relay_addresses: vec![relay_address],
@@ -26,14 +27,15 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
         relay_trust: runewarp::RelayTrust::System,
-        identity_key: "/missing/client.key".into(),
+        identity_key: "/missing/identity.key".into(),
         services: vec![ServiceConfig {
             public_hostnames: None,
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
+            certificate: None,
         }],
-        service_cert_config: None,
+        acme: None,
         control: None,
         admission: EndpointAdmission::Static,
     };
@@ -52,25 +54,27 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
 #[tokio::test]
 async fn relay_runtime_owns_preparation_and_orderly_shutdown() {
     let directory = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &directory.path().join("relay.crt"),
+        &directory.path().join("relay.key"),
+        &hostname,
     )
     .unwrap();
     fs::write(
-        directory.path().join("config.toml"),
+        directory.path().join("relay.toml"),
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
-    let config = load_relay_config(&directory.path().join("config.toml")).unwrap();
+    let config = load_relay_config(&directory.path().join("relay.toml")).unwrap();
     let runtime = RelayRuntime::prepare(
         &config,
         localhost(0),

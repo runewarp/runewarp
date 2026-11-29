@@ -64,7 +64,7 @@ fn certificate_process() {
         let route = std::env::var("RUNEWARP_TEST_CHALLENGE_INGRESS").unwrap().parse().unwrap();
         let mut options = RelayAcmeOptions::new(policy, &directory, endpoint, Arc::new(TcpChallengeRoute::at(route, "consumed-local-ingress-v1").unwrap())).unwrap();
         options.recovery_timeout = Duration::from_millis(std::env::var("RUNEWARP_TEST_RECOVERY_MILLIS").unwrap().parse().unwrap()); options.retry_interval = Duration::from_millis(20);
-        let mut settings = load_relay_config(&path.join("server.toml")).unwrap();
+        let mut settings = load_relay_config(&path.join("relay.toml")).unwrap();
         settings.graceful_shutdown_duration = Duration::from_millis(50);
         let relay = RelayRuntime::prepare_listeners_with_acme(&settings, vec!["127.0.0.1:0".parse().unwrap()], vec!["127.0.0.1:0".parse().unwrap()], options, runewarp::RelayRuntimeGeneration::generate()).await.unwrap();
         let control = relay.certificate_controller().unwrap(); let shutdown = relay.shutdown();
@@ -176,32 +176,32 @@ fn fixture(path: &Path, authority: &ca::Authority) {
         fs::set_permissions(path.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
     }
     fs::write(
-        path.join("server.toml"),
+        path.join("relay.toml"),
         format!(
             r#"
-[server]
 hostname = "edge.example.test"
-[server.acme]
+
+[acme]
 email = "admin@example.test"
 state-dir = "state"
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             identity.endpoint_identity
         ),
     )
     .unwrap();
     fs::write(
-        path.join("client.toml"),
+        path.join("config.toml"),
         r#"
-[client]
-server-address = "edge.example.test"
-server-trust = "ca-file"
-server-ca-file = "root.pem"
+relays = ["edge.example.test"]
+ca-file = "root.pem"
 identity-key = "client.key"
-[[client.services]]
-backend-address = "127.0.0.1:1"
+
+[[serve]]
+backend = "127.0.0.1:1"
 "#,
     )
     .unwrap();
@@ -248,7 +248,7 @@ async fn renewal_failure(recover: bool) {
     let public = addresses["public"].as_str().unwrap().parse().unwrap();
     let tunnel = addresses["tunnel"].as_str().unwrap().parse().unwrap();
     *ingress.target.lock().unwrap() = Some(public);
-    let settings = load_endpoint_config(&path.join("client.toml")).unwrap();
+    let settings = load_endpoint_config(&path.join("config.toml")).unwrap();
     let fingerprint = owner.command("status")["fingerprint"].clone();
     owner.command("takeover");
     timeout(Duration::from_secs(2), async {
@@ -347,7 +347,7 @@ async fn takeover(seed: bool) {
     let addresses = new.read();
     let tunnel = addresses["tunnel"].as_str().unwrap().parse().unwrap();
     let public = addresses["public"].as_str().unwrap().parse().unwrap();
-    let settings = load_endpoint_config(&path.join("client.toml")).unwrap();
+    let settings = load_endpoint_config(&path.join("config.toml")).unwrap();
     let connect = || {
         timeout(
             Duration::from_secs(2),

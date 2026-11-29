@@ -54,7 +54,7 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let relay_settings = crate::load_relay_config(&directory.path().join("server.toml"))?;
+    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
     let relay = crate::RelayRuntime::prepare(
         &relay_settings,
         address(0),
@@ -66,11 +66,11 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
     let port = relay.tunnel_addr()?.port();
     let shutdown = relay.shutdown();
     let relay = tokio::spawn(relay.run());
-    let config_path = directory.path().join("client.toml");
+    let config_path = directory.path().join("config.toml");
     std::fs::write(
         &config_path,
         format!(
-            "[client]\nserver-address = \"localhost:{port}\"\nmax-visitor-streams = 256\nserver-trust = \"ca-file\"\nserver-ca-file = \"cert/server-ca.crt\"\nidentity-key = \"identity.key\"\n[[client.services]]\nbackend-address = \"{backend_address}\"\n"
+            "relays = [\"localhost:{port}\"]\nmax-visitor-streams = 256\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[serve]]\nbackend = \"{backend_address}\"\n"
         ),
     )?;
     let settings = crate::load_endpoint_config(&config_path)?;

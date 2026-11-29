@@ -17,15 +17,13 @@ use tokio::task::JoinHandle;
 use crate::acme::{AcmeLifecycle, ManagedAcmeRuntime, build_endpoint_acme_state, run_acme_state};
 use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
-use crate::service_cert::{SERVICE_CERT_FILENAME, SERVICE_KEY_FILENAME, service_cert_leaf_dir};
 use crate::tls_material::{
-    RELAY_CERT_FILENAME, RELAY_KEY_FILENAME, TlsMaterialError, load_certificate_chain,
-    load_private_key,
+    TlsMaterialError, load_certificate_chain, load_private_key, validate_leaf_tls_material,
 };
 use crate::{
-    Endpoint, EndpointConfig, EndpointConnectError, EndpointIdentity, EndpointIdentityAdmission,
-    EndpointTlsMode, QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
-    RelayCertificateConfig, RelayConfig, ServiceCertConfig, ServiceConfig,
+    Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConnectError, EndpointIdentity,
+    EndpointIdentityAdmission, EndpointTlsMode, QuicConfigError, Relay, RelayAddress,
+    RelayAuthorization, RelayBindConfig, RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::TerminationTlsConfigs,
     endpoint::validate_services,
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
@@ -106,12 +104,9 @@ impl PreparedRelay {
                 "ACME controller requires Server ACME configuration",
             )));
         }
-        crate::config::validate_bind_addresses("server.public-bind-address", &visitor_bind_addrs)
+        crate::config::validate_bind_addresses("visitor-listeners", &visitor_bind_addrs)
             .and_then(|()| {
-                crate::config::validate_bind_addresses(
-                    "server.tunnel-bind-address",
-                    &tunnel_bind_addrs,
-                )
+                crate::config::validate_bind_addresses("tunnel-listeners", &tunnel_bind_addrs)
             })
             .map_err(|message| {
                 RelayStartupError::Bind(io::Error::new(io::ErrorKind::InvalidInput, message))
@@ -134,10 +129,13 @@ impl PreparedRelay {
         let trusted_endpoint_identities = authorization.trusted_endpoint_identities();
         let mut manual_certificate_expiry = None;
         let (quic_server_config, acme_runtime) = match &config.certificate {
-            RelayCertificateConfig::Manual { directory } => {
-                let cert_chain = load_certificate_chain(&directory.join(RELAY_CERT_FILENAME))?;
+            RelayCertificateConfig::Manual {
+                cert_file,
+                key_file,
+            } => {
+                let cert_chain = load_certificate_chain(cert_file)?;
                 manual_certificate_expiry = cert_chain.first().and_then(certificate_expiry);
-                let private_key = load_private_key(&directory.join(RELAY_KEY_FILENAME))?;
+                let private_key = load_private_key(key_file)?;
                 let quic_server_config =
                     make_relay_tunnel_h3_config(cert_chain, private_key, endpoint_admission)
                         .map_err(RelayStartupError::QuicConfig)?;
@@ -188,8 +186,8 @@ impl PreparedRelay {
             RelayBindConfig {
                 visitor_bind_addrs,
                 tunnel_connection_bind_addrs: tunnel_bind_addrs,
-                readiness_bind_addr: config.readiness_bind_address,
-                metrics_bind_addr: config.metrics_bind_address,
+                readiness_bind_addrs: config.readiness_bind_addresses.clone(),
+                metrics_bind_addrs: config.metrics_bind_addresses.clone(),
                 relay_hostname: config.hostname.clone(),
                 authorization,
                 visitor_tls_config: acme_runtime
@@ -238,17 +236,26 @@ impl PreparedRelay {
         self.relay.readiness_addr()
     }
 
-    /// Bound metrics scrape address, if `server.metrics-bind-address` bound.
+    pub fn readiness_addrs(&self) -> Vec<SocketAddr> {
+        self.relay.readiness_addrs()
+    }
+
+    /// First bound metrics scrape address, if any `metrics-listeners` entry bound.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.relay.metrics_addr()
+    }
+
+    /// All bound metrics scrape addresses for `metrics-listeners`.
+    pub fn metrics_addrs(&self) -> Vec<SocketAddr> {
+        self.relay.metrics_addrs()
     }
 
     pub(crate) fn metrics(&self) -> crate::metrics::RelayMetrics {
         self.relay.metrics()
     }
 
-    pub(crate) fn take_metrics_endpoint(&mut self) -> Option<crate::metrics::MetricsListener> {
-        self.relay.take_metrics_endpoint()
+    pub(crate) fn take_metrics_endpoints(&mut self) -> Vec<crate::metrics::MetricsListener> {
+        self.relay.take_metrics_endpoints()
     }
 
     pub fn trusted_endpoint_identities(&self) -> &[EndpointIdentity] {
@@ -798,10 +805,7 @@ impl From<TlsMaterialError> for RelayStartupError {
             TlsMaterialError::ParsePem { path, source } => Self::ParsePem { path, source },
             TlsMaterialError::ParseX509 { .. }
             | TlsMaterialError::AddRootCertificate { .. }
-            | TlsMaterialError::BuildServerVerifier(_)
-            | TlsMaterialError::InvalidServerName { .. }
-            | TlsMaterialError::InvalidCertificateAuthority { .. }
-            | TlsMaterialError::InvalidRelayCertificate { .. } => {
+            | TlsMaterialError::InvalidCertificateHostname { .. } => {
                 Self::InvalidTlsMaterial(error.to_string())
             }
             TlsMaterialError::InvalidConfiguration(source) => Self::QuicConfig(source),
@@ -895,7 +899,7 @@ fn prepare_default_relay_acme_state_dir(settings: &RelayConfig) -> Result<(), Re
 
     crate::relay_certificate::private_directory(state_directory).map_err(|source| {
         RelayStartupError::CreateDirectory {
-            field_name: "server.acme.state-dir",
+            field_name: "acme.state-dir",
             path: state_directory.clone(),
             source,
         }
@@ -905,18 +909,18 @@ fn prepare_default_relay_acme_state_dir(settings: &RelayConfig) -> Result<(), Re
 fn prepare_default_endpoint_acme_state_dir(
     settings: &EndpointConfig,
 ) -> Result<(), EndpointStartupError> {
-    let Some(ServiceCertConfig::Acme {
+    let Some(EndpointAcmeConfig {
         state_directory,
         state_directory_was_defaulted: true,
         ..
-    }) = &settings.service_cert_config
+    }) = &settings.acme
     else {
         return Ok(());
     };
 
     std::fs::create_dir_all(state_directory).map_err(|source| {
         EndpointStartupError::CreateDirectory {
-            field_name: "client.acme.state-dir",
+            field_name: "acme.state-dir",
             path: state_directory.clone(),
             source,
         }
@@ -1067,26 +1071,27 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Stri
 async fn load_termination_tls_configs(
     settings: &EndpointConfig,
 ) -> Result<LoadedTerminationTls, String> {
-    match &settings.service_cert_config {
-        None => Ok((TerminationTlsConfigs::empty(), Vec::new())),
-        Some(ServiceCertConfig::Manual { directory }) => {
-            let configs = load_manual_termination_tls_configs(settings, directory)?;
-            Ok((
-                TerminationTlsConfigs::new(configs, HashMap::new()),
-                Vec::new(),
-            ))
-        }
-        Some(ServiceCertConfig::Acme {
-            email,
-            state_directory,
-            ..
-        }) => build_acme_termination_configs(settings, email, state_directory).await,
+    if let Some(acme) = &settings.acme {
+        return build_acme_termination_configs(settings, &acme.email, &acme.state_directory).await;
     }
+
+    if settings
+        .services
+        .iter()
+        .all(|service| service.tls_mode != EndpointTlsMode::Terminate)
+    {
+        return Ok((TerminationTlsConfigs::empty(), Vec::new()));
+    }
+
+    let configs = load_manual_termination_tls_configs(settings)?;
+    Ok((
+        TerminationTlsConfigs::new(configs, HashMap::new()),
+        Vec::new(),
+    ))
 }
 
 fn load_manual_termination_tls_configs(
     settings: &EndpointConfig,
-    directory: &std::path::Path,
 ) -> Result<HashMap<String, Arc<rustls::ServerConfig>>, String> {
     let mut configs = HashMap::new();
     for service in &settings.services {
@@ -1096,32 +1101,33 @@ fn load_manual_termination_tls_configs(
         let Some(hostnames) = &service.public_hostnames else {
             continue;
         };
-        for hostname in hostnames {
-            if configs.contains_key(hostname.as_str()) {
-                continue;
-            }
-            let leaf_dir = service_cert_leaf_dir(directory, hostname.as_str());
-            let cert_chain = load_certificate_chain(&leaf_dir.join(SERVICE_CERT_FILENAME))
-                .map_err(|_| {
-                    format!(
-                        "missing certificate for terminating hostname {hostname}: \
-                         run `runewarp client public-cert init --hostname {hostname}`"
-                    )
-                })?;
-            let private_key =
-                load_private_key(&leaf_dir.join(SERVICE_KEY_FILENAME)).map_err(|_| {
-                    format!(
-                        "missing private key for terminating hostname {hostname}: \
-                         run `runewarp client public-cert init --hostname {hostname}`"
-                    )
-                })?;
-            let tls_config = rustls::ServerConfig::builder()
+        let Some(certificate) = &service.certificate else {
+            return Err(
+                "[[serve]] with tls-mode = \"terminate\" requires cert-file and key-file unless [acme] is configured"
+                    .to_owned(),
+            );
+        };
+        let required_hostnames: Vec<&str> = hostnames.iter().map(|h| h.as_str()).collect();
+        let (cert_chain, private_key) = validate_leaf_tls_material(
+            &certificate.cert_file,
+            &certificate.key_file,
+            &required_hostnames,
+        )
+        .map_err(|error| error.to_string())?;
+        let tls_config = Arc::new(
+            rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, private_key)
-                .map_err(|e| {
-                    format!("invalid TLS material for terminating hostname {hostname}: {e}")
-                })?;
-            configs.insert(hostname.to_string(), Arc::new(tls_config));
+                .map_err(|error| {
+                    format!(
+                        "invalid TLS material in {} and {}: {error}",
+                        certificate.cert_file.display(),
+                        certificate.key_file.display()
+                    )
+                })?,
+        );
+        for hostname in hostnames {
+            configs.insert(hostname.to_string(), Arc::clone(&tls_config));
         }
     }
     Ok(configs)
@@ -1139,8 +1145,8 @@ async fn build_acme_termination_configs(
     if hostnames.is_empty() {
         // Settings validation should prevent this, but guard defensively.
         return Err(
-            "[client.acme] requires at least one service with tls-mode = \"terminate\" \
-             and explicit public-hostnames"
+            "[acme] requires at least one [[serve]] block with tls-mode = \"terminate\" \
+             and explicit hostnames"
                 .to_owned(),
         );
     }
@@ -1188,10 +1194,10 @@ mod tests {
     };
     use crate::tls_material::{RELAY_CERT_FILENAME, RELAY_KEY_FILENAME};
     use crate::{
-        ControlAddress, ControlConfig, ControlTrust, EndpointConfig, EndpointIdentity,
-        EndpointTlsMode, LogLevel, OrderlyShutdown, PublicHostname, RelayAddress, RelayAdmission,
-        RelayCertificateConfig, RelayConfig, RelayHostname, RelayTunnelConfig, ServiceCertConfig,
-        ServiceConfig, ShutdownMode,
+        ControlAddress, ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig,
+        EndpointIdentity, EndpointTlsMode, LogLevel, OrderlyShutdown, PublicHostname, RelayAddress,
+        RelayAdmission, RelayCertificateConfig, RelayConfig, RelayHostname, RelayTunnelConfig,
+        ServiceCertificateFiles, ServiceConfig, ShutdownMode,
     };
 
     #[tokio::test]
@@ -1365,19 +1371,19 @@ mod tests {
         );
         assert_eq!(
             RelayStartupError::Bind(io::Error::other(
-                "failed to bind server.public-bind-address 127.0.0.1:443: address already in use",
+                "failed to bind visitor-listeners 127.0.0.1:443: address already in use",
             ))
             .to_string(),
-            "failed to bind server.public-bind-address 127.0.0.1:443: address already in use"
+            "failed to bind visitor-listeners 127.0.0.1:443: address already in use"
         );
         assert_eq!(
             EndpointStartupError::CreateDirectory {
-                field_name: "client.acme.state-dir",
-                path: PathBuf::from("/tmp/runewarp/client-acme"),
+                field_name: "acme.state-dir",
+                path: PathBuf::from("/tmp/runewarp/endpoint-acme"),
                 source: io::Error::other("permission denied"),
             }
             .to_string(),
-            "failed to create client.acme.state-dir directory /tmp/runewarp/client-acme"
+            "failed to create acme.state-dir directory /tmp/runewarp/endpoint-acme"
         );
     }
 
@@ -1389,12 +1395,14 @@ mod tests {
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test")]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
 
@@ -1410,6 +1418,7 @@ mod tests {
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
+            certificate: None,
         }];
 
         let hostnames = acme_terminating_hostnames(&services);
@@ -1431,12 +1440,14 @@ mod tests {
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
 
@@ -1456,12 +1467,14 @@ mod tests {
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test")]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             },
         ];
 
@@ -1474,7 +1487,7 @@ mod tests {
     fn defaulted_relay_acme_state_dir_is_created_during_startup()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempfile::tempdir()?;
-        let state_directory = tempdir.path().join("server/acme");
+        let state_directory = tempdir.path().join("relay/acme");
         let settings = RelayConfig {
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
@@ -1487,8 +1500,8 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
-            readiness_bind_address: None,
-            metrics_bind_address: None,
+            readiness_bind_addresses: Vec::new(),
+            metrics_bind_addresses: Vec::new(),
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -1513,13 +1526,13 @@ mod tests {
             trace_export: None,
             certificate: RelayCertificateConfig::Acme {
                 email: "admin@example.test".to_owned(),
-                state_directory: PathBuf::from("/tmp/server-acme"),
+                state_directory: PathBuf::from("/tmp/relay-acme"),
                 state_directory_was_defaulted: false,
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
-            readiness_bind_address: None,
-            metrics_bind_address: None,
+            readiness_bind_addresses: Vec::new(),
+            metrics_bind_addresses: Vec::new(),
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -1530,7 +1543,8 @@ mod tests {
         };
         let manual_settings = RelayConfig {
             certificate: RelayCertificateConfig::Manual {
-                directory: PathBuf::from("/tmp/server-cert"),
+                cert_file: PathBuf::from("/tmp/relay.crt"),
+                key_file: PathBuf::from("/tmp/relay.key"),
             },
             ..acme_settings.clone()
         };
@@ -1555,7 +1569,7 @@ mod tests {
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![relay_address("tunnel.example.test")],
             relay_hostname: relay_hostname("tunnel.example.test"),
             relay_port: 443,
@@ -1563,7 +1577,7 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: tempdir.path().join("client-identity"),
+            identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![
                     public_hostname("app.example.test"),
@@ -1572,8 +1586,9 @@ mod tests {
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: Some(ServiceCertConfig::Acme {
+            acme: Some(EndpointAcmeConfig {
                 email: "admin@example.test".to_owned(),
                 state_directory: tempdir.path().join("acme-state"),
                 state_directory_was_defaulted: false,
@@ -1601,11 +1616,116 @@ mod tests {
         assert_eq!(acme_runtimes.len(), 2);
     }
 
+    #[tokio::test]
+    async fn endpoint_manual_terminate_loads_per_service_cert_and_key() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec![
+            "app.example.test".to_owned(),
+            "api.example.test".to_owned(),
+        ])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+        let cert_file = tempdir.path().join("service.crt");
+        let key_file = tempdir.path().join("service.key");
+        fs::write(&cert_file, cert.pem()).unwrap();
+        fs::write(&key_file, key.serialize_pem()).unwrap();
+
+        let settings = EndpointConfig {
+            max_visitor_streams: 16_384,
+            graceful_shutdown_duration: std::time::Duration::from_secs(60),
+            metrics_bind_addresses: Vec::new(),
+            relay_addresses: vec![relay_address("tunnel.example.test")],
+            relay_hostname: relay_hostname("tunnel.example.test"),
+            relay_port: 443,
+            log_level: LogLevel::Info,
+            log_format: crate::LogFormat::Text,
+            trace_export: None,
+            relay_trust: crate::RelayTrust::System,
+            identity_key: tempdir.path().join("endpoint-identity"),
+            services: vec![ServiceConfig {
+                public_hostnames: Some(vec![
+                    public_hostname("app.example.test"),
+                    public_hostname("api.example.test"),
+                ]),
+                backend_address: "127.0.0.1:8080".to_owned(),
+                tls_mode: EndpointTlsMode::Terminate,
+                proxy_protocol: None,
+                certificate: Some(ServiceCertificateFiles {
+                    cert_file,
+                    key_file,
+                }),
+            }],
+            acme: None,
+            control: None,
+            admission: crate::EndpointAdmission::Static,
+        };
+
+        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+            .await
+            .expect("manual termination configs should build");
+
+        assert!(acme_runtimes.is_empty());
+        assert!(configs.default_server_config("app.example.test").is_some());
+        assert!(configs.default_server_config("api.example.test").is_some());
+    }
+
+    #[tokio::test]
+    async fn endpoint_manual_terminate_rejects_missing_san_hostname() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["app.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_file = tempdir.path().join("service.crt");
+        let key_file = tempdir.path().join("service.key");
+        fs::write(&cert_file, cert.pem()).unwrap();
+        fs::write(&key_file, key.serialize_pem()).unwrap();
+
+        let settings = EndpointConfig {
+            max_visitor_streams: 16_384,
+            graceful_shutdown_duration: std::time::Duration::from_secs(60),
+            metrics_bind_addresses: Vec::new(),
+            relay_addresses: vec![relay_address("tunnel.example.test")],
+            relay_hostname: relay_hostname("tunnel.example.test"),
+            relay_port: 443,
+            log_level: LogLevel::Info,
+            log_format: crate::LogFormat::Text,
+            trace_export: None,
+            relay_trust: crate::RelayTrust::System,
+            identity_key: tempdir.path().join("endpoint-identity"),
+            services: vec![ServiceConfig {
+                public_hostnames: Some(vec![
+                    public_hostname("app.example.test"),
+                    public_hostname("api.example.test"),
+                ]),
+                backend_address: "127.0.0.1:8080".to_owned(),
+                tls_mode: EndpointTlsMode::Terminate,
+                proxy_protocol: None,
+                certificate: Some(ServiceCertificateFiles {
+                    cert_file,
+                    key_file,
+                }),
+            }],
+            acme: None,
+            control: None,
+            admission: crate::EndpointAdmission::Static,
+        };
+
+        let error = match super::load_termination_tls_configs(&settings).await {
+            Ok(_) => panic!("expected SAN mismatch to fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("api.example.test"), "{error}");
+    }
+
     fn acme_endpoint_settings(tempdir: &tempfile::TempDir, hostname: &str) -> EndpointConfig {
         EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![
                 relay_address("tunnel-a.example.test"),
                 relay_address("tunnel-b.example.test"),
@@ -1616,14 +1736,15 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: tempdir.path().join("client-identity"),
+            identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname)]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: Some(ServiceCertConfig::Acme {
+            acme: Some(EndpointAcmeConfig {
                 email: "admin@example.test".to_owned(),
                 state_directory: tempdir.path().join("acme-state"),
                 state_directory_was_defaulted: false,
@@ -1708,11 +1829,11 @@ mod tests {
     fn defaulted_endpoint_acme_state_dir_is_created_during_startup()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempfile::tempdir()?;
-        let state_directory = tempdir.path().join("client/acme");
+        let state_directory = tempdir.path().join("endpoint/acme");
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![relay_address("tunnel.example.test")],
             relay_hostname: relay_hostname("tunnel.example.test"),
             relay_port: 443,
@@ -1720,14 +1841,15 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: tempdir.path().join("client-identity"),
+            identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: Some(ServiceCertConfig::Acme {
+            acme: Some(EndpointAcmeConfig {
                 email: "admin@example.test".to_owned(),
                 state_directory: state_directory.clone(),
                 state_directory_was_defaulted: true,
@@ -1761,8 +1883,8 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
-            readiness_bind_address: None,
-            metrics_bind_address: None,
+            readiness_bind_addresses: Vec::new(),
+            metrics_bind_addresses: Vec::new(),
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -1780,7 +1902,7 @@ mod tests {
         assert!(matches!(
             error,
             RelayStartupError::CreateDirectory {
-                field_name: "server.acme.state-dir",
+                field_name: "acme.state-dir",
                 path,
                 ..
             } if path == state_directory
@@ -1798,7 +1920,7 @@ mod tests {
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![relay_address("tunnel.example.test")],
             relay_hostname: relay_hostname("tunnel.example.test"),
             relay_port: 443,
@@ -1806,14 +1928,15 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: tempdir.path().join("client-identity"),
+            identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: Some(ServiceCertConfig::Acme {
+            acme: Some(EndpointAcmeConfig {
                 email: "admin@example.test".to_owned(),
                 state_directory: state_directory.clone(),
                 state_directory_was_defaulted: true,
@@ -1830,7 +1953,7 @@ mod tests {
         assert!(matches!(
             error,
             EndpointStartupError::CreateDirectory {
-                field_name: "client.acme.state-dir",
+                field_name: "acme.state-dir",
                 path,
                 ..
             } if path == state_directory
@@ -1839,7 +1962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_startup_reports_public_bind_address_failures()
+    async fn relay_startup_reports_visitor_listeners_failures()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempfile::tempdir()?;
         write_manual_relay_certificate(tempdir.path())?;
@@ -1853,7 +1976,7 @@ mod tests {
         )
         .await
         {
-            Ok(_) => panic!("expected public listener bind failure"),
+            Ok(_) => panic!("expected visitor listener bind failure"),
             Err(error) => error,
         };
 
@@ -1861,13 +1984,13 @@ mod tests {
             &error,
             RelayStartupError::Bind(source)
                 if source.to_string().starts_with(&format!(
-                    "failed to bind server.public-bind-address {visitor_bind_address}:"
+                    "failed to bind visitor-listeners {visitor_bind_address}:"
                 ))
         ));
         let message = error.to_string();
         assert!(
             message.starts_with(&format!(
-                "failed to bind server.public-bind-address {visitor_bind_address}:"
+                "failed to bind visitor-listeners {visitor_bind_address}:"
             )),
             "{message}"
         );
@@ -1880,7 +2003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_startup_reports_tunnel_bind_address_failures()
+    async fn relay_startup_reports_tunnel_listeners_failures()
     -> Result<(), Box<dyn std::error::Error>> {
         let tempdir = tempfile::tempdir()?;
         write_manual_relay_certificate(tempdir.path())?;
@@ -1902,13 +2025,13 @@ mod tests {
             &error,
             RelayStartupError::Bind(source)
                 if source.to_string().starts_with(&format!(
-                    "failed to bind server.tunnel-bind-address {tunnel_bind_address}:"
+                    "failed to bind tunnel-listeners {tunnel_bind_address}:"
                 ))
         ));
         let message = error.to_string();
         assert!(
             message.starts_with(&format!(
-                "failed to bind server.tunnel-bind-address {tunnel_bind_address}:"
+                "failed to bind tunnel-listeners {tunnel_bind_address}:"
             )),
             "{message}"
         );
@@ -1925,7 +2048,7 @@ mod tests {
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: Vec::new(),
             relay_hostname: relay_hostname("unassigned.invalid"),
             relay_port: 443,
@@ -1933,14 +2056,15 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             relay_trust: crate::RelayTrust::System,
-            identity_key: PathBuf::from("/tmp/unused-client-identity"),
+            identity_key: PathBuf::from("/tmp/unused-endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test")]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: None,
+            acme: None,
             control: Some(ControlConfig {
                 address: ControlAddress::parse("control.example.test").unwrap(),
                 trust: ControlTrust::System,
@@ -1950,7 +2074,7 @@ mod tests {
 
         let connect_error =
             match PreparedEndpoint::connect(&settings, "127.0.0.1:0".parse().unwrap()).await {
-                Ok(_) => panic!("empty server_addresses must not succeed"),
+                Ok(_) => panic!("empty relay_addresses must not succeed"),
                 Err(error) => error,
             };
         assert!(matches!(
@@ -1969,7 +2093,7 @@ mod tests {
         )
         .await
         {
-            Ok(_) => panic!("empty server_addresses must not succeed"),
+            Ok(_) => panic!("empty relay_addresses must not succeed"),
             Err(error) => error,
         };
         assert!(matches!(
@@ -1985,12 +2109,13 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             certificate: RelayCertificateConfig::Manual {
-                directory: certificate_directory.to_path_buf(),
+                cert_file: certificate_directory.join(RELAY_CERT_FILENAME),
+                key_file: certificate_directory.join(RELAY_KEY_FILENAME),
             },
             visitor_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
-            readiness_bind_address: None,
-            metrics_bind_address: None,
+            readiness_bind_addresses: Vec::new(),
+            metrics_bind_addresses: Vec::new(),
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),

@@ -12,7 +12,7 @@ pub struct EndpointRuntime {
     settings: Arc<crate::EndpointConfig>,
     instance: Arc<EndpointInstancePrep>,
     local_bind_addr: SocketAddr,
-    metrics_listener: Option<crate::metrics::MetricsListener>,
+    metrics_listeners: Vec<crate::metrics::MetricsListener>,
 }
 
 impl EndpointRuntime {
@@ -23,32 +23,41 @@ impl EndpointRuntime {
         let settings = Arc::new(settings.clone());
         crate::identity::warn_if_identity_key_is_shared("client", &settings.identity_key);
         let instance = EndpointInstancePrep::prepare(settings.as_ref()).await?;
-        // Never fatal: a bind failure logs and the Client runs without metrics.
-        let metrics_listener = match settings.metrics_bind_address {
-            Some(bind_addr) => {
-                crate::metrics::MetricsListener::bind(
-                    "client",
-                    "client.metrics-bind-address",
-                    bind_addr,
-                    instance.stream_budget().metrics().collector(),
-                )
-                .await
+        // Never fatal: each metrics listener binds independently and a failure disables only that listener.
+        let mut metrics_listeners = Vec::new();
+        for &bind_addr in &settings.metrics_bind_addresses {
+            if let Some(listener) = crate::metrics::MetricsListener::bind(
+                "client",
+                "metrics-listeners",
+                bind_addr,
+                instance.stream_budget().metrics().collector(),
+            )
+            .await
+            {
+                metrics_listeners.push(listener);
             }
-            None => None,
-        };
+        }
         Ok(Self {
             settings,
             instance,
             local_bind_addr,
-            metrics_listener,
+            metrics_listeners,
         })
     }
 
-    /// Bound metrics scrape address, if `client.metrics-bind-address` bound.
+    /// First bound metrics scrape address, if `metrics-listeners` bound at least one listener.
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_listener
-            .as_ref()
+        self.metrics_listeners
+            .first()
             .map(crate::metrics::MetricsListener::local_addr)
+    }
+
+    /// Bound metrics scrape addresses in configuration order, omitting any listener that failed to bind.
+    pub fn metrics_addrs(&self) -> Vec<SocketAddr> {
+        self.metrics_listeners
+            .iter()
+            .map(crate::metrics::MetricsListener::local_addr)
+            .collect()
     }
 
     /// Run until `shutdown_signal` resolves with the shutdown mode.
@@ -75,7 +84,7 @@ impl EndpointRuntime {
             settings,
             instance,
             local_bind_addr,
-            metrics_listener,
+            metrics_listeners,
         } = self;
         instance.start_acme_once();
 
@@ -88,7 +97,7 @@ impl EndpointRuntime {
         )
         .await;
         instance.stop_acme().await;
-        drop(metrics_listener);
+        drop(metrics_listeners);
         result
     }
 }
@@ -449,8 +458,8 @@ mod tests {
         let relay = Relay::bind(RelayBindConfig {
             visitor_bind_addrs: vec![localhost(0)],
             tunnel_connection_bind_addrs: vec![localhost(0)],
-            readiness_bind_addr: None,
-            metrics_bind_addr: None,
+            readiness_bind_addrs: Vec::new(),
+            metrics_bind_addrs: Vec::new(),
             relay_hostname: relay_hostname("localhost"),
             authorization: authorization.clone(),
             visitor_tls_config: None,
@@ -485,7 +494,7 @@ mod tests {
         let settings = EndpointConfig {
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
-            metrics_bind_address: None,
+            metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![failing_relay_address.clone(), valid_relay_address.clone()],
             relay_hostname: failing_relay_address.hostname().clone(),
             relay_port: failing_relay_address.port(),
@@ -499,8 +508,9 @@ mod tests {
                 backend_address: backend_address.to_string(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
+                certificate: None,
             }],
-            service_cert_config: None,
+            acme: None,
             control: None,
             admission: EndpointAdmission::Static,
         };
@@ -642,16 +652,11 @@ mod capacity_tests {
             .expect("identity key");
             let path = directory.path().join("config.toml");
             let admission = if managed {
-                "[control]\naddress = \"control.example.test\"\n"
+                "control = \"control.example.test\"\n"
             } else {
-                ""
+                "relays = [\"relay.example.test\"]\n"
             };
-            let address = if managed {
-                ""
-            } else {
-                "server-address = \"tunnel.example.test\"\n"
-            };
-            std::fs::write(&path, format!("{admission}[client]\n{address}max-visitor-streams = 512\nidentity-key = \"client.key\"\n[[client.services]]\nbackend-address = \"localhost:8443\"\n")).expect("config");
+            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"client.key\"\n[[serve]]\nbackend = \"localhost:8443\"\n")).expect("config");
             let settings = crate::load_endpoint_config(&path).expect("valid settings");
             let runtime =
                 EndpointRuntime::prepare(&settings, "127.0.0.1:0".parse().expect("address"))

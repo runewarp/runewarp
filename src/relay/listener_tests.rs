@@ -35,8 +35,8 @@ async fn fixture(
         RelayBindConfig {
             visitor_bind_addrs: vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?],
             tunnel_connection_bind_addrs: vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?],
-            readiness_bind_addr: None,
-            metrics_bind_addr: None,
+            readiness_bind_addrs: Vec::new(),
+            metrics_bind_addrs: Vec::new(),
             relay_hostname: hostname,
             authorization: authorization.clone(),
             visitor_tls_config: None,

@@ -8,37 +8,37 @@ use tempfile::tempdir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// Writes a Client config that logs startup lines, then fails on the invalid CA file.
+/// Writes an Endpoint config that passes validation and installs logging, then fails during
+/// startup when creating the defaulted `[acme]` state directory under a blocked `XDG_STATE_HOME`.
 fn write_failing_endpoint_config(dir: &Path, log_format: Option<&str>) {
     Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(dir)
         .args([
-            "client",
             "identity",
             "init",
             "--key",
-            "client-identity/client.key",
+            "endpoint-identity/identity.key",
         ])
         .assert()
         .success();
-    fs::write(dir.join("server-ca.pem"), "not a certificate").unwrap();
+    fs::write(dir.join("blocked-state-home"), "not a directory").unwrap();
     let log_format = log_format
         .map(|format| format!("log-format = \"{format}\"\n"))
         .unwrap_or_default();
     fs::write(
-        dir.join("client.toml"),
+        dir.join("config.toml"),
         format!(
-            r#"{log_format}
-[client]
-server-address = "localhost"
-server-trust = "ca-file"
-server-ca-file = "server-ca.pem"
-identity-key = "client-identity/client.key"
+            r#"{log_format}relays = ["localhost"]
+identity-key = "endpoint-identity/identity.key"
 
-[[client.services]]
-public-hostnames = ["app.example.test"]
-backend-address = "127.0.0.1:443"
+[acme]
+email = "admin@example.test"
+
+[[serve]]
+hostnames = ["app.example.test"]
+backend = "127.0.0.1:8080"
+tls-mode = "terminate"
 "#
         ),
     )
@@ -49,8 +49,8 @@ fn run_failing_endpoint(dir: &Path, extra_args: &[&str]) -> String {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(dir)
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .args(["client", "--config", "client.toml"])
+        .env("XDG_STATE_HOME", dir.join("blocked-state-home"))
+        .args(["serve", "--config", "config.toml"])
         .args(extra_args)
         .assert()
         .failure();
@@ -109,9 +109,9 @@ fn endpoint_text_log_format_is_the_default() {
         );
     }
     assert!(
-        stderr.contains("  INFO client tunnel connection connecting: server-address=localhost:443")
+        stderr.contains(" ERROR failed to create acme.state-dir directory "),
+        "{stderr}"
     );
-    assert!(stderr.contains(" ERROR no certificates found in server-ca.pem\n"));
 }
 
 #[test]
@@ -123,13 +123,7 @@ fn endpoint_json_log_format_from_config_emits_one_object_per_line() {
 
     assert_json_lines(
         &stderr,
-        &[
-            (
-                "INFO",
-                "client tunnel connection connecting: server-address=localhost:443",
-            ),
-            ("ERROR", "no certificates found in server-ca.pem"),
-        ],
+        &[("ERROR", "failed to create acme.state-dir directory ")],
     );
 }
 
@@ -142,7 +136,7 @@ fn endpoint_log_format_flag_overrides_config() {
 
     assert_json_lines(
         &stderr,
-        &[("ERROR", "no certificates found in server-ca.pem")],
+        &[("ERROR", "failed to create acme.state-dir directory ")],
     );
 }
 
@@ -153,15 +147,18 @@ fn invalid_log_format_in_config_is_rejected() {
 
     let stderr = run_failing_endpoint(tempdir.path(), &[]);
 
-    assert!(stderr.contains("failed to parse [config]"), "{stderr}");
-    assert!(!stderr.contains("no certificates found"));
+    assert!(
+        stderr.contains("failed to parse endpoint config in config.toml"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("failed to create acme.state-dir"));
 }
 
 #[test]
 fn invalid_log_format_flag_is_rejected() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .args(["client", "--log-format", "yaml"])
+        .args(["serve", "--log-format", "yaml"])
         .assert()
         .failure();
 
@@ -178,29 +175,30 @@ fn relay_json_log_format_from_flag_logs_bind_failure_as_json() {
         .unwrap()
         .current_dir(tempdir.path())
         .args([
-            "server",
+            "relay",
             "cert",
-            "init",
             "--hostname",
             "tunnel.example.test",
-            "--dir",
-            "server-cert",
+            "--cert-file",
+            "relay.crt",
+            "--key-file",
+            "relay.key",
         ])
         .assert()
         .success();
     fs::write(
-        tempdir.path().join("server.toml"),
+        tempdir.path().join("relay.toml"),
         format!(
             r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "{occupied_address}"
-tunnel-bind-address = "127.0.0.1:0"
+cert-file = "relay.crt"
+key-file = "relay.key"
+visitor-listeners = ["{occupied_address}"]
+tunnel-listeners = ["127.0.0.1:0"]
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
         ),
     )
@@ -209,8 +207,8 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
         .current_dir(tempdir.path())
-        .env_remove("RUNEWARP_SERVER_HOSTNAME")
-        .args(["server", "--config", "server.toml", "--log-format", "json"])
+        .env_remove("RUNEWARP_RELAY_HOSTNAME")
+        .args(["relay", "--config", "relay.toml", "--log-format", "json"])
         .assert()
         .failure();
 
@@ -224,25 +222,28 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn log_format_flag_is_rejected_for_relay_cert_subcommands() {
+fn log_format_flag_is_rejected_for_relay_cert() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .args(["server", "--log-format", "json", "cert", "renew"])
+        .args(["relay", "--log-format", "json", "cert"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("--log-format is only supported for `runewarp server`"));
+    assert!(stderr.contains("--log-format is only supported for `runewarp relay`"));
 }
 
 #[test]
-fn log_format_flag_is_rejected_for_endpoint_identity_subcommands() {
+fn log_format_flag_is_rejected_for_identity_subcommands() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .args(["client", "--log-format", "json", "identity", "show"])
+        .args(["identity", "--log-format", "json", "show"])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("--log-format may be used only with `runewarp client`"));
+    assert!(
+        stderr.contains("unexpected argument '--log-format'"),
+        "{stderr}"
+    );
 }

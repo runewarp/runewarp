@@ -116,33 +116,33 @@ async fn runtime_case(expire: bool) {
         fs::set_permissions(path.join("acme"), fs::Permissions::from_mode(0o700)).unwrap();
     }
     fs::write(
-        path.join("server.toml"),
+        path.join("relay.toml"),
         format!(
             r#"
-[server]
 hostname = "edge.example.test"
-readiness-bind-address = "127.0.0.1:0"
-[server.acme]
+readiness-listeners = ["127.0.0.1:0"]
+
+[acme]
 email = "admin@example.test"
 state-dir = "acme"
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "{}"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
 "#,
             identity.endpoint_identity
         ),
     )
     .unwrap();
     fs::write(
-        path.join("client.toml"),
+        path.join("config.toml"),
         r#"
-[client]
-server-address = "edge.example.test"
-server-trust = "ca-file"
-server-ca-file = "server-ca.pem"
+relays = ["edge.example.test"]
+ca-file = "server-ca.pem"
 identity-key = "client.key"
-[[client.services]]
-backend-address = "127.0.0.1:1"
+
+[[serve]]
+backend = "127.0.0.1:1"
 "#,
     )
     .unwrap();
@@ -167,7 +167,7 @@ backend-address = "127.0.0.1:1"
     options.recovery_timeout = Duration::from_secs(2);
     options.retry_interval = Duration::from_millis(20);
     let relay = PreparedRelay::bind_listeners_with_acme(
-        &load_relay_config(&path.join("server.toml")).unwrap(),
+        &load_relay_config(&path.join("relay.toml")).unwrap(),
         vec!["127.0.0.1:0".parse().unwrap()],
         vec!["127.0.0.1:0".parse().unwrap()],
         options,
@@ -185,7 +185,7 @@ backend-address = "127.0.0.1:1"
     controller.install_snapshot(snapshot.clone()).unwrap();
     let public = relay.visitor_addr().unwrap();
     let tunnel = relay.tunnel_addr().unwrap();
-    let settings = load_endpoint_config(&path.join("client.toml")).unwrap();
+    let settings = load_endpoint_config(&path.join("config.toml")).unwrap();
     let relay = tokio::spawn(relay.run());
     for _ in 0..3 {
         let endpoint = timeout(

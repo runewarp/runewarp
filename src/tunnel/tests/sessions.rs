@@ -395,8 +395,8 @@ async fn authorization_revocation_ends_the_session_and_connection() {
     let relay = crate::Relay::bind(crate::RelayBindConfig {
         visitor_bind_addrs: vec![localhost(0)],
         tunnel_connection_bind_addrs: vec![localhost(0)],
-        readiness_bind_addr: None,
-        metrics_bind_addr: None,
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
         relay_hostname: relay_hostname(),
         authorization: crate::RelayAuthorization::empty_managed(),
         visitor_tls_config: None,
@@ -579,13 +579,12 @@ async fn production_address_worker_reconnects_after_session_close_or_connect_fin
                 directory.path().join("config.toml"),
                 format!(
                     r#"
-[client]
-server-address = "{target}"
-server-trust = "ca-file"
-server-ca-file = "ca.pem"
+relays = ["{target}"]
+ca-file = "ca.pem"
 identity-key = "client.key"
-[[client.services]]
-backend-address = "127.0.0.1:443"
+
+[[serve]]
+backend = "127.0.0.1:443"
 "#
                 ),
             )

@@ -1,100 +1,100 @@
 use std::fs;
+use std::path::Path;
 
-use rcgen::generate_simple_self_signed;
+use rcgen::{
+    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
+};
 use runewarp::{
-    LogLevel, RelayCertificateConfig, initialize_manual_relay_certificate, load_relay_config,
+    LogLevel, RelayCertificateConfig, RelayHostname, generate_self_signed_relay_certificate,
+    load_relay_config,
 };
 use tempfile::tempdir;
 
-#[test]
-fn relay_config_accepts_mixed_listener_address_forms() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
+fn write_relay_cert(dir: &Path, hostname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let hostname = RelayHostname::try_from(hostname).map_err(|e| e.to_string())?;
+    generate_self_signed_relay_certificate(
+        &dir.join("relay.crt"),
+        &dir.join("relay.key"),
+        &hostname,
     )?;
-    let path = directory.path().join("config.toml");
-    for (bindings, public, tunnel) in [
+    Ok(())
+}
+
+fn hostname_strings(hostnames: &[runewarp::PublicHostname]) -> Vec<&str> {
+    hostnames.iter().map(|hostname| hostname.as_str()).collect()
+}
+
+#[test]
+fn relay_config_defaults_and_accepts_listener_arrays() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    write_relay_cert(directory.path(), "tunnel.example.test")?;
+    let path = directory.path().join("relay.toml");
+
+    for (bindings, visitor, tunnel, readiness, metrics) in [
+        ("", vec!["0.0.0.0:443"], vec!["0.0.0.0:443"], vec![], vec![]),
         (
-            r#"public-bind-address = "127.0.0.1:8443"
-tunnel-bind-addresses = ["127.0.0.1:9443", "[::1]:9443"]"#,
-            vec!["127.0.0.1:8443"],
-            vec!["127.0.0.1:9443", "[::1]:9443"],
-        ),
-        (
-            r#"public-bind-addresses = ["127.0.0.1:8443", "[::1]:8443"]
-tunnel-bind-address = "127.0.0.1:9443""#,
+            r#"visitor-listeners = ["127.0.0.1:8443", "[::1]:8443"]
+tunnel-listeners = ["127.0.0.1:9443", "[::1]:9443"]
+readiness-listeners = ["127.0.0.1:9000", "[::1]:9000"]
+metrics-listeners = ["127.0.0.1:9100", "[::1]:9100"]"#,
             vec!["127.0.0.1:8443", "[::1]:8443"],
-            vec!["127.0.0.1:9443"],
-        ),
-        (
-            r#"public-bind-addresses = ["127.0.0.1:8443"]"#,
-            vec!["127.0.0.1:8443"],
-            vec!["0.0.0.0:443"],
-        ),
-        (
-            r#"tunnel-bind-addresses = ["127.0.0.1:9443"]"#,
-            vec!["0.0.0.0:443"],
-            vec!["127.0.0.1:9443"],
+            vec!["127.0.0.1:9443", "[::1]:9443"],
+            vec!["127.0.0.1:9000", "[::1]:9000"],
+            vec!["127.0.0.1:9100", "[::1]:9100"],
         ),
     ] {
         fs::write(
             &path,
             format!(
                 r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 {bindings}
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
             ),
         )?;
         let config = load_relay_config(&path)?;
-        let expected_public = public
-            .into_iter()
-            .map(str::parse)
-            .collect::<Result<Vec<std::net::SocketAddr>, _>>()?;
-        let expected_tunnel = tunnel
-            .into_iter()
-            .map(str::parse)
-            .collect::<Result<Vec<std::net::SocketAddr>, _>>()?;
-        assert_eq!(config.visitor_bind_addresses, expected_public);
-        assert_eq!(config.tunnel_connection_bind_addresses, expected_tunnel);
+        let parse_all = |items: Vec<&str>| -> Result<Vec<std::net::SocketAddr>, _> {
+            items.into_iter().map(str::parse).collect()
+        };
+        assert_eq!(config.visitor_bind_addresses, parse_all(visitor)?);
+        assert_eq!(config.tunnel_connection_bind_addresses, parse_all(tunnel)?);
+        assert_eq!(config.readiness_bind_addresses, parse_all(readiness)?);
+        assert_eq!(config.metrics_bind_addresses, parse_all(metrics)?);
     }
     Ok(())
 }
 
 #[test]
-fn relay_config_rejects_wrong_listener_address_shapes() -> Result<(), Box<dyn std::error::Error>> {
+fn relay_config_rejects_scalar_for_plural_listener_keys() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = tempdir()?;
-    let path = directory.path().join("config.toml");
-    for singular in ["public-bind-address", "tunnel-bind-address"] {
-        for (key, value, expected) in [
-            (
-                singular.to_owned(),
-                r#"["127.0.0.1:443"]"#,
-                "expected a string",
-            ),
-            (
-                format!("{singular}es"),
-                r#""127.0.0.1:443""#,
-                "expected a sequence",
-            ),
-            (format!("{singular}es"), "[1]", "expected a string"),
+    let path = directory.path().join("relay.toml");
+    for key in [
+        "visitor-listeners",
+        "tunnel-listeners",
+        "readiness-listeners",
+        "metrics-listeners",
+    ] {
+        for (value, expected) in [
+            (r#""127.0.0.1:443""#, "expected a sequence"),
+            ("[1]", "expected a string"),
         ] {
             fs::write(
                 &path,
-                format!("[server]\nhostname = \"tunnel.example.test\"\n{key} = {value}\n"),
+                format!("hostname = \"tunnel.example.test\"\n{key} = {value}\n"),
             )?;
             let error = load_relay_config(&path).expect_err("wrong value shapes must fail");
             let source = std::error::Error::source(&error)
                 .expect("shape errors explain the expected type")
                 .to_string();
             assert!(
-                source.contains(&key) && source.contains(expected),
+                source.contains(key) && source.contains(expected),
                 "{key}: {source}"
             );
         }
@@ -103,83 +103,17 @@ fn relay_config_rejects_wrong_listener_address_shapes() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn relay_config_rejects_conflicting_listener_address_keys() -> Result<(), Box<dyn std::error::Error>>
-{
+fn relay_config_validates_all_listener_arrays_1_to_8_distinct()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
-    let path = directory.path().join("config.toml");
-    for singular in ["public-bind-address", "tunnel-bind-address"] {
-        for (one, many) in [
-            (r#""127.0.0.1:443""#, r#"["127.0.0.1:443"]"#),
-            (r#""127.0.0.1:443""#, "[]"),
-            (r#""invalid""#, r#"["invalid"]"#),
-            (r#""""#, "[]"),
-            ("[]", r#""wrong-shape""#),
-            ("false", "123"),
-        ] {
-            fs::write(
-                &path,
-                format!(
-                    r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-{singular} = {one}
-{singular}es = {many}
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#
-                ),
-            )?;
-            let error = load_relay_config(&path)
-                .expect_err("both forms must conflict")
-                .to_string();
-            assert!(
-                error.contains(&format!(
-                    "server.{singular} and server.{singular}es are mutually exclusive"
-                )),
-                "{one}, {many}: {error}"
-            );
-        }
-    }
-    fs::write(
-        &path,
-        r#"
-[server]
-public-bind-address = []
-public-bind-addresses = false
-tunnel-bind-address = 123
-tunnel-bind-addresses = "invalid"
-"#,
-    )?;
-    let error = load_relay_config(&path)
-        .expect_err("both pairs must report conflicts")
-        .to_string();
-    for singular in ["public-bind-address", "tunnel-bind-address"] {
-        assert!(
-            error.contains(&format!(
-                "server.{singular} and server.{singular}es are mutually exclusive"
-            )),
-            "{error}"
-        );
-    }
-
-    Ok(())
-}
-
-#[test]
-fn relay_config_validates_listener_address_lists() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
-    let path = directory.path().join("config.toml");
-    for key in ["public-bind-addresses", "tunnel-bind-addresses"] {
+    write_relay_cert(directory.path(), "tunnel.example.test")?;
+    let path = directory.path().join("relay.toml");
+    for key in [
+        "visitor-listeners",
+        "tunnel-listeners",
+        "readiness-listeners",
+        "metrics-listeners",
+    ] {
         for (value, expected) in [
             ("[]".to_owned(), "must contain 1 to 8 distinct addresses"),
             (
@@ -209,13 +143,14 @@ fn relay_config_validates_listener_address_lists() -> Result<(), Box<dyn std::er
                 &path,
                 format!(
                     r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 {key} = {value}
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
                 ),
             )?;
@@ -223,8 +158,8 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
                 .expect_err("invalid address list must fail")
                 .to_string();
             assert!(
-                error.contains(&format!("server.{key}")) && error.contains(expected),
-                "{value}: {error}"
+                error.contains(key) && error.contains(expected),
+                "{key} = {value}: {error}"
             );
         }
     }
@@ -232,13 +167,11 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
 }
 
 #[test]
-fn relay_config_accepts_one_and_eight_address_arrays() -> Result<(), Box<dyn std::error::Error>> {
+fn relay_config_accepts_one_and_eight_listener_addresses() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
-    let path = directory.path().join("config.toml");
+    write_relay_cert(directory.path(), "tunnel.example.test")?;
+    let path = directory.path().join("relay.toml");
     for count in [1, 8] {
         let addresses = (1..=count)
             .map(|port| format!("\"127.0.0.1:{port}\""))
@@ -248,77 +181,46 @@ fn relay_config_accepts_one_and_eight_address_arrays() -> Result<(), Box<dyn std
             &path,
             format!(
                 r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-addresses = [{addresses}]
-tunnel-bind-addresses = [{addresses}]
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+cert-file = "relay.crt"
+key-file = "relay.key"
+visitor-listeners = [{addresses}]
+tunnel-listeners = [{addresses}]
+readiness-listeners = [{addresses}]
+metrics-listeners = [{addresses}]
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
             ),
         )?;
         let config = load_relay_config(&path)?;
         assert_eq!(config.visitor_bind_addresses.len(), count);
         assert_eq!(config.tunnel_connection_bind_addresses.len(), count);
+        assert_eq!(config.readiness_bind_addresses.len(), count);
+        assert_eq!(config.metrics_bind_addresses.len(), count);
     }
-    Ok(())
-}
-
-#[test]
-fn relay_config_accepts_multiple_listener_addresses() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    initialize_manual_relay_certificate(
-        &directory.path().join("server-cert"),
-        "tunnel.example.test",
-    )?;
-    let path = directory.path().join("config.toml");
-    fs::write(
-        &path,
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-addresses = ["127.0.0.1:8443", "[::1]:8443"]
-tunnel-bind-addresses = ["127.0.0.1:9443", "[::1]:9443"]
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )?;
-    let config = load_relay_config(&path)?;
-    assert_eq!(
-        config.visitor_bind_addresses,
-        vec!["127.0.0.1:8443".parse()?, "[::1]:8443".parse()?]
-    );
-    assert_eq!(
-        config.tunnel_connection_bind_addresses,
-        vec!["127.0.0.1:9443".parse()?, "[::1]:9443".parse()?]
-    );
     Ok(())
 }
 
 #[test]
 fn relay_config_accepts_proxy_v2_with_cidr_trust() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    let path = tempdir.path().join("config.toml");
+    write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
+    let path = tempdir.path().join("relay.toml");
     fs::write(
         &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["10.0.0.0/8", "2001:db8::/32"]
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -361,23 +263,20 @@ fn relay_config_rejects_invalid_proxy_v2_combinations() {
 
     for (proxy_config, expected_error) in cases {
         let tempdir = tempdir().unwrap();
-        initialize_manual_relay_certificate(
-            tempdir.path().join("server-cert").as_path(),
-            "tunnel.example.test",
-        )
-        .unwrap();
-        let path = tempdir.path().join("config.toml");
+        write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
+        let path = tempdir.path().join("relay.toml");
         fs::write(
             &path,
             format!(
                 r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 {proxy_config}
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
             ),
         )
@@ -391,71 +290,36 @@ client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccdde
     }
 }
 
-fn hostname_strings(hostnames: &[runewarp::PublicHostname]) -> Vec<&str> {
-    hostnames.iter().map(|hostname| hostname.as_str()).collect()
-}
-
 #[test]
-fn relay_config_accept_exact_match_tunnels_and_default_logs_to_true() {
+fn relay_config_accepts_manual_cert_and_key_without_ca_bundle() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
+    // Leaf signed by an unknown CA with NO CA file on disk must be accepted.
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = CertificateParams::new(vec!["tunnel.example.test".to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    fs::write(tempdir.path().join("relay.crt"), leaf_cert.pem()).unwrap();
+    fs::write(tempdir.path().join("relay.key"), leaf_key.serialize_pem()).unwrap();
+
+    let path = tempdir.path().join("relay.toml");
     fs::write(
-        tempdir.path().join("config.toml"),
+        &path,
         r#"
-[server]
 hostname = "Tunnel.Example.Test."
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
+graceful-shutdown-duration = "45s"
+log-level = "debug"
+log-format = "json"
 
-[[server.tunnels]]
-public-hostnames = ["App.Example.Test.", "api.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
-    assert_eq!(settings.hostname.as_str(), "tunnel.example.test");
-    assert_eq!(settings.log_level, LogLevel::Info);
-    assert_eq!(settings.visitor_proxy_protocol, None);
-    assert!(settings.visitor_proxy_trusted_networks.is_empty());
-    assert_eq!(settings.admission, runewarp::RelayAdmission::Static);
-    assert_eq!(
-        hostname_strings(&settings.tunnels[0].public_hostnames),
-        vec!["app.example.test", "api.example.test"]
-    );
-    assert_eq!(
-        settings.tunnels[0]
-            .authorized_endpoint_identities
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        vec!["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
-    );
-}
-
-#[test]
-fn relay_config_accept_plural_endpoint_identities() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "Tunnel.Example.Test."
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["App.Example.Test.", "api.example.test"]
-client-identities = [
+[[tunnel]]
+hostnames = ["App.Example.Test.", "api.example.test"]
+authorized-identities = [
   "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
   "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
 ]
@@ -463,690 +327,181 @@ client-identities = [
     )
     .unwrap();
 
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
-    assert_eq!(
-        settings.tunnels[0]
-            .authorized_endpoint_identities
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        vec![
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-            "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
-        ]
-    );
-}
-
-#[test]
-fn relay_config_accept_flat_cert_dir_and_default_to_manual_mode() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "Tunnel.Example.Test."
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["App.Example.Test.", "api.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
+    let settings = load_relay_config(&path).unwrap();
     assert_eq!(settings.hostname.as_str(), "tunnel.example.test");
-    assert_eq!(settings.log_level, LogLevel::Info);
+    assert_eq!(settings.log_level, LogLevel::Debug);
+    assert_eq!(settings.log_format, runewarp::LogFormat::Json);
+    assert_eq!(
+        settings.graceful_shutdown_duration,
+        std::time::Duration::from_secs(45)
+    );
     assert_eq!(
         settings.certificate,
         RelayCertificateConfig::Manual {
-            directory: tempdir.path().join("server-cert"),
+            cert_file: tempdir.path().join("relay.crt"),
+            key_file: tempdir.path().join("relay.key"),
         }
-    );
-    assert_eq!(
-        settings.visitor_bind_addresses,
-        vec!["0.0.0.0:443".parse().unwrap()]
-    );
-    assert_eq!(
-        settings.tunnel_connection_bind_addresses,
-        vec!["0.0.0.0:443".parse().unwrap()]
     );
     assert_eq!(
         hostname_strings(&settings.tunnels[0].public_hostnames),
         vec!["app.example.test", "api.example.test"]
     );
+    assert_eq!(settings.tunnels[0].authorized_endpoint_identities.len(), 2);
 }
 
 #[test]
-fn relay_config_accept_explicit_listener_bind_addresses() {
+fn relay_config_rejects_mismatched_key_and_wrong_hostname_cert() {
     let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
+    write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
+    let other_key = generate_simple_self_signed(vec!["other.example.test".to_owned()]).unwrap();
+    fs::write(
+        tempdir.path().join("wrong.key"),
+        other_key.signing_key.serialize_pem(),
     )
     .unwrap();
+    fs::write(tempdir.path().join("other.crt"), other_key.cert.pem()).unwrap();
+
+    let path = tempdir.path().join("relay.toml");
     fs::write(
-        tempdir.path().join("config.toml"),
+        &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "127.0.0.1:8443"
-tunnel-bind-address = "127.0.0.1:9443"
+cert-file = "relay.crt"
+key-file = "wrong.key"
 
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
-    assert_eq!(
-        settings.visitor_bind_addresses,
-        vec!["127.0.0.1:8443".parse().unwrap()]
-    );
-    assert_eq!(
-        settings.tunnel_connection_bind_addresses,
-        vec!["127.0.0.1:9443".parse().unwrap()]
-    );
-    assert_eq!(settings.readiness_bind_address, None);
-    assert_eq!(settings.metrics_bind_address, None);
-    assert_eq!(
-        settings.graceful_shutdown_duration,
-        std::time::Duration::from_secs(60)
-    );
-}
-
-#[test]
-fn relay_config_accepts_readiness_bind_address_and_graceful_shutdown_duration() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-readiness-bind-address = "127.0.0.1:9000"
-metrics-bind-address = "127.0.0.1:9100"
-graceful-shutdown-duration = "45s"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
-    assert_eq!(
-        settings.readiness_bind_address,
-        Some("127.0.0.1:9000".parse().unwrap())
-    );
-    assert_eq!(
-        settings.metrics_bind_address,
-        Some("127.0.0.1:9100".parse().unwrap())
-    );
-    assert_eq!(
-        settings.graceful_shutdown_duration,
-        std::time::Duration::from_secs(45)
-    );
-}
-
-#[test]
-fn relay_config_accept_top_level_log_level_and_format() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-log-level = "debug"
-log-format = "json"
-
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-
-    assert_eq!(settings.log_level, LogLevel::Debug);
-    assert_eq!(settings.log_format, runewarp::LogFormat::Json);
-
-    let unset = fs::read_to_string(tempdir.path().join("config.toml"))
-        .unwrap()
-        .replace("log-format = \"json\"\n", "");
-    fs::write(tempdir.path().join("config.toml"), unset).unwrap();
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-    assert_eq!(settings.log_format, runewarp::LogFormat::Text);
-}
-
-#[test]
-fn relay_config_reject_legacy_relay_logs_as_an_unknown_field() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-logs = false
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(!message.contains("failed to parse [server]"));
-    assert!(message.contains("unknown field `logs`"));
-}
-
-#[test]
-fn relay_config_reject_non_literal_listener_bind_addresses() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-public-bind-address = "public.example.test:443"
-tunnel-bind-address = "tunnel.example.test:443"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(message.contains("server.public-bind-address is invalid"));
-    assert!(message.contains("server.tunnel-bind-address is invalid"));
-    assert!(!message.contains("failed to parse [server]"));
-}
-
-#[test]
-fn relay_config_rejects_invalid_readiness_bind_address_and_shutdown_duration() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-readiness-bind-address = "readiness.example.test:9000"
-metrics-bind-address = "metrics.example.test:9100"
-graceful-shutdown-duration = "abc"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(message.contains("server.readiness-bind-address is invalid"));
-    assert!(message.contains("server.metrics-bind-address is invalid"));
-    assert!(message.contains("server.graceful-shutdown-duration is invalid"));
-}
-
-#[test]
-fn relay_config_report_all_selected_mode_errors_together() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "not-lowercase-hex"
-
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(message.contains("server.hostname is required"));
-    assert!(message.contains("server.cert-dir directory not found"));
-    assert!(message.contains("server.tunnels[].client-identity is invalid"));
-    assert!(message.contains("server.tunnels[].public-hostnames is required"));
-}
-
-#[test]
-fn relay_config_reject_acme_and_cert_dir_together() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::create_dir(tempdir.path().join("acme-state")).unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[server.acme]
-email = "admin@example.test"
-state-dir = "acme-state"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
+    let mismatch = load_relay_config(&path).unwrap_err().to_string();
     assert!(
-        error
-            .to_string()
-            .contains("[server.acme] and server.cert-dir are mutually exclusive")
+        mismatch.contains("Relay TLS material is invalid"),
+        "{mismatch}"
+    );
+
+    fs::write(
+        &path,
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "other.crt"
+key-file = "wrong.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )
+    .unwrap();
+    let wrong_name = load_relay_config(&path).unwrap_err().to_string();
+    assert!(
+        wrong_name.contains("Relay TLS material is invalid"),
+        "{wrong_name}"
+    );
+    assert!(wrong_name.contains("tunnel.example.test"), "{wrong_name}");
+}
+
+#[test]
+fn relay_config_rejects_v02_tables_and_cross_role_keys() {
+    let tempdir = tempdir().unwrap();
+    let path = tempdir.path().join("relay.toml");
+    fs::write(
+        &path,
+        r#"
+[server]
+hostname = "tunnel.example.test"
+cert-dir = "server-cert"
+"#,
+    )
+    .unwrap();
+    let err = load_relay_config(&path).unwrap_err().to_string();
+    assert!(err.contains("unknown field `server`"), "{err}");
+
+    fs::write(
+        &path,
+        r#"
+hostname = "tunnel.example.test"
+relays = ["other.example.test"]
+"#,
+    )
+    .unwrap();
+    let cross_role = load_relay_config(&path).unwrap_err().to_string();
+    assert!(
+        cross_role.contains("unknown field `relays`"),
+        "{cross_role}"
     );
 }
 
 #[test]
-fn relay_config_reject_invalid_manual_tls_material_during_validation() {
+fn relay_config_rejects_duplicate_hostnames_relay_hostname_reuse_and_duplicate_identities() {
     let tempdir = tempdir().unwrap();
-    let mismatched_key =
-        generate_simple_self_signed(vec!["other.example.test".to_owned()]).unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
+    write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
+    let path = tempdir.path().join("relay.toml");
     fs::write(
-        tempdir.path().join("server-cert/server.key"),
-        mismatched_key.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
+        &path,
         r#"
-[server]
 hostname = "tunnel.example.test"
-cert-dir = "server-cert"
+cert-file = "relay.crt"
+key-file = "relay.key"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = ["App.Example.Test."]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+
+[[tunnel]]
+hostnames = ["app.example.test", "tunnel.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
 
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
-    assert!(error.to_string().contains("server TLS material is invalid"));
+    let message = load_relay_config(&path).unwrap_err().to_string();
+    assert!(
+        message.contains("tunnel[].hostnames must be unique after normalization: app.example.test"),
+        "{message}"
+    );
+    assert!(
+        message.contains("tunnel[].hostnames must not include hostname `tunnel.example.test`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("authorized Endpoint identities must be unique across all Relay Tunnels"),
+        "{message}"
+    );
 }
 
 #[test]
-fn relay_config_require_the_manual_relay_ca_certificate() {
+fn relay_config_rejects_empty_tunnel_lists_and_missing_acme_state_dir() {
     let tempdir = tempdir().unwrap();
-    let relay_cert = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-    fs::create_dir(tempdir.path().join("server-cert")).unwrap();
+    let path = tempdir.path().join("relay.toml");
     fs::write(
-        tempdir.path().join("server-cert/server.crt"),
-        relay_cert.cert.pem(),
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("server-cert/server.key"),
-        relay_cert.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
+        &path,
         r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
-    assert!(error.to_string().contains("server-ca.crt"));
-}
-
-#[test]
-fn relay_config_reject_manual_tls_material_for_the_wrong_relay_hostname() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "other.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
-    assert!(error.to_string().contains("server TLS material is invalid"));
-}
-
-#[test]
-fn relay_config_reject_the_legacy_flat_relay_surface() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-file = "server.crt"
-key-file = "server.key"
-
-[[server.tunnels]]
-client-public-key-fingerprint = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(!message.contains("failed to parse [server]"));
-    assert!(message.contains("unknown field `cert-file`"));
-    assert!(message.contains("unknown field `key-file`"));
-    assert!(message.contains("unknown field `client-public-key-fingerprint`"));
-    assert!(message.contains("server.cert-dir directory not found"));
-    assert!(message.contains(
-        "one of server.tunnels[].client-identity or server.tunnels[].client-identities is required"
-    ));
-}
-
-#[test]
-fn relay_config_require_the_acme_state_directory_to_exist() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
 hostname = "tunnel.example.test"
 
-[server.acme]
+[acme]
 email = "admin@example.test"
 state-dir = "missing-acme-state"
 
-[[server.tunnels]]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+[[tunnel]]
+hostnames = []
+authorized-identities = []
 "#,
     )
     .unwrap();
 
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
+    let message = load_relay_config(&path).unwrap_err().to_string();
     assert!(
-        error
-            .to_string()
-            .contains("server.acme.state-dir directory not found")
+        message.contains("acme.state-dir directory not found"),
+        "{message}"
     );
-}
-
-#[test]
-fn relay_config_reject_duplicate_public_hostnames_and_relay_hostname_reuse() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["App.Example.Test."]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test", "tunnel.example.test"]
-client-identity = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(message.contains(
-        "server.tunnels[].public-hostnames must be unique after normalization: app.example.test"
-    ));
-    assert!(message.contains(
-        "server.tunnels[].public-hostnames must not include server.hostname `tunnel.example.test`"
-    ));
-}
-
-#[test]
-fn relay_config_report_duplicate_hostnames_even_when_another_hostname_is_invalid() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["App.Example.Test."]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test", "*.bad.example.test"]
-client-identity = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-    let message = error.to_string();
-
-    assert!(message.contains(
-        "server.tunnels[].public-hostnames contains invalid hostname `*.bad.example.test`"
-    ));
-    assert!(message.contains(
-        "server.tunnels[].public-hostnames must be unique after normalization: app.example.test"
-    ));
-}
-
-#[test]
-fn relay_config_reject_empty_public_hostname_lists() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = []
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
     assert!(
-        error
-            .to_string()
-            .contains("server.tunnels[].public-hostnames must not be empty")
+        message.contains("tunnel[].hostnames must not be empty"),
+        "{message}"
     );
-}
-
-#[test]
-fn relay_config_reject_duplicate_endpoint_identities() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-
-[[server.tunnels]]
-public-hostnames = ["api.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
     assert!(
-        error
-            .to_string()
-            .contains("authorized Client identities must be unique across all Server Tunnels")
+        message.contains("tunnel[].authorized-identities must not be empty"),
+        "{message}"
     );
-}
-
-#[test]
-fn relay_config_requires_one_authorized_endpoint_identity_shape() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
-    assert!(error.to_string().contains(
-        "one of server.tunnels[].client-identity or server.tunnels[].client-identities is required"
-    ));
-}
-
-#[test]
-fn relay_config_reject_singular_and_plural_endpoint_identity_keys_together() {
-    let tempdir = tempdir().unwrap();
-    initialize_manual_relay_certificate(
-        tempdir.path().join("server-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-
-[[server.tunnels]]
-public-hostnames = ["app.example.test"]
-client-identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-client-identities = ["111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"]
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("config.toml")).unwrap_err();
-
-    assert!(error.to_string().contains(
-        "server.tunnels[].client-identity and server.tunnels[].client-identities are mutually exclusive"
-    ));
 }

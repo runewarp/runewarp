@@ -220,22 +220,19 @@ install -m 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/server/cert/serve
 
 Or follow Option B above to generate a fresh self-signed `relay.crt` and `relay.key` with `runewarp relay cert --hostname <relay-hostname>`.
 
-- **ACME state (if using `[server.acme]` or `[client.acme]`):** both roles now default to one shared directory, `$XDG_STATE_HOME/runewarp/acme/`. Create it with mode `0700`, because the Relay rejects a state directory with any group or other permission bits, then copy the contents of each old directory into it:
+- **ACME state (if using `[server.acme]` or `[client.acme]`):** both roles now default to one shared directory, `$XDG_STATE_HOME/runewarp/acme/`. Create it with mode `0700`; a looser mode logs a warning at startup.
+  - **Relay host:** don't copy the old `server/acme/` directory. The Relay keeps its ACME state in a new format and ignores old rustls-acme cache files, so on its first start it registers an account and orders a new certificate. Make sure it can complete a TLS-ALPN-01 challenge on TCP 443 before you switch over.
+  - **Endpoint host:** copy the old `client/acme/` directory to keep its account and certificates.
 
 ```bash
 install -d -m 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme"
 
-# Relay host:
-cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/server/acme/." "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme/"
-
-# Endpoint host:
+# Endpoint host only:
 cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/client/acme/." "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme/"
 
 # cp -a carries over the old directory's mode, so restore 0700:
 chmod 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp/acme"
 ```
-
-On a host that runs both roles, run both copies. Certificates are keyed by hostname, so they never overwrite each other. If both roles used the same email, their account files share a name and the second copy wins, so both roles then use that one Let's Encrypt account.
 
 ### 4. Rewrite configuration files
 

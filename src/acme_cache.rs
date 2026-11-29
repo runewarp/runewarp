@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::cert_file_ops::{create_directory, replace_file_atomically_with_mode};
 use crate::private_permissions::{PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE};
+use crate::relay_certificate::read_state_file;
+
+/// An account key or certificate chain is a few KiB; refuse anything far larger.
+const MAX_CACHE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Reads and writes the same `cached_account_*` and `cached_cert_*` files as rustls-acme's
 /// `DirCache`, so existing caches keep working and the Relay can import a shared account.
@@ -28,9 +32,10 @@ impl EndpointAcmeCache {
 
     async fn read(&self, file_name: String) -> io::Result<Option<Vec<u8>>> {
         let path = self.directory.join(file_name);
-        let result = tokio::task::spawn_blocking(move || std::fs::read(path))
-            .await
-            .map_err(io::Error::other)?;
+        let result =
+            tokio::task::spawn_blocking(move || read_state_file(&path, MAX_CACHE_FILE_BYTES))
+                .await
+                .map_err(io::Error::other)?;
         match result {
             Ok(contents) => Ok(Some(contents)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -55,12 +60,12 @@ impl EndpointAcmeCache {
 }
 
 /// The `DirCache` account file name for `contacts` at `directory_url`.
-pub(crate) fn account_file_name(contacts: &[String], directory_url: &str) -> String {
+fn account_file_name(contacts: &[String], directory_url: &str) -> String {
     cached_file_name("cached_account_", contacts, directory_url)
 }
 
 /// The `DirCache` certificate file name for `domains` at `directory_url`.
-pub(crate) fn cert_file_name(domains: &[String], directory_url: &str) -> String {
+fn cert_file_name(domains: &[String], directory_url: &str) -> String {
     cached_file_name("cached_cert_", domains, directory_url)
 }
 
@@ -219,5 +224,42 @@ mod tests {
             0o600
         );
         assert_eq!(names(tempdir.path()).len(), 1, "no temporary file remains");
+    }
+
+    /// Both roles refuse a symlinked file inside the ACME state directory, with one wording.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_cache_files_are_refused() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = tempdir.path().join("acme");
+        let elsewhere = tempdir.path().join("elsewhere");
+        let domains = vec!["app.example.test".to_owned()];
+        let contacts = vec!["mailto:admin@example.test".to_owned()];
+        let planted = EndpointAcmeCache::new(elsewhere.clone());
+        planted
+            .store_cert(&domains, DIRECTORY_URL, b"certificate")
+            .await
+            .unwrap();
+        planted
+            .store_account(&contacts, DIRECTORY_URL, b"account")
+            .await
+            .unwrap();
+        fs::create_dir(&state).unwrap();
+        for name in names(&elsewhere) {
+            std::os::unix::fs::symlink(elsewhere.join(&name), state.join(&name)).unwrap();
+        }
+        let cache = EndpointAcmeCache::new(state);
+
+        let cert = cache.load_cert(&domains, DIRECTORY_URL).await.unwrap_err();
+        let account = cache
+            .load_account(&contacts, DIRECTORY_URL)
+            .await
+            .unwrap_err();
+
+        assert_eq!(cert.to_string(), "certificate state is not a regular file");
+        assert_eq!(
+            account.to_string(),
+            "certificate state is not a regular file"
+        );
     }
 }

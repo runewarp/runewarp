@@ -447,9 +447,6 @@ impl RelayCertificateController {
         .await
         .map_err(io::Error::other)?
         .map_err(|error| self.fail("certificate storage unavailable", &error))?;
-        // Sequential migration only. The lock is already held; passive runtimes never
-        // inspect legacy files. Old binaries must be stopped before this owner starts.
-        store.import_legacy().await?;
         if let Ok(snapshot) = self.durable_snapshot(store.clone()).await {
             self.install_snapshot(snapshot)?;
         }

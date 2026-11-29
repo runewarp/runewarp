@@ -176,10 +176,10 @@ The configured `acme.state-dir` may be a symlink to a directory, for example on 
 
 - `owner.lock`, when it takes ACME ownership. It never creates the lock through a link.
 - `committed/` and `committed/generations/`, when it takes ownership and when it reads the committed certificate without owning the directory.
-- each file it reads under `committed/`: `current.json`, the generation files and the certificate exports.
+- each file it reads or writes under `committed/`: `current.json`, the generation files, the certificate exports and the `candidate` files it writes before a rename.
 - the Endpoint-format `cached_account_*` and `cached_cert_*` files, when it imports them into an empty store.
 
-The Endpoint refuses no symlinks inside the state directory. It follows them when it reads its `cached_*` files. Its writes replace each file with a rename, so a link at the file's name is replaced rather than written through. The Relay checks a path and then opens it, so a link swapped in between those two steps is still followed on reads.
+The Endpoint refuses no symlinks inside the state directory. It follows them when it reads its `cached_*` files. Its writes replace each file with a rename, so a link at the file's name is replaced rather than written through. The Relay checks a path and then opens it, so a link swapped in between those two steps is still followed when it reads state or opens an existing `owner.lock`, and the certificate exports are opened for syncing without a check at all. It never creates or truncates a file through such a link.
 
 Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
 

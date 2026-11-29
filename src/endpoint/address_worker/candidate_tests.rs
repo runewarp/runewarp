@@ -59,7 +59,7 @@ impl FakeConnection {
         }
     }
 
-    /// Drop the hint sender, as the Client does after GOAWAY.
+    /// Drop the hint sender, as the Endpoint does after GOAWAY.
     fn stop_hints(&self) {
         self.hints.lock().unwrap().take();
     }
@@ -768,7 +768,7 @@ async fn a_paused_hint_blocks_the_join_until_goaway_restores_it() {
     let target = generation();
     let (harness, gate) = gated_candidate(&old, &first, target).await;
 
-    // The subscription ended; the Client does not know yet whether GOAWAY caused it.
+    // The subscription ended; the Endpoint does not know yet whether GOAWAY caused it.
     old.set_hint(paused(Some(target), 0));
     gate.notify_one();
     tokio::time::sleep(Duration::from_millis(500)).await;

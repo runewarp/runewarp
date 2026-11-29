@@ -41,7 +41,7 @@ use tokio_rustls::TlsAcceptor;
 use common::{
     AcceptingEndpointAdapter, CONTROL_ALPN_H2, ControlMtlsMaterial, ENDPOINT_EVENTS_PATH,
     ENDPOINT_STATE_PATH, PinnedSpkiAdmission, RELAY_EVENTS_PATH, RELAY_STATE_PATH,
-    generate_control_mtls_material, write_control_ca_and_certs,
+    generate_control_mtls_material, managed_fixture, write_control_ca_and_certs,
 };
 
 #[derive(Clone, Debug)]
@@ -2605,13 +2605,6 @@ impl RoleAdapter for FixedStateAdapter<EndpointManagedInput> {
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
         Some(self.state.clone())
     }
-}
-
-fn managed_fixture(name: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0.3-managed")
-        .join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 /// Fixture JSON without insignificant whitespace, keeping its field order. The v0.3 fixtures hold

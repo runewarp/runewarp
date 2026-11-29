@@ -39,6 +39,15 @@ pub const ENDPOINT_STATE_PATH: &str = "/v1/endpoint/state";
 #[allow(dead_code)]
 pub const RELAY_STATE_PATH: &str = "/v1/relay/state";
 
+/// Text of one v0.3 Managed wire fixture under `tests/fixtures/v0.3-managed/`.
+#[allow(dead_code)]
+pub fn managed_fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/v0.3-managed")
+        .join(name);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
 /// Documented Managed-session silence window (bytes inactivity).
 #[allow(dead_code)]
 pub const MANAGED_SESSION_SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

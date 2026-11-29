@@ -1,6 +1,9 @@
 //! Managed snapshot `input` parsing against the v0.3 wire fixtures, and the hard break from the
 //! v0.2 field names.
 
+mod common;
+
+use common::managed_fixture;
 use runewarp::{
     InputError, ManagedSessionLimits, RelayAddress, RelayTunnelConfig, parse_endpoint_input,
     parse_relay_input,
@@ -10,12 +13,7 @@ use serde_json::{Value, json};
 const IDENTITY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn fixture_input(name: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0.3-managed")
-        .join(name);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    let mut snapshot: Value = serde_json::from_str(&text).unwrap();
+    let mut snapshot: Value = serde_json::from_str(&managed_fixture(name)).unwrap();
     snapshot["input"].take()
 }
 

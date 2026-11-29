@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn endpoint_input_does_not_accept_singular_alias_as_required_field() {
         assert_eq!(
-            parse_endpoint_input(json!({"relay": "tunnel.example.test"}), &default_limits(),)
+            parse_endpoint_input(json!({"relay": "tunnel.example.test"}), &default_limits())
                 .unwrap_err(),
             InputError::MissingRelays
         );

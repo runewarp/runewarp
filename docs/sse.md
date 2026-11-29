@@ -38,7 +38,7 @@ Exceeding a limit fails the subscription.
 | --- | --- | --- |
 | First-event deadline | **60 s** | Ends when the first valid `snapshot` arrives. Each link defines when it starts. |
 | Silence timeout | **60 s** | Any received bytes reset it, including comments |
-| Keepalive comments | Every **20 s** on a quiet stream | Core's Tunnel Relay sends `: keepalive` at this cadence. Control must keep silence under 60 s; 20 s is recommended. |
+| Keepalive comments | Every **20 s** on a quiet stream | A Relay sends `: keepalive` on each Tunnel event stream at this cadence. Control must keep silence under 60 s; 20 s is recommended. |
 
 ## Delivery
 

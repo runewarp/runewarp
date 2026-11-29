@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CertificateOwner, CertificateValidation, RelayCertificateSnapshot, existing_real_directory,
-    hex_digest, private_directory, private_regular_file,
+    hex_digest, private_directory, private_regular_file, read_state_file,
 };
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -137,42 +137,6 @@ impl CertificateStore {
         result.inner.sync_committed()?;
         result.inner.prune()?;
         Ok(result)
-    }
-
-    pub(super) async fn import_legacy(&self) -> io::Result<()> {
-        let directory = self.inner.directory();
-        if !tokio::task::spawn_blocking(move || read_manifest(&directory))
-            .await
-            .map_err(io::Error::other)??
-            .generations
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let contacts = vec![self.inner.contact.clone()];
-        let domains = vec![self.inner.policy.hostname.as_str().to_owned()];
-        let url = self.inner.directory_url.clone();
-        let state = self.inner.owner.directory.clone();
-        // Read the Endpoint-format files directly so a planted symlink is refused, never followed.
-        let account_path = state.join(crate::acme_cache::account_file_name(&contacts, &url));
-        let cert_path = state.join(crate::acme_cache::cert_file_name(&domains, &url));
-        let (legacy_account, legacy_cert) = tokio::task::spawn_blocking(move || {
-            Ok::<_, io::Error>((read_legacy(&account_path)?, read_legacy(&cert_path)?))
-        })
-        .await
-        .map_err(io::Error::other)??;
-        if let Some(account) = legacy_account {
-            self.store_account(&contacts, &self.inner.directory_url, &account)
-                .await?;
-        }
-        if let Some(pem) = legacy_cert
-            && RelayCertificateSnapshot::validate(&pem, &self.inner.policy, self.inner.policy.now())
-                .is_ok()
-        {
-            self.store_cert(&domains, &self.inner.directory_url, &pem)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Read committed immutable material without acquiring ownership or writing any file.
@@ -615,21 +579,8 @@ fn read_generation_with_io(
 }
 
 fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    private_regular_file(path)?;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(invalid_state());
-    }
-    Ok(bytes)
-}
-
-/// A legacy `DirCache` file, or `None` when it is absent. A symlink is refused.
-fn read_legacy(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match read_private(path, MAX_STATE_BYTES) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        result => result.map(Some),
-    }
+    super::require_unix_permissions()?;
+    read_state_file(path, limit)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<File> {
@@ -727,8 +678,8 @@ mod tests {
         let endpoint_domains = vec![PUBLIC_HOSTNAME.to_owned()];
         let contacts = vec![CONTACT.to_owned()];
 
-        // The Relay takes ownership first, then the Endpoint writes its rustls-acme
-        // cache into the same directory before the Relay opens its store.
+        // The Relay takes ownership first, then the Endpoint writes its cache into the
+        // same directory before the Relay opens its store.
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
         let endpoint = EndpointAcmeCache::new(shared.clone());
         let account = rustls_acme::acme::Account::generate_key_pair();
@@ -743,10 +694,8 @@ mod tests {
 
         let policy = test_policy(roots);
         let relay = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
-        relay.import_legacy().await.unwrap();
 
-        // Legacy import ignores the Endpoint certificate. The account is shared on
-        // purpose: one email means one Let's Encrypt account for both roles.
+        // The Relay reads none of the Endpoint's files, its account included.
         assert_eq!(
             relay
                 .load_cert(&relay_domains, DIRECTORY_URL)
@@ -756,7 +705,7 @@ mod tests {
         );
         assert_eq!(
             relay.load_account(&contacts, DIRECTORY_URL).await.unwrap(),
-            Some(account.clone())
+            None
         );
 
         relay
@@ -973,37 +922,6 @@ mod tests {
 
         assert!(snapshot.is_none());
         assert!(std::fs::read_dir(&state).unwrap().next().is_none());
-    }
-
-    /// Legacy import must not follow a link planted at the account file's computable name:
-    /// that would import someone else's key as the Relay's ACME account.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn legacy_import_refuses_a_symlinked_account_file() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let shared = tempdir.path().join("acme");
-        let elsewhere = tempdir.path().join("elsewhere");
-        let contacts = vec![CONTACT.to_owned()];
-        let account = rustls_acme::acme::Account::generate_key_pair();
-        EndpointAcmeCache::new(elsewhere.clone())
-            .store_account(&contacts, DIRECTORY_URL, &account)
-            .await
-            .unwrap();
-        let names = file_names(&elsewhere);
-        let name = names.first().unwrap();
-        let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
-        std::os::unix::fs::symlink(elsewhere.join(name), shared.join(name)).unwrap();
-        let (_, roots) = test_issuer();
-        let policy = test_policy(roots);
-        let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
-
-        let error = relay.import_legacy().await.unwrap_err();
-
-        assert_eq!(error.to_string(), "certificate state is not a regular file");
-        assert_eq!(
-            relay.load_account(&contacts, DIRECTORY_URL).await.unwrap(),
-            None
-        );
     }
 
     #[cfg(unix)]

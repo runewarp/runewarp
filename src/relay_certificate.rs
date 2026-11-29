@@ -10,7 +10,7 @@ pub use route::{
 pub use store::{CertificateStore, CertificateStoreIo, LocalCertificateStoreIo, StoreOperation};
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -352,11 +352,31 @@ fn not_a_directory() -> io::Error {
 }
 
 fn private_regular_file(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
+    require_regular_file(path)?;
+    require_unix_permissions()
+}
+
+fn require_regular_file(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::other("certificate state is not a regular file"));
     }
-    require_unix_permissions()
+    Ok(())
+}
+
+/// Read a file inside the ACME state directory, at most `limit` bytes. Both roles read
+/// their cache through this, so both refuse a symlink or other non-regular file with one
+/// wording. A missing file is `NotFound`.
+pub(crate) fn read_state_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    require_regular_file(path)?;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "certificate state is too large",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Private storage needs Unix permissions. A loose mode is not an error here: ownership

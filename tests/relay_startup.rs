@@ -13,9 +13,7 @@ use runewarp::{
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls_acme::CertCache;
 
-use rustls_acme::caches::DirCache;
 use tempfile::tempdir;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1629,134 +1627,6 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
 
     assert_ne!(relay.visitor_addr().unwrap().port(), 0);
     assert_ne!(relay.tunnel_addr().unwrap().port(), 0);
-}
-
-#[tokio::test]
-async fn prepared_relay_loads_cached_acme_certificates_from_state_directory() {
-    let tempdir = tempdir().unwrap();
-    fs::create_dir(tempdir.path().join("acme-state")).unwrap();
-    let cached_relay_cert =
-        generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-    let cached_relay_pem = format!(
-        "{}\n{}",
-        cached_relay_cert.signing_key.serialize_pem(),
-        cached_relay_cert.cert.pem()
-    );
-    DirCache::new(tempdir.path().join("acme-state"))
-        .store_cert(
-            &["tunnel.example.test".to_owned()],
-            "https://localhost:1/directory",
-            cached_relay_pem.as_bytes(),
-        )
-        .await
-        .unwrap();
-
-    let endpoint_identity = generate_endpoint_identity().unwrap();
-    fs::write(
-        tempdir.path().join("endpoint.key"),
-        endpoint_identity.private_key_pem,
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("relay-ca.pem"),
-        cached_relay_cert.cert.pem(),
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("relay.toml"),
-        format!(
-            r#"
-hostname = "tunnel.example.test"
-
-[acme]
-email = "admin@example.test"
-state-dir = "acme-state"
-
-[[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
-"#,
-            endpoint_identity.endpoint_identity
-        ),
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("endpoint.toml"),
-        r#"
-relays = ["tunnel.example.test"]
-ca-file = "relay-ca.pem"
-identity-key = "endpoint.key"
-
-[[serve]]
-backend = "127.0.0.1:1"
-"#,
-    )
-    .unwrap();
-
-    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            tempdir.path().join("acme-state"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-    }
-    let mut roots = RootCertStore::empty();
-    roots.add(cached_relay_cert.cert.der().clone()).unwrap();
-    let validation = runewarp::relay_certificate::CertificateValidation::new(
-        "tunnel.example.test".try_into().unwrap(),
-        Arc::new(roots),
-        Duration::from_secs(3600),
-        Duration::from_secs(60),
-    )
-    .unwrap();
-    let endpoint_tls = Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth(),
-    );
-    let mut options = runewarp::relay_certificate::RelayAcmeOptions::new(
-        validation,
-        "https://localhost:1/directory",
-        endpoint_tls,
-        Arc::new(
-            runewarp::relay_certificate::TcpChallengeRoute::at(localhost(1), "unavailable-route")
-                .unwrap(),
-        ),
-    )
-    .unwrap();
-    options.request_ownership_on_start = true;
-    let relay = PreparedRelay::bind_listeners_with_acme(
-        &relay_settings,
-        vec![localhost(0)],
-        vec![localhost(0)],
-        options,
-        runewarp::RelayRuntimeGeneration::generate(),
-    )
-    .await
-    .unwrap();
-    let tunnel_addr = relay.tunnel_addr().unwrap();
-    let relay_task = tokio::spawn(relay.run());
-
-    let endpoint_settings = load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
-    let endpoint = timeout(Duration::from_secs(3), async {
-        loop {
-            match PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr).await
-            {
-                Ok(endpoint) => return endpoint,
-                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for the cached ACME certificate to load");
-
-    assert_ne!(endpoint.local_addr().unwrap().port(), 0);
-
-    relay_task.abort();
-    let _ = relay_task.await;
 }
 
 async fn spawn_tls_backend(

@@ -7,7 +7,7 @@ use crate::config::preparation::{
     PreparedDirectory, PreparedValue, resolve_default_path, resolve_path, resolve_path_with_default,
 };
 use crate::config::{
-    ConfigFileError, LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServeConfig,
+    ConfigFileError, LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig,
     collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
     parse_trace_export_config,
 };
@@ -117,7 +117,7 @@ fn prepare_selected_config_endpoint_config(
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
     let document = load_config_document(&path, "endpoint")
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
-    let serve_block_count = selected_serve_block_count(&document);
+    let service_block_count = selected_service_block_count(&document);
     let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
     let mut raw = deserialize_document::<RawEndpointConfig>(&path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
@@ -127,9 +127,9 @@ fn prepare_selected_config_endpoint_config(
     }
 
     let mut extra_messages = Vec::new();
-    if runtime.backend_address.is_some() && serve_block_count > 0 {
+    if runtime.backend_address.is_some() && service_block_count > 0 {
         extra_messages.push(
-            "--backend may be used only when the selected config contributes no [[serve]] blocks"
+            "--backend may be used only when the selected config contributes no [[service]] blocks"
                 .to_owned(),
         );
     }
@@ -150,10 +150,10 @@ fn prepare_selected_config_endpoint_config(
         raw.relays = Some(runtime.relay_addresses.clone());
     }
 
-    if serve_block_count == 0
+    if service_block_count == 0
         && let Some(backend_address) = &runtime.backend_address
     {
-        raw.serve = vec![RawServeConfig {
+        raw.service = vec![RawServiceConfig {
             hostnames: None,
             backend: Some(backend_address.clone()),
             tls_mode: None,
@@ -218,7 +218,7 @@ fn prepare_cli_only_endpoint_config(
             graceful_shutdown_duration: None,
             metrics_listeners: None,
             acme: None,
-            serve: vec![RawServeConfig {
+            service: vec![RawServiceConfig {
                 hostnames: None,
                 backend: runtime.backend_address.clone(),
                 tls_mode: None,
@@ -312,7 +312,7 @@ fn prepare_raw_endpoint_config_with_defaults(
             defaults.default_identity_key,
         ),
         services: raw
-            .serve
+            .service
             .into_iter()
             .map(|serve| prepare_endpoint_service(serve, &config_dir))
             .collect(),
@@ -349,7 +349,7 @@ fn prepare_endpoint_acme_config(
 }
 
 fn prepare_endpoint_service(
-    raw: RawServeConfig,
+    raw: RawServiceConfig,
     config_dir: &Path,
 ) -> PreparedEndpointServiceConfig {
     PreparedEndpointServiceConfig {
@@ -378,10 +378,10 @@ fn prepare_endpoint_service(
     }
 }
 
-fn selected_serve_block_count(document: &toml::Value) -> usize {
+fn selected_service_block_count(document: &toml::Value) -> usize {
     document
         .as_table()
-        .and_then(|table| table.get("serve"))
+        .and_then(|table| table.get("service"))
         .and_then(toml::Value::as_array)
         .map_or(0, Vec::len)
 }
@@ -470,7 +470,7 @@ mod tests {
         prepare_selected_endpoint_config,
     };
     use crate::config::endpoint::{EndpointRuntimeArgs, SelectedEndpointConfig};
-    use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServeConfig};
+    use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig};
 
     #[test]
     fn endpoint_config_selection_discovers_the_default_config_path()
@@ -551,7 +551,7 @@ mod tests {
                     email: Some("ops@example.test".to_owned()),
                     state_dir: None,
                 }),
-                serve: vec![RawServeConfig {
+                service: vec![RawServiceConfig {
                     hostnames: Some(vec!["app.example.test".to_owned()]),
                     backend: Some("127.0.0.1:8080".to_owned()),
                     tls_mode: Some("terminate".to_owned()),

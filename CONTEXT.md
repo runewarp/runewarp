@@ -87,7 +87,7 @@ The routing model where the **Relay** chooses the **Tunnel** from **Public hostn
 _Avoid_: Endpoint registration, Endpoint-authoritative routing
 
 **Service**:
-An Endpoint-side routing unit, one `[[serve]]` block, that maps incoming admitted traffic to one **Local backend**.
+An Endpoint-side routing unit, one `[[service]]` block, that maps incoming admitted traffic to one **Local backend**.
 _Avoid_: Backend, process, app
 
 **Service hostname matching**:
@@ -335,7 +335,7 @@ _Avoid_: Crash, Graceful shutdown
 > **Domain expert:** "No. That is the **Relay address**. `relay.example.com` is the **Relay hostname** inside it."
 >
 > **Dev:** "Is `localhost:8443` the **Service**?"
-> **Domain expert:** "No. The **Service** is the routing rule in `[[serve]]`. `localhost:8443` is the **Local backend** it selects."
+> **Domain expert:** "No. The **Service** is the routing rule in `[[service]]`. `localhost:8443` is the **Local backend** it selects."
 >
 > **Dev:** "What changes when a **Service** switches its **TLS mode**?"
 > **Domain expert:** "Under **TLS passthrough** the **Endpoint instance** forwards the TLS bytes unchanged and the **Local backend** terminates TLS. In **Terminate mode** the **Endpoint instance** terminates TLS and the **Local backend** receives plaintext."
@@ -368,7 +368,7 @@ _Avoid_: Crash, Graceful shutdown
 - "Quiescent" stretched across Endpoint placement withdrawal and Relay Managed drain. Resolved: **Withdrawal quiescence** is per withdrawn **Tunnel connection**; **Reported quiescence** is a Managed **Relay instance** reporting draining with zero in-flight Visitors.
 - "Tunnel" blurred the configured routing unit with a live session. Resolved: **Tunnel** is the configured unit, **Tunnel connection** is the live session, **Tunnel pool** is the set of live connections for one Tunnel on one Relay instance, and **Tunnel ID** is the Managed-mode continuity key.
 - "Relay hostname", "Relay address", and "Public hostname" were easy to blur. Resolved: **Relay hostname** names the Relay itself, **Relay address** is the Endpoint-dialed DNS hostname with an optional port (never an IP literal), and **Public hostname** names operator application traffic.
-- "Service" and "Local backend" were used interchangeably. Resolved: **Service** is the Endpoint routing rule in `[[serve]]`; **Local backend** is the TCP target it dials.
+- "Service" and "Local backend" were used interchangeably. Resolved: **Service** is the Endpoint routing rule in `[[service]]`; **Local backend** is the TCP target it dials.
 - Identities, presented certificates, and issuers were easy to blur. Resolved: **Endpoint identity** and **Relay identity** are durable pinned public keys carried by in-memory identity certificates; **Relay certificate** is the Tunnel listener leaf from **Relay ACME**, `runewarp relay cert`, or operator files; **Service certificate** is the Terminate-mode leaf from **Endpoint ACME** or the Service's own files. Core runs no certificate authority.
 - "Readiness", "convergence", and shutdown modes were easy to blur. Resolved: **Relay readiness** is the Relay ingress-admission signal, **Endpoint readiness** is the Static-mode one-shot connect signal, **Endpoint assignment convergence** is Managed connection coverage, and **Graceful shutdown**, **Fast shutdown**, **Managed drain**, and **Infrastructure drain** each name a distinct lifecycle.
 - "Control channel" and "managed service" blurred roles and transports. Resolved: **Control** is the external coordinator, **Managed session** is the live relationship, and **Core** avoids calling itself or Control a "managed service".

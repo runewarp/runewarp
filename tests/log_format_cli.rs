@@ -35,7 +35,7 @@ identity-key = "endpoint-identity/identity.key"
 [acme]
 email = "admin@example.test"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "127.0.0.1:8080"
 tls-mode = "terminate"

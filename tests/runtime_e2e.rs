@@ -218,7 +218,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -309,7 +309,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
@@ -398,7 +398,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
@@ -792,7 +792,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-a.pem"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -826,7 +826,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-b.pem"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -1746,7 +1746,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "__BACKEND_ADDRESS__"
 tls-mode = "terminate"
@@ -1849,7 +1849,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "__BACKEND_ADDRESS__"
 tls-mode = "terminate"
@@ -1965,14 +1965,14 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "{term_backend}"
 tls-mode = "terminate"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 
-[[serve]]
+[[service]]
 hostnames = ["api.example.test"]
 backend = "{pass_backend}"
 tls-mode = "passthrough"
@@ -3635,10 +3635,10 @@ relays = ["localhost:{port}"]
 ca-file = "ca.pem"
 identity-key = "endpoint.key"
 graceful-shutdown-duration = "10s"
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "{staged_addr}"
-[[serve]]
+[[service]]
 hostnames = ["api.example.test"]
 backend = "{api_addr}"
 "#,

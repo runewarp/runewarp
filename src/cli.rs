@@ -95,7 +95,7 @@ pub struct ServeArgs {
     /// Override configured Relay addresses. Repeatable; mutually exclusive with --control.
     #[arg(long = "relay", value_name = "HOSTNAME[:PORT]")]
     pub relays: Vec<String>,
-    /// Supply a catch-all local backend address when config.toml has no [[serve]] blocks.
+    /// Supply a catch-all local backend address when config.toml has no [[service]] blocks.
     #[arg(long = "backend", value_name = "ADDRESS")]
     pub backend: Option<String>,
     /// Override the Control address and enable Managed mode. Mutually exclusive with --relay.

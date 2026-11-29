@@ -17,7 +17,7 @@ Runewarp assumes:
 - a public **Relay** reachable on its configured TCP `visitor-listeners` for Visitor TLS traffic and UDP `tunnel-listeners` for Endpoint Tunnel connections (both default to `["0.0.0.0:443"]`)
 - one or more **Public hostnames** that resolve to the Relay
 - a **Local backend** behind the **Endpoint**
-- a decision about the Relay certificate path (`[acme]`, `runewarp relay cert`, or operator-supplied files) and, if any `[[serve]]` uses `tls-mode = "terminate"`, the Service certificate path (`[acme]` or per-Service `cert-file` and `key-file`)
+- a decision about the Relay certificate path (`[acme]`, `runewarp relay cert`, or operator-supplied files) and, if any `[[service]]` uses `tls-mode = "terminate"`, the Service certificate path (`[acme]` or per-Service `cert-file` and `key-file`)
 
 ## Evaluate with the Docker example
 
@@ -99,14 +99,14 @@ openssl pkey -in "$key" -pubout -outform DER -out spki.der && openssl dgst -sha2
 
 ### 4. If needed, choose the Service certificate path for Terminate mode
 
-Skip this step when every `[[serve]]` block uses the default `tls-mode = "passthrough"`.
+Skip this step when every `[[service]]` block uses the default `tls-mode = "passthrough"`.
 
-If any `[[serve]]` uses `tls-mode = "terminate"`, choose one of these mutually exclusive paths:
+If any `[[service]]` uses `tls-mode = "terminate"`, choose one of these mutually exclusive paths:
 
 | Path | When to use it | What to do |
 | --- | --- | --- |
 | Endpoint ACME (`[acme]`) | Publicly routable **Public hostnames** and system trust | Add `[acme]` with `email = "..."` at the root of `config.toml` |
-| Per-Service files | Private deployments or operator-managed certificates | Set `cert-file` and `key-file` on every Terminate-mode `[[serve]]` block |
+| Per-Service files | Private deployments or operator-managed certificates | Set `cert-file` and `key-file` on every Terminate-mode `[[service]]` block |
 
 Core does not issue Service certificates. For private Terminate-mode certificates, issue them with a local CA tool such as `mkcert` or `step` (see [`docs/upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates`](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and distribute that CA certificate to Visitors.
 
@@ -135,7 +135,7 @@ authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef012345
 # /etc/runewarp/config.toml
 relays = ["relay.example.com"]
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 ```
 
@@ -146,7 +146,7 @@ For static fanout, list 1 to 256 distinct Relay addresses in `relays`:
 ```toml
 relays = ["relay-a.example.com", "relay-b.example.com"]
 
-[[serve]]
+[[service]]
 backend = "localhost:8443"
 ```
 
@@ -258,8 +258,8 @@ The Endpoint uses the same signals. Graceful Endpoint shutdown withdraws every T
 | No traffic reaches the backend | No active **Tunnel connection** | Confirm `runewarp serve` is running and can reach a Relay address listening on `tunnel-listeners` (UDP) |
 | Endpoint cannot connect to the Relay | Wrong Relay trust path | Check root `ca-file` / `--ca-file` (for self-signed or private-CA Relays), or confirm the ACME/public-CA chain is in system roots |
 | Relay drops a Public hostname | No `[[tunnel]]` entry grants **Public hostname authorization** | Check `tunnel[].hostnames` in `relay.toml`, or in Managed mode confirm Control published that hostname |
-| Endpoint rejects the stream | No matching `[[serve]]` block | Check `serve[].hostnames` in `config.toml`, or confirm the sole Service is intentionally Catch-all |
+| Endpoint rejects the stream | No matching `[[service]]` block | Check `service[].hostnames` in `config.toml`, or confirm the sole Service is intentionally Catch-all |
 | Passthrough backend handshake fails | Backend is not terminating TLS | Confirm the backend behind a passthrough Service speaks TLS |
-| Terminate-mode backend fails immediately | Backend still expects TLS after Endpoint termination | Confirm the matching `[[serve]]` uses `tls-mode = "terminate"` and the backend speaks plaintext TCP |
+| Terminate-mode backend fails immediately | Backend still expects TLS after Endpoint termination | Confirm the matching `[[service]]` uses `tls-mode = "terminate"` and the backend speaks plaintext TCP |
 | Managed Relay stays Unready | No successful Relay input apply yet | Confirm Control reaches the runtime and publishes a valid snapshot; see [`managed.md`](managed.md) |
 | Managed Endpoint never dials | No successful Endpoint input apply yet, or empty assignment | Confirm Control publishes assignments and the Managed session is connected |

@@ -141,7 +141,7 @@ relays = ["edge.example.test"]
 ca-file = "relay-ca.pem"
 identity-key = "endpoint.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:1"
 "#,
     )

@@ -46,7 +46,7 @@ For each transport, the Relay accepts an array of 1 to 8 distinct literal socket
 Runewarp turns hostname input into opaque canonical domain values at the first validation seam:
 
 - `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relay`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
-- `tunnel[].hostnames`, `serve[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
+- `tunnel[].hostnames`, `service[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
 - lowercase normalization and trailing-dot stripping happen before duplicate detection and route lookup
 
 After a hostname crosses that seam, routing and service-selection code carries the typed value instead of raw strings. That keeps normalization, equality, and hashing rules in one place while preserving the domain distinction between the public routed hostname and the Runewarp edge hostname.
@@ -94,8 +94,8 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Explicit `hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[serve]]` | The Endpoint needs per-host local routing decisions |
-| **Catch-all Service** | Explicit `hostnames` on each `[[tunnel]]` | One sole `[[serve]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
+| **Hostname mirroring** | Explicit `hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
+| **Catch-all Service** | Explicit `hostnames` on each `[[tunnel]]` | One sole `[[service]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
 
 Both shapes still use Relay-authoritative routing for public ingress.
 
@@ -118,7 +118,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 
 Steps 1–9 are the same. In step 8, when the matched Service has `tls-mode = "terminate"`:
 
-8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[serve]]` block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). In Endpoint ACME mode the **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
+8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). In Endpoint ACME mode the **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
 8b. The Endpoint connects to the Local backend in plaintext TCP.
 8c. The Endpoint proxies decrypted data between the TLS stream and the plaintext backend connection.
 
@@ -157,7 +157,7 @@ Endpoint fork intake, pending-prefix and per-session delivery queues each admit 
 | **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames` at startup, or Control-published snapshots in **Managed mode** |
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
 | **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
-| **Service certificate** (file-based) | Operator-supplied `serve[].cert-file` and `serve[].key-file` on a Terminate-mode `[[serve]]` block |
+| **Service certificate** (file-based) | Operator-supplied `service[].cert-file` and `service[].key-file` on a Terminate-mode `[[service]]` block |
 | **Service certificate via Endpoint ACME** | Automatically provisioned by Let's Encrypt via `[acme]` in `config.toml` for **Public hostnames** of terminating Services; `acme-tls/1` challenge traffic for those hostnames is routed through the Relay to the Endpoint like ordinary Visitor TLS |
 
 The Endpoint validates the Relay certificate through typed system trust or an exclusive CA bundle. Exclusive-CA attempts do not load or combine system roots. The Relay authenticates a pinned **Endpoint identity** from the Endpoint's ECDSA P-256 public key alone. The Endpoint builds its certificate in memory from its one key file on each attempt, and the Relay ignores every certificate field except the public key ([ADR 0009](adr/0009-identity-is-a-pinned-public-key.md)).

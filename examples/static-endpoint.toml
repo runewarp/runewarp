@@ -15,11 +15,11 @@ relays = ["relay.example.com"]
 # graceful-shutdown-duration = "60s"
 # max-visitor-streams = 16384
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.com", "api.example.com"]
 backend = "localhost:8443"
 
-[[serve]]
+[[service]]
 hostnames = ["admin.example.com"]
 backend = "localhost:8080"
 tls-mode = "terminate"

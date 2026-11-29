@@ -163,7 +163,7 @@ Both roles follow one rule for private keys and ACME state: Runewarp writes them
 | ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
 | ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
-| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[serve]]`) | `0600` | warn once; keep running |
+| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
 
 Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state at startup. The Relay checks its ACME state when it takes ACME ownership, which in the default CLI mode is at startup; a Relay that only serves an existing snapshot warns once it becomes the owner. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
 
@@ -194,10 +194,10 @@ Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (
 
 ### Service certificates (TLS termination)
 
-When one or more `[[serve]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Two mutually exclusive paths are supported in `config.toml`:
+When one or more `[[service]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Two mutually exclusive paths are supported in `config.toml`:
 
-- **Per-Service files (`serve[].cert-file` and `serve[].key-file`):** each Terminate-mode `[[serve]]` supplies its own certificate and key files (no default path). At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `serve[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
-- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from Let's Encrypt for the `hostnames` of all terminating `[[serve]]` blocks. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
+- **Per-Service files (`service[].cert-file` and `service[].key-file`):** each Terminate-mode `[[service]]` supplies its own certificate and key files (no default path). At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
+- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from Let's Encrypt for the `hostnames` of all terminating `[[service]]` blocks. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
 ## ACME scope
 
@@ -217,7 +217,7 @@ Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls
 
 ### Endpoint ACME
 
-`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[serve]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`.
 
 For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 

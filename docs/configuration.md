@@ -23,7 +23,7 @@ Endpoint and Relay use separate flat TOML files with strict unknown-field valida
 
 | File | Read by | Owns |
 | --- | --- | --- |
-| `config.toml` | `runewarp serve`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, and `[[serve]]` local Service routing |
+| `config.toml` | `runewarp serve`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, and `[[service]]` local Service routing |
 | `relay.toml` | `runewarp relay`, `runewarp relay cert` | Relay `hostname`, listeners, Relay certificate (`cert-file`/`key-file` or `[acme]`), optional Managed `control` and `identity-key`, and static `[[tunnel]]` authorization |
 
 Runewarp keeps routing split cleanly:
@@ -38,8 +38,8 @@ Runewarp keeps routing split cleanly:
 
 | Shape | Relay (`relay.toml`) | Endpoint (`config.toml`) | When to use it |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Every `[[tunnel]]` lists explicit `hostnames` | Every `[[serve]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
-| **Catch-all Service** | Every `[[tunnel]]` lists explicit `hostnames` | The sole `[[serve]]` omits `hostnames` | One local backend should receive every admitted hostname |
+| **Hostname mirroring** | Every `[[tunnel]]` lists explicit `hostnames` | Every `[[service]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
+| **Catch-all Service** | Every `[[tunnel]]` lists explicit `hostnames` | The sole `[[service]]` omits `hostnames` | One local backend should receive every admitted hostname |
 
 One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
 
@@ -76,7 +76,7 @@ When a config file is selected:
 - `--control` replaces root `control` before validation and enables Managed mode (rejected when root `relays` or `--relay` is set)
 - `--ca-file` replaces root `ca-file` before validation (resolved relative to the current working directory) and also works in CLI-only mode
 - `--log-format` replaces root `log-format` and also works in CLI-only mode
-- `--backend` synthesizes the sole Catch-all Service only when the selected `config.toml` has zero `[[serve]]` blocks; any `[[serve]]` block (even a malformed one) rejects `--backend`
+- `--backend` synthesizes the sole Catch-all Service only when the selected `config.toml` has zero `[[service]]` blocks; any `[[service]]` block (even a malformed one) rejects `--backend`
 
 ### Material commands (`identity` and `relay cert`)
 
@@ -97,7 +97,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
 | ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
 
-There are no implicit default paths for `ca-file` or for Terminate-mode `serve[].cert-file` and `serve[].key-file`.
+There are no implicit default paths for `ca-file` or for Terminate-mode `service[].cert-file` and `service[].key-file`.
 
 Data and state files sit directly in `runewarp/`, with no per-role subdirectory. The Relay and Endpoint identity keys are separate files, so the two roles never share an identity fingerprint on one host. Both roles default to one ACME state directory and keep their own `[acme]` table. The Relay writes `owner.lock` and `committed/` there, the Endpoint writes rustls-acme `cached_*` files, and certificates are keyed by hostname, so neither reads the other's certificate. Each role keeps its own Let's Encrypt account, even with the same `email`. Each role creates a defaulted directory with mode `0700`. Make a shared `state-dir` you create by hand `0700` too, or both roles log a warning. See [Private file permissions](#private-file-permissions).
 
@@ -148,11 +148,11 @@ Managed mode requires root `control` (or `--control`), forbids `[[tunnel]]`, and
 relays = ["relay.example.com"]
 ca-file = "/etc/runewarp/relay.crt"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.com", "api.example.com"]
 backend = "localhost:8443"
 
-[[serve]]
+[[service]]
 hostnames = ["admin.example.com"]
 backend = "localhost:8080"
 tls-mode = "terminate"
@@ -166,18 +166,18 @@ key-file = "/etc/runewarp/admin.example.com.key"
 relays = ["relay-a.example.com", "relay-b.example.com"]
 ca-file = "/etc/runewarp/relay-ca.crt"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 ```
 
-Omitting `hostnames` is valid only when there is exactly one `[[serve]]` block and its `tls-mode` is `"passthrough"`. `relays` accepts 1 to 256 distinct normalized `hostname[:port]` entries.
+Omitting `hostnames` is valid only when there is exactly one `[[service]]` block and its `tls-mode` is `"passthrough"`. `relays` accepts 1 to 256 distinct normalized `hostname[:port]` entries.
 
 ### Managed Endpoint (`config.toml`)
 
 ```toml
 control = "control.example.com"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 ```
 
@@ -235,14 +235,14 @@ tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 | `max-visitor-streams` | no | Integer in `256..=1048576`, default `16384`. Shared idle-credit and active-Visitor budget across all Tunnel connections; clamped at Unix startup if the fd limit cannot support it. |
 | `graceful-shutdown-duration` | no | Endpoint-instance-wide deadline for graceful shutdown (placement withdrawal and in-flight Visitor completion). Defaults to `"60s"`. Non-negative duration with `ms`, `s`, `m`, or `h` suffix; `"0s"` behaves as fast shutdown. |
 | `metrics-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) serving Prometheus metrics on `GET /metrics`. Off when unset. Empty array rejected. A bind failure logs an error (`config-key=metrics-listeners`) and disables only that listener, leaving remaining metrics listeners and the Endpoint running. See [metrics](metrics.md). |
-| `acme.email` | with `[acme]` | Let's Encrypt ACME contact email for Terminate-mode Service certificates. Mutually exclusive with any `serve[].cert-file` or `serve[].key-file`. Rejected if no `[[serve]]` uses `tls-mode = "terminate"`. |
+| `acme.email` | with `[acme]` | Let's Encrypt ACME contact email for Terminate-mode Service certificates. Mutually exclusive with any `service[].cert-file` or `service[].key-file`. Rejected if no `[[service]]` uses `tls-mode = "terminate"`. |
 | `acme.state-dir` | no | Writable directory for durable Endpoint ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Relay) and is created with mode `0700` at startup after validation. Written privately. A group- or other-writable directory logs a warning and lets those users plant ACME state, including the account key; keep it `0700` if that is a risk. The path may be a symlink to a directory; symlinks inside it are refused. |
-| `serve[].hostnames` | exact-match or Terminate | Non-empty array of exact **Public hostnames** accepted by this Service. Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Unique across all `[[serve]]` blocks after normalization. |
-| `serve[].backend` | yes, per `[[serve]]` | TCP target (`ip:port` or `host:port`) for the Local backend. Bare hostnames without a port are rejected. Under `passthrough`, the backend terminates TLS; under `terminate`, it receives plaintext. `serve --backend` synthesizes a sole Catch-all Service only when the selected `config.toml` has zero `[[serve]]` blocks. |
-| `serve[].tls-mode` | no | `"passthrough"` (default) or `"terminate"`. Catch-all Services must use `"passthrough"`. |
-| `serve[].cert-file` | terminate without `[acme]` | Path to the Service certificate PEM file. Must be paired with `serve[].key-file`. Allowed only with `tls-mode = "terminate"`, mutually exclusive with `[acme]`, and required on every Terminate-mode `[[serve]]` when `[acme]` is absent. No default path. |
-| `serve[].key-file` | terminate without `[acme]` | Path to the Service private key PEM file matching `serve[].cert-file`. Must be paired with `serve[].cert-file`. No default path. |
-| `serve[].proxy-protocol` | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend. Omission preserves the byte stream. |
+| `service[].hostnames` | exact-match or Terminate | Non-empty array of exact **Public hostnames** accepted by this Service. Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Unique across all `[[service]]` blocks after normalization. |
+| `service[].backend` | yes, per `[[service]]` | TCP target (`ip:port` or `host:port`) for the Local backend. Bare hostnames without a port are rejected. Under `passthrough`, the backend terminates TLS; under `terminate`, it receives plaintext. `serve --backend` synthesizes a sole Catch-all Service only when the selected `config.toml` has zero `[[service]]` blocks. |
+| `service[].tls-mode` | no | `"passthrough"` (default) or `"terminate"`. Catch-all Services must use `"passthrough"`. |
+| `service[].cert-file` | terminate without `[acme]` | Path to the Service certificate PEM file. Must be paired with `service[].key-file`. Allowed only with `tls-mode = "terminate"`, mutually exclusive with `[acme]`, and required on every Terminate-mode `[[service]]` when `[acme]` is absent. No default path. |
+| `service[].key-file` | terminate without `[acme]` | Path to the Service private key PEM file matching `service[].cert-file`. Must be paired with `service[].cert-file`. No default path. |
+| `service[].proxy-protocol` | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend. Omission preserves the byte stream. |
 
 `max-visitor-streams` bounds reserved and active capacity; it does not guarantee prompt replacement credit at saturation (see [#267](https://github.com/runewarp/runewarp/issues/267)). Endpoint reconnect behavior is runtime-owned with no config knob; see [`docs/protocol.md`](protocol.md#retry-behavior).
 
@@ -281,7 +281,7 @@ Runewarp writes private keys and ACME state private, and warns at startup when g
 | ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
 | ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
-| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[serve]]`) | `0600` | warn once; keep running |
+| TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
 
 A loose Relay ACME state directory or cache file used to stop the Relay; it now logs a warning. A group- or other-writable state directory still lets those users plant or replace ACME state, including the account key, in both roles, so keep it `0700` if that is a risk. Runewarp writes ACME state privately, warns when it's loose, and refuses symlinks inside the state directory. The configured `state-dir` itself may be a symlink. See [Security](security.md#private-file-permissions) for the reasoning.
 
@@ -322,10 +322,10 @@ Register the printed fingerprint with Control. If `relay.toml` sets `identity-ke
 
 ### Terminate-mode Service certificates
 
-When one or more `[[serve]]` blocks set `tls-mode = "terminate"`, the Endpoint needs either:
+When one or more `[[service]]` blocks set `tls-mode = "terminate"`, the Endpoint needs either:
 
-- **Per-Service files:** every Terminate-mode `[[serve]]` sets both `cert-file` and `key-file`. At startup, `runewarp serve` verifies that each key matches its leaf certificate and that the leaf's SANs cover every hostname in that block's `hostnames`, with no chain or issuer verification. Runewarp never issues or renews these files.
-- **Endpoint ACME (`[acme]`):** Let's Encrypt TLS-ALPN-01 provisions certificates for every terminating `[[serve]]` block's `hostnames`. `[acme]` is mutually exclusive with any `serve[].cert-file` or `serve[].key-file`, and requires public TCP 443 reachability through the Relay.
+- **Per-Service files:** every Terminate-mode `[[service]]` sets both `cert-file` and `key-file`. At startup, `runewarp serve` verifies that each key matches its leaf certificate and that the leaf's SANs cover every hostname in that block's `hostnames`, with no chain or issuer verification. Runewarp never issues or renews these files.
+- **Endpoint ACME (`[acme]`):** Let's Encrypt TLS-ALPN-01 provisions certificates for every terminating `[[service]]` block's `hostnames`. `[acme]` is mutually exclusive with any `service[].cert-file` or `service[].key-file`, and requires public TCP 443 reachability through the Relay.
 
 ## Validation rules
 
@@ -334,7 +334,7 @@ When one or more `[[serve]]` blocks set `tls-mode = "terminate"`, the Endpoint n
 - Every key or table outside `config.toml`'s or `relay.toml`'s flat schema fails strict unknown-field validation (including legacy `[client]`, `[server]`, and cross-role keys). Legacy `[control]` tables fail TOML type validation because `control` expects a string.
 - Managed mode is active when an effective `control` address is present (from TOML or `--control`).
 - In `relay.toml` Managed mode, `[[tunnel]]` is forbidden and a valid `identity-key` (or its XDG default) is required. In Static mode, `identity-key` is rejected and at least one `[[tunnel]]` is required.
-- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relay`, `--control`). Static `serve` requires 1 to 256 distinct Relay addresses and at least one `[[serve]]` (or `--backend` when zero `[[serve]]` blocks exist).
+- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relay`, `--control`). Static `serve` requires 1 to 256 distinct Relay addresses and at least one `[[service]]` (or `--backend` when zero `[[service]]` blocks exist).
 - `identity-key` must name a readable, valid ECDSA P-256 PKCS#8 key.
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
@@ -343,26 +343,26 @@ When one or more `[[serve]]` blocks set `tls-mode = "terminate"`, the Endpoint n
 - `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, and `metrics-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.
 - `graceful-shutdown-duration` must be a non-negative duration string (`ms`, `s`, `m`, `h`).
 - `visitor-proxy-protocol = "v2"` requires a non-empty CIDR-only `visitor-proxy-trusted-networks` list; setting `visitor-proxy-trusted-networks` without `visitor-proxy-protocol` is rejected.
-- `serve[].proxy-protocol`, when present, must be `"v2"`.
-- `serve[].backend` and `--backend` must parse as `ip:port` or `host:port` (bare hostnames rejected).
+- `service[].proxy-protocol`, when present, must be `"v2"`.
+- `service[].backend` and `--backend` must parse as `ip:port` or `host:port` (bare hostnames rejected).
 - All explicit files and directories must exist and be readable at startup, except an omitted `acme.state-dir`, which defaults to XDG state and is created after validation succeeds.
 
 ### Endpoint TLS termination validation
 
-- `serve[].tls-mode` must be `"passthrough"` (default) or `"terminate"`.
-- `tls-mode = "terminate"` requires explicit `serve[].hostnames` (Catch-all Services cannot terminate TLS).
-- `serve[].cert-file` and `serve[].key-file` must be set together, are allowed only with `tls-mode = "terminate"`, and are mutually exclusive with `[acme]`.
-- Without `[acme]`, every Terminate-mode `[[serve]]` must provide both `cert-file` and `key-file`, and the certificate SANs must cover all `hostnames` in that block.
-- `[acme]` requires at least one Terminate-mode `[[serve]]` block and requires `acme.email`.
+- `service[].tls-mode` must be `"passthrough"` (default) or `"terminate"`.
+- `tls-mode = "terminate"` requires explicit `service[].hostnames` (Catch-all Services cannot terminate TLS).
+- `service[].cert-file` and `service[].key-file` must be set together, are allowed only with `tls-mode = "terminate"`, and are mutually exclusive with `[acme]`.
+- Without `[acme]`, every Terminate-mode `[[service]]` must provide both `cert-file` and `key-file`, and the certificate SANs must cover all `hostnames` in that block.
+- `[acme]` requires at least one Terminate-mode `[[service]]` block and requires `acme.email`.
 
 ### Hostname rules
 
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
 - `tunnel[].hostnames` is always required and non-empty.
-- `serve[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
+- `service[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
 - Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode, IP literals, and wildcards are rejected.
 - The host portion of `relays[]`, `--relay`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
-- Duplicate normalized `relays[]` entries, overlapping `tunnel[].hostnames`, and overlapping `serve[].hostnames` are rejected.
+- Duplicate normalized `relays[]` entries, overlapping `tunnel[].hostnames`, and overlapping `service[].hostnames` are rejected.
 - Relay `hostname` must not appear in `tunnel[].hostnames`.
 
 ## Cross-side hostname coverage

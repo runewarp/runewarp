@@ -1112,7 +1112,7 @@ fn load_manual_termination_tls_configs(
         };
         let Some(certificate) = &service.certificate else {
             return Err(
-                "[[serve]] with tls-mode = \"terminate\" requires cert-file and key-file unless [acme] is configured"
+                "[[service]] with tls-mode = \"terminate\" requires cert-file and key-file unless [acme] is configured"
                     .to_owned(),
             );
         };
@@ -1159,7 +1159,7 @@ async fn build_acme_termination_configs(
     if hostnames.is_empty() {
         // Settings validation should prevent this, but guard defensively.
         return Err(
-            "[acme] requires at least one [[serve]] block with tls-mode = \"terminate\" \
+            "[acme] requires at least one [[service]] block with tls-mode = \"terminate\" \
              and explicit hostnames"
                 .to_owned(),
         );

@@ -13,5 +13,5 @@ control = "control.example.com"
 # metrics-listeners = ["127.0.0.1:9101"]
 # graceful-shutdown-duration = "60s"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"

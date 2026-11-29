@@ -83,7 +83,7 @@ fn serve_uses_xdg_default_config_toml_and_rejects_legacy_tables() {
     fs::create_dir_all(&xdg_runewarp_dir).unwrap();
     fs::write(
         current_dir.join("config.toml"),
-        "relays = [\"cwd-ignored.example.test\"]\nidentity-key = \"cwd-ignored.key\"\n\n[[serve]]\nbackend = \"127.0.0.1:443\"\n",
+        "relays = [\"cwd-ignored.example.test\"]\nidentity-key = \"cwd-ignored.key\"\n\n[[service]]\nbackend = \"127.0.0.1:443\"\n",
     )
     .unwrap();
     fs::write(
@@ -92,7 +92,7 @@ fn serve_uses_xdg_default_config_toml_and_rejects_legacy_tables() {
 relays = ["tunnel.example.test"]
 identity-key = "missing-key-dir/identity.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
     )
@@ -141,7 +141,7 @@ fn serve_uses_a_custom_config_path_and_includes_config_in_hint() {
 relays = ["tunnel.example.test"]
 identity-key = "missing-key-dir/identity.key"
 
-[[serve]]
+[[service]]
 backend = "127.0.0.1:443"
 "#,
     )
@@ -195,7 +195,7 @@ fn serve_uses_the_default_identity_key_path_when_config_omits_it() {
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("at least one [[serve]] entry is required"),
+        stderr.contains("at least one [[service]] entry is required"),
         "{stderr}"
     );
     assert!(!stderr.contains("identity-key"));
@@ -311,7 +311,7 @@ fn serve_terminate_mode_missing_cert_files_fails_with_path_and_no_hint()
 relays = ["tunnel.example.test"]
 identity-key = "identity.key"
 
-[[serve]]
+[[service]]
 hostnames = ["app.example.test"]
 backend = "127.0.0.1:8080"
 tls-mode = "terminate"

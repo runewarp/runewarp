@@ -136,7 +136,7 @@ def scenario(name, count, batch, connections, slow=False, transfer=False):
 ca-file = "cert/relay.crt"
 identity-key = "identity.key"
 
-[[serve]]
+[[service]]
 backend = "{backend_address}"
 ''')
         launch('endpoint')

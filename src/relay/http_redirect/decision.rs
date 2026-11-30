@@ -399,14 +399,14 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_hostname_is_misdirected_without_a_lookup() {
+    fn the_relay_hostname_is_misdirected_even_if_a_lookup_would_redirect() {
         assert_eq!(
             decide(
                 &request("GET", "/", &["relay.example.test"]),
                 &relay(),
                 443,
                 true,
-                |_| panic!("the Relay hostname is never looked up")
+                |_| HostnameRedirect::Enabled
             ),
             Decision::Misdirected
         );

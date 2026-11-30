@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version.
+Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. One deliberate exception: Relay `tunnels[].http_redirect` is required on `/v1/` although an older Relay ignores it and keeps redirecting, so it follows the rollout order in the [Control checklist](#interoperability-checklist-for-control).
 
 ### Relay `input`
 

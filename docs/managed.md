@@ -183,24 +183,25 @@ Rules (as implemented):
 
 ### Mirroring Static config
 
-Managed `input` mirrors the Static config it replaces. A field that has a Static counterpart takes the same requiredness, default and value rules, so the same Tunnel or Relay list means the same thing in either mode. A field Core adds within `/v1/` is optional, and omitting it keeps the behaviour from before the field existed; a present field must still be valid, so `null` or the wrong JSON type is rejected.
+Managed `input` mirrors the Static config it replaces. A field that has a Static counterpart takes the same requiredness, default and value rules, except for the deliberate differences below, so the same Tunnel or Relay list means the same thing in either mode. A field Core adds within `/v1/` is optional, and omitting it keeps the behaviour from before the field existed; a present field must still be valid, so `null` or the wrong JSON type is rejected.
 
 | Static key | Managed field | Required | Default |
 |---|---|---|---|
-| `relay.toml` `[[tunnel]]` | `tunnels[]` | Static: at least one; Managed: may be `[]` | — |
+| `relay.toml` `[[tunnel]]` | `tunnels` | Static: at least one block; Managed: key required, may be `[]` | — |
 | `tunnel[].hostnames` | `tunnels[].hostnames` | yes, non-empty | — |
 | `tunnel[].authorized-identities` | `tunnels[].authorized_identities` | yes, non-empty | — |
 | `tunnel[].http-redirect` | `tunnels[].http_redirect` | no | `true` |
-| `config.toml` `relays` | `relays` | Static: 1 to 256; Managed: may be `[]` | port `443` per entry |
+| `config.toml` `relays` | `relays` | Static: at least one entry; Managed: key required, may be `[]`; both at most 256 | port `443` per entry |
 
 Deliberate differences:
 
 - **Key spelling:** TOML keys are kebab-case and JSON fields snake_case, following each format's convention.
 - **Unknown fields:** Static config rejects them; Managed `input` ignores them, so Control can add fields an older Core can safely ignore.
 - **Empty lists:** `tunnels` and `relays` may be `[]`, an empty assignment from Control. Static mode has nothing to serve without them.
-- **Cardinality limits:** Managed `input` is bounded by [Input and reporting limits](#input-and-reporting-limits), which protect the Relay or Endpoint from Control. Static config is trusted local input.
+- **Cross-checks against local config:** Static rejects an explicit `tunnel[].http-redirect` unless `http-redirect-listeners` is set. Managed accepts `http_redirect` on any Relay, where it has no effect without the listener, because Control cannot see a Relay's local listeners and publishes one snapshot to every Relay.
+- **Cardinality limits:** both modes cap Relay addresses at 256. Only Managed `input` caps Tunnels, Public hostnames and Endpoint identities, per [Input and reporting limits](#input-and-reporting-limits), to protect the Relay from Control; Static config is trusted local input.
 - **Managed-only fields:** `tunnels[].id`, `replacement_generation` and `drain` carry continuity, replacement and drain, which Static mode lacks.
-- **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes.
+- **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes, because they name local backends, sockets and key material that Control should neither see nor control.
 
 ## Revision and reconciliation
 

@@ -101,10 +101,10 @@ impl VisitorIntake {
         &self,
         visitor_stream: TcpStream,
         shutdown: crate::shutdown::OrderlyShutdown,
-        tasks: &mut tokio::task::JoinSet<()>,
+        tasks: &mut super::reaped_tasks::ReapedTasks,
     ) {
         if let Some(task) = self.accepted_task(visitor_stream, Some(shutdown)) {
-            tasks.spawn(crate::relay_connection_log::inherit(task));
+            tasks.spawn(task);
         }
     }
 
@@ -850,6 +850,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::relay::reaped_tasks::{ReapedTasks, RelayTaskKind};
     use crate::tunnel::{
         RelayTunnel,
         test_support::{
@@ -1886,6 +1887,40 @@ mod tests {
         .await
         .map_err(|_| timeout_error("shutdown should release Visitor intake capacity"))?;
         assert_only_rejection(&metrics, VisitorRejectReason::Shutdown).await
+    }
+
+    #[tokio::test]
+    async fn sequential_failed_visitors_leave_bounded_intake_task_storage() -> io::Result<()> {
+        let intake = VisitorIntake::new(
+            relay_hostname("tunnel.example.test"),
+            TunnelRouter::single(vec![public_hostname("app.example.test")])?,
+            None,
+            test_admission_policy(),
+        )?;
+        let metrics = intake.tunnel_router.metrics();
+        let shutdown =
+            crate::shutdown::OrderlyShutdown::new(Duration::from_secs(5), Duration::from_millis(1));
+        let listener = TcpListener::bind(localhost(0)).await?;
+        let visitor_addr = listener.local_addr()?;
+        let mut tasks = ReapedTasks::new(RelayTaskKind::VisitorIntake);
+        timeout(Duration::from_secs(20), async {
+            for attempt in 1..=200_u32 {
+                let mut visitor = TcpStream::connect(visitor_addr).await?;
+                let (visitor_stream, _) = listener.accept().await?;
+                intake.accept_scoped(visitor_stream, shutdown.clone(), &mut tasks);
+                visitor.write_all(b"GET / HTTP/1.1\r\n\r\n").await?;
+                eventually_metric(
+                    &metrics,
+                    r#"runewarp_relay_visitors_rejected_total{reason="parse_failed"}"#,
+                    f64::from(attempt),
+                )
+                .await?;
+                assert!(tasks.len() <= 2, "stored intake tasks: {}", tasks.len());
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(|_| timeout_error("failed Visitors should finish"))?
     }
 
     #[tokio::test]

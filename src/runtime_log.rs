@@ -330,6 +330,15 @@ pub fn relay_admission_recovered(scope: &str) {
     );
 }
 
+/// A Relay handshake or Visitor intake task panicked. The panic payload is never logged:
+/// it may carry peer-provided data.
+pub(crate) fn relay_task_panicked(task: &'static str) {
+    emit(
+        EventLevel::Error,
+        &event_line("relay task panicked", [("task", Cow::Borrowed(task))]),
+    );
+}
+
 pub fn endpoint_stream_handler_saturated(active_work: usize, limit: usize) {
     emit(
         EventLevel::Warn,

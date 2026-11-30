@@ -9,6 +9,7 @@ mod http_redirect;
 mod http_redirect_tests;
 mod managed_adapter;
 mod readiness;
+mod reaped_tasks;
 mod tunnel_pool;
 mod tunnel_router;
 mod visitor_stream;
@@ -31,7 +32,6 @@ use crate::trace_export::TracedStage;
 use crate::tunnel::{RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Notify;
-use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 use crate::{
@@ -44,6 +44,7 @@ use crate::{
 use self::admission::{AcceptBackoff, AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
 use self::http_redirect::{HttpRedirectLimits, HttpRedirectListeners};
 use self::readiness::ReadinessGate;
+use self::reaped_tasks::{ReapedTasks, RelayTaskKind};
 use self::tunnel_router::{TunnelRegistrationOutcome, TunnelRouter};
 use self::visitor_stream::VisitorIntake;
 
@@ -716,8 +717,8 @@ impl Relay {
         let mut tunnel_cursor = 0;
         let mut accept_backoff = AcceptBackoff::default();
         let mut public_accept_not_before = None;
-        let mut handshakes = JoinSet::new();
-        let mut visitor_intakes = JoinSet::new();
+        let mut handshakes = ReapedTasks::new(RelayTaskKind::TunnelHandshake);
+        let mut visitor_intakes = ReapedTasks::new(RelayTaskKind::VisitorIntake);
         let mut terminal_error = None;
         loop {
             match next_relay_event(
@@ -807,12 +808,9 @@ impl Relay {
         }
         drop(visitor_listeners);
         drop(tunnel_endpoints);
-        handshakes.abort_all();
-        while let Some(result) = handshakes.join_next().await {
-            // A handshake cut short by shutdown records no outcome of its own.
-            if result.is_err() {
-                metrics.tunnel_connection_rejected(TunnelRejectReason::Shutdown);
-            }
+        // A handshake cut short by shutdown records no outcome of its own.
+        for _ in 0..handshakes.abort_and_join().await {
+            metrics.tunnel_connection_rejected(TunnelRejectReason::Shutdown);
         }
 
         if mode == ShutdownMode::Graceful && shutdown.graceful_shutdown_duration() > Duration::ZERO
@@ -838,8 +836,7 @@ impl Relay {
         let active_connections = tunnel_router.active_connection_count().await;
         runtime_log::relay_orderly_shutdown_closing_tunnel_connections(mode, active_connections);
         let _ = tunnel_router.close_all(b"graceful shutdown").await;
-        visitor_intakes.abort_all();
-        while visitor_intakes.join_next().await.is_some() {}
+        visitor_intakes.abort_and_join().await;
         tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
         http_redirect.stop().await;
         // Scrapes stay available through the whole drain.
@@ -898,7 +895,7 @@ fn process_public_accept(
     admission_policy: &RelayAdmissionPolicy,
     visitor_intake: &VisitorIntake,
     shutdown: OrderlyShutdown,
-    visitor_intakes: &mut JoinSet<()>,
+    visitor_intakes: &mut ReapedTasks,
     generation: RelayRuntimeGeneration,
 ) -> io::Result<Option<tokio::time::Instant>> {
     match accept_result {
@@ -928,7 +925,7 @@ fn admit_tunnel_handshake(
     admission_policy: &RelayAdmissionPolicy,
     tunnel_router: TunnelRouter,
     incoming: quinn::Incoming,
-    handshakes: &mut JoinSet<()>,
+    handshakes: &mut ReapedTasks,
     relay_hostname: RelayHostname,
     tunnel_events: RelayTunnelEvents,
     metrics: RelayMetrics,
@@ -950,7 +947,7 @@ fn admit_tunnel_handshake(
         .span()
         .in_scope(|| admission_policy.report_recovery(&[AdmissionLimit::Handshakes]));
     let admission_policy = admission_policy.clone();
-    handshakes.spawn(crate::relay_connection_log::inherit(async move {
+    handshakes.spawn(async move {
         // Quinn's connection driver adopts the current span and lives as long as the
         // connection, so accept outside the span, which ends at registration.
         let connecting = incoming.accept();
@@ -967,7 +964,7 @@ fn admit_tunnel_handshake(
         .instrument(span)
         .await;
         handshake.finish(outcome);
-    }));
+    });
 }
 
 /// Root span for one Tunnel connection handshake, ending at registration or rejection.
@@ -1077,9 +1074,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FatalSignal, NextRelayEvent, QUIC_CLOSE_FLUSH_DURATION, next_relay_event,
+        FatalSignal, NextRelayEvent, QUIC_CLOSE_FLUSH_DURATION, ReapedTasks, RelayAdmissionLimits,
+        RelayAdmissionPolicy, RelayHostname, RelayRuntimeGeneration, RelayTaskKind,
+        RelayTunnelEvents, TunnelRouter, admit_tunnel_handshake, next_relay_event,
         wait_before_public_accept,
     };
+    use crate::metrics::test_support::sample;
     use crate::shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 
     #[tokio::test]
@@ -1126,6 +1126,73 @@ mod tests {
         retry
             .await
             .expect("retry wait should finish at original deadline");
+    }
+
+    #[tokio::test]
+    async fn sequential_failed_handshakes_leave_bounded_handshake_task_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rustls::pki_types::pem::PemObject as _;
+
+        let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
+        let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
+        let relay_endpoint = quinn::Endpoint::server(
+            crate::tunnel::test_support::test_relay_h3_config(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+                &[],
+            )?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let relay_addr = relay_endpoint.local_addr()?;
+        // An empty root store rejects the Relay certificate, so every handshake fails.
+        let identity = crate::generate_endpoint_identity()?;
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        client.set_default_client_config(crate::make_endpoint_tunnel_h3_config(
+            rustls::RootCertStore::empty(),
+            rustls::pki_types::CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()?,
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.private_key_pem.as_bytes())?,
+        )?);
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits::for_test());
+        let router = TunnelRouter::single(vec![
+            crate::PublicHostname::try_from("app.example.test").expect("literal hostname"),
+        ])?;
+        let metrics = router.metrics();
+        let events = RelayTunnelEvents::new(RelayRuntimeGeneration::generate());
+        let mut handshakes = ReapedTasks::new(RelayTaskKind::TunnelHandshake);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for attempt in 1..=50_u32 {
+                let connecting = client.connect(relay_addr, hostname.as_str())?;
+                let incoming = relay_endpoint
+                    .accept()
+                    .await
+                    .ok_or("relay endpoint closed")?;
+                admit_tunnel_handshake(
+                    &policy,
+                    router.clone(),
+                    incoming,
+                    &mut handshakes,
+                    hostname.clone(),
+                    events.clone(),
+                    metrics.clone(),
+                );
+                assert!(connecting.await.is_err(), "handshake should fail");
+                let series =
+                    r#"runewarp_relay_tunnel_connections_rejected_total{reason="handshake_failed"}"#;
+                while sample(&metrics.render(), series) != Some(f64::from(attempt)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    handshakes.len() <= 2,
+                    "stored handshake tasks: {}",
+                    handshakes.len()
+                );
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
+        .map_err(|_| "failed handshakes should finish")?
     }
 
     #[test]

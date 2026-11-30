@@ -22,6 +22,7 @@ async fn fixture(
                     .into(),
             ],
             authorized_endpoint_identities: vec![identity.endpoint_identity],
+            http_redirect: true,
         }],
     )?;
     let mut roots = rustls::RootCertStore::empty();

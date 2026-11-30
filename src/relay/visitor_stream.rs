@@ -1020,6 +1020,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1221,6 +1222,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture =
@@ -1521,6 +1523,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1634,6 +1637,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1698,6 +1702,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1756,6 +1761,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture =
@@ -2411,6 +2417,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -2615,6 +2622,7 @@ mod tests {
             id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }];
         let router =
             TunnelRouter::configured_managed(&relay_hostname("tunnel.example.test"), &tunnels)?;
@@ -3253,6 +3261,7 @@ mod tests {
                 id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -3304,6 +3313,7 @@ mod tests {
                     authorized_endpoint_identities: vec![
                         endpoint_identity.endpoint_identity.clone(),
                     ],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -3351,6 +3361,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -3371,6 +3382,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;

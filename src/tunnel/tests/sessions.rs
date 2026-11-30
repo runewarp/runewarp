@@ -417,6 +417,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
                         .into(),
                 ],
                 authorized_endpoint_identities: vec![fixture.endpoint_identity.clone()],
+                http_redirect: true,
             }],
             replacement_generation: None,
             drain: false,

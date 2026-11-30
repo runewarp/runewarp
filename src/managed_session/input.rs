@@ -72,6 +72,14 @@ struct RawRelayTunnel {
     id: Option<String>,
     hostnames: Option<Vec<String>>,
     authorized_identities: Option<Vec<String>>,
+    /// `Some(Value::Null)` for an explicit `null`, so it is rejected as a non-boolean.
+    #[serde(default, deserialize_with = "present")]
+    http_redirect: Option<Value>,
+}
+
+/// Keep a present field present, even when its value is `null`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,6 +251,20 @@ fn parse_relay_tunnel(
         )));
     }
 
+    let http_redirect = match tunnel.http_redirect {
+        None => {
+            return Err(InputError::InvalidShape(format!(
+                "tunnels[{index}] omitted http_redirect"
+            )));
+        }
+        Some(Value::Bool(http_redirect)) => http_redirect,
+        Some(_) => {
+            return Err(InputError::InvalidShape(format!(
+                "tunnels[{index}].http_redirect was not a boolean"
+            )));
+        }
+    };
+
     if raw_hostnames.len() > limits.max_public_hostnames_per_tunnel {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::PublicHostnamesPerTunnel,
@@ -303,6 +325,7 @@ fn parse_relay_tunnel(
         id: Some(id),
         public_hostnames,
         authorized_endpoint_identities,
+        http_redirect,
     })
 }
 
@@ -390,11 +413,13 @@ mod tests {
                     "id": "t1",
                     "hostnames": ["app.example.test"],
                     "authorized_identities": [IDENTITY_A],
+                    "http_redirect": true,
                 },
                 {
                     "id": "t2",
                     "hostnames": ["api.example.test"],
                     "authorized_identities": [IDENTITY_B],
+                    "http_redirect": true,
                 },
             ]
         })
@@ -446,6 +471,45 @@ mod tests {
         }
     }
 
+    fn one_tunnel_with(http_redirect: Option<serde_json::Value>) -> serde_json::Value {
+        let mut tunnel = json!({
+            "id": "t1",
+            "hostnames": ["app.example.test"],
+            "authorized_identities": [IDENTITY_A],
+        });
+        if let Some(value) = http_redirect {
+            tunnel["http_redirect"] = value;
+        }
+        json!({"tunnels": [tunnel]})
+    }
+
+    #[test]
+    fn relay_input_requires_a_boolean_http_redirect_on_every_tunnel() {
+        for value in [true, false] {
+            let input =
+                parse_relay_input(one_tunnel_with(Some(json!(value))), &default_limits()).unwrap();
+            assert_eq!(input.tunnels[0].http_redirect, value);
+        }
+        assert_eq!(
+            parse_relay_input(one_tunnel_with(None), &default_limits()).unwrap_err(),
+            InputError::InvalidShape("tunnels[0] omitted http_redirect".into())
+        );
+        for value in [
+            json!(null),
+            json!("true"),
+            json!(1),
+            json!([true]),
+            json!({}),
+        ] {
+            assert_eq!(
+                parse_relay_input(one_tunnel_with(Some(value.clone())), &default_limits())
+                    .unwrap_err(),
+                InputError::InvalidShape("tunnels[0].http_redirect was not a boolean".into()),
+                "{value}"
+            );
+        }
+    }
+
     #[test]
     fn relay_input_rejects_an_invalid_replacement_generation() {
         for value in [
@@ -474,6 +538,7 @@ mod tests {
                     "id": "tunnel-a",
                     "hostnames": ["App.Example.Test."],
                     "authorized_identities": [IDENTITY_A],
+                    "http_redirect": true,
                     "ignored": true
                 }]
             }),
@@ -491,6 +556,7 @@ mod tests {
                     authorized_endpoint_identities: vec![
                         IDENTITY_A.parse::<EndpointIdentity>().unwrap()
                     ],
+                    http_redirect: true,
                 }],
                 replacement_generation: None,
                 drain: false,
@@ -517,8 +583,8 @@ mod tests {
         let input = parse_relay_input(
             json!({
                 "tunnels": [
-                    {"id": "t1", "hostnames": ["*.Preview.Example.Test.", "a.preview.example.test"], "authorized_identities": [IDENTITY_A]},
-                    {"id": "t2", "hostnames": ["b.preview.example.test"], "authorized_identities": [IDENTITY_B]}
+                    {"id": "t1", "hostnames": ["*.Preview.Example.Test.", "a.preview.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true},
+                    {"id": "t2", "hostnames": ["b.preview.example.test"], "authorized_identities": [IDENTITY_B], "http_redirect": true}
                 ]
             }),
             &default_limits(),
@@ -539,8 +605,8 @@ mod tests {
         let duplicate = parse_relay_input(
             json!({
                 "tunnels": [
-                    {"id": "t1", "hostnames": ["*.example.test"], "authorized_identities": [IDENTITY_A]},
-                    {"id": "t2", "hostnames": ["*.EXAMPLE.test"], "authorized_identities": [IDENTITY_B]}
+                    {"id": "t1", "hostnames": ["*.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true},
+                    {"id": "t2", "hostnames": ["*.EXAMPLE.test"], "authorized_identities": [IDENTITY_B], "http_redirect": true}
                 ]
             }),
             &default_limits(),
@@ -554,7 +620,7 @@ mod tests {
         );
 
         let malformed = parse_relay_input(
-            json!({"tunnels": [{"id": "t1", "hostnames": ["*.test"], "authorized_identities": [IDENTITY_A]}]}),
+            json!({"tunnels": [{"id": "t1", "hostnames": ["*.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]}),
             &default_limits(),
         )
         .unwrap_err();
@@ -572,7 +638,7 @@ mod tests {
             ..default_limits()
         };
         let input = json!({
-            "tunnels": [{"id": "t1", "hostnames": ["*.example.test", "app.example.test"], "authorized_identities": [IDENTITY_A]}]
+            "tunnels": [{"id": "t1", "hostnames": ["*.example.test", "app.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
         });
 
         assert!(parse_relay_input(input, &limits).is_ok());
@@ -587,7 +653,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"hostnames": ["app.example.test"], "authorized_identities": [IDENTITY_A]}]
+                    "tunnels": [{"hostnames": ["app.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -597,7 +663,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "authorized_identities": [IDENTITY_A]}]
+                    "tunnels": [{"id": "t1", "authorized_identities": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -617,7 +683,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "hostnames": [], "authorized_identities": [IDENTITY_A]}]
+                    "tunnels": [{"id": "t1", "hostnames": [], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -627,7 +693,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"], "authorized_identities": []}]
+                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"], "authorized_identities": [], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -644,7 +710,8 @@ mod tests {
                     "tunnels": [{
                         "id": "bad id",
                         "hostnames": ["app.example.test"],
-                        "authorized_identities": [IDENTITY_A]
+                        "authorized_identities": [IDENTITY_A],
+                        "http_redirect": true
                     }]
                 }),
                 &default_limits(),
@@ -659,12 +726,14 @@ mod tests {
                         {
                             "id": "same",
                             "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A]
+                            "authorized_identities": [IDENTITY_A],
+                            "http_redirect": true
                         },
                         {
                             "id": "same",
                             "hostnames": ["api.example.test"],
-                            "authorized_identities": [IDENTITY_B]
+                            "authorized_identities": [IDENTITY_B],
+                            "http_redirect": true
                         }
                     ]
                 }),
@@ -684,12 +753,14 @@ mod tests {
                         {
                             "id": "t1",
                             "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A]
+                            "authorized_identities": [IDENTITY_A],
+                            "http_redirect": true
                         },
                         {
                             "id": "t2",
                             "hostnames": ["App.Example.Test."],
-                            "authorized_identities": [IDENTITY_B]
+                            "authorized_identities": [IDENTITY_B],
+                            "http_redirect": true
                         }
                     ]
                 }),
@@ -705,12 +776,14 @@ mod tests {
                         {
                             "id": "t1",
                             "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A]
+                            "authorized_identities": [IDENTITY_A],
+                            "http_redirect": true
                         },
                         {
                             "id": "t2",
                             "hostnames": ["api.example.test"],
-                            "authorized_identities": [IDENTITY_A]
+                            "authorized_identities": [IDENTITY_A],
+                            "http_redirect": true
                         }
                     ]
                 }),
@@ -769,6 +842,7 @@ mod tests {
                         "id": "t1",
                         "hostnames": ["app.example.test", "api.example.test"],
                         "authorized_identities": [IDENTITY_A],
+                        "http_redirect": true,
                     }]
                 }),
                 &limits,
@@ -795,6 +869,7 @@ mod tests {
                         "id": "t1",
                         "hostnames": ["app.example.test"],
                         "authorized_identities": [IDENTITY_A, IDENTITY_B],
+                        "http_redirect": true,
                     }]
                 }),
                 &limits,

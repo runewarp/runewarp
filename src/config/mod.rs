@@ -114,6 +114,9 @@ pub struct RelayTunnelConfig {
     pub id: Option<crate::TunnelId>,
     pub public_hostnames: Vec<PublicHostnamePattern>,
     pub authorized_endpoint_identities: Vec<EndpointIdentity>,
+    /// Whether this Tunnel's Public hostnames get `308` redirects on the HTTP redirect listener.
+    /// `false` answers them with the same empty `421` as an unknown hostname.
+    pub http_redirect: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -607,7 +610,9 @@ fn validate_prepared_relay_config(
         }
         let validated = tunnels
             .into_iter()
-            .map(|tunnel| validate_prepared_relay_tunnel(tunnel, &mut messages))
+            .map(|tunnel| {
+                validate_prepared_relay_tunnel(tunnel, http_redirect_enabled, &mut messages)
+            })
             .collect::<Vec<_>>();
         validate_unique_endpoint_identities(&validated, &mut messages);
         if let Some(hostname) = hostname.as_ref() {
@@ -1024,12 +1029,17 @@ fn validate_existing_directory_path(
 
 fn validate_prepared_relay_tunnel(
     raw: PreparedRelayTunnelConfig,
+    http_redirect_enabled: bool,
     messages: &mut Vec<String>,
 ) -> ValidatedRelayTunnel {
     let PreparedRelayTunnelConfig {
         hostnames,
         authorized_identities,
+        http_redirect,
     } = raw;
+    if http_redirect.is_some() && !http_redirect_enabled {
+        messages.push("tunnel[].http-redirect requires http-redirect-listeners".to_owned());
+    }
     let public_hostnames =
         validate_required_public_hostnames("tunnel[].hostnames", hostnames, messages);
 
@@ -1048,6 +1058,7 @@ fn validate_prepared_relay_tunnel(
             id: None,
             public_hostnames: public_hostnames.values.clone(),
             authorized_endpoint_identities: authorized_endpoint_identities.clone(),
+            http_redirect: http_redirect.unwrap_or(true),
         })
     } else {
         None
@@ -1596,7 +1607,7 @@ pub(crate) fn collect_relay_unknown_field_messages(document: &toml::Value) -> Ve
             if let Some(tunnel) = tunnel.as_table() {
                 push_unknown_table_fields(
                     tunnel,
-                    &["hostnames", "authorized-identities"],
+                    &["hostnames", "authorized-identities", "http-redirect"],
                     &mut messages,
                 );
             }
@@ -1710,6 +1721,7 @@ pub(crate) struct RawRelayConfig {
 pub(crate) struct RawRelayTunnelConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) authorized_identities: Option<Vec<String>>,
+    pub(crate) http_redirect: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]

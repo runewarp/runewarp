@@ -53,6 +53,7 @@ fn tunnel(id: Option<&str>, hostnames: &[&str]) -> RelayTunnelConfig {
             })
             .collect(),
         authorized_endpoint_identities: vec![IDENTITY.parse().expect("literal identity")],
+        http_redirect: true,
     }
 }
 
@@ -428,6 +429,119 @@ async fn managed_relay_answers_503_until_first_apply_then_follows_snapshots()
     relay
         .apply(&[tunnel(Some("tunnel-1"), &["app.example.test"])])
         .await?;
+    assert_eq!(
+        status_of(relay.redirect, &get("app.example.test", "/"))
+            .await?
+            .status,
+        308
+    );
+    relay.stop().await
+}
+
+fn opted_out(tunnel: RelayTunnelConfig) -> RelayTunnelConfig {
+    RelayTunnelConfig {
+        http_redirect: false,
+        ..tunnel
+    }
+}
+
+#[tokio::test]
+async fn opted_out_hostnames_get_the_unknown_hostname_answer_byte_for_byte()
+-> Result<(), Box<dyn std::error::Error>> {
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        ..Options::default()
+    })
+    .await?;
+    relay
+        .apply(&[opted_out(tunnel(
+            Some("tunnel-1"),
+            &["app.example.test", "*.preview.example.test"],
+        ))])
+        .await?;
+
+    for (opted_out, unknown) in [
+        (
+            get("app.example.test", "/secret"),
+            get("other.example.test", "/secret"),
+        ),
+        (
+            get("pr-1.preview.example.test", "/?q=1"),
+            get("pr-1.other.example.test", "/?q=1"),
+        ),
+        (
+            b"HEAD / HTTP/1.0\r\nHost: APP.example.test:80\r\n\r\n".to_vec(),
+            b"HEAD / HTTP/1.0\r\nHost: OTHER.example.test:80\r\n\r\n".to_vec(),
+        ),
+    ] {
+        let opted_out = exchange(relay.redirect, &opted_out).await?;
+        Response::parse(&opted_out).assert_closing_empty(421);
+        assert_eq!(opted_out, exchange(relay.redirect, &unknown).await?);
+    }
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"disabled\"}"),
+        "3"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"unauthorized_hostname\"}"),
+        "3"
+    );
+    relay.stop().await
+}
+
+#[tokio::test]
+async fn flipping_only_the_flag_changes_the_answer_but_not_https_routing_or_live_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        ..Options::default()
+    })
+    .await?;
+    let enabled = tunnel(Some("tunnel-1"), &["app.example.test"]);
+    relay.apply(std::slice::from_ref(&enabled)).await?;
+    let unknown = exchange(relay.redirect, &get("other.example.test", "/")).await?;
+    assert_eq!(
+        status_of(relay.redirect, &get("app.example.test", "/"))
+            .await?
+            .status,
+        308
+    );
+
+    let relay_hostname = RelayHostname::try_from(RELAY).expect("literal hostname");
+    let dispatch = relay
+        .router
+        .replace_authorization(&relay_hostname, &[opted_out(enabled.clone())])
+        .await?;
+    assert_eq!(
+        (dispatch.connections_closed, dispatch.streams_reset),
+        (0, 0),
+        "a flag flip revokes no live Tunnel work"
+    );
+    assert_eq!(
+        exchange(relay.redirect, &get("app.example.test", "/")).await?,
+        unknown
+    );
+
+    // HTTPS still routes the hostname: with no Endpoint connected it is not unauthorized.
+    let mut visitor = tls_visitor(relay.visitor, "app.example.test").await?;
+    read_to_close(&mut visitor).await?;
+    assert_eq!(
+        relay.metric("runewarp_relay_visitors_rejected_total{reason=\"no_tunnel_connection\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_visitors_rejected_total{reason=\"unauthorized_hostname\"}"),
+        "0"
+    );
+
+    let dispatch = relay
+        .router
+        .replace_authorization(&relay_hostname, &[enabled])
+        .await?;
+    assert_eq!(
+        (dispatch.connections_closed, dispatch.streams_reset),
+        (0, 0)
+    );
     assert_eq!(
         status_of(relay.redirect, &get("app.example.test", "/"))
             .await?

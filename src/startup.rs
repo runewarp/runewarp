@@ -2333,6 +2333,7 @@ mod tests {
                     )
                     .unwrap(),
                 ],
+                http_redirect: true,
             }],
             control: None,
             identity: None,

@@ -313,11 +313,17 @@ fn respond<B>(
         &context.relay_hostname,
         context.https_port,
         ready,
-        |hostname| context.tunnel_router.authorizes_public_hostname(hostname),
+        |hostname| {
+            context
+                .tunnel_router
+                .http_redirect_for_public_hostname(hostname)
+                .into()
+        },
     );
     let outcome = match &decision {
         Decision::Redirect(_) => HttpRedirectOutcome::Redirected,
         Decision::Misdirected => HttpRedirectOutcome::UnauthorizedHostname,
+        Decision::Disabled => HttpRedirectOutcome::Disabled,
         Decision::BadRequest => HttpRedirectOutcome::BadRequest,
         Decision::NotReady => HttpRedirectOutcome::NotReady,
     };

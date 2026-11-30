@@ -54,7 +54,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
 "#,
     )?;
     let settings = load_relay_config(&path)?;
-    for failed_transport in ["Visitor", "Tunnel", "readiness"] {
+    for failed_transport in ["Visitor", "Tunnel", "readiness", "HTTP redirect"] {
         let public = std::net::TcpListener::bind("127.0.0.1:0")?;
         let public_address = public.local_addr()?;
         let tunnel = std::net::UdpSocket::bind("127.0.0.1:0")?;
@@ -77,6 +77,13 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         if failed_transport == "readiness" {
             settings.readiness_bind_addresses = vec![occupied_tcp.local_addr()?];
         }
+        let redirect = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let redirect_address = redirect.local_addr()?;
+        drop(redirect);
+        if failed_transport == "HTTP redirect" {
+            settings.http_redirect_bind_addresses =
+                vec![redirect_address, occupied_tcp.local_addr()?];
+        }
         let error = match PreparedRelay::bind_listeners(&settings, publics, tunnels).await {
             Ok(_) => panic!("{failed_transport} bind should fail"),
             Err(error) => error,
@@ -85,7 +92,60 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         std::net::TcpListener::bind(public_address)?;
         // A failed startup must not retain a prior UDP listener in a detached driver.
         std::net::UdpSocket::bind(tunnel_address)?;
+        std::net::TcpListener::bind(redirect_address)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_http_redirect_listeners_serve_redirects_from_static_authorization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    write_relay_cert(&directory.path().join("relay-cert"), "tunnel.example.test")?;
+    let path = directory.path().join("relay.toml");
+    fs::write(
+        &path,
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+http-redirect-listeners = ["127.0.0.1:0"]
+http-redirect-https-port = 8443
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )?;
+    let settings = load_relay_config(&path)?;
+    let relay = PreparedRelay::bind_listeners(
+        &settings,
+        settings.visitor_bind_addresses.clone(),
+        settings.tunnel_connection_bind_addresses.clone(),
+    )
+    .await?;
+    let redirects = relay.http_redirect_addrs();
+    assert_eq!(redirects.len(), 1);
+    let shutdown = runewarp::OrderlyShutdown::new(Duration::from_secs(1), Duration::ZERO);
+    let running = shutdown.clone();
+    let task = tokio::spawn(async move { relay.run_with_shutdown(&running).await });
+
+    let mut stream = TcpStream::connect(redirects[0]).await?;
+    stream
+        .write_all(b"GET /path?q HTTP/1.1\r\nHost: app.example.test\r\n\r\n")
+        .await?;
+    let mut response = String::new();
+    timeout(Duration::from_secs(2), stream.read_to_string(&mut response)).await??;
+    assert!(response.starts_with("HTTP/1.1 308"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("location: https://app.example.test:8443/path?q"),
+        "{response}"
+    );
+    shutdown.begin_graceful();
+    timeout(Duration::from_secs(3), task).await???;
     Ok(())
 }
 

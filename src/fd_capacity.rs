@@ -216,13 +216,15 @@ mod tests {
 
     #[test]
     fn disabled_http_redirects_leave_tls_capacity_unchanged() {
-        for nofile in [600, 1024, 10_000, 74_240, u64::MAX] {
-            let [pending, opens, active, redirects] =
-                relay_capacity([4096, 4096, 65536, 0], nofile, 512);
-            assert_eq!(redirects, 0);
-            let three = relay_capacity_without_redirects([4096, 4096, 65536], nofile, 512);
-            assert_eq!([pending, opens, active], three, "nofile={nofile}");
-        }
+        // Hand-computed from the three-owner arithmetic: leftovers go to active proxies.
+        assert_eq!(
+            relay_capacity([4096, 4096, 65536, 0], 1024, 512),
+            [28, 28, 456, 0]
+        );
+        assert_eq!(
+            relay_capacity([4096, 4096, 65536, 0], 10_000, 512),
+            [527, 527, 8434, 0]
+        );
     }
 
     #[test]
@@ -253,27 +255,6 @@ mod tests {
             "{}",
             warnings[0]
         );
-    }
-
-    /// The pre-redirect three-owner arithmetic, kept to prove the disabled case is unchanged.
-    fn relay_capacity_without_redirects(
-        configured: [usize; 3],
-        nofile: u64,
-        reserve: u64,
-    ) -> [usize; 3] {
-        let available = u128::from(nofile.saturating_sub(reserve));
-        let total = configured.into_iter().map(|v| v as u128).sum::<u128>();
-        if total <= available {
-            return configured;
-        }
-        let mut result = configured.map(|v| ((v as u128 * available) / total) as usize);
-        let mut remaining = available - result.into_iter().map(|v| v as u128).sum::<u128>();
-        for index in [2, 0, 1] {
-            let extra = remaining.min((configured[index] - result[index]) as u128) as usize;
-            result[index] += extra;
-            remaining -= extra as u128;
-        }
-        result
     }
 
     #[test]

@@ -1134,7 +1134,16 @@ mod tests {
             )
             .await;
             assert!(matches!(event, NextRelayEvent::Shutdown));
-            turn = AcceptTurn { tunnel_first: true };
+            // A Visitor accept hands the next turn to the Tunnel listener.
+            let accepted = next_relay_event(
+                &mut turn,
+                std::future::pending::<()>(),
+                std::future::pending::<()>(),
+                ready("visitor"),
+                std::future::pending::<&str>(),
+            )
+            .await;
+            assert!(matches!(accepted, NextRelayEvent::Visitor("visitor")));
         }
     }
 
@@ -1153,7 +1162,16 @@ mod tests {
             )
             .await;
             assert!(matches!(event, NextRelayEvent::Fatal));
-            turn = AcceptTurn { tunnel_first: true };
+            // A Visitor accept hands the next turn to the Tunnel listener.
+            let accepted = next_relay_event(
+                &mut turn,
+                std::future::pending::<()>(),
+                std::future::pending::<()>(),
+                ready("visitor"),
+                std::future::pending::<&str>(),
+            )
+            .await;
+            assert!(matches!(accepted, NextRelayEvent::Visitor("visitor")));
         }
     }
 

@@ -27,8 +27,9 @@ impl RelayTaskKind {
 /// Every `spawn` first removes finished tasks, so storage holds at most the live tasks plus
 /// the one being spawned, however busy the listeners are; admission budgets bound the live
 /// tasks. A task that panics is caught inside the task, logged under its own connection
-/// context without the panic payload, and ends like any other task, so a panic never
-/// crashes or wedges the Relay and its admission permits are released by unwinding.
+/// context without the panic payload (Rust's panic hook still reports it on stderr), and
+/// ends like any other task, so a panic never crashes or wedges the Relay and its admission
+/// permits are released by unwinding.
 pub(super) struct ReapedTasks {
     tasks: JoinSet<()>,
     kind: RelayTaskKind,

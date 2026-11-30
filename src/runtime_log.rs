@@ -330,8 +330,8 @@ pub fn relay_admission_recovered(scope: &str) {
     );
 }
 
-/// A Relay handshake or Visitor intake task panicked. The panic payload is never logged:
-/// it may carry peer-provided data.
+/// A Relay handshake or Visitor intake task panicked. This line never carries the panic
+/// payload, which may hold peer-provided data; the process panic hook reports it separately.
 pub(crate) fn relay_task_panicked(task: &'static str) {
     emit(
         EventLevel::Error,

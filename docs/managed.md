@@ -142,7 +142,8 @@ Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control m
     {
       "id": "<opaque Tunnel ID>",
       "hostnames": ["app.example.com"],
-      "authorized_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+      "authorized_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
+      "http_redirect": true
     }
   ],
   "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
@@ -153,7 +154,8 @@ Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control m
 Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
-- each entry requires non-empty `id`, plural `hostnames`, and `authorized_identities` (no singular aliases)
+- each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases), and boolean `http_redirect`
+- `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. A missing value, `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
 - normalized Public hostname entries and Endpoint identities must be unique across the whole set; an exact entry under a wildcard is not a duplicate
@@ -347,7 +349,7 @@ Before the first successful apply, remote and protocol failures keep the process
 
 ```text
 event: snapshot
-data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 
@@ -424,6 +426,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Allow empty overall `tunnels` / `relays` collections
 - [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
 - [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again
+- [ ] Send a boolean `http_redirect` on every Relay Tunnel; a Relay rejects input without it. Deploy this Control before Relays that require it. A Relay older than the field ignores it and redirects every authorized hostname, so publish the first `false` only once every serving Relay understands it, and set every Tunnel back to `true` before rolling a Relay back past it
 - [ ] Emit SSE comment keepalives often enough that silence stays under 60 s (20 s cadence recommended)
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body

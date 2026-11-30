@@ -186,7 +186,7 @@ Relay ACME installs ordinary-serving and TCP challenge resolver wrappers at init
 - optional OTLP [traces](traces.md) are per process: spans go to a bounded queue that drops when full, a background thread exports them, and the log formatter never sees them, so trace export never gates serving or changes text log lines; JSON lines inside a sampled span add only its `trace_id` and `span_id` (see [traces](traces.md#logs))
 - orderly shutdown stops new work before closing all active **Tunnel connections**; graceful shutdown offers a bounded opportunity for completion without guaranteeing it, while fast shutdown skips that longer window
 - TLS passthrough remains the default; plain HTTP backends require Terminate mode
-- the opt-in HTTP redirect listener is the only plaintext Relay listener for Visitors; it redirects authorized Public hostnames to HTTPS from the current Authorization snapshot, never forwards through a Tunnel, and stops at once on shutdown or drain ([ADR 0013](adr/0013-relay-http-redirects-are-local-only.md))
+- the opt-in HTTP redirect listener is the only plaintext Relay listener for Visitors; it redirects authorized Public hostnames whose Tunnel has `http-redirect` on to HTTPS from the current Authorization snapshot, never forwards through a Tunnel, and stops at once on shutdown or drain ([ADR 0013](adr/0013-relay-http-redirects-are-local-only.md))
 
 [`protocol.md`](protocol.md) is canonical for exact wire ordering, limits, deadlines, retry, placement, and shutdown behavior. [`managed.md`](managed.md) owns Managed-session limits and reconciliation behavior.
 

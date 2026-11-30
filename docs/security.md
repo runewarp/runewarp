@@ -72,7 +72,7 @@ Runtime diagnostics follow the same boundary.
 - the **Relay hostname** never routes to a Tunnel, even when a wildcard covers it
 - traffic forwarded through a Tunnel must be TLS
 - the opt-in HTTP redirect listener answers plaintext HTTP locally with an empty redirect, `421`, `400` or `503` and forwards nothing; it never reads a request body, never logs request headers, paths or queries, and never counts as a Visitor ([protocol](protocol.md#http-redirect-listener))
-- unknown and revoked hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata; authorized hostnames redirect even when their Endpoint is offline, so the redirect listener reveals which hostnames are authorized
+- unknown, revoked and opted-out hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata, so a Tunnel with `http-redirect` off is indistinguishable on the wire from one that does not exist (response timing is not covered); authorized hostnames whose Tunnel redirects do so even when their Endpoint is offline, so the redirect listener reveals which of those are authorized
 - non-TLS traffic and TLS without SNI are dropped
 - a Visitor naming an unauthorized **Public hostname** receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity

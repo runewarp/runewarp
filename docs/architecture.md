@@ -174,7 +174,8 @@ Relay ACME installs ordinary-serving and TCP challenge resolver wrappers at init
 
 ## Operational boundaries
 
-- Visitor intake, QUIC handshakes, stream opening, active streams, and Endpoint stream handlers are bounded; overload rejects the newest work
+- Visitor intake, QUIC handshakes, Relay ACME challenge handshakes, stream opening, active streams, and Endpoint stream handlers are bounded; overload rejects the newest work
+- the Relay serves its Visitor and Tunnel listeners fairly, and its finished intake and handshake tasks are removed while it runs
 - each effective **Relay address** has an independent connection and retry lifecycle, so one failure does not tear down healthy connections to other addresses
 - a **Tunnel** remains available while one authenticated **Tunnel connection** is live; pooled connections use least-active placement with round-robin tie-breaking
 - a placed stream stays on its selected **Tunnel connection** and is never migrated

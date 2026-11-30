@@ -104,6 +104,9 @@ The Tunnel event stream contains only the opaque Relay runtime generation and an
 The Relay and Endpoint bound work at each public or authenticated trust boundary before it can consume unbounded runtime resources. All Relay bind addresses share these limits, authorization and Tunnel pools; adding a listener grants no extra admission capacity:
 
 - per-source Visitor limits use the canonical source only after direct or trusted-PROXY tuple resolution
+- Relay ACME `acme-tls/1` challenge handshakes have their own fixed budget of **16** concurrent challenges, each bounded by a **10-second** deadline over TLS accept and shutdown and cancelled when shutdown or drain starts; a challenge over budget closes at once, so challenge floods can neither hold Visitor intake capacity nor grow without bound
+- the Relay accept loop serves Visitor and Tunnel listeners fairly, Quinn queues at most the handshake budget of connection attempts per Tunnel listener, and finished Visitor intake and handshake tasks are removed as new ones start, so sustained traffic cannot starve one listener or accumulate completed-task state
+- a panicking Visitor intake or handshake task is logged without its panic message, releases its admission slots and never stops the Relay
 - HTTP redirect intake has its own bounded global and per-source pool, so plaintext floods cannot consume Visitor TLS admission
 - saturation rejects the newest work and never evicts a healthy Tunnel connection
 - authorization replacement commits routing and handshake admission together, then selectively revokes only affected connections or streams

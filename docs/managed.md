@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. In the other direction, an input field Core adds within `/v1/` is optional, and omitting it keeps the behaviour from before the field existed, so Relays and Endpoints can upgrade before Control. A present field still has to be valid: `null` or the wrong JSON type is rejected.
+Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -180,6 +180,27 @@ Rules (as implemented):
 - each entry is a DNS hostname with optional port (default `443`); IP literals and URL schemes are rejected
 - addresses must be unique after normalization
 - at most 256 Relay addresses (see [Input and reporting limits](#input-and-reporting-limits))
+
+### Mirroring Static config
+
+Managed `input` mirrors the Static config it replaces. A field that has a Static counterpart takes the same requiredness, default and value rules, so the same Tunnel or Relay list means the same thing in either mode. A field Core adds within `/v1/` is optional, and omitting it keeps the behaviour from before the field existed; a present field must still be valid, so `null` or the wrong JSON type is rejected.
+
+| Static key | Managed field | Required | Default |
+|---|---|---|---|
+| `relay.toml` `[[tunnel]]` | `tunnels[]` | Static: at least one; Managed: may be `[]` | — |
+| `tunnel[].hostnames` | `tunnels[].hostnames` | yes, non-empty | — |
+| `tunnel[].authorized-identities` | `tunnels[].authorized_identities` | yes, non-empty | — |
+| `tunnel[].http-redirect` | `tunnels[].http_redirect` | no | `true` |
+| `config.toml` `relays` | `relays` | Static: 1 to 256; Managed: may be `[]` | port `443` per entry |
+
+Deliberate differences:
+
+- **Key spelling:** TOML keys are kebab-case and JSON fields snake_case, following each format's convention.
+- **Unknown fields:** Static config rejects them; Managed `input` ignores them, so Control can add fields an older Core can safely ignore.
+- **Empty lists:** `tunnels` and `relays` may be `[]`, an empty assignment from Control. Static mode has nothing to serve without them.
+- **Cardinality limits:** Managed `input` is bounded by [Input and reporting limits](#input-and-reporting-limits), which protect the Relay or Endpoint from Control. Static config is trusted local input.
+- **Managed-only fields:** `tunnels[].id`, `replacement_generation` and `drain` carry continuity, replacement and drain, which Static mode lacks.
+- **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes.
 
 ## Revision and reconciliation
 

@@ -252,11 +252,8 @@ fn parse_relay_tunnel(
     }
 
     let http_redirect = match tunnel.http_redirect {
-        None => {
-            return Err(InputError::InvalidShape(format!(
-                "tunnels[{index}] omitted http_redirect"
-            )));
-        }
+        // Absent keeps the behaviour from before the field existed, like the Static default.
+        None => true,
         Some(Value::Bool(http_redirect)) => http_redirect,
         Some(_) => {
             return Err(InputError::InvalidShape(format!(
@@ -484,15 +481,17 @@ mod tests {
     }
 
     #[test]
-    fn relay_input_requires_a_boolean_http_redirect_on_every_tunnel() {
+    fn relay_input_http_redirect_defaults_to_true_and_must_be_a_boolean() {
         for value in [true, false] {
             let input =
                 parse_relay_input(one_tunnel_with(Some(json!(value))), &default_limits()).unwrap();
             assert_eq!(input.tunnels[0].http_redirect, value);
         }
-        assert_eq!(
-            parse_relay_input(one_tunnel_with(None), &default_limits()).unwrap_err(),
-            InputError::InvalidShape("tunnels[0] omitted http_redirect".into())
+        assert!(
+            parse_relay_input(one_tunnel_with(None), &default_limits())
+                .unwrap()
+                .tunnels[0]
+                .http_redirect
         );
         for value in [
             json!(null),

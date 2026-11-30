@@ -73,7 +73,7 @@ impl fmt::Display for EndpointServiceValidationError {
 impl std::error::Error for EndpointServiceValidationError {}
 
 /// Whether Endpoint ACME would have to issue a wildcard certificate for `service`.
-pub(crate) fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
+fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
     service.tls_mode == EndpointTlsMode::Terminate
         && service
             .public_hostnames

@@ -2244,7 +2244,11 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
         r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}}]}}"#
     );
     let with_carve_out = format!(
-        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{carve_identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["{APP_HOSTNAME}","keep.example.test"],"authorized_identities":["{carve_identity}"]}}]}}"#
+    );
+    // Drops only the APP carve-out; t2 stays live with its other exact name.
+    let carve_out_removed = format!(
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["keep.example.test"],"authorized_identities":["{carve_identity}"]}}]}}"#
     );
 
     harness.push_authorization("rev-wild", &wildcard_only);
@@ -2292,14 +2296,29 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
         *b"carv"
     );
 
-    // Removing the carve-out hands APP back to the wildcard and resets its stream.
+    // Removing the carve-out hands APP back to the wildcard while both Tunnels stay live:
+    // only APP's stream resets; the stream for t2's remaining name survives.
     carve_gate.send(false).unwrap();
     let app_on_carve =
         open_held_visitor(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME, b"ca").await;
-    harness.push_authorization("rev-unwild", &wildcard_only);
+    let mut keep_on_carve = open_held_visitor(
+        harness.visitor_addr,
+        &wildcard_cert,
+        "keep.example.test",
+        b"ca",
+    )
+    .await;
+    harness.push_authorization("rev-unwild", &carve_out_removed);
     wait_for_applied(&mut harness.event_rx, "rev-unwild").await;
     wait_for_state_revision(&harness.control.metrics, "rev-unwild").await;
     assert_visitor_reset(app_on_carve, APP_HOSTNAME).await;
+    carve_gate.send(true).unwrap();
+    let mut rest = [0_u8; 2];
+    keep_on_carve.read_exact(&mut rest).await.unwrap();
+    assert_eq!(
+        &rest, b"rv",
+        "stream for the retained exact name must finish"
+    );
     assert_eq!(
         visitor_ping(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME)
             .await
@@ -2310,7 +2329,6 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
         .await
         .expect("a wildcard never covers its parent");
 
-    carve_gate.send(true).unwrap();
     wild_backend.1.abort();
     carve_backend.1.abort();
     harness.shutdown().await;

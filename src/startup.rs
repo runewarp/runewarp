@@ -23,9 +23,9 @@ use crate::tls_material::{
 };
 use crate::{
     Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConnectError, EndpointIdentity,
-    EndpointIdentityAdmission, EndpointTlsMode, PublicHostnamePattern, QuicConfigError, Relay,
-    RelayAddress, RelayAuthorization, RelayBindConfig, RelayCertificateConfig, RelayConfig,
-    ServiceConfig,
+    EndpointIdentityAdmission, EndpointTlsMode, PublicHostname, PublicHostnamePattern,
+    QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
+    RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::TerminationTlsConfigs,
     endpoint::validate_services,
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
@@ -1057,7 +1057,7 @@ fn should_emit_endpoint_trust_store_warning(errors: usize, emitted: &AtomicBool)
 
 /// Returns the set of explicit public hostnames for all terminating services.
 /// Used to determine which hostnames should be managed by ACME.
-pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<String> {
+pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<PublicHostname> {
     let mut seen = std::collections::HashSet::new();
     let mut hostnames = Vec::new();
     for service in services {
@@ -1067,10 +1067,12 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Stri
         let Some(hs) = &service.public_hostnames else {
             continue;
         };
-        // Validation rejects wildcards here; ACME TLS-ALPN-01 issues exact names only.
-        for hostname in hs.iter().filter(|hostname| !hostname.is_wildcard()) {
-            if seen.insert(hostname.clone()) {
-                hostnames.push(hostname.to_string());
+        // TLS-ALPN-01 issues exact names only; validation rejects wildcards beside [acme].
+        for pattern in hs {
+            if let PublicHostnamePattern::Exact(hostname) = pattern
+                && seen.insert(hostname.clone())
+            {
+                hostnames.push(hostname.clone());
             }
         }
     }
@@ -1119,14 +1121,9 @@ fn load_manual_termination_tls_configs(
                     .to_owned(),
             );
         };
-        let required_hostnames: Vec<String> = hostnames.iter().map(ToString::to_string).collect();
-        let required_hostnames: Vec<&str> = required_hostnames.iter().map(String::as_str).collect();
-        let (cert_chain, private_key) = validate_leaf_tls_material(
-            &certificate.cert_file,
-            &certificate.key_file,
-            &required_hostnames,
-        )
-        .map_err(|error| error.to_string())?;
+        let (cert_chain, private_key) =
+            validate_leaf_tls_material(&certificate.cert_file, &certificate.key_file, hostnames)
+                .map_err(|error| error.to_string())?;
         crate::private_permissions::warn_if_loose(
             "endpoint",
             crate::private_permissions::PrivatePath::TlsPrivateKey,
@@ -1177,17 +1174,17 @@ async fn build_acme_termination_configs(
     let mut challenge_configs = HashMap::new();
     let mut acme_runtimes = Vec::new();
     for hostname in hostnames {
-        let hostname_set = vec![hostname.clone()];
+        let hostname_set = vec![hostname.to_string()];
         let acme_state = build_endpoint_acme_state(&hostname_set, email, state_directory);
         let tls_config: Arc<rustls::ServerConfig> = acme_state.default_rustls_config();
         let challenge_tls_config: Arc<rustls::ServerConfig> = acme_state.challenge_rustls_config();
-        let acme_lifecycle = AcmeLifecycle::endpoint(&hostname, state_directory).await;
-        let pattern = PublicHostnamePattern::try_from(hostname.as_str())
-            .map_err(|error| format!("invalid ACME hostname `{hostname}`: {error}"))?;
-        configs.insert(pattern, tls_config).map_err(|hostname| {
-            format!("service[].hostnames must be unique after normalization: {hostname}")
-        })?;
-        challenge_configs.insert(hostname.clone(), challenge_tls_config);
+        let acme_lifecycle = AcmeLifecycle::endpoint(hostname.as_str(), state_directory).await;
+        challenge_configs.insert(hostname.to_string(), challenge_tls_config);
+        configs
+            .insert(hostname.into(), tls_config)
+            .map_err(|hostname| {
+                format!("service[].hostnames must be unique after normalization: {hostname}")
+            })?;
         acme_runtimes.push(ManagedAcmeRuntime {
             state: acme_state,
             lifecycle: acme_lifecycle,
@@ -1432,7 +1429,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert_eq!(hostnames, vec!["app.example.test"]);
     }
@@ -1447,7 +1447,10 @@ mod tests {
             certificate: None,
         }];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert!(
             hostnames.is_empty(),
@@ -1477,7 +1480,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         let mut sorted = hostnames.clone();
         sorted.sort();
@@ -1504,7 +1510,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert!(hostnames.is_empty());
     }

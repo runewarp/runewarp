@@ -1138,16 +1138,11 @@ fn validate_prepared_endpoint_service(
                 let key_file = validate_existing_file("service[].key-file", key_file, messages);
                 match (cert_file, key_file) {
                     (Some(cert_file), Some(key_file)) => {
-                        let required_hostnames: Vec<String> = public_hostnames
-                            .valid_hostnames
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect();
-                        let required_hostnames: Vec<&str> =
-                            required_hostnames.iter().map(String::as_str).collect();
-                        if let Err(error) =
-                            validate_leaf_tls_material(&cert_file, &key_file, &required_hostnames)
-                        {
+                        if let Err(error) = validate_leaf_tls_material(
+                            &cert_file,
+                            &key_file,
+                            &public_hostnames.valid_hostnames,
+                        ) {
                             messages.push(format!("Service TLS material is invalid: {error}"));
                             cert_valid = false;
                         } else {

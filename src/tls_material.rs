@@ -186,7 +186,7 @@ pub(crate) fn validate_ca_bundle(path: &Path) -> Result<RootCertStore, TlsMateri
 pub(crate) fn validate_leaf_tls_material(
     cert_file: &Path,
     key_file: &Path,
-    required_hostnames: &[&str],
+    required_hostnames: &[impl fmt::Display],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsMaterialError> {
     let cert_chain = load_certificate_chain(cert_file)?;
     let private_key = load_private_key(key_file)?;
@@ -231,8 +231,8 @@ pub(crate) fn validate_leaf_tls_material(
         })
         .unwrap_or_default();
 
-    for &hostname in required_hostnames {
-        let normalized = normalize_public_hostname(hostname);
+    for hostname in required_hostnames {
+        let normalized = normalize_public_hostname(&hostname.to_string());
         if !dns_sans
             .iter()
             .any(|san| dns_san_matches_hostname(san, &normalized))

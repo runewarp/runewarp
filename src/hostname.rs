@@ -575,10 +575,15 @@ mod pattern_tests {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
         #[test]
-        fn validated_patterns_round_trip_through_display(value in ".*") {
-            if let Ok(parsed) = PublicHostnamePattern::try_from(value.as_str()) {
-                prop_assert_eq!(PublicHostnamePattern::try_from(parsed.to_string().as_str()), Ok(parsed));
-            }
+        fn hostname_shaped_patterns_parse_and_round_trip_through_display(
+            value in "(\\*\\.)?[A-Za-z0-9]{1,10}(\\.[A-Za-z0-9]{1,10}){1,3}\\.?"
+        ) {
+            let parsed = PublicHostnamePattern::try_from(value.as_str());
+            prop_assert!(parsed.is_ok(), "{value}: {parsed:?}");
+            let parsed = parsed.unwrap();
+            prop_assert_eq!(parsed.is_wildcard(), value.starts_with("*."));
+            prop_assert_eq!(parsed.to_string(), value.trim_end_matches('.').to_ascii_lowercase());
+            prop_assert_eq!(PublicHostnamePattern::try_from(parsed.to_string().as_str()), Ok(parsed));
         }
 
         #[test]

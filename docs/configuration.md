@@ -363,8 +363,8 @@ When one or more `[[service]]` blocks set `tls-mode = "terminate"`, the Endpoint
 - Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected. `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
 - `[acme]` is rejected when a `tls-mode = "terminate"` Service lists a wildcard, because TLS-ALPN-01 cannot issue wildcard certificates.
 - The host portion of `relays[]`, `--relay`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
-- Duplicate normalized `relays[]` entries, overlapping `tunnel[].hostnames`, and overlapping `service[].hostnames` are rejected.
-- Relay `hostname` must not appear in `tunnel[].hostnames`.
+- Duplicate normalized `relays[]` entries, identical `tunnel[].hostnames` entries, and identical `service[].hostnames` entries are rejected; an exact entry under a wildcard is not a duplicate.
+- Relay `hostname` must not appear in `tunnel[].hostnames` as an exact entry; a wildcard may cover it.
 
 ## Wildcard Public hostnames
 

@@ -198,7 +198,7 @@ Deliberate differences:
 - **Key spelling:** TOML keys are kebab-case and JSON fields snake_case, following each format's convention.
 - **Unknown fields:** Static config rejects them; Managed `input` ignores them, so Control can add fields an older Core can safely ignore.
 - **Empty lists:** `tunnels` and `relays` may be `[]`, an empty assignment from Control. Static mode has nothing to serve without them.
-- **Cross-checks against local config:** Static rejects an explicit `tunnel[].http-redirect` unless `http-redirect-listeners` is set. Managed accepts `http_redirect` on any Relay, where it has no effect without the listener, because Control cannot see a Relay's local listeners and publishes one snapshot to every Relay.
+- **Cross-checks against local config:** Static rejects an explicit `tunnel[].http-redirect` unless `http-redirect-listeners` is set. Managed accepts `http_redirect` on any Relay, where it has no effect without the listener, because Control cannot see a Relay's local listeners.
 - **Cardinality limits:** both modes cap Relay addresses at 256. Only Managed `input` caps Tunnels, Public hostnames and Endpoint identities, per [Input and reporting limits](#input-and-reporting-limits), to protect the Relay from Control; Static config is trusted local input.
 - **Managed-only fields:** `tunnels[].id`, `replacement_generation` and `drain` carry continuity, replacement and drain, which Static mode lacks.
 - **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes, because they name local backends, sockets and key material that Control should neither see nor control.

@@ -11,6 +11,10 @@ use crate::{EndpointIdentity, runtime_log};
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const SATURATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Concurrent `acme-tls/1` challenge handshakes for the Relay hostname.
+pub(crate) const MAX_ACTIVE_ACME_CHALLENGES: usize = 16;
+/// Deadline for one challenge's TLS accept and TLS shutdown together.
+pub(crate) const ACME_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RelayAdmissionLimits {
@@ -24,6 +28,8 @@ pub(crate) struct RelayAdmissionLimits {
     pub(crate) max_tunnel_connections: usize,
     pub(crate) max_tunnel_connections_per_tunnel: usize,
     pub(crate) max_tunnel_connections_per_identity: usize,
+    pub(crate) max_active_acme_challenges: usize,
+    pub(crate) acme_challenge_timeout: Duration,
 }
 
 impl Default for RelayAdmissionLimits {
@@ -39,6 +45,8 @@ impl Default for RelayAdmissionLimits {
             max_tunnel_connections: 4_096,
             max_tunnel_connections_per_tunnel: 256,
             max_tunnel_connections_per_identity: 64,
+            max_active_acme_challenges: MAX_ACTIVE_ACME_CHALLENGES,
+            acme_challenge_timeout: ACME_CHALLENGE_TIMEOUT,
         }
     }
 }
@@ -49,6 +57,7 @@ impl RelayAdmissionLimits {
         Self {
             client_hello_timeout: Duration::from_millis(50),
             stream_open_timeout: Duration::from_millis(50),
+            acme_challenge_timeout: Duration::from_millis(100),
             ..Self::default()
         }
     }
@@ -64,10 +73,11 @@ pub(crate) enum AdmissionLimit {
     TunnelConnectionsGlobal,
     TunnelConnectionsPerTunnel,
     TunnelConnectionsPerIdentity,
+    AcmeChallenges,
 }
 
 impl AdmissionLimit {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::VisitorsGlobal,
         Self::VisitorSource,
         Self::Handshakes,
@@ -76,6 +86,7 @@ impl AdmissionLimit {
         Self::TunnelConnectionsGlobal,
         Self::TunnelConnectionsPerTunnel,
         Self::TunnelConnectionsPerIdentity,
+        Self::AcmeChallenges,
     ];
 
     /// Stable `limit` label value for admission metrics.
@@ -89,6 +100,7 @@ impl AdmissionLimit {
             Self::TunnelConnectionsGlobal => "tunnel_connection_global",
             Self::TunnelConnectionsPerTunnel => "tunnel_connection_per_tunnel",
             Self::TunnelConnectionsPerIdentity => "tunnel_connection_per_endpoint_identity",
+            Self::AcmeChallenges => "acme_challenge",
         }
     }
 
@@ -102,6 +114,7 @@ impl AdmissionLimit {
             Self::TunnelConnectionsGlobal => "tunnel-connection-global",
             Self::TunnelConnectionsPerTunnel => "tunnel-connection-per-tunnel",
             Self::TunnelConnectionsPerIdentity => "tunnel-connection-per-endpoint-identity",
+            Self::AcmeChallenges => "acme-challenge",
         }
     }
 }
@@ -127,6 +140,7 @@ pub(crate) struct RelayAdmissionPolicy {
     pending_handshakes: Arc<Semaphore>,
     pending_stream_opens: Arc<Semaphore>,
     active_routed_streams: Arc<Semaphore>,
+    active_acme_challenges: Arc<Semaphore>,
     tunnel_connections: TunnelConnectionAdmission,
     log_gate: AdmissionLogGate,
 }
@@ -139,6 +153,7 @@ impl RelayAdmissionPolicy {
             pending_handshakes: Arc::new(Semaphore::new(limits.max_pending_handshakes)),
             pending_stream_opens: Arc::new(Semaphore::new(limits.max_pending_stream_opens)),
             active_routed_streams: Arc::new(Semaphore::new(limits.max_active_routed_streams)),
+            active_acme_challenges: Arc::new(Semaphore::new(limits.max_active_acme_challenges)),
             tunnel_connections: TunnelConnectionAdmission::new(limits),
             log_gate: AdmissionLogGate::default(),
             limits,
@@ -212,6 +227,20 @@ impl RelayAdmissionPolicy {
                 limit: AdmissionLimit::ActiveRoutedStreams,
                 active_work: self.limits.max_active_routed_streams
                     - self.active_routed_streams.available_permits(),
+            })
+    }
+
+    /// One `acme-tls/1` challenge handshake, held until the challenge ends however it ends.
+    pub(crate) fn try_admit_acme_challenge(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, AdmissionRejection> {
+        self.active_acme_challenges
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AdmissionRejection {
+                limit: AdmissionLimit::AcmeChallenges,
+                active_work: self.limits.max_active_acme_challenges
+                    - self.active_acme_challenges.available_permits(),
             })
     }
 
@@ -313,6 +342,11 @@ impl RelayAdmissionPolicy {
                     AdmissionLimit::TunnelConnectionsGlobal.metric_label(),
                     AdmissionInUse::Count(self.tunnel_connections.active.clone()),
                 ),
+                permits(
+                    AdmissionLimit::AcmeChallenges,
+                    &self.active_acme_challenges,
+                    self.limits.max_active_acme_challenges,
+                ),
             ],
         }
     }
@@ -331,6 +365,7 @@ impl RelayAdmissionPolicy {
             AdmissionLimit::TunnelConnectionsPerIdentity => {
                 Some(self.limits.max_tunnel_connections_per_identity)
             }
+            AdmissionLimit::AcmeChallenges => Some(self.limits.max_active_acme_challenges),
         }
     }
 }
@@ -618,6 +653,7 @@ mod tests {
                 "tunnel_connection_global",
                 "tunnel_connection_per_tunnel",
                 "tunnel_connection_per_endpoint_identity",
+                "acme_challenge",
             ]
         );
         assert_eq!(
@@ -628,6 +664,7 @@ mod tests {
                 "pending_stream_open",
                 "active_routed_stream",
                 "tunnel_connection_global",
+                "acme_challenge",
             ]
         );
         let in_use = |limit: &str| {
@@ -662,6 +699,29 @@ mod tests {
         assert_eq!(limits.max_tunnel_connections, 4_096);
         assert_eq!(limits.max_tunnel_connections_per_tunnel, 256);
         assert_eq!(limits.max_tunnel_connections_per_identity, 64);
+        assert_eq!(limits.max_active_acme_challenges, 16);
+        assert_eq!(limits.acme_challenge_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn acme_challenge_admission_releases_capacity_after_completion() {
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            max_active_acme_challenges: 1,
+            ..RelayAdmissionLimits::for_test()
+        });
+
+        let permit = policy
+            .try_admit_acme_challenge()
+            .expect("first challenge should fit");
+        assert!(matches!(
+            policy.try_admit_acme_challenge(),
+            Err(super::AdmissionRejection {
+                limit: AdmissionLimit::AcmeChallenges,
+                active_work: 1,
+            })
+        ));
+        drop(permit);
+        assert!(policy.try_admit_acme_challenge().is_ok());
     }
 
     #[test]

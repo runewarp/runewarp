@@ -343,6 +343,18 @@ pub(crate) struct VisitorAdmissionPermit {
 }
 
 impl VisitorAdmissionPermit {
+    /// A permit from a separate pool, such as HTTP redirect intake, with its own per-source map.
+    pub(crate) fn try_acquire(
+        global: &Arc<Semaphore>,
+        by_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ) -> Option<Self> {
+        Some(Self {
+            _global_permit: global.clone().try_acquire_owned().ok()?,
+            source: None,
+            pending_visitors_by_source: by_source,
+        })
+    }
+
     pub(crate) fn use_canonical_source(
         &mut self,
         source: IpAddr,

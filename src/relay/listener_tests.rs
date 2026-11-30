@@ -54,6 +54,7 @@ async fn fixture(
         vec![],
         None,
         crate::RelayRuntimeGeneration::generate(),
+        None,
     )
     .await?;
     Ok((relay, endpoint_config))

@@ -66,7 +66,7 @@ The implemented Core Managed-session contract is normative in [`managed.md`](man
 ## Deliberate non-goals
 
 - customer TLS termination on the public Relay edge
-- plaintext HTTP ingress on the public edge
+- plaintext HTTP ingress on the public edge, beyond the opt-in local redirect to HTTPS
 - HTTP-layer routing, including paths, headers, or request transformation
 - generic private-network, mesh, or VPN behavior
 

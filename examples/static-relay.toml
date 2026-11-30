@@ -11,6 +11,8 @@ hostname = "relay.example.com"
 # tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
 # readiness-listeners = ["127.0.0.1:9000"]
 # metrics-listeners = ["127.0.0.1:9100"]
+# http-redirect-listeners = ["0.0.0.0:80", "[::]:80"]
+# http-redirect-https-port = 443
 # graceful-shutdown-duration = "60s"
 
 [acme]

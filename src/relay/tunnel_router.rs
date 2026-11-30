@@ -334,6 +334,20 @@ impl TunnelRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(readiness);
     }
 
+    /// Whether a Managed Authorization replacement has ever committed.
+    pub(crate) fn first_apply_completed(&self) -> bool {
+        self.first_apply_completed.load(Ordering::SeqCst)
+    }
+
+    /// Whether the current snapshot routes `public_hostname` to some Tunnel, regardless of
+    /// connected Tunnel connections.
+    pub(crate) fn authorizes_public_hostname(&self, public_hostname: &PublicHostname) -> bool {
+        self.authorization
+            .current()
+            .tunnel_index_for_public_hostname(public_hostname)
+            .is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn authorization(&self) -> Arc<AuthorizationState> {
         self.authorization.clone()

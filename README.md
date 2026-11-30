@@ -82,7 +82,7 @@ flowchart TD
     E -->|"select Service and proxy"| B
 ```
 
-Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. Relay listener keys (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`) take an array of 1 to 8 distinct socket addresses sharing the same runtime and admission limits; see the [configuration reference](docs/configuration.md).
+Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. An opt-in `http-redirect-listeners` key lets the Relay answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS, without forwarding anything through a Tunnel. Relay listener keys (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`) take an array of 1 to 8 distinct socket addresses sharing the same runtime and admission limits; see the [configuration reference](docs/configuration.md).
 
 ## Comparison
 

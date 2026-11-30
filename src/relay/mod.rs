@@ -4,6 +4,9 @@ mod listener_tests;
 mod admission;
 mod authorization;
 mod drain;
+mod http_redirect;
+#[cfg(test)]
+mod http_redirect_tests;
 mod managed_adapter;
 mod readiness;
 mod tunnel_pool;
@@ -11,6 +14,7 @@ mod tunnel_router;
 mod visitor_stream;
 
 pub use self::authorization::{AuthorizationSnapshot, RelayAuthorization};
+pub(crate) use self::http_redirect::HttpRedirectSettings;
 pub use self::managed_adapter::RelayAuthorizationAdapter;
 pub use crate::relay_admission::RelayAdmission;
 
@@ -38,6 +42,7 @@ use crate::{
 };
 
 use self::admission::{AcceptBackoff, AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
+use self::http_redirect::{HttpRedirectLimits, HttpRedirectListeners};
 use self::readiness::ReadinessGate;
 use self::tunnel_router::{TunnelRegistrationOutcome, TunnelRouter};
 use self::visitor_stream::VisitorIntake;
@@ -110,6 +115,7 @@ pub struct Relay {
     metrics: RelayMetrics,
     metrics_listeners: Vec<MetricsListener>,
     readiness_metric: AbortOnDrop,
+    http_redirect: Option<HttpRedirectListeners>,
 }
 
 /// Owns a background task that must not outlive its Relay, even when `run` never starts or
@@ -281,6 +287,7 @@ impl Relay {
             visitor_proxy_trusted_networks,
             None,
             RelayRuntimeGeneration::generate(),
+            None,
         )
         .await
     }
@@ -291,17 +298,32 @@ impl Relay {
         visitor_proxy_trusted_networks: Vec<crate::TrustedNetwork>,
         certificate: Option<crate::relay_certificate::RelayCertificateController>,
         generation: RelayRuntimeGeneration,
+        http_redirect: Option<HttpRedirectSettings>,
     ) -> io::Result<Self> {
         let mut limits = RelayAdmissionLimits::default();
-        let effective = crate::fd_capacity::relay([
-            limits.max_pending_visitors,
-            limits.max_pending_stream_opens,
-            limits.max_active_routed_streams,
-        ]);
+        let redirect_listeners = http_redirect
+            .as_ref()
+            .map_or(0, |settings| settings.bind_addrs.len());
+        let redirect_connections = if http_redirect.is_some() {
+            http_redirect::DEFAULT_MAX_CONNECTIONS
+        } else {
+            0
+        };
+        let effective = crate::fd_capacity::relay(
+            [
+                limits.max_pending_visitors,
+                limits.max_pending_stream_opens,
+                limits.max_active_routed_streams,
+                redirect_connections,
+            ],
+            redirect_listeners,
+        );
+        let redirect_connections;
         [
             limits.max_pending_visitors,
             limits.max_pending_stream_opens,
             limits.max_active_routed_streams,
+            redirect_connections,
         ] = effective;
         Self::bind_with_admission_limits_and_proxy(
             config,
@@ -310,6 +332,12 @@ impl Relay {
             visitor_proxy_trusted_networks,
             certificate,
             generation,
+            http_redirect.map(|settings| {
+                (
+                    settings,
+                    HttpRedirectLimits::with_max_connections(redirect_connections),
+                )
+            }),
         )
         .await
     }
@@ -321,6 +349,7 @@ impl Relay {
         visitor_proxy_trusted_networks: Vec<crate::TrustedNetwork>,
         certificate: Option<crate::relay_certificate::RelayCertificateController>,
         generation: RelayRuntimeGeneration,
+        http_redirect: Option<(HttpRedirectSettings, HttpRedirectLimits)>,
     ) -> io::Result<Self> {
         if config.admission == RelayAdmission::Static
             && config.authorization.current_tunnel_count() == 0
@@ -341,6 +370,10 @@ impl Relay {
             admission_policy.tunnel_connections(),
             metrics.clone(),
         )?;
+        let redirect_proxy = (
+            visitor_proxy_protocol,
+            visitor_proxy_trusted_networks.clone(),
+        );
         let visitor_intake = VisitorIntake::new_with_proxy(
             config.relay_hostname.clone(),
             tunnel_router.clone(),
@@ -405,6 +438,22 @@ impl Relay {
                 })?;
             tunnel_sockets.push(socket);
         }
+        let http_redirect = match http_redirect {
+            Some((settings, limits)) => Some(
+                HttpRedirectListeners::bind(
+                    settings,
+                    limits,
+                    config.relay_hostname.clone(),
+                    config.admission == RelayAdmission::Managed,
+                    tunnel_router.clone(),
+                    metrics.clone(),
+                    redirect_proxy.0,
+                    redirect_proxy.1,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         // Static Relays never publish a replacement hint; only the Managed adapter does.
         // Mint and announce once before readiness can emit from its background task.
         let tunnel_events = RelayTunnelEvents::new(generation);
@@ -496,6 +545,7 @@ impl Relay {
             metrics,
             metrics_listeners,
             readiness_metric,
+            http_redirect,
         })
     }
 
@@ -535,6 +585,14 @@ impl Relay {
             .iter()
             .map(ReadinessProbe::bind_address)
             .collect()
+    }
+
+    /// Bound HTTP redirect addresses in configuration order; empty when redirects are off.
+    pub fn http_redirect_addrs(&self) -> Vec<SocketAddr> {
+        self.http_redirect
+            .as_ref()
+            .map(HttpRedirectListeners::local_addrs)
+            .unwrap_or_default()
     }
 
     /// First bound scrape address, or `None` when metrics are off or every bind failed.
@@ -646,7 +704,14 @@ impl Relay {
             metrics,
             metrics_listeners,
             readiness_metric,
+            http_redirect,
         } = self;
+        // Redirects never gate drain: the task stops accepting as soon as shutdown or drain
+        // starts, and anything still running is aborted when the Relay stops.
+        let http_redirect = AbortOnDrop(http_redirect.map(|listeners| {
+            let shutdown = shutdown.clone();
+            tokio::spawn(listeners.serve(shutdown))
+        }));
         let mut public_cursor = 0;
         let mut tunnel_cursor = 0;
         let mut accept_backoff = AcceptBackoff::default();
@@ -776,6 +841,7 @@ impl Relay {
         visitor_intakes.abort_all();
         while visitor_intakes.join_next().await.is_some() {}
         tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
+        http_redirect.stop().await;
         // Scrapes stay available through the whole drain.
         drop(metrics_listeners);
         terminal_error.map_or(Ok(()), Err)

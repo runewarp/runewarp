@@ -92,6 +92,10 @@ pub struct RelayConfig {
     pub readiness_bind_addresses: Vec<SocketAddr>,
     /// Optional Prometheus scrape listeners; empty keeps metrics off.
     pub metrics_bind_addresses: Vec<SocketAddr>,
+    /// Optional plaintext HTTP listeners that only redirect to HTTPS; empty keeps them off.
+    pub http_redirect_bind_addresses: Vec<SocketAddr>,
+    /// External HTTPS port written into redirect `Location` values; `443` is omitted.
+    pub http_redirect_https_port: u16,
     pub graceful_shutdown_duration: std::time::Duration,
     pub visitor_proxy_protocol: Option<ProxyProtocolVersion>,
     pub visitor_proxy_trusted_networks: Vec<TrustedNetwork>,
@@ -448,6 +452,8 @@ fn validate_prepared_relay_config(
         tunnel_listeners,
         readiness_listeners,
         metrics_listeners,
+        http_redirect_listeners,
+        http_redirect_https_port,
         graceful_shutdown_duration,
         visitor_proxy_protocol,
         visitor_proxy_trusted_networks,
@@ -526,6 +532,30 @@ fn validate_prepared_relay_config(
             validate_socket_addresses_field("metrics-listeners", listeners, &mut messages)
         }
         None => Vec::new(),
+    };
+    let http_redirect_enabled = http_redirect_listeners.is_some();
+    let http_redirect_bind_addresses = match http_redirect_listeners {
+        Some(listeners) => {
+            validate_socket_addresses_field("http-redirect-listeners", listeners, &mut messages)
+        }
+        None => Vec::new(),
+    };
+    let http_redirect_https_port = match http_redirect_https_port {
+        None => 443,
+        Some(port) => {
+            if !http_redirect_enabled {
+                messages
+                    .push("http-redirect-https-port requires http-redirect-listeners".to_owned());
+            }
+            match u16::try_from(port) {
+                Ok(port) if port != 0 => port,
+                _ => {
+                    messages
+                        .push("http-redirect-https-port must be between 1 and 65535".to_owned());
+                    443
+                }
+            }
+        }
     };
     let graceful_shutdown_duration = validate_duration_field(
         "graceful-shutdown-duration",
@@ -641,6 +671,8 @@ fn validate_prepared_relay_config(
             tunnel_connection_bind_addresses,
             readiness_bind_addresses,
             metrics_bind_addresses,
+            http_redirect_bind_addresses,
+            http_redirect_https_port,
             graceful_shutdown_duration: graceful_shutdown_duration
                 .expect("validated graceful-shutdown-duration"),
             visitor_proxy_protocol,
@@ -1544,6 +1576,8 @@ pub(crate) fn collect_relay_unknown_field_messages(document: &toml::Value) -> Ve
             "tunnel-listeners",
             "readiness-listeners",
             "metrics-listeners",
+            "http-redirect-listeners",
+            "http-redirect-https-port",
             "graceful-shutdown-duration",
             "visitor-proxy-protocol",
             "visitor-proxy-trusted-networks",
@@ -1661,6 +1695,9 @@ pub(crate) struct RawRelayConfig {
     pub(crate) tunnel_listeners: Option<Vec<String>>,
     pub(crate) readiness_listeners: Option<Vec<String>>,
     pub(crate) metrics_listeners: Option<Vec<String>>,
+    pub(crate) http_redirect_listeners: Option<Vec<String>>,
+    /// Wide enough to report `0`, negative and oversized values as validation messages.
+    pub(crate) http_redirect_https_port: Option<i64>,
     pub(crate) graceful_shutdown_duration: Option<String>,
     pub(crate) visitor_proxy_protocol: Option<String>,
     pub(crate) visitor_proxy_trusted_networks: Option<Vec<String>>,

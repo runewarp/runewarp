@@ -80,6 +80,17 @@ label_enum!(VisitorRejectReason, "reason", {
     Shutdown => "shutdown",
 });
 
+label_enum!(HttpRedirectOutcome, "outcome", {
+    Redirected => "redirected",
+    UnauthorizedHostname => "unauthorized_hostname",
+    BadRequest => "bad_request",
+    NotReady => "not_ready",
+    AdmissionLimited => "admission_limited",
+    Timeout => "timeout",
+    ParseFailed => "parse_failed",
+    IoError => "io_error",
+});
+
 label_enum!(VisitorCloseOutcome, "outcome", {
     Ok => "ok",
     Error => "error",
@@ -165,6 +176,8 @@ struct Inner {
     visitor_bytes: LabelledCounter<VisitorDirection>,
     managed_session_connected: Gauge,
     managed_session_events: LabelledCounter<ManagedEventLabel>,
+    http_redirects: LabelledCounter<HttpRedirectOutcome>,
+    http_redirects_active: Gauge,
     certificate_expiry: AtomicI64,
     acme_events: LabelledCounter<AcmeMetricEvent>,
 }
@@ -203,6 +216,8 @@ impl RelayMetrics {
             visitor_bytes: LabelledCounter::default(),
             managed_session_connected: Gauge::default(),
             managed_session_events: LabelledCounter::default(),
+            http_redirects: LabelledCounter::default(),
+            http_redirects_active: Gauge::default(),
             certificate_expiry: AtomicI64::new(UNKNOWN_EXPIRY),
             acme_events: LabelledCounter::default(),
         }))
@@ -290,6 +305,17 @@ impl RelayMetrics {
         }
     }
 
+    /// Count one admitted HTTP redirect connection as active until the guard drops.
+    pub(crate) fn http_redirect_started(&self) -> HttpRedirectActive {
+        self.0.http_redirects_active.inc();
+        HttpRedirectActive(self.clone())
+    }
+
+    /// One HTTP redirect connection ended, or was refused before admission.
+    pub(crate) fn http_redirect_finished(&self, outcome: HttpRedirectOutcome) {
+        self.0.http_redirects.inc(outcome);
+    }
+
     pub(crate) fn set_certificate_expiry(&self, expires_at: SystemTime) {
         let seconds = match expires_at.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
@@ -305,6 +331,15 @@ impl RelayMetrics {
     #[cfg(test)]
     pub(crate) fn render(&self) -> String {
         super::render(self.collector())
+    }
+}
+
+/// Holds `runewarp_relay_http_redirects_active` for one connection.
+pub(crate) struct HttpRedirectActive(RelayMetrics);
+
+impl Drop for HttpRedirectActive {
+    fn drop(&mut self) {
+        self.0.0.http_redirects_active.dec();
     }
 }
 
@@ -479,6 +514,18 @@ impl Collector for Inner {
             "runewarp_relay_visitor_bytes",
             "Visitor stream bytes accepted by the destination writer, by direction.",
         )?;
+        self.http_redirects.encode(
+            e,
+            "runewarp_relay_http_redirects",
+            "Plaintext HTTP redirect connections, by outcome.",
+        )?;
+        encode_gauge(
+            e,
+            "runewarp_relay_http_redirects_active",
+            "Admitted plaintext HTTP redirect connections that have not ended.",
+            None,
+            self.http_redirects_active.get(),
+        )?;
         let in_use: Vec<_> = self
             .admission
             .in_use
@@ -574,6 +621,8 @@ mod tests {
                 "runewarp_relay_visitor_duration_seconds",
                 "runewarp_relay_visitor_stream_open_duration_seconds",
                 "runewarp_relay_visitor_bytes",
+                "runewarp_relay_http_redirects",
+                "runewarp_relay_http_redirects_active",
                 "runewarp_relay_admission_in_use",
                 "runewarp_relay_admission_limit",
                 "runewarp_relay_managed_session_connected",
@@ -592,6 +641,23 @@ mod tests {
                 "reason"
             ),
             ["unauthorized", "handshake_failed", "pool_full", "shutdown"]
+        );
+        assert_eq!(
+            label_values(&text, "runewarp_relay_http_redirects_total", "outcome"),
+            all::<HttpRedirectOutcome>()
+        );
+        assert_eq!(
+            all::<HttpRedirectOutcome>(),
+            [
+                "redirected",
+                "unauthorized_hostname",
+                "bad_request",
+                "not_ready",
+                "admission_limited",
+                "timeout",
+                "parse_failed",
+                "io_error"
+            ]
         );
         assert_eq!(
             label_values(

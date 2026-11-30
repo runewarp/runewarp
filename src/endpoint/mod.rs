@@ -52,7 +52,7 @@ pub use crate::config::endpoint::{
     SelectedEndpointConfig, resolve_endpoint_config_from_cli, resolve_selected_endpoint_config,
     select_endpoint_config,
 };
-pub(crate) use service::{ServiceSelector, validate_services};
+pub(crate) use service::{ServiceSelector, WILDCARD_ACME_MESSAGE, validate_services};
 
 #[derive(Clone)]
 pub struct EndpointConnectConfig {

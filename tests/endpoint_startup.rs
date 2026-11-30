@@ -57,7 +57,7 @@ async fn prepared_endpoint_connects_from_validated_settings() {
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -126,7 +126,7 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
         &relay_hostname("localhost"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -210,7 +210,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -320,7 +320,7 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -376,14 +376,14 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("App.Example.Test.")]),
+                public_hostnames: Some(vec![public_hostname("App.Example.Test.").into()]),
                 backend_address: "localhost:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -434,7 +434,7 @@ async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating
         relay_trust: runewarp::RelayTrust::System,
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -474,7 +474,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -529,7 +529,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
         relay_trust: runewarp::RelayTrust::CaFile(relay_ca_path),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -571,8 +571,8 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         &[RelayTunnelConfig {
             id: None,
             public_hostnames: vec![
-                public_hostname("app.example.test"),
-                public_hostname("api.example.test"),
+                public_hostname("app.example.test").into(),
+                public_hostname("api.example.test").into(),
             ],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
@@ -622,14 +622,14 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: Some(cert_files),
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("api.example.test")]),
+                public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:9443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -672,7 +672,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -728,7 +728,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -775,7 +775,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -826,7 +826,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -903,7 +903,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         &relay_hostname("tunnel.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
         }],
     )
@@ -998,8 +998,8 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         &[RelayTunnelConfig {
             id: None,
             public_hostnames: vec![
-                public_hostname("app.example.test"),
-                public_hostname("api.example.test"),
+                public_hostname("app.example.test").into(),
+                public_hostname("api.example.test").into(),
             ],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
@@ -1057,14 +1057,14 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("api.example.test")]),
+                public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -1126,7 +1126,7 @@ async fn endpoint_connects_to_self_signed_relay_and_rejects_ca_or_wrong_name_cer
         &relay_hostname("relay.example.test"),
         &[RelayTunnelConfig {
             id: None,
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }],
     )
@@ -1251,4 +1251,60 @@ backend = "127.0.0.1:443"
     );
     bad_relay_task.abort();
     let _ = bad_relay_task.await;
+}
+
+#[tokio::test]
+async fn prepared_endpoint_rejects_endpoint_acme_with_a_terminating_wildcard_service() {
+    let tempdir = tempdir().unwrap();
+    let endpoint_identity = generate_endpoint_identity().unwrap();
+    fs::write(
+        tempdir.path().join("endpoint.key"),
+        endpoint_identity.private_key_pem,
+    )
+    .unwrap();
+    let acme_state_dir = tempdir.path().join("acme-state");
+    let settings = EndpointConfig {
+        max_visitor_streams: 16_384,
+        graceful_shutdown_duration: std::time::Duration::from_secs(60),
+        metrics_bind_addresses: Vec::new(),
+        relay_addresses: vec![relay_address("tunnel.example.test")],
+        relay_hostname: relay_hostname("tunnel.example.test"),
+        relay_port: 443,
+        log_level: LogLevel::Off,
+        log_format: runewarp::LogFormat::Text,
+        trace_export: None,
+        relay_trust: runewarp::RelayTrust::System,
+        identity_key: tempdir.path().join("endpoint.key"),
+        services: vec![ServiceConfig {
+            public_hostnames: Some(vec![
+                runewarp::PublicHostnamePattern::try_from("*.preview.example.test").unwrap(),
+            ]),
+            backend_address: "localhost:80".to_owned(),
+            tls_mode: EndpointTlsMode::Terminate,
+            proxy_protocol: None,
+            certificate: None,
+        }],
+        acme: Some(EndpointAcmeConfig {
+            email: "test@example.test".to_owned(),
+            state_directory: acme_state_dir.clone(),
+            state_directory_was_defaulted: false,
+        }),
+        control: None,
+        admission: runewarp::EndpointAdmission::Static,
+    };
+
+    match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
+        Err(runewarp::EndpointStartupError::InvalidSettings(message)) => assert!(
+            message.contains(
+                "[acme] cannot be combined with a wildcard in service[].hostnames when tls-mode = \"terminate\""
+            ),
+            "{message}"
+        ),
+        Err(error) => panic!("expected InvalidSettings, got {error}"),
+        Ok(_) => panic!("expected startup to reject a terminating wildcard Service with [acme]"),
+    }
+    assert!(
+        !acme_state_dir.exists(),
+        "rejection must happen before any ACME state or certificate work"
+    );
 }

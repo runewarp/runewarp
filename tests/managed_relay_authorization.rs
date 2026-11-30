@@ -2139,3 +2139,179 @@ async fn request_tls_response(
     tls_stream.read_exact(&mut response).await?;
     Ok(response)
 }
+
+/// TLS backend that sends the first half of `tag`, then the rest once `gate` opens, so a
+/// test can hold placed Visitor streams open across an Authorization replacement.
+async fn spawn_gated_tls_backend(
+    certificate: &CertificateDer<'static>,
+    private_key: &[u8],
+    tag: [u8; 4],
+    gate: tokio::sync::watch::Receiver<bool>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(
+        RustlsServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], private_key_from_der(private_key))
+            .unwrap(),
+    ));
+    let task = tokio::spawn(async move {
+        loop {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let mut gate = gate.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(tcp_stream).await else {
+                    return;
+                };
+                let mut request = [0_u8; 4];
+                if tls_stream.read_exact(&mut request).await.is_err() {
+                    return;
+                }
+                let _ = tls_stream.write_all(&tag[..2]).await;
+                let _ = tls_stream.flush().await;
+                let _ = gate.wait_for(|open| *open).await;
+                let _ = tls_stream.write_all(&tag[2..]).await;
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// A placed Visitor stream that has received the first half of its backend's tag.
+async fn open_held_visitor(
+    visitor_addr: SocketAddr,
+    certificate: &CertificateDer<'static>,
+    server_name: &str,
+    expected_half: &[u8; 2],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let attempt = async {
+                let connector = TlsConnector::from(Arc::new(
+                    rustls::ClientConfig::builder()
+                        .with_root_certificates(root_store_with(certificate))
+                        .with_no_client_auth(),
+                ));
+                let tcp_stream = TcpStream::connect(visitor_addr).await?;
+                let name =
+                    ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
+                let mut tls_stream = connector.connect(name, tcp_stream).await?;
+                tls_stream.write_all(b"ping").await?;
+                let mut half = [0_u8; 2];
+                tls_stream.read_exact(&mut half).await?;
+                Ok::<_, io::Error>((tls_stream, half))
+            }
+            .await;
+            match attempt {
+                Ok((stream, half)) if &half == expected_half => return stream,
+                Ok((_, half)) => panic!("{server_name} reached the wrong backend: {half:?}"),
+                Err(_) => sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("held Visitor must open")
+}
+
+async fn assert_visitor_reset(mut stream: tokio_rustls::client::TlsStream<TcpStream>, name: &str) {
+    let mut rest = Vec::new();
+    let _ = timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+        .await
+        .unwrap_or_else(|_| panic!("{name} Visitor stream must be reset"));
+    assert!(
+        rest.is_empty(),
+        "{name} must receive no more bytes: {rest:?}"
+    );
+}
+
+#[tokio::test]
+async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_streams() {
+    let mut harness = ManagedRelayHarness::start().await;
+    let (wildcard_cert, wildcard_key) = make_self_signed_cert("*.example.test");
+    let (wild_gate, wild_gate_rx) = tokio::sync::watch::channel(false);
+    let (carve_gate, carve_gate_rx) = tokio::sync::watch::channel(true);
+    let wild_backend =
+        spawn_gated_tls_backend(&wildcard_cert, &wildcard_key, *b"wild", wild_gate_rx).await;
+    let carve_backend =
+        spawn_gated_tls_backend(&wildcard_cert, &wildcard_key, *b"carv", carve_gate_rx).await;
+
+    let wild_identity = harness.trusted_endpoint.endpoint_identity.to_string();
+    let carve_identity = harness.second_endpoint.endpoint_identity.to_string();
+    let wildcard_only = format!(
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}}]}}"#
+    );
+    let with_carve_out = format!(
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{carve_identity}"]}}]}}"#
+    );
+
+    harness.push_authorization("rev-wild", &wildcard_only);
+    wait_for_applied(&mut harness.event_rx, "rev-wild").await;
+    harness
+        .spawn_endpoint("endpoint-one", wild_backend.0)
+        .await
+        .expect("wildcard Endpoint must connect");
+
+    // Both names route through the wildcard Tunnel; hold one placed stream for each.
+    let app_on_wildcard =
+        open_held_visitor(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME, b"wi").await;
+    let mut api_on_wildcard =
+        open_held_visitor(harness.visitor_addr, &wildcard_cert, API_HOSTNAME, b"wi").await;
+
+    // Adding the carve-out moves only APP; its stream resets, API's survives.
+    harness.push_authorization("rev-carve", &with_carve_out);
+    wait_for_applied(&mut harness.event_rx, "rev-carve").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-carve").await;
+    assert_visitor_reset(app_on_wildcard, APP_HOSTNAME).await;
+    wild_gate.send(true).unwrap();
+    let mut rest = [0_u8; 2];
+    api_on_wildcard.read_exact(&mut rest).await.unwrap();
+    assert_eq!(&rest, b"ld", "unmoved stream must finish");
+
+    // The carve-out Tunnel has no connection yet: APP must not fall through.
+    wait_for_tls_failure(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME)
+        .await
+        .expect("offline exact Tunnel must not fall through to the wildcard");
+    assert_eq!(
+        visitor_ping(harness.visitor_addr, &wildcard_cert, "other.example.test")
+            .await
+            .unwrap(),
+        *b"wild"
+    );
+
+    harness
+        .spawn_endpoint("endpoint-two", carve_backend.0)
+        .await
+        .expect("carve-out Endpoint must connect");
+    assert_eq!(
+        visitor_ping(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME)
+            .await
+            .unwrap(),
+        *b"carv"
+    );
+
+    // Removing the carve-out hands APP back to the wildcard and resets its stream.
+    carve_gate.send(false).unwrap();
+    let app_on_carve =
+        open_held_visitor(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME, b"ca").await;
+    harness.push_authorization("rev-unwild", &wildcard_only);
+    wait_for_applied(&mut harness.event_rx, "rev-unwild").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-unwild").await;
+    assert_visitor_reset(app_on_carve, APP_HOSTNAME).await;
+    assert_eq!(
+        visitor_ping(harness.visitor_addr, &wildcard_cert, APP_HOSTNAME)
+            .await
+            .unwrap(),
+        *b"wild"
+    );
+    wait_for_unrecognized_name(harness.visitor_addr, "example.test")
+        .await
+        .expect("a wildcard never covers its parent");
+
+    carve_gate.send(true).unwrap();
+    wild_backend.1.abort();
+    carve_backend.1.abort();
+    harness.shutdown().await;
+}

@@ -454,7 +454,7 @@ mod tests {
             &relay_hostname("localhost"),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )

@@ -643,14 +643,14 @@ mod tests {
         assert_forwarded_stream(
             vec![
                 ServiceConfig {
-                    public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                    public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                     backend_address: "127.0.0.1:443".to_owned(),
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
                 },
                 ServiceConfig {
-                    public_hostnames: Some(vec![public_hostname("api.example.test")]),
+                    public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                     backend_address: backend_placeholder(),
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
@@ -842,7 +842,7 @@ mod tests {
     async fn rejects_streams_without_a_matching_service() -> io::Result<()> {
         assert_rejected_stream(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -878,7 +878,7 @@ mod tests {
         let logs = JsonLogs::install(captured.provider());
         assert_rejected_stream(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -904,7 +904,7 @@ mod tests {
     async fn rejects_terminate_streams_without_a_tls_config() -> io::Result<()> {
         assert_rejected_stream(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
@@ -929,7 +929,7 @@ mod tests {
 
         assert_rejected_stream(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -961,7 +961,7 @@ mod tests {
 
         assert_rejected_stream(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -988,7 +988,7 @@ mod tests {
             async {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
-                        public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                        public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                         backend_address: backend_placeholder(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
@@ -1014,7 +1014,7 @@ mod tests {
             async {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
-                        public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                        public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                         backend_address: backend_placeholder(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
@@ -1026,7 +1026,7 @@ mod tests {
 
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
-                        public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                        public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                         backend_address: "127.0.0.1:443".to_owned(),
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
@@ -1040,7 +1040,7 @@ mod tests {
                 let backend_address = unused_localhost_address().await?.to_string();
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
-                        public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                        public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                         backend_address,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
@@ -1053,7 +1053,7 @@ mod tests {
 
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
-                        public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                        public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                         backend_address: "127.0.0.1:8080".to_owned(),
                         tls_mode: EndpointTlsMode::Terminate,
                         proxy_protocol: None,
@@ -1674,14 +1674,19 @@ mod tests {
         });
 
         let services = vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname(hostname)]),
+            public_hostnames: Some(vec![public_hostname(hostname).into()]),
             backend_address,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: Some(crate::ProxyProtocolVersion::V2),
             certificate: None,
         }];
-        let mut tls_configs = HashMap::new();
-        tls_configs.insert(hostname.to_owned(), tls_config.clone());
+        let mut tls_configs = crate::hostname::PublicHostnameMap::default();
+        tls_configs
+            .insert(
+                crate::PublicHostnamePattern::try_from(hostname).unwrap(),
+                tls_config.clone(),
+            )
+            .unwrap();
         let metrics = EndpointMetrics::new(false);
         let stream_handler = TunnelConnectionStreamHandler::new(
             services,
@@ -1853,14 +1858,14 @@ mod tests {
         challenge_config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
         let handler = TunnelConnectionStreamHandler::new(
             vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname(hostname)]),
+                public_hostnames: Some(vec![public_hostname(hostname).into()]),
                 backend_address: "127.0.0.1:9".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             }],
             TerminationTlsConfigs::new(
-                HashMap::new(),
+                crate::hostname::PublicHostnameMap::default(),
                 HashMap::from([(hostname.to_owned(), Arc::new(challenge_config))]),
             ),
             EndpointStreamLimits {
@@ -1973,14 +1978,19 @@ mod tests {
         });
 
         let services = vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname(hostname)]),
+            public_hostnames: Some(vec![public_hostname(hostname).into()]),
             backend_address,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
         }];
-        let mut tls_configs = HashMap::new();
-        tls_configs.insert(hostname.to_owned(), default_tls_config);
+        let mut tls_configs = crate::hostname::PublicHostnameMap::default();
+        tls_configs
+            .insert(
+                crate::PublicHostnamePattern::try_from(hostname).unwrap(),
+                default_tls_config,
+            )
+            .unwrap();
         let mut challenge_tls_configs = HashMap::new();
         challenge_tls_configs.insert(hostname.to_owned(), challenge_tls_config);
         let stream_handler = TunnelConnectionStreamHandler::new(
@@ -2173,22 +2183,27 @@ mod tests {
 
         let services = vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname(terminate_hostname)]),
+                public_hostnames: Some(vec![public_hostname(terminate_hostname).into()]),
                 backend_address: term_backend_address,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname(passthrough_hostname)]),
+                public_hostnames: Some(vec![public_hostname(passthrough_hostname).into()]),
                 backend_address: pass_backend_address,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
         ];
-        let mut tls_configs = HashMap::new();
-        tls_configs.insert(terminate_hostname.to_owned(), tls_config);
+        let mut tls_configs = crate::hostname::PublicHostnameMap::default();
+        tls_configs
+            .insert(
+                crate::PublicHostnamePattern::try_from(terminate_hostname).unwrap(),
+                tls_config,
+            )
+            .unwrap();
         let stream_handler = TunnelConnectionStreamHandler::new(
             services,
             TerminationTlsConfigs::new(tls_configs, HashMap::new()),

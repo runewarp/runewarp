@@ -31,7 +31,7 @@ fn tunnel_strings(tunnels: &[RelayTunnelConfig]) -> Vec<(String, Vec<String>, Ve
                 tunnel
                     .public_hostnames
                     .iter()
-                    .map(|hostname| hostname.as_str().to_owned())
+                    .map(ToString::to_string)
                     .collect(),
                 tunnel
                     .authorized_endpoint_identities

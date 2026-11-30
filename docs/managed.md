@@ -155,7 +155,9 @@ Rules (as implemented):
 - `tunnels` is required and may be `[]`
 - each entry requires non-empty `id`, plural `hostnames`, and `authorized_identities` (no singular aliases)
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
-- normalized Public hostnames and Endpoint identities must be unique across the whole set
+- `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
+- normalized Public hostname entries and Endpoint identities must be unique across the whole set; an exact entry under a wildcard is not a duplicate
+- hostname limits count each wildcard entry once
 - cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, and 4,096 Endpoint identities total / 64 per Tunnel
 - unknown per-tunnel JSON fields are ignored
 - `replacement_generation` is optional. It is a **Replacement hint** naming another **Relay runtime generation** behind the same Relay address, in the same canonical UUIDv7 form as the Tunnel event stream (see [`protocol.md`](protocol.md#tunnel-events)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.

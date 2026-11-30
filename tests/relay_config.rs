@@ -20,8 +20,8 @@ fn write_relay_cert(dir: &Path, hostname: &str) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-fn hostname_strings(hostnames: &[runewarp::PublicHostname]) -> Vec<&str> {
-    hostnames.iter().map(|hostname| hostname.as_str()).collect()
+fn hostname_strings(hostnames: &[runewarp::PublicHostnamePattern]) -> Vec<String> {
+    hostnames.iter().map(ToString::to_string).collect()
 }
 
 #[test]
@@ -507,4 +507,122 @@ authorized-identities = []
         message.contains("tunnel[].authorized-identities must not be empty"),
         "{message}"
     );
+}
+
+fn wildcard_relay_config(tunnels: &str) -> Result<String, String> {
+    let directory = tempdir().map_err(|error| error.to_string())?;
+    write_relay_cert(directory.path(), "relay.example.test").map_err(|error| error.to_string())?;
+    let path = directory.path().join("relay.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+hostname = "relay.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+{tunnels}
+"#
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    load_relay_config(&path)
+        .map(|settings| {
+            settings
+                .tunnels
+                .iter()
+                .map(|tunnel| hostname_strings(&tunnel.public_hostnames).join(","))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .map_err(|error| error.to_string())
+}
+
+const IDENTITY_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY_B: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+
+fn two_tunnels(first: &str, second: &str) -> String {
+    format!(
+        r#"
+[[tunnel]]
+hostnames = [{first}]
+authorized-identities = ["{IDENTITY_A}"]
+
+[[tunnel]]
+hostnames = [{second}]
+authorized-identities = ["{IDENTITY_B}"]
+"#
+    )
+}
+
+#[test]
+fn relay_config_accepts_normalized_wildcards_and_exact_carve_outs() {
+    assert_eq!(
+        wildcard_relay_config(&two_tunnels(
+            r#""*.Preview.Example.Test.", "app.preview.example.test""#,
+            r#""carve.preview.example.test""#,
+        )),
+        Ok(
+            "*.preview.example.test,app.preview.example.test | carve.preview.example.test"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
+fn relay_config_allows_a_wildcard_covering_the_relay_hostname_but_not_an_exact_entry() {
+    assert!(
+        wildcard_relay_config(&two_tunnels(r#""*.example.test""#, r#""app.test.example""#)).is_ok()
+    );
+
+    let error = wildcard_relay_config(&two_tunnels(
+        r#""*.example.test""#,
+        r#""relay.example.test""#,
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains("tunnel[].hostnames must not include hostname `relay.example.test`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn relay_config_rejects_duplicate_and_malformed_wildcards() {
+    let duplicate =
+        wildcard_relay_config(&two_tunnels(r#""*.example.test""#, r#""*.EXAMPLE.test""#))
+            .unwrap_err();
+    assert!(
+        duplicate.contains("tunnel[].hostnames must be unique after normalization: *.example.test"),
+        "{duplicate}"
+    );
+
+    for (pattern, message) in [
+        (
+            "a.*.example.test",
+            "wildcards must be a single leftmost `*` label",
+        ),
+        (
+            "a*.example.test",
+            "wildcards must be a single leftmost `*` label",
+        ),
+        (
+            "**.example.test",
+            "wildcards must be a single leftmost `*` label",
+        ),
+        (
+            "*.test",
+            "wildcards must cover a parent of at least two labels",
+        ),
+    ] {
+        let error = wildcard_relay_config(&two_tunnels(
+            &format!("\"{pattern}\""),
+            r#""app.example.test""#,
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "tunnel[].hostnames contains invalid hostname `{pattern}`: {message}"
+            )),
+            "{pattern}: {error}"
+        );
+    }
 }

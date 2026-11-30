@@ -39,7 +39,7 @@ The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints 
 A Service in Terminate mode presents a **Service certificate** to Visitors. The Relay certificate is never used for this. In `config.toml`, choose one path for all Terminate-mode Services:
 
 - Endpoint ACME, with root `[acme]` and `email`. Each terminating Public hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01. Until a hostname has a certificate, its handshake fails closed.
-- Per-Service files, with `cert-file` and `key-file` on every Terminate-mode `[[service]]`. The leaf's SANs must cover that block's `hostnames` and the key must match.
+- Per-Service files, with `cert-file` and `key-file` on every Terminate-mode `[[service]]`. The leaf's SANs must cover that block's `hostnames` and the key must match. A [wildcard](configuration.md#wildcard-public-hostnames) entry such as `*.preview.example.com` needs the identical wildcard SAN, and is the only way to terminate a wildcard Service, because Endpoint ACME is exact-only.
 
 Core issues no Service certificates. For private ones, use a local CA tool such as `mkcert` or `step`; [the upgrade guide](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates) has a recipe. Hand that CA certificate to the Visitors that need to trust it.
 

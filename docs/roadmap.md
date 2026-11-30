@@ -38,7 +38,6 @@ Visitor HTTP/3 QUIC passthrough needs its own UDP listener configuration key. A 
 
 ## Routing and metadata — Exploring
 
-- bounded wildcard Public-hostname authorization with explicit precedence and overlap rules
 - health-aware routing that fails closed when no healthy target exists
 - routing lint and doctor tooling for Hostname mirroring drift and trust-material errors
 

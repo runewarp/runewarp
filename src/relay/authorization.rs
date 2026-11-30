@@ -14,8 +14,12 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, RwLock};
 
+use crate::hostname::PublicHostnameMap;
 use crate::quic::EndpointIdentityAdmission;
-use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig, TunnelId};
+use crate::{
+    EndpointIdentity, PublicHostname, PublicHostnamePattern, RelayHostname, RelayTunnelConfig,
+    TunnelId,
+};
 
 /// Shared Relay authorization handle used by routing and QUIC handshake admission.
 #[derive(Clone, Debug)]
@@ -95,7 +99,9 @@ pub(crate) enum AuthorizationContinuity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationSnapshot {
     endpoint_identity_to_tunnel: HashMap<EndpointIdentity, usize>,
-    public_hostname_to_tunnel: HashMap<PublicHostname, usize>,
+    public_hostname_to_tunnel: PublicHostnameMap<usize>,
+    /// Never routed, even under a covering wildcard; `None` only when no Tunnels exist.
+    relay_hostname: Option<RelayHostname>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
     continuity: AuthorizationContinuity,
     tunnel_count: usize,
@@ -117,6 +123,7 @@ impl AuthorizationSnapshot {
             trusted_endpoint_identities: maps.trusted_endpoint_identities,
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
+            relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Static,
             tunnel_count: tunnels.len(),
         })
@@ -148,6 +155,7 @@ impl AuthorizationSnapshot {
             trusted_endpoint_identities: maps.trusted_endpoint_identities,
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
+            relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Managed(tunnel_ids),
             tunnel_count: tunnels.len(),
         })
@@ -156,7 +164,8 @@ impl AuthorizationSnapshot {
     pub(crate) fn empty_managed() -> Self {
         Self {
             endpoint_identity_to_tunnel: HashMap::new(),
-            public_hostname_to_tunnel: HashMap::new(),
+            public_hostname_to_tunnel: PublicHostnameMap::default(),
+            relay_hostname: None,
             trusted_endpoint_identities: HashSet::new(),
             continuity: AuthorizationContinuity::Managed(Vec::new()),
             tunnel_count: 0,
@@ -178,11 +187,22 @@ impl AuthorizationSnapshot {
         }
     }
 
+    /// The final Tunnel for a concrete hostname: the exact entry, else the wildcard covering
+    /// it. The Relay hostname never routes, whatever wildcard covers it.
     pub fn tunnel_index_for_public_hostname(
         &self,
         public_hostname: &PublicHostname,
     ) -> Option<usize> {
-        self.public_hostname_to_tunnel.get(public_hostname).copied()
+        if self
+            .relay_hostname
+            .as_ref()
+            .is_some_and(|relay_hostname| relay_hostname.as_str() == public_hostname.as_str())
+        {
+            return None;
+        }
+        self.public_hostname_to_tunnel
+            .get(public_hostname.as_str())
+            .copied()
     }
 
     pub fn tunnel_index_for_endpoint_identity(
@@ -198,8 +218,9 @@ impl AuthorizationSnapshot {
         self.trusted_endpoint_identities.contains(endpoint_identity)
     }
 
-    pub fn authorized_public_hostnames(&self) -> impl Iterator<Item = &PublicHostname> {
-        self.public_hostname_to_tunnel.keys()
+    /// Configured grants, exact and wildcard, in no particular order.
+    pub fn authorized_public_hostnames(&self) -> impl Iterator<Item = PublicHostnamePattern> + '_ {
+        self.public_hostname_to_tunnel.patterns()
     }
 
     pub fn trusted_endpoint_identities(&self) -> &HashSet<EndpointIdentity> {
@@ -209,13 +230,14 @@ impl AuthorizationSnapshot {
     #[cfg(test)]
     pub(crate) fn from_parts_for_test(
         endpoint_identity_to_tunnel: HashMap<EndpointIdentity, usize>,
-        public_hostname_to_tunnel: HashMap<PublicHostname, usize>,
+        public_hostname_to_tunnel: PublicHostnameMap<usize>,
         trusted_endpoint_identities: HashSet<EndpointIdentity>,
         tunnel_count: usize,
     ) -> Self {
         Self {
             endpoint_identity_to_tunnel,
             public_hostname_to_tunnel,
+            relay_hostname: None,
             trusted_endpoint_identities,
             continuity: AuthorizationContinuity::Static,
             tunnel_count,
@@ -225,7 +247,7 @@ impl AuthorizationSnapshot {
 
 struct AuthorizationMaps {
     endpoint_identity_to_tunnel: HashMap<EndpointIdentity, usize>,
-    public_hostname_to_tunnel: HashMap<PublicHostname, usize>,
+    public_hostname_to_tunnel: PublicHostnameMap<usize>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
 }
 
@@ -234,9 +256,8 @@ fn build_authorization_maps(
     tunnels: &[RelayTunnelConfig],
 ) -> io::Result<AuthorizationMaps> {
     let mut endpoint_identity_to_tunnel = HashMap::new();
-    let mut public_hostname_to_tunnel = HashMap::new();
+    let mut public_hostname_to_tunnel = PublicHostnameMap::default();
     let mut seen_endpoint_identities = HashSet::new();
-    let mut seen_public_hostnames = HashSet::new();
 
     for (index, tunnel) in tunnels.iter().enumerate() {
         if tunnel.public_hostnames.is_empty() {
@@ -258,19 +279,22 @@ fn build_authorization_maps(
             endpoint_identity_to_tunnel.insert(endpoint_identity.clone(), index);
         }
         for hostname in &tunnel.public_hostnames {
-            if hostname.as_str() == relay_hostname.as_str() {
+            if hostname.is_exactly(relay_hostname.as_str()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("tunnel[].hostnames must not include hostname `{relay_hostname}`"),
                 ));
             }
-            if !seen_public_hostnames.insert(hostname.clone()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("tunnel[].hostnames must be unique after normalization: {hostname}"),
-                ));
-            }
-            public_hostname_to_tunnel.insert(hostname.clone(), index);
+            public_hostname_to_tunnel
+                .insert(hostname.clone(), index)
+                .map_err(|hostname| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "tunnel[].hostnames must be unique after normalization: {hostname}"
+                        ),
+                    )
+                })?;
         }
     }
     Ok(AuthorizationMaps {
@@ -407,12 +431,12 @@ mod tests {
             &[
                 RelayTunnelConfig {
                     id: None,
-                    public_hostnames: vec![public_hostname("app.example.test")],
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.clone()],
                 },
                 RelayTunnelConfig {
                     id: None,
-                    public_hostnames: vec![public_hostname("api.example.test")],
+                    public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.clone()],
                 },
             ],
@@ -440,7 +464,7 @@ mod tests {
             &relay_hostname("tunnel.example.test"),
             &[RelayTunnelConfig {
                 id: Some(tunnel_id("tunnel-a")),
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
             }],
         )
@@ -470,7 +494,7 @@ mod tests {
             &relay_hostname("tunnel.example.test"),
             &[RelayTunnelConfig {
                 id: Some(id.clone()),
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![identity.clone()],
             }],
         )?;
@@ -488,7 +512,7 @@ mod tests {
             &relay_hostname("tunnel.example.test"),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
             }],
         )
@@ -510,12 +534,12 @@ mod tests {
             &[
                 RelayTunnelConfig {
                     id: None,
-                    public_hostnames: vec![public_hostname("app.example.test")],
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.clone()],
                 },
                 RelayTunnelConfig {
                     id: None,
-                    public_hostnames: vec![public_hostname("app.example.test")],
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![endpoint_identity()],
                 },
             ],
@@ -528,5 +552,108 @@ mod tests {
                 .to_string()
                 .contains("tunnel[].hostnames must be unique after normalization")
         );
+    }
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use std::io;
+
+    use super::AuthorizationSnapshot;
+    use crate::{
+        PublicHostname, PublicHostnamePattern, RelayHostname, RelayTunnelConfig,
+        generate_endpoint_identity,
+    };
+
+    const RELAY_HOSTNAME: &str = "relay.example.test";
+
+    fn tunnel(patterns: &[&str]) -> RelayTunnelConfig {
+        RelayTunnelConfig {
+            id: None,
+            public_hostnames: patterns
+                .iter()
+                .map(|pattern| PublicHostnamePattern::try_from(*pattern).unwrap())
+                .collect(),
+            authorized_endpoint_identities: vec![
+                generate_endpoint_identity().unwrap().endpoint_identity,
+            ],
+        }
+    }
+
+    fn build(tunnels: &[RelayTunnelConfig]) -> io::Result<AuthorizationSnapshot> {
+        AuthorizationSnapshot::try_from_static_tunnels(
+            &RelayHostname::try_from(RELAY_HOSTNAME).unwrap(),
+            tunnels,
+        )
+    }
+
+    fn route(snapshot: &AuthorizationSnapshot, hostname: &str) -> Option<usize> {
+        snapshot.tunnel_index_for_public_hostname(&PublicHostname::try_from(hostname).unwrap())
+    }
+
+    #[test]
+    fn wildcards_route_one_label_and_exact_entries_on_other_tunnels_win() -> io::Result<()> {
+        let snapshot = build(&[
+            tunnel(&["*.preview.example.test"]),
+            tunnel(&["carve.preview.example.test"]),
+        ])?;
+
+        assert_eq!(route(&snapshot, "pr-1.preview.example.test"), Some(0));
+        assert_eq!(route(&snapshot, "carve.preview.example.test"), Some(1));
+        assert_eq!(route(&snapshot, "preview.example.test"), None);
+        assert_eq!(route(&snapshot, "a.b.preview.example.test"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_exact_entries_under_the_same_tunnels_wildcard() -> io::Result<()> {
+        let snapshot = build(&[tunnel(&["*.example.test", "app.example.test"])])?;
+
+        assert_eq!(route(&snapshot, "app.example.test"), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_the_same_wildcard_on_two_tunnels() {
+        let error = build(&[tunnel(&["*.example.test"]), tunnel(&["*.Example.Test."])])
+            .expect_err("identical wildcards must collide");
+
+        assert_eq!(
+            error.to_string(),
+            "tunnel[].hostnames must be unique after normalization: *.example.test"
+        );
+    }
+
+    #[test]
+    fn never_routes_the_relay_hostname_through_a_covering_wildcard() -> io::Result<()> {
+        let snapshot = build(&[tunnel(&["*.example.test"])])?;
+
+        assert_eq!(route(&snapshot, RELAY_HOSTNAME), None);
+        assert_eq!(route(&snapshot, "app.example.test"), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn still_rejects_an_exact_relay_hostname_entry() {
+        let error = build(&[tunnel(&["*.example.test", RELAY_HOSTNAME])])
+            .expect_err("the Relay hostname stays reserved");
+
+        assert_eq!(
+            error.to_string(),
+            format!("tunnel[].hostnames must not include hostname `{RELAY_HOSTNAME}`")
+        );
+    }
+
+    #[test]
+    fn lists_configured_grants_as_patterns() -> io::Result<()> {
+        let snapshot = build(&[tunnel(&["*.example.test", "app.example.test"])])?;
+
+        let mut grants = snapshot
+            .authorized_public_hostnames()
+            .map(|pattern| pattern.to_string())
+            .collect::<Vec<_>>();
+        grants.sort();
+        assert_eq!(grants, ["*.example.test", "app.example.test"]);
+        Ok(())
     }
 }

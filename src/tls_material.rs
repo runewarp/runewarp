@@ -356,6 +356,26 @@ mod tests {
     }
 
     #[test]
+    fn leaf_validation_covers_wildcard_entries_only_with_the_identical_wildcard_san() {
+        let dir = tempdir().unwrap();
+        let (cert_path, key_path) =
+            write_self_signed(dir.path(), "preview", &["*.preview.example.com"]);
+        validate_leaf_tls_material(&cert_path, &key_path, &["*.preview.example.com"]).unwrap();
+
+        for sans in [&["*.example.com"][..], &["app.preview.example.com"][..]] {
+            let (cert_path, key_path) = write_self_signed(dir.path(), "narrow", sans);
+            assert!(
+                matches!(
+                    validate_leaf_tls_material(&cert_path, &key_path, &["*.preview.example.com"]),
+                    Err(TlsMaterialError::InvalidCertificateHostname { hostname, .. })
+                        if hostname == "*.preview.example.com"
+                ),
+                "{sans:?}"
+            );
+        }
+    }
+
+    #[test]
     fn leaf_validation_rejects_mismatched_key_and_uncovered_hostname() {
         let dir = tempdir().unwrap();
         let (cert_a, _) = write_self_signed(dir.path(), "a", &["a.example.com"]);

@@ -13,8 +13,9 @@ use serde_json::Value;
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 use crate::config::RelayTunnelConfig;
+use crate::hostname::PublicHostnameMap;
 use crate::tunnel::RelayRuntimeGeneration;
-use crate::{EndpointIdentity, PublicHostname, RelayAddress, TunnelId};
+use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,7 +278,7 @@ fn parse_relay_tunnel(
 
     let mut public_hostnames = Vec::with_capacity(raw_hostnames.len());
     for hostname in raw_hostnames {
-        let parsed = PublicHostname::try_from(hostname.as_str()).map_err(|error| {
+        let parsed = PublicHostnamePattern::try_from(hostname.as_str()).map_err(|error| {
             InputError::InvalidShape(format!(
                 "tunnels[{index}].hostnames contains invalid hostname `{hostname}`: {error}"
             ))
@@ -323,10 +324,10 @@ fn validate_unique_tunnel_ids(tunnels: &[RelayTunnelConfig]) -> Result<(), Input
 }
 
 fn validate_unique_public_hostnames(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
-    let mut seen = HashSet::new();
+    let mut seen = PublicHostnameMap::default();
     for tunnel in tunnels {
         for hostname in &tunnel.public_hostnames {
-            if !seen.insert(hostname.clone()) {
+            if seen.insert(hostname.clone(), ()).is_err() {
                 return Err(InputError::InvalidShape(format!(
                     "hostnames must be unique after normalization: {hostname}"
                 )));
@@ -484,7 +485,9 @@ mod tests {
             RelayManagedInput {
                 tunnels: vec![RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![PublicHostname::try_from("app.example.test").unwrap()],
+                    public_hostnames: vec![
+                        PublicHostname::try_from("app.example.test").unwrap().into()
+                    ],
                     authorized_endpoint_identities: vec![
                         IDENTITY_A.parse::<EndpointIdentity>().unwrap()
                     ],
@@ -493,6 +496,86 @@ mod tests {
                 drain: false,
             }
         );
+    }
+
+    fn tunnel_patterns(input: &RelayManagedInput) -> Vec<Vec<String>> {
+        input
+            .tunnels
+            .iter()
+            .map(|tunnel| {
+                tunnel
+                    .public_hostnames
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn relay_input_accepts_wildcards_beside_exact_carve_outs() {
+        let input = parse_relay_input(
+            json!({
+                "tunnels": [
+                    {"id": "t1", "hostnames": ["*.Preview.Example.Test.", "a.preview.example.test"], "authorized_identities": [IDENTITY_A]},
+                    {"id": "t2", "hostnames": ["b.preview.example.test"], "authorized_identities": [IDENTITY_B]}
+                ]
+            }),
+            &default_limits(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            tunnel_patterns(&input),
+            [
+                vec!["*.preview.example.test", "a.preview.example.test"],
+                vec!["b.preview.example.test"],
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_input_rejects_duplicate_and_malformed_wildcards() {
+        let duplicate = parse_relay_input(
+            json!({
+                "tunnels": [
+                    {"id": "t1", "hostnames": ["*.example.test"], "authorized_identities": [IDENTITY_A]},
+                    {"id": "t2", "hostnames": ["*.EXAMPLE.test"], "authorized_identities": [IDENTITY_B]}
+                ]
+            }),
+            &default_limits(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            duplicate,
+            InputError::InvalidShape(
+                "hostnames must be unique after normalization: *.example.test".to_owned()
+            )
+        );
+
+        let malformed = parse_relay_input(
+            json!({"tunnels": [{"id": "t1", "hostnames": ["*.test"], "authorized_identities": [IDENTITY_A]}]}),
+            &default_limits(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&malformed, InputError::InvalidShape(message) if message.contains("wildcards must cover a parent of at least two labels")),
+            "{malformed:?}"
+        );
+    }
+
+    #[test]
+    fn relay_input_counts_each_wildcard_once_against_hostname_limits() {
+        let limits = ManagedSessionLimits {
+            max_public_hostnames_per_tunnel: 2,
+            max_public_hostnames_total: 2,
+            ..default_limits()
+        };
+        let input = json!({
+            "tunnels": [{"id": "t1", "hostnames": ["*.example.test", "app.example.test"], "authorized_identities": [IDENTITY_A]}]
+        });
+
+        assert!(parse_relay_input(input, &limits).is_ok());
     }
 
     #[test]

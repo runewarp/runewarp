@@ -75,8 +75,12 @@ The DNS hostname with an optional port that identifies **Control**. HTTPS is man
 _Avoid_: Relay address, URL
 
 **Public hostname authorization**:
-The Relay-owned rule that allows a **Tunnel** to admit traffic only for its explicit **Public hostnames**.
-_Avoid_: Endpoint registration, wildcard routing
+The Relay-owned rule that allows a **Tunnel** to admit traffic only for the **Public hostnames** its operator granted, each exact or a **Wildcard Public hostname**. An exact grant always wins over a wildcard, even on another Tunnel, and every hostname still routes through exactly one Tunnel. The **Relay hostname** never routes.
+_Avoid_: Endpoint registration, suffix routing
+
+**Wildcard Public hostname**:
+A configured `*.parent.domain` grant that covers exactly one leftmost label under a parent of at least two labels, never the parent itself or deeper names. It is an explicit operator grant, so it covers every matching name, including names with no DNS record.
+_Avoid_: Catch-all, suffix match, multi-label wildcard
 
 **Authorization snapshot**:
 The immutable Relay-owned set of **Public hostname authorizations** and authorized **Endpoint identities** used together for routing and handshake admission.
@@ -91,7 +95,7 @@ An Endpoint-side routing unit, one `[[service]]` block, that maps incoming admit
 _Avoid_: Backend, process, app
 
 **Service hostname matching**:
-The Endpoint-side rule that selects a **Service** from explicit **Public hostnames** after traffic has already been admitted into a **Tunnel**.
+The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, after traffic has already been admitted into a **Tunnel**.
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:

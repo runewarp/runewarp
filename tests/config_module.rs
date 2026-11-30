@@ -70,7 +70,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
     assert_eq!(settings.log_level, LogLevel::Info);
     assert_eq!(settings.tunnels.len(), 1);
     assert_eq!(
-        settings.tunnels[0].public_hostnames[0].as_str(),
+        settings.tunnels[0].public_hostnames[0].to_string(),
         "app.example.test"
     );
     Ok(())

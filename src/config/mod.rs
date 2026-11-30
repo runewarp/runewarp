@@ -20,14 +20,15 @@ use self::preparation::relay::{
     PreparedRelayAcmeConfig, PreparedRelayConfig, PreparedRelayTunnelConfig,
 };
 use crate::control_address::ControlAddress;
+use crate::hostname::PublicHostnameMap;
 use crate::relay_address::{MAX_ENDPOINT_RELAY_ADDRESSES, RelayAddress};
 use crate::relay_identity::RelayIdentity;
 use crate::tls_material::{
     TlsMaterialError, validate_ca_bundle, validate_leaf_tls_material, validate_relay_tls_material,
 };
 use crate::{
-    EndpointIdentity, IdentityKey, IdentityKeyFileError, ProxyProtocolVersion, PublicHostname,
-    RelayHostname, TrustedNetwork, XdgPathError,
+    EndpointIdentity, IdentityKey, IdentityKeyFileError, ProxyProtocolVersion,
+    PublicHostnamePattern, RelayHostname, TrustedNetwork, XdgPathError,
 };
 
 pub use self::preparation::material::MaterialDirectoryError;
@@ -107,7 +108,7 @@ pub struct RelayConfig {
 pub struct RelayTunnelConfig {
     /// Control-owned continuity key in Managed mode; always `None` in static mode.
     pub id: Option<crate::TunnelId>,
-    pub public_hostnames: Vec<PublicHostname>,
+    pub public_hostnames: Vec<PublicHostnamePattern>,
     pub authorized_endpoint_identities: Vec<EndpointIdentity>,
 }
 
@@ -165,7 +166,7 @@ pub struct ServiceCertificateFiles {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceConfig {
-    pub public_hostnames: Option<Vec<PublicHostname>>,
+    pub public_hostnames: Option<Vec<PublicHostnamePattern>>,
     pub backend_address: String,
     pub tls_mode: EndpointTlsMode,
     pub proxy_protocol: Option<ProxyProtocolVersion>,
@@ -180,25 +181,25 @@ pub enum EndpointTlsMode {
 }
 
 struct ValidatedRequiredPublicHostnames {
-    values: Vec<PublicHostname>,
+    values: Vec<PublicHostnamePattern>,
     is_valid: bool,
 }
 
 struct ValidatedOptionalPublicHostnames {
-    values: Option<Vec<PublicHostname>>,
-    valid_hostnames: Vec<PublicHostname>,
+    values: Option<Vec<PublicHostnamePattern>>,
+    valid_hostnames: Vec<PublicHostnamePattern>,
     is_valid: bool,
 }
 
 struct ValidatedRelayTunnel {
     settings: Option<RelayTunnelConfig>,
-    public_hostnames: Vec<PublicHostname>,
+    public_hostnames: Vec<PublicHostnamePattern>,
     authorized_endpoint_identities: Vec<EndpointIdentity>,
 }
 
 struct ValidatedEndpointService {
     settings: Option<ServiceConfig>,
-    public_hostnames: Vec<PublicHostname>,
+    public_hostnames: Vec<PublicHostnamePattern>,
     parsed_tls_mode: Option<EndpointTlsMode>,
     has_manual_cert_files: bool,
 }
@@ -1103,6 +1104,15 @@ fn validate_prepared_endpoint_service(
     if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
         messages.push("service[].tls-mode = \"terminate\" requires explicit hostnames".to_owned());
     }
+    if acme_present
+        && parsed_tls_mode == Some(EndpointTlsMode::Terminate)
+        && public_hostnames
+            .valid_hostnames
+            .iter()
+            .any(PublicHostnamePattern::is_wildcard)
+    {
+        messages.push(crate::endpoint::WILDCARD_ACME_MESSAGE.to_owned());
+    }
 
     let has_manual_cert_files = raw.cert_file.is_some() || raw.key_file.is_some();
     let mut cert_valid = true;
@@ -1128,14 +1138,11 @@ fn validate_prepared_endpoint_service(
                 let key_file = validate_existing_file("service[].key-file", key_file, messages);
                 match (cert_file, key_file) {
                     (Some(cert_file), Some(key_file)) => {
-                        let required_hostnames: Vec<&str> = public_hostnames
-                            .valid_hostnames
-                            .iter()
-                            .map(PublicHostname::as_str)
-                            .collect();
-                        if let Err(error) =
-                            validate_leaf_tls_material(&cert_file, &key_file, &required_hostnames)
-                        {
+                        if let Err(error) = validate_leaf_tls_material(
+                            &cert_file,
+                            &key_file,
+                            &public_hostnames.valid_hostnames,
+                        ) {
                             messages.push(format!("Service TLS material is invalid: {error}"));
                             cert_valid = false;
                         } else {
@@ -1381,7 +1388,7 @@ fn validate_public_hostnames(
     let mut validated = Vec::with_capacity(hostnames.len());
     let hostnames_len = hostnames.len();
     for hostname in hostnames {
-        match PublicHostname::try_from(hostname.as_str()) {
+        match PublicHostnamePattern::try_from(hostname.as_str()) {
             Ok(hostname) => validated.push(hostname),
             Err(error) => messages.push(format!(
                 "{field_name} contains invalid hostname `{hostname}`: {error}"
@@ -1417,15 +1424,15 @@ fn validate_unique_relay_hostnames(
     tunnels: &[ValidatedRelayTunnel],
     messages: &mut Vec<String>,
 ) {
-    let mut seen = HashSet::new();
+    let mut seen = PublicHostnameMap::default();
     for tunnel in tunnels {
         for hostname in &tunnel.public_hostnames {
-            if hostname.as_str() == relay_hostname.as_str() {
+            if hostname.is_exactly(relay_hostname.as_str()) {
                 messages.push(format!(
                     "tunnel[].hostnames must not include hostname `{relay_hostname}`"
                 ));
             }
-            if !seen.insert(hostname.clone()) {
+            if seen.insert(hostname.clone(), ()).is_err() {
                 messages.push(format!(
                     "tunnel[].hostnames must be unique after normalization: {hostname}"
                 ));
@@ -1451,10 +1458,10 @@ fn validate_unique_endpoint_service_hostnames(
     services: &[ValidatedEndpointService],
     messages: &mut Vec<String>,
 ) {
-    let mut seen = HashSet::new();
+    let mut seen = PublicHostnameMap::default();
     for service in services {
         for hostname in &service.public_hostnames {
-            if !seen.insert(hostname.clone()) {
+            if seen.insert(hostname.clone(), ()).is_err() {
                 messages.push(format!(
                     "service[].hostnames must be unique after normalization: {hostname}"
                 ));

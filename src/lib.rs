@@ -68,7 +68,9 @@ pub use endpoint::{
 pub use endpoint_admission::EndpointAdmission;
 // Stable role-runtime seams used by the CLI/process adapters.
 pub use endpoint_runtime::EndpointRuntime;
-pub use hostname::{PublicHostname, PublicHostnameError, RelayHostname, RelayHostnameError};
+pub use hostname::{
+    PublicHostname, PublicHostnameError, PublicHostnamePattern, RelayHostname, RelayHostnameError,
+};
 pub use identity::{
     EndpointIdentity, IDENTITY_KEY_FILENAME, IdentityKey, IdentityKeyError, IdentityKeyFileError,
     IdentityKeyInit, IdentityRole, IdentityTlsCredentials, ParseEndpointIdentityError,

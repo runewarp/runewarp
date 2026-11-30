@@ -106,7 +106,7 @@ If any `[[service]]` uses `tls-mode = "terminate"`, choose one of these mutually
 | Path | When to use it | What to do |
 | --- | --- | --- |
 | Endpoint ACME (`[acme]`) | Publicly routable **Public hostnames** and system trust | Add `[acme]` with `email = "..."` at the root of `config.toml` |
-| Per-Service files | Private deployments or operator-managed certificates | Set `cert-file` and `key-file` on every Terminate-mode `[[service]]` block |
+| Per-Service files | Private deployments, operator-managed certificates, or [wildcard](configuration.md#wildcard-public-hostnames) Services | Set `cert-file` and `key-file` on every Terminate-mode `[[service]]` block |
 
 Core does not issue Service certificates. For private Terminate-mode certificates, issue them with a local CA tool such as `mkcert` or `step` (see [`docs/upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates`](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and distribute that CA certificate to Visitors.
 
@@ -156,7 +156,7 @@ If you used `runewarp relay cert` (or a private Relay CA), add `ca-file` at the 
 ca-file = "/etc/runewarp/relay.crt"
 ```
 
-For exact-match Endpoint routing, multiple Services or Tunnels, Terminate mode, defaults, and full key definitions, use [`docs/configuration.md`](configuration.md).
+For per-hostname Endpoint routing, [wildcard Public hostnames](configuration.md#wildcard-public-hostnames) for dynamic subdomains, multiple Services or Tunnels, Terminate mode, defaults, and full key definitions, use [`docs/configuration.md`](configuration.md).
 
 For Managed mode, keep Services and TLS mode local, replace `[[tunnel]]` or `relays` with root `control`, and implement the Control contract in [`managed.md`](managed.md).
 

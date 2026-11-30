@@ -345,7 +345,7 @@ impl ManagedEndpointHarness {
         let managed = admission == RelayAdmission::Managed;
         let tunnels = vec![RelayTunnelConfig {
             id: managed.then(|| runewarp::TunnelId::parse("app").unwrap()),
-            public_hostnames: vec![PublicHostname::try_from(APP_HOSTNAME).unwrap()],
+            public_hostnames: vec![PublicHostname::try_from(APP_HOSTNAME).unwrap().into()],
             authorized_endpoint_identities: vec![self.endpoint_identity.clone()],
         }];
         let authorization = if managed {

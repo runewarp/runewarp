@@ -412,7 +412,9 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             tunnels: vec![crate::RelayTunnelConfig {
                 id: Some(crate::TunnelId::parse("test").expect("Tunnel ID")),
                 public_hostnames: vec![
-                    crate::PublicHostname::try_from("app.example.test").expect("hostname"),
+                    crate::PublicHostname::try_from("app.example.test")
+                        .expect("hostname")
+                        .into(),
                 ],
                 authorized_endpoint_identities: vec![fixture.endpoint_identity.clone()],
             }],

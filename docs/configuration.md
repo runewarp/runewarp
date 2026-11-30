@@ -215,7 +215,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-trusted-networks` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
 | `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Written privately. A group- or other-writable directory logs a warning and lets those users plant ACME state, including the account key; keep it `0700` if that is a risk. The path may be a symlink to a directory; symlinks inside it are refused. |
-| `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of exact **Public hostnames** routed through this Tunnel. Unique across all Tunnels after normalization; must not include `hostname`. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
+| `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
 | `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
 
 Every listener key (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`) is array-only and accepts 1 to 8 distinct literal socket addresses (IPv4 or bracketed IPv6). Each address creates its own listener on the same Relay runtime; all listeners share authorization, Tunnel pools, runtime generation, admission limits, and graceful shutdown. Startup binds all mandatory listeners (Visitor, Tunnel, readiness) before accepting work; any bind failure fails startup and releases earlier sockets. For example, to bind separate IPv4 and IPv6 addresses:
@@ -237,7 +237,7 @@ tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 | `metrics-listeners` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) serving Prometheus metrics on `GET /metrics`. Off when unset. Empty array rejected. A bind failure logs an error (`config-key=metrics-listeners`) and disables only that listener, leaving remaining metrics listeners and the Endpoint running. See [metrics](metrics.md). |
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email for Terminate-mode Service certificates. Mutually exclusive with any `service[].cert-file` or `service[].key-file`. Rejected if no `[[service]]` uses `tls-mode = "terminate"`. |
 | `acme.state-dir` | no | Writable directory for durable Endpoint ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Relay) and is created with mode `0700` at startup after validation. Written privately. A group- or other-writable directory logs a warning and lets those users plant ACME state, including the account key; keep it `0700` if that is a risk. The path may be a symlink to a directory; symlinks inside it are refused. |
-| `service[].hostnames` | exact-match or Terminate | Non-empty array of exact **Public hostnames** accepted by this Service. Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Unique across all `[[service]]` blocks after normalization. |
+| `service[].hostnames` | exact-match or Terminate | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames). Omit only on a sole Catch-all Service (`tls-mode = "passthrough"`). Required when `tls-mode = "terminate"`. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
 | `service[].backend` | yes, per `[[service]]` | TCP target (`ip:port` or `host:port`) for the Local backend. Bare hostnames without a port are rejected. Under `passthrough`, the backend terminates TLS; under `terminate`, it receives plaintext. `serve --backend` synthesizes a sole Catch-all Service only when the selected `config.toml` has zero `[[service]]` blocks. |
 | `service[].tls-mode` | no | `"passthrough"` (default) or `"terminate"`. Catch-all Services must use `"passthrough"`. |
 | `service[].cert-file` | terminate without `[acme]` | Path to the Service certificate PEM file. Must be paired with `service[].key-file`. Allowed only with `tls-mode = "terminate"`, mutually exclusive with `[acme]`, and required on every Terminate-mode `[[service]]` when `[acme]` is absent. No default path. |
@@ -360,10 +360,36 @@ When one or more `[[service]]` blocks set `tls-mode = "terminate"`, the Endpoint
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
 - `tunnel[].hostnames` is always required and non-empty.
 - `service[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
-- Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode, IP literals, and wildcards are rejected.
+- Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected. `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
+- `[acme]` is rejected when a `tls-mode = "terminate"` Service lists a wildcard, because TLS-ALPN-01 cannot issue wildcard certificates.
 - The host portion of `relays[]`, `--relay`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
-- Duplicate normalized `relays[]` entries, overlapping `tunnel[].hostnames`, and overlapping `service[].hostnames` are rejected.
-- Relay `hostname` must not appear in `tunnel[].hostnames`.
+- Duplicate normalized `relays[]` entries, identical `tunnel[].hostnames` entries, and identical `service[].hostnames` entries are rejected; an exact entry under a wildcard is not a duplicate.
+- Relay `hostname` must not appear in `tunnel[].hostnames` as an exact entry; a wildcard may cover it.
+
+## Wildcard Public hostnames
+
+`tunnel[].hostnames`, `service[].hostnames`, and Managed `tunnels[].hostnames` accept `*.parent.domain` beside exact hostnames:
+
+- a wildcard matches exactly one leftmost label: `*.preview.example.com` matches `pr-1.preview.example.com`, not `preview.example.com` or `a.b.preview.example.com`
+- the parent needs at least two labels (`*.com` is rejected) and at most 251 bytes; `*` anywhere else (`a.*.example.com`, `a*.example.com`, `**.example.com`) is rejected
+- wildcards normalize like exact hostnames, so `*.Preview.Example.Com.` and `*.preview.example.com` collide as duplicates
+- an exact entry always wins over a wildcard, including on another Tunnel or Service, which carves one name out to a different Tunnel or Local backend
+- the Tunnel chosen is final: an exact Tunnel with no live connection never falls through to the wildcard Tunnel
+- a wildcard may cover the Relay `hostname`, which still never routes to a Tunnel
+- a wildcard grants every matching name, including names with no DNS record, so scope it to a subtree you control
+
+A Terminate-mode wildcard Service needs `cert-file` and `key-file` holding a wildcard certificate obtained outside Runewarp, for example via DNS-01. Its SANs must cover every entry in the block: a `*.preview.example.com` SAN covers the `*.preview.example.com` entry, while `*.example.com` or `app.preview.example.com` does not. An exact terminating Service under the wildcard serves its own certificate for its name.
+
+```toml
+# relay.toml
+[[tunnel]]
+hostnames = ["*.preview.example.com"]
+authorized-identities = ["<preview Endpoint identity>"]
+
+[[tunnel]]
+hostnames = ["admin.preview.example.com"]
+authorized-identities = ["<admin Endpoint identity>"]
+```
 
 ## Cross-side hostname coverage
 

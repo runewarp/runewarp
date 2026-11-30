@@ -192,8 +192,8 @@ backend = "localhost:8443"
     assert_eq!(
         settings.services[0].public_hostnames,
         Some(vec![
-            public_hostname("app.example.test"),
-            public_hostname("api.example.test"),
+            public_hostname("app.example.test").into(),
+            public_hostname("api.example.test").into(),
         ])
     );
 }
@@ -700,4 +700,138 @@ backend = "localhost:8443"
     .unwrap();
     let message = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(message.contains("unknown field `serve`"), "{message}");
+}
+
+fn load_endpoint_services(services: &str, sans: &[&str]) -> Result<Vec<String>, String> {
+    let directory = tempdir().map_err(|error| error.to_string())?;
+    write_base_endpoint_identity(directory.path());
+    write_service_cert(directory.path(), "service", sans);
+    fs::create_dir_all(directory.path().join("acme-state")).map_err(|error| error.to_string())?;
+    let path = directory.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+relays = ["tunnel.example.test"]
+identity-key = "endpoint-identity/identity.key"
+{services}
+"#
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    load_endpoint_config(&path)
+        .map(|settings| {
+            settings
+                .services
+                .iter()
+                .flat_map(|service| service.public_hostnames.iter().flatten())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn endpoint_config_accepts_wildcard_services_beside_exact_carve_outs() {
+    let services = r#"
+[[service]]
+hostnames = ["*.Preview.Example.Test."]
+backend = "localhost:8443"
+
+[[service]]
+hostnames = ["carve.preview.example.test"]
+backend = "localhost:9443"
+"#;
+
+    assert_eq!(
+        load_endpoint_services(services, &["unused.example.test"]),
+        Ok(vec![
+            "*.preview.example.test".to_owned(),
+            "carve.preview.example.test".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn endpoint_config_rejects_the_same_wildcard_on_two_services() {
+    let services = r#"
+[[service]]
+hostnames = ["*.example.test"]
+backend = "localhost:8443"
+
+[[service]]
+hostnames = ["*.EXAMPLE.test"]
+backend = "localhost:9443"
+"#;
+
+    let error = load_endpoint_services(services, &["unused.example.test"]).unwrap_err();
+    assert!(
+        error.contains("service[].hostnames must be unique after normalization: *.example.test"),
+        "{error}"
+    );
+}
+
+#[test]
+fn endpoint_config_checks_wildcard_service_certificates_cover_the_wildcard() {
+    let services = r#"
+[[service]]
+hostnames = ["*.preview.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+cert-file = "service.crt"
+key-file = "service.key"
+"#;
+
+    assert!(load_endpoint_services(services, &["*.preview.example.test"]).is_ok());
+
+    for sans in [&["*.example.test"][..], &["app.preview.example.test"][..]] {
+        let error = load_endpoint_services(services, sans).unwrap_err();
+        assert!(
+            error.contains("Service TLS material is invalid")
+                && error.contains("*.preview.example.test"),
+            "{sans:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn endpoint_config_rejects_endpoint_acme_with_a_terminating_wildcard_service() {
+    let acme = r#"
+[acme]
+email = "admin@example.test"
+state-dir = "acme-state"
+"#;
+    let terminating = format!(
+        r#"{acme}
+[[service]]
+hostnames = ["app.example.test", "*.preview.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+"#
+    );
+
+    let error = load_endpoint_services(&terminating, &["unused.example.test"]).unwrap_err();
+    assert!(
+        error.contains(
+            "[acme] cannot be combined with a wildcard in service[].hostnames when tls-mode = \"terminate\""
+        ),
+        "{error}"
+    );
+
+    let passthrough_wildcard = format!(
+        r#"{acme}
+[[service]]
+hostnames = ["app.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+
+[[service]]
+hostnames = ["*.preview.example.test"]
+backend = "localhost:8443"
+"#
+    );
+    assert_eq!(
+        load_endpoint_services(&passthrough_wildcard, &["unused.example.test"]).map(|_| ()),
+        Ok(())
+    );
 }

@@ -25,9 +25,9 @@ For each inbound TCP connection on any configured `visitor-listeners` listener:
 7. If TLS is valid but SNI is missing, drop the connection.
 8. If SNI equals `hostname` (Relay hostname) and ALPN is `acme-tls/1`, handle the ACME challenge.
 9. If SNI equals `hostname` and ALPN is anything else, drop the connection.
-10. Otherwise, select a **Tunnel** by exact normalized **Public hostname** from the current **Authorization snapshot**. Static config supplies `tunnel[].hostnames`; Managed mode receives authorization from Control.
+10. Otherwise, select a **Tunnel** for the normalized **Public hostname** from the current **Authorization snapshot**: the exact entry first, then a **Wildcard Public hostname** naming the hostname's parent (the hostname with its first label removed). The lookup never returns a Tunnel for the Relay hostname. Static config supplies `tunnel[].hostnames`; Managed mode receives authorization from Control.
 11. If no Tunnel owns that hostname, send a best-effort fatal TLS `unrecognized_name(112)` alert, shut down the TCP write half, then close the connection. See [Unauthorized Public hostname alert](#unauthorized-public-hostname-alert).
-12. If the selected Tunnel has no active **Tunnel connection**, drop the connection.
+12. If the selected Tunnel has no active **Tunnel connection**, drop the connection. The selection is final: an exact Tunnel never falls through to a wildcard Tunnel.
 13. Acquire one pending stream-open permit, then wait up to **5 seconds** for permit-backed QUIC credit to open a WebTransport Visitor stream on the selected Tunnel connection. On success, acquire one active routed-stream permit, release the pending permit, write a regenerated PROXY v2 header containing the canonical Visitor TCP tuple, then forward the buffered ClientHello as raw WebTransport stream bytes and continue streaming in both directions. A failed or expired stream open drops the Visitor without retrying another pool member. Successfully established proxies have no additional lifetime or idle deadline.
 
 At `log-level = "debug"`, stderr may include:
@@ -219,13 +219,13 @@ When a WebTransport Visitor stream arrives:
 2. Validate and consume the mandatory internal PROXY v2 header, then buffer the forwarded ClientHello. Header and ClientHello intake share a **5-second** completion deadline and have separate **16 KB** caps.
 3. Extract the canonical Visitor TCP tuple from the header and the normalized SNI hostname from the ClientHello.
 4. If there is exactly one configured **Service** and it omits `hostnames`, select that **Catch-all Service**.
-5. Otherwise, match the hostname to `service[].hostnames`.
+5. Otherwise, match the hostname to `service[].hostnames`: an exact entry first, then a wildcard naming the hostname's parent.
 6. If no Service matches, reject the stream immediately.
 7. If the matched Service has `tls-mode = "passthrough"` (default):
    a. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
 8. If the matched Service has `tls-mode = "terminate"`:
-   a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). If `[acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
+   a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path, exact hostnames only). Certificate lookup follows the same order, so an exact Service's certificate wins over a wildcard Service's. If `[acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
    b. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
 

@@ -2094,7 +2094,7 @@ authorized-identities = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -2252,7 +2252,7 @@ authorized-identities = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -2398,7 +2398,7 @@ authorized-identities = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -2581,7 +2581,7 @@ authorized-identities = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -2711,7 +2711,7 @@ authorized-identities = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
-            public_hostnames: Some(vec![public_hostname("app.example.test")]),
+            public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
@@ -2797,7 +2797,7 @@ fn configured_tunnel(
         id: None,
         public_hostnames: public_hostnames
             .iter()
-            .map(|hostname| public_hostname(hostname))
+            .map(|hostname| public_hostname(hostname).into())
             .collect(),
         authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
     }
@@ -3776,4 +3776,355 @@ backend = "{api_addr}"
     })
     .await
     .expect("replacement finishes promptly");
+}
+
+async fn wait_for_unrecognized_name(visitor_addr: SocketAddr, server_name: &str) -> io::Result<()> {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            // The alert precedes any certificate, so the client trusts nothing.
+            let connector = TlsConnector::from(Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(RootCertStore::empty())
+                    .with_no_client_auth(),
+            ));
+            let tcp_stream = TcpStream::connect(visitor_addr).await?;
+            let name = ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
+            if let Err(error) = connector.connect(name, tcp_stream).await
+                && error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<rustls::Error>())
+                    == Some(&rustls::Error::AlertReceived(
+                        rustls::AlertDescription::UnrecognisedName,
+                    ))
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// Static Relay and Endpoint started from TOML under one tempdir, with the Relay hostname
+/// `relay.preview.example.test` sitting under the `*.preview.example.test` grant.
+struct WildcardDeployment {
+    _tempdir: tempfile::TempDir,
+    visitor_addr: SocketAddr,
+    relay_task: tokio::task::JoinHandle<io::Result<()>>,
+    endpoint_task: tokio::task::JoinHandle<Result<(), quinn::ConnectionError>>,
+}
+
+const WILDCARD_RELAY_HOSTNAME: &str = "relay.preview.example.test";
+
+impl WildcardDeployment {
+    /// `prepare` writes extra files (such as Service certificates) before the configs load.
+    async fn start(
+        tunnel_hostnames: &str,
+        services: &str,
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Self {
+        let tempdir = tempdir().unwrap();
+        write_relay_cert(&tempdir.path().join("relay-cert"), WILDCARD_RELAY_HOSTNAME).unwrap();
+        std::fs::create_dir(tempdir.path().join("endpoint-identity")).unwrap();
+        let endpoint_identity = generate_endpoint_identity().unwrap();
+        std::fs::write(
+            tempdir.path().join("endpoint-identity/endpoint.key"),
+            &endpoint_identity.private_key_pem,
+        )
+        .unwrap();
+        prepare(tempdir.path());
+        std::fs::write(
+            tempdir.path().join("relay.toml"),
+            format!(
+                r#"
+hostname = "{WILDCARD_RELAY_HOSTNAME}"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+
+[[tunnel]]
+hostnames = [{tunnel_hostnames}]
+authorized-identities = ["{}"]
+"#,
+                endpoint_identity.endpoint_identity
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tempdir.path().join("endpoint.toml"),
+            format!(
+                r#"
+relays = ["{WILDCARD_RELAY_HOSTNAME}"]
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
+{services}
+"#
+            ),
+        )
+        .unwrap();
+
+        let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+        let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
+            .await
+            .unwrap();
+        let visitor_addr = relay.visitor_addr().unwrap();
+        let tunnel_addr = relay.tunnel_addr().unwrap();
+        let relay_task = tokio::spawn(relay.run());
+        let endpoint_settings =
+            load_endpoint_config(&tempdir.path().join("endpoint.toml")).unwrap();
+        let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
+            .await
+            .unwrap();
+        let endpoint_task = tokio::spawn(endpoint.run());
+        Self {
+            _tempdir: tempdir,
+            visitor_addr,
+            relay_task,
+            endpoint_task,
+        }
+    }
+
+    async fn stop(self) {
+        self.relay_task.abort();
+        self.endpoint_task.abort();
+        let _ = self.relay_task.await;
+        let _ = self.endpoint_task.await;
+    }
+}
+
+/// Plain TCP backend answering every connection's `ping` with `response`.
+async fn spawn_plain_backend(response: [u8; 4]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0_u8; 4];
+                if stream.read_exact(&mut request).await.is_ok() {
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn wildcard_tunnels_route_one_label_end_to_end_and_reject_other_names() {
+    let (wildcard_cert, wildcard_key) = make_self_signed_cert("*.preview.example.test");
+    let (backend_addr, backend_task) = spawn_tls_backend(
+        private_key_from_der(&wildcard_key),
+        wildcard_cert.clone(),
+        *b"pong",
+    )
+    .await;
+    let deployment = WildcardDeployment::start(
+        r#""*.preview.example.test""#,
+        &format!("[[service]]\nbackend = \"{backend_addr}\"\n"),
+        |_| {},
+    )
+    .await;
+
+    for hostname in ["pr-1.preview.example.test", "pr-2.preview.example.test"] {
+        assert_eq!(
+            wait_for_tls_response(deployment.visitor_addr, &wildcard_cert, hostname)
+                .await
+                .unwrap(),
+            *b"pong",
+            "{hostname}"
+        );
+    }
+    for hostname in ["preview.example.test", "a.b.preview.example.test"] {
+        wait_for_unrecognized_name(deployment.visitor_addr, hostname)
+            .await
+            .unwrap_or_else(|error| panic!("{hostname} must get unrecognized_name: {error}"));
+    }
+    // The Relay hostname sits under the wildcard yet never routes to the Tunnel.
+    wait_for_tls_failure(
+        deployment.visitor_addr,
+        &wildcard_cert,
+        WILDCARD_RELAY_HOSTNAME,
+    )
+    .await
+    .unwrap();
+    assert!(
+        request_tls_response(
+            deployment.visitor_addr,
+            &wildcard_cert,
+            WILDCARD_RELAY_HOSTNAME
+        )
+        .await
+        .is_err()
+    );
+
+    backend_task.abort();
+    deployment.stop().await;
+}
+
+#[tokio::test]
+async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard() {
+    let (tunnel_cert, tunnel_key) = make_self_signed_cert(WILDCARD_RELAY_HOSTNAME);
+    let (challenge_cert, challenge_key) = make_self_signed_cert(WILDCARD_RELAY_HOSTNAME);
+    let trusted_endpoint = generate_endpoint_identity().unwrap();
+    let mut challenge_server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![challenge_cert.clone()],
+            private_key_from_der(&challenge_key),
+        )
+        .unwrap();
+    challenge_server_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+    let authorization = RelayAuthorization::from_static_tunnels(
+        &relay_hostname(WILDCARD_RELAY_HOSTNAME),
+        &[RelayTunnelConfig {
+            id: None,
+            public_hostnames: vec![
+                runewarp::PublicHostnamePattern::try_from("*.preview.example.test").unwrap(),
+            ],
+            authorized_endpoint_identities: vec![trusted_endpoint.endpoint_identity.clone()],
+        }],
+    )
+    .unwrap();
+    let relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![localhost(0)],
+        tunnel_connection_bind_addrs: vec![localhost(0)],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
+        relay_hostname: relay_hostname(WILDCARD_RELAY_HOSTNAME),
+        authorization: authorization.clone(),
+        quic_server_config: make_authenticated_relay_h3_config(
+            &tunnel_cert,
+            &tunnel_key,
+            &authorization,
+        ),
+        visitor_tls_config: Some(Arc::new(challenge_server_config)),
+        admission: RelayAdmission::Static,
+    })
+    .await
+    .unwrap();
+    let visitor_addr = relay.visitor_addr().unwrap();
+    let relay_task = tokio::spawn(relay.run());
+
+    let mut challenge_client = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store_with(&challenge_cert))
+        .with_no_client_auth();
+    challenge_client.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+    let tls_stream = TlsConnector::from(Arc::new(challenge_client))
+        .connect(
+            ServerName::try_from(WILDCARD_RELAY_HOSTNAME).unwrap(),
+            TcpStream::connect(visitor_addr).await.unwrap(),
+        )
+        .await;
+    assert!(
+        tls_stream.is_ok(),
+        "Relay ACME must answer under a wildcard"
+    );
+
+    relay_task.abort();
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn exact_terminating_service_beats_a_wildcard_passthrough_service() {
+    let (wildcard_cert, wildcard_key) = make_self_signed_cert("*.preview.example.test");
+    let (pass_addr, pass_task) = spawn_tls_backend(
+        private_key_from_der(&wildcard_key),
+        wildcard_cert.clone(),
+        *b"pass",
+    )
+    .await;
+    let (term_addr, term_task) = spawn_plain_backend(*b"term").await;
+    let carve_cert = std::sync::OnceLock::new();
+    let deployment = WildcardDeployment::start(
+        r#""*.preview.example.test""#,
+        &format!(
+            r#"
+[[service]]
+hostnames = ["*.preview.example.test"]
+backend = "{pass_addr}"
+
+[[service]]
+hostnames = ["carve.preview.example.test"]
+backend = "{term_addr}"
+tls-mode = "terminate"
+cert-file = "carve-cert/service.crt"
+key-file = "carve-cert/service.key"
+"#
+        ),
+        |base| {
+            let _ = carve_cert.set(write_service_cert(
+                &base.join("carve-cert"),
+                "carve.preview.example.test",
+            ));
+        },
+    )
+    .await;
+    let carve_cert = carve_cert.get().unwrap();
+
+    assert_eq!(
+        wait_for_tls_response(
+            deployment.visitor_addr,
+            carve_cert,
+            "carve.preview.example.test"
+        )
+        .await
+        .unwrap(),
+        *b"term"
+    );
+    assert_eq!(
+        wait_for_tls_response(
+            deployment.visitor_addr,
+            &wildcard_cert,
+            "pr-1.preview.example.test"
+        )
+        .await
+        .unwrap(),
+        *b"pass"
+    );
+
+    pass_task.abort();
+    term_task.abort();
+    deployment.stop().await;
+}
+
+#[tokio::test]
+async fn wildcard_terminating_service_serves_an_operator_supplied_wildcard_certificate() {
+    let (backend_addr, backend_task) = spawn_plain_backend(*b"pong").await;
+    let wildcard_cert = std::sync::OnceLock::new();
+    let deployment = WildcardDeployment::start(
+        r#""*.preview.example.test""#,
+        &format!(
+            r#"
+[[service]]
+hostnames = ["*.preview.example.test"]
+backend = "{backend_addr}"
+tls-mode = "terminate"
+cert-file = "wildcard-cert/service.crt"
+key-file = "wildcard-cert/service.key"
+"#
+        ),
+        |base| {
+            let _ = wildcard_cert.set(write_service_cert(
+                &base.join("wildcard-cert"),
+                "*.preview.example.test",
+            ));
+        },
+    )
+    .await;
+    let wildcard_cert = wildcard_cert.get().unwrap();
+
+    for hostname in ["pr-1.preview.example.test", "pr-2.preview.example.test"] {
+        assert_eq!(
+            wait_for_tls_response(deployment.visitor_addr, wildcard_cert, hostname)
+                .await
+                .unwrap(),
+            *b"pong",
+            "{hostname}"
+        );
+    }
+
+    backend_task.abort();
+    deployment.stop().await;
 }

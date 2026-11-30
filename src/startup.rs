@@ -15,6 +15,7 @@ use tokio::net::lookup_host;
 use tokio::task::JoinHandle;
 
 use crate::acme::{AcmeLifecycle, ManagedAcmeRuntime, build_endpoint_acme_state, run_acme_state};
+use crate::hostname::PublicHostnameMap;
 use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
 use crate::tls_material::{
@@ -22,8 +23,9 @@ use crate::tls_material::{
 };
 use crate::{
     Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConnectError, EndpointIdentity,
-    EndpointIdentityAdmission, EndpointTlsMode, QuicConfigError, Relay, RelayAddress,
-    RelayAuthorization, RelayBindConfig, RelayCertificateConfig, RelayConfig, ServiceConfig,
+    EndpointIdentityAdmission, EndpointTlsMode, PublicHostname, PublicHostnamePattern,
+    QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
+    RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::TerminationTlsConfigs,
     endpoint::validate_services,
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
@@ -406,7 +408,7 @@ impl EndpointInstancePrep {
                 "endpoint config must include at least one Service".to_owned(),
             ));
         }
-        let services = validate_services(&config.services)
+        let services = validate_services(&config.services, config.acme.is_some())
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         prepare_endpoint_acme_state_dir(config)?;
 
@@ -1055,7 +1057,7 @@ fn should_emit_endpoint_trust_store_warning(errors: usize, emitted: &AtomicBool)
 
 /// Returns the set of explicit public hostnames for all terminating services.
 /// Used to determine which hostnames should be managed by ACME.
-pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<String> {
+pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<PublicHostname> {
     let mut seen = std::collections::HashSet::new();
     let mut hostnames = Vec::new();
     for service in services {
@@ -1065,9 +1067,12 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Stri
         let Some(hs) = &service.public_hostnames else {
             continue;
         };
-        for hostname in hs {
-            if seen.insert(hostname.clone()) {
-                hostnames.push(hostname.to_string());
+        // TLS-ALPN-01 issues exact names only; validation rejects wildcards beside [acme].
+        for pattern in hs {
+            if let PublicHostnamePattern::Exact(hostname) = pattern
+                && seen.insert(hostname.clone())
+            {
+                hostnames.push(hostname.clone());
             }
         }
     }
@@ -1101,8 +1106,8 @@ async fn load_termination_tls_configs(
 
 fn load_manual_termination_tls_configs(
     settings: &EndpointConfig,
-) -> Result<HashMap<String, Arc<rustls::ServerConfig>>, String> {
-    let mut configs = HashMap::new();
+) -> Result<PublicHostnameMap<Arc<rustls::ServerConfig>>, String> {
+    let mut configs = PublicHostnameMap::default();
     for service in &settings.services {
         if service.tls_mode != EndpointTlsMode::Terminate {
             continue;
@@ -1116,13 +1121,9 @@ fn load_manual_termination_tls_configs(
                     .to_owned(),
             );
         };
-        let required_hostnames: Vec<&str> = hostnames.iter().map(|h| h.as_str()).collect();
-        let (cert_chain, private_key) = validate_leaf_tls_material(
-            &certificate.cert_file,
-            &certificate.key_file,
-            &required_hostnames,
-        )
-        .map_err(|error| error.to_string())?;
+        let (cert_chain, private_key) =
+            validate_leaf_tls_material(&certificate.cert_file, &certificate.key_file, hostnames)
+                .map_err(|error| error.to_string())?;
         crate::private_permissions::warn_if_loose(
             "endpoint",
             crate::private_permissions::PrivatePath::TlsPrivateKey,
@@ -1141,7 +1142,11 @@ fn load_manual_termination_tls_configs(
                 })?,
         );
         for hostname in hostnames {
-            configs.insert(hostname.to_string(), Arc::clone(&tls_config));
+            configs
+                .insert(hostname.clone(), Arc::clone(&tls_config))
+                .map_err(|hostname| {
+                    format!("service[].hostnames must be unique after normalization: {hostname}")
+                })?;
         }
     }
     Ok(configs)
@@ -1165,17 +1170,21 @@ async fn build_acme_termination_configs(
         );
     }
 
-    let mut configs = HashMap::new();
+    let mut configs = PublicHostnameMap::default();
     let mut challenge_configs = HashMap::new();
     let mut acme_runtimes = Vec::new();
     for hostname in hostnames {
-        let hostname_set = vec![hostname.clone()];
+        let hostname_set = vec![hostname.to_string()];
         let acme_state = build_endpoint_acme_state(&hostname_set, email, state_directory);
         let tls_config: Arc<rustls::ServerConfig> = acme_state.default_rustls_config();
         let challenge_tls_config: Arc<rustls::ServerConfig> = acme_state.challenge_rustls_config();
-        let acme_lifecycle = AcmeLifecycle::endpoint(&hostname, state_directory).await;
-        configs.insert(hostname.clone(), tls_config);
-        challenge_configs.insert(hostname.clone(), challenge_tls_config);
+        let acme_lifecycle = AcmeLifecycle::endpoint(hostname.as_str(), state_directory).await;
+        challenge_configs.insert(hostname.to_string(), challenge_tls_config);
+        configs
+            .insert(hostname.into(), tls_config)
+            .map_err(|hostname| {
+                format!("service[].hostnames must be unique after normalization: {hostname}")
+            })?;
         acme_runtimes.push(ManagedAcmeRuntime {
             state: acme_state,
             lifecycle: acme_lifecycle,
@@ -1405,14 +1414,14 @@ mod tests {
     fn acme_terminating_hostnames_only_includes_terminate_mode_services() {
         let services = vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("api.example.test")]),
+                public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -1420,7 +1429,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert_eq!(hostnames, vec!["app.example.test"]);
     }
@@ -1435,7 +1447,10 @@ mod tests {
             certificate: None,
         }];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert!(
             hostnames.is_empty(),
@@ -1448,8 +1463,8 @@ mod tests {
         let services = vec![
             ServiceConfig {
                 public_hostnames: Some(vec![
-                    public_hostname("app.example.test"),
-                    public_hostname("api.example.test"),
+                    public_hostname("app.example.test").into(),
+                    public_hostname("api.example.test").into(),
                 ]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1457,7 +1472,7 @@ mod tests {
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
@@ -1465,7 +1480,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         let mut sorted = hostnames.clone();
         sorted.sort();
@@ -1477,14 +1495,14 @@ mod tests {
     fn acme_terminating_hostnames_empty_when_no_terminate_services() {
         let services = vec![
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("api.example.test")]),
+                public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -1492,7 +1510,10 @@ mod tests {
             },
         ];
 
-        let hostnames = acme_terminating_hostnames(&services);
+        let hostnames: Vec<String> = acme_terminating_hostnames(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
 
         assert!(hostnames.is_empty());
     }
@@ -1594,8 +1615,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![
-                    public_hostname("app.example.test"),
-                    public_hostname("api.example.test"),
+                    public_hostname("app.example.test").into(),
+                    public_hostname("api.example.test").into(),
                 ]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1660,8 +1681,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![
-                    public_hostname("app.example.test"),
-                    public_hostname("api.example.test"),
+                    public_hostname("app.example.test").into(),
+                    public_hostname("api.example.test").into(),
                 ]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1714,7 +1735,8 @@ mod tests {
             tempdir.path().join("acme"),
         );
         settings.acme = None;
-        settings.services[0].public_hostnames = Some(vec![public_hostname("tunnel.example.test")]);
+        settings.services[0].public_hostnames =
+            Some(vec![public_hostname("tunnel.example.test").into()]);
         settings.services[0].tls_mode = EndpointTlsMode::Terminate;
         settings.services[0].certificate = Some(ServiceCertificateFiles {
             cert_file: tempdir.path().join(RELAY_CERT_FILENAME),
@@ -1769,8 +1791,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![
-                    public_hostname("app.example.test"),
-                    public_hostname("api.example.test"),
+                    public_hostname("app.example.test").into(),
+                    public_hostname("api.example.test").into(),
                 ]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1809,7 +1831,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname(hostname)]),
+                public_hostnames: Some(vec![public_hostname(hostname).into()]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
@@ -1913,7 +1935,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key,
             services: vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
@@ -2094,7 +2116,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
@@ -2222,7 +2244,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: PathBuf::from("/tmp/unused-endpoint-identity"),
             services: vec![ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test")]),
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
@@ -2285,7 +2307,7 @@ mod tests {
             visitor_proxy_trusted_networks: Vec::new(),
             tunnels: vec![RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![
                     EndpointIdentity::from_str(
                         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

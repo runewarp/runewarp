@@ -83,10 +83,10 @@ In passthrough mode, the forwarded byte stream stays encrypted until the local b
 
 Runewarp keeps public routing authority on the Relay:
 
-- every static Relay `[[tunnel]]` entry lists explicit `hostnames`; Managed mode receives the same authorization from Control
+- every static Relay `[[tunnel]]` entry lists explicit `hostnames`, each exact or a single-label wildcard such as `*.preview.example.com`; Managed mode receives the same authorization from Control
 - the Relay routes only those hostnames into a **Tunnel**
 - the Endpoint does not register hostnames with the Relay
-- hostname overlap is rejected within Relay **Tunnels** and within Endpoint **Services**
+- identical hostname entries are rejected within Relay **Tunnels** and within Endpoint **Services**; an exact entry under a wildcard is allowed and always wins, so every hostname still routes through exactly one Tunnel ([ADR 0012](adr/0012-single-label-wildcard-public-hostname-authorization.md))
 
 That keeps public hostname ownership explicit even when the Endpoint uses a different local routing shape.
 
@@ -107,7 +107,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 2. One Relay Visitor-intake module owns global admission, trusted direct-or-strict-PROXY tuple resolution, canonical-source admission, the shared intake deadline, ClientHello parsing, routing, permit release, the unauthorized-hostname alert, shutdown cancellation, and rejection/recovery reporting.
 3. The Relay buffers enough of the ClientHello to extract SNI.
 4. The Relay rejects non-TLS traffic, missing-SNI traffic, and non-ACME application traffic addressed to the **Relay hostname**.
-5. The Relay selects a **Tunnel** by exact **Public hostname**. If no Tunnel owns it, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection.
+5. The Relay selects a **Tunnel** by **Public hostname**, exact entry before wildcard. If no Tunnel owns it, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection.
 6. If that Tunnel has no active **Tunnel connection**, the Relay drops the connection.
 7. Otherwise, one Tunnel-framing module writes the canonical Visitor tuple followed by the original encrypted bytes over the selected Tunnel connection.
 8. The receiving **Endpoint instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.

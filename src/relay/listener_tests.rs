@@ -17,7 +17,9 @@ async fn fixture(
         &[RelayTunnelConfig {
             id: None,
             public_hostnames: vec![
-                crate::PublicHostname::try_from("app.example.test").expect("literal hostname"),
+                crate::PublicHostname::try_from("app.example.test")
+                    .expect("literal hostname")
+                    .into(),
             ],
             authorized_endpoint_identities: vec![identity.endpoint_identity],
         }],

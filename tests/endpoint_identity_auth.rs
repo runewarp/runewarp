@@ -245,7 +245,9 @@ async fn complete_authorized_tunnel_handshake(
                     &[runewarp::RelayTunnelConfig {
                         id: None,
                         public_hostnames: vec![
-                            runewarp::PublicHostname::try_from("app.example.test").unwrap(),
+                            runewarp::PublicHostname::try_from("app.example.test")
+                                .unwrap()
+                                .into(),
                         ],
                         authorized_endpoint_identities: vec![
                             endpoint_identity.endpoint_identity.clone(),

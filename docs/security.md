@@ -67,7 +67,8 @@ Runtime diagnostics follow the same boundary.
 - customer TLS is never terminated on the **Relay**
 - the Relay reads only enough of the ClientHello to route
 - the Relay bounds initial ClientHello intake by time, size, global capacity, and canonical source IP; strict PROXY v2 metadata is trusted only from configured peer CIDRs
-- the Relay routes only **Public hostnames** explicitly authorized on the matched **Tunnel**
+- the Relay routes only **Public hostnames** explicitly authorized on the matched **Tunnel**, exactly or by a **Wildcard Public hostname**; a wildcard grants every matching label, including names with no DNS record, so operators scope wildcards to subtrees they control
+- the **Relay hostname** never routes to a Tunnel, even when a wildcard covers it
 - public traffic must be TLS
 - non-TLS traffic and TLS without SNI are dropped
 - a Visitor naming an unauthorized **Public hostname** receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
@@ -217,7 +218,7 @@ Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls
 
 ### Endpoint ACME
 
-`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`. TLS-ALPN-01 cannot issue wildcard certificates, so `[acme]` with a terminating wildcard Service is rejected at config load and at startup.
 
 For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 

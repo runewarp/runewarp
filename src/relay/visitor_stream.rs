@@ -985,7 +985,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -1186,7 +1186,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -1486,7 +1486,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -1599,7 +1599,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -1663,7 +1663,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -1721,7 +1721,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -2182,7 +2182,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -2386,7 +2386,7 @@ mod tests {
         let endpoint_identity = generate_test_endpoint_identity()?;
         let tunnels = [RelayTunnelConfig {
             id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
-            public_hostnames: vec![public_hostname("app.example.test")],
+            public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         }];
         let router =
@@ -3024,7 +3024,7 @@ mod tests {
             &relay_hostname("tunnel.example.test"),
             &[RelayTunnelConfig {
                 id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
-                public_hostnames: vec![public_hostname("app.example.test")],
+                public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -3073,7 +3073,7 @@ mod tests {
                 &relay_hostname("tunnel.example.test"),
                 &[RelayTunnelConfig {
                     id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
-                    public_hostnames: vec![public_hostname("other.example.test")],
+                    public_hostnames: vec![public_hostname("other.example.test").into()],
                     authorized_endpoint_identities: vec![
                         endpoint_identity.endpoint_identity.clone(),
                     ],
@@ -3122,7 +3122,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;
@@ -3142,7 +3142,7 @@ mod tests {
             &relay_hostname("Tunnel.Example.Test."),
             &[RelayTunnelConfig {
                 id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.")],
+                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             }],
         )?;

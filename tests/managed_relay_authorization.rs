@@ -1170,6 +1170,86 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
 }
 
 #[tokio::test]
+async fn managed_relay_http_redirect_flip_keeps_placed_visitors_and_https_routing() {
+    let mut harness = ManagedRelayHarness::start().await;
+    let app_backend = spawn_tls_backend(
+        &harness.app_backend_cert,
+        &harness.app_backend_key,
+        *b"pong",
+    )
+    .await;
+    let (api_backend_addr, api_backend_started, api_backend_release, api_backend_task) =
+        spawn_staged_tls_backend(
+            &harness.api_backend_cert,
+            &harness.api_backend_key,
+            *b"po",
+            *b"ng",
+        )
+        .await;
+
+    let identity = harness.trusted_endpoint.endpoint_identity.to_string();
+    let tunnels = |http_redirect: bool| {
+        format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":{http_redirect}}}]}}"#
+        )
+    };
+    harness.push_authorization("rev-redirect-on", &tunnels(true));
+    wait_for_applied(&mut harness.event_rx, "rev-redirect-on").await;
+    wait_for_readiness_open(harness.readiness_addr).await;
+    harness
+        .spawn_dual_hostname_endpoint("endpoint-one", app_backend.0, api_backend_addr)
+        .await
+        .expect("dual-hostname Endpoint must connect");
+    sleep(Duration::from_millis(50)).await;
+
+    // Hold one placed API Visitor session open across the flag flip.
+    let (mut api_session, _api_wire) = connect_recorded_tls(
+        harness.visitor_addr,
+        &harness.api_backend_cert,
+        API_HOSTNAME,
+    )
+    .await
+    .expect("API hostname must work before the flag flip");
+    api_session.write_all(b"ping").await.unwrap();
+    let mut first_chunk = [0_u8; 2];
+    api_session.read_exact(&mut first_chunk).await.unwrap();
+    assert_eq!(&first_chunk, b"po");
+    timeout(Duration::from_secs(2), api_backend_started)
+        .await
+        .expect("staged backend must signal")
+        .expect("staged backend signals");
+
+    harness.push_authorization("rev-redirect-off", &tunnels(false));
+    wait_for_applied(&mut harness.event_rx, "rev-redirect-off").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-redirect-off").await;
+
+    api_backend_release.notify_one();
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(2), api_session.read_to_end(&mut rest))
+        .await
+        .expect("placed Visitor must finish")
+        .expect("placed Visitor must read its remaining bytes");
+    assert_eq!(
+        rest, b"ng",
+        "a flag-only flip must not reset placed Visitors"
+    );
+    let app_after = visitor_ping(
+        harness.visitor_addr,
+        &harness.app_backend_cert,
+        APP_HOSTNAME,
+    )
+    .await
+    .expect("new HTTPS Visitors must still route after the flag flip");
+    assert_eq!(app_after, *b"pong");
+
+    app_backend.1.abort();
+    api_backend_task.abort();
+    let _ = app_backend.1.await;
+    let _ = api_backend_task.await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     let mut harness = ManagedRelayHarness::start().await;
     let app_backend = spawn_tls_backend(

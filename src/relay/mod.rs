@@ -154,7 +154,16 @@ enum NextRelayEvent<VisitorAccept, TunnelAccept> {
     Tunnel(TunnelAccept),
 }
 
+/// Which accept path `next_relay_event` polls first. The path that did not win the last
+/// accept goes first next, so two continuously ready listeners alternate.
+#[derive(Default)]
+struct AcceptTurn {
+    tunnel_first: bool,
+}
+
+/// Fatal, then shutdown, always win; the Visitor and Tunnel accepts share the rest fairly.
 async fn next_relay_event<Fatal, Shutdown, VisitorAccept, TunnelAccept>(
+    turn: &mut AcceptTurn,
     fatal: Fatal,
     shutdown: Shutdown,
     public_accept: VisitorAccept,
@@ -166,13 +175,29 @@ where
     VisitorAccept: Future,
     TunnelAccept: Future,
 {
-    tokio::select! {
-        biased;
-        _ = fatal => NextRelayEvent::Fatal,
-        _ = shutdown => NextRelayEvent::Shutdown,
-        accept_result = public_accept => NextRelayEvent::Visitor(accept_result),
-        incoming = tunnel_accept => NextRelayEvent::Tunnel(incoming),
+    let event = if turn.tunnel_first {
+        tokio::select! {
+            biased;
+            _ = fatal => NextRelayEvent::Fatal,
+            _ = shutdown => NextRelayEvent::Shutdown,
+            incoming = tunnel_accept => NextRelayEvent::Tunnel(incoming),
+            accept_result = public_accept => NextRelayEvent::Visitor(accept_result),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = fatal => NextRelayEvent::Fatal,
+            _ = shutdown => NextRelayEvent::Shutdown,
+            accept_result = public_accept => NextRelayEvent::Visitor(accept_result),
+            incoming = tunnel_accept => NextRelayEvent::Tunnel(incoming),
+        }
+    };
+    match event {
+        NextRelayEvent::Visitor(_) => turn.tunnel_first = true,
+        NextRelayEvent::Tunnel(_) => turn.tunnel_first = false,
+        NextRelayEvent::Fatal | NextRelayEvent::Shutdown => {}
     }
+    event
 }
 
 impl ReadinessProbe {
@@ -481,11 +506,13 @@ impl Relay {
             }
         }
         // No QUIC driver starts until every TCP, UDP and readiness bind succeeded.
+        let quic_server_config =
+            tunnel_server_config(config.quic_server_config, &admission_policy.limits());
         let mut tunnel_endpoints = Vec::new();
         for socket in tunnel_sockets {
             match quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
-                Some(config.quic_server_config.clone()),
+                Some(quic_server_config.clone()),
                 socket,
                 Arc::new(crate::relay_connection_log::RelayQuicRuntime),
             ) {
@@ -716,12 +743,14 @@ impl Relay {
         let mut public_cursor = 0;
         let mut tunnel_cursor = 0;
         let mut accept_backoff = AcceptBackoff::default();
+        let mut accept_turn = AcceptTurn::default();
         let mut public_accept_not_before = None;
         let mut handshakes = ReapedTasks::new(RelayTaskKind::TunnelHandshake);
         let mut visitor_intakes = ReapedTasks::new(RelayTaskKind::VisitorIntake);
         let mut terminal_error = None;
         loop {
             match next_relay_event(
+                &mut accept_turn,
                 async {
                     fatal.wait().await;
                 },
@@ -843,6 +872,16 @@ impl Relay {
         drop(metrics_listeners);
         terminal_error.map_or(Ok(()), Err)
     }
+}
+
+/// Quinn drops new connection attempts while its pending-Incoming queue is full. Holding
+/// that queue to the handshake budget bounds each Tunnel endpoint's work ahead of admission.
+fn tunnel_server_config(
+    mut config: quinn::ServerConfig,
+    limits: &RelayAdmissionLimits,
+) -> quinn::ServerConfig {
+    config.max_incoming(limits.max_pending_handshakes);
+    config
 }
 
 // Poll every listener without spawning accept tasks or buffering accepted work ahead
@@ -1074,9 +1113,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FatalSignal, NextRelayEvent, QUIC_CLOSE_FLUSH_DURATION, ReapedTasks, RelayAdmissionLimits,
-        RelayAdmissionPolicy, RelayHostname, RelayRuntimeGeneration, RelayTaskKind,
-        RelayTunnelEvents, TunnelRouter, admit_tunnel_handshake, next_relay_event,
+        AcceptTurn, FatalSignal, NextRelayEvent, QUIC_CLOSE_FLUSH_DURATION, ReapedTasks,
+        RelayAdmissionLimits, RelayAdmissionPolicy, RelayHostname, RelayRuntimeGeneration,
+        RelayTaskKind, RelayTunnelEvents, TunnelRouter, admit_tunnel_handshake, next_relay_event,
         wait_before_public_accept,
     };
     use crate::metrics::test_support::sample;
@@ -1084,31 +1123,76 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_wins_when_accepts_are_also_ready() {
-        let event = next_relay_event(
-            std::future::pending::<()>(),
-            ready(()),
-            ready("visitor"),
-            ready("tunnel"),
-        )
-        .await;
-
-        assert!(matches!(event, NextRelayEvent::Shutdown));
+        let mut turn = AcceptTurn::default();
+        for _ in 0..2 {
+            let event = next_relay_event(
+                &mut turn,
+                std::future::pending::<()>(),
+                ready(()),
+                ready("visitor"),
+                ready("tunnel"),
+            )
+            .await;
+            assert!(matches!(event, NextRelayEvent::Shutdown));
+            turn = AcceptTurn { tunnel_first: true };
+        }
     }
 
     #[tokio::test]
     async fn fatal_wins_over_shutdown_and_accepts() {
         let fatal = FatalSignal::default();
         fatal.fire();
-        let event =
-            next_relay_event(fatal.wait(), ready(()), ready("visitor"), ready("tunnel")).await;
+        let mut turn = AcceptTurn::default();
+        for _ in 0..2 {
+            let event = next_relay_event(
+                &mut turn,
+                fatal.wait(),
+                ready(()),
+                ready("visitor"),
+                ready("tunnel"),
+            )
+            .await;
+            assert!(matches!(event, NextRelayEvent::Fatal));
+            turn = AcceptTurn { tunnel_first: true };
+        }
+    }
 
-        assert!(matches!(event, NextRelayEvent::Fatal));
+    #[tokio::test]
+    async fn tunnel_accepts_progress_while_both_listeners_stay_ready() {
+        let mut turn = AcceptTurn::default();
+        let mut accepted = Vec::new();
+        for _ in 0..6 {
+            match next_relay_event(
+                &mut turn,
+                std::future::pending::<()>(),
+                std::future::pending::<()>(),
+                ready("visitor"),
+                ready("tunnel"),
+            )
+            .await
+            {
+                NextRelayEvent::Visitor(listener) | NextRelayEvent::Tunnel(listener) => {
+                    accepted.push(listener);
+                }
+                NextRelayEvent::Fatal | NextRelayEvent::Shutdown => {
+                    panic!("only accepts are ready")
+                }
+            }
+        }
+
+        assert_eq!(
+            accepted,
+            [
+                "visitor", "tunnel", "visitor", "tunnel", "visitor", "tunnel"
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn tunnel_events_do_not_restart_public_accept_backoff() {
         let not_before = tokio::time::Instant::now() + Duration::from_millis(10);
         let event = next_relay_event(
+            &mut AcceptTurn::default(),
             std::future::pending::<()>(),
             std::future::pending::<()>(),
             wait_before_public_accept(Some(not_before)),
@@ -1193,6 +1277,28 @@ mod tests {
         })
         .await
         .map_err(|_| "failed handshakes should finish")?
+    }
+
+    #[test]
+    fn tunnel_endpoints_queue_at_most_the_handshake_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cert = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])?;
+        let config = super::tunnel_server_config(
+            crate::tunnel::test_support::test_relay_h3_config(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+                &[],
+            )?,
+            &RelayAdmissionLimits::default(),
+        );
+
+        // Quinn exposes the limit only through Debug.
+        assert!(
+            format!("{config:?}").contains("max_incoming: 256"),
+            "{config:?}"
+        );
+        Ok(())
     }
 
     #[test]

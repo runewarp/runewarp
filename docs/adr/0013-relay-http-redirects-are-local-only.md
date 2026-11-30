@@ -16,3 +16,7 @@ This narrows the "public traffic must be TLS" invariant: plaintext is accepted o
 - An authorized hostname redirects even with no connected Endpoint, so the redirect listener reveals which hostnames are authorized; unauthorized ones look the same whether never authorized or revoked.
 - A Managed Relay answers `503` until its first valid apply, so a booting instance never reports a real hostname as unknown.
 - Redirect connections have their own metrics and fd accounting and never count as Visitors.
+
+### Amendment (30 November 2026)
+
+The listener stays Relay-wide, but each Tunnel now carries an `http-redirect` flag (`http_redirect` in Managed input, required there; default `true` in Static config). A hostname whose Tunnel has it off gets the same byte-identical `421` as an unknown hostname, so opting out hides the Tunnel from port 80, and the metric counts it as `disabled`. Lookup precedence is unchanged: the flag of the Tunnel the exact-then-wildcard lookup returns applies. The first consequence above now holds only for Tunnels that redirect.

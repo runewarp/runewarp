@@ -278,6 +278,106 @@ fn relay_config_rejects_invalid_http_redirect_https_port() {
     }
 }
 
+const REDIRECT_LISTENERS: &str = "http-redirect-listeners = [\"127.0.0.1:80\"]";
+
+/// Load a Relay config whose only `[[tunnel]]` also carries `tunnel_settings`. The error is the
+/// full source chain, so serde shape errors keep their detail.
+fn relay_config_with_tunnel(
+    settings: &str,
+    tunnel_settings: &str,
+) -> Result<runewarp::RelayConfig, String> {
+    let directory = tempdir().map_err(|error| error.to_string())?;
+    write_relay_cert(directory.path(), "tunnel.example.test").map_err(|error| error.to_string())?;
+    let path = directory.path().join("relay.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+{settings}
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+{tunnel_settings}
+"#
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    load_relay_config(&path).map_err(|error| {
+        let mut message = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        message
+    })
+}
+
+#[test]
+fn relay_config_tunnel_http_redirect_defaults_to_true_and_accepts_explicit_values() {
+    for (settings, tunnel_settings, expected) in [
+        ("", "", true),
+        (REDIRECT_LISTENERS, "", true),
+        (REDIRECT_LISTENERS, "http-redirect = true", true),
+        (REDIRECT_LISTENERS, "http-redirect = false", false),
+    ] {
+        let config = relay_config_with_tunnel(settings, tunnel_settings)
+            .unwrap_or_else(|error| panic!("{settings} {tunnel_settings}: {error}"));
+        assert_eq!(
+            config.tunnels[0].http_redirect, expected,
+            "{settings} {tunnel_settings}"
+        );
+    }
+}
+
+#[test]
+fn relay_config_rejects_invalid_tunnel_http_redirect() {
+    for (settings, tunnel_settings, expected) in [
+        (
+            "",
+            "http-redirect = false",
+            "tunnel[].http-redirect requires http-redirect-listeners",
+        ),
+        (
+            "",
+            "http-redirect = true",
+            "tunnel[].http-redirect requires http-redirect-listeners",
+        ),
+        (
+            REDIRECT_LISTENERS,
+            "http-redirect = \"false\"",
+            "expected a boolean",
+        ),
+        (
+            REDIRECT_LISTENERS,
+            "http-redirect = 0",
+            "expected a boolean",
+        ),
+        (
+            REDIRECT_LISTENERS,
+            "http-redirects = false",
+            "unknown field `http-redirects`",
+        ),
+        (
+            REDIRECT_LISTENERS,
+            "redirect = false",
+            "unknown field `redirect`",
+        ),
+    ] {
+        let error = relay_config_with_tunnel(settings, tunnel_settings)
+            .expect_err("invalid tunnel http-redirect must fail");
+        assert!(
+            error.contains(expected),
+            "{settings} {tunnel_settings}: {error}"
+        );
+    }
+}
+
 #[test]
 fn relay_config_accepts_proxy_v2_with_cidr_trust() {
     let tempdir = tempdir().unwrap();

@@ -11,6 +11,9 @@ pub(crate) enum Decision {
     Redirect(String),
     /// `421 Misdirected Request`: a valid hostname absent from the current snapshot.
     Misdirected,
+    /// `421 Misdirected Request` for a hostname whose Tunnel opted out of redirects. On the
+    /// wire it is the same answer as [`Decision::Misdirected`]; only the metric differs.
+    Disabled,
     /// `400 Bad Request`: the Host, method or request target is unusable.
     BadRequest,
     /// `503 Service Unavailable`: a Managed Relay has not completed its first apply.
@@ -21,7 +24,7 @@ impl Decision {
     pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::Redirect(_) => StatusCode::PERMANENT_REDIRECT,
-            Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
+            Self::Misdirected | Self::Disabled => StatusCode::MISDIRECTED_REQUEST,
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::NotReady => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -36,14 +39,36 @@ pub(crate) struct RedirectRequest {
     pub(crate) path_and_query: String,
 }
 
-/// Decide one request. `authorized` is consulted at most once, and only for a request that
-/// parsed and arrived while `ready`.
+/// What the current Authorization snapshot says about one Public hostname.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostnameRedirect {
+    /// No Tunnel authorizes the hostname.
+    Unknown,
+    /// The authorizing Tunnel has `http-redirect` on.
+    Enabled,
+    /// The authorizing Tunnel has `http-redirect` off.
+    Disabled,
+}
+
+impl From<Option<bool>> for HostnameRedirect {
+    /// `None` for no authorizing Tunnel, else that Tunnel's `http-redirect` flag.
+    fn from(http_redirect: Option<bool>) -> Self {
+        match http_redirect {
+            None => Self::Unknown,
+            Some(true) => Self::Enabled,
+            Some(false) => Self::Disabled,
+        }
+    }
+}
+
+/// Decide one request. `lookup` is consulted at most once, and only for a request that parsed,
+/// arrived while `ready` and does not name the Relay hostname.
 pub(crate) fn decide<B>(
     request: &Request<B>,
     relay_hostname: &RelayHostname,
     https_port: u16,
     ready: bool,
-    authorized: impl FnOnce(&PublicHostname) -> bool,
+    lookup: impl FnOnce(&PublicHostname) -> HostnameRedirect,
 ) -> Decision {
     let Some(request) = parse_request(request) else {
         return Decision::BadRequest;
@@ -51,10 +76,14 @@ pub(crate) fn decide<B>(
     if !ready {
         return Decision::NotReady;
     }
-    if request.hostname.as_str() == relay_hostname.as_str() || !authorized(&request.hostname) {
+    if request.hostname.as_str() == relay_hostname.as_str() {
         return Decision::Misdirected;
     }
-    Decision::Redirect(location(&request, https_port))
+    match lookup(&request.hostname) {
+        HostnameRedirect::Unknown => Decision::Misdirected,
+        HostnameRedirect::Disabled => Decision::Disabled,
+        HostnameRedirect::Enabled => Decision::Redirect(location(&request, https_port)),
+    }
 }
 
 /// Validate Host, method and target. `None` means `400 Bad Request`.
@@ -146,7 +175,11 @@ mod tests {
 
     fn decide_authorized(request: &Request<()>, port: u16) -> Decision {
         decide(request, &relay(), port, true, |hostname| {
-            hostname.as_str() == "app.example.test"
+            if hostname.as_str() == "app.example.test" {
+                HostnameRedirect::Enabled
+            } else {
+                HostnameRedirect::Unknown
+            }
         })
     }
 
@@ -297,7 +330,11 @@ mod tests {
                     &relay(),
                     443,
                     true,
-                    |hostname| { hostname.as_str() != "other.example.test" }
+                    |hostname| if hostname.as_str() == "other.example.test" {
+                        HostnameRedirect::Unknown
+                    } else {
+                        HostnameRedirect::Enabled
+                    }
                 ),
                 Decision::Misdirected,
                 "{host}"
@@ -321,8 +358,57 @@ mod tests {
     #[test]
     fn bad_requests_win_over_readiness() {
         assert_eq!(
-            decide(&request("GET", "/", &[]), &relay(), 443, false, |_| true),
+            decide(&request("GET", "/", &[]), &relay(), 443, false, |_| {
+                HostnameRedirect::Enabled
+            }),
             Decision::BadRequest
+        );
+    }
+
+    #[test]
+    fn opted_out_hostnames_get_misdirected_status_as_their_own_decision() {
+        let decision = decide(
+            &request("GET", "/x", &["app.example.test"]),
+            &relay(),
+            443,
+            true,
+            |_| HostnameRedirect::Disabled,
+        );
+        assert_eq!(decision, Decision::Disabled);
+        assert_eq!(decision.status(), StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[test]
+    fn opted_out_hostnames_keep_bad_request_and_readiness_precedence() {
+        assert_eq!(
+            decide(&request("GET", "/", &[]), &relay(), 443, true, |_| {
+                HostnameRedirect::Disabled
+            }),
+            Decision::BadRequest
+        );
+        assert_eq!(
+            decide(
+                &request("GET", "/", &["app.example.test"]),
+                &relay(),
+                443,
+                false,
+                |_| HostnameRedirect::Disabled
+            ),
+            Decision::NotReady
+        );
+    }
+
+    #[test]
+    fn the_relay_hostname_is_misdirected_even_if_a_lookup_would_redirect() {
+        assert_eq!(
+            decide(
+                &request("GET", "/", &["relay.example.test"]),
+                &relay(),
+                443,
+                true,
+                |_| HostnameRedirect::Enabled
+            ),
+            Decision::Misdirected
         );
     }
 }

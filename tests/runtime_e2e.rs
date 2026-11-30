@@ -2800,6 +2800,7 @@ fn configured_tunnel(
             .map(|hostname| public_hostname(hostname).into())
             .collect(),
         authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+        http_redirect: true,
     }
 }
 
@@ -3556,6 +3557,7 @@ impl ReplaceableRelay {
                 "id": "app",
                 "hostnames": ["app.example.test", "api.example.test"],
                 "authorized_identities": [identity.endpoint_identity.to_string()],
+                "http_redirect": true,
             }],
         });
         if let Some(replacement) = replacement {
@@ -3984,6 +3986,7 @@ async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard
                 runewarp::PublicHostnamePattern::try_from("*.preview.example.test").unwrap(),
             ],
             authorized_endpoint_identities: vec![trusted_endpoint.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();

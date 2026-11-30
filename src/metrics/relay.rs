@@ -84,6 +84,7 @@ label_enum!(VisitorRejectReason, "reason", {
 label_enum!(HttpRedirectOutcome, "outcome", {
     Redirected => "redirected",
     UnauthorizedHostname => "unauthorized_hostname",
+    Disabled => "disabled",
     BadRequest => "bad_request",
     NotReady => "not_ready",
     AdmissionLimited => "admission_limited",
@@ -652,6 +653,7 @@ mod tests {
             [
                 "redirected",
                 "unauthorized_hostname",
+                "disabled",
                 "bad_request",
                 "not_ready",
                 "admission_limited",

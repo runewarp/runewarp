@@ -67,6 +67,8 @@ pub(crate) struct PreparedRelayAcmeConfig {
 pub(crate) struct PreparedRelayTunnelConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) authorized_identities: Option<Vec<String>>,
+    /// `None` defaults to `true` during validation.
+    pub(crate) http_redirect: Option<bool>,
 }
 
 pub(crate) fn select_relay_config_path(config: Option<PathBuf>) -> Result<PathBuf, XdgPathError> {
@@ -262,6 +264,7 @@ fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig 
     PreparedRelayTunnelConfig {
         hostnames: raw.hostnames,
         authorized_identities: raw.authorized_identities,
+        http_redirect: raw.http_redirect,
     }
 }
 
@@ -681,6 +684,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
+                    http_redirect: None,
                 }],
             },
             None,
@@ -738,6 +742,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
+                    http_redirect: None,
                 }],
             },
             None,
@@ -797,6 +802,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
+                    http_redirect: None,
                 }],
             },
             None,

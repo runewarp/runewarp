@@ -456,6 +456,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )
         .unwrap();

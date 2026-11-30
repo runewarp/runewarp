@@ -80,17 +80,17 @@ The request is decided once its head parses:
 1. **Host.** Exactly one `Host` header is required. An optional `:port` of `1` to `65535` is stripped, then a trailing `.`, then ASCII is lowercased, and the result must be a valid **Public hostname**. IP literals, wildcards, malformed ports and non-ASCII names fail.
 2. **Target.** `CONNECT`, the asterisk form (`OPTIONS *`), the authority form, and an absolute form whose scheme is not `http` or whose hostname differs from `Host` fail. The path and query must start with `/` and hold only visible ASCII.
 3. **Readiness.** A Managed Relay answers `503 Service Unavailable` until its first valid Managed apply commits, so a booting instance never claims a hostname is unknown. A valid empty first publication completes the first apply; an invalid one does not. Relay certificate serving state is not consulted.
-4. **Authorization.** The current **Authorization snapshot** is read once. A hostname it routes to some Tunnel, exactly or by wildcard, redirects whether or not an Endpoint is connected. Any other valid hostname, including a revoked one and the **Relay hostname**, gets `421`.
+4. **Authorization.** The current **Authorization snapshot** is read once. Its lookup runs as for SNI: the exact entry first, then the wildcard covering the name. The `http-redirect` flag of the Tunnel it returns decides the answer: `true` redirects whether or not an Endpoint is connected, `false` gets `421`. Any other valid hostname, including a revoked one and the **Relay hostname**, gets `421`. An exact entry's flag applies to that name even under another Tunnel's wildcard, and a wildcard's flag applies to every name it matches. The flag lives in the same snapshot as the hostname map, so a replacement changes both at once and leaves HTTPS routing and live Tunnel work alone.
 
 | Outcome | Response |
 | --- | --- |
-| Authorized Public hostname, any method except `CONNECT` | `308 Permanent Redirect` with `Location: https://<canonical-hostname>[:<http-redirect-https-port>]<raw-path-and-query>` |
-| Valid hostname not in the snapshot, or the Relay hostname | `421 Misdirected Request` |
+| Authorized Public hostname whose Tunnel has `http-redirect` on, any method except `CONNECT` | `308 Permanent Redirect` with `Location: https://<canonical-hostname>[:<http-redirect-https-port>]<raw-path-and-query>` |
+| Valid hostname not in the snapshot, the Relay hostname, or a hostname whose Tunnel has `http-redirect` off | `421 Misdirected Request` |
 | Unusable `Host`, method or target | `400 Bad Request` |
 | Managed Relay before its first apply | `503 Service Unavailable` |
 | Unparsable or oversized head, control bytes the HTTP parser refuses, deadline, admission saturation, untrusted or malformed PROXY v2 | Close without writing a byte |
 
-Every response has an empty body with `Content-Length: 0`, `Cache-Control: no-store` and `Connection: close`, and no `Date` header. `Location` omits the port when `http-redirect-https-port` is `443`, never reflects the incoming port, and copies the raw encoded path and query verbatim. It always starts `https://<canonical-hostname>/`, so a `//` path cannot leave that host. Unknown and revoked hostnames receive byte-identical `421` responses.
+Every response has an empty body with `Content-Length: 0`, `Cache-Control: no-store` and `Connection: close`, and no `Date` header. `Location` omits the port when `http-redirect-https-port` is `443`, never reflects the incoming port, and copies the raw encoded path and query verbatim. It always starts `https://<canonical-hostname>/`, so a `//` path cannot leave that host. Unknown, revoked and opted-out hostnames receive byte-identical `421` responses. Only the response bytes are identical, not the timing.
 
 The request body is never read. Hyper sends `100 Continue` only when the body is polled, so an `Expect: 100-continue` upload receives the final response at once and is never invited to send plaintext. Closing with unread request bytes may reset the connection after the response, as with the unauthorized TLS alert.
 

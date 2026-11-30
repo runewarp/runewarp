@@ -458,7 +458,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -489,7 +489,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -541,7 +541,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-bad",
         &format!(
-            r#"{{"tunnels":[{{"id":"bad-tunnel","hostnames":["{RELAY_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"bad-tunnel","hostnames":["{RELAY_HOSTNAME}"],"authorized_identities":["{second_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_rejected(&mut harness.event_rx, "rev-bad").await;
@@ -568,7 +568,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -667,7 +667,7 @@ async fn managed_relay_advertises_replacement_hints_and_reports_its_generation()
     let mut harness = ManagedRelayHarness::start().await;
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let tunnels = format!(
-        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]"#
+        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]"#
     );
 
     harness.push_authorization("rev-1", &format!(r#"{{"tunnels":{tunnels}}}"#));
@@ -748,7 +748,7 @@ async fn managed_relay_state_document_reports_tunnel_connections_and_visitors() 
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -779,7 +779,7 @@ async fn managed_relay_state_document_reports_tunnel_connections_and_visitors() 
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second}"],"http_redirect":true}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -826,7 +826,7 @@ async fn assert_relay_drain_finishes_at_visitor_completion(managed_drain: bool) 
     .await;
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let tunnels = format!(
-        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]"#
+        r#"[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]"#
     );
     harness.push_authorization("rev-live", &format!(r#"{{"tunnels":{tunnels}}}"#));
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
@@ -989,7 +989,7 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     harness.push_authorization(
         "rev-1",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -1013,7 +1013,7 @@ async fn managed_relay_identity_revocation_closes_live_work_and_denies_new_hands
     harness.push_authorization(
         "rev-2",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{second_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-2").await;
@@ -1086,7 +1086,7 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
     harness.push_authorization(
         "rev-both",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-both").await;
@@ -1127,7 +1127,7 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
     harness.push_authorization(
         "rev-app-only",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-app-only").await;
@@ -1170,6 +1170,86 @@ async fn managed_relay_hostname_only_revocation_resets_only_affected_streams() {
 }
 
 #[tokio::test]
+async fn managed_relay_http_redirect_flip_keeps_placed_visitors_and_https_routing() {
+    let mut harness = ManagedRelayHarness::start().await;
+    let app_backend = spawn_tls_backend(
+        &harness.app_backend_cert,
+        &harness.app_backend_key,
+        *b"pong",
+    )
+    .await;
+    let (api_backend_addr, api_backend_started, api_backend_release, api_backend_task) =
+        spawn_staged_tls_backend(
+            &harness.api_backend_cert,
+            &harness.api_backend_key,
+            *b"po",
+            *b"ng",
+        )
+        .await;
+
+    let identity = harness.trusted_endpoint.endpoint_identity.to_string();
+    let tunnels = |http_redirect: bool| {
+        format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{API_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":{http_redirect}}}]}}"#
+        )
+    };
+    harness.push_authorization("rev-redirect-on", &tunnels(true));
+    wait_for_applied(&mut harness.event_rx, "rev-redirect-on").await;
+    wait_for_readiness_open(harness.readiness_addr).await;
+    harness
+        .spawn_dual_hostname_endpoint("endpoint-one", app_backend.0, api_backend_addr)
+        .await
+        .expect("dual-hostname Endpoint must connect");
+    sleep(Duration::from_millis(50)).await;
+
+    // Hold one placed API Visitor session open across the flag flip.
+    let (mut api_session, _api_wire) = connect_recorded_tls(
+        harness.visitor_addr,
+        &harness.api_backend_cert,
+        API_HOSTNAME,
+    )
+    .await
+    .expect("API hostname must work before the flag flip");
+    api_session.write_all(b"ping").await.unwrap();
+    let mut first_chunk = [0_u8; 2];
+    api_session.read_exact(&mut first_chunk).await.unwrap();
+    assert_eq!(&first_chunk, b"po");
+    timeout(Duration::from_secs(2), api_backend_started)
+        .await
+        .expect("staged backend must signal")
+        .expect("staged backend signals");
+
+    harness.push_authorization("rev-redirect-off", &tunnels(false));
+    wait_for_applied(&mut harness.event_rx, "rev-redirect-off").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-redirect-off").await;
+
+    api_backend_release.notify_one();
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(2), api_session.read_to_end(&mut rest))
+        .await
+        .expect("placed Visitor must finish")
+        .expect("placed Visitor must read its remaining bytes");
+    assert_eq!(
+        rest, b"ng",
+        "a flag-only flip must not reset placed Visitors"
+    );
+    let app_after = visitor_ping(
+        harness.visitor_addr,
+        &harness.app_backend_cert,
+        APP_HOSTNAME,
+    )
+    .await
+    .expect("new HTTPS Visitors must still route after the flag flip");
+    assert_eq!(app_after, *b"pong");
+
+    app_backend.1.abort();
+    api_backend_task.abort();
+    let _ = app_backend.1.await;
+    let _ = api_backend_task.await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     let mut harness = ManagedRelayHarness::start().await;
     let app_backend = spawn_tls_backend(
@@ -1190,7 +1270,7 @@ async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     harness.push_authorization(
         "rev-both",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"]}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{first_identity}"],"http_redirect":true}},{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-both").await;
@@ -1230,7 +1310,7 @@ async fn managed_relay_unrelated_identity_survives_targeted_revocation() {
     harness.push_authorization(
         "rev-drop-one",
         &format!(
-            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t2","hostnames":["{API_HOSTNAME}"],"authorized_identities":["{second_identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-drop-one").await;
@@ -1271,7 +1351,7 @@ async fn managed_relay_retains_authorization_through_control_session_loss() {
 
     let identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let auth_input = format!(
-        r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
     );
     harness.push_authorization("rev-1", &auth_input);
     wait_for_applied(&mut harness.event_rx, "rev-1").await;
@@ -1362,7 +1442,7 @@ async fn managed_relay_applies_authorization_change_during_graceful_drain() {
     harness.push_authorization(
         "rev-live",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
@@ -1441,7 +1521,7 @@ async fn managed_relay_closes_managed_session_immediately_on_fast_shutdown() {
     harness.push_authorization(
         "rev-live",
         &format!(
-            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"]}}]}}"#
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"http_redirect":true}}]}}"#
         ),
     );
     wait_for_applied(&mut harness.event_rx, "rev-live").await;
@@ -2241,14 +2321,14 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
     let wild_identity = harness.trusted_endpoint.endpoint_identity.to_string();
     let carve_identity = harness.second_endpoint.endpoint_identity.to_string();
     let wildcard_only = format!(
-        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"],"http_redirect":true}}]}}"#
     );
     let with_carve_out = format!(
-        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["{APP_HOSTNAME}","keep.example.test"],"authorized_identities":["{carve_identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"],"http_redirect":true}},{{"id":"t2","hostnames":["{APP_HOSTNAME}","keep.example.test"],"authorized_identities":["{carve_identity}"],"http_redirect":true}}]}}"#
     );
     // Drops only the APP carve-out; t2 stays live with its other exact name.
     let carve_out_removed = format!(
-        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"]}},{{"id":"t2","hostnames":["keep.example.test"],"authorized_identities":["{carve_identity}"]}}]}}"#
+        r#"{{"tunnels":[{{"id":"t1","hostnames":["*.example.test"],"authorized_identities":["{wild_identity}"],"http_redirect":true}},{{"id":"t2","hostnames":["keep.example.test"],"authorized_identities":["{carve_identity}"],"http_redirect":true}}]}}"#
     );
 
     harness.push_authorization("rev-wild", &wildcard_only);

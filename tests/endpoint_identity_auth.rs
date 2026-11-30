@@ -252,6 +252,7 @@ async fn complete_authorized_tunnel_handshake(
                         authorized_endpoint_identities: vec![
                             endpoint_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     }],
                 )
                 .unwrap(),

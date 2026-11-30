@@ -11,7 +11,8 @@
         "authorized_identities": [
           "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        ]
+        ],
+        "http_redirect": true
       },
       {
         "id": "tun-admin",
@@ -20,7 +21,8 @@
         ],
         "authorized_identities": [
           "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-        ]
+        ],
+        "http_redirect": false
       }
     ],
     "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"

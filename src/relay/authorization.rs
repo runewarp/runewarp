@@ -100,6 +100,8 @@ pub(crate) enum AuthorizationContinuity {
 pub struct AuthorizationSnapshot {
     endpoint_identity_to_tunnel: HashMap<EndpointIdentity, usize>,
     public_hostname_to_tunnel: PublicHostnameMap<usize>,
+    /// Each Tunnel's `http-redirect` flag, by Tunnel index.
+    http_redirects: Vec<bool>,
     /// Never routed, even under a covering wildcard; `None` only when no Tunnels exist.
     relay_hostname: Option<RelayHostname>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
@@ -123,6 +125,7 @@ impl AuthorizationSnapshot {
             trusted_endpoint_identities: maps.trusted_endpoint_identities,
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
+            http_redirects: tunnels.iter().map(|tunnel| tunnel.http_redirect).collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Static,
             tunnel_count: tunnels.len(),
@@ -155,6 +158,7 @@ impl AuthorizationSnapshot {
             trusted_endpoint_identities: maps.trusted_endpoint_identities,
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
+            http_redirects: tunnels.iter().map(|tunnel| tunnel.http_redirect).collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Managed(tunnel_ids),
             tunnel_count: tunnels.len(),
@@ -165,6 +169,7 @@ impl AuthorizationSnapshot {
         Self {
             endpoint_identity_to_tunnel: HashMap::new(),
             public_hostname_to_tunnel: PublicHostnameMap::default(),
+            http_redirects: Vec::new(),
             relay_hostname: None,
             trusted_endpoint_identities: HashSet::new(),
             continuity: AuthorizationContinuity::Managed(Vec::new()),
@@ -205,6 +210,16 @@ impl AuthorizationSnapshot {
             .copied()
     }
 
+    /// The `http-redirect` flag of the Tunnel [`Self::tunnel_index_for_public_hostname`]
+    /// returns, or `None` when no Tunnel authorizes the hostname.
+    pub(crate) fn http_redirect_for_public_hostname(
+        &self,
+        public_hostname: &PublicHostname,
+    ) -> Option<bool> {
+        self.tunnel_index_for_public_hostname(public_hostname)
+            .and_then(|index| self.http_redirects.get(index).copied())
+    }
+
     pub fn tunnel_index_for_endpoint_identity(
         &self,
         endpoint_identity: &EndpointIdentity,
@@ -236,6 +251,7 @@ impl AuthorizationSnapshot {
     ) -> Self {
         Self {
             endpoint_identity_to_tunnel,
+            http_redirects: vec![true; tunnel_count],
             public_hostname_to_tunnel,
             relay_hostname: None,
             trusted_endpoint_identities,
@@ -433,11 +449,13 @@ mod tests {
                     id: None,
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.clone()],
+                    http_redirect: true,
                 },
                 RelayTunnelConfig {
                     id: None,
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.clone()],
+                    http_redirect: true,
                 },
             ],
         )?;
@@ -466,6 +484,7 @@ mod tests {
                 id: Some(tunnel_id("tunnel-a")),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
+                http_redirect: true,
             }],
         )
         .expect_err("static construction must reject Tunnel IDs");
@@ -496,6 +515,7 @@ mod tests {
                 id: Some(id.clone()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![identity.clone()],
+                http_redirect: true,
             }],
         )?;
         assert_eq!(
@@ -514,6 +534,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
+                http_redirect: true,
             }],
         )
         .expect_err("managed construction must require Tunnel IDs");
@@ -536,11 +557,13 @@ mod tests {
                     id: None,
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.clone()],
+                    http_redirect: true,
                 },
                 RelayTunnelConfig {
                     id: None,
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![endpoint_identity()],
+                    http_redirect: true,
                 },
             ],
         )
@@ -577,6 +600,7 @@ mod wildcard_tests {
             authorized_endpoint_identities: vec![
                 generate_endpoint_identity().unwrap().endpoint_identity,
             ],
+            http_redirect: true,
         }
     }
 
@@ -589,6 +613,62 @@ mod wildcard_tests {
 
     fn route(snapshot: &AuthorizationSnapshot, hostname: &str) -> Option<usize> {
         snapshot.tunnel_index_for_public_hostname(&PublicHostname::try_from(hostname).unwrap())
+    }
+
+    fn redirect_tunnel(patterns: &[&str], http_redirect: bool) -> RelayTunnelConfig {
+        RelayTunnelConfig {
+            http_redirect,
+            ..tunnel(patterns)
+        }
+    }
+
+    fn http_redirect(snapshot: &AuthorizationSnapshot, hostname: &str) -> Option<bool> {
+        snapshot.http_redirect_for_public_hostname(&PublicHostname::try_from(hostname).unwrap())
+    }
+
+    #[test]
+    fn an_opted_out_exact_hostname_under_an_enabled_wildcard_uses_its_own_flag() -> io::Result<()> {
+        let snapshot = build(&[
+            redirect_tunnel(&["*.preview.example.test"], true),
+            redirect_tunnel(&["carve.preview.example.test"], false),
+        ])?;
+
+        assert_eq!(
+            http_redirect(&snapshot, "carve.preview.example.test"),
+            Some(false)
+        );
+        assert_eq!(
+            http_redirect(&snapshot, "pr-1.preview.example.test"),
+            Some(true)
+        );
+        assert_eq!(http_redirect(&snapshot, "a.b.preview.example.test"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_enabled_exact_hostname_under_an_opted_out_wildcard_uses_its_own_flag() -> io::Result<()> {
+        let snapshot = build(&[
+            redirect_tunnel(&["*.preview.example.test"], false),
+            redirect_tunnel(&["carve.preview.example.test"], true),
+        ])?;
+
+        assert_eq!(
+            http_redirect(&snapshot, "carve.preview.example.test"),
+            Some(true)
+        );
+        assert_eq!(
+            http_redirect(&snapshot, "pr-1.preview.example.test"),
+            Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_relay_hostname_has_no_redirect_flag_under_a_covering_wildcard() -> io::Result<()> {
+        let snapshot = build(&[redirect_tunnel(&["*.example.test"], true)])?;
+
+        assert_eq!(http_redirect(&snapshot, RELAY_HOSTNAME), None);
+        Ok(())
     }
 
     #[test]

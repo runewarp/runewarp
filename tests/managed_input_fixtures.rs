@@ -51,7 +51,7 @@ fn relay_strings(relays: &[RelayAddress]) -> Vec<String> {
 }
 
 #[test]
-fn relay_snapshot_fixture_parses_hostnames_and_authorized_identities() {
+fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redirect() {
     let input = parse_relay_input(fixture_input("relay-snapshot.json"), &limits()).unwrap();
     assert_eq!(
         tunnel_strings(&input.tunnels),
@@ -76,6 +76,14 @@ fn relay_snapshot_fixture_parses_hostnames_and_authorized_identities() {
             .replacement_generation
             .map(|generation| generation.to_string()),
         Some("01928f3e-9c1d-7fed-9cba-9876543210fe".to_owned())
+    );
+    assert_eq!(
+        input
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.http_redirect)
+            .collect::<Vec<_>>(),
+        [true, false]
     );
     assert!(!input.drain);
 }
@@ -115,6 +123,7 @@ fn relay_input_with_only_v02_names_fails_as_missing_hostnames_or_authorized_iden
             "id": "t1",
             "public_hostnames": ["app.example.test"],
             "authorized_identities": [IDENTITY_A],
+            "http_redirect": true,
         }]}),
         &limits(),
     )
@@ -129,6 +138,7 @@ fn relay_input_with_only_v02_names_fails_as_missing_hostnames_or_authorized_iden
             "id": "t1",
             "hostnames": ["app.example.test"],
             "client_identities": [IDENTITY_A],
+            "http_redirect": true,
         }]}),
         &limits(),
     )
@@ -146,6 +156,7 @@ fn relay_input_ignores_v02_names_next_to_v03_names() {
             "id": "t1",
             "hostnames": ["app.example.test"],
             "authorized_identities": [IDENTITY_A],
+            "http_redirect": true,
             "public_hostnames": ["not a hostname"],
             "client_identities": ["not an identity"],
         }]}),

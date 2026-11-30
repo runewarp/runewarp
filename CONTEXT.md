@@ -257,7 +257,7 @@ The one-shot **Static mode** signal emitted when an **Endpoint instance** establ
 _Avoid_: Endpoint assignment convergence, Relay readiness
 
 **HTTP redirect listener**:
-An opt-in plaintext TCP listener on a **Relay instance** that answers each HTTP request locally, redirecting a **Visitor** that arrives for an authorized **Public hostname** to HTTPS. It never forwards bytes through a **Tunnel**. Its connections have their own admission pool and metrics and never count toward Visitor admission or Visitor metrics.
+An opt-in plaintext TCP listener on a **Relay instance** that answers each HTTP request locally, redirecting a **Visitor** that arrives for an authorized **Public hostname** to HTTPS. The listener is Relay-wide; each **Tunnel**'s `http-redirect` flag decides whether its Public hostnames redirect or get the same answer as an unknown hostname. It never forwards bytes through a **Tunnel**. Its connections have their own admission pool and metrics and never count toward Visitor admission or Visitor metrics.
 _Avoid_: HTTP ingress, plaintext Visitor connection
 
 ## Readiness, drain, and shutdown

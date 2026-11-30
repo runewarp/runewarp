@@ -59,6 +59,7 @@ async fn prepared_endpoint_connects_from_validated_settings() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -128,6 +129,7 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -212,6 +214,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -476,6 +479,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -575,6 +579,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
                 public_hostname("api.example.test").into(),
             ],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -674,6 +679,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -777,6 +783,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -905,6 +912,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -1002,6 +1010,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
                 public_hostname("api.example.test").into(),
             ],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();
@@ -1128,6 +1137,7 @@ async fn endpoint_connects_to_self_signed_relay_and_rejects_ca_or_wrong_name_cer
             id: None,
             public_hostnames: vec![public_hostname("app.example.test").into()],
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+            http_redirect: true,
         }],
     )
     .unwrap();

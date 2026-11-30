@@ -339,13 +339,15 @@ impl TunnelRouter {
         self.first_apply_completed.load(Ordering::SeqCst)
     }
 
-    /// Whether the current snapshot routes `public_hostname` to some Tunnel, regardless of
-    /// connected Tunnel connections.
-    pub(crate) fn authorizes_public_hostname(&self, public_hostname: &PublicHostname) -> bool {
+    /// The `http-redirect` flag of the Tunnel the current snapshot routes `public_hostname` to,
+    /// regardless of connected Tunnel connections; `None` when no Tunnel authorizes it.
+    pub(crate) fn http_redirect_for_public_hostname(
+        &self,
+        public_hostname: &PublicHostname,
+    ) -> Option<bool> {
         self.authorization
             .current()
-            .tunnel_index_for_public_hostname(public_hostname)
-            .is_some()
+            .http_redirect_for_public_hostname(public_hostname)
     }
 
     #[cfg(test)]
@@ -970,6 +972,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -984,6 +987,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flipping_only_http_redirect_keeps_live_work_and_routing() -> io::Result<()> {
+        let identity = generate_test_endpoint_identity()?;
+        let hostname = public_hostname("app.example.test");
+        let tunnel = |http_redirect| RelayTunnelConfig {
+            id: Some(TunnelId::parse("tunnel-1").unwrap()),
+            public_hostnames: vec![hostname.clone().into()],
+            authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+            http_redirect,
+        };
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("tunnel.example.test"),
+            &[tunnel(true)],
+        )?;
+        let fixture = TunnelConnectionFixture::connect(&identity).await?;
+        router.register(fixture.relay_connection).await;
+        let TunnelRouteOutcome::Connected(route) = router.route_tunnel_connection(&hostname).await
+        else {
+            panic!("registered Tunnel connection must be routable");
+        };
+        let policy =
+            super::super::admission::RelayAdmissionPolicy::new(RelayAdmissionLimits::for_test());
+        let permit = policy
+            .try_admit_active_routed_stream()
+            .expect("test active work should be admitted");
+        let work = router
+            .register_active_visitor_work(&hostname, route, permit)
+            .expect("current route should register");
+
+        let dispatch = router
+            .replace_authorization(&relay_hostname("tunnel.example.test"), &[tunnel(false)])
+            .await?;
+
+        assert_eq!(dispatch.connections_closed, 0);
+        assert_eq!(dispatch.streams_reset, 0);
+        assert_eq!(router.active_stream_count(), 1);
+        assert_eq!(
+            router.http_redirect_for_public_hostname(&hostname),
+            Some(false)
+        );
+        assert!(matches!(
+            router.route_tunnel_connection(&hostname).await,
+            TunnelRouteOutcome::Connected(_)
+        ));
+        drop(work);
+        assert_eq!(router.active_stream_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn active_visitor_work_dropped_before_first_poll_releases_all_accounting()
     -> io::Result<()> {
         let endpoint_identity = generate_test_endpoint_identity()?;
@@ -994,6 +1046,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1042,6 +1095,7 @@ mod tests {
                 id: Some(TunnelId::parse("tunnel-1").unwrap()),
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&old_identity).await?;
@@ -1060,6 +1114,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
                     public_hostnames: vec![hostname.clone().into()],
                     authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -1098,6 +1153,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
+                http_redirect: true,
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1150,6 +1206,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
+                http_redirect: true,
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1236,6 +1293,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
 
@@ -1263,11 +1321,13 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-1").unwrap()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
                 RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
             ],
         )?;
@@ -1292,6 +1352,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-3").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -1331,11 +1392,13 @@ mod tests {
                 id: Some(TunnelId::parse("tunnel-1").unwrap()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
+                http_redirect: true,
             },
             RelayTunnelConfig {
                 id: Some(TunnelId::parse("tunnel-2").unwrap()),
                 public_hostnames: vec![public_hostname("api.example.test").into()],
                 authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
+                http_redirect: true,
             },
         ];
         let authorization = RelayAuthorization::from_managed_tunnels(
@@ -1382,6 +1445,7 @@ mod tests {
                         first_identity.endpoint_identity.clone(),
                         second_identity.endpoint_identity.clone(),
                     ],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -1431,11 +1495,13 @@ mod tests {
                     id: Some(id_a.clone()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
             ],
         )?;
@@ -1458,6 +1524,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             second_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                     RelayTunnelConfig {
                         id: Some(id_a.clone()),
@@ -1465,6 +1532,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             first_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                 ],
             )
@@ -1499,11 +1567,13 @@ mod tests {
                     id: Some(id_a.clone()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
+                    http_redirect: true,
                 },
             ],
         )?;
@@ -1526,11 +1596,13 @@ mod tests {
                         id: Some(id_a.clone()),
                         public_hostnames: vec![public_hostname("app.example.test").into()],
                         authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
+                        http_redirect: true,
                     },
                     RelayTunnelConfig {
                         id: Some(id_b.clone()),
                         public_hostnames: vec![public_hostname("api.example.test").into()],
                         authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
                     },
                 ],
             )
@@ -1564,6 +1636,7 @@ mod tests {
                 id: Some(TunnelId::parse("tunnel-1").unwrap()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
         assert_eq!(router.pool_count().await, 1);
@@ -1583,6 +1656,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             first_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -1590,6 +1664,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             second_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                 ],
             )
@@ -1611,6 +1686,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-4").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -1650,6 +1726,7 @@ mod tests {
                 id: Some(TunnelId::parse(id).unwrap()),
                 public_hostnames: vec![public_hostname(hostname).into()],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                http_redirect: true,
             };
         let router = TunnelRouter::configured_managed(
             &relay_hostname("tunnel.example.test"),
@@ -1788,6 +1865,7 @@ mod tests {
                     public_hostname("shared.example.test").into(),
                 ],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
 
@@ -1826,6 +1904,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             first_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -1833,6 +1912,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             second_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                 ],
             )
@@ -1870,6 +1950,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             generate_test_endpoint_identity()?.endpoint_identity,
                         ],
+                        http_redirect: true,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-5").unwrap()),
@@ -1877,6 +1958,7 @@ mod tests {
                         authorized_endpoint_identities: vec![
                             second_identity.endpoint_identity.clone(),
                         ],
+                        http_redirect: true,
                     },
                 ],
             )
@@ -1912,6 +1994,7 @@ mod tests {
                     public_hostname("api.example.test").into(),
                 ],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
 
@@ -1946,6 +2029,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -1979,6 +2063,7 @@ mod tests {
                 id: Some(TunnelId::parse("tunnel-1").unwrap()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
 
@@ -1989,6 +2074,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![second.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -2006,6 +2092,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-3").unwrap()),
                     public_hostnames: vec![],
                     authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await;
@@ -2038,6 +2125,7 @@ mod tests {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?;
 
@@ -2048,6 +2136,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await
@@ -2083,6 +2172,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
                     public_hostnames: vec![],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await;
@@ -2099,6 +2189,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -2115,6 +2206,7 @@ mod tests {
                     id: Some(TunnelId::parse("tunnel-a").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;
@@ -2158,6 +2250,7 @@ mod tests {
                 id: Some(tunnel_id.clone()),
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
+                http_redirect: true,
             }],
         )?);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2205,6 +2298,7 @@ mod tests {
                     id: Some(tunnel_id),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![new_identity.endpoint_identity.clone()],
+                    http_redirect: true,
                 }],
             )
             .await?;

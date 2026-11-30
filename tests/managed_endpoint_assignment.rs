@@ -347,6 +347,7 @@ impl ManagedEndpointHarness {
             id: managed.then(|| runewarp::TunnelId::parse("app").unwrap()),
             public_hostnames: vec![PublicHostname::try_from(APP_HOSTNAME).unwrap().into()],
             authorized_endpoint_identities: vec![self.endpoint_identity.clone()],
+            http_redirect: true,
         }];
         let authorization = if managed {
             RelayAuthorization::empty_managed()

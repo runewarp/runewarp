@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. One deliberate exception: Relay `tunnels[].http_redirect` is required on `/v1/` although an older Relay ignores it and keeps redirecting, so it follows the rollout order in the [Control checklist](#interoperability-checklist-for-control).
+Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -154,8 +154,8 @@ Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control m
 Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
-- each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases), and boolean `http_redirect`
-- `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. A missing value, `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
+- each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
+- `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
 - normalized Public hostname entries and Endpoint identities must be unique across the whole set; an exact entry under a wildcard is not a duplicate
@@ -180,6 +180,28 @@ Rules (as implemented):
 - each entry is a DNS hostname with optional port (default `443`); IP literals and URL schemes are rejected
 - addresses must be unique after normalization
 - at most 256 Relay addresses (see [Input and reporting limits](#input-and-reporting-limits))
+
+### Mirroring Static config
+
+Managed `input` mirrors the Static config it replaces. A field that has a Static counterpart takes the same requiredness, default and value rules, except for the deliberate differences below, so the same Tunnel or Relay list means the same thing in either mode. A field Core adds within `/v1/` is optional, and omitting it keeps the behaviour from before the field existed; a present field must still be valid, so `null` or the wrong JSON type is rejected.
+
+| Static key | Managed field | Required | Default |
+|---|---|---|---|
+| `relay.toml` `[[tunnel]]` | `tunnels` | Static: at least one block; Managed: key required, may be `[]` | — |
+| `tunnel[].hostnames` | `tunnels[].hostnames` | yes, non-empty | — |
+| `tunnel[].authorized-identities` | `tunnels[].authorized_identities` | yes, non-empty | — |
+| `tunnel[].http-redirect` | `tunnels[].http_redirect` | no | `true` |
+| `config.toml` `relays` | `relays` | Static: at least one entry; Managed: key required, may be `[]`; both at most 256 | port `443` per entry |
+
+Deliberate differences:
+
+- **Key spelling:** TOML keys are kebab-case and JSON fields snake_case, following each format's convention.
+- **Unknown fields:** Static config rejects them; Managed `input` ignores them, so Control can add fields an older Core can safely ignore.
+- **Empty lists:** `tunnels` and `relays` may be `[]`, an empty assignment from Control. Static mode has nothing to serve without them.
+- **Cross-checks against local config:** Static rejects an explicit `tunnel[].http-redirect` unless `http-redirect-listeners` is set. Managed accepts `http_redirect` on any Relay, where it has no effect without the listener, because Control cannot see a Relay's local listeners.
+- **Cardinality limits:** both modes cap Relay addresses at 256. Only Managed `input` caps Tunnels, Public hostnames and Endpoint identities, per [Input and reporting limits](#input-and-reporting-limits), to protect the Relay from Control; Static config is trusted local input.
+- **Managed-only fields:** `tunnels[].id`, `replacement_generation` and `drain` carry continuity, replacement and drain, which Static mode lacks.
+- **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes, because they name local backends, sockets and key material that Control should neither see nor control.
 
 ## Revision and reconciliation
 
@@ -426,7 +448,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Allow empty overall `tunnels` / `relays` collections
 - [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
 - [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again
-- [ ] Send a boolean `http_redirect` on every Relay Tunnel; a Relay rejects input without it. Deploy this Control before Relays that require it. A Relay older than the field ignores it and redirects every authorized hostname, so publish the first `false` only once every serving Relay understands it, and set every Tunnel back to `true` before rolling a Relay back past it
+- [ ] Send `http_redirect` only as a boolean, or omit it for `true`. A Relay older than the field ignores it and redirects every authorized hostname, so publish the first `false` only once every serving Relay understands it, and set every Tunnel back to `true` before rolling a Relay back past it
 - [ ] Emit SSE comment keepalives often enough that silence stays under 60 s (20 s cadence recommended)
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body

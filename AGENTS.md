@@ -2,6 +2,7 @@
 
 - Read `README.md`, `docs/architecture.md`, `docs/protocol.md`, and `docs/security.md` before changing runtime behavior. Read the other documents relevant to the area being changed.
 - Keep documentation up to date with implementation. If behavior or design changes, update the relevant docs in the same change.
+- When adding or changing a Managed `input` field, follow [Mirroring Static config](docs/managed.md#mirroring-static-config).
 - All documents (except for roadmap) should be evergreen and represent the current state of implementation, not planned state (unless otherwise mentioned).
 - Prioritize privacy, speed, security, ease of use, and simple designs.
 - Benchmark before adding complexity for performance. Prefer fewer allocations and proven wins.

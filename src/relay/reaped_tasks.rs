@@ -24,9 +24,9 @@ impl RelayTaskKind {
 
 /// Spawned Visitor intake or Tunnel handshake tasks.
 ///
-/// Every `spawn` first removes finished tasks, so storage holds at most the live tasks plus
-/// the one being spawned, however busy the listeners are; admission budgets bound the live
-/// tasks. A task that panics is caught inside the task, logged under its own connection
+/// Every `spawn` first removes finished tasks, so right after a spawn storage holds only the
+/// live tasks plus the new one, however busy the listeners are. Finished tasks linger only
+/// until the next spawn, and admission budgets bound the peak. A task that panics is caught inside the task, logged under its own connection
 /// context without the panic payload (Rust's panic hook still reports it on stderr), and
 /// ends like any other task, so a panic never crashes or wedges the Relay and its admission
 /// permits are released by unwinding.

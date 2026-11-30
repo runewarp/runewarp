@@ -283,7 +283,13 @@ async fn unknown_and_relay_hostnames_get_identical_misdirected_responses()
     let unknown = exchange(relay.redirect, &get("other.example.test", "/secret")).await?;
     let relay_host = exchange(relay.redirect, &get(RELAY, "/secret")).await?;
     let deep = exchange(relay.redirect, &get("a.b.preview.example.test", "/")).await?;
-    Response::parse(&unknown).assert_closing_empty(421);
+    let parsed = Response::parse(&unknown);
+    parsed.assert_closing_empty(421);
+    assert_eq!(
+        parsed.header("date"),
+        None,
+        "a Date header would make answers differ"
+    );
     assert_eq!(unknown, relay_host);
     assert_eq!(unknown, deep);
     relay.stop().await
@@ -624,7 +630,7 @@ async fn orderly_shutdown_stops_redirect_intake_immediately()
 }
 
 #[tokio::test]
-async fn redirect_bind_failure_fails_startup() -> Result<(), Box<dyn std::error::Error>> {
+async fn redirect_bind_failure_names_the_config_key() -> Result<(), Box<dyn std::error::Error>> {
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let hostname = RelayHostname::try_from(RELAY).expect("literal hostname");
     let authorization =

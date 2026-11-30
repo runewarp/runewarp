@@ -105,7 +105,7 @@ fn normalize_authority(value: &str) -> Option<PublicHostname> {
             if port.is_empty()
                 || port.len() > 5
                 || !port.bytes().all(|byte| byte.is_ascii_digit())
-                || port.parse::<u16>().is_err()
+                || port.parse::<u16>().map_or(true, |port| port == 0)
             {
                 return None;
             }
@@ -243,6 +243,7 @@ mod tests {
             &["app.example.test:"][..],
             &["app.example.test:http"][..],
             &["app.example.test:65536"][..],
+            &["app.example.test:0"][..],
             &["app.example.test:000080"][..],
             &["app_example.test"][..],
             &[""][..],

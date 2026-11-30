@@ -1,4 +1,4 @@
-//! Opt-in plaintext HTTP listener that only redirects Visitors to HTTPS.
+//! Opt-in plaintext HTTP listener that only redirects to HTTPS.
 //!
 //! The listener never forwards bytes through a Tunnel, never reads a request body and never
 //! logs request headers, paths or queries. It has its own bounded admission pool, so a port-80
@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use self::decision::Decision;
-use super::admission::VisitorAdmissionPermit;
+use super::admission::{AcceptBackoff, VisitorAdmissionPermit};
 use super::tunnel_router::TunnelRouter;
 use crate::metrics::{HttpRedirectOutcome, RelayMetrics};
 use crate::proxy_protocol::read_proxy_v2;
@@ -37,6 +37,8 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 /// Hyper's smallest read buffer, which also caps the request head.
 const MAX_BUF_SIZE: usize = 8 * 1024;
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Retry delay after an accept error that is not transient, matching the Visitor accept cap.
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 32;
 
 /// Validated `http-redirect-*` settings for one Relay runtime.
@@ -145,16 +147,25 @@ impl HttpRedirectListeners {
         }
         let mut connections = JoinSet::new();
         let mut cursor = 0;
+        let mut backoff = AcceptBackoff::default();
+        let mut not_before = None;
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.wait_started() => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = accept(&listeners, &mut cursor) => match accepted {
-                    Ok(stream) => admit(&context, stream, &mut connections),
-                    // Transient accept errors (for example EMFILE) must not end the listener;
-                    // back off briefly instead of spinning.
-                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                accepted = accept(&listeners, &mut cursor, not_before) => match accepted {
+                    Ok(stream) => {
+                        backoff.on_success();
+                        not_before = None;
+                        admit(&context, stream, &mut connections);
+                    }
+                    // Accept errors never end the listener or the Relay: redirects are
+                    // optional. Transient ones back off exponentially, any other at the cap.
+                    Err(error) => {
+                        let delay = backoff.on_error(&error).unwrap_or(MAX_ACCEPT_BACKOFF);
+                        not_before = Some(tokio::time::Instant::now() + delay);
+                    }
                 },
             }
         }
@@ -166,7 +177,14 @@ impl HttpRedirectListeners {
     }
 }
 
-async fn accept(listeners: &[TcpListener], cursor: &mut usize) -> io::Result<TcpStream> {
+async fn accept(
+    listeners: &[TcpListener],
+    cursor: &mut usize,
+    not_before: Option<tokio::time::Instant>,
+) -> io::Result<TcpStream> {
+    if let Some(not_before) = not_before {
+        tokio::time::sleep_until(not_before).await;
+    }
     std::future::poll_fn(|cx| {
         for offset in 0..listeners.len() {
             let index = (*cursor + offset) % listeners.len();
@@ -242,6 +260,8 @@ async fn serve_connection(
         });
     let result = hyper::server::conn::http1::Builder::new()
         .keep_alive(false)
+        // No `Date`, so unknown and revoked hostnames get byte-identical answers.
+        .auto_date_header(false)
         .max_buf_size(MAX_BUF_SIZE)
         .serve_connection(hyper_util::rt::TokioIo::new(io), service)
         .await;
@@ -346,12 +366,27 @@ impl WriteGate {
     }
 }
 
-const GATE_REFUSAL: &str = "http redirect response not decided";
+/// The write a closed [`WriteGate`] refused, recognisable in hyper's error chain by type.
+#[derive(Debug)]
+struct GateRefused;
+
+impl std::fmt::Display for GateRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("http redirect response not decided")
+    }
+}
+
+impl std::error::Error for GateRefused {}
 
 fn is_gate_refusal(error: &hyper::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
-        if current.to_string() == GATE_REFUSAL {
+        if current.is::<GateRefused>()
+            || current
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<GateRefused>())
+        {
             return true;
         }
         source = current.source();
@@ -381,7 +416,7 @@ impl AsyncWrite for GatedIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if !self.gate.is_open() {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, GATE_REFUSAL)));
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, GateRefused)));
         }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }

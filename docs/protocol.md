@@ -77,7 +77,7 @@ Each connection serves one HTTP/1.1 or HTTP/1.0 request with keep-alive off, a h
 
 The request is decided once its head parses:
 
-1. **Host.** Exactly one `Host` header is required. An optional valid `:port` is stripped, then a trailing `.`, then ASCII is lowercased, and the result must be a valid **Public hostname**. IP literals, wildcards, malformed ports and non-ASCII names fail.
+1. **Host.** Exactly one `Host` header is required. An optional `:port` of `1` to `65535` is stripped, then a trailing `.`, then ASCII is lowercased, and the result must be a valid **Public hostname**. IP literals, wildcards, malformed ports and non-ASCII names fail.
 2. **Target.** `CONNECT`, the asterisk form (`OPTIONS *`), the authority form, and an absolute form whose scheme is not `http` or whose hostname differs from `Host` fail. The path and query must start with `/` and hold only visible ASCII.
 3. **Readiness.** A Managed Relay answers `503 Service Unavailable` until its first valid Managed apply commits, so a booting instance never claims a hostname is unknown. A valid empty first publication completes the first apply; an invalid one does not. Relay certificate serving state is not consulted.
 4. **Authorization.** The current **Authorization snapshot** is read once. A hostname it routes to some Tunnel, exactly or by wildcard, redirects whether or not an Endpoint is connected. Any other valid hostname, including a revoked one and the **Relay hostname**, gets `421`.
@@ -90,13 +90,13 @@ The request is decided once its head parses:
 | Managed Relay before its first apply | `503 Service Unavailable` |
 | Unparsable or oversized head, control bytes the HTTP parser refuses, deadline, admission saturation, untrusted or malformed PROXY v2 | Close without writing a byte |
 
-Every response has an empty body with `Content-Length: 0`, `Cache-Control: no-store` and `Connection: close`. `Location` omits the port when `http-redirect-https-port` is `443`, never reflects the incoming port, and copies the raw encoded path and query verbatim. It always starts `https://<canonical-hostname>/`, so a `//` path cannot leave that host. Unknown and revoked hostnames receive byte-identical `421` responses.
+Every response has an empty body with `Content-Length: 0`, `Cache-Control: no-store` and `Connection: close`, and no `Date` header. `Location` omits the port when `http-redirect-https-port` is `443`, never reflects the incoming port, and copies the raw encoded path and query verbatim. It always starts `https://<canonical-hostname>/`, so a `//` path cannot leave that host. Unknown and revoked hostnames receive byte-identical `421` responses.
 
 The request body is never read. Hyper sends `100 Continue` only when the body is polled, so an `Expect: 100-continue` upload receives the final response at once and is never invited to send plaintext. Closing with unread request bytes may reset the connection after the response, as with the unauthorized TLS alert.
 
 The snapshot is read when the head finishes parsing, not when the socket was accepted. A socket opened before a revocation whose head completes afterwards sees the revoked snapshot; a response already decided finishes writing after a concurrent replacement.
 
-Redirect intake has its own admission pool of **256** connections globally and **32** per canonical source IP, separate from Visitor TLS intake, so a port-80 flood cannot starve TLS Visitors or active Visitor streams. Saturation closes the newest connection. Orderly shutdown and Managed drain close the redirect listeners at once; admitted connections finish under their own deadline unless shutdown turns fast, and never delay drain. Redirects are counted only by `runewarp_relay_http_redirects_*` [metrics](metrics.md), never as Visitors.
+Redirect intake has its own admission pool of **256** connections globally and **32** per canonical source IP, separate from Visitor TLS intake, so a port-80 flood cannot starve TLS Visitors or active Visitor streams. Saturation closes the newest connection. Orderly shutdown and Managed drain close the redirect listeners at once. Admitted connections finish under their own deadline or close when the Relay stops, whichever comes first; Fast shutdown closes them at once. They never delay drain. Redirects are counted only by `runewarp_relay_http_redirects_*` [metrics](metrics.md), never as Visitors.
 
 ## Relay admission and overload
 

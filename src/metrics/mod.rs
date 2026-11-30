@@ -28,8 +28,9 @@ pub(crate) use self::endpoint::{
 };
 pub(crate) use self::listener::MetricsListener;
 pub(crate) use self::relay::{
-    AcmeMetricEvent, AdmissionInUse, RelayAdmissionGauges, RelayMetrics, TunnelCloseReason,
-    TunnelRejectReason, VisitorCloseOutcome, VisitorDirection, VisitorRejectReason, VisitorTracker,
+    AcmeMetricEvent, AdmissionInUse, HttpRedirectOutcome, RelayAdmissionGauges, RelayMetrics,
+    TunnelCloseReason, TunnelRejectReason, VisitorCloseOutcome, VisitorDirection,
+    VisitorRejectReason, VisitorTracker,
 };
 
 /// Crate version plus the short build commit for `-dev` builds, as `--version` prints it.

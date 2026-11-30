@@ -30,17 +30,26 @@ fn relay_config_defaults_and_accepts_listener_arrays() -> Result<(), Box<dyn std
     write_relay_cert(directory.path(), "tunnel.example.test")?;
     let path = directory.path().join("relay.toml");
 
-    for (bindings, visitor, tunnel, readiness, metrics) in [
-        ("", vec!["0.0.0.0:443"], vec!["0.0.0.0:443"], vec![], vec![]),
+    for (bindings, visitor, tunnel, readiness, metrics, redirect) in [
+        (
+            "",
+            vec!["0.0.0.0:443"],
+            vec!["0.0.0.0:443"],
+            vec![],
+            vec![],
+            vec![],
+        ),
         (
             r#"visitor-listeners = ["127.0.0.1:8443", "[::1]:8443"]
 tunnel-listeners = ["127.0.0.1:9443", "[::1]:9443"]
 readiness-listeners = ["127.0.0.1:9000", "[::1]:9000"]
-metrics-listeners = ["127.0.0.1:9100", "[::1]:9100"]"#,
+metrics-listeners = ["127.0.0.1:9100", "[::1]:9100"]
+http-redirect-listeners = ["127.0.0.1:8080", "[::1]:8080"]"#,
             vec!["127.0.0.1:8443", "[::1]:8443"],
             vec!["127.0.0.1:9443", "[::1]:9443"],
             vec!["127.0.0.1:9000", "[::1]:9000"],
             vec!["127.0.0.1:9100", "[::1]:9100"],
+            vec!["127.0.0.1:8080", "[::1]:8080"],
         ),
     ] {
         fs::write(
@@ -66,6 +75,8 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         assert_eq!(config.tunnel_connection_bind_addresses, parse_all(tunnel)?);
         assert_eq!(config.readiness_bind_addresses, parse_all(readiness)?);
         assert_eq!(config.metrics_bind_addresses, parse_all(metrics)?);
+        assert_eq!(config.http_redirect_bind_addresses, parse_all(redirect)?);
+        assert_eq!(config.http_redirect_https_port, 443);
     }
     Ok(())
 }
@@ -80,6 +91,7 @@ fn relay_config_rejects_scalar_for_plural_listener_keys() -> Result<(), Box<dyn 
         "tunnel-listeners",
         "readiness-listeners",
         "metrics-listeners",
+        "http-redirect-listeners",
     ] {
         for (value, expected) in [
             (r#""127.0.0.1:443""#, "expected a sequence"),
@@ -113,6 +125,7 @@ fn relay_config_validates_all_listener_arrays_1_to_8_distinct()
         "tunnel-listeners",
         "readiness-listeners",
         "metrics-listeners",
+        "http-redirect-listeners",
     ] {
         for (value, expected) in [
             ("[]".to_owned(), "must contain 1 to 8 distinct addresses"),
@@ -188,6 +201,7 @@ visitor-listeners = [{addresses}]
 tunnel-listeners = [{addresses}]
 readiness-listeners = [{addresses}]
 metrics-listeners = [{addresses}]
+http-redirect-listeners = [{addresses}]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
@@ -200,8 +214,68 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
         assert_eq!(config.tunnel_connection_bind_addresses.len(), count);
         assert_eq!(config.readiness_bind_addresses.len(), count);
         assert_eq!(config.metrics_bind_addresses.len(), count);
+        assert_eq!(config.http_redirect_bind_addresses.len(), count);
     }
     Ok(())
+}
+
+fn relay_config_with(settings: &str) -> Result<runewarp::RelayConfig, String> {
+    let directory = tempdir().map_err(|error| error.to_string())?;
+    write_relay_cert(directory.path(), "tunnel.example.test").map_err(|error| error.to_string())?;
+    let path = directory.path().join("relay.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+{settings}
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    load_relay_config(&path).map_err(|error| error.to_string())
+}
+
+#[test]
+fn relay_config_accepts_http_redirect_https_port_with_redirect_listeners() {
+    for (port, expected) in [("1", 1), ("8443", 8443), ("65535", 65535)] {
+        let config = relay_config_with(&format!(
+            "http-redirect-listeners = [\"127.0.0.1:80\"]\nhttp-redirect-https-port = {port}"
+        ))
+        .expect("valid redirect port");
+        assert_eq!(config.http_redirect_https_port, expected);
+    }
+}
+
+#[test]
+fn relay_config_rejects_invalid_http_redirect_https_port() {
+    for (settings, expected) in [
+        (
+            "http-redirect-listeners = [\"127.0.0.1:80\"]\nhttp-redirect-https-port = 0",
+            "http-redirect-https-port must be between 1 and 65535",
+        ),
+        (
+            "http-redirect-listeners = [\"127.0.0.1:80\"]\nhttp-redirect-https-port = 65536",
+            "http-redirect-https-port must be between 1 and 65535",
+        ),
+        (
+            "http-redirect-listeners = [\"127.0.0.1:80\"]\nhttp-redirect-https-port = -1",
+            "http-redirect-https-port must be between 1 and 65535",
+        ),
+        (
+            "http-redirect-https-port = 443",
+            "http-redirect-https-port requires http-redirect-listeners",
+        ),
+    ] {
+        let error = relay_config_with(settings).expect_err("invalid redirect port must fail");
+        assert!(error.contains(expected), "{settings}: {error}");
+    }
 }
 
 #[test]

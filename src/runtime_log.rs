@@ -591,6 +591,19 @@ pub fn relay_readiness_listener_enabled(bind_address: SocketAddr) {
     );
 }
 
+pub fn relay_http_redirect_listener_enabled(bind_address: SocketAddr) {
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "relay http redirect listener enabled",
+            [
+                ("bind-address", Cow::Owned(bind_address.to_string())),
+                ("kind", Cow::Borrowed("redirect-only")),
+            ],
+        ),
+    );
+}
+
 pub fn relay_readiness_gained(bind_address: SocketAddr) {
     emit(
         EventLevel::Info,

@@ -207,6 +207,12 @@ impl PreparedRelay {
             config.visitor_proxy_trusted_networks.clone(),
             acme_runtime.clone(),
             generation,
+            (!config.http_redirect_bind_addresses.is_empty()).then(|| {
+                crate::relay::HttpRedirectSettings {
+                    bind_addrs: config.http_redirect_bind_addresses.clone(),
+                    https_port: config.http_redirect_https_port,
+                }
+            }),
         )
         .await
         .map_err(RelayStartupError::Bind)?;
@@ -245,6 +251,11 @@ impl PreparedRelay {
 
     pub fn readiness_addrs(&self) -> Vec<SocketAddr> {
         self.relay.readiness_addrs()
+    }
+
+    /// Bound `http-redirect-listeners` addresses; empty when redirects are off.
+    pub fn http_redirect_addrs(&self) -> Vec<SocketAddr> {
+        self.relay.http_redirect_addrs()
     }
 
     /// First bound metrics scrape address, if any `metrics-listeners` entry bound.
@@ -1537,6 +1548,8 @@ mod tests {
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
+            http_redirect_bind_addresses: Vec::new(),
+            http_redirect_https_port: 443,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -1568,6 +1581,8 @@ mod tests {
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
+            http_redirect_bind_addresses: Vec::new(),
+            http_redirect_https_port: 443,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -2071,6 +2086,8 @@ mod tests {
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
+            http_redirect_bind_addresses: Vec::new(),
+            http_redirect_https_port: 443,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),
@@ -2302,6 +2319,8 @@ mod tests {
             tunnel_connection_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
+            http_redirect_bind_addresses: Vec::new(),
+            http_redirect_https_port: 443,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             visitor_proxy_protocol: None,
             visitor_proxy_trusted_networks: Vec::new(),

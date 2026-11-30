@@ -9,8 +9,9 @@ This document describes Runewarp's wire behavior and runtime invariants.
 | `visitor-listeners` (default `["0.0.0.0:443"]`/tcp) | Visitor TLS | Read ClientHello, extract SNI, and route raw bytes without terminating customer TLS |
 | `visitor-listeners` (same TCP listeners) | Relay ACME for `hostname` | Terminate only when SNI matches `hostname` and ALPN is `acme-tls/1` |
 | `tunnel-listeners` (default `["0.0.0.0:443"]`/udp) | Endpoint **Tunnel connections** | HTTP/3 over QUIC/TLS with ALPN `h3` |
+| `http-redirect-listeners` (opt-in)/tcp | Plaintext HTTP/1.x | Answer locally with a redirect to HTTPS; never forward through a Tunnel ([HTTP redirect listener](#http-redirect-listener)) |
 
-`visitor-listeners` and `tunnel-listeners` are array-only keys accepting 1 to 8 distinct literal socket addresses (empty arrays are rejected; omitting either defaults to `["0.0.0.0:443"]`). Optional `readiness-listeners` and `metrics-listeners` follow the same 1 to 8 address array rule. Each address owns a listener; every listener shares the same Relay authorization, Tunnel pools, runtime generation, and admission limits. Startup binds all mandatory addresses (Visitor, Tunnel, readiness) before accepting work; any bind failure releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
+`visitor-listeners` and `tunnel-listeners` are array-only keys accepting 1 to 8 distinct literal socket addresses (empty arrays are rejected; omitting either defaults to `["0.0.0.0:443"]`). Optional `readiness-listeners`, `metrics-listeners` and `http-redirect-listeners` follow the same 1 to 8 address array rule. Each address owns a listener; every listener shares the same Relay authorization, Tunnel pools, runtime generation, and admission limits. Startup binds all mandatory addresses (Visitor, Tunnel, readiness, HTTP redirect) before accepting work; any bind failure releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
 
 ## Public TLS routing
 
@@ -68,6 +69,35 @@ The Relay sends the fixed 7-byte plaintext TLS alert record `15 03 03 00 02 02 7
 - **Distinguishability.** Because a Tunnel with no active Tunnel connection still drops silently, a Visitor can tell an unauthorized hostname from an authorized one whose Endpoint is offline. No certificate or customer identity is disclosed either way.
 - **Placed Visitors.** Revoking a hostname under an already placed Visitor resets its Tunnel stream and closes the Visitor connection. No plaintext alert is ever written into an established TLS session.
 
+## HTTP redirect listener
+
+`http-redirect-listeners` is the one plaintext exception on the Relay's public edge. It answers a Visitor that arrives over ordinary HTTP with a local response and never forwards plaintext through a Tunnel, so customer TLS still terminates only at the Endpoint or Local backend. It is off unless configured.
+
+Each connection serves one HTTP/1.1 or HTTP/1.0 request with keep-alive off, a hyper read buffer of 8 KiB that also caps the request head, and a **5-second** deadline covering any PROXY v2 header, the request head and the response. When `visitor-proxy-protocol = "v2"` is set, the same trusted-peer check and strict PROXY v2 header apply before HTTP parsing, and the per-source limit uses the canonical source.
+
+The request is decided once its head parses:
+
+1. **Host.** Exactly one `Host` header is required. An optional valid `:port` is stripped, then a trailing `.`, then ASCII is lowercased, and the result must be a valid **Public hostname**. IP literals, wildcards, malformed ports and non-ASCII names fail.
+2. **Target.** `CONNECT`, the asterisk form (`OPTIONS *`), the authority form, and an absolute form whose scheme is not `http` or whose hostname differs from `Host` fail. The path and query must start with `/` and hold only visible ASCII.
+3. **Readiness.** A Managed Relay answers `503 Service Unavailable` until its first valid Managed apply commits, so a booting instance never claims a hostname is unknown. A valid empty first publication completes the first apply; an invalid one does not. Relay certificate serving state is not consulted.
+4. **Authorization.** The current **Authorization snapshot** is read once. A hostname it routes to some Tunnel, exactly or by wildcard, redirects whether or not an Endpoint is connected. Any other valid hostname, including a revoked one and the **Relay hostname**, gets `421`.
+
+| Outcome | Response |
+| --- | --- |
+| Authorized Public hostname, any method except `CONNECT` | `308 Permanent Redirect` with `Location: https://<canonical-hostname>[:<http-redirect-https-port>]<raw-path-and-query>` |
+| Valid hostname not in the snapshot, or the Relay hostname | `421 Misdirected Request` |
+| Unusable `Host`, method or target | `400 Bad Request` |
+| Managed Relay before its first apply | `503 Service Unavailable` |
+| Unparsable or oversized head, control bytes the HTTP parser refuses, deadline, admission saturation, untrusted or malformed PROXY v2 | Close without writing a byte |
+
+Every response has an empty body with `Content-Length: 0`, `Cache-Control: no-store` and `Connection: close`. `Location` omits the port when `http-redirect-https-port` is `443`, never reflects the incoming port, and copies the raw encoded path and query verbatim. It always starts `https://<canonical-hostname>/`, so a `//` path cannot leave that host. Unknown and revoked hostnames receive byte-identical `421` responses.
+
+The request body is never read. Hyper sends `100 Continue` only when the body is polled, so an `Expect: 100-continue` upload receives the final response at once and is never invited to send plaintext. Closing with unread request bytes may reset the connection after the response, as with the unauthorized TLS alert.
+
+The snapshot is read when the head finishes parsing, not when the socket was accepted. A socket opened before a revocation whose head completes afterwards sees the revoked snapshot; a response already decided finishes writing after a concurrent replacement.
+
+Redirect intake has its own admission pool of **256** connections globally and **32** per canonical source IP, separate from Visitor TLS intake, so a port-80 flood cannot starve TLS Visitors or active Visitor streams. Saturation closes the newest connection. Orderly shutdown and Managed drain close the redirect listeners at once; admitted connections finish under their own deadline unless shutdown turns fast, and never delay drain. Redirects are counted only by `runewarp_relay_http_redirects_*` [metrics](metrics.md), never as Visitors.
+
 ## Relay admission and overload
 
 Relay admission uses fixed production maxima; these are runtime safety policy, not operator configuration. Unix startup can lower pending Visitor, pending-open and active routed-stream capacities to fit the fd allowance, as documented in [configuration](configuration.md#file-descriptor-capacity).
@@ -82,6 +112,7 @@ Relay admission uses fixed production maxima; these are runtime safety policy, n
 | Active Tunnel connections | **4,096** globally | Complete authentication, then close the newest connection |
 | Active Tunnel connections in one Tunnel pool | **256** | Close the newest connection; keep existing pool members |
 | Active Tunnel connections for one Endpoint identity | **64** globally | Close the newest connection; keep existing connections for that identity |
+| HTTP redirect connections | **256** globally, **32** per canonical source IP | Close the newest socket without a response; Visitor TLS intake is unaffected |
 
 The global slot protects PROXY header and ClientHello intake. The per-source slot uses the direct socket source or the validated tuple from a trusted strict-PROXY peer. Core never trusts `Forwarded`, `X-Forwarded-For`, or PROXY bytes from an untrusted peer. Both slots stay held through Tunnel selection and are released on any intake or routing drop, before ACME challenge handling or Tunnel stream opening, or after the bounded unauthorized alert write.
 

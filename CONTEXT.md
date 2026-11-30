@@ -256,6 +256,10 @@ _Avoid_: drain, local close, cancelled
 The one-shot **Static mode** signal emitted when an **Endpoint instance** establishes its first authenticated **Tunnel connection** to a configured **Relay address**.
 _Avoid_: Endpoint assignment convergence, Relay readiness
 
+**HTTP redirect listener**:
+An opt-in plaintext TCP listener on a **Relay instance** that answers each HTTP request locally, redirecting authorized **Public hostnames** to HTTPS. It never forwards bytes through a **Tunnel**, and its connections are not **Visitors** for admission or metrics.
+_Avoid_: HTTP ingress, plaintext Visitor, port-80 Visitor
+
 ## Readiness, drain, and shutdown
 
 **Relay readiness**:

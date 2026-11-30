@@ -6,7 +6,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 
 - choose system trust or an explicit `ca-file` bundle deliberately for every Relay and Control connection
 - protect Endpoint and Relay identity keys, Relay and Service TLS private keys, and explicit ACME state directories
-- expose only the intended Visitor TCP, Tunnel UDP, readiness, metrics, and Control listeners; every configured listener address opens a listener
+- expose only the intended Visitor TCP, Tunnel UDP, readiness, metrics, HTTP redirect, and Control listeners; every configured listener address opens a listener
 - bind `metrics-listeners` to loopback or a private network; the [metrics](metrics.md) listener has no authentication or TLS, though its series carry no hostnames, addresses, identities or Tunnel IDs
 - leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
 - account for the Relay's visibility into SNI, Visitor source addresses, timing, and byte counts
@@ -17,7 +17,8 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 
 | Visible to the Relay | Not visible to the Relay |
 | --- | --- |
-| Initial ClientHello bytes and metadata, including **Public hostname** from SNI and offered ALPN | HTTP headers and bodies |
+| Initial ClientHello bytes and metadata, including **Public hostname** from SNI and offered ALPN | HTTP headers and bodies inside TLS |
+| With `http-redirect-listeners`, the plaintext HTTP request head a Visitor sends before being redirected | Any request body; the redirect listener never reads one |
 | Canonical Visitor source and original destination IP addresses and ports | Application plaintext |
 | Connection timing and byte counts | Local backend TLS private keys |
 | Authenticated **Endpoint identity** | Decrypted customer traffic |
@@ -69,7 +70,9 @@ Runtime diagnostics follow the same boundary.
 - the Relay bounds initial ClientHello intake by time, size, global capacity, and canonical source IP; strict PROXY v2 metadata is trusted only from configured peer CIDRs
 - the Relay routes only **Public hostnames** explicitly authorized on the matched **Tunnel**, exactly or by a **Wildcard Public hostname**; a wildcard grants every matching label, including names with no DNS record, so operators scope wildcards to subtrees they control
 - the **Relay hostname** never routes to a Tunnel, even when a wildcard covers it
-- public traffic must be TLS
+- traffic forwarded through a Tunnel must be TLS
+- the opt-in HTTP redirect listener answers plaintext HTTP locally with an empty redirect, `421`, `400` or `503` and forwards nothing; it never reads a request body, never logs request headers, paths or queries, and never counts as a Visitor ([protocol](protocol.md#http-redirect-listener))
+- unknown and revoked hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata; authorized hostnames redirect even when their Endpoint is offline, so the redirect listener reveals which hostnames are authorized
 - non-TLS traffic and TLS without SNI are dropped
 - a Visitor naming an unauthorized **Public hostname** receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity
@@ -101,6 +104,7 @@ The Tunnel event stream contains only the opaque Relay runtime generation and an
 The Relay and Endpoint bound work at each public or authenticated trust boundary before it can consume unbounded runtime resources. All Relay bind addresses share these limits, authorization and Tunnel pools; adding a listener grants no extra admission capacity:
 
 - per-source Visitor limits use the canonical source only after direct or trusted-PROXY tuple resolution
+- HTTP redirect intake has its own bounded global and per-source pool, so plaintext floods cannot consume Visitor TLS admission
 - saturation rejects the newest work and never evicts a healthy Tunnel connection
 - authorization replacement commits routing and handshake admission together, then selectively revokes only affected connections or streams
 - existing healthy connections remain accounted for when managed pool continuity changes

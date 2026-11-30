@@ -392,6 +392,19 @@ impl VisitorIntake {
         trace: TracedStage,
     ) -> Option<RoutedVisitor> {
         if let Some(visitor_tls_config) = self.visitor_tls_config.clone() {
+            // Challenges hold their own budget, so a stalled one never holds Visitor intake
+            // capacity, and a flood of them cannot grow without bound.
+            let permit = match self.admission_policy.try_admit_acme_challenge() {
+                Ok(permit) => permit,
+                Err(rejection) => {
+                    self.admission_policy.report_saturation(rejection);
+                    visitor.reject(VisitorRejectReason::AdmissionAcmeChallenge);
+                    trace.finish("rejected");
+                    return None;
+                }
+            };
+            self.admission_policy
+                .report_recovery(&[AdmissionLimit::AcmeChallenges]);
             visitor.acme_challenge();
             trace.finish("acme_challenge");
             self.tunnel_router
@@ -401,6 +414,8 @@ impl VisitorIntake {
                 visitor_tls_config,
                 relay_hostname,
                 buffered_bytes,
+                timeout: self.admission_policy.limits().acme_challenge_timeout,
+                _permit: permit,
             }))
         } else {
             runtime_log::relay_route(
@@ -535,7 +550,7 @@ impl AfterVisitorSpan {
     {
         match self {
             Self::Placed(placed) => placed.proxy().await,
-            Self::AcmeChallenge(challenge) => challenge.serve().await,
+            Self::AcmeChallenge(challenge) => challenge.serve(shutdown).await,
             Self::Unauthorized {
                 rejection,
                 mut visitor_stream,
@@ -702,6 +717,10 @@ struct AcmeChallengeRoute {
     visitor_tls_config: Arc<rustls::ServerConfig>,
     relay_hostname: PublicHostname,
     buffered_bytes: Vec<u8>,
+    /// Deadline for TLS accept and TLS shutdown together.
+    timeout: std::time::Duration,
+    /// Challenge capacity, released when the challenge ends, however it ends.
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// A TLS-ALPN-01 challenge for the Relay hostname, answered with the ACME certificate.
@@ -711,13 +730,20 @@ struct AcmeChallenge {
 }
 
 impl AcmeChallenge {
-    async fn serve(self) {
+    /// Answer the challenge until it completes, fails, reaches its deadline or `shutdown`
+    /// starts. Dropping the route on return releases its challenge capacity.
+    async fn serve<Shutdown>(self, shutdown: Shutdown)
+    where
+        Shutdown: std::future::Future<Output = ()>,
+    {
         let Self {
             route:
                 AcmeChallengeRoute {
                     visitor_tls_config,
                     relay_hostname,
                     buffered_bytes,
+                    timeout,
+                    _permit,
                 },
             visitor_stream,
         } = self;
@@ -728,11 +754,17 @@ impl AcmeChallenge {
             AcmeEvent::ChallengeHandled,
         );
         let acceptor = TlsAcceptor::from(visitor_tls_config);
-        if let Ok(mut tls_stream) = acceptor
-            .accept(PrefixedStream::new(buffered_bytes, visitor_stream))
-            .await
-        {
-            let _ = tls_stream.shutdown().await;
+        let challenge = async {
+            if let Ok(mut tls_stream) = acceptor
+                .accept(PrefixedStream::new(buffered_bytes, visitor_stream))
+                .await
+            {
+                let _ = tls_stream.shutdown().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(timeout, challenge) => {}
+            () = shutdown => {}
         }
     }
 }
@@ -1984,6 +2016,166 @@ mod tests {
             assert_eq!(sample(&text, &series), Some(0.0), "{series}");
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_acme_challenges_with_a_certificate_are_capped_then_time_out() -> io::Result<()>
+    {
+        let challenge_timeout = Duration::from_millis(300);
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            max_active_acme_challenges: 2,
+            acme_challenge_timeout: challenge_timeout,
+            ..RelayAdmissionLimits::for_test()
+        });
+        let (_certificate, visitor_tls_config) = make_visitor_tls_config("tunnel.example.test")?;
+        let intake = VisitorIntake::new(
+            relay_hostname("tunnel.example.test"),
+            TunnelRouter::single(vec![public_hostname("app.example.test")])?,
+            Some(visitor_tls_config),
+            policy.clone(),
+        )?;
+        let metrics = intake.tunnel_router.metrics();
+        let listener = TcpListener::bind(localhost(0)).await?;
+        timeout(Duration::from_secs(10), async {
+            let started = tokio::time::Instant::now();
+            let mut stalled = Vec::new();
+            for _ in 0..2 {
+                stalled.push(stalled_acme_challenge(&listener, &intake, None).await?);
+            }
+            eventually_metric(
+                &metrics,
+                r#"runewarp_acme_events_total{event="challenge_handled"}"#,
+                2.0,
+            )
+            .await?;
+
+            // Over budget: closed at once, before any TLS work.
+            let mut rejected = stalled_acme_challenge(&listener, &intake, None).await?;
+            let mut response = Vec::new();
+            let _ = timeout(Duration::from_secs(1), rejected.read_to_end(&mut response))
+                .await
+                .map_err(|_| timeout_error("an over-budget challenge should close at once"))?;
+            assert!(response.is_empty(), "{response:?}");
+            eventually_metric(
+                &metrics,
+                r#"runewarp_relay_visitors_rejected_total{reason="admission_acme_challenge"}"#,
+                1.0,
+            )
+            .await?;
+
+            // Stalled challenges close at the deadline and release their capacity.
+            for mut challenge in stalled {
+                let _ = challenge.read_to_end(&mut Vec::new()).await;
+            }
+            assert!(started.elapsed() >= challenge_timeout);
+            wait_for_acme_capacity(&policy, 2).await
+        })
+        .await
+        .map_err(|_| timeout_error("stalled challenges should time out"))?
+    }
+
+    #[tokio::test]
+    async fn acme_challenges_without_a_certificate_are_capped_and_release_capacity()
+    -> io::Result<()> {
+        #[derive(Debug)]
+        struct NoChallengeCertificate;
+
+        impl rustls::server::ResolvesServerCert for NoChallengeCertificate {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                None
+            }
+        }
+
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            max_active_acme_challenges: 1,
+            ..RelayAdmissionLimits::for_test()
+        });
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoChallengeCertificate));
+        config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+        let intake = VisitorIntake::new(
+            relay_hostname("tunnel.example.test"),
+            TunnelRouter::single(vec![public_hostname("app.example.test")])?,
+            Some(Arc::new(config)),
+            policy.clone(),
+        )?;
+        let metrics = intake.tunnel_router.metrics();
+        let listener = TcpListener::bind(localhost(0)).await?;
+        timeout(Duration::from_secs(10), async {
+            let held = policy
+                .try_admit_acme_challenge()
+                .map_err(|_| io::Error::other("the budget should start empty"))?;
+            let mut rejected = stalled_acme_challenge(&listener, &intake, None).await?;
+            let mut response = Vec::new();
+            let _ = rejected.read_to_end(&mut response).await;
+            assert!(response.is_empty(), "{response:?}");
+            eventually_metric(
+                &metrics,
+                r#"runewarp_relay_visitors_rejected_total{reason="admission_acme_challenge"}"#,
+                1.0,
+            )
+            .await?;
+            drop(held);
+
+            // An admitted challenge with no certificate fails and frees its slot each time.
+            for handled in 1..=3_u32 {
+                let mut challenge = stalled_acme_challenge(&listener, &intake, None).await?;
+                let _ = challenge.read_to_end(&mut Vec::new()).await;
+                eventually_metric(
+                    &metrics,
+                    r#"runewarp_acme_events_total{event="challenge_handled"}"#,
+                    f64::from(handled),
+                )
+                .await?;
+                wait_for_acme_capacity(&policy, 1).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| timeout_error("challenges without a certificate should end"))?
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_stalled_acme_challenges() -> io::Result<()> {
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            max_active_acme_challenges: 1,
+            acme_challenge_timeout: Duration::from_secs(60),
+            ..RelayAdmissionLimits::for_test()
+        });
+        let (_certificate, visitor_tls_config) = make_visitor_tls_config("tunnel.example.test")?;
+        let intake = VisitorIntake::new(
+            relay_hostname("tunnel.example.test"),
+            TunnelRouter::single(vec![public_hostname("app.example.test")])?,
+            Some(visitor_tls_config),
+            policy.clone(),
+        )?;
+        let metrics = intake.tunnel_router.metrics();
+        let shutdown = crate::shutdown::OrderlyShutdown::new(
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+        );
+        let listener = TcpListener::bind(localhost(0)).await?;
+        timeout(Duration::from_secs(5), async {
+            let mut challenge =
+                stalled_acme_challenge(&listener, &intake, Some(shutdown.clone())).await?;
+            eventually_metric(
+                &metrics,
+                r#"runewarp_acme_events_total{event="challenge_handled"}"#,
+                1.0,
+            )
+            .await?;
+            assert!(policy.try_admit_acme_challenge().is_err());
+
+            shutdown.begin_graceful();
+            let _ = challenge.read_to_end(&mut Vec::new()).await;
+            wait_for_acme_capacity(&policy, 1).await
+        })
+        .await
+        .map_err(|_| timeout_error("shutdown should cancel a stalled challenge"))?
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3352,6 +3544,43 @@ mod tests {
             Some(0.0)
         );
         Ok(())
+    }
+
+    /// Accept one Visitor that offers `acme-tls/1` for the Relay hostname, then stalls.
+    async fn stalled_acme_challenge(
+        listener: &TcpListener,
+        intake: &VisitorIntake,
+        shutdown: Option<crate::shutdown::OrderlyShutdown>,
+    ) -> io::Result<TcpStream> {
+        let mut config = rustls::ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+        let mut tls = ClientConnection::new(
+            Arc::new(config),
+            ServerName::try_from("tunnel.example.test").map_err(io::Error::other)?,
+        )
+        .map_err(io::Error::other)?;
+        let mut hello = Vec::new();
+        tls.write_tls(&mut hello)?;
+        let mut visitor = TcpStream::connect(listener.local_addr()?).await?;
+        let (visitor_stream, _) = listener.accept().await?;
+        intake.accept(visitor_stream, shutdown);
+        visitor.write_all(&hello).await?;
+        Ok(visitor)
+    }
+
+    /// Wait until `count` challenge permits are free at once.
+    async fn wait_for_acme_capacity(policy: &RelayAdmissionPolicy, count: usize) -> io::Result<()> {
+        loop {
+            let permits = (0..count)
+                .map_while(|_| policy.try_admit_acme_challenge().ok())
+                .collect::<Vec<_>>();
+            if permits.len() == count {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     fn spawn_intake_task(

@@ -126,16 +126,9 @@ impl TunnelConnectionStreamHandler {
             );
             visitor.reject(EndpointVisitorRejectReason::NoService);
             trace.finish("rejected");
-            // Answer as the Relay does for a name no Tunnel owns, so a Visitor cannot tell the
-            // two rejections apart. Counted and the span ended first, so a slow write cannot
-            // reclassify it; the Relay pipes these bytes and the FIN to the Visitor unchanged.
-            send_unrecognized_name_alert(
-                &mut stream,
-                tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT,
-                std::future::pending(),
-            )
-            .await;
-            return Ok(None);
+            // Counted and the span ended first, so a slow alert write cannot reclassify or
+            // lengthen the rejection.
+            return Ok(Some(AfterEndpointVisitorSpan::UnrecognizedName { stream }));
         };
 
         if service.tls_mode == EndpointTlsMode::Terminate {
@@ -375,11 +368,26 @@ enum AfterEndpointVisitorSpan<'a> {
         challenge_tls_config: &'a Arc<rustls::ServerConfig>,
         _visitor: EndpointVisitor,
     },
+    /// No Service matches. The stream is owed only the alert the Relay sends for a name no
+    /// Tunnel owns, so a Visitor cannot tell the two rejections apart. The Relay forwards
+    /// these bytes and the FIN to the Visitor unchanged.
+    UnrecognizedName {
+        stream: EndpointTunnelStream,
+    },
 }
 
 impl AfterEndpointVisitorSpan<'_> {
     async fn run(self, handler: &TunnelConnectionStreamHandler) -> io::Result<()> {
         match self {
+            Self::UnrecognizedName { mut stream } => {
+                send_unrecognized_name_alert(
+                    &mut stream,
+                    tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT,
+                    std::future::pending(),
+                )
+                .await;
+                Ok(())
+            }
             Self::Passthrough(passthrough) => passthrough.proxy(handler).await,
             Self::Terminated(terminated) => terminated.proxy(handler).await,
             Self::AcmeChallenge {
@@ -885,7 +893,7 @@ mod tests {
         let response = timeout(Duration::from_secs(1), read_to_end(&mut tunnel_recv, 16))
             .await
             .map_err(|_| timeout_error("alert should arrive"))??;
-        assert_eq!(response, crate::tls_alert::UNRECOGNIZED_NAME_ALERT);
+        assert_eq!(response, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70]);
         handler
             .await
             .map_err(|error| join_error("stream handler task failed", error))?

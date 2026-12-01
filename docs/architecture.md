@@ -111,7 +111,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 6. If that Tunnel has no active **Tunnel connection**, the Relay drops the connection.
 7. Otherwise, one Tunnel-framing module writes the canonical Visitor tuple followed by the original encrypted bytes over the selected Tunnel connection.
 8. The receiving **Endpoint instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.
-9. If no Endpoint Service matches, the Endpoint rejects the stream.
+9. If no Endpoint Service matches, the Endpoint writes the same best-effort `unrecognized_name(112)` alert into the Tunnel stream and finishes it, and the Relay forwards it to the Visitor, so a Visitor sees the same rejection as in step 5.
 10. The Local backend terminates TLS and serves the application.
 
 ### Terminate (opt-in per Service)

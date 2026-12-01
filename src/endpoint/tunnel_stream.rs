@@ -20,6 +20,7 @@ use crate::metrics::{
 use crate::proxy::TcpByteCounters;
 use crate::runtime_log;
 use crate::runtime_log::{AcmeEvent, AcmeRole, EndpointRouteOutcome};
+use crate::tls_alert::{UNRECOGNIZED_NAME_ALERT_LIMIT, send_unrecognized_name_alert};
 use crate::trace_export::TracedStage;
 use crate::tunnel_framing::read_tunnel_stream;
 use crate::{EndpointTlsMode, PublicHostname, ServiceConfig, proxy::proxy_tcp_over_tunnel};
@@ -123,10 +124,11 @@ impl TunnelConnectionStreamHandler {
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,
             );
-            drop(stream);
             visitor.reject(EndpointVisitorRejectReason::NoService);
             trace.finish("rejected");
-            return Ok(None);
+            // Counted and the span ended first, so a slow alert write cannot reclassify or
+            // lengthen the rejection.
+            return Ok(Some(AfterEndpointVisitorSpan::UnrecognizedName { stream }));
         };
 
         if service.tls_mode == EndpointTlsMode::Terminate {
@@ -366,11 +368,26 @@ enum AfterEndpointVisitorSpan<'a> {
         challenge_tls_config: &'a Arc<rustls::ServerConfig>,
         _visitor: EndpointVisitor,
     },
+    /// No Service matches. The stream is owed only the alert the Relay sends for a name no
+    /// Tunnel owns, so a Visitor cannot tell the two rejections apart. The Relay forwards
+    /// these bytes and the FIN to the Visitor unchanged.
+    UnrecognizedName {
+        stream: EndpointTunnelStream,
+    },
 }
 
 impl AfterEndpointVisitorSpan<'_> {
     async fn run(self, handler: &TunnelConnectionStreamHandler) -> io::Result<()> {
         match self {
+            Self::UnrecognizedName { mut stream } => {
+                send_unrecognized_name_alert(
+                    &mut stream,
+                    tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT,
+                    std::future::pending(),
+                )
+                .await;
+                Ok(())
+            }
             Self::Passthrough(passthrough) => passthrough.proxy(handler).await,
             Self::Terminated(terminated) => terminated.proxy(handler).await,
             Self::AcmeChallenge {
@@ -836,6 +853,50 @@ mod tests {
             "app.example.test",
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn answers_an_unmatched_hostname_with_the_relay_unrecognized_name_alert() -> io::Result<()>
+    {
+        let stream_handler = TunnelConnectionStreamHandler::new(
+            vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
+                backend_address: "127.0.0.1:443".to_owned(),
+                tls_mode: EndpointTlsMode::Passthrough,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            TerminationTlsConfigs::empty(),
+            EndpointStreamLimits::default(),
+        );
+        let fixture = TunnelConnectionFixture::connect().await?;
+        let endpoint_connection = fixture.endpoint_connection.clone();
+        let handler = tokio::spawn(async move {
+            let (send, recv) = endpoint_connection
+                .accept_stream()
+                .await
+                .map_err(io::Error::other)?;
+            stream_handler.handle(endpoint_stream(send, recv)).await
+        });
+        let (mut tunnel_send, mut tunnel_recv) = fixture
+            .relay_connection
+            .open_stream()
+            .await
+            .map_err(io::Error::other)?;
+        tunnel_send
+            .write_all(&internal_stream_bytes(&build_client_hello(
+                "api.example.test",
+            )?))
+            .await?;
+
+        // Exactly the Relay's alert, then FIN, while the Relay side still has its write open.
+        let response = timeout(Duration::from_secs(1), read_to_end(&mut tunnel_recv, 16))
+            .await
+            .map_err(|_| timeout_error("alert should arrive"))??;
+        assert_eq!(response, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70]);
+        handler
+            .await
+            .map_err(|error| join_error("stream handler task failed", error))?
     }
 
     #[tokio::test]

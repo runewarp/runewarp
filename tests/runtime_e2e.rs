@@ -3966,6 +3966,79 @@ async fn wildcard_tunnels_route_one_label_end_to_end_and_reject_other_names() {
 }
 
 #[tokio::test]
+async fn endpoint_and_relay_rejections_send_identical_unrecognized_name_alerts() {
+    let (wildcard_cert, wildcard_key) = make_self_signed_cert("*.preview.example.test");
+    let (backend_addr, backend_task) = spawn_tls_backend(
+        private_key_from_der(&wildcard_key),
+        wildcard_cert.clone(),
+        *b"pong",
+    )
+    .await;
+    // The wildcard Tunnel admits every one-label name; the Endpoint serves only `pr-1`.
+    let deployment = WildcardDeployment::start(
+        r#""*.preview.example.test""#,
+        &format!(
+            "[[service]]\nhostnames = [\"pr-1.preview.example.test\"]\nbackend = \"{backend_addr}\"\n"
+        ),
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        wait_for_tls_response(
+            deployment.visitor_addr,
+            &wildcard_cert,
+            "pr-1.preview.example.test"
+        )
+        .await
+        .unwrap(),
+        *b"pong"
+    );
+
+    // `preview.example.test` is rejected by the Relay (no Tunnel owns it) and
+    // `pr-2.preview.example.test` by the Endpoint (no Service matches it).
+    let relay_rejected = "preview.example.test";
+    let endpoint_rejected = "pr-2.preview.example.test";
+    for hostname in [relay_rejected, endpoint_rejected] {
+        wait_for_unrecognized_name(deployment.visitor_addr, hostname)
+            .await
+            .unwrap_or_else(|error| panic!("{hostname} must get unrecognized_name: {error}"));
+    }
+    let relay_bytes = raw_rejection_bytes(deployment.visitor_addr, relay_rejected)
+        .await
+        .unwrap();
+    let endpoint_bytes = raw_rejection_bytes(deployment.visitor_addr, endpoint_rejected)
+        .await
+        .unwrap();
+    assert_eq!(relay_bytes, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70]);
+    assert_eq!(endpoint_bytes, relay_bytes);
+
+    backend_task.abort();
+    deployment.stop().await;
+}
+
+/// Send a ClientHello for `server_name` and return every byte the Visitor receives before EOF.
+async fn raw_rejection_bytes(visitor_addr: SocketAddr, server_name: &str) -> io::Result<Vec<u8>> {
+    let mut tls = rustls::ClientConnection::new(
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth(),
+        ),
+        ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?,
+    )
+    .map_err(io::Error::other)?;
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello)?;
+    let mut visitor = TcpStream::connect(visitor_addr).await?;
+    visitor.write_all(&hello).await?;
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(2), visitor.read_to_end(&mut received))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(received)
+}
+
+#[tokio::test]
 async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard() {
     let (tunnel_cert, tunnel_key) = make_self_signed_cert(WILDCARD_RELAY_HOSTNAME);
     let (challenge_cert, challenge_key) = make_self_signed_cert(WILDCARD_RELAY_HOSTNAME);

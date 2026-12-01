@@ -31,6 +31,7 @@ pub mod runtime_log;
 mod shutdown;
 mod sse;
 mod startup;
+mod tls_alert;
 mod tls_material;
 mod trace_export;
 mod trust;

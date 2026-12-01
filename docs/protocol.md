@@ -54,7 +54,7 @@ Relay ACME uses independent ordinary-serving and challenge resolvers from initia
 | **Public hostname** not owned by any **Tunnel** in the current **Authorization snapshot** | Best-effort fatal TLS `unrecognized_name(112)` alert, then close |
 | Authorization snapshot superseded between Tunnel selection and placement | Drop silently, even when the new snapshot still authorizes the hostname |
 | No active **Tunnel connection** for the selected **Tunnel** | Drop immediately |
-| No matching Endpoint **Service** | Reject the stream on the Endpoint |
+| No matching Endpoint **Service** | The Endpoint writes the same `unrecognized_name(112)` alert into the Tunnel stream, then closes it; the Relay forwards it to the Visitor unchanged |
 | Terminating hostname with no ready ACME certificate | TLS handshake failure at the Endpoint (fail closed) |
 
 Every Relay-side drop other than the unauthorized alert writes zero bytes. That includes non-TLS or malformed, incomplete or oversized ClientHellos, missing or invalid SNI, untrusted or malformed PROXY v2 headers, intake timeout, admission saturation, the Relay hostname without `acme-tls/1` or without ACME TLS config, a managed Relay certificate that is not serving, no active Tunnel connection, stream-open failure, and shutdown.
@@ -66,7 +66,7 @@ The Relay sends the fixed 7-byte plaintext TLS alert record `15 03 03 00 02 02 7
 - **Accounting first.** The debug route line, the `unauthorized_hostname` rejection and the `visitor` span outcome `rejected` are recorded before the write starts, so a slow, failed or cancelled write never changes them. The alert is not counted in Visitor stream bytes, and write failures and timeouts log nothing.
 - **Bounds.** The Visitor keeps its global and per-source pre-routing admission slots during the write, so rejected Visitors stay inside the existing pending-Visitor limits and file-descriptor sizing. The write and TCP write shutdown end by `min(now + 1 second, intake deadline)`; once that deadline passes, nothing more is written, even if a stalled write becomes ready. Shutdown takes priority over the deadline, and both take priority over a writer that is ready, so rejected Visitors never delay shutdown or drain.
 - **Best-effort delivery.** A ClientHello-only exchange receives the alert and then EOF. The Relay stops reading once the ClientHello parses and never drains bytes left unread, so if a Visitor sends more (such as TLS 1.3 early data or pipelined bytes), closing with them unread can reset the connection (RFC 9293 §3.6.1) before the alert is read.
-- **Distinguishability.** Because a Tunnel with no active Tunnel connection still drops silently, a Visitor can tell an unauthorized hostname from an authorized one whose Endpoint is offline. No certificate or customer identity is disclosed either way.
+- **Distinguishability.** A hostname a Tunnel admits but no Endpoint **Service** matches receives the same bytes and FIN from the Endpoint (see [Endpoint-side Service selection](#endpoint-side-service-selection)), so a Visitor cannot tell it from one no Tunnel owns; response timing is not covered. Because a Tunnel with no active Tunnel connection still drops silently, a Visitor can tell an unauthorized hostname from an authorized one whose Endpoint is offline. No certificate or customer identity is disclosed either way.
 - **Placed Visitors.** Revoking a hostname under an already placed Visitor resets its Tunnel stream and closes the Visitor connection. No plaintext alert is ever written into an established TLS session.
 
 ## HTTP redirect listener
@@ -257,7 +257,7 @@ When a WebTransport Visitor stream arrives:
 3. Extract the canonical Visitor TCP tuple from the header and the normalized SNI hostname from the ClientHello.
 4. If there is exactly one configured **Service** and it omits `hostnames`, select that **Catch-all Service**.
 5. Otherwise, match the hostname to `service[].hostnames`: an exact entry first, then a wildcard naming the hostname's parent.
-6. If no Service matches, reject the stream immediately.
+6. If no Service matches, reject the stream: record the `no_service` rejection, then write the Relay's fixed `unrecognized_name(112)` alert record (`15 03 03 00 02 02 70`) and finish the stream's write direction with FIN, best-effort within **1 second**. The Relay forwards both to the Visitor unchanged, so the Visitor sees exactly what an [unauthorized Public hostname](#unauthorized-public-hostname-alert) gets. The Endpoint sends no certificate and builds no TLS state. Plain HTTP is unaffected: the Relay answers it from its Authorization snapshot without asking the Endpoint, so a wildcard-admitted name with no Service still gets the `308` redirect.
 7. If the matched Service has `tls-mode = "passthrough"` (default):
    a. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
@@ -266,7 +266,7 @@ When a WebTransport Visitor stream arrives:
    b. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
 
-The Endpoint-instance semaphore bounds idle Visitor credits and handler work together across every Tunnel connection. Rejecting an assigned stream drops it and resets its unfinished write direction. Successfully established proxies have no additional lifetime or idle deadline.
+The Endpoint-instance semaphore bounds idle Visitor credits and handler work together across every Tunnel connection. Rejecting an assigned stream drops it and resets its unfinished write direction, except the no-Service alert above, which ends with FIN while the stream keeps its permit. Successfully established proxies have no additional lifetime or idle deadline.
 
 Notes:
 

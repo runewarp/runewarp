@@ -78,18 +78,22 @@ fn relay_reserve(base: u64, http_redirect_listeners: usize) -> u64 {
 #[cfg(any(unix, test))]
 fn apply_endpoint(
     configured: usize,
-    nofile: Option<u64>,
+    nofile: Nofile,
     reserve: u64,
-    mut warn: impl FnMut(String),
+    warn: impl FnOnce(String),
 ) -> usize {
-    let Some(nofile) = nofile else {
-        return configured;
-    };
-    let effective = endpoint_capacity(configured, nofile, reserve);
-    if effective != configured {
-        warn(format!(
-            "RLIMIT_NOFILE={nofile} reserve={reserve}: max-visitor-streams configured={configured} effective={effective}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart"
-        ));
+    let mut clamp = None;
+    let effective = nofile.soft.map_or(configured, |nofile| {
+        let effective = endpoint_capacity(configured, nofile, reserve);
+        if effective != configured {
+            clamp = Some(format!(
+                "RLIMIT_NOFILE={nofile} reserve={reserve}: max-visitor-streams configured={configured} effective={effective}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart"
+            ));
+        }
+        effective
+    });
+    if let Some(message) = startup_warning(clamp, nofile.raise_failure) {
+        warn(message);
     }
     effective
 }
@@ -97,20 +101,24 @@ fn apply_endpoint(
 #[cfg(any(unix, test))]
 fn apply_relay(
     configured: RelaySockets,
-    nofile: Option<u64>,
+    nofile: Nofile,
     reserve: u64,
-    mut warn: impl FnMut(String),
+    warn: impl FnOnce(String),
 ) -> RelaySockets {
-    let Some(nofile) = nofile else {
-        return configured;
-    };
-    let effective = relay_capacity(configured, nofile, reserve);
-    if effective != configured {
-        warn(format!(
-            "RLIMIT_NOFILE={nofile} reserve={reserve}: pending-visitors/pending-stream-opens/active-routed-streams/http-redirect-connections configured={:?} effective={:?}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart",
-            configured.to_array(),
-            effective.to_array()
-        ));
+    let mut clamp = None;
+    let effective = nofile.soft.map_or(configured, |nofile| {
+        let effective = relay_capacity(configured, nofile, reserve);
+        if effective != configured {
+            clamp = Some(format!(
+                "RLIMIT_NOFILE={nofile} reserve={reserve}: pending-visitors/pending-stream-opens/active-routed-streams/http-redirect-connections configured={:?} effective={:?}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart",
+                configured.to_array(),
+                effective.to_array()
+            ));
+        }
+        effective
+    });
+    if let Some(message) = startup_warning(clamp, nofile.raise_failure) {
+        warn(message);
     }
     effective
 }
@@ -124,17 +132,27 @@ fn startup_warning(clamp: Option<String>, raise_failure: Option<String>) -> Opti
     }
 }
 
+/// Soft `RLIMIT_NOFILE` after the startup raise. `soft` is `None` when the limit is unreadable.
+#[cfg(any(unix, test))]
+struct Nofile {
+    soft: Option<u64>,
+    raise_failure: Option<String>,
+}
+
 #[cfg(unix)]
-fn raise_nofile() -> (Option<u64>, Option<String>) {
+fn raise_nofile() -> Nofile {
     // The safe crate also respects macOS kern.maxfilesperproc when hard is RLIM_INFINITY.
     match rlimit::increase_nofile_limit(u64::MAX) {
-        Ok(soft) => (Some(soft), None),
-        Err(error) => (
-            rlimit::Resource::NOFILE.get().ok().map(|(soft, _)| soft),
-            Some(format!(
+        Ok(soft) => Nofile {
+            soft: Some(soft),
+            raise_failure: None,
+        },
+        Err(error) => Nofile {
+            soft: rlimit::Resource::NOFILE.get().ok().map(|(soft, _)| soft),
+            raise_failure: Some(format!(
                 "could not raise RLIMIT_NOFILE to the hard limit: {error}; check systemd LimitNOFILE or container --ulimit nofile"
             )),
-        ),
+        },
     }
 }
 
@@ -147,15 +165,12 @@ pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
             config.relay_addresses.len()
         };
         let reserve = FD_RESERVE.saturating_add(addresses as u64);
-        let (nofile, problem) = raise_nofile();
-        let mut warning = None;
-        let effective = apply_endpoint(config.max_visitor_streams, nofile, reserve, |message| {
-            warning = Some(message)
-        });
-        if let Some(message) = startup_warning(warning, problem) {
-            crate::runtime_log::warning("endpoint", &message);
-        }
-        effective
+        apply_endpoint(
+            config.max_visitor_streams,
+            raise_nofile(),
+            reserve,
+            |message| crate::runtime_log::warning("endpoint", &message),
+        )
     }
     #[cfg(not(unix))]
     {
@@ -167,16 +182,10 @@ pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
 pub(crate) fn relay(configured: RelaySockets, http_redirect_listeners: usize) -> RelaySockets {
     #[cfg(unix)]
     {
-        let (nofile, problem) = raise_nofile();
-        let mut warning = None;
         let reserve = relay_reserve(FD_RESERVE, http_redirect_listeners);
-        let effective = apply_relay(configured, nofile, reserve, |message| {
-            warning = Some(message)
-        });
-        if let Some(message) = startup_warning(warning, problem) {
-            crate::runtime_log::warning("relay", &message);
-        }
-        effective
+        apply_relay(configured, raise_nofile(), reserve, |message| {
+            crate::runtime_log::warning("relay", &message)
+        })
     }
     #[cfg(not(unix))]
     {
@@ -188,6 +197,13 @@ pub(crate) fn relay(configured: RelaySockets, http_redirect_listeners: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raised(soft: u64) -> Nofile {
+        Nofile {
+            soft: Some(soft),
+            raise_failure: None,
+        }
+    }
 
     /// Tabular form for arithmetic cases: owners in `RelaySockets` field order.
     fn fit(configured: [usize; 4], nofile: u64, reserve: u64) -> [usize; 4] {
@@ -224,7 +240,7 @@ mod tests {
         let mut warnings = Vec::new();
         let result = apply_relay(
             RelaySockets::from_array([4096, 4096, 65536, 0]),
-            Some(1024),
+            raised(1024),
             512,
             |message| warnings.push(message),
         );
@@ -244,12 +260,12 @@ mod tests {
         }
         warnings.clear();
         assert_eq!(
-            apply_endpoint(512, Some(1024), 512, |message| warnings.push(message)),
+            apply_endpoint(512, raised(1024), 512, |message| warnings.push(message)),
             512
         );
         assert!(warnings.is_empty());
         assert_eq!(
-            apply_endpoint(256, Some(600), 512, |message| warnings.push(message)),
+            apply_endpoint(256, raised(600), 512, |message| warnings.push(message)),
             88
         );
         assert_eq!(warnings.len(), 1);
@@ -292,7 +308,7 @@ mod tests {
         let mut warnings = Vec::new();
         let result = apply_relay(
             RelaySockets::from_array([10, 20, 30, 40]),
-            Some(570),
+            raised(570),
             relay_reserve(512, 8),
             |message| warnings.push(message),
         );
@@ -313,18 +329,48 @@ mod tests {
     }
 
     #[test]
-    fn clamp_warning_keeps_the_raise_failure_reason() {
-        let warning = startup_warning(Some("clamped".into()), Some("raise failed".into()));
-        assert_eq!(warning.as_deref(), Some("clamped; raise failed"));
+    fn startup_warns_once_with_clamp_and_raise_failure() {
+        let failed = |soft| Nofile {
+            soft,
+            raise_failure: Some("could not raise RLIMIT_NOFILE: denied".into()),
+        };
+        let mut warnings = Vec::new();
         assert_eq!(
-            startup_warning(None, Some("raise failed".into())).as_deref(),
-            Some("raise failed")
+            apply_endpoint(256, failed(Some(600)), 512, |message| warnings
+                .push(message)),
+            88
         );
-        assert_eq!(
-            startup_warning(Some("clamped".into()), None).as_deref(),
-            Some("clamped")
+        let relay = apply_relay(
+            RelaySockets::from_array([10, 20, 30, 0]),
+            failed(Some(542)),
+            512,
+            |message| warnings.push(message),
         );
-        assert_eq!(startup_warning(None, None), None);
+        assert_eq!(relay.to_array(), [5, 10, 15, 0]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for warning in &warnings {
+            assert!(warning.contains("effective="), "{warning}");
+            assert!(
+                warning.contains("could not raise RLIMIT_NOFILE: denied"),
+                "{warning}"
+            );
+        }
+
+        // Without a clamp, or without a readable limit, the raise failure is the one warning.
+        for soft in [Some(u64::MAX), None] {
+            warnings.clear();
+            assert_eq!(
+                apply_endpoint(256, failed(soft), 512, |message| warnings.push(message)),
+                256
+            );
+            apply_relay(RelaySockets::default(), failed(soft), 512, |message| {
+                warnings.push(message)
+            });
+            assert_eq!(
+                warnings, ["could not raise RLIMIT_NOFILE: denied"; 2],
+                "{soft:?}"
+            );
+        }
     }
 
     #[test]

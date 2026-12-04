@@ -211,7 +211,7 @@ impl ManagedEndpointHarness {
         fs::write(tempdir.path().join("relay-ca.pem"), &relay_cert_pem).unwrap();
 
         let settings = EndpointConfig {
-            max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+            max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![],

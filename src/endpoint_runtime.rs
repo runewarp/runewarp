@@ -497,7 +497,7 @@ mod tests {
         let failing_relay_address =
             RelayAddress::parse(&format!("localhost:{failing_port}")).map_err(io::Error::other)?;
         let settings = EndpointConfig {
-            max_visitor_streams: crate::DEFAULT_VISITOR_CAPACITY,
+            max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
             relay_addresses: vec![failing_relay_address.clone(), valid_relay_address.clone()],

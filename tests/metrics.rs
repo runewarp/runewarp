@@ -208,7 +208,7 @@ fn endpoint_config_with_backend(
     fs::write(&identity_key, &fixture.authorized.private_key_pem)?;
     let relay_address = RelayAddress::parse(&format!("localhost:{tunnel_port}"))?;
     Ok(EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: Duration::from_secs(5),
         metrics_bind_addresses: vec![metrics_bind_address],
         relay_hostname: relay_address.hostname().clone(),

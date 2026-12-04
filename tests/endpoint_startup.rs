@@ -247,7 +247,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     .unwrap();
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -303,7 +303,7 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
     .unwrap();
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -366,7 +366,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     .unwrap();
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -425,7 +425,7 @@ async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating
     let missing_key = tempdir.path().join("missing-app.key");
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -521,7 +521,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
     fs::write(&relay_ca_path, relay_cert_pem).unwrap();
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -614,7 +614,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -722,7 +722,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
     fs::write(tempdir.path().join("relay-ca.pem"), relay_ca_pem).unwrap();
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -818,7 +818,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
     let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![
@@ -941,7 +941,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let key_path = tempdir.path().join("endpoint.key");
     fs::write(&key_path, &authorized.private_key_pem).unwrap();
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -1053,7 +1053,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
 
     // Two services: one terminating (ACME-managed), one passthrough (no cert needed).
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -1274,7 +1274,7 @@ async fn prepared_endpoint_rejects_endpoint_acme_with_a_terminating_wildcard_ser
     .unwrap();
     let acme_state_dir = tempdir.path().join("acme-state");
     let settings = EndpointConfig {
-        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
+        max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],

@@ -290,6 +290,10 @@ class WorkflowContractTest < Minitest::Test
       refute_nil(step, "docker-release must run #{name}")
       assert_nil(step["if"], "#{name} must run on recovery runs too")
     end
+    release_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image" }
+    refute_nil(release_step, "docker-release must run ./scripts/release-docker-image")
+    assert_nil(release_step["if"], "the release image step must run on recovery runs too")
+    assert_nil(release_jobs.fetch("docker-release")["continue-on-error"])
     docker_steps.each do |step|
       refute_match(/exists/, step["if"].to_s, "#{step['name']} must not be skipped because a tag already exists")
       refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image")

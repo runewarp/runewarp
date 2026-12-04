@@ -28,7 +28,7 @@ class ImageLineageTest < Minitest::Test
     end
 
     def push(tag_ref, raw, provenance:)
-      digest = Runewarp::ImageLineage.index_digest(raw)
+      digest = ImageFixtures.index_digest(raw)
       @manifests[digest] = raw
       @provenance[digest] = provenance
       @tags[tag_ref] = raw unless tag_ref.nil?
@@ -147,6 +147,10 @@ class ImageLineageTest < Minitest::Test
     Dir.mktmpdir do |temp_dir|
       yield File.join(temp_dir, "github-output")
     end
+  end
+
+  def test_index_digest_is_the_sha256_of_the_raw_manifest_bytes
+    assert_equal("sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", Runewarp::ImageLineage.index_digest("{}"))
   end
 
   def test_first_release_promotes_the_verified_source_digest_and_signs_it

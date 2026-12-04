@@ -9,20 +9,63 @@ module Runewarp
   module WorkflowHelpers
     module_function
 
-    def verify_prior_green_ci!(repository:, commit_sha:, token:, check_name: "CI")
-      uri = URI("https://api.github.com/repos/#{repository}/commits/#{commit_sha}/check-runs?check_name=#{URI.encode_www_form_component(check_name)}&filter=latest")
+    CHECK_PRODUCER = "github-actions"
+
+    # Accepts a check run only when GitHub Actions produced it for the expected workflow
+    # file, event, repository and commit on main. A same-named check from another app or
+    # workflow does not count, and every authentic check run must have succeeded.
+    def verify_prior_green_ci!(repository:, commit_sha:, token:, check_name:, workflow_path:, workflow_event:)
+      Core.section("Verifying prior #{check_name} check")
+      Core.note("Commit: #{commit_sha}")
+      Core.note("Workflow: #{workflow_path} (#{workflow_event})")
+
+      uri = URI("https://api.github.com/repos/#{repository}/commits/#{commit_sha}/check-runs?check_name=#{URI.encode_www_form_component(check_name)}&filter=latest&per_page=100")
+      payload = fetch_json(uri, github_api_request(uri, token), "GitHub check runs for commit #{commit_sha}")
+      named = Array(payload["check_runs"]).select { |check_run| check_run["name"] == check_name }
+      authentic = named.select do |check_run|
+        authentic_check_run?(check_run, repository: repository, commit_sha: commit_sha, token: token, workflow_path: workflow_path, workflow_event: workflow_event)
+      end
+      Core.note("Ignored #{named.length - authentic.length} #{check_name} check run(s) from other producers or workflows") if authentic.length < named.length
+
+      Core.die("commit #{commit_sha} has no #{check_name} check run from the #{workflow_path} workflow") if authentic.empty?
+      Core.die("#{check_name} check for commit #{commit_sha} is not successful") unless authentic.all? { |check_run| check_run["conclusion"] == "success" }
+
+      Core.success("#{check_name} check is green")
+    end
+
+    def authentic_check_run?(check_run, repository:, commit_sha:, token:, workflow_path:, workflow_event:)
+      return false unless check_run.dig("app", "slug") == CHECK_PRODUCER
+      return false unless check_run["head_sha"] == commit_sha
+
+      run_id = workflow_run_id_from_details_url(check_run["details_url"], repository)
+      return false if run_id.nil?
+
+      run = workflow_run(repository: repository, run_id: run_id, token: token)
+      run["path"] == workflow_path &&
+        run["event"] == workflow_event &&
+        run["head_branch"] == "main" &&
+        run["head_sha"] == commit_sha &&
+        run["check_suite_id"] == check_run.dig("check_suite", "id") &&
+        run.dig("repository", "full_name") == repository &&
+        run.dig("head_repository", "full_name") == repository
+    end
+
+    def workflow_run_id_from_details_url(details_url, repository)
+      match = details_url.to_s.match(%r{\Ahttps://github\.com/#{Regexp.escape(repository)}/actions/runs/(\d+)/job/\d+\z})
+      match && match[1]
+    end
+
+    def workflow_run(repository:, run_id:, token:)
+      uri = URI("https://api.github.com/repos/#{repository}/actions/runs/#{run_id}")
+      fetch_json(uri, github_api_request(uri, token), "GitHub workflow run #{run_id}")
+    end
+
+    def github_api_request(uri, token)
       request = Net::HTTP::Get.new(uri)
       request["Accept"] = "application/vnd.github+json"
       request["Authorization"] = "Bearer #{token}"
       request["X-GitHub-Api-Version"] = "2022-11-28"
-
-      payload = fetch_json(uri, request, "GitHub check runs for commit #{commit_sha}")
-      matches = Array(payload["check_runs"]).select { |check_run| check_run["name"] == check_name }
-
-      Core.die("commit #{commit_sha} does not have an aggregate #{check_name} check run") if matches.empty?
-      return if matches.any? { |check_run| check_run["conclusion"] == "success" }
-
-      Core.die("aggregate #{check_name} check for commit #{commit_sha} is not successful")
+      request
     end
 
     def crates_io_release_exists?(crate_name:, release_version:)

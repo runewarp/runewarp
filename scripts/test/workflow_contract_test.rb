@@ -201,9 +201,18 @@ class WorkflowContractTest < Minitest::Test
 
   def test_release_workflow_requires_successful_images_proof_for_the_release_commit
     assert_includes(release_workflow, "- name: Verify prior successful Images workflow")
-    assert_includes(release_workflow, "CHECK_NAME: Images")
+    assert_includes(release_workflow, "CHECK_NAME: Images\n          WORKFLOW_PATH: .github/workflows/images.yml\n          WORKFLOW_EVENT: workflow_run\n        run: ./scripts/check-github-check-run")
     assert_includes(release_workflow, "COMMIT_SHA: ${{ steps.release-source.outputs.release_commit }}")
     assert_includes(release_workflow, "run: ./scripts/check-github-check-run")
+  end
+
+  def test_release_workflow_accepts_ci_proof_only_from_the_ci_push_workflow
+    assert_includes(release_workflow, "- name: Verify prior green CI")
+    assert_includes(release_workflow, "CHECK_NAME: CI\n          WORKFLOW_PATH: .github/workflows/ci.yml\n          WORKFLOW_EVENT: push\n        run: ./scripts/check-github-check-run")
+  end
+
+  def test_images_workflow_reports_one_aggregate_images_check_after_the_merge
+    assert_includes(images_workflow, "  images:\n    name: Images\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - merge\n")
   end
 
   def test_release_workflow_verifies_the_source_image_lineage_matches_the_release_commit

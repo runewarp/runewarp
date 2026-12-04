@@ -253,3 +253,16 @@ jobs:
           RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
           SOURCE_IMAGE_REF: ${{ env.SOURCE_IMAGE_REF }}
         run: ./scripts/merge-docker-manifest
+
+  images:
+    name: Images
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    needs:
+      - merge
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Report published image lineage
+        run: printf 'Images published and merged the trusted image lineage for %s\n' "$HEAD_SHA"
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}

@@ -45,29 +45,123 @@ class WorkflowHelpersTest < Minitest::Test
     shell_singleton.define_method(:capture!, original_capture)
   end
 
-  def test_verify_prior_green_ci_uses_the_requested_check_name
+  COMMIT_SHA = "1234567890abcdef1234567890abcdef12345678"
+
+  def authentic_check_run(name: "Images", run_id: 101, suite_id: 201, conclusion: "success")
+    {
+      "name" => name,
+      "head_sha" => COMMIT_SHA,
+      "conclusion" => conclusion,
+      "app" => { "slug" => "github-actions" },
+      "check_suite" => { "id" => suite_id },
+      "details_url" => "https://github.com/runewarp/runewarp/actions/runs/#{run_id}/job/9#{run_id}"
+    }
+  end
+
+  def workflow_run(id: 101, suite_id: 201, path: ".github/workflows/images.yml", event: "workflow_run", head_sha: COMMIT_SHA, repository: "runewarp/runewarp")
+    {
+      "id" => id,
+      "path" => path,
+      "event" => event,
+      "head_branch" => "main",
+      "head_sha" => head_sha,
+      "check_suite_id" => suite_id,
+      "repository" => { "full_name" => repository },
+      "head_repository" => { "full_name" => repository }
+    }
+  end
+
+  def with_github_api(check_runs:, workflow_runs: [])
     helper_singleton = Runewarp::WorkflowHelpers.singleton_class
     original_fetch_json = helper_singleton.instance_method(:fetch_json)
-    captured_uri = nil
-    captured_request = nil
+    requests = []
 
     helper_singleton.define_method(:fetch_json) do |uri, request, _label|
-      captured_uri = uri
-      captured_request = request
-      { "check_runs" => [{ "name" => "Images", "conclusion" => "success" }] }
+      requests << [uri, request]
+      case uri.path
+      when %r{/commits/#{COMMIT_SHA}/check-runs\z}
+        { "check_runs" => check_runs }
+      when %r{/actions/runs/(\d+)\z}
+        run_id = Regexp.last_match(1).to_i
+        workflow_runs.find { |run| run["id"] == run_id } || flunk("unexpected workflow run lookup #{run_id}")
+      else
+        flunk("unexpected GitHub API request #{uri}")
+      end
     end
 
-    Runewarp::WorkflowHelpers.verify_prior_green_ci!(
-      repository: "runewarp/runewarp",
-      commit_sha: "1234567890abcdef1234567890abcdef12345678",
-      token: "test-token",
-      check_name: "Images"
-    )
-
-    assert_includes(captured_uri.to_s, "check_name=Images")
-    assert_equal("Bearer test-token", captured_request["Authorization"])
+    yield requests
   ensure
     helper_singleton.define_method(:fetch_json, original_fetch_json)
+  end
+
+  def verify_images_check!
+    Runewarp::WorkflowHelpers.verify_prior_green_ci!(
+      repository: "runewarp/runewarp",
+      commit_sha: COMMIT_SHA,
+      token: "test-token",
+      check_name: "Images",
+      workflow_path: ".github/workflows/images.yml",
+      workflow_event: "workflow_run"
+    )
+  end
+
+  def test_verify_prior_green_ci_accepts_the_authentic_check_for_the_commit
+    with_github_api(check_runs: [authentic_check_run], workflow_runs: [workflow_run]) do |requests|
+      verify_images_check!
+
+      check_runs_uri, check_runs_request = requests.first
+      assert_includes(check_runs_uri.to_s, "check_name=Images")
+      assert_equal("Bearer test-token", check_runs_request["Authorization"])
+    end
+  end
+
+  def test_verify_prior_green_ci_ignores_successful_checks_from_other_producers
+    foreign = authentic_check_run(run_id: 102, suite_id: 202).merge("app" => { "slug" => "someone-elses-app" })
+
+    with_github_api(check_runs: [foreign, authentic_check_run], workflow_runs: [workflow_run]) do
+      verify_images_check!
+    end
+  end
+
+  def test_verify_prior_green_ci_rejects_a_failed_authentic_check_beside_a_foreign_success
+    foreign = authentic_check_run(run_id: 102, suite_id: 202).merge("app" => { "slug" => "someone-elses-app" })
+    failed = authentic_check_run(conclusion: "failure")
+
+    with_github_api(check_runs: [foreign, failed], workflow_runs: [workflow_run]) do
+      error = assert_raises(Runewarp::Error) { verify_images_check! }
+      assert_includes(error.message, "Images check for commit #{COMMIT_SHA} is not successful")
+    end
+  end
+
+  def test_verify_prior_green_ci_rejects_a_missing_authentic_check
+    foreign = authentic_check_run(run_id: 102, suite_id: 202).merge("app" => { "slug" => "someone-elses-app" })
+
+    with_github_api(check_runs: [foreign]) do
+      error = assert_raises(Runewarp::Error) { verify_images_check! }
+      assert_includes(error.message, "commit #{COMMIT_SHA} has no Images check run from the .github/workflows/images.yml workflow")
+    end
+  end
+
+  def test_verify_prior_green_ci_ignores_unrelated_successful_workflows
+    other_workflow = authentic_check_run(run_id: 103, suite_id: 203)
+    other_event = authentic_check_run(run_id: 104, suite_id: 204)
+    other_suite = authentic_check_run(run_id: 105, suite_id: 205)
+    other_commit = authentic_check_run(run_id: 106, suite_id: 206)
+    other_repository = authentic_check_run(run_id: 107, suite_id: 207)
+
+    with_github_api(
+      check_runs: [other_workflow, other_event, other_suite, other_commit, other_repository],
+      workflow_runs: [
+        workflow_run(id: 103, suite_id: 203, path: ".github/workflows/lookalike.yml"),
+        workflow_run(id: 104, suite_id: 204, event: "pull_request"),
+        workflow_run(id: 105, suite_id: 999),
+        workflow_run(id: 106, suite_id: 206, head_sha: "f" * 40),
+        workflow_run(id: 107, suite_id: 207, repository: "someone/fork")
+      ]
+    ) do
+      error = assert_raises(Runewarp::Error) { verify_images_check! }
+      assert_includes(error.message, "has no Images check run from the .github/workflows/images.yml workflow")
+    end
   end
 
   def test_crates_io_release_exists_sets_the_data_access_user_agent

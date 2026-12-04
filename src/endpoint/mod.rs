@@ -348,6 +348,9 @@ impl Endpoint {
     }
 
     fn spawn_stream_handler(&self, stream: EndpointTunnelStream) {
+        #[cfg(test)]
+        crate::burst_diagnostic::ENDPOINT_STREAMS_ACCEPTED
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tunnel_stream_handler = self.tunnel_stream_handler.clone();
         // Start at accept, so the span includes the wait for the handler task to run.
         let trace = tunnel_stream::endpoint_visitor_span();

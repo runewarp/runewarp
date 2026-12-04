@@ -1,6 +1,6 @@
 # Visitor capacity benchmark
 
-This is a historical research and diagnostic record for [#262](https://github.com/runewarp/runewarp/issues/262), not high-limit or performance acceptance for the alpha release. Benchmarking and stress investigations are deferred. Saturated single-release recovery was a known alpha availability limitation in [#267](https://github.com/runewarp/runewarp/issues/267), now mitigated by the Endpoint's bounded re-advertise window (see [Saturation recovery](../protocol.md#saturation-recovery) and the ADR 0007 amendment); unexplained historical burst losses remain deferred under [#268](https://github.com/runewarp/runewarp/issues/268). The current release retains stock Quinn, the existing H3 pin and the held/zero/held workaround. No transport fix, reliable saturated recovery or resolution of all burst losses is claimed. The baseline starts at parent `8abeabad2ed0798c0efdc6b3c3f6e6292b455931`, with the 1,024-permit Client-instance budget and original Server admission limits. The harness commit contains no capacity changes.
+This is a historical research and diagnostic record for [#262](https://github.com/runewarp/runewarp/issues/262), not high-limit or performance acceptance for the alpha release. Benchmarking and stress investigations are deferred. Saturated single-release recovery was a known alpha availability limitation in [#267](https://github.com/runewarp/runewarp/issues/267), now mitigated by the Endpoint's bounded re-advertise window (see [Saturation recovery](../protocol.md#saturation-recovery) and the ADR 0007 amendment); burst losses investigated under [#268](https://github.com/runewarp/runewarp/issues/268) are attributed in [Burst loss attribution](#burst-loss-attribution). The current release retains stock Quinn, the existing H3 pin and the held/zero/held workaround. No transport fix, reliable saturated recovery or resolution of all burst losses is claimed. The baseline starts at parent `8abeabad2ed0798c0efdc6b3c3f6e6292b455931`, with the 1,024-permit Client-instance budget and original Server admission limits. The harness commit contains no capacity changes.
 
 ## Method
 
@@ -434,13 +434,13 @@ The round1-original-throughput-02 throughput control validated 268,435,456 bytes
 
 ## Round 1 conclusions and current disposition
 
-The one-pass selector fixes the demonstrated live-pool race, and the ten committed-source two-connection repetitions revalidate all 100,000 attempted Visitors with zero route-selection failures, failed opens, guards or open timeouts. The one-connection case also revalidates all 10,000. The ten bursts revalidate 19,717 of 20,000; all 283 failures remain in the record. Per-source admission counters account for 197, while 86 losses in two captures remain unaccounted for by the captured counters. These unexplained losses remain deferred under [#268](https://github.com/runewarp/runewarp/issues/268); the placement fix does not clear all possible Visitor loss, and these workloads are not current alpha acceptance gates.
+The one-pass selector fixes the demonstrated live-pool race, and the ten committed-source two-connection repetitions revalidate all 100,000 attempted Visitors with zero route-selection failures, failed opens, guards or open timeouts. The one-connection case also revalidates all 10,000. The ten bursts revalidate 19,717 of 20,000; all 283 failures remain in the record. Per-source admission counters account for 197, while 86 losses in two captures remain unaccounted for by the captured counters. These losses were later investigated under [#268](https://github.com/runewarp/runewarp/issues/268); see [Burst loss attribution](#burst-loss-attribution). The placement fix does not clear all possible Visitor loss, and these workloads are not current alpha acceptance gates.
 
 Five instrumented repeats add bounded test-only counters at TCP acceptance, successful Server open, Client handoff and handler start. All five complete 2,000/2,000 with matching counts at every stage. One additional diagnostic adds four external CPU workers for at most 0.8 seconds each around launch; it also completes with matching counts. That diagnostic is explicitly separate from performance/acceptance measurements. These successful diagnostics do not explain the earlier 86 losses or justify attributing them to H3, the TCP listener, or the echo fixture. The exact instrumentation patch and raw system-stat snapshots remain private with the diagnostic sources and logs. No counter, cap, pacing, retry or assertion was adjusted to manufacture acceptance.
 
 The fixed-source 256 MiB controls take 2.971369, 2.495986 and 2.562931 seconds. Adjacent original-head controls take 2.759128 and 2.599112 seconds, using an archive of the original Rust source and the portable coordinator. The distributions overlap, so this evidence establishes neither a consistent fix-related throughput regression nor an improvement. The first slower fixed-source result remains included. The slow-reader observation still times out all 32 unrelated probes at the actual open deadline, at sampled Server/Client RSS of 113.7/113.9 MiB. No receive window or capacity was raised, and no fairness or whole-process memory bound is claimed.
 
-The earlier H3 accessor and retained-lease proposal is withdrawn. The recovery gaps are below H3, in Quinn stream-credit scheduling. No observer API, completion queue, fork or dependency pin change is shipped. [#267](https://github.com/runewarp/runewarp/issues/267) records the known alpha limitation and future transport-fix requirements; [#268](https://github.com/runewarp/runewarp/issues/268) retains the separate unexplained burst-loss investigation. Both investigations are deferred, with no additional benchmark or diagnostic campaign authorized by this record.
+The earlier H3 accessor and retained-lease proposal is withdrawn. The recovery gaps are below H3, in Quinn stream-credit scheduling. No observer API, completion queue, fork or dependency pin change is shipped. [#267](https://github.com/runewarp/runewarp/issues/267) records the known alpha limitation and future transport-fix requirements; [#268](https://github.com/runewarp/runewarp/issues/268) held the separate burst-loss investigation, now recorded in [Burst loss attribution](#burst-loss-attribution).
 
 The tree-level privacy repair removes the private hostname and absolute machine paths from committed evidence, preserves all historical metrics/failures, and adds portable metadata generation with a focused absolute-output/binary-path regression. Old non-secret metadata remains in historical Git objects; no history rewrite is claimed. The source/failure boundary remains explicit: passing ordinary suites and successful workload repeats do not resolve the known Quinn recovery limitation or the 86 unexplained burst losses.
 
@@ -540,3 +540,74 @@ Recorded for [#297](https://github.com/runewarp/runewarp/issues/297) on a local 
 The budget is at most 2% throughput loss and 5% p99 stream-open regression. Every median is within budget. As with the metrics runs, the spread within each side is wider than the budget (2.757–5.614 ms throughput p99 with export off), so these runs show no regression attributable to trace export but cannot prove the bounds. One export-on round had a 12.962 ms throughput p99 and 3.827 s transfer; neighbouring off and unreachable rounds did not, and the other four export-on rounds sit inside the off range. Spans cover only work before placement, so transfer itself carries no span cost.
 
 Review fixes after `7479c60` start `client.visitor` before the stream handler is spawned instead of inside it, and hide the exporter's HTTP client diagnostics from logs. Neither adds per-Visitor work, so the runs were not repeated.
+
+## Burst loss attribution
+
+Recorded for [#268](https://github.com/runewarp/runewarp/issues/268) at `5bb0ce59e59397d6ea52740d79e35bed78793368`, with no product behavior change. The diagnostic is the ignored test `burst_diagnostic::visitor_burst_attribution` in [`src/burst_diagnostic.rs`](../../src/burst_diagnostic.rs). Run one configuration per process:
+
+```sh
+RUNEWARP_BURST_VISITORS=2000 RUNEWARP_BURST_BACKLOG=4096 cargo test --release --lib burst_diagnostic::visitor_burst_attribution -- --ignored --exact --nocapture
+```
+
+Omit `RUNEWARP_BURST_BACKLOG` (or leave it empty) for the product bind, which is Tokio's `TcpListener::bind` with backlog 128 on every OS. With a value, the Relay's Visitor listener repeats Mio's bind (same address family, `SO_REUSEADDR`) with that backlog. This override and every hook compile only under `cfg(test)`; the product listener is unchanged.
+
+### Method
+
+Real Relay and Endpoint runtimes, an echo backend and the load client each run on their own four-worker Tokio runtime in one process, so they share one fixed table of test-only records indexed by TCP port. Default limits apply: `max-visitor-streams` 16,384 and the Relay's 256 pending Visitors per source. After the first full echo proves readiness, the table is cleared and the client launches every attempt at once, with no pacing. Each attempt binds `127.0.0.1:0` before connecting, so its local port identifies it even when connect fails, then sends the benchmark's ClientHello, index and 256 bytes and waits for the full echo under an eight-second deadline. The client records connect, write, first echoed byte and full echo, each as ok or a native error kind with its OS code. The Relay records accept (port from `accept`, not `peer_addr`, which fails on an already-reset socket), its rejection reason, any intake I/O error, the Tunnel stream open outcome (ok, timed out or Tunnel closed), placement and the proxy's final error. The Endpoint records Tunnel-stream decode (its handoff, keyed by the source port in the stream framing), backend connect and the passthrough proxy outcome. Streams that fail before decode cannot carry a port, so they are counted by error kind, and their individual Visitors stay unidentified. Endpoint stream accepts, guard resets, open timeouts, no-route rejections and client sockets that fail before they have a port are counted in aggregate. Seven seconds after the last attempt ends, outlasting the Relay's five-second intake and open deadlines, each attempt is classified at its first failing boundary:
+
+- **pre-accept**: the client failed and the Relay never accepted the socket.
+- **admission rejected**: an intentional Relay admission limit rejected it.
+- **relay intake** or **stream open**: a non-admission Relay rejection.
+- **placement to handoff**: the Relay placed it on a Tunnel stream, but the Endpoint never decoded that stream.
+- **backend connect** or **post-handoff**: the Endpoint decoded it, then failed at or after backend connect.
+- **unattributed**: the records identify no boundary.
+
+The report also counts Relay accepts of ports outside the burst and duplicate client ports as accounting gaps. Every final run below recorded zero of both, and zero unattributed attempts. Records hold only ports, fixed classes and OS error numbers, never addresses or payloads.
+
+The recorded runs below used `5bb0ce5`, which differs from the current harness in three ways. The client's first read covered the full echo, so "first read" in those results means the echo read. Stream-open outcomes appeared only as the `stream_open_failed` rejection reason. Undecoded Endpoint failures were one count. None of those runs had a stream-open failure or an undecoded Endpoint failure.
+
+### Platforms
+
+- **macOS**: a local macOS 27.2.1 arm64 VM, 10 vCPUs, Rust 1.96.0. `kern.ipc.somaxconn` is 128, so a requested backlog of 4096 is clamped to 128. Sysctls were not changed.
+- **Linux**: a `rust:1.95-trixie` container (the Dockerfile's builder image) on a Colima Ubuntu 24.04 VM, kernel 6.8.0-100, aarch64, 4 vCPUs. The container's network namespace had kernel defaults: `net.core.somaxconn` 4096, `net.ipv4.tcp_abort_on_overflow` 0, `tcp_max_syn_backlog` 256 and `tcp_syncookies` 1. The soft fd limit was 1,024 with a hard limit of 524,288; Runewarp raises the soft limit at startup, and no admission clamp applied. No host or container sysctl was changed.
+
+### Results
+
+Each configuration ran once. The 1 s connect column counts completed connects that took at least one second.
+
+| Platform | Backlog | Visitors | OK | Losses by class | Connects ≥ 1 s | Burst seconds |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| macOS | 128 | 500 | 500 | none | 0 | 0.051 |
+| macOS | 4096 (clamped to 128) | 500 | 500 | none | 0 | 0.058 |
+| macOS | 128 | 2,000 | 1,843 | 79 pre-accept, first read `ECONNRESET` (54); 78 placement to handoff, Relay proxy `ECONNRESET` (54) and client first read `ECONNRESET` | 0 | 0.144 |
+| macOS | 4096 (clamped to 128) | 2,000 | 1,908 | 53 pre-accept, first read `ECONNRESET` (54); 39 admission rejected, `admission_visitor_source`, client EOF | 0 | 0.167 |
+| Linux | 128 | 500 | 500 | none | 305 | 1.489 |
+| Linux | 4096 | 500 | 500 | none | 0 | 1.084 |
+| Linux | 128 | 2,000 | 2,000 | none | 1,739 | 4.457 |
+| Linux | 4096 | 2,000 | 2,000 | none | 0 | 1.173 |
+
+Every macOS and Linux run recorded zero Endpoint guard resets, open timeouts, no-route rejections and undecoded Endpoint failures. Endpoint stream accepts equaled Endpoint handoffs in every run, so no placed stream reached the Endpoint without being decoded.
+
+Two further Linux runs were meant to use backlog 4096, but a shell quoting error dropped the override, and their reports show the product default. They are kept as unplanned repeats at 128:
+
+| Platform | Backlog | Visitors | OK | Losses by class | Connects ≥ 1 s | Burst seconds |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| Linux | 128 | 500 | 500 | none | 319 | 2.107 |
+| Linux | 128 | 2,000 | 1,533 | 467 pre-accept, first read timed out at the eight-second deadline | 1,800 | 8.054 |
+
+Two earlier macOS debugging iterations are also kept. In the first, the 500 and 2,000 runs at 128 exited before any burst, because the harness rejected an empty backlog value. Its 500 run at 4096 (clamped) completed 500/500. Its 2,000 run at 4096 (clamped) completed 847 and lost 991 pre-accept, 49 placement to handoff, 1 post-handoff and 112 accepted without any Relay outcome; that run took its snapshot two seconds after the burst, before the Relay's deadlines. In the second, both 500 runs completed 500/500. The 2,000 runs at 128 and at 4096 (clamped) completed 1,211 and 785. They lost 756 and 982 pre-accept (connect or first-read `ECONNRESET`), 7 and 4 placement to handoff, 11 and 0 post-handoff, 0 and 141 per-source admission rejections, and 15 and 88 accepted without any Relay outcome. Those accepted-without-outcome attempts had no port at intake, because the Relay then took it from `peer_addr`, which fails on a socket the kernel already reset. The final revision takes the port from `accept`.
+
+### Attribution
+
+- **macOS, pre-accept resets.** On macOS, an overflowing listen queue resets connections whose client `connect` already completed. The client then sees `ECONNRESET` or `EPIPE`, and the Relay never accepts the socket. Because `kern.ipc.somaxconn` is 128, raising the requested backlog does not help. A raw-socket listener that accepts late reproduces this: exactly 128 accepted, all others reset, even with backlog 1024. The kernel's `netstat -s` listen-queue overflow counter stays at zero, so it cannot detect this.
+- **macOS, resets after accept.** In placement-to-handoff and post-handoff losses, the Relay's proxy ended with `ECONNRESET` carrying OS error 54 after the Relay had read the ClientHello, and the client saw `ECONNRESET` on its first read. The record keeps only the proxy's final error, not which direction failed. Tunnel-stream errors carry no OS error, so the OS error places the reset on the Visitor TCP socket. The client was still waiting for its echo, so it did not close first. The Tunnel stream reset that follows means the Endpoint either never surfaces the stream or sees its proxy fail without an OS error. These losses happened only in 2,000-bursts that also overflowed the listen queue, never at 500. The working hypothesis is that the same kernel overflow episode resets some already-accepted sockets. The kernel mechanism was not identified, so this class is attributed by boundary and native error, with its kernel origin unproven.
+- **Admission rejections.** Rejections at the 256-per-source pending limit are intentional. Loopback puts every Visitor behind one source, so the limit applies when the Relay accepts faster than intake completes, and how often varies between runs (0, 39 and 141). Rejected Visitors see EOF or a reset, because rejection drops do not drain unread bytes (see [protocol](../protocol.md)).
+- **Linux, listen-queue latency and loss.** With backlog 128, the accept queue holds 128 connections, even though `somaxconn` is 4096. A burst overflows it, and with `tcp_abort_on_overflow` 0 Linux drops the overflowing handshake packets instead of resetting. Clients retransmit after one second or more, so 61–90% of connects took at least one second, and a 2,000-burst took 4.5–8 seconds to drain. In one 2,000-run, 467 Visitors were still not accepted at the eight-second client deadline. With backlog 4096 under the same kernel and namespace settings, every connect completed in under 100 ms, and both bursts completed in about 1.1 seconds with no loss. Peak queue occupancy was not sampled; a 2,000-Visitor single-source burst stayed within 4096.
+- **Product boundaries.** No run lost a Visitor at Relay intake for a non-admission reason, at stream open, at backend connect, or to the Endpoint guard or open deadline. Every lost attempt is attributed above. The historical 2,000-Visitor run's 69 resets between open and handoff and its 2 after handoff were on macOS. They resemble the macOS reset-after-accept class here, but that run's records cannot be traced to individual sockets, so they are attributed by consistency only.
+- **The earlier in-process repro.** An earlier repro lost 152–273 of 500 Visitors on macOS. Its load client shared one four-worker runtime with the Relay, which slowed the Relay's accept loop. With separate runtimes, every 500-burst here completed.
+
+### Outcome for [#361](https://github.com/runewarp/runewarp/issues/361)
+
+On Linux, the default backlog of 128 is a demonstrated listen-queue defect for unpaced bursts: multi-second connect latency, and loss under an eight-second client deadline. A raised backlog removes both on the same kernel and namespace. This is the evidence #361 needs for a Linux Visitor-listener backlog change. #361 must still add its own Linux regression, red at 128 and green at the raised value through the production bind. On macOS, the backlog is capped by `kern.ipc.somaxconn`, so only operator documentation applies there.
+
+A further observation, not fixed here: during the second debugging iteration, macOS sockets reset between kernel accept and Relay intake were most likely rejected as `parse_failed`, because `VisitorTcpAddresses::from_socket` calls `peer_addr`, which fails on a reset socket. Each such rejection also logs an unthrottled `rejected Visitor stream` warning. A reset Visitor is therefore counted as a parse failure, and a burst can log one warning per reset Visitor.

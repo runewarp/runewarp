@@ -279,6 +279,8 @@ impl RelayMetrics {
             metrics: self.clone(),
             accepted_at: Instant::now(),
             stage: VisitorStage::Intake,
+            #[cfg(test)]
+            diagnostic_port: None,
         }
     }
 
@@ -360,9 +362,22 @@ pub(crate) struct VisitorTracker {
     metrics: RelayMetrics,
     accepted_at: Instant,
     stage: VisitorStage,
+    /// Source port for the burst diagnostic (`crate::burst_diagnostic`).
+    #[cfg(test)]
+    diagnostic_port: Option<u16>,
 }
 
 impl VisitorTracker {
+    #[cfg(test)]
+    pub(crate) fn set_diagnostic_port(&mut self, port: u16) {
+        self.diagnostic_port = Some(port);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostic_port(&self) -> Option<u16> {
+        self.diagnostic_port
+    }
+
     pub(crate) fn reject(mut self, reason: VisitorRejectReason) {
         self.finish_rejected(reason);
     }
@@ -375,6 +390,14 @@ impl VisitorTracker {
     /// Placement succeeded after a Tunnel stream opened in `stream_open`.
     pub(crate) fn placed(&mut self, stream_open: Duration) {
         debug_assert_eq!(self.stage, VisitorStage::Intake);
+        #[cfg(test)]
+        if let Some(port) = self.diagnostic_port {
+            crate::burst_diagnostic::record(
+                port,
+                crate::burst_diagnostic::Step::RelayPlaced,
+                crate::burst_diagnostic::Outcome::Ok,
+            );
+        }
         let inner = &self.metrics.0;
         inner.visitors_placed.inc();
         inner.visitors_active.inc();
@@ -390,6 +413,10 @@ impl VisitorTracker {
 
     fn finish_rejected(&mut self, reason: VisitorRejectReason) {
         debug_assert_eq!(self.stage, VisitorStage::Intake);
+        #[cfg(test)]
+        if let Some(port) = self.diagnostic_port {
+            crate::burst_diagnostic::record_rejection(port, reason);
+        }
         self.metrics.0.visitors_rejected.inc(reason);
         self.stage = VisitorStage::Done;
     }

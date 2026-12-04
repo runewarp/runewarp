@@ -114,10 +114,26 @@ impl VisitorIntake {
         visitor_stream: TcpStream,
         shutdown: Option<crate::shutdown::OrderlyShutdown>,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        #[cfg(test)]
+        // From `accept`: `peer_addr` fails on a socket the kernel already reset.
+        let diagnostic_port = crate::burst_diagnostic::take_accepted_port();
         let Some(admitted) = self.admit() else {
+            #[cfg(test)]
+            if let Some(port) = diagnostic_port {
+                crate::burst_diagnostic::record_rejection(
+                    port,
+                    VisitorRejectReason::AdmissionVisitorGlobal,
+                );
+            }
             drop(visitor_stream);
             return None;
         };
+        #[cfg(test)]
+        let mut admitted = admitted;
+        #[cfg(test)]
+        if let Some(port) = diagnostic_port {
+            admitted.visitor.set_diagnostic_port(port);
+        }
         let intake = self.clone();
         Some(async move {
             // Lines logged until the span ends carry its trace IDs. The work after placement
@@ -179,6 +195,16 @@ impl VisitorIntake {
         let direct_addresses = match VisitorTcpAddresses::from_socket(&visitor_stream) {
             Ok(addresses) => addresses,
             Err(error) => {
+                #[cfg(test)]
+                if let Some(port) = admitted.visitor.diagnostic_port() {
+                    crate::burst_diagnostic::record(
+                        port,
+                        crate::burst_diagnostic::Step::RelayIntake,
+                        crate::burst_diagnostic::Outcome::Failed(
+                            crate::burst_diagnostic::Failure::of(&error),
+                        ),
+                    );
+                }
                 runtime_log::warning("relay", &format!("rejected Visitor stream: {error}"));
                 admitted.visitor.reject(VisitorRejectReason::ParseFailed);
                 admitted.trace.finish("rejected");
@@ -225,6 +251,8 @@ impl VisitorIntake {
         let intake_deadline =
             tokio::time::Instant::now() + self.admission_policy.limits().client_hello_timeout;
         let peer_ip = direct_addresses.source.ip();
+        #[cfg(test)]
+        let diagnostic_port = direct_addresses.source.port();
         let intake_span = tracing::info_span!(target: TARGET, parent: trace.span(), "intake");
         // `select!` drops the intake future, and its span handle, before either arm runs.
         let parsed_client_hello = tokio::select! {
@@ -288,6 +316,16 @@ impl VisitorIntake {
         let (parsed_client_hello, addresses) = match parsed_client_hello {
             Ok(parsed) => parsed,
             Err(rejection) => {
+                #[cfg(test)]
+                if let Some(error) = &rejection.error {
+                    crate::burst_diagnostic::record(
+                        diagnostic_port,
+                        crate::burst_diagnostic::Step::RelayIntake,
+                        crate::burst_diagnostic::Outcome::Failed(
+                            crate::burst_diagnostic::Failure::of(error),
+                        ),
+                    );
+                }
                 if let Some(error) = rejection.error {
                     runtime_log::warning("relay", &format!("rejected Visitor stream: {error}"));
                 }
@@ -468,6 +506,24 @@ impl VisitorIntake {
             .await;
         let stream_open = open_started.elapsed();
         drop(stream_open_span);
+        #[cfg(test)]
+        if let Some(port) = visitor.diagnostic_port() {
+            use crate::burst_diagnostic::{Failure, FailureKind, Outcome};
+            let outcome = match &open_result {
+                Ok(_) => Outcome::Ok,
+                Err(crate::tunnel::OpenTunnelStreamError::TimedOut) => {
+                    Outcome::Failed(Failure::kind(FailureKind::TimedOut))
+                }
+                Err(crate::tunnel::OpenTunnelStreamError::Closed) => {
+                    Outcome::Failed(Failure::kind(FailureKind::TunnelClosed))
+                }
+            };
+            crate::burst_diagnostic::record(
+                port,
+                crate::burst_diagnostic::Step::RelayStreamOpen,
+                outcome,
+            );
+        }
         let stream = match open_result {
             Ok(stream) => stream,
             Err(_) => {
@@ -643,6 +699,8 @@ impl PlacedVisitor {
             visitor,
         } = self;
         let metrics = router.metrics();
+        #[cfg(test)]
+        let diagnostic_port = addresses.source.port();
         let outcome = work
             .run(async move {
                 let initial_bytes = encode_tunnel_stream(addresses, &buffered_bytes);
@@ -671,6 +729,22 @@ impl PlacedVisitor {
                 .await
             })
             .await;
+        #[cfg(test)]
+        crate::burst_diagnostic::record(
+            diagnostic_port,
+            crate::burst_diagnostic::Step::RelayProxy,
+            match &outcome {
+                Ok(Ok(())) => crate::burst_diagnostic::Outcome::Ok,
+                Ok(Err(error)) => crate::burst_diagnostic::Outcome::Failed(
+                    crate::burst_diagnostic::Failure::of(error),
+                ),
+                Err(_) => crate::burst_diagnostic::Outcome::Failed(
+                    crate::burst_diagnostic::Failure::kind(
+                        crate::burst_diagnostic::FailureKind::Cancelled,
+                    ),
+                ),
+            },
+        );
         visitor.closed(match outcome {
             Ok(Ok(())) => VisitorCloseOutcome::Ok,
             // Shutdown closing the Tunnel connection under the Visitor is a cancellation.

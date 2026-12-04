@@ -42,6 +42,9 @@ use crate::{
 };
 
 use self::admission::{AcceptBackoff, AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
+/// Sizes the test-only per-limit admission counters in `capacity_benchmark`.
+#[cfg(test)]
+pub(crate) const ADMISSION_LIMIT_COUNT: usize = AdmissionLimit::ALL.len();
 use self::http_redirect::{HttpRedirectLimits, HttpRedirectListeners};
 use self::readiness::ReadinessGate;
 use self::reaped_tasks::{ReapedTasks, RelayTaskKind};

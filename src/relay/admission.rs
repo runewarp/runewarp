@@ -77,7 +77,7 @@ pub(crate) enum AdmissionLimit {
 }
 
 impl AdmissionLimit {
-    const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::VisitorsGlobal,
         Self::VisitorSource,
         Self::Handshakes,
@@ -260,8 +260,13 @@ impl RelayAdmissionPolicy {
 
     pub(crate) fn report_saturation(&self, rejection: AdmissionRejection) {
         #[cfg(test)]
-        crate::capacity_benchmark::ADMISSION_BY_LIMIT[rejection.limit as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(counter) = AdmissionLimit::ALL
+            .iter()
+            .position(|limit| *limit == rejection.limit)
+            .and_then(|index| crate::capacity_benchmark::ADMISSION_BY_LIMIT.get(index))
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(test)]
         crate::capacity_benchmark::ADMISSION_REJECTIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -625,6 +630,24 @@ mod tests {
         AcceptBackoff, AdmissionLimit, AdmissionLogGate, AdmissionLogOutcome, RelayAdmissionLimits,
         RelayAdmissionPolicy,
     };
+
+    #[test]
+    fn benchmark_counts_rejections_for_every_limit() {
+        use crate::capacity_benchmark::ADMISSION_BY_LIMIT;
+        use std::sync::atomic::Ordering;
+
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits::default());
+        assert_eq!(ADMISSION_BY_LIMIT.len(), AdmissionLimit::ALL.len());
+        for (index, limit) in AdmissionLimit::ALL.into_iter().enumerate() {
+            // Counters are process-global; concurrent tests only ever add to them.
+            let before = ADMISSION_BY_LIMIT[index].load(Ordering::Relaxed);
+            policy.report_saturation(super::AdmissionRejection {
+                limit,
+                active_work: 0,
+            });
+            assert!(ADMISSION_BY_LIMIT[index].load(Ordering::Relaxed) > before);
+        }
+    }
 
     #[test]
     fn admission_metrics_expose_every_limit_and_aggregate_in_use_work() {

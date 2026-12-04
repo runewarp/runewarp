@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "digest"
 require "json"
 require "net/http"
 require "uri"
@@ -81,9 +80,19 @@ module Runewarp
       Core.die("failed to query crates.io for #{crate_name} #{release_version}: HTTP #{response.code} #{response.message}")
     end
 
+    # Builds the index from per-architecture sources pinned by digest, then checks that
+    # the pushed index holds exactly the image manifests those sources contain.
     def merge_docker_manifest!(docker_tags:, image_repository:, release_version:, source_image_ref:, github_output:)
       tag_args = docker_tags.lines(chomp: true).reject(&:empty?).flat_map { |tag| ["-t", tag] }
       source_image_refs = source_image_ref.lines(chomp: true).reject(&:empty?)
+      source_image_refs.each { |ref| ImageLineage.require_digest_ref!(ref, "source image") }
+
+      expected = source_image_refs.each_with_object({}) do |ref, digests|
+        source = ImageLineage.platform_digests(inspect_raw_manifest(ref), "source image #{ref}")
+        Core.die("source image #{ref} repeats platform #{(digests.keys & source.keys).join(', ')}") unless (digests.keys & source.keys).empty?
+
+        digests.merge!(source)
+      end
 
       Shell.run!(
         "docker",
@@ -94,9 +103,16 @@ module Runewarp
         *source_image_refs
       )
 
-      manifest_json = Shell.capture!("docker", "buildx", "imagetools", "inspect", "#{image_repository}:#{release_version}", "--raw")
-      digest = "sha256:#{Digest::SHA256.hexdigest(manifest_json)}"
-      Core.write_github_output(github_output, "digest", digest)
+      merged_ref = "#{image_repository}:#{release_version}"
+      manifest_json = inspect_raw_manifest(merged_ref)
+      merged = ImageLineage.platform_digests(manifest_json, "merged index #{merged_ref}")
+      Core.die("merged index #{merged_ref} does not contain exactly the source image digests") unless merged == expected
+
+      Core.write_github_output(github_output, "digest", ImageLineage.index_digest(manifest_json))
+    end
+
+    def inspect_raw_manifest(image_ref)
+      Shell.capture!("docker", "buildx", "imagetools", "inspect", image_ref, "--raw")
     end
 
     def write_release_summary!(step_summary_path:, workflow_mode:, release_tag:, release_version:, github_ref:, release_source_ref:, release_commit:, image_repository:, docker_tags:, release_notes_path:)

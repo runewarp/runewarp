@@ -99,8 +99,31 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-arm64")
     assert_includes(images_workflow, "smoke-amd64:\n    name: Smoke published amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64")
     assert_includes(images_workflow, "smoke-arm64:\n    name: Smoke published arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-arm64")
-    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - smoke-amd64\n      - smoke-arm64")
+    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64")
     assert_includes(images_workflow, "run: ./scripts/merge-docker-manifest")
+  end
+
+  def test_images_workflow_publishes_smokes_and_merges_by_digest
+    %w[amd64 arm64].each do |arch|
+      assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.publish.outputs.digest }}\n", "publish-#{arch} must expose its pushed digest")
+      assert_includes(images_workflow, "printf 'IMAGE_REF=%s@%s\\n' \"$IMAGE_REPOSITORY\" \"$IMAGE_DIGEST\"")
+      assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.publish-#{arch}.outputs.digest }}")
+    end
+    assert_includes(images_workflow, "- name: Publish trusted amd64 image lineage\n        id: publish\n")
+    assert_includes(images_workflow, "- name: Publish trusted arm64 image lineage\n        id: publish\n")
+    assert_includes(images_workflow, "--image-ref \"$IMAGE_REF\"")
+    assert_includes(images_workflow, "run: ./scripts/docker-example smoke --image-ref \"$IMAGE_REF\"")
+    assert_includes(images_workflow, "    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64\n")
+    assert_includes(images_workflow, "AMD64_DIGEST: ${{ needs.publish-amd64.outputs.digest }}")
+    assert_includes(images_workflow, "ARM64_DIGEST: ${{ needs.publish-arm64.outputs.digest }}")
+    assert_includes(images_workflow, "printf 'SOURCE_IMAGE_REF<<EOF\\n%s@%s\\n%s@%s\\nEOF\\n' \"$IMAGE_REPOSITORY\" \"$AMD64_DIGEST\" \"$IMAGE_REPOSITORY\" \"$ARM64_DIGEST\"")
+    refute_includes(images_workflow, "COMMIT_IMAGE_REF=%s:%s-amd64")
+    refute_includes(images_workflow, "SOURCE_IMAGE_REF<<EOF\\n%s-amd64")
+  end
+
+  def test_images_workflow_records_the_trusted_run_as_provenance_builder
+    assert_equal(2, images_workflow.scan("provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}").length)
+    assert_equal(2, images_workflow.scan("RUNEWARP_BUILD_COMMIT=${{ github.event.workflow_run.head_sha }}").length)
   end
 
   def test_linux_workflows_use_ubuntu_26_04_runner_labels

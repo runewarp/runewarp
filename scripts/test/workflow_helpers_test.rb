@@ -1,48 +1,91 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require_relative "support/image_fixtures"
 require_relative "../lib/runewarp"
 
 class WorkflowHelpersTest < Minitest::Test
-  def test_merge_docker_manifest_accepts_multiple_source_refs
+  AMD64_IMAGE = ImageFixtures.digest("amd64-image")
+  ARM64_IMAGE = ImageFixtures.digest("arm64-image")
+  AMD64_SOURCE = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE)
+  ARM64_SOURCE = ImageFixtures.image_index("linux/arm64" => ARM64_IMAGE)
+  AMD64_SOURCE_REF = "docker.io/runewarp/runewarp@#{ImageFixtures.index_digest(AMD64_SOURCE)}"
+  ARM64_SOURCE_REF = "docker.io/runewarp/runewarp@#{ImageFixtures.index_digest(ARM64_SOURCE)}"
+
+  def with_merge_registry(merged_index)
     shell_singleton = Runewarp::Shell.singleton_class
     original_run = shell_singleton.instance_method(:run!)
     original_capture = shell_singleton.instance_method(:capture!)
-    captured_command = nil
+    created = []
+    raw_by_ref = { AMD64_SOURCE_REF => AMD64_SOURCE, ARM64_SOURCE_REF => ARM64_SOURCE, "docker.io/runewarp/runewarp:main" => merged_index }
 
-    shell_singleton.define_method(:run!) do |*command|
-      captured_command = command
+    shell_singleton.define_method(:run!) do |*command, **_options|
+      created << command
       true
     end
-    shell_singleton.define_method(:capture!) do |*_command|
-      '{"schemaVersion":2}'
+    shell_singleton.define_method(:capture!) do |*command, **_options|
+      raw_by_ref.fetch(command[4])
     end
 
     Dir.mktmpdir do |temp_dir|
       output_path = File.join(temp_dir, "github-output")
-
-      Runewarp::WorkflowHelpers.merge_docker_manifest!(
-        docker_tags: "docker.io/runewarp/runewarp:main\ndocker.io/runewarp/runewarp:1234567890ab\n",
-        image_repository: "docker.io/runewarp/runewarp",
-        release_version: "main",
-        source_image_ref: "docker.io/runewarp/runewarp:1234567890ab-amd64\ndocker.io/runewarp/runewarp:1234567890ab-arm64\n",
-        github_output: output_path
-      )
-
-      assert_equal(
-        [
-          "docker", "buildx", "imagetools", "create",
-          "-t", "docker.io/runewarp/runewarp:main",
-          "-t", "docker.io/runewarp/runewarp:1234567890ab",
-          "docker.io/runewarp/runewarp:1234567890ab-amd64",
-          "docker.io/runewarp/runewarp:1234567890ab-arm64"
-        ],
-        captured_command
-      )
+      yield created, output_path
     end
   ensure
     shell_singleton.define_method(:run!, original_run)
     shell_singleton.define_method(:capture!, original_capture)
+  end
+
+  def merge_main_image!(output_path, source_image_ref: "#{AMD64_SOURCE_REF}\n#{ARM64_SOURCE_REF}\n")
+    Runewarp::WorkflowHelpers.merge_docker_manifest!(
+      docker_tags: "docker.io/runewarp/runewarp:main\ndocker.io/runewarp/runewarp:1234567890ab\n",
+      image_repository: "docker.io/runewarp/runewarp",
+      release_version: "main",
+      source_image_ref: source_image_ref,
+      github_output: output_path
+    )
+  end
+
+  def test_merge_docker_manifest_builds_the_index_from_the_smoked_digests
+    merged = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ARM64_IMAGE)
+
+    with_merge_registry(merged) do |created, output_path|
+      merge_main_image!(output_path)
+
+      assert_equal(
+        [[
+          "docker", "buildx", "imagetools", "create",
+          "-t", "docker.io/runewarp/runewarp:main",
+          "-t", "docker.io/runewarp/runewarp:1234567890ab",
+          AMD64_SOURCE_REF,
+          ARM64_SOURCE_REF
+        ]],
+        created
+      )
+      assert_file_has_line(output_path, "digest=#{ImageFixtures.index_digest(merged)}")
+    end
+  end
+
+  def test_merge_docker_manifest_rejects_tag_sources
+    with_merge_registry("{}") do |created, output_path|
+      error = assert_raises(Runewarp::Error) do
+        merge_main_image!(output_path, source_image_ref: "docker.io/runewarp/runewarp:1234567890ab-amd64\n#{ARM64_SOURCE_REF}\n")
+      end
+
+      assert_includes(error.message, "source image docker.io/runewarp/runewarp:1234567890ab-amd64 must be pinned by sha256 digest")
+      assert_empty(created)
+    end
+  end
+
+  def test_merge_docker_manifest_rejects_a_merged_index_that_differs_from_the_sources
+    swapped = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ImageFixtures.digest("other-arm64-image"))
+
+    with_merge_registry(swapped) do |_created, output_path|
+      error = assert_raises(Runewarp::Error) { merge_main_image!(output_path) }
+
+      assert_includes(error.message, "merged index docker.io/runewarp/runewarp:main does not contain exactly the source image digests")
+      refute(File.exist?(output_path))
+    end
   end
 
   COMMIT_SHA = "1234567890abcdef1234567890abcdef12345678"

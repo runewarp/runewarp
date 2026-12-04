@@ -25,7 +25,7 @@ use crate::runtime_log;
 use crate::runtime_log::{AcmeEvent, AcmeRole, RelayRouteOutcome};
 use crate::tls_alert::{UNRECOGNIZED_NAME_ALERT_LIMIT, send_unrecognized_name_alert};
 use crate::trace_export::{TARGET, TracedStage};
-use crate::tunnel::RelayTunnelStream;
+use crate::tunnel::{RelayTunnel, RelayTunnelStream};
 use crate::tunnel_framing::encode_tunnel_stream;
 use crate::{
     ProxyProtocolVersion, PublicHostname, RelayHostname, TrustedNetwork, VisitorTcpAddresses,
@@ -497,12 +497,7 @@ impl VisitorIntake {
         self.admission_policy
             .report_recovery(&[AdmissionLimit::ActiveRoutedStreams]);
 
-        let tunnel_connection_closed = {
-            let connection = tunnel_connection.connection();
-            Box::pin(async move {
-                connection.closed().await;
-            })
-        };
+        let tunnel = tunnel_connection.connection();
         let router = self.tunnel_router.clone();
         // Registration is synchronous and precedes proxy progress, so a concurrent
         // Authorization replacement cannot miss already-admitted Visitor work.
@@ -530,7 +525,7 @@ impl VisitorIntake {
             router,
             work,
             stream,
-            tunnel_connection_closed,
+            tunnel,
             addresses,
             buffered_bytes,
             visitor_stream,
@@ -627,8 +622,8 @@ struct PlacedVisitor {
     router: TunnelRouter,
     work: ActiveVisitorWork,
     stream: RelayTunnelStream,
-    /// Resolves when the Tunnel connection carrying `stream` ends.
-    tunnel_connection_closed: futures_util::future::BoxFuture<'static, ()>,
+    /// The Tunnel connection carrying `stream`.
+    tunnel: Arc<RelayTunnel>,
     addresses: VisitorTcpAddresses,
     buffered_bytes: Vec<u8>,
     visitor_stream: TcpStream,
@@ -641,7 +636,7 @@ impl PlacedVisitor {
             router,
             work,
             stream,
-            tunnel_connection_closed,
+            tunnel,
             addresses,
             buffered_bytes,
             visitor_stream,
@@ -669,7 +664,9 @@ impl PlacedVisitor {
                     send,
                     recv,
                     tcp_bytes,
-                    tunnel_connection_closed,
+                    async move {
+                        tunnel.closed().await;
+                    },
                 )
                 .await
             })

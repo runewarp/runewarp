@@ -7,9 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::Deserialize;
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
+use serde::{Deserialize, Deserializer};
 
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
@@ -65,180 +63,61 @@ impl fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
-/// One Relay Tunnel entry. Its loosely typed `http_redirect` stays raw so its own check names it.
-struct RawRelayTunnel<'a> {
+#[derive(Debug, Deserialize)]
+struct RawRelayInput {
+    #[serde(default, deserialize_with = "present")]
+    tunnels: Option<Vec<RawRelayTunnel>>,
+    #[serde(default, deserialize_with = "present")]
+    replacement_generation: Option<String>,
+    #[serde(default)]
+    drain: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRelayTunnel {
     id: Option<String>,
     hostnames: Option<Vec<String>>,
     authorized_identities: Option<Vec<String>>,
-    http_redirect: Option<&'a RawValue>,
+    /// Absent keeps the behaviour from before the field existed, like the Static default.
+    #[serde(default = "http_redirect_default")]
+    http_redirect: bool,
 }
 
-impl<'a> RawRelayTunnel<'a> {
-    /// Decode one entry, or `None` when it or a typed field has another shape. A `null`
-    /// field reads as omitted, except `http_redirect`, which must then be a boolean.
-    fn decode(raw: &'a RawValue) -> Option<Self> {
-        // An array entry gives the fields in this order, as serde reads a struct, with
-        // `http_redirect` optional.
-        let [id, hostnames, authorized_identities, http_redirect] = fields(
-            raw.get(),
-            ["id", "hostnames", "authorized_identities", "http_redirect"],
-            3,
-        )?;
-        Some(Self {
-            id: optional(id)?,
-            hostnames: optional(hostnames)?,
-            authorized_identities: optional(authorized_identities)?,
-            http_redirect,
-        })
-    }
+fn http_redirect_default() -> bool {
+    true
 }
 
-/// Read the raw values of the `names` fields of one JSON object, or `None` when `json` is
-/// not one. Fields are read the way a JSON object tree reads them: a repeated field keeps its
-/// last value and other fields are skipped unread. An array gives the fields in order, as
-/// serde reads a struct from one, and must hold at least `required` and at most all of them.
-fn fields<'a, const N: usize>(
-    json: &'a str,
-    names: [&'static str; N],
-    required: usize,
-) -> Option<[Option<&'a RawValue>; N]> {
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    let values = Fields { names, required }
-        .deserialize(&mut deserializer)
-        .ok()?;
-    deserializer.end().ok()?;
-    Some(values)
+#[derive(Debug, Deserialize)]
+struct RawEndpointInput {
+    #[serde(default, deserialize_with = "present")]
+    relays: Option<Vec<String>>,
 }
 
-struct Fields<const N: usize> {
-    names: [&'static str; N],
-    required: usize,
-}
-
-impl<'de, const N: usize> DeserializeSeed<'de> for Fields<N> {
-    type Value = [Option<&'de RawValue>; N];
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_struct("fields", &[], self)
-    }
-}
-
-impl<'de, const N: usize> Visitor<'de> for Fields<N> {
-    type Value = [Option<&'de RawValue>; N];
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut values = [None; N];
-        while let Some(field) = map.next_key_seed(FieldName(&self.names))? {
-            match field {
-                Some(index) => values[index] = Some(map.next_value()?),
-                None => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(values)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut values = [None; N];
-        for (index, value) in values.iter_mut().enumerate() {
-            match seq.next_element()? {
-                Some(element) => *value = Some(element),
-                None if index >= self.required => return Ok(values),
-                None => return Err(de::Error::invalid_length(index, &self)),
-            }
-        }
-        if seq.next_element::<IgnoredAny>()?.is_some() {
-            return Err(de::Error::invalid_length(N + 1, &self));
-        }
-        Ok(values)
-    }
-}
-
-/// Index of a key among the wanted field names, compared without allocating.
-struct FieldName<'n>(&'n [&'static str]);
-
-impl<'de> DeserializeSeed<'de> for FieldName<'_> {
-    type Value = Option<usize>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_identifier(self)
-    }
-}
-
-impl<'de> Visitor<'de> for FieldName<'_> {
-    type Value = Option<usize>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a field name")
-    }
-
-    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(self.0.iter().position(|name| *name == key))
-    }
-}
-
-/// Decode a raw JSON value as `T`, or `None` when it has another shape.
-fn decode<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
-    serde_json::from_str(raw.get()).ok()
-}
-
-/// Decode an optional field, reading `null` as omitted; `None` when it has another shape.
-fn optional<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Option<Option<T>> {
-    match raw {
-        None => Some(None),
-        Some(raw) => decode(raw),
-    }
-}
-
-/// Whether `input` is a JSON object. Anything else has none of the role's fields.
-fn is_object(input: &str) -> bool {
-    input.trim_start().starts_with('{')
-}
-
-/// Whether `input` holds only content a JSON tree accepts. Fields are otherwise skipped
-/// unread, so without this an out-of-range number or a lone surrogate escape in an unknown
-/// field would pass. A Managed session has already checked its snapshot; this guards
-/// embedders passing their own text, and costs one more read of at most the byte limit.
-fn is_valid_json(input: &str) -> bool {
-    serde_json::from_str::<super::snapshot::Checked>(input).is_ok()
+/// Keep a present field present, so an explicit `null` is rejected rather than read as absent.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> InputError {
     InputError::LimitExceeded { limit, value, max }
 }
 
-fn relay_input_shape_error() -> InputError {
-    InputError::InvalidShape("relay input was not a JSON object with tunnel entries".into())
-}
-
-fn endpoint_input_shape_error() -> InputError {
-    InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
-}
-
 /// Parse and validate Relay snapshot `input`, given as the raw JSON text of that object.
+///
+/// Unknown fields are skipped and a repeated known field is rejected. A decode error maps to
+/// a fixed reason: serde's message can quote the input, and rejection reasons are logged.
 pub fn parse_relay_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<RelayManagedInput, InputError> {
-    if !is_object(input) {
-        return Err(InputError::MissingTunnels);
-    }
-    if !is_valid_json(input) {
-        return Err(relay_input_shape_error());
-    }
-    let [tunnels, replacement_generation, drain] =
-        fields(input, ["tunnels", "replacement_generation", "drain"], 0)
-            .ok_or_else(relay_input_shape_error)?;
-    let Some(tunnels) = tunnels else {
+    let raw: RawRelayInput = serde_json::from_str(input).map_err(|_| {
+        InputError::InvalidShape("relay input was not a JSON object with tunnel entries".into())
+    })?;
+    let Some(raw_tunnels) = raw.tunnels else {
         return Err(InputError::MissingTunnels);
     };
-    // Each Tunnel stays raw until the count is checked.
-    let raw_tunnels: Vec<&RawValue> = decode(tunnels).ok_or_else(relay_input_shape_error)?;
     if raw_tunnels.len() > limits.max_tunnels {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::Tunnels,
@@ -247,36 +126,17 @@ pub fn parse_relay_input(
         ));
     }
 
-    let replacement_generation = match replacement_generation {
-        None => None,
-        Some(value) => Some(
-            decode::<String>(value)
-                .as_deref()
-                .and_then(RelayRuntimeGeneration::parse)
-                .ok_or_else(|| {
-                    InputError::InvalidShape(
-                        "relay input replacement_generation was not a canonical lowercase \
-                         UUIDv7"
-                            .into(),
-                    )
-                })?,
-        ),
-    };
-
-    let drain = match drain {
-        None => false,
-        Some(value) => decode::<bool>(value).ok_or_else(|| {
-            InputError::InvalidShape("relay input drain was not a boolean".into())
-        })?,
-    };
-
-    // Every tunnel must decode before any is validated, so a malformed later tunnel wins over
-    // an invalid value in an earlier one.
-    let raw_tunnels = raw_tunnels
-        .into_iter()
-        .map(RawRelayTunnel::decode)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(relay_input_shape_error)?;
+    let replacement_generation = raw
+        .replacement_generation
+        .map(|value| {
+            RelayRuntimeGeneration::parse(&value).ok_or_else(|| {
+                InputError::InvalidShape(
+                    "relay input replacement_generation was not a canonical lowercase UUIDv7"
+                        .into(),
+                )
+            })
+        })
+        .transpose()?;
 
     let mut tunnels = Vec::with_capacity(raw_tunnels.len());
     let mut total_public_hostnames = 0usize;
@@ -298,26 +158,22 @@ pub fn parse_relay_input(
     Ok(RelayManagedInput {
         tunnels,
         replacement_generation,
-        drain,
+        drain: raw.drain,
     })
 }
 
 /// Parse and validate Endpoint snapshot `input`, given as the raw JSON text of that object.
+/// Decoding follows [`parse_relay_input`].
 pub fn parse_endpoint_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<EndpointManagedInput, InputError> {
-    if !is_object(input) {
-        return Err(InputError::MissingRelays);
-    }
-    if !is_valid_json(input) {
-        return Err(endpoint_input_shape_error());
-    }
-    let [relays] = fields(input, ["relays"], 0).ok_or_else(endpoint_input_shape_error)?;
-    let Some(relays) = relays else {
+    let raw: RawEndpointInput = serde_json::from_str(input).map_err(|_| {
+        InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
+    })?;
+    let Some(raw_addresses) = raw.relays else {
         return Err(InputError::MissingRelays);
     };
-    let raw_addresses: Vec<&RawValue> = decode(relays).ok_or_else(endpoint_input_shape_error)?;
     if raw_addresses.len() > limits.max_relay_addresses {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::RelayAddresses,
@@ -325,11 +181,6 @@ pub fn parse_endpoint_input(
             limits.max_relay_addresses,
         ));
     }
-    let raw_addresses = raw_addresses
-        .into_iter()
-        .map(decode::<String>)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(endpoint_input_shape_error)?;
 
     let mut relays = Vec::with_capacity(raw_addresses.len());
     for (index, address) in raw_addresses.into_iter().enumerate() {
@@ -380,14 +231,6 @@ fn parse_relay_tunnel(
             "tunnels[{index}].authorized_identities must not be empty"
         )));
     }
-
-    let http_redirect = match tunnel.http_redirect {
-        // Absent keeps the behaviour from before the field existed, like the Static default.
-        None => true,
-        Some(value) => decode::<bool>(value).ok_or_else(|| {
-            InputError::InvalidShape(format!("tunnels[{index}].http_redirect was not a boolean"))
-        })?,
-    };
 
     if raw_hostnames.len() > limits.max_public_hostnames_per_tunnel {
         return Err(limit_exceeded(
@@ -449,7 +292,7 @@ fn parse_relay_tunnel(
         id: Some(id),
         public_hostnames,
         authorized_endpoint_identities,
-        http_redirect,
+        http_redirect: tunnel.http_redirect,
     })
 }
 
@@ -641,7 +484,9 @@ mod tests {
             assert_eq!(
                 parse_relay_input(one_tunnel_with(Some(value.clone())), &default_limits())
                     .unwrap_err(),
-                InputError::InvalidShape("tunnels[0].http_redirect was not a boolean".into()),
+                InputError::InvalidShape(
+                    "relay input was not a JSON object with tunnel entries".into()
+                ),
                 "{value}"
             );
         }
@@ -951,74 +796,6 @@ mod tests {
     }
 
     #[test]
-    fn relay_input_checks_collection_shape_and_count_before_entries() {
-        let shape = InputError::InvalidShape(
-            "relay input was not a JSON object with tunnel entries".to_owned(),
-        );
-        for tunnels in [json!(null), json!({}), json!("t1")] {
-            assert_eq!(
-                parse_relay_input(json!({"tunnels": tunnels}), &default_limits()).unwrap_err(),
-                shape,
-                "{tunnels}"
-            );
-        }
-        // A malformed entry anywhere fails the whole input before any entry is validated.
-        assert_eq!(
-            parse_relay_input(
-                json!({"tunnels": [{"hostnames": ["app.example.test"]}, 7]}),
-                &default_limits()
-            )
-            .unwrap_err(),
-            shape
-        );
-        // The tunnel count is checked before entry shapes, the generation and drain.
-        let limits = ManagedSessionLimits {
-            max_tunnels: 1,
-            ..default_limits()
-        };
-        assert!(matches!(
-            parse_relay_input(
-                json!({"tunnels": [7, 8], "replacement_generation": 7, "drain": 7}),
-                &limits
-            )
-            .unwrap_err(),
-            InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::Tunnels,
-                ..
-            }
-        ));
-        // The generation and drain are checked before entry shapes.
-        assert!(matches!(
-            parse_relay_input(json!({"tunnels": [7], "drain": 7}), &default_limits()).unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("drain")
-        ));
-    }
-
-    #[test]
-    fn endpoint_input_checks_collection_shape_and_count_before_entries() {
-        let shape =
-            InputError::InvalidShape("endpoint input was not a JSON object with relays".to_owned());
-        for relays in [json!(null), json!("a.example.test"), json!([7])] {
-            assert_eq!(
-                parse_endpoint_input(json!({"relays": relays}), &default_limits()).unwrap_err(),
-                shape,
-                "{relays}"
-            );
-        }
-        let limits = ManagedSessionLimits {
-            max_relay_addresses: 1,
-            ..default_limits()
-        };
-        assert!(matches!(
-            parse_endpoint_input(json!({"relays": [7, 8]}), &limits).unwrap_err(),
-            InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::RelayAddresses,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn relay_input_rejects_tunnel_count_over_limit() {
         let limits = ManagedSessionLimits {
             max_tunnels: 1,
@@ -1249,88 +1026,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_repeated_field_keeps_its_last_value_like_a_json_object() {
-        let input = super::parse_relay_input(
-            &format!(
-                r#"{{"tunnels":7,"drain":7,"drain":true,"tunnels":[{{"id":"bad id","hostnames":7,"http_redirect":7,"id":"t1","hostnames":["app.example.test"],"authorized_identities":["{IDENTITY_A}"],"http_redirect":false}}]}}"#
-            ),
-            &default_limits(),
-        )
-        .unwrap();
-        assert!(input.drain);
-        assert_eq!(input.tunnels[0].id, Some(TunnelId::parse("t1").unwrap()));
-        assert!(!input.tunnels[0].http_redirect);
-
-        // Counts apply to the last value only.
-        let limits = ManagedSessionLimits {
-            max_relay_addresses: 1,
-            ..default_limits()
-        };
-        let input = super::parse_endpoint_input(
-            r#"{"relays":["a.example.test","b.example.test"],"relays":["c.example.test"]}"#,
-            &limits,
-        )
-        .unwrap();
-        assert_eq!(
-            input.relays,
-            [RelayAddress::parse("c.example.test").unwrap()]
-        );
-        assert!(matches!(
-            super::parse_endpoint_input(
-                r#"{"relays":[],"relays":["a.example.test","b.example.test"]}"#,
-                &limits,
-            )
-            .unwrap_err(),
-            InputError::LimitExceeded {
-                limit: ManagedSessionLimitKind::RelayAddresses,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn input_that_is_not_an_object_omits_its_collection() {
-        for input in [r#"[["a.example.test"]]"#, "[]", "null", "7", r#""relays""#] {
-            assert_eq!(
-                super::parse_endpoint_input(input, &default_limits()).unwrap_err(),
-                InputError::MissingRelays,
-                "{input}"
-            );
-            assert_eq!(
-                super::parse_relay_input(input, &default_limits()).unwrap_err(),
-                InputError::MissingTunnels,
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_positional_tunnel_entry_reads_its_fields_in_order() {
-        // serde reads a struct from an array as its fields in declaration order; a tunnel
-        // entry has always accepted that form, with `http_redirect` optional.
-        let input = parse_relay_input(
-            json!({"tunnels": [["t1", ["app.example.test"], [IDENTITY_A]], ["t2", ["api.example.test"], [IDENTITY_B], false]]}),
-            &default_limits(),
-        )
-        .unwrap();
-        assert!(input.tunnels[0].http_redirect);
-        assert!(!input.tunnels[1].http_redirect);
-        let shape = InputError::InvalidShape(
-            "relay input was not a JSON object with tunnel entries".to_owned(),
-        );
-        for tunnel in [
-            json!(["t1", ["app.example.test"]]),
-            json!(["t1", ["app.example.test"], [IDENTITY_A], true, 7]),
-        ] {
-            assert_eq!(
-                parse_relay_input(json!({"tunnels": [tunnel]}), &default_limits()).unwrap_err(),
-                shape,
-                "{tunnel}"
-            );
-        }
-    }
-
     /// A 253-byte hostname, unique per `index`.
     fn longest_hostname(index: usize) -> String {
         format!(
@@ -1367,33 +1062,54 @@ mod tests {
         let input = parse_endpoint_input(json!({"relays": relays}), &default_limits()).unwrap();
         assert_eq!(input.relays.len(), 256);
     }
+    #[test]
+    fn a_repeated_known_field_is_rejected() {
+        let shape = InputError::InvalidShape(
+            "relay input was not a JSON object with tunnel entries".to_owned(),
+        );
+        assert_eq!(
+            super::parse_relay_input(
+                r#"{"tunnels":[],"drain":false,"drain":true}"#,
+                &default_limits()
+            )
+            .unwrap_err(),
+            shape
+        );
+        assert_eq!(
+            super::parse_relay_input(
+                &format!(
+                    r#"{{"tunnels":[{{"id":"t1","id":"t2","hostnames":["app.example.test"],"authorized_identities":["{IDENTITY_A}"]}}]}}"#
+                ),
+                &default_limits(),
+            )
+            .unwrap_err(),
+            shape
+        );
+        assert_eq!(
+            super::parse_endpoint_input(
+                r#"{"relays":[],"relays":["a.example.test"]}"#,
+                &default_limits()
+            )
+            .unwrap_err(),
+            InputError::InvalidShape("endpoint input was not a JSON object with relays".to_owned())
+        );
+    }
 
     #[test]
-    fn public_parsers_refuse_content_a_json_tree_refuses() {
-        // Before #290 these took a `Value`, which cannot hold such content.
-        for unknown in [r#""\ud800""#, "1e400", r#"{"\udc00":1}"#] {
-            assert_eq!(
-                super::parse_relay_input(
-                    &format!(r#"{{"tunnels":[],"x":{unknown}}}"#),
-                    &default_limits()
-                )
-                .unwrap_err(),
-                InputError::InvalidShape(
-                    "relay input was not a JSON object with tunnel entries".to_owned()
-                ),
-                "{unknown}"
-            );
-            assert_eq!(
-                super::parse_endpoint_input(
-                    &format!(r#"{{"relays":[],"x":{unknown}}}"#),
-                    &default_limits()
-                )
-                .unwrap_err(),
-                InputError::InvalidShape(
-                    "endpoint input was not a JSON object with relays".to_owned()
-                ),
-                "{unknown}"
-            );
-        }
+    fn unknown_fields_are_ignored_at_every_level() {
+        let input = super::parse_relay_input(
+            &format!(
+                r#"{{"x":{{"y":[1,null,"z"]}},"tunnels":[{{"id":"t1","hostnames":["app.example.test"],"authorized_identities":["{IDENTITY_A}"],"x":[{{}}]}}]}}"#
+            ),
+            &default_limits(),
+        )
+        .unwrap();
+        assert_eq!(input.tunnels.len(), 1);
+        let input = super::parse_endpoint_input(
+            r#"{"relays":["a.example.test"],"x":{"y":[]}}"#,
+            &default_limits(),
+        )
+        .unwrap();
+        assert_eq!(input.relays.len(), 1);
     }
 }

@@ -1429,6 +1429,11 @@ mod tests {
 
     impl TunnelConnectionFixture {
         async fn connect() -> io::Result<Self> {
+            Self::connect_with_permits(1024).await
+        }
+
+        /// Connect with `permits` Endpoint-instance permits backing Visitor credit.
+        async fn connect_with_permits(permits: usize) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let identity = generate_endpoint_identity().map_err(io::Error::other)?;
             let relay_endpoint = Endpoint::server(
@@ -1481,7 +1486,7 @@ mod tests {
             let (relay_connection, endpoint_connection) =
                 tokio::try_join!(accept_connection, connect_endpoint)?;
             let (relay_connection, endpoint_connection) =
-                establish_peers(relay_connection, endpoint_connection, 1024).await?;
+                establish_peers(relay_connection, endpoint_connection, permits).await?;
 
             Ok(Self {
                 _relay_endpoint: relay_endpoint,
@@ -1905,7 +1910,8 @@ mod tests {
         let proxied = ProxiedPassthrough::start().await?;
         // Dropping the Relay send half without FIN resets the direction toward the backend.
         drop(proxied.relay_send);
-        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await?;
+        assert_credit_reusable(&proxied.fixture).await
     }
 
     #[tokio::test]
@@ -1913,7 +1919,12 @@ mod tests {
         let proxied = ProxiedPassthrough::start().await?;
         proxied.backend.set_zero_linger()?;
         drop(proxied.backend);
-        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await?;
+        // The reset reaches the Relay as a read failure, so a Relay proxy drops its halves too.
+        // QUIC issues new stream credit only once both peers finish the old stream.
+        drop(proxied.relay_send);
+        drop(proxied.relay_recv);
+        assert_credit_reusable(&proxied.fixture).await
     }
 
     #[tokio::test]
@@ -1930,7 +1941,7 @@ mod tests {
         handler_task: JoinHandle<io::Result<()>>,
         metrics: EndpointMetrics,
         relay_send: SendStream,
-        _relay_recv: RecvStream,
+        relay_recv: RecvStream,
         backend: tokio::net::TcpStream,
         fixture: TunnelConnectionFixture,
     }
@@ -1952,7 +1963,8 @@ mod tests {
                 EndpointStreamLimits::default(),
             )
             .with_metrics(metrics.clone());
-            let fixture = TunnelConnectionFixture::connect().await?;
+            // One permit: the stream holds the Endpoint's only Visitor credit.
+            let fixture = TunnelConnectionFixture::connect_with_permits(1).await?;
             let endpoint_connection = fixture.endpoint_connection.clone();
             let handler_task = tokio::spawn(async move {
                 let (send, recv) =
@@ -1982,11 +1994,28 @@ mod tests {
                 handler_task,
                 metrics,
                 relay_send,
-                _relay_recv: relay_recv,
+                relay_recv,
                 backend,
                 fixture,
             })
         }
+    }
+
+    /// The Endpoint's only Visitor credit returned: the Relay can place another Visitor stream.
+    async fn assert_credit_reusable(fixture: &TunnelConnectionFixture) -> io::Result<()> {
+        let (_send, _recv) = timeout(
+            Duration::from_secs(2),
+            fixture.relay_connection.open_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("released credit should admit another Visitor stream"))??;
+        timeout(
+            Duration::from_secs(2),
+            fixture.endpoint_connection.accept_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("the Endpoint should accept the next Visitor stream"))??;
+        Ok(())
     }
 
     /// The proxied stream ends promptly with an error and releases its Visitor. Callers keep

@@ -1823,7 +1823,12 @@ mod tests {
         workers
             .wait_for_live(&[first.as_slice(), third.as_slice()].concat())
             .await;
-        sleep(Duration::from_millis(50)).await;
+        let connected: Vec<_> = first
+            .iter()
+            .filter(|address| **address != reconnecting)
+            .cloned()
+            .collect();
+        workers.wait_for_connected(&connected).await;
         assert_eq!(
             view.assignment_convergence(),
             EndpointAssignmentConvergence::PartiallyConverged
@@ -1836,6 +1841,84 @@ mod tests {
 
         shutdown.request();
         runtime.await.expect("runtime join").expect("drain");
+    }
+
+    #[tokio::test]
+    async fn budget_close_logs_the_closed_relay_address() {
+        let mut controller = AddressController::new();
+        let spawn_live = |_address, control: AddressWorkerControl| async move {
+            wait_for_shutdown(&control).await;
+            Ok(())
+        };
+        let first = addresses("first", 256);
+        let second = addresses("second", 256);
+        controller.replace_intent(&first, spawn_live);
+        controller.replace_intent(&second, spawn_live);
+        // `second[0]` retires last, so a `first` address is the oldest Retiring one.
+        let mut third = second.clone();
+        third[0] = address("third.example.test");
+
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            controller.replace_intent(&third, spawn_live);
+        });
+
+        assert_eq!(controller.worker_count(), super::MAX_ADDRESS_WORKERS);
+        let logs = logs.read();
+        let closed: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("endpoint tunnel connection closed"))
+            .collect();
+        assert_eq!(closed.len(), 1, "{logs}");
+        assert!(
+            closed[0].contains("reason=worker-budget") && closed[0].contains(".example.test:443"),
+            "{logs}"
+        );
+        assert!(
+            first
+                .iter()
+                .filter(|address| !controller.contains(address))
+                .count()
+                == 1
+        );
+        assert!(controller.contains(&second[0]));
+
+        controller.request_shutdown();
+        controller.run_until_idle().await.expect("drain");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn read(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log buffer").clone()).expect("UTF-8 logs")
+        }
+    }
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     fn addresses(prefix: &str, count: usize) -> Vec<RelayAddress> {
@@ -1855,6 +1938,8 @@ mod tests {
     struct ConnectedWorkersState {
         starts: HashMap<RelayAddress, usize>,
         live: HashMap<RelayAddress, usize>,
+        /// Live workers that reported Connected.
+        connected: HashMap<RelayAddress, usize>,
         remote_closures: HashMap<RelayAddress, Arc<tokio::sync::Notify>>,
         /// Addresses whose next worker waits to connect until released.
         stalled: HashMap<RelayAddress, Arc<tokio::sync::Notify>>,
@@ -1864,16 +1949,36 @@ mod tests {
     struct LiveWorker {
         workers: ConnectedWorkers,
         address: RelayAddress,
+        connected: bool,
+    }
+
+    impl LiveWorker {
+        fn mark_connected(&mut self) {
+            *self
+                .workers
+                .lock()
+                .connected
+                .entry(self.address.clone())
+                .or_default() += 1;
+            self.connected = true;
+        }
+    }
+
+    fn decrement(counts: &mut HashMap<RelayAddress, usize>, address: &RelayAddress) {
+        if let Some(count) = counts.get_mut(address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(address);
+            }
+        }
     }
 
     impl Drop for LiveWorker {
         fn drop(&mut self) {
             let mut state = self.workers.lock();
-            if let Some(count) = state.live.get_mut(&self.address) {
-                *count -= 1;
-                if *count == 0 {
-                    state.live.remove(&self.address);
-                }
+            decrement(&mut state.live, &self.address);
+            if self.connected {
+                decrement(&mut state.connected, &self.address);
             }
         }
     }
@@ -1897,12 +2002,12 @@ mod tests {
                         .insert(relay_address.clone(), Arc::clone(&remote_closure));
                     stalled = state.stalled.get(&relay_address).cloned();
                 }
-                let live = LiveWorker {
+                let mut live = LiveWorker {
                     workers: workers.clone(),
                     address: relay_address.clone(),
+                    connected: false,
                 };
                 async move {
-                    let _live = live;
                     if let Some(stalled) = stalled {
                         tokio::select! {
                             _ = wait_for_shutdown(&control) => return Ok(()),
@@ -1910,10 +2015,12 @@ mod tests {
                         }
                     }
                     let _ = control.observe_connected(&relay_address);
+                    live.mark_connected();
                     tokio::select! {
                         _ = wait_for_shutdown(&control) => {}
                         _ = remote_closure.notified() => {}
                     }
+                    drop(live);
                     let _ = control.observe_disconnected(&relay_address);
                     Ok(())
                 }
@@ -1960,6 +2067,17 @@ mod tests {
                     .all(|address| state.live.get(address) == Some(&1))
             };
             wait_until_or("every assigned address is live", live).await;
+        }
+
+        /// Wait until every address in `expected` has a live Connected worker.
+        async fn wait_for_connected(&self, expected: &[RelayAddress]) {
+            wait_until_or("the expected workers are connected", || {
+                let state = self.lock();
+                expected
+                    .iter()
+                    .all(|address| state.connected.get(address) == Some(&1))
+            })
+            .await;
         }
 
         /// Wait until exactly `expected` addresses have live workers.

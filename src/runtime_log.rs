@@ -525,6 +525,14 @@ pub fn endpoint_tunnel_retiring(configured_relay_addr: &str) {
     );
 }
 
+/// A Retiring Tunnel connection closed locally to keep address workers within their budget.
+pub fn endpoint_tunnel_retiring_closed(configured_relay_addr: &str) {
+    emit(
+        EventLevel::Info,
+        &endpoint_tunnel_retiring_closed_line(configured_relay_addr),
+    );
+}
+
 pub fn endpoint_tunnel_unauthorized(
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
@@ -1621,6 +1629,16 @@ fn endpoint_tunnel_retiring_line(configured_relay_addr: &str) -> String {
     )
 }
 
+fn endpoint_tunnel_retiring_closed_line(configured_relay_addr: &str) -> String {
+    event_line(
+        "endpoint tunnel connection closed",
+        [
+            ("relay-address", Cow::Borrowed(configured_relay_addr)),
+            ("reason", Cow::Borrowed("worker-budget")),
+        ],
+    )
+}
+
 fn endpoint_ready_line(configured_relay_addr: &str) -> String {
     event_line(
         "endpoint ready",
@@ -1866,9 +1884,9 @@ mod tests {
         endpoint_tunnel_candidate_rejected, endpoint_tunnel_candidate_starting,
         endpoint_tunnel_closed, endpoint_tunnel_connect_failed, endpoint_tunnel_connected,
         endpoint_tunnel_connecting, endpoint_tunnel_disconnected, endpoint_tunnel_handed_over,
-        endpoint_tunnel_resolution_failed, endpoint_tunnel_retiring, endpoint_tunnel_unauthorized,
-        install, installed_level, managed_session_event, relay_admission_saturated,
-        relay_graceful_shutdown_deadline_expired,
+        endpoint_tunnel_resolution_failed, endpoint_tunnel_retiring,
+        endpoint_tunnel_retiring_closed, endpoint_tunnel_unauthorized, install, installed_level,
+        managed_session_event, relay_admission_saturated, relay_graceful_shutdown_deadline_expired,
         relay_orderly_shutdown_closing_tunnel_connections, relay_orderly_shutdown_escalated,
         relay_orderly_shutdown_started, relay_readiness_gained, relay_readiness_listener_enabled,
         relay_readiness_lost, relay_route, relay_route_rejected_client_hello,
@@ -2657,6 +2675,7 @@ mod tests {
                 resolved_relay_addr,
             );
             endpoint_tunnel_retiring(configured_relay_addr);
+            endpoint_tunnel_retiring_closed(configured_relay_addr);
             endpoint_ready(configured_relay_addr);
             endpoint_tunnel_closed(configured_relay_addr, resolved_relay_addr, 5);
             endpoint_tunnel_disconnected(
@@ -2682,6 +2701,9 @@ mod tests {
         ));
         assert!(output.contains(
             "INFO endpoint tunnel connection retiring: relay-address=tunnel.example.test:443"
+        ));
+        assert!(output.contains(
+            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 reason=worker-budget"
         ));
         assert!(output.contains("INFO endpoint ready: relay-address=tunnel.example.test:443"));
         assert!(output.contains(

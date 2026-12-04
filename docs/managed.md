@@ -42,7 +42,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | **Tunnel ID** | Control-owned opaque identifier for one managed Relay **Tunnel**; continuity key for live pools; absent in static mode |
 | **Managed state document** | Complete current state a Managed Relay instance or Endpoint instance sends with `PUT .../state`, carrying its applied **Revision** and current role facts |
 | **Endpoint assignment convergence** | Endpoint aggregate of whether assigned Relay addresses are Connected (separate from the reported revision) |
-| **Retiring** | Connected address removed from assignment intent: reconnect stops; live Tunnel connection stays until remote Relay closure |
+| **Retiring** | Connected address removed from assignment intent: reconnect stops; live Tunnel connection stays until remote Relay closure, process shutdown, or a worker-budget close |
 | **Relay readiness** | Ingress-admission signal; gated on first successful Relay input apply in managed mode |
 | **Managed drain** | One-way, bounded drain of a running Managed Relay instance, requested by `drain: true` in its input; the Relay instance keeps running and reporting until the process is terminated |
 | **Reported quiescence** | A live Managed Relay instance's report in its **Managed state document** that it is draining with zero in-flight Visitors |
@@ -338,14 +338,15 @@ With Relay ACME, completion of drain stops local ACME polling and challenge hand
 2. Each apply atomically replaces Address-controller maintenance intent for the complete `relays` set.
 3. Added addresses start independent connect/reconnect loops.
 4. Removing an Establishing or Reconnecting address cancels unresolved DNS, handshake, or backoff work immediately.
-5. Removing a Connected address marks it **Retiring** without local closure; remote Relay shutdown owns Tunnel-connection closure. Assignment removal is not **Infrastructure drain**.
-6. Re-adding a Retiring address before remote closure re-adopts that connection without duplicate dialing.
-7. A valid empty assignment applies and is Converged; it does not locally close Retiring connections.
-8. **Endpoint assignment convergence** is separate from applied revision: Unconverged / Partially converged / Converged; empty assignments are Converged; Retiring connections are excluded.
-9. Healthy assigned Relays keep serving during partial convergence; one unavailable address never blocks others.
-10. After the first successful apply, Control loss retains the last assignment and independent reconnect loops while the session reconnects.
-11. Process restart restores no managed input or applied revision and dials nothing until a fresh snapshot applies.
-12. Managed Endpoint mode emits per-address Establishing, Connected, Reconnecting, Retiring, Closed, and failed-attempt events plus convergence transitions. It does not emit the Static-mode one-shot Endpoint readiness event.
+5. Removing a Connected address marks it **Retiring** without local closure; remote Relay shutdown owns Tunnel-connection closure, except for the worker budget in item 6. Assignment removal is not **Infrastructure drain**.
+6. One budget of 512 address workers, twice the 256-address assignment limit, covers Maintaining and Retiring addresses together. An apply that would exceed it still applies; the Endpoint then closes the oldest Retiring connections first, by the time each address became Retiring, until the total fits, and logs `endpoint tunnel connection closed` with `reason=worker-budget` for each. Maintaining addresses are never closed for the budget, so any valid assignment fits.
+7. Re-adding a Retiring address before it closes re-adopts that connection without duplicate dialing. An address closed for the budget, or by its Relay, starts a fresh connection when assigned again.
+8. A valid empty assignment applies and is Converged; it does not locally close Retiring connections.
+9. **Endpoint assignment convergence** is separate from applied revision: Unconverged / Partially converged / Converged; empty assignments are Converged; Retiring connections are excluded.
+10. Healthy assigned Relays keep serving during partial convergence; one unavailable address never blocks others.
+11. After the first successful apply, Control loss retains the last assignment and independent reconnect loops while the session reconnects.
+12. Process restart restores no managed input or applied revision and dials nothing until a fresh snapshot applies.
+13. Managed Endpoint mode emits per-address Establishing, Connected, Reconnecting, Retiring, Closed, and failed-attempt events plus convergence transitions. It does not emit the Static-mode one-shot Endpoint readiness event.
 
 Service selection, Services, Local backends, and TLS mode remain Endpoint-local configuration.
 

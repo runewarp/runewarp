@@ -66,20 +66,23 @@ impl TunnelConnectionStreamHandler {
 
     #[cfg(test)]
     pub(crate) async fn handle(&self, stream: EndpointTunnelStream) -> io::Result<()> {
-        self.handle_traced(stream, endpoint_visitor_span()).await
+        self.handle_traced(stream, endpoint_visitor_span(), std::future::pending())
+            .await
     }
 
     /// Handle a stream whose `endpoint.visitor` span started when the stream was accepted.
+    /// `connection_closed` resolves when the stream's Tunnel connection ends.
     pub(crate) async fn handle_traced(
         &self,
         stream: EndpointTunnelStream,
         trace: TracedStage,
+        connection_closed: impl Future<Output = ()> + Send,
     ) -> io::Result<()> {
         // Lines logged until the span ends carry its trace IDs. The work after it runs outside
         // it, so the span still ends at backend connect or rejection.
         let span = trace.span().clone();
         match self.connect_visitor(stream, trace).instrument(span).await? {
-            Some(connected) => connected.run(self).await,
+            Some(connected) => connected.run(self, connection_closed).await,
             None => Ok(()),
         }
     }
@@ -377,7 +380,11 @@ enum AfterEndpointVisitorSpan<'a> {
 }
 
 impl AfterEndpointVisitorSpan<'_> {
-    async fn run(self, handler: &TunnelConnectionStreamHandler) -> io::Result<()> {
+    async fn run(
+        self,
+        handler: &TunnelConnectionStreamHandler,
+        connection_closed: impl Future<Output = ()> + Send,
+    ) -> io::Result<()> {
         match self {
             Self::UnrecognizedName { mut stream } => {
                 send_unrecognized_name_alert(
@@ -388,7 +395,7 @@ impl AfterEndpointVisitorSpan<'_> {
                 .await;
                 Ok(())
             }
-            Self::Passthrough(passthrough) => passthrough.proxy(handler).await,
+            Self::Passthrough(passthrough) => passthrough.proxy(handler, connection_closed).await,
             Self::Terminated(terminated) => terminated.proxy(handler).await,
             Self::AcmeChallenge {
                 stream,
@@ -422,7 +429,11 @@ struct Passthrough<'a> {
 }
 
 impl Passthrough<'_> {
-    async fn proxy(self, handler: &TunnelConnectionStreamHandler) -> io::Result<()> {
+    async fn proxy(
+        self,
+        handler: &TunnelConnectionStreamHandler,
+        connection_closed: impl Future<Output = ()> + Send,
+    ) -> io::Result<()> {
         let Self {
             stream,
             mut backend_stream,
@@ -462,7 +473,15 @@ impl Passthrough<'_> {
         );
 
         let (recv, send) = stream.into_split();
-        proxy_tcp_over_tunnel(backend_stream, Vec::new(), send, recv, backend_bytes).await
+        proxy_tcp_over_tunnel(
+            backend_stream,
+            Vec::new(),
+            send,
+            recv,
+            backend_bytes,
+            connection_closed,
+        )
+        .await
     }
 }
 
@@ -1429,6 +1448,11 @@ mod tests {
 
     impl TunnelConnectionFixture {
         async fn connect() -> io::Result<Self> {
+            Self::connect_with_permits(1024).await
+        }
+
+        /// Connect with `permits` Endpoint-instance permits backing Visitor credit.
+        async fn connect_with_permits(permits: usize) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let identity = generate_endpoint_identity().map_err(io::Error::other)?;
             let relay_endpoint = Endpoint::server(
@@ -1481,7 +1505,7 @@ mod tests {
             let (relay_connection, endpoint_connection) =
                 tokio::try_join!(accept_connection, connect_endpoint)?;
             let (relay_connection, endpoint_connection) =
-                establish_peers(relay_connection, endpoint_connection, 1024).await?;
+                establish_peers(relay_connection, endpoint_connection, permits).await?;
 
             Ok(Self {
                 _relay_endpoint: relay_endpoint,
@@ -1896,6 +1920,156 @@ mod tests {
                 ],
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_reset_toward_the_backend_ends_the_stream_while_the_backend_stays_open()
+    -> io::Result<()> {
+        let proxied = ProxiedPassthrough::start().await?;
+        // Dropping the Relay send half without FIN resets the direction toward the backend.
+        drop(proxied.relay_send);
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await?;
+        assert_credit_reusable(&proxied.fixture).await
+    }
+
+    #[tokio::test]
+    async fn backend_tcp_reset_ends_the_stream_while_the_relay_stays_open() -> io::Result<()> {
+        let proxied = ProxiedPassthrough::start().await?;
+        proxied.backend.set_zero_linger()?;
+        drop(proxied.backend);
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await?;
+        // The reset reaches the Relay as a read failure, so a Relay proxy drops its halves too.
+        // QUIC issues new stream credit only once both peers finish the old stream.
+        drop(proxied.relay_send);
+        drop(proxied.relay_recv);
+        assert_credit_reusable(&proxied.fixture).await
+    }
+
+    #[tokio::test]
+    async fn tunnel_connection_loss_ends_the_stream_while_the_backend_stays_open() -> io::Result<()>
+    {
+        let proxied = ProxiedPassthrough::start().await?;
+        proxied.fixture.relay_connection.close(b"lost");
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await
+    }
+
+    #[tokio::test]
+    async fn tunnel_connection_loss_after_relay_fin_ends_the_stream_while_the_backend_stays_open()
+    -> io::Result<()> {
+        let mut proxied = ProxiedPassthrough::start().await?;
+        proxied.relay_send.shutdown().await?;
+        let eof = timeout(Duration::from_secs(1), proxied.backend.read(&mut [0_u8; 1]))
+            .await
+            .map_err(|_| timeout_error("the Relay FIN should reach the backend"))??;
+        assert_eq!(eof, 0);
+        // Only the idle backend-to-Tunnel direction is left when the connection goes.
+        proxied.fixture.relay_connection.close(b"lost");
+        assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await
+    }
+
+    /// One passthrough Visitor stream proxied to a connected backend. Each peer stays open and
+    /// idle until a test acts on it.
+    struct ProxiedPassthrough {
+        handler_task: JoinHandle<io::Result<()>>,
+        metrics: EndpointMetrics,
+        relay_send: SendStream,
+        relay_recv: RecvStream,
+        backend: tokio::net::TcpStream,
+        fixture: TunnelConnectionFixture,
+    }
+
+    impl ProxiedPassthrough {
+        async fn start() -> io::Result<Self> {
+            let client_hello = build_client_hello("app.example.test")?;
+            let backend_listener = TcpListener::bind(localhost(0)).await?;
+            let metrics = EndpointMetrics::new(false);
+            let stream_handler = TunnelConnectionStreamHandler::new(
+                vec![ServiceConfig {
+                    public_hostnames: None,
+                    backend_address: backend_listener.local_addr()?.to_string(),
+                    tls_mode: EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                TerminationTlsConfigs::empty(),
+                EndpointStreamLimits::default(),
+            )
+            .with_metrics(metrics.clone());
+            // One permit: the stream holds the Endpoint's only Visitor credit.
+            let fixture = TunnelConnectionFixture::connect_with_permits(1).await?;
+            let endpoint_connection = fixture.endpoint_connection.clone();
+            let handler_task = tokio::spawn(async move {
+                let (send, recv) =
+                    timeout(Duration::from_secs(1), endpoint_connection.accept_stream())
+                        .await
+                        .map_err(|_| timeout_error("handler should accept a tunnel stream"))??;
+                let connection_closed = endpoint_connection.closed().await;
+                stream_handler
+                    .handle_traced(
+                        endpoint_stream(send, recv),
+                        super::endpoint_visitor_span(),
+                        connection_closed,
+                    )
+                    .await
+            });
+            let (mut relay_send, relay_recv) = timeout(
+                Duration::from_secs(1),
+                fixture.relay_connection.open_stream(),
+            )
+            .await
+            .map_err(|_| timeout_error("test should open a tunnel stream"))??;
+            relay_send
+                .write_all(&internal_stream_bytes(&client_hello))
+                .await?;
+            let (mut backend, _) = timeout(Duration::from_secs(1), backend_listener.accept())
+                .await
+                .map_err(|_| timeout_error("backend should accept"))??;
+            let mut forwarded = vec![0_u8; client_hello.len()];
+            timeout(Duration::from_secs(1), backend.read_exact(&mut forwarded))
+                .await
+                .map_err(|_| timeout_error("backend should receive the ClientHello"))??;
+            assert_series(&metrics, &[("runewarp_endpoint_visitors_active", 1.0)]);
+            Ok(Self {
+                handler_task,
+                metrics,
+                relay_send,
+                relay_recv,
+                backend,
+                fixture,
+            })
+        }
+    }
+
+    /// The Endpoint's only Visitor credit returned: the Relay can place another Visitor stream.
+    async fn assert_credit_reusable(fixture: &TunnelConnectionFixture) -> io::Result<()> {
+        let (_send, _recv) = timeout(
+            Duration::from_secs(2),
+            fixture.relay_connection.open_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("released credit should admit another Visitor stream"))??;
+        timeout(
+            Duration::from_secs(2),
+            fixture.endpoint_connection.accept_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("the Endpoint should accept the next Visitor stream"))??;
+        Ok(())
+    }
+
+    /// The proxied stream ends promptly with an error and releases its Visitor. Callers keep
+    /// every peer they did not act on open until this returns.
+    async fn assert_passthrough_ended(
+        handler_task: JoinHandle<io::Result<()>>,
+        metrics: &EndpointMetrics,
+    ) -> io::Result<()> {
+        let result = timeout(Duration::from_secs(2), handler_task)
+            .await
+            .map_err(|_| timeout_error("the proxied stream should end promptly"))?
+            .map_err(|error| join_error("stream handler task failed", error))?;
+        assert!(result.is_err(), "a failed direction is an error");
+        assert_series(metrics, &[("runewarp_endpoint_visitors_active", 0.0)]);
         Ok(())
     }
 

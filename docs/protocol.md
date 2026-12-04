@@ -242,7 +242,7 @@ A **Candidate Tunnel connection** moves one Relay address to another Relay runti
 - **Abort:** closes the candidate with `H3_NO_ERROR`. An unvalidated candidate carried no Visitor and holds no credit, so abort affects no traffic.
 - **Subscription failure:** when the primary's subscription fails after a valid snapshot, no candidate joins until the Endpoint learns why. The Endpoint resubscribes under the one-second rule and aborts any unvalidated candidate. The resubscribed snapshot decides whether replacement restarts. The primary and its Visitors stay up.
 - **GOAWAY on the primary:** the Endpoint stops resubscribing. The last valid hint stands, and an in-flight candidate continues and may join. A candidate that completed while the Endpoint was still finding out retries.
-- **Retiring and shutdown:** removing the address from a Managed assignment aborts its candidate, and a Retiring address starts none; its active connections stay until remote close or shutdown. Re-adding it re-adopts them, and the standing hint can start a candidate again. Endpoint graceful and fast shutdown abort candidates at once; graceful shutdown then [withdraws](#placement-withdrawal) every active connection, both during an overlap.
+- **Retiring and shutdown:** removing the address from a Managed assignment aborts its candidate, and a Retiring address starts none; its active connections stay until remote close, shutdown, or a [worker-budget](managed.md#managed-endpoint-behavior) close of the oldest Retiring addresses. Re-adding it re-adopts them, and the standing hint can start a candidate again. Endpoint graceful and fast shutdown abort candidates at once; graceful shutdown then [withdraws](#placement-withdrawal) every active connection, both during an overlap.
 
 Unvalidated candidates never count for Static Endpoint readiness or Managed Endpoint assignment convergence, which stay per Relay address. A restarted runtime has a new generation, so candidates toward the old hint keep failing on the wrong generation until the hint changes or is withdrawn.
 
@@ -290,7 +290,13 @@ Runewarp uses symmetric close behavior:
 - a WebTransport stream FIN maps to TCP half-close in the same direction
 - errors, aborts, or dropping an unfinished write half reset the stream; connection loss terminates all its streams
 - proxy writes flush before waiting for the peer and finish their write direction after copying to EOF
-- each TCP/Tunnel proxy direction owns its halves and completes independently; a failure in one direction does not cancel copying in the other, and the proxy returns its error after both directions finish
+- each TCP/Tunnel proxy direction owns its halves. Under TLS passthrough, on the Relay and the Endpoint alike:
+  - a direction that copies to EOF finishes its write direction, and the other direction keeps running
+  - a direction whose destination stops accepting bytes (STOP_SENDING or a failed TCP write) also ends alone, like a half-close, so a response already in flight still reaches its peer
+  - a direction whose source fails (a stream reset, a TCP error or connection loss) cancels the other at once: its unfinished Tunnel write half resets and its TCP socket closes, even while that peer stays open and idle. This releases the Relay's Visitor lease and active routed-stream permit, or the Endpoint's Visitor credit permit, without waiting for the other peer
+  - losing the Tunnel connection ends the proxy the same way, even when the only direction left is waiting on an idle TCP peer after the Tunnel's FIN
+  - the proxy returns an error when either direction failed
+- in Terminate mode, an error in either direction ends both
 - a Visitor remains in flight until both TCP directions finish; receiving the backend response or its TLS close notification does not close the Visitor's TCP write direction, which can keep graceful shutdown or Managed drain waiting until the deadline
 - no peer depends on a received STOP_SENDING or RESET_STREAM code; any stop or reset ends that direction or stream
 

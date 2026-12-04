@@ -44,6 +44,19 @@ impl EndpointPeer {
         Ok((send, recv))
     }
 
+    /// Resolves when the Endpoint's Tunnel connection ends.
+    pub(crate) async fn closed(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let closed = self.endpoint.lock().await.closed();
+        async move {
+            closed.await;
+        }
+    }
+
+    /// Close the Endpoint's Tunnel connection, as when the Relay loses it.
+    pub(crate) async fn close(&self) {
+        self.endpoint.lock().await.close();
+    }
+
     /// Send one bodyless placement withdrawal without waiting for its delayed `204`. Hold the
     /// returned request stream to keep waiting for that response.
     pub(crate) async fn send_withdrawal(&self) -> io::Result<impl Sized + use<>> {

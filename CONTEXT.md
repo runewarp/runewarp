@@ -249,7 +249,7 @@ The Managed **Endpoint instance** aggregate of whether assigned **Relay addresse
 _Avoid_: Assignment convergence, Endpoint readiness, readiness, applied revision
 
 **Retiring**:
-The Managed **Endpoint instance** lifecycle state for a connected **Relay address** removed from its assignment. Its live **Tunnel connection** stays open until remote Relay closure or process shutdown and can be re-adopted if the address returns.
+The Managed **Endpoint instance** lifecycle state for a connected **Relay address** removed from its assignment. Its live **Tunnel connection** stays open until remote Relay closure, process shutdown, or the Endpoint instance closes the oldest Retiring connections to keep its Maintaining and Retiring addresses within a fixed budget, and can be re-adopted if the address returns before then.
 _Avoid_: drain, local close, cancelled
 
 **Endpoint readiness**:

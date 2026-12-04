@@ -131,4 +131,3 @@ mod runtime_capacity_tests;
 mod trace_runtime_tests;
 
 mod visitor_capacity;
-pub use visitor_capacity::DEFAULT_VISITOR_CAPACITY;

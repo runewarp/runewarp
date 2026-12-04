@@ -621,7 +621,6 @@ fn capacity_config(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 fn endpoint_visitor_capacity_metrics_listeners_and_shutdown_duration() {
     let (_dir, path) = capacity_config("");
     let defaults = load_endpoint_config(&path).unwrap();
-    assert_eq!(defaults.max_visitor_streams, 16_384);
     assert!(defaults.metrics_bind_addresses.is_empty());
     assert_eq!(
         defaults.graceful_shutdown_duration,

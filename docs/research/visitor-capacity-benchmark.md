@@ -608,7 +608,7 @@ Two earlier macOS debugging iterations are also kept. In the first, the 500 and 
 
 ### Outcome for [#361](https://github.com/runewarp/runewarp/issues/361)
 
-On Linux, the default backlog of 128 is a demonstrated listen-queue defect for unpaced bursts: multi-second connect latency, and loss under an eight-second client deadline. A raised backlog removes both on the same kernel and namespace. This is the evidence #361 needs for a Linux Visitor-listener backlog change. #361 must still add its own Linux regression, red at 128 and green at the raised value through the production bind. On macOS, the backlog is capped by `kern.ipc.somaxconn`, so only operator documentation applies there.
+On Linux, the default backlog of 128 is a demonstrated listen-queue defect for unpaced bursts: multi-second connect latency, and loss under an eight-second client deadline. A raised backlog removes both on the same kernel and namespace. This was the evidence for #361's Linux Visitor-listener backlog change. On macOS, the backlog is capped by `kern.ipc.somaxconn`, so only operator documentation applies there.
 
 #361 shipped this: the Relay binds every Visitor listener with backlog 4096, keeping Mio's address-family handling and `SO_REUSEADDR`, and the HTTP redirect listener keeps 128. Its Linux regression, `relay::visitor_listener::tests`, holds 200 connections in the accept queue before any accept and fails at 128 (129 queued) under the same container settings as above.
 

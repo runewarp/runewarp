@@ -36,7 +36,8 @@ pub(super) fn bind_visitor_listener(address: SocketAddr) -> io::Result<TcpListen
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::HashMap;
-    use std::io;
+    use std::io::{self, Write as _};
+    use std::net::SocketAddrV4;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -53,9 +54,11 @@ mod tests {
     /// retransmitted only after one second.
     const BOUND: Duration = Duration::from_millis(900);
 
-    /// Accept-queue depth of the IPv4 listening socket on `port`: a listener's `rx_queue` in
-    /// `/proc/net/tcp` counts the connections waiting for accept.
-    fn listen_queue_depth(port: u16) -> io::Result<Option<u32>> {
+    /// Accept-queue depth of the IPv4 listening socket at `address`: a listener's `rx_queue`
+    /// in `/proc/net/tcp` counts the connections waiting for accept.
+    fn listen_queue_depth(address: SocketAddrV4) -> io::Result<Option<u32>> {
+        // The kernel prints the address as its network-order bytes read as a native integer.
+        let wanted = (u32::from_ne_bytes(address.ip().octets()), address.port());
         let table = std::fs::read_to_string("/proc/net/tcp")?;
         let invalid = |field: &str| io::Error::new(io::ErrorKind::InvalidData, field.to_owned());
         for line in table.lines().skip(1) {
@@ -65,10 +68,13 @@ mod tests {
             else {
                 continue;
             };
-            let local_port = local
-                .split_once(':')
-                .and_then(|(_, port)| u16::from_str_radix(port, 16).ok());
-            if local_port != Some(port) {
+            let local = local.split_once(':').and_then(|(ip, port)| {
+                Some((
+                    u32::from_str_radix(ip, 16).ok()?,
+                    u16::from_str_radix(port, 16).ok()?,
+                ))
+            });
+            if local != Some(wanted) {
                 continue;
             }
             let (_, depth) = queues.split_once(':').ok_or_else(|| invalid(queues))?;
@@ -86,14 +92,19 @@ mod tests {
             .trim()
             .parse()?;
         if somaxconn < QUEUED_VISITORS {
-            eprintln!(
+            // Written past libtest's output capture so a passing run still shows the skip.
+            writeln!(
+                io::stderr(),
                 "skipping: net.core.somaxconn {somaxconn} is below the {QUEUED_VISITORS} queued \
                  connections this test needs"
-            );
+            )?;
             return Ok(());
         }
         let listener = bind_visitor_listener("127.0.0.1:0".parse()?)?;
         let address = listener.local_addr()?;
+        let std::net::SocketAddr::V4(listen_address) = address else {
+            return Err("IPv4 bind returned an IPv6 address".into());
+        };
 
         // Connect every client before the listener accepts anything.
         let started = Instant::now();
@@ -111,7 +122,7 @@ mod tests {
         // client's final ACK, so wait for the queue itself.
         let depth = loop {
             let depth =
-                listen_queue_depth(address.port())?.ok_or("listener missing from /proc/net/tcp")?;
+                listen_queue_depth(listen_address)?.ok_or("listener missing from /proc/net/tcp")?;
             if depth >= QUEUED_VISITORS || started.elapsed() >= BOUND * 2 {
                 break depth;
             }

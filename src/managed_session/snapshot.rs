@@ -29,7 +29,8 @@ pub(crate) enum SnapshotError {
     EmptyRevision,
     InvalidRevision(OpaqueControlTokenError),
     MissingInput,
-    UnknownEventType(String),
+    /// The event type is not kept: it is Control-supplied text and errors reach logs.
+    UnknownEventType,
     MissingEventType,
     LimitExceeded {
         limit: ManagedSessionLimitKind,
@@ -50,9 +51,7 @@ impl fmt::Display for SnapshotError {
             Self::MissingInput => {
                 formatter.write_str("snapshot input was missing or not an object")
             }
-            Self::UnknownEventType(event_type) => {
-                write!(formatter, "unknown SSE event type `{event_type}`")
-            }
+            Self::UnknownEventType => formatter.write_str("unknown SSE event type"),
             Self::MissingEventType => formatter.write_str("SSE event omitted event type"),
             Self::LimitExceeded { limit, value, max } => write!(
                 formatter,
@@ -80,7 +79,7 @@ pub(crate) fn parse_snapshot_event<'a>(
 ) -> Result<SnapshotEnvelope<'a>, SnapshotError> {
     match event_type {
         Some("snapshot") => {}
-        Some(other) => return Err(SnapshotError::UnknownEventType(other.to_owned())),
+        Some(_) => return Err(SnapshotError::UnknownEventType),
         None => return Err(SnapshotError::MissingEventType),
     }
 
@@ -141,7 +140,7 @@ mod tests {
     fn rejects_unknown_event_types_and_missing_type() {
         assert_eq!(
             parse_snapshot_event(Some("patch"), "{}", &limits()).unwrap_err(),
-            SnapshotError::UnknownEventType("patch".to_owned())
+            SnapshotError::UnknownEventType
         );
         assert_eq!(
             parse_snapshot_event(None, "{}", &limits()).unwrap_err(),

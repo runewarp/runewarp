@@ -153,6 +153,7 @@ Rules:
 - idle timeout is **60 seconds**
 - only the Endpoint sends QUIC keepalive pings, every **20 seconds**
 - both peers advertise a **16 KiB decoded HTTP/3 field-section limit**, with **64 MiB connection receive credit** and **1,250,000 bytes of stream receive credit**
+- both peers refuse a buffered HTTP/3 frame, such as HEADERS, whose declared payload exceeds **1 MiB**; on the control stream this closes the connection with `H3_EXCESSIVE_LOAD`
 
 ## WebTransport session
 

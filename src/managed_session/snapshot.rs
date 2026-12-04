@@ -184,7 +184,7 @@ impl<'de> Visitor<'de> for IsInput {
 }
 
 /// Any JSON value, fully read as a JSON tree reads it but not kept.
-struct Checked;
+pub(super) struct Checked;
 
 impl<'de> Deserialize<'de> for Checked {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

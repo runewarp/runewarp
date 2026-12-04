@@ -200,6 +200,14 @@ fn is_object(input: &str) -> bool {
     input.trim_start().starts_with('{')
 }
 
+/// Whether `input` holds only content a JSON tree accepts. Fields are otherwise skipped
+/// unread, so without this an out-of-range number or a lone surrogate escape in an unknown
+/// field would pass. A Managed session has already checked its snapshot; this guards
+/// embedders passing their own text, and costs one more read of at most the byte limit.
+fn is_valid_json(input: &str) -> bool {
+    serde_json::from_str::<super::snapshot::Checked>(input).is_ok()
+}
+
 fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> InputError {
     InputError::LimitExceeded { limit, value, max }
 }
@@ -219,6 +227,9 @@ pub fn parse_relay_input(
 ) -> Result<RelayManagedInput, InputError> {
     if !is_object(input) {
         return Err(InputError::MissingTunnels);
+    }
+    if !is_valid_json(input) {
+        return Err(relay_input_shape_error());
     }
     let [tunnels, replacement_generation, drain] =
         fields(input, ["tunnels", "replacement_generation", "drain"], 0)
@@ -298,6 +309,9 @@ pub fn parse_endpoint_input(
 ) -> Result<EndpointManagedInput, InputError> {
     if !is_object(input) {
         return Err(InputError::MissingRelays);
+    }
+    if !is_valid_json(input) {
+        return Err(endpoint_input_shape_error());
     }
     let [relays] = fields(input, ["relays"], 0).ok_or_else(endpoint_input_shape_error)?;
     let Some(relays) = relays else {
@@ -1352,5 +1366,34 @@ mod tests {
             .collect::<Vec<_>>();
         let input = parse_endpoint_input(json!({"relays": relays}), &default_limits()).unwrap();
         assert_eq!(input.relays.len(), 256);
+    }
+
+    #[test]
+    fn public_parsers_refuse_content_a_json_tree_refuses() {
+        // Before #290 these took a `Value`, which cannot hold such content.
+        for unknown in [r#""\ud800""#, "1e400", r#"{"\udc00":1}"#] {
+            assert_eq!(
+                super::parse_relay_input(
+                    &format!(r#"{{"tunnels":[],"x":{unknown}}}"#),
+                    &default_limits()
+                )
+                .unwrap_err(),
+                InputError::InvalidShape(
+                    "relay input was not a JSON object with tunnel entries".to_owned()
+                ),
+                "{unknown}"
+            );
+            assert_eq!(
+                super::parse_endpoint_input(
+                    &format!(r#"{{"relays":[],"x":{unknown}}}"#),
+                    &default_limits()
+                )
+                .unwrap_err(),
+                InputError::InvalidShape(
+                    "endpoint input was not a JSON object with relays".to_owned()
+                ),
+                "{unknown}"
+            );
+        }
     }
 }

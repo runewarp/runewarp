@@ -167,4 +167,28 @@ mod tests {
         assert!(drain.is_draining());
         assert!(!router.admits_new_visitor_work());
     }
+
+    #[tokio::test]
+    async fn a_managed_tunnel_claiming_the_relay_hostname_is_rejected_by_position() {
+        let hostname = RelayHostname::try_from("tunnel.example.test").expect("hostname");
+        let router = TunnelRouter::configured_managed(&hostname, &[]).expect("router");
+        let mut adapter = RelayAuthorizationAdapter::new(
+            hostname,
+            router,
+            RelayTunnelEvents::new(RelayRuntimeGeneration::generate()),
+            RelayDrain::new(),
+        );
+        let input = RelayAuthorizationAdapter::parse_input(
+            r#"{"tunnels":[{"id":"t1","hostnames":["app.example.test","Tunnel.Example.Test."],"authorized_identities":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}]}"#,
+            &crate::ManagedSessionLimits::default(),
+        )
+        .expect("valid input");
+
+        // The session logs this error as it is, so it names the position, not the hostname.
+        let error = adapter.apply(input).await.expect_err("Relay hostname");
+        assert_eq!(
+            error.to_string(),
+            "tunnels[0].hostnames[1] must not be the Relay hostname"
+        );
+    }
 }

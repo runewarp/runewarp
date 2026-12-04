@@ -62,18 +62,4 @@ module ImageFixtures
   def provenance(platform_predicates)
     JSON.generate(platform_predicates.transform_values { |predicate| { "SLSA" => predicate } })
   end
-
-  def images_run(id: 4242, commit: RELEASE_COMMIT, path: ".github/workflows/images.yml", conclusion: "success")
-    {
-      "id" => id,
-      "path" => path,
-      "event" => "workflow_run",
-      "head_branch" => "main",
-      "head_sha" => commit,
-      "conclusion" => conclusion,
-      "check_suite_id" => 77,
-      "repository" => { "full_name" => "runewarp/runewarp" },
-      "head_repository" => { "full_name" => "runewarp/runewarp" }
-    }
-  end
 end

@@ -29,9 +29,9 @@ Before cutting a stable release, make sure all of these are already true:
 | Tag immutability | Docker Hub tag immutability is on for version and commit tags; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
 | CI | The aggregate `CI` check from the `CI` push run on `main` is green on the release commit before the release tag is pushed. |
-| Images | The aggregate `Images` check is green on the release commit: the `Images` workflow published, smoke tested by digest and merged the 12-character commit-tag image lineage, and `Release` will re-check that lineage's content and provenance against the tagged commit before promotion. |
+| Images | The latest `Images for <release commit>` run succeeded: it published, smoke tested by digest and merged the image lineage and recorded the merged index digest. `Release` re-checks that digest's content and provenance against the tagged commit before promotion. Runs that predate digest recording can't be released; cut the release from a commit whose `Images` run recorded a digest. |
 
-The automation revalidates signed-tag, trusted-commit, prior-CI, published-image lineage, and secret-scope requirements. It counts a `CI` or `Images` check only when GitHub Actions produced it from this repository's own workflow run for the release commit, so a same-named check from another app or workflow doesn't help. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
+The automation revalidates signed-tag, trusted-commit, prior-CI, published-image lineage, and secret-scope requirements. It counts a `CI` check or `Images` run only when it comes from this repository's own workflow run for the release commit, so a same-named check from another app or workflow doesn't help. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
 
 ## Release-prep PR
 
@@ -84,7 +84,7 @@ Use manual publish when the tag already exists and you need the current release 
 4. Watch the workflow summary to confirm it is in publish mode and targeting the expected tag.
 5. Let the workflow skip an existing crates.io version, validate an existing Docker release tag, publish any missing artifact, sign the release image if it is unsigned, and refresh the GitHub Release title and notes.
 
-Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets that tag's previously published commit-lineage image after re-verifying its digest, both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must hold exactly that verified content, and the GitHub Release is only touched after the release signature verifies. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
+Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets the index digest that the commit's trusted `Images` run recorded, after re-verifying both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must hold exactly that verified content, and the GitHub Release is only touched after the release signature verifies. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
 
 ## crates.io publishing pause
 
@@ -145,8 +145,8 @@ If Docker Hub or crates.io publication has already succeeded but the workflow st
 If the Docker tags were promoted but the run stopped before the signature verified, for example because it was cancelled or timed out during signing, the GitHub Release was not finalized.
 
 1. Rerun manual `publish` for the same tag.
-2. The run validates the existing `X.Y.Z` tag against the verified source lineage, signs it because no release signature verifies, verifies the signature, and then finalizes the GitHub Release.
-3. If the run reports that `X.Y.Z` doesn't hold the verified source image digests, or that it is signed only by another identity, don't retry: treat the version as spent and cut a new patch release.
+2. The run validates the existing `X.Y.Z` tag against the verified source lineage, signs it once Docker Hub confirms it has no signature, verifies the signature, and then finalizes the GitHub Release.
+3. If the run reports that `X.Y.Z` doesn't hold the verified source image digests, or that its signature doesn't verify for the release workflow identity, don't retry: treat the version as spent and cut a new patch release. A failed signature lookup is safe to retry.
 
 The fail-forward rule still applies when a published artifact is wrong. The new manual publish path only changes the recovery story for incomplete releases whose already-published surfaces are still valid and can be left untouched.
 

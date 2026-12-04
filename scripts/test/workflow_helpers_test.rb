@@ -17,7 +17,7 @@ class WorkflowHelpersTest < Minitest::Test
     original_run = shell_singleton.instance_method(:run!)
     original_capture = shell_singleton.instance_method(:capture!)
     created = []
-    raw_by_ref = { AMD64_SOURCE_REF => AMD64_SOURCE, ARM64_SOURCE_REF => ARM64_SOURCE, "docker.io/runewarp/runewarp:main" => merged_index }
+    raw_by_ref = { AMD64_SOURCE_REF => AMD64_SOURCE, ARM64_SOURCE_REF => ARM64_SOURCE, "docker.io/runewarp/runewarp:1234567890ab" => merged_index }
 
     shell_singleton.define_method(:run!) do |*command, **_options|
       created << command
@@ -39,8 +39,7 @@ class WorkflowHelpersTest < Minitest::Test
   def merge_main_image!(output_path, source_image_ref: "#{AMD64_SOURCE_REF}\n#{ARM64_SOURCE_REF}\n")
     Runewarp::WorkflowHelpers.merge_docker_manifest!(
       docker_tags: "docker.io/runewarp/runewarp:main\ndocker.io/runewarp/runewarp:1234567890ab\n",
-      image_repository: "docker.io/runewarp/runewarp",
-      release_version: "main",
+      index_image_ref: "docker.io/runewarp/runewarp:1234567890ab",
       source_image_ref: source_image_ref,
       github_output: output_path
     )
@@ -83,14 +82,14 @@ class WorkflowHelpersTest < Minitest::Test
     with_merge_registry(swapped) do |_created, output_path|
       error = assert_raises(Runewarp::Error) { merge_main_image!(output_path) }
 
-      assert_includes(error.message, "merged index docker.io/runewarp/runewarp:main does not contain exactly the source image digests")
+      assert_includes(error.message, "merged index docker.io/runewarp/runewarp:1234567890ab does not contain exactly the source image digests")
       refute(File.exist?(output_path))
     end
   end
 
   COMMIT_SHA = "1234567890abcdef1234567890abcdef12345678"
 
-  def authentic_check_run(name: "Images", run_id: 101, suite_id: 201, conclusion: "success")
+  def authentic_check_run(name: "CI", run_id: 101, suite_id: 201, conclusion: "success")
     {
       "name" => name,
       "head_sha" => COMMIT_SHA,
@@ -101,7 +100,7 @@ class WorkflowHelpersTest < Minitest::Test
     }
   end
 
-  def workflow_run(id: 101, suite_id: 201, path: ".github/workflows/images.yml", event: "workflow_run", head_sha: COMMIT_SHA, repository: "runewarp/runewarp")
+  def workflow_run(id: 101, suite_id: 201, path: ".github/workflows/ci.yml", event: "push", head_sha: COMMIT_SHA, repository: "runewarp/runewarp")
     {
       "id" => id,
       "path" => path,
@@ -137,23 +136,23 @@ class WorkflowHelpersTest < Minitest::Test
     helper_singleton.define_method(:fetch_json, original_fetch_json)
   end
 
-  def verify_images_check!
+  def verify_ci_check!
     Runewarp::WorkflowHelpers.verify_prior_green_ci!(
       repository: "runewarp/runewarp",
       commit_sha: COMMIT_SHA,
       token: "test-token",
-      check_name: "Images",
-      workflow_path: ".github/workflows/images.yml",
-      workflow_event: "workflow_run"
+      check_name: "CI",
+      workflow_path: ".github/workflows/ci.yml",
+      workflow_event: "push"
     )
   end
 
   def test_verify_prior_green_ci_accepts_the_authentic_check_for_the_commit
     with_github_api(check_runs: [authentic_check_run], workflow_runs: [workflow_run]) do |requests|
-      verify_images_check!
+      verify_ci_check!
 
       check_runs_uri, check_runs_request = requests.first
-      assert_includes(check_runs_uri.to_s, "check_name=Images")
+      assert_includes(check_runs_uri.to_s, "check_name=CI")
       assert_equal("Bearer test-token", check_runs_request["Authorization"])
     end
   end
@@ -162,7 +161,7 @@ class WorkflowHelpersTest < Minitest::Test
     foreign = authentic_check_run(run_id: 102, suite_id: 202).merge("app" => { "slug" => "someone-elses-app" })
 
     with_github_api(check_runs: [foreign, authentic_check_run], workflow_runs: [workflow_run]) do
-      verify_images_check!
+      verify_ci_check!
     end
   end
 
@@ -171,8 +170,8 @@ class WorkflowHelpersTest < Minitest::Test
     failed = authentic_check_run(conclusion: "failure")
 
     with_github_api(check_runs: [foreign, failed], workflow_runs: [workflow_run]) do
-      error = assert_raises(Runewarp::Error) { verify_images_check! }
-      assert_includes(error.message, "Images check for commit #{COMMIT_SHA} is not successful")
+      error = assert_raises(Runewarp::Error) { verify_ci_check! }
+      assert_includes(error.message, "CI check for commit #{COMMIT_SHA} is not successful")
     end
   end
 
@@ -180,8 +179,8 @@ class WorkflowHelpersTest < Minitest::Test
     foreign = authentic_check_run(run_id: 102, suite_id: 202).merge("app" => { "slug" => "someone-elses-app" })
 
     with_github_api(check_runs: [foreign]) do
-      error = assert_raises(Runewarp::Error) { verify_images_check! }
-      assert_includes(error.message, "commit #{COMMIT_SHA} has no Images check run from the .github/workflows/images.yml workflow")
+      error = assert_raises(Runewarp::Error) { verify_ci_check! }
+      assert_includes(error.message, "commit #{COMMIT_SHA} has no CI check run from the .github/workflows/ci.yml workflow")
     end
   end
 
@@ -202,8 +201,103 @@ class WorkflowHelpersTest < Minitest::Test
         workflow_run(id: 107, suite_id: 207, repository: "someone/fork")
       ]
     ) do
-      error = assert_raises(Runewarp::Error) { verify_images_check! }
-      assert_includes(error.message, "has no Images check run from the .github/workflows/images.yml workflow")
+      error = assert_raises(Runewarp::Error) { verify_ci_check! }
+      assert_includes(error.message, "has no CI check run from the .github/workflows/ci.yml workflow")
+    end
+  end
+
+  INDEX_DIGEST = ImageFixtures.digest("merged-index")
+
+  def images_run(id:, conclusion: "success", title: "Images for #{COMMIT_SHA}", path: ".github/workflows/images.yml", head_repository: "runewarp/runewarp")
+    {
+      "id" => id,
+      "path" => path,
+      "event" => "workflow_run",
+      "head_branch" => "main",
+      "head_sha" => "f" * 40,
+      "display_title" => title,
+      "conclusion" => conclusion,
+      "repository" => { "full_name" => "runewarp/runewarp" },
+      "head_repository" => { "full_name" => head_repository }
+    }
+  end
+
+  def digest_annotation(digest = INDEX_DIGEST)
+    { "annotation_level" => "notice", "title" => "Image index digest", "message" => digest }
+  end
+
+  def with_images_api(runs:, annotations: { 300 => [digest_annotation] })
+    helper_singleton = Runewarp::WorkflowHelpers.singleton_class
+    original_fetch_json = helper_singleton.instance_method(:fetch_json)
+
+    helper_singleton.define_method(:fetch_json) do |uri, _request, _label|
+      case uri.path
+      when %r{/actions/workflows/images\.yml/runs\z}
+        page = URI.decode_www_form(uri.query).to_h.fetch("page").to_i
+        { "workflow_runs" => page == 1 ? runs : [] }
+      when %r{/actions/runs/(\d+)/jobs\z}
+        run_id = Regexp.last_match(1).to_i
+        { "jobs" => [{ "id" => run_id + 1000, "name" => "Merge trusted Docker Hub image lineage" }, { "id" => run_id, "name" => "Images" }] }
+      when %r{/check-runs/(\d+)/annotations\z}
+        annotations.fetch(Regexp.last_match(1).to_i) { flunk("unexpected annotation lookup #{uri}") }
+      else
+        flunk("unexpected GitHub API request #{uri}")
+      end
+    end
+
+    Dir.mktmpdir { |temp_dir| yield File.join(temp_dir, "github-output") }
+  ensure
+    helper_singleton.define_method(:fetch_json, original_fetch_json)
+  end
+
+  def resolve_images_lineage!(output_path)
+    Runewarp::WorkflowHelpers.resolve_images_lineage!(repository: "runewarp/runewarp", commit_sha: COMMIT_SHA, token: "test-token", github_output: output_path)
+  end
+
+  def test_images_lineage_comes_from_the_latest_successful_images_run_for_the_built_commit
+    with_images_api(runs: [images_run(id: 300), images_run(id: 250, conclusion: "failure")]) do |output_path|
+      resolve_images_lineage!(output_path)
+
+      assert_file_has_line(output_path, "images_run_id=300")
+      assert_file_has_line(output_path, "image_digest=#{INDEX_DIGEST}")
+    end
+  end
+
+  def test_images_lineage_ignores_skipped_runs_triggered_by_other_ci_completions
+    with_images_api(runs: [images_run(id: 310, conclusion: "skipped"), images_run(id: 300)]) do |output_path|
+      resolve_images_lineage!(output_path)
+
+      assert_file_has_line(output_path, "images_run_id=300")
+    end
+  end
+
+  def test_images_lineage_rejects_a_failed_latest_images_run
+    with_images_api(runs: [images_run(id: 310, conclusion: "failure"), images_run(id: 300)]) do |output_path|
+      error = assert_raises(Runewarp::Error) { resolve_images_lineage!(output_path) }
+
+      assert_includes(error.message, "latest Images run 310 for commit #{COMMIT_SHA} concluded failure")
+    end
+  end
+
+  def test_images_lineage_ignores_unrelated_successful_workflows
+    unrelated = [
+      images_run(id: 301, title: "Images for #{'f' * 40}"),
+      images_run(id: 302, path: ".github/workflows/lookalike.yml"),
+      images_run(id: 303, head_repository: "someone/fork")
+    ]
+
+    with_images_api(runs: unrelated) do |output_path|
+      error = assert_raises(Runewarp::Error) { resolve_images_lineage!(output_path) }
+
+      assert_includes(error.message, "commit #{COMMIT_SHA} has no completed Images run")
+    end
+  end
+
+  def test_images_lineage_requires_exactly_one_digest_annotation
+    with_images_api(runs: [images_run(id: 300)], annotations: { 300 => [] }) do |output_path|
+      error = assert_raises(Runewarp::Error) { resolve_images_lineage!(output_path) }
+
+      assert_includes(error.message, "Images run 300 did not record exactly one image index digest")
     end
   end
 

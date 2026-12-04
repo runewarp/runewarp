@@ -78,11 +78,17 @@ class ImageLineageTest < Minitest::Test
       @signatures[image_ref] << identity
     end
 
+    def fail_signature_lookup!
+      @fail_signature_lookup = true
+    end
+
     def verified?(image_ref, identity_pattern:)
       @signatures[image_ref].any? { |identity| identity.match?(Regexp.new(identity_pattern)) }
     end
 
-    def signed?(image_ref)
+    def signature_present?(image_ref)
+      raise Runewarp::Error, "error: unexpected Docker Hub tag lookup status" if @fail_signature_lookup
+
       @signatures[image_ref].any?
     end
 
@@ -97,20 +103,9 @@ class ImageLineageTest < Minitest::Test
     end
   end
 
-  class FakeGitHub
-    def initialize(runs)
-      @runs = runs.to_h { |run| [run["id"].to_s, run] }
-    end
-
-    def workflow_run(run_id)
-      @runs.fetch(run_id.to_s) { { "message" => "Not Found" } }
-    end
-  end
-
   def setup
     @registry = FakeRegistry.new
     @signer = FakeSigner.new
-    @github = FakeGitHub.new([ImageFixtures.images_run])
     @source_index = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ARM64_IMAGE)
     @source_digest = @registry.push(SOURCE_TAG_REF, @source_index, provenance: authentic_provenance)
   end
@@ -135,7 +130,8 @@ class ImageLineageTest < Minitest::Test
   def release!(output_path)
     Runewarp::ImageLineage.release!(
       image_repository: REPOSITORY,
-      source_image_ref: SOURCE_TAG_REF,
+      source_image_digest: @source_digest,
+      images_run_id: "4242",
       primary_image_ref: PRIMARY_REF,
       docker_tags: DOCKER_TAGS.join("\n"),
       release_commit: COMMIT,
@@ -143,7 +139,6 @@ class ImageLineageTest < Minitest::Test
       repository: "runewarp/runewarp",
       registry: @registry,
       signer: @signer,
-      github: @github,
       github_output: output_path
     )
   end
@@ -219,7 +214,18 @@ class ImageLineageTest < Minitest::Test
     with_output do |output_path|
       error = assert_raises(Runewarp::Error) { release!(output_path) }
 
-      assert_includes(error.message, "is signed, but not by the expected release workflow identity")
+      assert_includes(error.message, "has a signature that does not verify for the release workflow identity")
+      assert_empty(@signer.signed)
+    end
+  end
+
+  def test_signature_lookup_failure_does_not_sign
+    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
+    @signer.fail_signature_lookup!
+
+    with_output do |output_path|
+      assert_raises(Runewarp::Error) { release!(output_path) }
+
       assert_empty(@signer.signed)
     end
   end
@@ -235,20 +241,20 @@ class ImageLineageTest < Minitest::Test
     end
   end
 
-  def test_source_built_outside_the_trusted_images_workflow_is_not_promoted
-    @github = FakeGitHub.new([ImageFixtures.images_run(path: ".github/workflows/lookalike.yml")])
+  def test_source_built_outside_the_trusted_images_run_is_not_promoted
+    repush_source(authentic_provenance(run_id: 9999))
 
     with_output do |output_path|
       error = assert_raises(Runewarp::Error) { release!(output_path) }
 
-      assert_includes(error.message, "linux/amd64 provenance builder run 4242 is not a successful .github/workflows/images.yml run for commit #{COMMIT}")
+      assert_includes(error.message, "linux/amd64 provenance builder \"https://github.com/runewarp/runewarp/actions/runs/9999\" is not the trusted Images run 4242")
       assert_empty(@registry.created)
     end
   end
 
   def test_source_without_both_release_architectures_is_not_promoted
     amd64_only = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE)
-    @registry.push(SOURCE_TAG_REF, amd64_only, provenance: ImageFixtures.provenance("linux/amd64" => ImageFixtures.slsa_v02))
+    @source_digest = @registry.push(SOURCE_TAG_REF, amd64_only, provenance: ImageFixtures.provenance("linux/amd64" => ImageFixtures.slsa_v02))
 
     with_output do |output_path|
       error = assert_raises(Runewarp::Error) { release!(output_path) }
@@ -282,6 +288,12 @@ class ImageLineageTest < Minitest::Test
       assert_file_has_line(output_path, "signature_verified=true")
     end
   end
+  def test_cosign_finds_signatures_at_the_digest_signature_tag
+    hex = @source_digest.delete_prefix("sha256:")
+
+    assert_equal("#{REPOSITORY}:sha256-#{hex}.sig", Runewarp::ImageLineage::Cosign.signature_tag_ref(release_digest_ref))
+  end
+
   def test_cosign_verifies_against_the_release_workflow_identity_and_github_issuer
     shell_singleton = Runewarp::Shell.singleton_class
     original_successful = shell_singleton.instance_method(:successful?)

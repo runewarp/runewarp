@@ -1,4 +1,5 @@
 name: Images
+run-name: Images for ${{ github.event.workflow_run.head_sha }}
 
 on:
   workflow_run:
@@ -210,6 +211,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: release
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -233,7 +236,6 @@ jobs:
             printf 'COMMIT_TAG=%s\n' "$commit_tag"
             printf 'COMMIT_IMAGE_REF=%s\n' "$commit_image_ref"
             printf 'MAIN_IMAGE_REF=%s\n' "$main_image_ref"
-            printf 'RELEASE_VERSION=main\n'
             printf 'DOCKER_TAGS<<EOF\n%s\n%s\nEOF\n' "$main_image_ref" "$commit_image_ref"
             printf 'SOURCE_IMAGE_REF<<EOF\n%s@%s\n%s@%s\nEOF\n' "$IMAGE_REPOSITORY" "$AMD64_DIGEST" "$IMAGE_REPOSITORY" "$ARM64_DIGEST"
           } >> "$GITHUB_ENV"
@@ -249,10 +251,10 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Merge trusted main image lineage
+        id: merge
         env:
           DOCKER_TAGS: ${{ env.DOCKER_TAGS }}
-          IMAGE_REPOSITORY: ${{ env.IMAGE_REPOSITORY }}
-          RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+          INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}
           SOURCE_IMAGE_REF: ${{ env.SOURCE_IMAGE_REF }}
         run: ./scripts/merge-docker-manifest
 
@@ -264,7 +266,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
-      - name: Report published image lineage
-        run: printf 'Images published and merged the trusted image lineage for %s\n' "$HEAD_SHA"
+      - name: Record the trusted image index digest
         env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}
+        run: printf '::notice title=Image index digest::%s\n' "$IMAGE_DIGEST"

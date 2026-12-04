@@ -4,19 +4,17 @@
 require_relative "lib/runewarp"
 
 Runewarp::Core.run_cli do
-  repository = ENV.fetch("REPOSITORY")
-
   Runewarp::ImageLineage.release!(
     image_repository: ENV.fetch("IMAGE_REPOSITORY"),
-    source_image_ref: ENV.fetch("SOURCE_IMAGE_REF"),
+    source_image_digest: ENV.fetch("SOURCE_IMAGE_DIGEST"),
+    images_run_id: ENV.fetch("IMAGES_RUN_ID"),
     primary_image_ref: ENV.fetch("PRIMARY_IMAGE_REF"),
     docker_tags: ENV.fetch("DOCKER_TAGS"),
     release_commit: ENV.fetch("RELEASE_COMMIT"),
     release_tag: ENV.fetch("RELEASE_TAG"),
-    repository: repository,
+    repository: ENV.fetch("REPOSITORY"),
     registry: Runewarp::ImageLineage::Registry.new,
     signer: Runewarp::ImageLineage::Cosign.new,
-    github: Runewarp::ImageLineage::GitHub.new(repository: repository, token: ENV.fetch("GITHUB_TOKEN")),
     github_output: ENV.fetch("GITHUB_OUTPUT")
   )
 end

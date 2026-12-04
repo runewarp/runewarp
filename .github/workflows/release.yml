@@ -50,6 +50,8 @@ jobs:
       primary_image_ref: ${{ steps.release-lineage.outputs.primary_image_ref }}
       source_image_ref: ${{ steps.release-lineage.outputs.source_image_ref }}
       docker_tags: ${{ steps.release-metadata.outputs.docker_tags }}
+      image_digest: ${{ steps.images-lineage.outputs.image_digest }}
+      images_run_id: ${{ steps.images-lineage.outputs.images_run_id }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -110,16 +112,14 @@ jobs:
           WORKFLOW_EVENT: push
         run: ./scripts/check-github-check-run
 
-      - name: Verify prior successful Images workflow
+      - name: Resolve trusted Images lineage
+        id: images-lineage
         if: steps.release-metadata.outputs.workflow_mode == 'publish'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           COMMIT_SHA: ${{ steps.release-source.outputs.release_commit }}
-          CHECK_NAME: Images
-          WORKFLOW_PATH: .github/workflows/images.yml
-          WORKFLOW_EVENT: workflow_run
-        run: ./scripts/check-github-check-run
+        run: ./scripts/resolve-images-lineage
 
       - name: Render release notes preview
         run: ./scripts/render-release-notes --version "$RELEASE_VERSION" > /tmp/release-notes.md
@@ -212,7 +212,6 @@ jobs:
     environment: release
     permissions:
       contents: read
-      actions: read
       id-token: write
     outputs:
       digest: ${{ steps.release-image.outputs.digest }}
@@ -241,10 +240,10 @@ jobs:
       - name: Promote, verify and sign the release image
         id: release-image
         env:
-          GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
-          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
+          SOURCE_IMAGE_DIGEST: ${{ needs.gate.outputs.image_digest }}
+          IMAGES_RUN_ID: ${{ needs.gate.outputs.images_run_id }}
           PRIMARY_IMAGE_REF: ${{ needs.gate.outputs.primary_image_ref }}
           DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
           RELEASE_COMMIT: ${{ needs.gate.outputs.release_commit }}

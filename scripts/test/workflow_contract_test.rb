@@ -198,6 +198,7 @@ class WorkflowContractTest < Minitest::Test
       merge-docker-manifest
       release-docker-image
       render-release-notes
+      resolve-images-lineage
       resolve-release-metadata
       test-automation
       upsert-github-release
@@ -227,10 +228,17 @@ class WorkflowContractTest < Minitest::Test
   end
 
   def test_release_workflow_requires_successful_images_proof_for_the_release_commit
-    assert_includes(release_workflow, "- name: Verify prior successful Images workflow")
-    assert_includes(release_workflow, "CHECK_NAME: Images\n          WORKFLOW_PATH: .github/workflows/images.yml\n          WORKFLOW_EVENT: workflow_run\n        run: ./scripts/check-github-check-run")
-    assert_includes(release_workflow, "COMMIT_SHA: ${{ steps.release-source.outputs.release_commit }}")
-    assert_includes(release_workflow, "run: ./scripts/check-github-check-run")
+    gate = release_jobs.fetch("gate")
+    images_step = gate.fetch("steps").find { |step| step["name"] == "Resolve trusted Images lineage" }
+
+    refute_nil(images_step)
+    assert_equal("images-lineage", images_step["id"])
+    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", images_step["if"])
+    assert_equal("./scripts/resolve-images-lineage", images_step["run"])
+    assert_equal("${{ steps.release-source.outputs.release_commit }}", images_step.dig("env", "COMMIT_SHA"))
+    assert_equal("${{ steps.images-lineage.outputs.image_digest }}", gate.dig("outputs", "image_digest"))
+    assert_equal("${{ steps.images-lineage.outputs.images_run_id }}", gate.dig("outputs", "images_run_id"))
+    refute_includes(release_workflow, "CHECK_NAME: Images")
   end
 
   def test_release_workflow_accepts_ci_proof_only_from_the_ci_push_workflow
@@ -238,8 +246,13 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "CHECK_NAME: CI\n          WORKFLOW_PATH: .github/workflows/ci.yml\n          WORKFLOW_EVENT: push\n        run: ./scripts/check-github-check-run")
   end
 
-  def test_images_workflow_reports_one_aggregate_images_check_after_the_merge
+  def test_images_workflow_names_the_built_commit_and_records_the_index_digest
+    assert_includes(images_workflow, "run-name: Images for ${{ github.event.workflow_run.head_sha }}\n")
     assert_includes(images_workflow, "  images:\n    name: Images\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - merge\n")
+    assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.merge.outputs.digest }}\n")
+    assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}")
+    assert_includes(images_workflow, "printf '::notice title=Image index digest::%s\\n' \"$IMAGE_DIGEST\"")
+    assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
   end
 
   def test_release_workflow_promotes_verifies_and_signs_through_one_release_image_step
@@ -250,10 +263,10 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("release-image", release_step["id"])
     assert_equal(
       {
-        "GITHUB_TOKEN" => "${{ github.token }}",
         "REPOSITORY" => "${{ github.repository }}",
         "IMAGE_REPOSITORY" => "${{ needs.gate.outputs.image_repository }}",
-        "SOURCE_IMAGE_REF" => "${{ needs.gate.outputs.source_image_ref }}",
+        "SOURCE_IMAGE_DIGEST" => "${{ needs.gate.outputs.image_digest }}",
+        "IMAGES_RUN_ID" => "${{ needs.gate.outputs.images_run_id }}",
         "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
         "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
         "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",
@@ -262,7 +275,7 @@ class WorkflowContractTest < Minitest::Test
       release_step["env"]
     )
     assert_equal(
-      { "contents" => "read", "actions" => "read", "id-token" => "write" },
+      { "contents" => "read", "id-token" => "write" },
       release_jobs.fetch("docker-release").fetch("permissions")
     )
   end

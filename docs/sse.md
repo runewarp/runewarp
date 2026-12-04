@@ -28,7 +28,7 @@ The subscriber sends a bodyless `GET` with `Accept: text/event-stream`. The publ
 | --- | --- |
 | Unfinished line | **4 KiB** |
 | Event type | **64 B** |
-| Accumulated event data | Per link: Tunnel **4 KiB**, Managed **1 MiB** |
+| Accumulated event data | Per link: Tunnel **4 KiB**, Managed **4 MiB** |
 
 Exceeding a limit fails the subscription.
 

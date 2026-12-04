@@ -115,7 +115,7 @@ The incarnation identifies a session, not a process. It grants no authentication
 
 The downlink follows the [SSE profile](sse.md), which owns framing, the line and event-type limits, keepalive and silence timing, delivery, and versioning. Downlink specifics:
 
-- accumulated event data, and so a complete snapshot, is capped at **1 MiB**
+- accumulated event data, and so a complete snapshot, is capped at **4 MiB**
 - the first-snapshot deadline starts at connection start, so it also bounds dial, TLS, and opening the SSE request
 - missing required snapshot fields, an empty revision, invalid JSON, and input limit violations fail the session like framing errors do
 
@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry makes the input `Rejected`. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -274,8 +274,7 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 
 | Limit | Production default |
 | --- | --- |
-| Accumulated SSE event data / complete snapshot | **1 MiB** |
-| Cumulative decoded allocation | **2 MiB** |
+| Accumulated SSE event data / complete snapshot | **4 MiB** |
 | Revision / Tunnel ID | **128** Unicode scalars |
 | Tunnels | **4,096** |
 | Public hostnames (total / per Tunnel) | **4,096 / 256** |
@@ -286,7 +285,9 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 
 Static Endpoint configuration uses the same production ceiling of 256 Relay addresses to bound assigned-address fanout, with a minimum of one. Managed assignments still allow an empty list.
 
-Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Rejection logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads.
+The snapshot byte limit is checked before any parsing. Core then decodes `input` straight into its known fields and skips unknown fields without keeping them, so the byte limit also bounds decoding. A snapshot at every count limit with every value at its longest, such as 4,096 Tunnels each with a 128-character ID, a 253-byte hostname and an identity, comes to about 2.1 MB, or 2.5 MB pretty-printed.
+
+Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
 
 ## Timing and reconnect
 
@@ -424,6 +425,8 @@ Successful response: `204` with an empty body.
 | State response `500` | Session failure → reconnect; equal first snapshot is reported again without re-apply | `tests/managed_session_apply.rs` |
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
 | Snapshot with empty `"revision":""` | Session failure → reconnect | Unit coverage in `src/managed_session/snapshot.rs` |
+| Snapshot over 4 MiB | Session failure → reconnect, before any parsing | Unit coverage in `src/managed_session/snapshot.rs` |
+| Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
 
 Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
 
@@ -453,7 +456,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Emit SSE comment keepalives often enough that silence stays under 60 s (20 s cadence recommended)
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body
-- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 1 MiB snapshot / event data, 2 MiB decoded allocation, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 256 Relay addresses)
+- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 4 MiB snapshot / event data, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 256 Relay addresses)
 - [ ] Accept the Relay and Endpoint state documents shown above, and ignore unknown fields
 - [ ] Do not rely on Core following redirects or honoring `Retry-After`
 - [ ] Do not rely on SSE `id` / `retry` / Last-Event-ID replay

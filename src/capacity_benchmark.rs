@@ -12,7 +12,9 @@ pub(crate) static GUARD_RESETS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static OPEN_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ADMISSION_REJECTIONS: AtomicUsize = AtomicUsize::new(0);
-pub(crate) static ADMISSION_BY_LIMIT: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+/// Rejections per limit, in `AdmissionLimit::ALL` order.
+pub(crate) static ADMISSION_BY_LIMIT: [AtomicUsize; crate::relay::ADMISSION_LIMIT_COUNT] =
+    [const { AtomicUsize::new(0) }; crate::relay::ADMISSION_LIMIT_COUNT];
 pub(crate) static NO_ACTIVE_ROUTE: AtomicUsize = AtomicUsize::new(0);
 static BACKEND_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BACKEND_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());

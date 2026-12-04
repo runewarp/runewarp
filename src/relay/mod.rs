@@ -42,6 +42,9 @@ use crate::{
 };
 
 use self::admission::{AcceptBackoff, AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
+/// Sizes the test-only per-limit admission counters in `capacity_benchmark`.
+#[cfg(test)]
+pub(crate) const ADMISSION_LIMIT_COUNT: usize = AdmissionLimit::ALL.len();
 use self::http_redirect::{HttpRedirectLimits, HttpRedirectListeners};
 use self::readiness::ReadinessGate;
 use self::reaped_tasks::{ReapedTasks, RelayTaskKind};
@@ -336,21 +339,18 @@ impl Relay {
             0
         };
         let effective = crate::fd_capacity::relay(
-            [
-                limits.max_pending_visitors,
-                limits.max_pending_stream_opens,
-                limits.max_active_routed_streams,
-                redirect_connections,
-            ],
+            crate::fd_capacity::RelaySockets {
+                pending_visitors: limits.max_pending_visitors,
+                pending_stream_opens: limits.max_pending_stream_opens,
+                active_routed_streams: limits.max_active_routed_streams,
+                http_redirect_connections: redirect_connections,
+            },
             redirect_listeners,
         );
-        let redirect_connections;
-        [
-            limits.max_pending_visitors,
-            limits.max_pending_stream_opens,
-            limits.max_active_routed_streams,
-            redirect_connections,
-        ] = effective;
+        limits.max_pending_visitors = effective.pending_visitors;
+        limits.max_pending_stream_opens = effective.pending_stream_opens;
+        limits.max_active_routed_streams = effective.active_routed_streams;
+        let redirect_connections = effective.http_redirect_connections;
         Self::bind_with_admission_limits_and_proxy(
             config,
             limits,

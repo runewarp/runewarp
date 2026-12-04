@@ -17,7 +17,7 @@ fn localhost(port: u16) -> SocketAddr {
 async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
     let relay_address = RelayAddress::parse("localhost:9").unwrap();
     let config = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_hostname: relay_address.hostname().clone(),

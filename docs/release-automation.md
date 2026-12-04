@@ -7,7 +7,7 @@ This is the canonical automation contract for CI, publication gates, trust and c
 The repository now uses three top-level workflows:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
-- `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage, and smoke tests that published lineage on both release architectures.
+- `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, and reports one aggregate `Images` check.
 - `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag.
 
 The `CI` workflow is the required aggregate check for normal changes. It currently validates:
@@ -40,12 +40,12 @@ The `Images` workflow is the trusted mainline publication stage. It:
 
 1. triggers only from successful `CI` completion on a push to `main`
 2. validates release metadata in `images` mode from the trusted commit checkout
-3. publishes immutable per-architecture commit tags for that exact commit from native `ubuntu-26.04` and `ubuntu-26.04-arm` runners
-4. smoke tests each published per-architecture image on its native release architecture before any manifest merge
-5. merges the verified per-architecture images into the mutable `main` tag plus the immutable bare 12-character commit tag
-6. keeps the merged bare 12-character commit tag as the release handoff artifact that `Release` later promotes without rebuilding
+3. publishes per-architecture commit tags for that exact commit from native `ubuntu-26.04` and `ubuntu-26.04-arm` runners, with max-mode BuildKit provenance that records the commit as the `RUNEWARP_BUILD_COMMIT` build argument and the `Images` run URL as the builder ID, and passes each pushed digest to later jobs
+4. smoke tests each published architecture by that digest, on its native runner, before any manifest merge
+5. builds the merged index from those exact digests into the mutable `main` tag plus the bare 12-character commit tag, then fails unless the pushed index holds exactly the smoked image manifests
+6. reports the aggregate `Images` check once the merge succeeds; the `Release` gate looks for that check
 
-The immutable 12-character commit tag is the release handoff artifact. The later stable release does not rebuild Docker images; it promotes that exact already-smoke-tested lineage.
+The bare 12-character commit tag is the release handoff artifact. The later stable release does not rebuild Docker images; it resolves that tag to a digest and promotes it only after checking its content and provenance, so a tag moved after publication can't be released by accident. Nothing here relies on Docker Hub tag immutability; the release guide covers [turning it on](release-guide.md#docker-hub-tag-immutability) as defence in depth.
 
 For warm trusted-`main` repeats, `Images` reads and refreshes the same trusted-`main` GitHub Actions Buildx cache namespace that the x64 `CI` Docker contract job warms first. Pull request Docker caches stay isolated per pull request and never cross into trusted publish jobs.
 
@@ -63,14 +63,31 @@ For tag pushes and manual `publish`, the workflow:
 1. validates release metadata against the selected release source tree
 2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot publish branch-only commits
 3. verifies the SSH-signed tag against `.github/release-allowed-signers`
-4. verifies that the tagged commit already has a successful aggregate `CI` check run
-5. verifies that the tagged commit already has a successful `Images` workflow run, so release cannot promote a lineage whose publish-time smoke failed or never completed
+4. verifies that the tagged commit already has a successful aggregate `CI` check run from the `.github/workflows/ci.yml` push run on `main`
+5. verifies that the tagged commit already has a successful aggregate `Images` check run from the `.github/workflows/images.yml` run, so release cannot promote a lineage whose publish-time smoke failed or never completed
 6. renders the changelog-driven release notes preview
 7. checks whether crates.io publishing is paused and whether the crates.io version already exists; if either is true, the real publish step is skipped, otherwise it publishes the crate
-8. resolves the immutable bare 12-character commit-tag image lineage for the tagged release commit, verifies that the stable `X.Y.Z` Docker tag does not already exist, verifies that the trusted source lineage exists on Docker Hub, and probes that published image's `--version` output to confirm it still reports the tagged commit's baked-in 12-character SHA
-9. promotes that exact already-published manifest to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture
-10. signs a newly promoted Docker manifest list keylessly with Sigstore
-11. checks whether the GitHub Release already exists and then upserts the release title plus notes after the crates.io and Docker jobs succeed
+8. runs `./scripts/release-docker-image`, which resolves the bare 12-character commit tag to a digest, requires exactly one `linux/amd64` and one `linux/arm64` image manifest, verifies both architectures' provenance (see [Image provenance](#image-provenance)), and probes the amd64 image's `--version` output by digest for the tagged commit's 12-character SHA
+9. promotes that verified digest to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture, unless `X.Y.Z` already exists
+10. resolves `X.Y.Z` to its digest and fails unless it holds exactly the verified image manifests and passes the same provenance check; an existing tag with other content is a spent version
+11. signs that digest keylessly with Sigstore unless a signature from the expected [release identity](#release-signature-identity) already verifies, fails if the only signatures come from another identity, and finishes by verifying the expected identity
+12. upserts the GitHub Release title plus notes only after the crates.io job succeeds and the Docker job reports a verified signature
+
+A check run counts for steps 4 and 5 only when the GitHub Actions app produced it and its details URL leads to this repository's own run of the expected workflow file and event, for the tagged commit on `main`, in the same check suite. A same-named check from another app, workflow, fork, event or commit is ignored, and every check run that does count must be successful. The workflow token has `actions: read` for these run lookups.
+
+### Image provenance
+
+Before promoting or signing, `./scripts/release-docker-image` reads the BuildKit provenance of the index (`docker buildx imagetools inspect --format '{{json .Provenance}}'`) and, for both `linux/amd64` and `linux/arm64`, requires:
+
+- the `RUNEWARP_BUILD_COMMIT` build argument to equal the full release commit SHA
+- the builder ID to be a run URL in this repository, with or without `/attempts/N`
+- that run to have succeeded as this repository's `.github/workflows/images.yml` `workflow_run` run on `main` for the release commit
+
+SLSA v0.2 and v1 provenance predicates are both read. A missing platform, a missing predicate or any mismatch fails the release before promotion or signing.
+
+### Release signature identity
+
+The expected signer is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `https://github.com/runewarp/runewarp/.github/workflows/release.yml`, run from `refs/tags/vX.Y.Z` (tag push) or `refs/heads/main` (manual publish). Every publish run, first or recovery, ends with `cosign verify` against that identity, and the job writes `signature_verified=true` only after it passes.
 
 The GitHub Release title is the bare semantic version string (for example `0.1.0`), not a prefixed product name.
 
@@ -97,10 +114,11 @@ For manual `publish`, the workflow:
 
 1. runs the current workflow definition and scripts from `main`
 2. checks out the selected existing `vX.Y.Z` tag as the release source tree
-3. applies the same signed-tag, trusted-commit, and prior-green-`CI` checks as the tag-driven publish path
-4. skips an already-published crates.io version or Docker Hub release tag instead of mutating those artifacts
-5. publishes only the still-missing crate or Docker surfaces for that tag
-6. always refreshes the GitHub Release title and notes from the current workflow checkout on `main`, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
+3. applies the same signed-tag, trusted-commit, prior-green-`CI`, and successful-`Images` checks as the tag-driven publish path
+4. skips an already-published crates.io version instead of publishing it again
+5. validates an existing Docker Hub release tag against the verified source lineage instead of promoting again, and fails if its content differs
+6. signs the release digest if a run was interrupted before signing, fails if it is signed only by another identity, and verifies the release signature before the GitHub Release is touched
+7. always refreshes the GitHub Release title and notes from the current workflow checkout on `main`, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
 
 ### crates.io publishing pause
 
@@ -119,13 +137,14 @@ When the switch is `nil`, `check-crates-io-publishing` writes `paused=false`, pa
 The workflow keeps GitHub-specific orchestration and publish-job boundaries in YAML. Repo-owned Ruby entry points keep the rules and reusable adapters:
 
 - `scripts/lib/runewarp/release_metadata.rb` owns stable release-tag parsing, main-image commit-tag derivation, and derived release metadata, and `scripts/resolve-release-metadata` is the GitHub Actions adapter that writes those results into the gate job environment and outputs
-- `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution plus HTTP status lookups, `scripts/check-docker-hub-tag` is the workflow adapter for outputs, and `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks
+- `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution plus HTTP status lookups; `scripts/check-docker-hub-tag` prints a tag's existence, `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks, and release promotion uses it to decide whether the version tag exists
+- `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, release promotion or existing-tag validation, and Sigstore signature repair and verification; `scripts/release-docker-image` is the `Release` adapter
 - `scripts/lib/runewarp/release_docs.rb` owns changelog and version validation plus changelog-driven release-body rendering
 - `scripts/lib/runewarp/release_gates.rb` owns rehearsal/tag gate validation
 - `scripts/lib/runewarp/crates_io.rb` owns the crates.io pause switch and the git-dependency allowlist, `scripts/check-crates-io-publishing` is the workflow adapter for the pause output, and `scripts/check-distribution package-readiness` applies the allowlist while paused
-- `scripts/lib/runewarp/workflow_helpers.rb` owns the GitHub API, crates.io API, Docker manifest promotion, release-summary, and GitHub Release upsert helpers that the workflows shell out to through Ruby entry points
+- `scripts/lib/runewarp/workflow_helpers.rb` owns the GitHub API (including check-producer verification), crates.io API, digest-pinned `Images` manifest merge, release-summary, and GitHub Release upsert helpers that the workflows shell out to through Ruby entry points
 - native per-architecture Docker publication and the final manifest merge still live in `Images` because runner selection, registry login, smoke ordering, and trusted artifact publication are GitHub-hosted orchestration concerns
-- post-publish distribution-path probes live primarily in `Images`, while `Release` re-probes the source image's version metadata to confirm the promoted lineage still matches the tagged commit
+- post-publish distribution-path probes live primarily in `Images`, while `Release` re-probes the source amd64 image's version metadata by digest to confirm the promoted lineage still matches the tagged commit
 
 ## Cache boundaries
 
@@ -145,7 +164,7 @@ The trusted `Images` publish job and the real `Release` publish jobs run in the 
 | --- | --- |
 | `CARGO_REGISTRY_TOKEN` | `cargo publish` authentication for crates.io |
 | `DOCKER_USERNAME` | Docker Hub login username for trusted main-image publication and stable-tag promotion |
-| `DOCKER_TOKEN` | Docker Hub access token for trusted main-image publication and stable-tag promotion |
+| `DOCKER_TOKEN` | Docker Hub access token for trusted main-image publication, stable-tag promotion, and pushing Sigstore signatures |
 
 For dress rehearsals, the workflow still rehearses the crate publish path unless crates.io publishing is paused, but it does not push to registries, promote Docker tags, sign images, or mutate the GitHub Release.
 
@@ -154,12 +173,13 @@ Before the first real tag release, the `release` environment should allow rehear
 ## Docker release contract
 
 - trusted main images are published for `linux/amd64` and `linux/arm64`
-- the `Images` workflow first publishes immutable per-architecture commit tags, smoke tests each one on its native architecture, then merges them into the trusted `main` and bare commit-tag lineage
+- the `Images` workflow first publishes per-architecture commit tags, smoke tests each one by digest on its native architecture, then merges those exact digests into the trusted `main` and bare commit-tag lineage
 - published tags are `X.Y.Z`, `X.Y`, `X`, and `latest`
-- trusted main tags are mutable `main` plus immutable bare 12-character commit tag
-- trusted per-architecture tags are immutable bare 12-character commit tags with `-amd64` and `-arm64` suffixes
-- the bare release tag `X.Y.Z` remains immutable; if it already exists, a manual publish rerun skips Docker publication instead of mutating that version
-- stable public Docker tags are created by promoting the exact trusted commit-tag manifest
+- trusted main tags are mutable `main` plus the bare 12-character commit tag
+- trusted per-architecture tags are bare 12-character commit tags with `-amd64` and `-arm64` suffixes
+- the workflows never rely on Docker Hub refusing to overwrite a tag; they pin digests and check content instead
+- if the bare release tag `X.Y.Z` already exists, a manual publish rerun validates it against the verified lineage and never moves it
+- stable public Docker tags are created by promoting the verified trusted commit-tag digest
 - `latest` only moves on stable releases
-- the released manifest list is signed keylessly with Sigstore
+- the released index is signed keylessly with Sigstore in every publish path, and the GitHub Release waits for that signature to verify
 - base images stay pinned by digest in `Dockerfile`; refreshing those digests is an intentional release-prep review step

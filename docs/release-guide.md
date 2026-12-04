@@ -10,8 +10,8 @@ Runewarp treats a stable release as one sequence:
 2. Merge that PR to `main` and wait for the aggregate `CI` check to finish green on the release commit.
 3. Optionally run a **Release rehearsal** through `workflow_dispatch` to prove the candidate release metadata and gates without publishing.
 4. Create and push an SSH-signed `vX.Y.Z` **Release tag** on that green `main` commit.
-5. Let the `Release` workflow run the repo-owned Ruby release helpers from `main`, publish crates.io first (skipped while [crates.io publishing is paused](#cratesio-publishing-pause)), then promote the already-published trusted main-image lineage into the stable Docker tags, then finalize the GitHub Release.
-6. If a trusted existing release tag needs a recovery rerun, use manual **Release publish** through `workflow_dispatch` with the same tag; already-published surfaces are skipped instead of being mutated.
+5. Let the `Release` workflow run the repo-owned Ruby release helpers from `main`, publish crates.io first (skipped while [crates.io publishing is paused](#cratesio-publishing-pause)), then promote the verified trusted main-image digest into the stable Docker tags and sign it, then finalize the GitHub Release.
+6. If a trusted existing release tag needs a recovery rerun, use manual **Release publish** through `workflow_dispatch` with the same tag; already-published surfaces are validated or skipped instead of being mutated, and a missing image signature is repaired.
 7. Move `main` forward in a follow-up change to the next minor `-dev` version and reopen `CHANGELOG.md` with `Unreleased`.
 
 Normal release work goes through the release-prep PR. Direct pushes to `main` remain an escape hatch for repository recovery, not a second release path.
@@ -26,11 +26,12 @@ Before cutting a stable release, make sure all of these are already true:
 | Release environment | The GitHub environment is named `release`. |
 | Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, and `DOCKER_TOKEN`, and those secrets are consumed by the trusted `Images` publish job plus the `Release` publish jobs. |
 | Registry ownership | The maintainer account can publish `runewarp` on crates.io and `runewarp/runewarp` on Docker Hub. |
+| Tag immutability | Docker Hub tag immutability is on for version and commit tags; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
-| CI | The aggregate `CI` check is green on the release commit before the release tag is pushed. |
-| Images | The `Images` workflow already published and smoke tested the immutable 12-character commit-tag image lineage for that release commit, and `Release` will re-check that lineage against the tagged commit before promotion. |
+| CI | The aggregate `CI` check from the `CI` push run on `main` is green on the release commit before the release tag is pushed. |
+| Images | The aggregate `Images` check is green on the release commit: the `Images` workflow published, smoke tested by digest and merged the 12-character commit-tag image lineage, and `Release` will re-check that lineage's content and provenance against the tagged commit before promotion. |
 
-The automation revalidates signed-tag, trusted-commit, prior-CI, published-image lineage, and secret-scope requirements. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
+The automation revalidates signed-tag, trusted-commit, prior-CI, published-image lineage, and secret-scope requirements. It counts a `CI` or `Images` check only when GitHub Actions produced it from this repository's own workflow run for the release commit, so a same-named check from another app or workflow doesn't help. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
 
 ## Release-prep PR
 
@@ -67,7 +68,7 @@ Once the candidate is green, cut the real stable release:
 4. Push only that tag with `git push origin vX.Y.Z`.
 5. Watch the `Release` workflow until the crates.io publish completes, the Docker tag promotion follows, and all publish jobs finish.
 6. Confirm the public surfaces now agree on the released version:
-   - Docker Hub has the released `X.Y.Z`, `X.Y`, `X`, and `latest` tags.
+   - Docker Hub has the released `X.Y.Z`, `X.Y`, `X`, and `latest` tags, and the `Promote Docker Hub release tags` log ends with `done: release signature is verified`.
    - crates.io serves the released `runewarp` version, unless crates.io publishing is paused.
    - GitHub shows the release record only after the publish jobs complete successfully.
 
@@ -81,9 +82,9 @@ Use manual publish when the tag already exists and you need the current release 
 2. Run the `Release` workflow manually with `mode` set to `publish`.
 3. Set `release_tag` to the existing stable tag you want to recover.
 4. Watch the workflow summary to confirm it is in publish mode and targeting the expected tag.
-5. Let the workflow skip an existing crates.io version or Docker release tag, publish any missing artifact, and refresh the GitHub Release title and notes.
+5. Let the workflow skip an existing crates.io version, validate an existing Docker release tag, publish any missing artifact, sign the release image if it is unsigned, and refresh the GitHub Release title and notes.
 
-Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets that tag's previously published commit-lineage image after re-verifying its baked-in 12-character commit SHA. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
+Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets that tag's previously published commit-lineage image after re-verifying its digest, both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must hold exactly that verified content, and the GitHub Release is only touched after the release signature verifies. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
 
 ## crates.io publishing pause
 
@@ -98,6 +99,15 @@ To resume publishing:
 3. Remove the README note about crates.io being behind, and record the resumed crates.io releases in `CHANGELOG.md`.
 4. Merge only after `CI` is green; package readiness then runs `cargo publish --dry-run` again.
 5. The next stable release publishes the crate. To catch crates.io up for an existing stable tag whose source has no git dependencies, use [manual publish recovery](#manual-publish-recovery); tags whose source still uses the git pin cannot be published to crates.io.
+
+## Docker Hub tag immutability
+
+Turn on Docker Hub tag immutability for `runewarp/runewarp` version and commit tags as defence in depth. This is a manual maintainer step in the Docker Hub repository settings; automation never changes registry settings, and the workflows check digests and content without relying on it.
+
+1. Open the `runewarp/runewarp` repository settings on Docker Hub as a maintainer.
+2. Turn on immutable tags with rules that cover the version tags (`X.Y.Z`) and the 12-character commit tags, including their `-amd64` and `-arm64` per-architecture tags.
+3. Leave the floating tags mutable: `main`, `X.Y`, `X`, and `latest` move on every publish or release.
+4. Check that the next `Images` run on `main` and the next release still publish their mutable tags.
 
 ## Recovery playbooks
 
@@ -129,6 +139,14 @@ If Docker Hub or crates.io publication has already succeeded but the workflow st
 3. Fix the underlying problem on `main`.
 4. Prepare a new patch release with a new version.
 5. Rehearse that new version if needed, then cut a new signed stable tag.
+
+### Signing was interrupted
+
+If the Docker tags were promoted but the run stopped before the signature verified, for example because it was cancelled or timed out during signing, the GitHub Release was not finalized.
+
+1. Rerun manual `publish` for the same tag.
+2. The run validates the existing `X.Y.Z` tag against the verified source lineage, signs it because no release signature verifies, verifies the signature, and then finalizes the GitHub Release.
+3. If the run reports that `X.Y.Z` doesn't hold the verified source image digests, or that it is signed only by another identity, don't retry: treat the version as spent and cut a new patch release.
 
 The fail-forward rule still applies when a published artifact is wrong. The new manual publish path only changes the recovery story for incomplete releases whose already-published surfaces are still valid and can be left untouched.
 

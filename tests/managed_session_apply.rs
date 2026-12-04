@@ -2924,6 +2924,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",
+            "relay input was not a JSON object with tunnel entries",
             "relays[0] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
             "relays contains a duplicate Relay address: relays[1]",
         ],
@@ -2942,7 +2943,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             .lines()
             .filter(|line| line.contains("managed session role input invalid"))
             .count(),
-        8,
+        9,
         "{stderr}"
     );
 }
@@ -2983,6 +2984,8 @@ async fn reject_inputs_with_logs(json: bool) {
             tunnel("t1", &["app.example.test"], &[LEAK_IDENTITY]),
             tunnel("t2", &["api.example.test"], &[LEAK_IDENTITY]),
         ]}),
+        // A wrong-typed field fails decoding, and serde's message would quote the value.
+        json!({"tunnels": [], "drain": bad}),
     ];
     let mut relay_snapshots = relay_inputs
         .iter()

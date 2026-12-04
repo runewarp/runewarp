@@ -100,6 +100,14 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+/// Whether `input` is a JSON object. serde also reads a struct from an array, which the
+/// protocol does not allow; like any non-object, it has none of the role's fields.
+fn is_object(input: &str) -> bool {
+    input
+        .trim_start_matches([' ', '\t', '\n', '\r'])
+        .starts_with('{')
+}
+
 fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> InputError {
     InputError::LimitExceeded { limit, value, max }
 }
@@ -112,6 +120,9 @@ pub fn parse_relay_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<RelayManagedInput, InputError> {
+    if !is_object(input) {
+        return Err(InputError::MissingTunnels);
+    }
     let raw: RawRelayInput = serde_json::from_str(input).map_err(|_| {
         InputError::InvalidShape("relay input was not a JSON object with tunnel entries".into())
     })?;
@@ -168,6 +179,9 @@ pub fn parse_endpoint_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<EndpointManagedInput, InputError> {
+    if !is_object(input) {
+        return Err(InputError::MissingRelays);
+    }
     let raw: RawEndpointInput = serde_json::from_str(input).map_err(|_| {
         InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
     })?;
@@ -1111,5 +1125,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input.relays.len(), 1);
+    }
+    #[test]
+    fn input_that_is_not_an_object_omits_its_collection() {
+        for input in ["[[]]", "[]", "null", "7", " [[\"a.example.test\"]]"] {
+            assert_eq!(
+                super::parse_relay_input(input, &default_limits()).unwrap_err(),
+                InputError::MissingTunnels,
+                "{input}"
+            );
+            assert_eq!(
+                super::parse_endpoint_input(input, &default_limits()).unwrap_err(),
+                InputError::MissingRelays,
+                "{input}"
+            );
+        }
     }
 }

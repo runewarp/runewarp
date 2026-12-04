@@ -784,7 +784,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.8"
-source = "git+https://github.com/runewarp/h3?rev=df27106fb243baaf867d11441d11cf671ec9da7e#df27106fb243baaf867d11441d11cf671ec9da7e"
+source = "git+https://github.com/runewarp/h3?rev=fa4d4c3b200a2094944e17131b3a9e3043c4bba2#fa4d4c3b200a2094944e17131b3a9e3043c4bba2"
 dependencies = [
  "bytes",
  "fastrand",
@@ -797,7 +797,7 @@ dependencies = [
 [[package]]
 name = "h3-datagram"
 version = "0.0.2"
-source = "git+https://github.com/runewarp/h3?rev=df27106fb243baaf867d11441d11cf671ec9da7e#df27106fb243baaf867d11441d11cf671ec9da7e"
+source = "git+https://github.com/runewarp/h3?rev=fa4d4c3b200a2094944e17131b3a9e3043c4bba2#fa4d4c3b200a2094944e17131b3a9e3043c4bba2"
 dependencies = [
  "bytes",
  "h3",
@@ -806,7 +806,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.10"
-source = "git+https://github.com/runewarp/h3?rev=df27106fb243baaf867d11441d11cf671ec9da7e#df27106fb243baaf867d11441d11cf671ec9da7e"
+source = "git+https://github.com/runewarp/h3?rev=fa4d4c3b200a2094944e17131b3a9e3043c4bba2#fa4d4c3b200a2094944e17131b3a9e3043c4bba2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -818,7 +818,7 @@ dependencies = [
 [[package]]
 name = "h3-webtransport"
 version = "0.1.2"
-source = "git+https://github.com/runewarp/h3?rev=df27106fb243baaf867d11441d11cf671ec9da7e#df27106fb243baaf867d11441d11cf671ec9da7e"
+source = "git+https://github.com/runewarp/h3?rev=fa4d4c3b200a2094944e17131b3a9e3043c4bba2#fa4d4c3b200a2094944e17131b3a9e3043c4bba2"
 dependencies = [
  "bytes",
  "futures-util",

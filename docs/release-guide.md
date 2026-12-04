@@ -88,7 +88,7 @@ Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, su
 
 ## crates.io publishing pause
 
-crates.io publishing is currently paused. Core depends on `h3` and `h3-quinn` through an exact git pin to the [`runewarp/h3` fork](https://github.com/runewarp/h3), following [#253](https://github.com/runewarp/runewarp/issues/253), and crates.io rejects git dependencies. Stable releases still publish Docker tags and the GitHub Release; the crate is not published. The mechanics are in [crates.io publishing pause](release-automation.md#cratesio-publishing-pause).
+crates.io publishing is currently paused. Core depends on `h3`, `h3-quinn` and `h3-webtransport` through an exact git pin to the [`runewarp/h3` fork](https://github.com/runewarp/h3), following [#253](https://github.com/runewarp/runewarp/issues/253), and crates.io rejects git dependencies. Stable releases still publish Docker tags and the GitHub Release; the crate is not published. The mechanics are in [crates.io publishing pause](release-automation.md#cratesio-publishing-pause).
 
 While paused, CI package readiness still fails on any git dependency other than `h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`. Do not add other git dependencies to get around it.
 

@@ -34,7 +34,7 @@ GOAWAY alone cannot safely release reservations. It arrives independently of Vis
 
 DRAIN leaves the session live. CLOSE, CONNECT end, revocation, cancellation and transport errors retain immediate termination behavior. Both graceful phases share the existing whole-connection deadline; an Endpoint retaining a stream can delay completion only until that deadline. This changes the former local-only drain boundary, while preserving FIN half-close and the session-end contract. It needs no fork, dependency or receive-window change.
 
-The fork and all four h3 pins remain `df27106fb243baaf867d11441d11cf671ec9da7e`. The 16 KiB decoded-header limit, 64 MiB shared connection receive window and 1,250,000-byte stream window remain unchanged. Shared-window starvation, periodic Relay classifier eviction, bodyless 429 admission and deferred parser hardening retain their documented limits. Higher budgets, window tuning, withdrawal and Public QUIC remain separate work.
+The fork and all four h3 pins remained `df27106fb243baaf867d11441d11cf671ec9da7e` at this decision; [#259](https://github.com/runewarp/runewarp/issues/259) later moved them to the hardened stack head `fa4d4c3b200a2094944e17131b3a9e3043c4bba2` without changing this design. The 16 KiB decoded-header limit, 64 MiB shared connection receive window and 1,250,000-byte stream window remain unchanged. Shared-window starvation, periodic Relay classifier eviction and bodyless 429 admission retain their documented limits; parser hardening was deferred at this decision. Higher budgets, window tuning, withdrawal and Public QUIC remain separate work.
 
 ### Amendment (5 December 2026): replacement-credit re-advertise window
 

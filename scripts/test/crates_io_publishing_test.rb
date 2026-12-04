@@ -5,7 +5,7 @@ require_relative "support/test_helper"
 require_relative "../lib/runewarp"
 
 class CratesIoPublishingTest < Minitest::Test
-  H3_SOURCE = "git+https://github.com/runewarp/h3?rev=df27106fb243baaf867d11441d11cf671ec9da7e#df27106fb243baaf867d11441d11cf671ec9da7e"
+  H3_SOURCE = "git+https://github.com/runewarp/h3?rev=fa4d4c3b200a2094944e17131b3a9e3043c4bba2#fa4d4c3b200a2094944e17131b3a9e3043c4bba2"
 
   def metadata_json(*packages)
     JSON.generate(

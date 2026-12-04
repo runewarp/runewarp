@@ -72,7 +72,7 @@ impl RoleState for EndpointReportedState {
 impl RoleAdapter for EndpointAssignmentAdapter {
     type Input = EndpointManagedInput;
 
-    fn parse_input(input: Value, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError> {
+    fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError> {
         parse_endpoint_input(input, limits)
     }
 
@@ -123,9 +123,10 @@ mod tests {
             adapter
                 .apply(
                     EndpointAssignmentAdapter::parse_input(
-                        json!({
+                        &json!({
                             "relays": ["a.example.test:443", "b.example.test"]
-                        }),
+                        })
+                        .to_string(),
                         &ManagedSessionLimits::default(),
                     )
                     .expect("input should parse"),
@@ -154,9 +155,10 @@ mod tests {
             adapter
                 .apply(
                     EndpointAssignmentAdapter::parse_input(
-                        json!({
+                        &json!({
                             "relays": []
-                        }),
+                        })
+                        .to_string(),
                         &ManagedSessionLimits::default(),
                     )
                     .expect("empty input should parse"),
@@ -183,9 +185,10 @@ mod tests {
         let error = adapter
             .apply(
                 EndpointAssignmentAdapter::parse_input(
-                    json!({
+                    &json!({
                         "relays": ["a.example.test"]
-                    }),
+                    })
+                    .to_string(),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),

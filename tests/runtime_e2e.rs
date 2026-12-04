@@ -3564,7 +3564,7 @@ impl ReplaceableRelay {
             input["replacement_generation"] = replacement.into();
         }
         let input = runewarp::RelayAuthorizationAdapter::parse_input(
-            input,
+            &input.to_string(),
             &runewarp::ManagedSessionLimits::default(),
         )
         .expect("valid Relay input");

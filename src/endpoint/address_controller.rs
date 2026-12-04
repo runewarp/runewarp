@@ -934,7 +934,7 @@ mod tests {
             .map(|address| format!("{}:{}", address.hostname(), address.port()))
             .collect();
         crate::EndpointAssignmentAdapter::parse_input(
-            serde_json::json!({ "relays": json_addresses }),
+            &serde_json::json!({ "relays": json_addresses }).to_string(),
             &ManagedSessionLimits::default(),
         )
         .expect("input should parse")
@@ -1473,7 +1473,7 @@ mod tests {
             adapter
                 .apply(
                     crate::EndpointAssignmentAdapter::parse_input(
-                        serde_json::json!({ "relays": ["tunnel.example.test"] }),
+                        &serde_json::json!({ "relays": ["tunnel.example.test"] }).to_string(),
                         &ManagedSessionLimits::default(),
                     )
                     .expect("input should parse"),
@@ -1664,7 +1664,7 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    serde_json::json!({ "relays": ["tunnel.example.test"] }),
+                    &serde_json::json!({ "relays": ["tunnel.example.test"] }).to_string(),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),
@@ -1691,7 +1691,8 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    serde_json::json!({ "relays": ["a.example.test", "b.example.test"] }),
+                    &serde_json::json!({ "relays": ["a.example.test", "b.example.test"] })
+                        .to_string(),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),

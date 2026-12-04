@@ -363,7 +363,7 @@ impl<I> ConnectionLifecycle<I> {
 
     async fn accept_envelope<A, F, Fut>(
         &mut self,
-        envelope: SnapshotEnvelope,
+        envelope: SnapshotEnvelope<'_>,
         on_event: &mut F,
         applying: bool,
         applied: &AppliedRevision,
@@ -379,7 +379,7 @@ impl<I> ConnectionLifecycle<I> {
         }
 
         let SnapshotEnvelope { revision, input } = envelope;
-        let input = match A::parse_input(input, &self.limits) {
+        let input = match A::parse_input(input.get(), &self.limits) {
             Ok(input) => input,
             Err(error @ InputError::LimitExceeded { limit, value, max }) => {
                 log_limit_exceeded(limit, value, max);

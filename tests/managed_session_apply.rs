@@ -423,7 +423,7 @@ impl RoleAdapter for RecordingAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -466,7 +466,7 @@ impl RoleAdapter for GatedAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -525,7 +525,7 @@ impl RoleAdapter for FactReportingAdapter {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_relay_input(input, limits)
@@ -1909,6 +1909,138 @@ async fn snapshot_byte_limit_replaces_session() {
     fixture.shutdown().await;
 }
 
+/// Records how many Tunnels, Public hostnames and Endpoint identities each applied input had.
+struct CountingRelayAdapter {
+    applied: Arc<Mutex<Vec<(usize, usize, usize)>>>,
+}
+
+impl RoleAdapter for CountingRelayAdapter {
+    type Input = RelayManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &runewarp::ManagedSessionLimits,
+    ) -> Result<Self::Input, runewarp::InputError> {
+        parse_relay_input(input, limits)
+    }
+
+    async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
+        let count = |each: fn(&runewarp::RelayTunnelConfig) -> usize| {
+            input.tunnels.iter().map(each).sum::<usize>()
+        };
+        self.applied.lock().unwrap().push((
+            input.tunnels.len(),
+            count(|tunnel| tunnel.public_hostnames.len()),
+            count(|tunnel| tunnel.authorized_endpoint_identities.len()),
+        ));
+        Ok(())
+    }
+}
+
+/// A Relay snapshot at every total cardinality maximum, with every value at its longest:
+/// 4,096 Tunnels with 128-character IDs, 4,096 253-byte Public hostnames and 4,096 Endpoint
+/// identities. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
+/// 4 KiB SSE line limit.
+fn maximum_relay_snapshot_sse() -> String {
+    let label = |fill: char, len: usize| fill.to_string().repeat(len);
+    let tunnels = (0..4_096)
+        .map(|index| {
+            json!({
+                "id": format!("{index:05}{}", label('t', 123)),
+                "hostnames": [format!(
+                    "{index:05}{}.{}.{}.{}",
+                    label('a', 58),
+                    label('b', 63),
+                    label('c', 63),
+                    label('d', 61),
+                )],
+                "authorized_identities": [format!("{index:064x}")],
+                "http_redirect": true,
+            })
+        })
+        .collect::<Vec<_>>();
+    let snapshot = json!({
+        "revision": label('r', 128),
+        "input": {
+            "tunnels": tunnels,
+            "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
+            "drain": false,
+        },
+    });
+    let pretty = serde_json::to_string_pretty(&snapshot).unwrap();
+    assert!(pretty.len() > 2 * 1024 * 1024, "{}", pretty.len());
+    let mut sse = String::from("event: snapshot\n");
+    for line in pretty.lines() {
+        sse.push_str("data: ");
+        sse.push_str(line);
+        sse.push('\n');
+    }
+    sse.push('\n');
+    sse
+}
+
+#[tokio::test]
+async fn snapshot_at_every_cardinality_maximum_with_longest_values_applies() {
+    let material = generate_control_mtls_material("runewarp-relay-a");
+    let fixture = ControlFixture::start(&material, vec![maximum_relay_snapshot_sse()]).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay,
+        session_material,
+    )
+    .unwrap();
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = CountingRelayAdapter {
+        applied: applied.clone(),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    let event = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match event_rx.recv().await {
+                Some(event @ ManagedSessionEvent::Applied { .. })
+                | Some(event @ ManagedSessionEvent::Rejected { .. })
+                | Some(event @ ManagedSessionEvent::Reconnecting { .. }) => break event,
+                Some(_) => {}
+                None => panic!("session ended"),
+            }
+        }
+    })
+    .await
+    .expect("the maximum snapshot must be handled");
+    assert_eq!(
+        event,
+        ManagedSessionEvent::Applied {
+            revision: "r".repeat(128)
+        }
+    );
+    assert_eq!(*applied.lock().unwrap(), [(4_096, 4_096, 4_096)]);
+
+    let _ = stop_tx.send(());
+    let _ = runner.await;
+    fixture.shutdown().await;
+}
+
 /// Applies inputs without Relay addresses and rejects the rest.
 struct EmptyOnlyAdapter;
 
@@ -1916,7 +2048,7 @@ impl RoleAdapter for EmptyOnlyAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -2571,7 +2703,7 @@ impl RoleAdapter for FixedStateAdapter<RelayManagedInput> {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_relay_input(input, limits)
@@ -2591,7 +2723,7 @@ impl RoleAdapter for FixedStateAdapter<EndpointManagedInput> {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)

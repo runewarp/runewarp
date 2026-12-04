@@ -15,7 +15,6 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 use x509_parser::oid_registry::{OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_SHA256};
 
@@ -61,7 +60,7 @@ impl RoleAdapter for AcceptingEndpointAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         runewarp::parse_endpoint_input(input, limits)
@@ -81,7 +80,7 @@ impl RoleAdapter for AcceptingRelayAdapter {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         runewarp::parse_relay_input(input, limits)

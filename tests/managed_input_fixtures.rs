@@ -5,8 +5,8 @@ mod common;
 
 use common::managed_fixture;
 use runewarp::{
-    InputError, ManagedSessionLimits, RelayAddress, RelayTunnelConfig, parse_endpoint_input,
-    parse_relay_input,
+    EndpointManagedInput, InputError, ManagedSessionLimits, RelayAddress, RelayManagedInput,
+    RelayTunnelConfig,
 };
 use serde_json::{Value, json};
 
@@ -19,6 +19,20 @@ fn fixture_input(name: &str) -> Value {
 
 fn limits() -> ManagedSessionLimits {
     ManagedSessionLimits::default()
+}
+
+fn parse_relay_input(
+    input: Value,
+    limits: &ManagedSessionLimits,
+) -> Result<RelayManagedInput, InputError> {
+    runewarp::parse_relay_input(&input.to_string(), limits)
+}
+
+fn parse_endpoint_input(
+    input: Value,
+    limits: &ManagedSessionLimits,
+) -> Result<EndpointManagedInput, InputError> {
+    runewarp::parse_endpoint_input(&input.to_string(), limits)
 }
 
 /// `(id, hostnames, identities)` of each parsed tunnel, as strings.

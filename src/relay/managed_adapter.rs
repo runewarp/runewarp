@@ -65,7 +65,7 @@ impl RoleAdapter for RelayAuthorizationAdapter {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &ManagedSessionLimits,
     ) -> Result<Self::Input, crate::managed_session::InputError> {
         parse_relay_input(input, limits)

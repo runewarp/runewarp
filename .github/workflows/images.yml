@@ -1,4 +1,5 @@
 name: Images
+run-name: Images for ${{ github.event.workflow_run.head_sha }}
 
 on:
   workflow_run:
@@ -27,6 +28,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     environment: release
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -61,6 +64,7 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Publish trusted amd64 image lineage
+        id: publish
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -73,7 +77,7 @@ jobs:
           push: true
           tags: |
             ${{ env.COMMIT_IMAGE_REF }}-amd64
-          provenance: mode=max
+          provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   publish-arm64:
     name: Publish Docker Hub arm64 image
@@ -81,6 +85,8 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 60
     environment: release
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -115,6 +121,7 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Publish trusted arm64 image lineage
+        id: publish
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -127,7 +134,7 @@ jobs:
           push: true
           tags: |
             ${{ env.COMMIT_IMAGE_REF }}-arm64
-          provenance: mode=max
+          provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   smoke-amd64:
     name: Smoke published amd64 image
@@ -144,26 +151,22 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Derive main-image refs
+      - name: Derive published image digest ref
         env:
           IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit_tag="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
-          {
-            printf 'COMMIT_IMAGE_REF=%s:%s-amd64\n' "$IMAGE_REPOSITORY" "$commit_tag"
-          } >> "$GITHUB_ENV"
+          IMAGE_DIGEST: ${{ needs.publish-amd64.outputs.digest }}
+        run: printf 'IMAGE_REF=%s@%s\n' "$IMAGE_REPOSITORY" "$IMAGE_DIGEST" >> "$GITHUB_ENV"
 
       - name: Smoke published image startup
         run: |
           ./scripts/check-distribution docker-registry-image \
-            --image-ref "$COMMIT_IMAGE_REF" \
+            --image-ref "$IMAGE_REF" \
             --platform linux/amd64 \
             --expected-text "runewarp" \
             --probe-arg --version
 
       - name: Smoke published Docker example
-        run: ./scripts/docker-example smoke --image-ref "$COMMIT_IMAGE_REF"
+        run: ./scripts/docker-example smoke --image-ref "$IMAGE_REF"
 
   smoke-arm64:
     name: Smoke published arm64 image
@@ -180,36 +183,36 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Derive main-image refs
+      - name: Derive published image digest ref
         env:
           IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit_tag="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
-          {
-            printf 'COMMIT_IMAGE_REF=%s:%s-arm64\n' "$IMAGE_REPOSITORY" "$commit_tag"
-          } >> "$GITHUB_ENV"
+          IMAGE_DIGEST: ${{ needs.publish-arm64.outputs.digest }}
+        run: printf 'IMAGE_REF=%s@%s\n' "$IMAGE_REPOSITORY" "$IMAGE_DIGEST" >> "$GITHUB_ENV"
 
       - name: Smoke published image startup
         run: |
           ./scripts/check-distribution docker-registry-image \
-            --image-ref "$COMMIT_IMAGE_REF" \
+            --image-ref "$IMAGE_REF" \
             --platform linux/arm64 \
             --expected-text "runewarp" \
             --probe-arg --version
 
       - name: Smoke published Docker example
-        run: ./scripts/docker-example smoke --image-ref "$COMMIT_IMAGE_REF"
+        run: ./scripts/docker-example smoke --image-ref "$IMAGE_REF"
 
   merge:
     name: Merge trusted Docker Hub image lineage
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     needs:
+      - publish-amd64
+      - publish-arm64
       - smoke-amd64
       - smoke-arm64
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: release
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -222,6 +225,8 @@ jobs:
         env:
           IMAGE_REPOSITORY: docker.io/runewarp/runewarp
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          AMD64_DIGEST: ${{ needs.publish-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.publish-arm64.outputs.digest }}
         run: |
           commit_tag="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
           commit_image_ref="${IMAGE_REPOSITORY}:${commit_tag}"
@@ -231,9 +236,8 @@ jobs:
             printf 'COMMIT_TAG=%s\n' "$commit_tag"
             printf 'COMMIT_IMAGE_REF=%s\n' "$commit_image_ref"
             printf 'MAIN_IMAGE_REF=%s\n' "$main_image_ref"
-            printf 'RELEASE_VERSION=main\n'
             printf 'DOCKER_TAGS<<EOF\n%s\n%s\nEOF\n' "$main_image_ref" "$commit_image_ref"
-            printf 'SOURCE_IMAGE_REF<<EOF\n%s-amd64\n%s-arm64\nEOF\n' "$commit_image_ref" "$commit_image_ref"
+            printf 'SOURCE_IMAGE_REF<<EOF\n%s@%s\n%s@%s\nEOF\n' "$IMAGE_REPOSITORY" "$AMD64_DIGEST" "$IMAGE_REPOSITORY" "$ARM64_DIGEST"
           } >> "$GITHUB_ENV"
 
       - name: Log in to Docker Hub
@@ -247,9 +251,22 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Merge trusted main image lineage
+        id: merge
         env:
           DOCKER_TAGS: ${{ env.DOCKER_TAGS }}
-          IMAGE_REPOSITORY: ${{ env.IMAGE_REPOSITORY }}
-          RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+          INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}
           SOURCE_IMAGE_REF: ${{ env.SOURCE_IMAGE_REF }}
         run: ./scripts/merge-docker-manifest
+
+  images:
+    name: Images
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    needs:
+      - merge
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Record the trusted image index digest
+        env:
+          IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}
+        run: printf '::notice title=Image index digest::%s\n' "$IMAGE_DIGEST"

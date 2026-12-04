@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require "yaml"
 
 class WorkflowContractTest < Minitest::Test
   def ci_workflow
@@ -13,6 +14,10 @@ class WorkflowContractTest < Minitest::Test
 
   def release_workflow
     @release_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "release.yml"), encoding: "utf-8")
+  end
+
+  def release_jobs
+    @release_jobs ||= YAML.safe_load(release_workflow).fetch("jobs")
   end
 
   def dockerfile
@@ -57,8 +62,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "run: ./scripts/write-release-summary")
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-publishing")
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-release")
-    assert_includes(release_workflow, "run: ./scripts/check-docker-hub-tag --image-ref \"$PRIMARY_IMAGE_REF\"")
-    assert_includes(release_workflow, "run: ./scripts/merge-docker-manifest")
+    assert_includes(release_workflow, "run: ./scripts/release-docker-image")
     assert_includes(release_workflow, "run: ./scripts/upsert-github-release")
     refute_includes(release_workflow, "python - <<'PY'")
   end
@@ -99,8 +103,31 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-arm64")
     assert_includes(images_workflow, "smoke-amd64:\n    name: Smoke published amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64")
     assert_includes(images_workflow, "smoke-arm64:\n    name: Smoke published arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-arm64")
-    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - smoke-amd64\n      - smoke-arm64")
+    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64")
     assert_includes(images_workflow, "run: ./scripts/merge-docker-manifest")
+  end
+
+  def test_images_workflow_publishes_smokes_and_merges_by_digest
+    %w[amd64 arm64].each do |arch|
+      assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.publish.outputs.digest }}\n", "publish-#{arch} must expose its pushed digest")
+      assert_includes(images_workflow, "printf 'IMAGE_REF=%s@%s\\n' \"$IMAGE_REPOSITORY\" \"$IMAGE_DIGEST\"")
+      assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.publish-#{arch}.outputs.digest }}")
+    end
+    assert_includes(images_workflow, "- name: Publish trusted amd64 image lineage\n        id: publish\n")
+    assert_includes(images_workflow, "- name: Publish trusted arm64 image lineage\n        id: publish\n")
+    assert_includes(images_workflow, "--image-ref \"$IMAGE_REF\"")
+    assert_includes(images_workflow, "run: ./scripts/docker-example smoke --image-ref \"$IMAGE_REF\"")
+    assert_includes(images_workflow, "    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64\n")
+    assert_includes(images_workflow, "AMD64_DIGEST: ${{ needs.publish-amd64.outputs.digest }}")
+    assert_includes(images_workflow, "ARM64_DIGEST: ${{ needs.publish-arm64.outputs.digest }}")
+    assert_includes(images_workflow, "printf 'SOURCE_IMAGE_REF<<EOF\\n%s@%s\\n%s@%s\\nEOF\\n' \"$IMAGE_REPOSITORY\" \"$AMD64_DIGEST\" \"$IMAGE_REPOSITORY\" \"$ARM64_DIGEST\"")
+    refute_includes(images_workflow, "COMMIT_IMAGE_REF=%s:%s-amd64")
+    refute_includes(images_workflow, "SOURCE_IMAGE_REF<<EOF\\n%s-amd64")
+  end
+
+  def test_images_workflow_records_the_trusted_run_as_provenance_builder
+    assert_equal(2, images_workflow.scan("provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}").length)
+    assert_equal(2, images_workflow.scan("RUNEWARP_BUILD_COMMIT=${{ github.event.workflow_run.head_sha }}").length)
   end
 
   def test_linux_workflows_use_ubuntu_26_04_runner_labels
@@ -169,7 +196,9 @@ class WorkflowContractTest < Minitest::Test
       docker-image
       lint-workflows
       merge-docker-manifest
+      release-docker-image
       render-release-notes
+      resolve-images-lineage
       resolve-release-metadata
       test-automation
       upsert-github-release
@@ -188,32 +217,100 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "steps:\n      - name: Check out the repository\n        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2")
     assert_includes(release_workflow, "crate-release:\n    name: Publish crates.io release\n    needs:\n      - gate")
     assert_includes(release_workflow, "docker-release:\n    name: Promote Docker Hub release tags\n    if: github.event_name == 'push' || inputs.mode == 'publish'\n    needs:\n      - gate\n      - crate-release")
-    assert_includes(release_workflow, "github-release:\n    name: Finalize GitHub release\n    if: github.event_name == 'push' || inputs.mode == 'publish'\n    needs:\n      - gate\n      - crate-release\n      - docker-release")
+    assert_includes(release_workflow, "github-release:\n    name: Finalize GitHub release\n    if: (github.event_name == 'push' || inputs.mode == 'publish') && needs.docker-release.outputs.signature_verified == 'true'\n    needs:\n      - gate\n      - crate-release\n      - docker-release")
   end
 
   def test_release_workflow_promotes_prebuilt_main_images_without_rebuilding
-    assert_includes(release_workflow, "run: ./scripts/check-docker-hub-tag --image-ref \"$SOURCE_IMAGE_REF\"")
-    assert_includes(release_workflow, "run: ./scripts/merge-docker-manifest")
+    assert_includes(release_workflow, "run: ./scripts/release-docker-image")
     refute_includes(release_workflow, "docker/build-push-action")
     refute_includes(release_workflow, "Build amd64 release image")
     refute_includes(release_workflow, "Build arm64 release image")
   end
 
   def test_release_workflow_requires_successful_images_proof_for_the_release_commit
-    assert_includes(release_workflow, "- name: Verify prior successful Images workflow")
-    assert_includes(release_workflow, "CHECK_NAME: Images")
-    assert_includes(release_workflow, "COMMIT_SHA: ${{ steps.release-source.outputs.release_commit }}")
-    assert_includes(release_workflow, "run: ./scripts/check-github-check-run")
+    gate = release_jobs.fetch("gate")
+    images_step = gate.fetch("steps").find { |step| step["name"] == "Resolve trusted Images lineage" }
+
+    refute_nil(images_step)
+    assert_equal("images-lineage", images_step["id"])
+    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", images_step["if"])
+    assert_equal("./scripts/resolve-images-lineage", images_step["run"])
+    assert_equal("${{ steps.release-source.outputs.release_commit }}", images_step.dig("env", "COMMIT_SHA"))
+    assert_equal("${{ steps.images-lineage.outputs.images_lineages }}", gate.dig("outputs", "images_lineages"))
+    refute_includes(release_workflow, "CHECK_NAME: Images")
   end
 
-  def test_release_workflow_verifies_the_source_image_lineage_matches_the_release_commit
-    assert_includes(release_workflow, "- name: Verify source image lineage matches the release commit")
-    assert_includes(release_workflow, "SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}")
-    assert_includes(release_workflow, "SOURCE_IMAGE_COMMIT: ${{ needs.gate.outputs.release_commit }}")
-    assert_includes(release_workflow, "./scripts/check-distribution docker-registry-image")
-    assert_includes(release_workflow, "expected_commit_tag=\"$(printf '%s' \"$SOURCE_IMAGE_COMMIT\" | cut -c1-12)\"")
-    assert_includes(release_workflow, "--expected-text \"$expected_commit_tag\"")
-    assert_includes(release_workflow, "--probe-arg --version")
+  def test_release_workflow_accepts_ci_proof_only_from_the_ci_push_workflow
+    assert_includes(release_workflow, "- name: Verify prior green CI")
+    assert_includes(release_workflow, "CHECK_NAME: CI\n          WORKFLOW_PATH: .github/workflows/ci.yml\n          WORKFLOW_EVENT: push\n        run: ./scripts/check-github-check-run")
+  end
+
+  def test_images_workflow_names_the_built_commit_and_records_the_index_digest
+    assert_includes(images_workflow, "run-name: Images for ${{ github.event.workflow_run.head_sha }}\n")
+    assert_includes(images_workflow, "  images:\n    name: Images\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - merge\n")
+    assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.merge.outputs.digest }}\n")
+    assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}")
+    assert_includes(images_workflow, "printf '::notice title=Image index digest::%s\\n' \"$IMAGE_DIGEST\"")
+
+    images_job = YAML.safe_load(images_workflow).fetch("jobs").fetch("images")
+    record_step = images_job.fetch("steps").find { |step| step["run"].to_s.include?("::notice title=Image index digest::") }
+    refute_nil(record_step)
+    assert_nil(record_step["if"], "the digest record must be written whenever the Images job runs")
+    assert_nil(images_job["continue-on-error"])
+    assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
+  end
+
+  def test_release_workflow_promotes_verifies_and_signs_through_one_release_image_step
+    docker_steps = release_jobs.fetch("docker-release").fetch("steps")
+    release_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image" }
+
+    refute_nil(release_step)
+    assert_equal("release-image", release_step["id"])
+    assert_equal(
+      {
+        "REPOSITORY" => "${{ github.repository }}",
+        "IMAGE_REPOSITORY" => "${{ needs.gate.outputs.image_repository }}",
+        "IMAGES_LINEAGES" => "${{ needs.gate.outputs.images_lineages }}",
+        "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
+        "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
+        "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",
+        "RELEASE_TAG" => "${{ needs.gate.outputs.release_tag }}"
+      },
+      release_step["env"]
+    )
+    assert_equal(
+      { "contents" => "read", "id-token" => "write" },
+      release_jobs.fetch("docker-release").fetch("permissions")
+    )
+  end
+
+  # Regression: a run interrupted after promotion but before signing left a version tag
+  # whose existence skipped every later step, so a recovery run never signed it.
+  def test_release_recovery_after_interrupted_signing_still_signs_and_verifies
+    docker_steps = release_jobs.fetch("docker-release").fetch("steps")
+
+    %w[Log\ in\ to\ Docker\ Hub Install\ cosign].each do |name|
+      step = docker_steps.find { |candidate| candidate["name"] == name }
+      refute_nil(step, "docker-release must run #{name}")
+      assert_nil(step["if"], "#{name} must run on recovery runs too")
+    end
+    release_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image" }
+    refute_nil(release_step, "docker-release must run ./scripts/release-docker-image")
+    assert_nil(release_step["if"], "the release image step must run on recovery runs too")
+    assert_nil(release_jobs.fetch("docker-release")["continue-on-error"])
+    docker_steps.each do |step|
+      refute_match(/exists/, step["if"].to_s, "#{step['name']} must not be skipped because a tag already exists")
+      refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image")
+    end
+    assert_equal("${{ steps.release-image.outputs.signature_verified }}", release_jobs.fetch("docker-release").dig("outputs", "signature_verified"))
+    assert_equal(
+      "(github.event_name == 'push' || inputs.mode == 'publish') && needs.docker-release.outputs.signature_verified == 'true'",
+      release_jobs.fetch("github-release").fetch("if")
+    )
+  end
+
+  def test_release_gate_can_read_workflow_runs_for_check_provenance
+    assert_includes(release_workflow, "permissions:\n  contents: read\n  checks: read\n  actions: read\n")
   end
 
   def test_dockerfile_copies_build_script_for_dev_source_builds

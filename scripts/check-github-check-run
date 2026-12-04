@@ -8,6 +8,8 @@ Runewarp::Core.run_cli do
     repository: ENV.fetch("REPOSITORY"),
     commit_sha: ENV.fetch("COMMIT_SHA"),
     token: ENV.fetch("GITHUB_TOKEN"),
-    check_name: ENV.fetch("CHECK_NAME", "CI")
+    check_name: ENV.fetch("CHECK_NAME"),
+    workflow_path: ENV.fetch("WORKFLOW_PATH"),
+    workflow_event: ENV.fetch("WORKFLOW_EVENT")
   )
 end

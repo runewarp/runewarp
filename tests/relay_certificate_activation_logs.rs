@@ -122,6 +122,9 @@ async fn relay(
     directory: &str,
     ingress: &ca::Ingress,
 ) -> Relay {
+    // Install the subscriber before any Relay runs: a warning emitted earlier is lost, and
+    // identical retries never log it again.
+    logs();
     if fs::symlink_metadata(path.join("state")).is_err() {
         fs::create_dir(path.join("state")).unwrap();
         fs::set_permissions(path.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -315,6 +318,11 @@ fn swappable_storage(path: &Path) {
         fs::create_dir(path.join(directory)).unwrap();
         fs::set_permissions(path.join(directory), fs::Permissions::from_mode(0o700)).unwrap();
     }
+    // One `owner.lock` inode in both layouts, as storage requires a stable lock.
+    let lock = path.join("state-working/owner.lock");
+    fs::write(&lock, "").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&lock, path.join("state-broken/owner.lock")).unwrap();
     std::os::unix::fs::symlink(
         "../state-working/committed",
         path.join("state-broken/committed"),
@@ -355,8 +363,10 @@ async fn a_repeated_cause_logs_again_after_a_certificate_is_stored() {
 
     break_storage(path);
     wait_for_failures(hostname, 2).await;
-    repair_storage(path);
+    // Retries stop short of the CA while storage is broken, so let orders succeed first and
+    // no retry logs a CA failure after the repair.
     fake.fail_orders(false);
+    repair_storage(path);
     timeout(Duration::from_secs(10), async {
         while !relay.controller.status().serving {
             tokio::time::sleep(Duration::from_millis(20)).await;

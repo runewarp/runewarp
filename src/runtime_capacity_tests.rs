@@ -1,19 +1,26 @@
-//! Real role-runtime Visitor capacity regression, isolated from process-global test counters.
+//! Real role-runtime Visitor capacity regressions, isolated from process-global test counters.
 use crate::capacity_benchmark::{GUARD_RESETS, address, client_hello, connect_visitor, setup};
 use std::error::Error;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
-#[test]
-fn configured_budget_waits_for_credit_through_real_runtimes() -> Result<(), Box<dyn Error>> {
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Run `scenario` in a child test process so process-global counters see only its Visitors.
+fn isolated<F, Fut>(name: &str, scenario: F) -> TestResult
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
     const CHILD: &str = "RUNEWARP_CAPACITY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "runtime_capacity_tests::configured_budget_waits_for_credit_through_real_runtimes",
+                &format!("runtime_capacity_tests::{name}"),
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -25,12 +32,117 @@ fn configured_budget_waits_for_credit_through_real_runtimes() -> Result<(), Box<
         .worker_threads(4)
         .enable_all()
         .build()?
-        .block_on(configured_budget())
+        .block_on(with_runtimes(scenario))
 }
 
-async fn configured_budget() -> Result<(), Box<dyn Error>> {
-    let guards_before = GUARD_RESETS.load(Ordering::Relaxed);
-    assert_eq!(guards_before, 0, "child runs only this regression");
+#[test]
+fn configured_budget_waits_for_credit_through_real_runtimes() -> TestResult {
+    isolated(
+        "configured_budget_waits_for_credit_through_real_runtimes",
+        |public| async move {
+            let mut sockets = fill(public).await?;
+            let pending = connect_visitor(public, client_hello()?, 256);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err(),
+                "257th Visitor must wait at configured capacity"
+            );
+            // Keep all admitted Visitors held through the Relay's real five-second open deadline.
+            // This checks admission, continued forwarding and the actual guard counter.
+            let elapsed = Instant::now();
+            let excess = tokio::time::timeout(Duration::from_secs(6), pending).await?;
+            assert!(excess.is_err(), "excess Visitor reaches the open deadline");
+            assert!(elapsed.elapsed() >= Duration::from_secs(4));
+            assert_eq!(GUARD_RESETS.load(Ordering::Relaxed), 0);
+            let mut first = sockets.pop().expect("256 byte-validated Visitors");
+            first.write_all(b"still working").await?;
+            let mut bytes = [0; 13];
+            first.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"still working");
+            assert_eq!(GUARD_RESETS.load(Ordering::Relaxed), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn one_completion_at_the_configured_budget_admits_the_next_visitor() -> TestResult {
+    isolated(
+        "one_completion_at_the_configured_budget_admits_the_next_visitor",
+        |public| async move {
+            let mut sockets = fill(public).await?;
+            let pending = connect_visitor(public, client_hello()?, 256);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err(),
+                "257th Visitor must wait at configured capacity"
+            );
+            // Complete one Visitor cleanly: our FIN ends the backend echo, which FINs back.
+            let mut done = sockets.pop().expect("256 byte-validated Visitors");
+            done.shutdown().await?;
+            let mut tail = Vec::new();
+            done.read_to_end(&mut tail).await?;
+            assert!(tail.is_empty());
+            drop(done);
+            let completed = Instant::now();
+            // Well inside the Relay's five-second open deadline.
+            tokio::time::timeout(Duration::from_secs(2), pending).await??;
+            assert!(completed.elapsed() < Duration::from_secs(2));
+            assert_eq!(GUARD_RESETS.load(Ordering::Relaxed), 0);
+            Ok(())
+        },
+    )
+}
+
+/// Admit 256 Visitors, the configured budget, and keep them open.
+async fn fill(public: SocketAddr) -> Result<Vec<TcpStream>, Box<dyn Error>> {
+    let mut sockets = Vec::new();
+    // The first successful full echo is readiness, not a guessed sleep or an attempted socket.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Ok((socket, _, _))) = tokio::time::timeout(
+            Duration::from_millis(500),
+            connect_visitor(public, client_hello()?, 0),
+        )
+        .await
+        {
+            sockets.push(socket);
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("runtime readiness deadline".into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for index in 1..256 {
+        sockets.push(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_visitor(public, client_hello()?, index),
+            )
+            .await??
+            .0,
+        );
+    }
+    Ok(sockets)
+}
+
+/// Run `scenario` against a real Relay and an Endpoint with `max-visitor-streams = 256` and an
+/// echo backend, then shut both down.
+async fn with_runtimes<F, Fut>(scenario: F) -> TestResult
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    assert_eq!(
+        GUARD_RESETS.load(Ordering::Relaxed),
+        0,
+        "child runs only this regression"
+    );
     let directory = tempfile::tempdir()?;
     setup(directory.path())?;
     let listener = TcpListener::bind("[::1]:0").await?;
@@ -81,59 +193,7 @@ async fn configured_budget() -> Result<(), Box<dyn Error>> {
         Ok(crate::ShutdownMode::Fast)
     });
     tokio::pin!(endpoint);
-    let work = async {
-        let mut sockets = Vec::new();
-        // The first successful full echo is readiness, not a guessed sleep or an attempted socket.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(Ok((socket, _, _))) = tokio::time::timeout(
-                Duration::from_millis(500),
-                connect_visitor(public, client_hello()?, 0),
-            )
-            .await
-            {
-                sockets.push(socket);
-                break;
-            }
-            if Instant::now() > deadline {
-                return Err::<(), Box<dyn Error>>("runtime readiness deadline".into());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        for index in 1..256 {
-            sockets.push(
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    connect_visitor(public, client_hello()?, index),
-                )
-                .await??
-                .0,
-            );
-        }
-        let pending = connect_visitor(public, client_hello()?, 256);
-        tokio::pin!(pending);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut pending)
-                .await
-                .is_err(),
-            "257th Visitor must wait at configured capacity"
-        );
-        // Keep all admitted Visitors held through the Relay's real five-second open deadline.
-        // This checks admission, continued forwarding and the actual guard counter.
-        // Single-release saturation recovery is not guaranteed; see runewarp/runewarp#267.
-        let elapsed = Instant::now();
-        let excess = tokio::time::timeout(Duration::from_secs(6), pending).await?;
-        assert!(excess.is_err(), "excess Visitor reaches the open deadline");
-        assert!(elapsed.elapsed() >= Duration::from_secs(4));
-        assert_eq!(GUARD_RESETS.load(Ordering::Relaxed), guards_before);
-        let mut first = sockets.pop().expect("256 byte-validated Visitors");
-        first.write_all(b"still working").await?;
-        let mut bytes = [0; 13];
-        first.read_exact(&mut bytes).await?;
-        assert_eq!(&bytes, b"still working");
-        assert_eq!(GUARD_RESETS.load(Ordering::Relaxed), guards_before);
-        Ok(())
-    };
+    let work = scenario(public);
     tokio::pin!(work);
     let (work, endpoint_finished) = tokio::select! {
         result = &mut work => (result, false),

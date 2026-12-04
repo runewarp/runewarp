@@ -247,7 +247,7 @@ tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 | `service[].key-file` | terminate without `[acme]` | Path to the Service private key PEM file matching `service[].cert-file`. Must be paired with `service[].cert-file`. No default path. |
 | `service[].proxy-protocol` | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend. Omission preserves the byte stream. |
 
-`max-visitor-streams` bounds reserved and active capacity; it does not guarantee prompt replacement credit at saturation (see [#267](https://github.com/runewarp/runewarp/issues/267)). Endpoint reconnect behavior is runtime-owned with no config knob; see [`docs/protocol.md`](protocol.md#retry-behavior).
+`max-visitor-streams` bounds reserved and active capacity. At saturation, a completed Visitor's replacement credit is re-advertised within a bounded window; see [Saturation recovery](protocol.md#saturation-recovery). Endpoint reconnect behavior is runtime-owned with no config knob; see [`docs/protocol.md`](protocol.md#retry-behavior).
 
 ## Certificates and trust
 

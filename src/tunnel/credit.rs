@@ -25,7 +25,8 @@ struct State {
 /// Minimum spacing of replacement-credit re-advertises on one connection.
 pub(super) const READVERTISE_PERIOD: Duration = Duration::from_millis(100);
 /// Re-advertising continues this long after the last permit release, matching the QUIC idle
-/// timeout. A transport free later than this can still strand one credit until the next release.
+/// timeout. A transport free after the last repeat can still strand one credit until the next
+/// release.
 pub(super) const READVERTISE_WINDOW: Duration = crate::quic::IDLE_TIMEOUT;
 
 pub(super) struct VisitorCredits {
@@ -135,7 +136,7 @@ impl VisitorCredits {
     }
 
     fn readvertise_locked(&self, state: &mut State, now: Instant) -> bool {
-        if !Self::window_open(state, now)
+        if !self.window_open(state, now)
             || state
                 .last_readvertise
                 .is_some_and(|last| now.saturating_duration_since(last) < READVERTISE_PERIOD)
@@ -153,8 +154,10 @@ impl VisitorCredits {
         true
     }
 
-    fn window_open(state: &State, now: Instant) -> bool {
+    fn window_open(&self, state: &State, now: Instant) -> bool {
+        // A locally closed connection repeats nothing, even before session cleanup closes us.
         state.maintaining
+            && self.connection.close_reason().is_none()
             && state
                 .last_release
                 .is_some_and(|release| now.saturating_duration_since(release) < READVERTISE_WINDOW)
@@ -164,7 +167,7 @@ impl VisitorCredits {
     /// replenishment has stopped, or no permit was ever released.
     pub(super) fn next_readvertise(&self, now: Instant) -> Option<Instant> {
         let mut state = self.state();
-        if !Self::window_open(&state, now) {
+        if !self.window_open(&state, now) {
             state.last_release = None;
             return None;
         }

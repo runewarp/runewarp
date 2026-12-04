@@ -1365,11 +1365,12 @@ async fn drain_stops_readvertising() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_stops_readvertising() {
     let (_fixture, _relay, mut endpoint, mut relays, mut endpoints) = readvertising_pair().await;
+    // Observe from close itself, not from session cleanup.
     endpoint.close();
+    assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
     timeout(STEP, endpoint.session_observer_stopped_for_test())
         .await
         .expect("session task ends on close");
-    assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

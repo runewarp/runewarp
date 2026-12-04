@@ -166,9 +166,8 @@ impl VisitorCredits {
     /// When the session task should next re-advertise, or `None` once the window has closed,
     /// replenishment has stopped, or no permit was ever released.
     pub(super) fn next_readvertise(&self, now: Instant) -> Option<Instant> {
-        let mut state = self.state();
+        let state = self.state();
         if !self.window_open(&state, now) {
-            state.last_release = None;
             return None;
         }
         let next = state

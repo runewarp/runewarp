@@ -2082,7 +2082,7 @@ authorized-identities = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -2240,7 +2240,7 @@ authorized-identities = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -2383,7 +2383,7 @@ authorized-identities = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![
@@ -2569,7 +2569,7 @@ authorized-identities = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],
@@ -2699,7 +2699,7 @@ authorized-identities = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
-        max_visitor_streams: 16_384,
+        max_visitor_streams: runewarp::DEFAULT_VISITOR_CAPACITY,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
         relay_addresses: vec![relay_address("tunnel.example.test")],

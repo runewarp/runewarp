@@ -1845,6 +1845,13 @@ mod tests {
 
     #[tokio::test]
     async fn budget_close_logs_the_closed_relay_address() {
+        // A parallel test can disable this callsite's process-wide interest.
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "budget_close_logs_the_closed_relay_address",
+        ) {
+            return;
+        }
         let mut controller = AddressController::new();
         let spawn_live = |_address, control: AddressWorkerControl| async move {
             wait_for_shutdown(&control).await;

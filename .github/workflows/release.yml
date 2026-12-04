@@ -21,6 +21,7 @@ on:
 permissions:
   contents: read
   checks: read
+  actions: read
 
 env:
   RUST_DEPENDENCY_CACHE_PATHS: |
@@ -211,7 +212,11 @@ jobs:
     environment: release
     permissions:
       contents: read
+      actions: read
       id-token: write
+    outputs:
+      digest: ${{ steps.release-image.outputs.digest }}
+      signature_verified: ${{ steps.release-image.outputs.signature_verified }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -224,72 +229,31 @@ jobs:
         if: ${{ !cancelled() }}
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
-      - name: Check whether Docker release already exists
-        id: docker-status
-        env:
-          PRIMARY_IMAGE_REF: ${{ needs.gate.outputs.primary_image_ref }}
-        run: ./scripts/check-docker-hub-tag --image-ref "$PRIMARY_IMAGE_REF"
-
-      - name: Check whether source image exists
-        id: source-image-status
-        if: steps.docker-status.outputs.exists != 'true'
-        env:
-          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
-        run: ./scripts/check-docker-hub-tag --image-ref "$SOURCE_IMAGE_REF"
-
-      - name: Assert source image lineage is available
-        if: steps.docker-status.outputs.exists != 'true' && steps.source-image-status.outputs.exists != 'true'
-        env:
-          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
-        run: |
-          printf 'error: source image lineage %s is missing\n' "$SOURCE_IMAGE_REF" >&2
-          exit 1
-
-      - name: Verify source image lineage matches the release commit
-        if: steps.docker-status.outputs.exists != 'true'
-        env:
-          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
-          SOURCE_IMAGE_COMMIT: ${{ needs.gate.outputs.release_commit }}
-        run: |
-          expected_commit_tag="$(printf '%s' "$SOURCE_IMAGE_COMMIT" | cut -c1-12)"
-          ./scripts/check-distribution docker-registry-image \
-            --image-ref "$SOURCE_IMAGE_REF" \
-            --platform linux/amd64 \
-            --expected-text "$expected_commit_tag" \
-            --probe-arg --version
-
       - name: Log in to Docker Hub
-        if: steps.docker-status.outputs.exists != 'true'
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
-      - name: Merge manifest
-        if: steps.docker-status.outputs.exists != 'true'
-        id: merge-manifest
-        env:
-          DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
-          IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
-          RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
-          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
-        run: ./scripts/merge-docker-manifest
-
       - name: Install cosign
-        if: steps.docker-status.outputs.exists != 'true'
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
-      - name: Sign released image
-        if: steps.docker-status.outputs.exists != 'true'
+      - name: Promote, verify and sign the release image
+        id: release-image
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
           IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
-          IMAGE_DIGEST: ${{ steps.merge-manifest.outputs.digest }}
-        run: |
-          cosign sign --yes "${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+          SOURCE_IMAGE_REF: ${{ needs.gate.outputs.source_image_ref }}
+          PRIMARY_IMAGE_REF: ${{ needs.gate.outputs.primary_image_ref }}
+          DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
+          RELEASE_COMMIT: ${{ needs.gate.outputs.release_commit }}
+          RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
+        run: ./scripts/release-docker-image
 
   github-release:
     name: Finalize GitHub release
-    if: github.event_name == 'push' || inputs.mode == 'publish'
+    if: (github.event_name == 'push' || inputs.mode == 'publish') && needs.docker-release.outputs.signature_verified == 'true'
     needs:
       - gate
       - crate-release

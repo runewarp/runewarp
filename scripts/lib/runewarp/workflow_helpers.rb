@@ -40,11 +40,17 @@ module Runewarp
       return false if run_id.nil?
 
       run = workflow_run(repository: repository, run_id: run_id, token: token)
+      run["check_suite_id"] == check_run.dig("check_suite", "id") &&
+        expected_workflow_run?(run, repository: repository, commit_sha: commit_sha, workflow_path: workflow_path, workflow_event: workflow_event)
+    end
+
+    # True when a workflow run is this repository's own run of the expected workflow file
+    # and event for the commit on main, not a fork's or another workflow's.
+    def expected_workflow_run?(run, repository:, commit_sha:, workflow_path:, workflow_event:)
       run["path"] == workflow_path &&
         run["event"] == workflow_event &&
         run["head_branch"] == "main" &&
         run["head_sha"] == commit_sha &&
-        run["check_suite_id"] == check_run.dig("check_suite", "id") &&
         run.dig("repository", "full_name") == repository &&
         run.dig("head_repository", "full_name") == repository
     end

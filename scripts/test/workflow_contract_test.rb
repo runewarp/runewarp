@@ -251,6 +251,12 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.merge.outputs.digest }}\n")
     assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}")
     assert_includes(images_workflow, "printf '::notice title=Image index digest::%s\\n' \"$IMAGE_DIGEST\"")
+
+    images_job = YAML.safe_load(images_workflow).fetch("jobs").fetch("images")
+    record_step = images_job.fetch("steps").find { |step| step["run"].to_s.include?("::notice title=Image index digest::") }
+    refute_nil(record_step)
+    assert_nil(record_step["if"], "the digest record must be written whenever the Images job runs")
+    assert_nil(images_job["continue-on-error"])
     assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
   end
 

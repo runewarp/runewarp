@@ -127,6 +127,9 @@ mod capacity_benchmark;
 
 #[cfg(test)]
 mod runtime_capacity_tests;
+
+#[cfg(test)]
+mod burst_diagnostic;
 #[cfg(test)]
 mod trace_runtime_tests;
 

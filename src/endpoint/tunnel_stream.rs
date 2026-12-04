@@ -100,6 +100,11 @@ impl TunnelConnectionStreamHandler {
             Ok::<_, io::Error>((decoded.addresses, decoded.client_hello))
         })
         .await;
+        #[cfg(test)]
+        if !matches!(intake, Ok(Ok(_))) {
+            crate::burst_diagnostic::ENDPOINT_UNDECODED_FAILURES
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let (addresses, parsed_client_hello) = match intake {
             Ok(Ok(intake)) => intake,
             Err(_) => {
@@ -121,6 +126,12 @@ impl TunnelConnectionStreamHandler {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        crate::burst_diagnostic::record(
+            addresses.source.port(),
+            crate::burst_diagnostic::Step::EndpointHandoff,
+            crate::burst_diagnostic::Outcome::Ok,
+        );
         let public_hostname = parsed_client_hello.public_hostname().clone();
         let Some(service) = self.service_selector.select(&public_hostname) else {
             runtime_log::endpoint_route(
@@ -149,7 +160,14 @@ impl TunnelConnectionStreamHandler {
 
         let (_, buffered_bytes) = parsed_client_hello.into_parts();
 
-        let backend_stream = match self.connect_backend(service.backend_address.as_str()).await {
+        let connected = self.connect_backend(service.backend_address.as_str()).await;
+        #[cfg(test)]
+        crate::burst_diagnostic::record_result(
+            addresses.source.port(),
+            crate::burst_diagnostic::Step::EndpointBackendConnect,
+            &connected,
+        );
+        let backend_stream = match connected {
             Ok(stream) => stream,
             Err(error) => {
                 runtime_log::endpoint_route(
@@ -395,7 +413,18 @@ impl AfterEndpointVisitorSpan<'_> {
                 .await;
                 Ok(())
             }
-            Self::Passthrough(passthrough) => passthrough.proxy(handler, connection_closed).await,
+            Self::Passthrough(passthrough) => {
+                #[cfg(test)]
+                let diagnostic_port = passthrough.addresses.source.port();
+                let result = passthrough.proxy(handler, connection_closed).await;
+                #[cfg(test)]
+                crate::burst_diagnostic::record_result(
+                    diagnostic_port,
+                    crate::burst_diagnostic::Step::EndpointProxy,
+                    &result,
+                );
+                result
+            }
             Self::Terminated(terminated) => terminated.proxy(handler).await,
             Self::AcmeChallenge {
                 stream,

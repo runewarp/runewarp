@@ -441,7 +441,11 @@ impl Relay {
         // collections on an error releases every earlier socket reservation.
         let mut visitor_listeners = Vec::new();
         for address in config.visitor_bind_addrs {
-            let listener = TcpListener::bind(address).await.map_err(|source| {
+            #[cfg(not(test))]
+            let bound = TcpListener::bind(address).await;
+            #[cfg(test)]
+            let bound = crate::burst_diagnostic::bind_visitor_listener(address).await;
+            let listener = bound.map_err(|source| {
                 io::Error::new(
                     source.kind(),
                     format!("failed to bind visitor-listeners {address}: {source}"),
@@ -939,6 +943,12 @@ fn process_public_accept(
 ) -> io::Result<Option<tokio::time::Instant>> {
     match accept_result {
         Ok((visitor_stream, _peer_address)) => {
+            #[cfg(test)]
+            crate::burst_diagnostic::record(
+                _peer_address.port(),
+                crate::burst_diagnostic::Step::RelayAccept,
+                crate::burst_diagnostic::Outcome::Ok,
+            );
             if accept_backoff.on_success() {
                 runtime_log::relay_visitor_listener_accept_recovered();
             }

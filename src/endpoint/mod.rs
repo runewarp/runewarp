@@ -501,6 +501,14 @@ mod tests {
         budget: Arc<super::EndpointStreamBudget>,
         candidate: bool,
     ) -> (crate::tunnel::RelayTunnel, Endpoint) {
+        pair_with_backend(budget, candidate, "127.0.0.1:9").await
+    }
+
+    async fn pair_with_backend(
+        budget: Arc<super::EndpointStreamBudget>,
+        candidate: bool,
+        backend_address: &str,
+    ) -> (crate::tunnel::RelayTunnel, Endpoint) {
         let generation = crate::tunnel::RelayRuntimeGeneration::generate();
         let identity = generate_test_endpoint_identity().unwrap();
         let (certificate, private_key) = make_self_signed_cert("tunnel.example.test").unwrap();
@@ -520,7 +528,7 @@ mod tests {
             server_name: "tunnel.example.test".to_owned(),
             services: vec![crate::ServiceConfig {
                 public_hostnames: None,
-                backend_address: "127.0.0.1:9".to_owned(),
+                backend_address: backend_address.to_owned(),
                 tls_mode: crate::EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -577,6 +585,73 @@ mod tests {
             .open_tunnel_stream(Duration::from_secs(2))
             .await
             .expect("a running candidate offers credit");
+    }
+
+    #[tokio::test]
+    async fn tunnel_connection_loss_releases_a_finished_passthrough_stream_while_the_backend_stays_open()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend_listener = tokio::net::TcpListener::bind(localhost(0)).await.unwrap();
+        let backend_address = backend_listener.local_addr().unwrap().to_string();
+        let budget = budget(4);
+        let (relay, endpoint) = pair_with_backend(budget.clone(), false, &backend_address).await;
+        let _task = tokio::spawn(endpoint.run());
+
+        let stream = relay
+            .open_tunnel_stream(Duration::from_secs(2))
+            .await
+            .expect("the Endpoint offers credit");
+        let (_relay_recv, mut relay_send) = stream.into_split();
+        let client_hello = client_hello("app.example.test");
+        let addresses = crate::VisitorTcpAddresses {
+            source: "192.0.2.10:12345".parse().unwrap(),
+            destination: "198.51.100.20:443".parse().unwrap(),
+        };
+        relay_send
+            .write_all(&crate::tunnel_framing::encode_tunnel_stream(
+                addresses,
+                &client_hello,
+            ))
+            .await
+            .unwrap();
+        // The Relay finishes its direction; the backend stays open and idle.
+        relay_send.shutdown().await.unwrap();
+        let (mut backend, _) = timeout(Duration::from_secs(2), backend_listener.accept())
+            .await
+            .expect("the backend is dialed")
+            .unwrap();
+        let mut forwarded = Vec::new();
+        timeout(Duration::from_secs(2), backend.read_to_end(&mut forwarded))
+            .await
+            .expect("the Relay FIN reaches the backend")
+            .unwrap();
+        assert_eq!(forwarded, client_hello);
+        assert!(budget.semaphore().available_permits() < 4);
+
+        relay.close(b"lost");
+        timeout(Duration::from_secs(2), async {
+            while budget.semaphore().available_permits() != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the lost connection returns every Visitor credit permit");
+        drop(backend);
+    }
+
+    fn client_hello(server_name: &str) -> Vec<u8> {
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let mut connection = rustls::ClientConnection::new(
+            Arc::new(config),
+            rustls::pki_types::ServerName::try_from(server_name.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        connection.write_tls(&mut bytes).unwrap();
+        bytes
     }
 
     fn generate_test_endpoint_identity() -> io::Result<GeneratedEndpointIdentity> {

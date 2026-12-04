@@ -1875,19 +1875,21 @@ mod tests {
             .lines()
             .filter(|line| line.contains("endpoint tunnel connection closed"))
             .collect();
+        let removed: Vec<_> = first
+            .iter()
+            .filter(|address| !controller.contains(address))
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert!(controller.contains(&second[0]));
         assert_eq!(closed.len(), 1, "{logs}");
         assert!(
-            closed[0].contains("reason=worker-budget") && closed[0].contains(".example.test:443"),
+            closed[0].ends_with(&format!(
+                "relay-address={}:{} reason=worker-budget",
+                removed[0].hostname().as_str(),
+                removed[0].port()
+            )),
             "{logs}"
         );
-        assert!(
-            first
-                .iter()
-                .filter(|address| !controller.contains(address))
-                .count()
-                == 1
-        );
-        assert!(controller.contains(&second[0]));
 
         controller.request_shutdown();
         controller.run_until_idle().await.expect("drain");

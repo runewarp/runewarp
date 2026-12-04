@@ -1,7 +1,10 @@
+use std::future::Future;
 use std::io;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll};
 
 use prometheus_client::metrics::counter::Counter;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy};
 use tokio::net::TcpStream;
 
 use crate::metrics::CountedIo;
@@ -13,42 +16,255 @@ pub(crate) struct TcpByteCounters {
     pub(crate) written: Option<Counter>,
 }
 
+/// Forward one TCP connection over one Tunnel stream until both directions end.
+///
+/// - A direction whose source reaches EOF ends its destination with FIN; the other direction
+///   keeps running.
+/// - A direction whose destination stops accepting bytes (STOP_SENDING, broken pipe) ends like
+///   a half-close: the other direction keeps running, so a response already in flight still
+///   reaches its peer.
+/// - A direction whose source fails (a Tunnel stream reset, a TCP error or connection loss)
+///   breaks the stream: the other direction is dropped at once, which resets an unfinished
+///   Tunnel send half and closes the TCP socket, releasing the stream's resources.
+///
+/// Returns an error when either direction failed.
 pub(crate) async fn proxy_tcp_over_tunnel<R, W>(
     tcp_stream: TcpStream,
     initial_bytes: Vec<u8>,
     mut tunnel_send: W,
-    mut tunnel_recv: R,
+    tunnel_recv: R,
     tcp_bytes: TcpByteCounters,
 ) -> io::Result<()>
+where
+    R: AsyncRead + Send + Unpin,
+    W: AsyncWrite + Send + Unpin,
+{
+    let (tcp_reader, tcp_writer) = tcp_stream.into_split();
+    let mut tcp_reader = ReadFailure::new(CountedIo::new(tcp_reader, tcp_bytes.read, None));
+    let mut tcp_writer = CountedIo::new(tcp_writer, None, tcp_bytes.written);
+    let mut tunnel_recv = ReadFailure::new(tunnel_recv);
+    let to_tunnel = async {
+        let initial = async {
+            tunnel_send.write_all(&initial_bytes).await?;
+            tunnel_send.flush().await
+        };
+        if let Err(error) = initial.await {
+            return DirectionEnd::WriteFailed(error);
+        }
+        forward(&mut tcp_reader, &mut tunnel_send).await
+    };
+    let to_tcp = forward(&mut tunnel_recv, &mut tcp_writer);
+    let (mut to_tunnel, mut to_tcp) = (pin!(to_tunnel), pin!(to_tcp));
+    let (first, rest): (_, Pin<&mut (dyn Future<Output = DirectionEnd> + Send)>) = tokio::select! {
+        end = &mut to_tunnel => (end, to_tcp),
+        end = &mut to_tcp => (end, to_tunnel),
+    };
+    match first {
+        // Returning drops the other direction.
+        DirectionEnd::ReadFailed(error) => Err(error),
+        DirectionEnd::WriteFailed(error) => {
+            let _ = rest.await;
+            Err(error)
+        }
+        DirectionEnd::Finished => rest.await.into_result(),
+    }
+}
+
+/// How one forwarding direction ended.
+enum DirectionEnd {
+    /// The source reached EOF and the destination ended with FIN.
+    Finished,
+    /// The destination stopped accepting bytes.
+    WriteFailed(io::Error),
+    /// The source failed.
+    ReadFailed(io::Error),
+}
+
+impl DirectionEnd {
+    fn into_result(self) -> io::Result<()> {
+        match self {
+            Self::Finished => Ok(()),
+            Self::WriteFailed(error) | Self::ReadFailed(error) => Err(error),
+        }
+    }
+}
+
+/// Copy `reader` to `writer` until EOF, then end `writer` with FIN.
+async fn forward<R, W>(reader: &mut ReadFailure<R>, writer: &mut W) -> DirectionEnd
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (tcp_reader, tcp_writer) = tcp_stream.into_split();
-    let mut tcp_reader = CountedIo::new(tcp_reader, tcp_bytes.read, None);
-    let mut tcp_writer = CountedIo::new(tcp_writer, None, tcp_bytes.written);
-    let (to_tunnel, to_tcp) = tokio::join!(
-        async move {
-            tunnel_send.write_all(&initial_bytes).await?;
-            tunnel_send.flush().await?;
-            copy(&mut tcp_reader, &mut tunnel_send).await?;
-            tunnel_send.shutdown().await
+    match copy(reader, writer).await {
+        Ok(_) => match writer.shutdown().await {
+            Ok(()) => DirectionEnd::Finished,
+            Err(error) => DirectionEnd::WriteFailed(error),
         },
-        async move {
-            copy(&mut tunnel_recv, &mut tcp_writer).await?;
-            tcp_writer.shutdown().await
+        Err(error) if reader.failed => DirectionEnd::ReadFailed(error),
+        Err(error) => DirectionEnd::WriteFailed(error),
+    }
+}
+
+/// Reader that remembers whether it failed, telling a failed source apart from a failed
+/// destination after `copy` returns one error for both.
+struct ReadFailure<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R> ReadFailure<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            failed: false,
         }
-    );
-    to_tunnel.and(to_tcp)
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ReadFailure<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_read(context, buffer);
+        if let Poll::Ready(Err(_)) = poll {
+            self.failed = true;
+        }
+        poll
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::proxy_tcp_over_tunnel;
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
+
+    /// A Tunnel receive half that stays idle until `reset` fires, then fails like a QUIC
+    /// stream reset or a lost connection.
+    struct ResettableTunnelRecv(oneshot::Receiver<()>);
+
+    impl AsyncRead for ResettableTunnelRecv {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match Pin::new(&mut self.0).poll(context) {
+                Poll::Ready(_) => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    async fn proxied_socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let peer = TcpStream::connect(listener.local_addr().expect("address"))
+            .await
+            .expect("peer connects");
+        let (tcp, _) = listener.accept().await.expect("proxy socket");
+        (peer, tcp)
+    }
+
+    #[tokio::test]
+    async fn tunnel_read_failure_cancels_the_idle_tcp_direction() {
+        let (mut visitor, tcp) = proxied_socket_pair().await;
+        let (reset, reset_signal) = oneshot::channel();
+        let (tunnel_send, mut tunnel_peer) = duplex(64);
+        let proxy = tokio::spawn(proxy_tcp_over_tunnel(
+            tcp,
+            Vec::new(),
+            tunnel_send,
+            ResettableTunnelRecv(reset_signal),
+            Default::default(),
+        ));
+        reset.send(()).expect("proxy holds the Tunnel receive half");
+        // The Visitor keeps its socket open and idle.
+        let result = timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("a failed Tunnel read ends the proxy promptly")
+            .expect("proxy task");
+        assert!(result.is_err());
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(2), tunnel_peer.read_to_end(&mut rest))
+            .await
+            .expect("the cancelled direction releases its Tunnel send half")
+            .expect("Tunnel peer reads");
+        let _ = timeout(Duration::from_secs(2), visitor.read(&mut [0_u8; 1]))
+            .await
+            .expect("the Visitor socket closes");
+    }
+
+    #[tokio::test]
+    async fn tcp_read_failure_cancels_the_idle_tunnel_direction() {
+        let (visitor, tcp) = proxied_socket_pair().await;
+        let (_reset, reset_signal) = oneshot::channel::<()>();
+        let (tunnel_send, mut tunnel_peer) = duplex(64);
+        let proxy = tokio::spawn(proxy_tcp_over_tunnel(
+            tcp,
+            Vec::new(),
+            tunnel_send,
+            ResettableTunnelRecv(reset_signal),
+            Default::default(),
+        ));
+        // Closing with zero linger resets the TCP connection.
+        visitor.set_zero_linger().expect("linger");
+        drop(visitor);
+        // The Tunnel peer keeps its receive direction open and idle.
+        let result = timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("a failed TCP read ends the proxy promptly")
+            .expect("proxy task");
+        assert!(result.is_err());
+        let mut rest = Vec::new();
+        let _ = timeout(Duration::from_secs(2), tunnel_peer.read_to_end(&mut rest))
+            .await
+            .expect("the Tunnel send half is released");
+    }
+
+    #[tokio::test]
+    async fn finished_direction_keeps_the_other_open() {
+        let (mut visitor, tcp) = proxied_socket_pair().await;
+        let (tunnel_send, mut tunnel_peer) = duplex(64);
+        let (mut response_writer, tunnel_recv) = duplex(64);
+        let proxy = tokio::spawn(proxy_tcp_over_tunnel(
+            tcp,
+            b"request".to_vec(),
+            tunnel_send,
+            tunnel_recv,
+            Default::default(),
+        ));
+        visitor.shutdown().await.expect("Visitor half-closes");
+        let mut request = Vec::new();
+        timeout(
+            Duration::from_secs(2),
+            tunnel_peer.read_to_end(&mut request),
+        )
+        .await
+        .expect("request reaches FIN")
+        .expect("Tunnel peer reads");
+        assert_eq!(request, b"request");
+        response_writer
+            .write_all(b"response")
+            .await
+            .expect("response sent");
+        drop(response_writer);
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(2), visitor.read_to_end(&mut response))
+            .await
+            .expect("response reaches FIN")
+            .expect("Visitor reads");
+        assert_eq!(response, b"response");
+        assert!(proxy.await.expect("proxy task").is_ok());
+    }
 
     #[tokio::test]
     async fn failed_tunnel_write_preserves_the_response_in_flight() {

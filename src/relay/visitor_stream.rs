@@ -841,7 +841,8 @@ mod tests {
     use crate::tunnel::{
         RelayTunnel,
         test_support::{
-            EndpointPeer, RelayStreams, establish_peers, read_to_end, test_relay_h3_config,
+            EndpointPeer, EndpointRead, EndpointWrite, RelayStreams, establish_peers, read_to_end,
+            test_relay_h3_config,
         },
     };
     use quinn::Endpoint;
@@ -3023,6 +3024,104 @@ mod tests {
             Some(0.0)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn tunnel_reset_toward_the_visitor_releases_the_stream_while_the_visitor_stays_open()
+    -> io::Result<()> {
+        let placed = PlacedVisitorFixture::place().await?;
+        // Dropping the Endpoint send half without FIN resets the direction toward the Visitor.
+        drop(placed.tunnel_send);
+        assert_placed_visitor_released(&placed.router, &placed.policy).await
+    }
+
+    #[tokio::test]
+    async fn visitor_tcp_reset_releases_the_stream_while_the_tunnel_stays_open() -> io::Result<()> {
+        let placed = PlacedVisitorFixture::place().await?;
+        placed.visitor.set_zero_linger()?;
+        drop(placed.visitor);
+        assert_placed_visitor_released(&placed.router, &placed.policy).await
+    }
+
+    #[tokio::test]
+    async fn tunnel_connection_loss_releases_the_stream_while_the_visitor_stays_open()
+    -> io::Result<()> {
+        let placed = PlacedVisitorFixture::place().await?;
+        placed.endpoint.close().await;
+        assert_placed_visitor_released(&placed.router, &placed.policy).await
+    }
+
+    /// One Visitor placed on a Tunnel stream under a one-stream routed-stream limit. Each
+    /// peer stays open and idle until a test acts on it.
+    struct PlacedVisitorFixture {
+        router: TunnelRouter,
+        policy: RelayAdmissionPolicy,
+        visitor: TcpStream,
+        tunnel_send: EndpointWrite,
+        _tunnel_recv: EndpointRead,
+        endpoint: EndpointPeer,
+    }
+
+    impl PlacedVisitorFixture {
+        async fn place() -> io::Result<Self> {
+            let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+                max_active_routed_streams: 1,
+                ..RelayAdmissionLimits::for_test()
+            });
+            let (intake, endpoint) =
+                configured_intake_with_active_tunnel_connection_and_policy(policy.clone()).await?;
+            let router = intake.tunnel_router.clone();
+            let listener = TcpListener::bind(localhost(0)).await?;
+            let visitor_addr = listener.local_addr()?;
+            let intake_task = spawn_intake_task(listener, intake);
+            let mut visitor = TcpStream::connect(visitor_addr).await?;
+            let client_hello = build_client_hello("app.example.test")?;
+            visitor.write_all(&client_hello).await?;
+            let (tunnel_send, mut tunnel_recv) =
+                timeout(Duration::from_secs(1), endpoint.accept_stream())
+                    .await
+                    .map_err(|_| timeout_error("intake should open a tunnel stream"))??;
+            crate::proxy_protocol::read_proxy_v2(&mut tunnel_recv)
+                .await
+                .map_err(io::Error::other)?;
+            let mut forwarded = vec![0_u8; client_hello.len()];
+            timeout(
+                Duration::from_secs(1),
+                tunnel_recv.read_exact(&mut forwarded),
+            )
+            .await
+            .map_err(|_| timeout_error("the Tunnel stream should receive the ClientHello"))??;
+            intake_task
+                .await
+                .map_err(|error| join_error("intake task failed", error))??;
+            assert_eq!(router.tracked_visitor_stream_count(), 1);
+            assert!(policy.try_admit_active_routed_stream().is_err());
+            Ok(Self {
+                router,
+                policy,
+                visitor,
+                tunnel_send,
+                _tunnel_recv: tunnel_recv,
+                endpoint,
+            })
+        }
+    }
+
+    /// The placed Visitor's lease and routed-stream permit come back promptly. Callers keep
+    /// every peer they did not act on open until this returns.
+    async fn assert_placed_visitor_released(
+        router: &TunnelRouter,
+        policy: &RelayAdmissionPolicy,
+    ) -> io::Result<()> {
+        timeout(Duration::from_secs(2), async {
+            while router.tracked_visitor_stream_count() != 0
+                || policy.try_admit_active_routed_stream().is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| timeout_error("the placed Visitor should release its stream"))
     }
 
     #[tokio::test]

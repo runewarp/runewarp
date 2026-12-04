@@ -497,6 +497,12 @@ impl VisitorIntake {
         self.admission_policy
             .report_recovery(&[AdmissionLimit::ActiveRoutedStreams]);
 
+        let tunnel_connection_closed = {
+            let connection = tunnel_connection.connection();
+            Box::pin(async move {
+                connection.closed().await;
+            })
+        };
         let router = self.tunnel_router.clone();
         // Registration is synchronous and precedes proxy progress, so a concurrent
         // Authorization replacement cannot miss already-admitted Visitor work.
@@ -524,6 +530,7 @@ impl VisitorIntake {
             router,
             work,
             stream,
+            tunnel_connection_closed,
             addresses,
             buffered_bytes,
             visitor_stream,
@@ -620,6 +627,8 @@ struct PlacedVisitor {
     router: TunnelRouter,
     work: ActiveVisitorWork,
     stream: RelayTunnelStream,
+    /// Resolves when the Tunnel connection carrying `stream` ends.
+    tunnel_connection_closed: futures_util::future::BoxFuture<'static, ()>,
     addresses: VisitorTcpAddresses,
     buffered_bytes: Vec<u8>,
     visitor_stream: TcpStream,
@@ -632,6 +641,7 @@ impl PlacedVisitor {
             router,
             work,
             stream,
+            tunnel_connection_closed,
             addresses,
             buffered_bytes,
             visitor_stream,
@@ -653,7 +663,15 @@ impl PlacedVisitor {
                     read: None,
                     written: Some(metrics.visitor_bytes(VisitorDirection::ToVisitor)),
                 };
-                proxy_tcp_over_tunnel(visitor_stream, initial_bytes, send, recv, tcp_bytes).await
+                proxy_tcp_over_tunnel(
+                    visitor_stream,
+                    initial_bytes,
+                    send,
+                    recv,
+                    tcp_bytes,
+                    tunnel_connection_closed,
+                )
+                .await
             })
             .await;
         visitor.closed(match outcome {
@@ -3047,6 +3065,20 @@ mod tests {
     async fn tunnel_connection_loss_releases_the_stream_while_the_visitor_stays_open()
     -> io::Result<()> {
         let placed = PlacedVisitorFixture::place().await?;
+        placed.endpoint.close().await;
+        assert_placed_visitor_released(&placed.router, &placed.policy).await
+    }
+
+    #[tokio::test]
+    async fn tunnel_connection_loss_after_tunnel_fin_releases_the_stream_while_the_visitor_stays_open()
+    -> io::Result<()> {
+        let mut placed = PlacedVisitorFixture::place().await?;
+        placed.tunnel_send.shutdown().await?;
+        let eof = timeout(Duration::from_secs(1), placed.visitor.read(&mut [0_u8; 1]))
+            .await
+            .map_err(|_| timeout_error("the Tunnel FIN should reach the Visitor"))??;
+        assert_eq!(eof, 0);
+        // Only the idle Visitor-to-Tunnel direction is left when the connection goes.
         placed.endpoint.close().await;
         assert_placed_visitor_released(&placed.router, &placed.policy).await
     }

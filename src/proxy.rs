@@ -27,17 +27,22 @@ pub(crate) struct TcpByteCounters {
 ///   breaks the stream: the other direction is dropped at once, which resets an unfinished
 ///   Tunnel send half and closes the TCP socket, releasing the stream's resources.
 ///
+/// - `tunnel_closed` resolving (the Tunnel connection ended) breaks the stream the same way,
+///   even when the only direction left is waiting on an idle TCP peer.
+///
 /// Returns an error when either direction failed.
-pub(crate) async fn proxy_tcp_over_tunnel<R, W>(
+pub(crate) async fn proxy_tcp_over_tunnel<R, W, C>(
     tcp_stream: TcpStream,
     initial_bytes: Vec<u8>,
     mut tunnel_send: W,
     tunnel_recv: R,
     tcp_bytes: TcpByteCounters,
+    tunnel_closed: C,
 ) -> io::Result<()>
 where
     R: AsyncRead + Send + Unpin,
     W: AsyncWrite + Send + Unpin,
+    C: Future<Output = ()> + Send,
 {
     let (tcp_reader, tcp_writer) = tcp_stream.into_split();
     let tcp_reader = ReadFailure::new(CountedIo::new(tcp_reader, tcp_bytes.read, None));
@@ -54,19 +59,29 @@ where
         forward(tcp_reader, tunnel_send).await
     };
     let to_tcp = forward(ReadFailure::new(tunnel_recv), tcp_writer);
-    let (mut to_tunnel, mut to_tcp) = (pin!(to_tunnel), pin!(to_tcp));
-    let (first, rest): (_, Pin<&mut (dyn Future<Output = DirectionEnd> + Send)>) = tokio::select! {
-        end = &mut to_tunnel => (end, to_tcp),
-        end = &mut to_tcp => (end, to_tunnel),
-    };
-    match first {
-        // Returning drops the other direction.
-        DirectionEnd::ReadFailed(error) => Err(error),
-        DirectionEnd::WriteFailed(error) => {
-            let _ = rest.await;
-            Err(error)
+    let proxied = async {
+        let (mut to_tunnel, mut to_tcp) = (pin!(to_tunnel), pin!(to_tcp));
+        let (first, rest): (_, Pin<&mut (dyn Future<Output = DirectionEnd> + Send)>) = tokio::select! {
+            end = &mut to_tunnel => (end, to_tcp),
+            end = &mut to_tcp => (end, to_tunnel),
+        };
+        match first {
+            // Returning drops the other direction.
+            DirectionEnd::ReadFailed(error) => Err(error),
+            DirectionEnd::WriteFailed(error) => {
+                let _ = rest.await;
+                Err(error)
+            }
+            DirectionEnd::Finished => rest.await.into_result(),
         }
-        DirectionEnd::Finished => rest.await.into_result(),
+    };
+    tokio::select! {
+        biased;
+        result = proxied => result,
+        () = tunnel_closed => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "Tunnel connection closed",
+        )),
     }
 }
 
@@ -185,6 +200,7 @@ mod tests {
             tunnel_send,
             ResettableTunnelRecv(reset_signal),
             Default::default(),
+            std::future::pending(),
         ));
         reset.send(()).expect("proxy holds the Tunnel receive half");
         // The Visitor keeps its socket open and idle.
@@ -214,6 +230,7 @@ mod tests {
             tunnel_send,
             ResettableTunnelRecv(reset_signal),
             Default::default(),
+            std::future::pending(),
         ));
         // Closing with zero linger resets the TCP connection.
         visitor.set_zero_linger().expect("linger");
@@ -270,6 +287,7 @@ mod tests {
             StoppedTunnelSend(Some(dropped)),
             tunnel_recv,
             Default::default(),
+            std::future::pending(),
         ));
         timeout(Duration::from_secs(2), send_dropped)
             .await
@@ -300,6 +318,7 @@ mod tests {
             tunnel_send,
             tunnel_recv,
             Default::default(),
+            std::future::pending(),
         ));
         visitor.shutdown().await.expect("Visitor half-closes");
         let mut request = Vec::new();
@@ -344,6 +363,7 @@ mod tests {
                 tunnel_send,
                 tunnel_recv,
                 Default::default(),
+                std::future::pending(),
             ));
             let sends_response = async move {
                 response_writer.write_all(&response).await?;

@@ -351,8 +351,14 @@ impl Endpoint {
         let tunnel_stream_handler = self.tunnel_stream_handler.clone();
         // Start at accept, so the span includes the wait for the handler task to run.
         let trace = tunnel_stream::endpoint_visitor_span();
+        let connection_closed = self.connection.closed();
         tokio::spawn(async move {
-            let _ = tunnel_stream_handler.handle_traced(stream, trace).await;
+            let connection_closed = async move {
+                connection_closed.await;
+            };
+            let _ = tunnel_stream_handler
+                .handle_traced(stream, trace, connection_closed)
+                .await;
         });
     }
 }

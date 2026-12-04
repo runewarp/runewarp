@@ -44,6 +44,14 @@ impl EndpointPeer {
         Ok((send, recv))
     }
 
+    /// Resolves when the Endpoint's Tunnel connection ends.
+    pub(crate) async fn closed(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let closed = self.endpoint.lock().await.closed();
+        async move {
+            closed.await;
+        }
+    }
+
     /// Close the Endpoint's Tunnel connection, as when the Relay loses it.
     pub(crate) async fn close(&self) {
         self.endpoint.lock().await.close();

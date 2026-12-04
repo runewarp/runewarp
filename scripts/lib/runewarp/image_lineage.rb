@@ -32,6 +32,11 @@ module Runewarp
         Shell.capture!("docker", "buildx", "imagetools", "inspect", image_ref, "--format", "{{json .Provenance}}")
       end
 
+      # The index `create` would push, without pushing it.
+      def planned_index(tags:, source:)
+        Shell.capture!("docker", "buildx", "imagetools", "create", "--dry-run", *tags.flat_map { |tag| ["-t", tag] }, source)
+      end
+
       def create_index(tags:, source:)
         Shell.run!("docker", "buildx", "imagetools", "create", *tags.flat_map { |tag| ["-t", tag] }, source)
       end
@@ -74,23 +79,38 @@ module Runewarp
 
     module_function
 
-    # Promotes the index digest that the trusted Images run recorded to the stable Docker
-    # tags and leaves it signed by the release workflow. Every run, first or recovery,
-    # verifies that digest, checks that the version tag holds exactly its image
-    # manifests, verifies provenance, signs only when the registry confirms there is no
-    # signature, and finishes by verifying the release workflow's signature.
-    def release!(image_repository:, source_image_digest:, images_run_id:, primary_image_ref:, docker_tags:, release_commit:, release_tag:, repository:, registry:, signer:, github_output:)
-      Core.section("Verifying source image lineage")
-      source_ref = digest_ref(image_repository, source_image_digest)
+    # Promotes an index digest that a trusted Images run recorded to the stable Docker
+    # tags and leaves it signed by the release workflow. images_lineages lists the
+    # successful Images runs for the release commit, newest first, each with the digest
+    # it recorded. A first release promotes the newest; a recovery run requires the
+    # existing version tag to be exactly one of them. Either way the lineage is verified
+    # before promotion or signing, the version tag must end up at that exact digest,
+    # signing happens only when the registry confirms there is no signature, and the run
+    # finishes by verifying the release workflow's signature.
+    def release!(image_repository:, images_lineages:, primary_image_ref:, docker_tags:, release_commit:, release_tag:, repository:, registry:, signer:, github_output:)
+      Core.die("no successful Images run recorded an image digest for #{release_commit}") if images_lineages.empty?
+
+      Core.section("Selecting the trusted image lineage")
+      existing_ref = nil
+      if registry.tag_exists?(primary_image_ref)
+        existing_ref = digest_ref(image_repository, index_digest(registry.raw_manifest(primary_image_ref)))
+        Core.note("#{primary_image_ref} already exists at #{existing_ref}")
+        lineage = recorded_lineage!(images_lineages, existing_ref, primary_image_ref, release_commit, release_tag)
+      else
+        lineage = images_lineages.first
+      end
+      source_ref = digest_ref(image_repository, lineage.fetch("digest"))
       require_digest_ref!(source_ref, "source image")
+      Core.note("Images run: #{lineage.fetch('run_id')}")
       Core.note("Source image: #{source_ref}")
-      Core.note("Images run: #{images_run_id}")
+
+      Core.section("Verifying source image lineage")
       Core.note("Release commit: #{release_commit}")
       source_index = registry.raw_manifest(source_ref)
-      Core.die("source image #{source_ref} returned a manifest with another digest") unless index_digest(source_index) == source_image_digest
+      Core.die("source image #{source_ref} returned a manifest with another digest") unless index_digest(source_index) == lineage.fetch("digest")
       source_platforms = platform_digests(source_index, "source image #{source_ref}")
       require_release_platforms!(source_platforms, "source image #{source_ref}")
-      verify_provenance!(registry.provenance(source_ref), label: "source image #{source_ref}", release_commit: release_commit, repository: repository, images_run_id: images_run_id)
+      verify_provenance!(registry.provenance(source_ref), label: "source image #{source_ref}", release_commit: release_commit, repository: repository, images_run_id: lineage.fetch("run_id"))
       registry.probe_version!(
         digest_ref(image_repository, source_platforms.fetch("linux/amd64")),
         platform: "linux/amd64",
@@ -99,26 +119,31 @@ module Runewarp
       Core.success("source image lineage matches the release commit")
 
       Core.section("Promoting release tags")
-      if registry.tag_exists?(primary_image_ref)
-        Core.skipped("#{primary_image_ref} already exists; validating it instead of promoting again")
+      if existing_ref
+        Core.skipped("#{primary_image_ref} already holds the verified index; not promoting again")
       else
-        registry.create_index(tags: docker_tags.lines(chomp: true).reject(&:empty?), source: source_ref)
+        tags = docker_tags.lines(chomp: true).reject(&:empty?)
+        planned = index_digest(registry.planned_index(tags: tags, source: source_ref))
+        Core.die("promotion would publish another index than #{source_ref} (#{planned}); no tags were changed") unless planned == lineage.fetch("digest")
+
+        registry.create_index(tags: tags, source: source_ref)
+        promoted_ref = digest_ref(image_repository, index_digest(registry.raw_manifest(primary_image_ref)))
+        recorded_lineage!([lineage], promoted_ref, primary_image_ref, release_commit, release_tag)
         Core.success("promoted #{source_ref}")
       end
 
-      release_index = registry.raw_manifest(primary_image_ref)
-      release_ref = digest_ref(image_repository, index_digest(release_index))
-      Core.note("Release digest: #{release_ref}")
-      unless platform_digests(release_index, "release image #{primary_image_ref}") == source_platforms
-        Core.die("#{primary_image_ref} does not contain the verified source image digests; treat #{release_tag} as spent")
-      end
-      verify_provenance!(registry.provenance(release_ref), label: "release image #{release_ref}", release_commit: release_commit, repository: repository, images_run_id: images_run_id)
-      Core.success("release image content matches the verified source lineage")
+      ensure_release_signature!(source_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer)
 
-      ensure_release_signature!(release_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer)
-
-      Core.write_github_output(github_output, "digest", release_ref.split("@", 2).last)
+      Core.write_github_output(github_output, "digest", lineage.fetch("digest"))
       Core.write_github_output(github_output, "signature_verified", "true")
+    end
+
+    def recorded_lineage!(images_lineages, release_ref, primary_image_ref, release_commit, release_tag)
+      digest = release_ref.split("@", 2).last
+      lineage = images_lineages.find { |candidate| candidate["digest"] == digest }
+      return lineage if lineage
+
+      Core.die("#{primary_image_ref} is #{release_ref}, which no successful Images run for #{release_commit} recorded; treat #{release_tag} as spent")
     end
 
     def ensure_release_signature!(release_ref, identity_pattern:, signer:)
@@ -196,6 +221,16 @@ module Runewarp
 
         digests[platform] = manifest["digest"]
       end
+    rescue JSON::ParserError
+      Core.die("#{label} is not valid JSON")
+    end
+
+    # Every manifest digest the index lists, attestation manifests included.
+    def manifest_digests(raw_index, label)
+      manifests = JSON.parse(raw_index)["manifests"]
+      Core.die("#{label} is not an image index") unless manifests.is_a?(Array)
+
+      manifests.map { |manifest| manifest["digest"] }
     rescue JSON::ParserError
       Core.die("#{label} is not valid JSON")
     end

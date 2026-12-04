@@ -84,7 +84,7 @@ Use manual publish when the tag already exists and you need the current release 
 4. Watch the workflow summary to confirm it is in publish mode and targeting the expected tag.
 5. Let the workflow skip an existing crates.io version, validate an existing Docker release tag, publish any missing artifact, sign the release image if it is unsigned, and refresh the GitHub Release title and notes.
 
-Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets the index digest that the commit's trusted `Images` run recorded, after re-verifying both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must hold exactly that verified content, and the GitHub Release is only touched after the release signature verifies. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
+Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets the index digest that the commit's trusted `Images` run recorded, after re-verifying both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must point exactly at an index that a successful `Images` run for the commit recorded, and the GitHub Release is only touched after the release signature verifies. If a run stops with `promotion would publish another index`, no Docker tag changed: fix the automation on `main` and rerun manual publish. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
 
 ## crates.io publishing pause
 
@@ -145,8 +145,8 @@ If Docker Hub or crates.io publication has already succeeded but the workflow st
 If the Docker tags were promoted but the run stopped before the signature verified, for example because it was cancelled or timed out during signing, the GitHub Release was not finalized.
 
 1. Rerun manual `publish` for the same tag.
-2. The run validates the existing `X.Y.Z` tag against the verified source lineage, signs it once Docker Hub confirms it has no signature, verifies the signature, and then finalizes the GitHub Release.
-3. If the run reports that `X.Y.Z` doesn't hold the verified source image digests, or that its signature doesn't verify for the release workflow identity, don't retry: treat the version as spent and cut a new patch release. A failed signature lookup is safe to retry.
+2. The run checks that the existing `X.Y.Z` tag points exactly at an index a successful `Images` run recorded, verifies that lineage, signs it once Docker Hub confirms it has no signature, verifies the signature, and then finalizes the GitHub Release.
+3. If the run reports that `X.Y.Z` points at an index no successful `Images` run recorded, or that its signature doesn't verify for the release workflow identity, don't retry: treat the version as spent and cut a new patch release. A failed signature lookup is safe to retry.
 
 The fail-forward rule still applies when a published artifact is wrong. The new manual publish path only changes the recovery story for incomplete releases whose already-published surfaces are still valid and can be left untouched.
 

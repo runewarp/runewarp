@@ -87,6 +87,18 @@ class WorkflowHelpersTest < Minitest::Test
     end
   end
 
+  def test_merge_docker_manifest_rejects_a_merged_index_with_other_attestations
+    merged = JSON.parse(ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ARM64_IMAGE))
+    merged["manifests"][1]["digest"] = ImageFixtures.digest("forged-attestation")
+
+    with_merge_registry(JSON.generate(merged)) do |_created, output_path|
+      error = assert_raises(Runewarp::Error) { merge_main_image!(output_path) }
+
+      assert_includes(error.message, "does not contain exactly the source image digests")
+      refute(File.exist?(output_path))
+    end
+  end
+
   COMMIT_SHA = "1234567890abcdef1234567890abcdef12345678"
 
   def authentic_check_run(name: "CI", run_id: 101, suite_id: 201, conclusion: "success")
@@ -258,8 +270,19 @@ class WorkflowHelpersTest < Minitest::Test
     with_images_api(runs: [images_run(id: 300), images_run(id: 250, conclusion: "failure")]) do |output_path|
       resolve_images_lineage!(output_path)
 
-      assert_file_has_line(output_path, "images_run_id=300")
-      assert_file_has_line(output_path, "image_digest=#{INDEX_DIGEST}")
+      assert_file_has_line(output_path, "images_lineages=#{JSON.generate([{ 'run_id' => '300', 'digest' => INDEX_DIGEST }])}")
+    end
+  end
+
+  def test_images_lineage_lists_older_successful_runs_for_recovery
+    older_digest = ImageFixtures.digest("older-index")
+    annotations = { 300 => [digest_annotation], 200 => [digest_annotation(older_digest)], 100 => [] }
+
+    with_images_api(runs: [images_run(id: 100), images_run(id: 300), images_run(id: 200)], annotations: annotations) do |output_path|
+      resolve_images_lineage!(output_path)
+
+      expected = [{ "run_id" => "300", "digest" => INDEX_DIGEST }, { "run_id" => "200", "digest" => older_digest }]
+      assert_file_has_line(output_path, "images_lineages=#{JSON.generate(expected)}")
     end
   end
 
@@ -267,7 +290,7 @@ class WorkflowHelpersTest < Minitest::Test
     with_images_api(runs: [images_run(id: 310, conclusion: "skipped"), images_run(id: 300)]) do |output_path|
       resolve_images_lineage!(output_path)
 
-      assert_file_has_line(output_path, "images_run_id=300")
+      assert_file_has_line(output_path, "images_lineages=#{JSON.generate([{ 'run_id' => '300', 'digest' => INDEX_DIGEST }])}")
     end
   end
 

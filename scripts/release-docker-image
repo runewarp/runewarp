@@ -1,13 +1,13 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+require "json"
 require_relative "lib/runewarp"
 
 Runewarp::Core.run_cli do
   Runewarp::ImageLineage.release!(
     image_repository: ENV.fetch("IMAGE_REPOSITORY"),
-    source_image_digest: ENV.fetch("SOURCE_IMAGE_DIGEST"),
-    images_run_id: ENV.fetch("IMAGES_RUN_ID"),
+    images_lineages: JSON.parse(ENV.fetch("IMAGES_LINEAGES")),
     primary_image_ref: ENV.fetch("PRIMARY_IMAGE_REF"),
     docker_tags: ENV.fetch("DOCKER_TAGS"),
     release_commit: ENV.fetch("RELEASE_COMMIT"),

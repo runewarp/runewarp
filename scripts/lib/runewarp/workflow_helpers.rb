@@ -78,27 +78,33 @@ module Runewarp
     IMAGE_DIGEST_ANNOTATION = "Image index digest"
     IMAGES_RUN_PAGES = 10
 
-    # Finds the Images run that built the commit and the index digest it recorded.
-    # A workflow_run-triggered run is attached to the default-branch tip, not to the
-    # commit it builds, so runs are matched by the built commit in their run name.
-    # Skipped runs (triggered by other CI completions) are ignored; the latest run that
-    # did start must have succeeded. The digest comes from the notice annotation that
-    # the run's aggregate Images job wrote, which only that job can write.
+    # Lists the Images runs that built the commit, newest first, with the index digest
+    # each recorded. A workflow_run-triggered run is attached to the default-branch tip,
+    # not to the commit it builds, so runs are matched by the built commit in their run
+    # name. Skipped runs (triggered by other CI completions) are ignored; the latest run
+    # that did start must have succeeded and recorded a digest. Older successful runs
+    # stay listed so a recovery run can match a version tag promoted from one of them.
+    # Each digest comes from the notice annotation that the run's aggregate Images job
+    # wrote, which only that job can write.
     def resolve_images_lineage!(repository:, commit_sha:, token:, github_output:)
       Core.section("Resolving trusted Images lineage")
       Core.note("Commit: #{commit_sha}")
 
-      runs = images_runs_for_commit(repository: repository, commit_sha: commit_sha, token: token).reject { |run| run["conclusion"] == "skipped" }
+      runs = images_runs_for_commit(repository: repository, commit_sha: commit_sha, token: token)
+        .reject { |run| run["conclusion"] == "skipped" }
+        .sort_by { |run| -run["id"].to_i }
       Core.die("commit #{commit_sha} has no completed Images run from #{IMAGES_WORKFLOW_PATH}") if runs.empty?
 
-      run = runs.max_by { |candidate| candidate["id"].to_i }
-      Core.die("latest Images run #{run['id']} for commit #{commit_sha} concluded #{run['conclusion'] || run['status']}") unless run["conclusion"] == "success"
+      latest = runs.first
+      Core.die("latest Images run #{latest['id']} for commit #{commit_sha} concluded #{latest['conclusion'] || latest['status']}") unless latest["conclusion"] == "success"
 
-      digest = recorded_image_digest(repository: repository, run_id: run["id"], token: token)
-      Core.note("Images run: #{run['id']}")
-      Core.note("Image digest: #{digest}")
-      Core.write_github_output(github_output, "images_run_id", run["id"].to_s)
-      Core.write_github_output(github_output, "image_digest", digest)
+      lineages = runs.select { |run| run["conclusion"] == "success" }.filter_map do |run|
+        digest = recorded_image_digest(repository: repository, run_id: run["id"], token: token, required: run.equal?(latest))
+        { "run_id" => run["id"].to_s, "digest" => digest } unless digest.nil?
+      end
+      lineages.each { |lineage| Core.note("Images run #{lineage['run_id']}: #{lineage['digest']}") }
+
+      Core.write_github_output(github_output, "images_lineages", JSON.generate(lineages))
       Core.success("Images lineage is trusted")
     end
 
@@ -120,17 +126,21 @@ module Runewarp
       end
     end
 
-    def recorded_image_digest(repository:, run_id:, token:)
+    def recorded_image_digest(repository:, run_id:, token:, required:)
       jobs_uri = URI("https://api.github.com/repos/#{repository}/actions/runs/#{run_id}/jobs?per_page=100")
       jobs = Array(fetch_json(jobs_uri, github_api_request(jobs_uri, token), "jobs for Images run #{run_id}")["jobs"])
       job = jobs.find { |candidate| candidate["name"] == IMAGES_JOB_NAME }
-      Core.die("Images run #{run_id} has no #{IMAGES_JOB_NAME} job") if job.nil?
+      if job.nil?
+        Core.die("Images run #{run_id} has no #{IMAGES_JOB_NAME} job") if required
+        return nil
+      end
 
       annotations_uri = URI("https://api.github.com/repos/#{repository}/check-runs/#{job['id']}/annotations?per_page=100")
       annotations = Array(fetch_json(annotations_uri, github_api_request(annotations_uri, token), "annotations for Images run #{run_id}"))
       digests = annotations.select { |annotation| annotation["annotation_level"] == "notice" && annotation["title"] == IMAGE_DIGEST_ANNOTATION }.map { |annotation| annotation["message"].to_s.strip }
       unless digests.length == 1 && digests.first.match?(/\Asha256:[0-9a-f]{64}\z/)
-        Core.die("Images run #{run_id} did not record exactly one image index digest")
+        Core.die("Images run #{run_id} did not record exactly one image index digest") if required
+        return nil
       end
 
       digests.first
@@ -150,7 +160,8 @@ module Runewarp
     end
 
     # Builds the index from per-architecture sources pinned by digest, then checks that
-    # the pushed index holds exactly the image manifests those sources contain. The
+    # the pushed index lists exactly the manifests those sources list: image manifests
+    # per platform and their attestation manifests. The
     # check reads index_image_ref, the commit tag, which only this commit's serialized
     # Images runs write; a mutable tag such as main could move under a concurrent run.
     def merge_docker_manifest!(docker_tags:, index_image_ref:, source_image_ref:, github_output:)
@@ -158,11 +169,15 @@ module Runewarp
       source_image_refs = source_image_ref.lines(chomp: true).reject(&:empty?)
       source_image_refs.each { |ref| ImageLineage.require_digest_ref!(ref, "source image") }
 
-      expected = source_image_refs.each_with_object({}) do |ref, digests|
-        source = ImageLineage.platform_digests(inspect_raw_manifest(ref), "source image #{ref}")
-        Core.die("source image #{ref} repeats platform #{(digests.keys & source.keys).join(', ')}") unless (digests.keys & source.keys).empty?
+      expected = {}
+      expected_manifests = []
+      source_image_refs.each do |ref|
+        raw_source = inspect_raw_manifest(ref)
+        source = ImageLineage.platform_digests(raw_source, "source image #{ref}")
+        Core.die("source image #{ref} repeats platform #{(expected.keys & source.keys).join(', ')}") unless (expected.keys & source.keys).empty?
 
-        digests.merge!(source)
+        expected.merge!(source)
+        expected_manifests.concat(ImageLineage.manifest_digests(raw_source, "source image #{ref}"))
       end
 
       Shell.run!(
@@ -176,7 +191,10 @@ module Runewarp
 
       manifest_json = inspect_raw_manifest(index_image_ref)
       merged = ImageLineage.platform_digests(manifest_json, "merged index #{index_image_ref}")
-      Core.die("merged index #{index_image_ref} does not contain exactly the source image digests") unless merged == expected
+      merged_manifests = ImageLineage.manifest_digests(manifest_json, "merged index #{index_image_ref}")
+      unless merged == expected && merged_manifests.sort == expected_manifests.sort
+        Core.die("merged index #{index_image_ref} does not contain exactly the source image digests")
+      end
 
       Core.write_github_output(github_output, "digest", ImageLineage.index_digest(manifest_json))
     end

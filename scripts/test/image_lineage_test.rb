@@ -50,9 +50,20 @@ class ImageLineageTest < Minitest::Test
       @provenance.fetch(image_ref.split("@", 2).last)
     end
 
+    # Simulates a registry copy that re-serializes the index, giving it a new digest.
+    def reserialize_on_create!
+      @reserialize_on_create = true
+    end
+
+    def planned_index(tags:, source:)
+      raw = raw_manifest(source)
+      @reserialize_on_create ? "#{raw}\n" : raw
+    end
+
     def create_index(tags:, source:)
       @created << [tags, source]
-      tags.each { |tag| @tags[tag] = raw_manifest(source) }
+      raw = planned_index(tags: tags, source: source)
+      tags.each { |tag| @tags[tag] = raw }
     end
 
     def probe_version!(image_ref, platform:, expected_text:)
@@ -130,8 +141,7 @@ class ImageLineageTest < Minitest::Test
   def release!(output_path)
     Runewarp::ImageLineage.release!(
       image_repository: REPOSITORY,
-      source_image_digest: @source_digest,
-      images_run_id: "4242",
+      images_lineages: @lineages || [{ "run_id" => "4242", "digest" => @source_digest }],
       primary_image_ref: PRIMARY_REF,
       docker_tags: DOCKER_TAGS.join("\n"),
       release_commit: COMMIT,
@@ -206,7 +216,46 @@ class ImageLineageTest < Minitest::Test
     with_output do |output_path|
       error = assert_raises(Runewarp::Error) { release!(output_path) }
 
-      assert_includes(error.message, "#{PRIMARY_REF} does not contain the verified source image digests")
+      assert_includes(error.message, "#{PRIMARY_REF} is #{REPOSITORY}@#{ImageFixtures.index_digest(other_index)}, which no successful Images run for #{COMMIT} recorded")
+      assert_empty(@signer.signed)
+    end
+  end
+
+  def test_existing_release_with_the_same_images_but_another_index_fails
+    other_attestations = JSON.generate(JSON.parse(@source_index).merge("annotations" => { "org.example" => "other" }))
+    @registry.push(PRIMARY_REF, other_attestations, provenance: authentic_provenance)
+
+    with_output do |output_path|
+      error = assert_raises(Runewarp::Error) { release!(output_path) }
+
+      assert_includes(error.message, "which no successful Images run for #{COMMIT} recorded")
+      assert_empty(@signer.signed)
+    end
+  end
+
+  def test_recovery_validates_against_the_recording_run_when_a_newer_images_run_exists
+    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
+    rebuilt = ImageFixtures.image_index("linux/amd64" => ImageFixtures.digest("rebuilt-amd64"), "linux/arm64" => ImageFixtures.digest("rebuilt-arm64"))
+    rebuilt_digest = @registry.push(SOURCE_TAG_REF, rebuilt, provenance: authentic_provenance(run_id: 5000))
+    @lineages = [{ "run_id" => "5000", "digest" => rebuilt_digest }, { "run_id" => "4242", "digest" => @source_digest }]
+
+    with_output do |output_path|
+      release!(output_path)
+
+      assert_empty(@registry.created)
+      assert_equal([release_digest_ref], @signer.signed)
+      assert_file_has_line(output_path, "digest=#{@source_digest}")
+    end
+  end
+
+  def test_promotion_that_would_change_the_index_digest_stops_before_tagging
+    @registry.reserialize_on_create!
+
+    with_output do |output_path|
+      error = assert_raises(Runewarp::Error) { release!(output_path) }
+
+      assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
+      assert_empty(@registry.created)
       assert_empty(@signer.signed)
     end
   end

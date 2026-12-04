@@ -236,8 +236,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", images_step["if"])
     assert_equal("./scripts/resolve-images-lineage", images_step["run"])
     assert_equal("${{ steps.release-source.outputs.release_commit }}", images_step.dig("env", "COMMIT_SHA"))
-    assert_equal("${{ steps.images-lineage.outputs.image_digest }}", gate.dig("outputs", "image_digest"))
-    assert_equal("${{ steps.images-lineage.outputs.images_run_id }}", gate.dig("outputs", "images_run_id"))
+    assert_equal("${{ steps.images-lineage.outputs.images_lineages }}", gate.dig("outputs", "images_lineages"))
     refute_includes(release_workflow, "CHECK_NAME: Images")
   end
 
@@ -265,8 +264,7 @@ class WorkflowContractTest < Minitest::Test
       {
         "REPOSITORY" => "${{ github.repository }}",
         "IMAGE_REPOSITORY" => "${{ needs.gate.outputs.image_repository }}",
-        "SOURCE_IMAGE_DIGEST" => "${{ needs.gate.outputs.image_digest }}",
-        "IMAGES_RUN_ID" => "${{ needs.gate.outputs.images_run_id }}",
+        "IMAGES_LINEAGES" => "${{ needs.gate.outputs.images_lineages }}",
         "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
         "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
         "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",

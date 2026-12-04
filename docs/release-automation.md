@@ -42,7 +42,7 @@ The `Images` workflow is the trusted mainline publication stage. It:
 2. validates release metadata in `images` mode from the trusted commit checkout
 3. publishes per-architecture commit tags for that exact commit from native `ubuntu-26.04` and `ubuntu-26.04-arm` runners, with max-mode BuildKit provenance that records the commit as the `RUNEWARP_BUILD_COMMIT` build argument and the `Images` run URL as the builder ID, and passes each pushed digest to later jobs
 4. smoke tests each published architecture by that digest, on its native runner, before any manifest merge
-5. builds the merged index from those exact digests into the mutable `main` tag plus the bare 12-character commit tag, then fails unless the commit tag holds exactly the smoked image manifests
+5. builds the merged index from those exact digests into the mutable `main` tag plus the bare 12-character commit tag, then fails unless the commit tag lists exactly the manifests of the smoked sources, image and attestation manifests alike
 6. once the merge succeeds, has its aggregate `Images` job write the merged index digest as a notice annotation titled `Image index digest`
 
 Each run is named `Images for <commit SHA>` after the commit it builds. GitHub attaches a `workflow_run` run, and its checks, to the default-branch tip when it starts rather than to that commit, so the run name is how `Release` finds it. Runs triggered by pull request or failed `CI` completions are skipped and also land on the tip.
@@ -66,12 +66,12 @@ For tag pushes and manual `publish`, the workflow:
 2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot publish branch-only commits
 3. verifies the SSH-signed tag against `.github/release-allowed-signers`
 4. verifies that the tagged commit already has a successful aggregate `CI` check run from the `.github/workflows/ci.yml` push run on `main`
-5. runs `./scripts/resolve-images-lineage`, which lists this repository's `.github/workflows/images.yml` `workflow_run` runs on `main` named `Images for <tagged commit>`, ignores skipped runs, requires the latest remaining run to have succeeded, and reads the one `Image index digest` annotation from its `Images` job, so release cannot promote a lineage whose publish-time smoke failed or never completed
+5. runs `./scripts/resolve-images-lineage`, which lists this repository's `.github/workflows/images.yml` `workflow_run` runs on `main` named `Images for <tagged commit>`, ignores skipped runs, requires the latest remaining run to have succeeded and recorded one `Image index digest` annotation on its `Images` job, and hands every successful run's recorded digest to the Docker job, newest first, so release cannot promote a lineage whose publish-time smoke failed or never completed. The search covers the newest 1,000 `Images` runs, the most the GitHub API lists for a filtered query
 6. renders the changelog-driven release notes preview
 7. checks whether crates.io publishing is paused and whether the crates.io version already exists; if either is true, the real publish step is skipped, otherwise it publishes the crate
-8. runs `./scripts/release-docker-image`, which reads the index at that recorded digest, requires exactly one `linux/amd64` and one `linux/arm64` image manifest, verifies both architectures' provenance (see [Image provenance](#image-provenance)), and probes the amd64 image's `--version` output by digest for the tagged commit's 12-character SHA
-9. promotes that verified digest to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture, unless `X.Y.Z` already exists
-10. resolves `X.Y.Z` to its digest and fails unless it holds exactly the verified image manifests and passes the same provenance check; an existing tag with other content is a spent version
+8. runs `./scripts/release-docker-image`, which picks the newest recorded digest for a first release, or, when `X.Y.Z` already exists, the recorded digest that `X.Y.Z` points at exactly (failing if it points at any other index), then reads that index, requires exactly one `linux/amd64` and one `linux/arm64` image manifest, verifies both architectures' provenance (see [Image provenance](#image-provenance)), and probes the amd64 image's `--version` output by digest for the tagged commit's 12-character SHA
+9. unless `X.Y.Z` already exists, checks with `docker buildx imagetools create --dry-run` that promotion would publish exactly that digest, promotes it to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture, and fails unless `X.Y.Z` then resolves to exactly that digest
+10. treats an existing `X.Y.Z` that points at an index no successful `Images` run recorded as a spent version
 11. looks up the cosign signature tag `sha256-<hex>.sig` for that digest on Docker Hub; when Docker Hub confirms it is missing, signs the digest keylessly with Sigstore; when it exists, requires it to verify for the expected [release identity](#release-signature-identity); any other lookup answer fails; and finishes by verifying the expected identity
 12. upserts the GitHub Release title plus notes only after the crates.io job succeeds and the Docker job reports a verified signature
 
@@ -117,7 +117,7 @@ For manual `publish`, the workflow:
 2. checks out the selected existing `vX.Y.Z` tag as the release source tree
 3. applies the same signed-tag, trusted-commit, prior-green-`CI`, and successful-`Images` checks as the tag-driven publish path
 4. skips an already-published crates.io version instead of publishing it again
-5. validates an existing Docker Hub release tag against the verified source lineage instead of promoting again, and fails if its content differs
+5. validates an existing Docker Hub release tag instead of promoting again: it must point exactly at an index digest that a successful `Images` run for the commit recorded, even if a newer `Images` run has since rebuilt the commit
 6. signs the release digest if a run was interrupted before signing, fails if its signature doesn't verify for the release identity, and verifies the release signature before the GitHub Release is touched
 7. always refreshes the GitHub Release title and notes from the current workflow checkout on `main`, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
 

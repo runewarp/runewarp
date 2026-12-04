@@ -50,8 +50,7 @@ jobs:
       primary_image_ref: ${{ steps.release-lineage.outputs.primary_image_ref }}
       source_image_ref: ${{ steps.release-lineage.outputs.source_image_ref }}
       docker_tags: ${{ steps.release-metadata.outputs.docker_tags }}
-      image_digest: ${{ steps.images-lineage.outputs.image_digest }}
-      images_run_id: ${{ steps.images-lineage.outputs.images_run_id }}
+      images_lineages: ${{ steps.images-lineage.outputs.images_lineages }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -242,8 +241,7 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
-          SOURCE_IMAGE_DIGEST: ${{ needs.gate.outputs.image_digest }}
-          IMAGES_RUN_ID: ${{ needs.gate.outputs.images_run_id }}
+          IMAGES_LINEAGES: ${{ needs.gate.outputs.images_lineages }}
           PRIMARY_IMAGE_REF: ${{ needs.gate.outputs.primary_image_ref }}
           DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
           RELEASE_COMMIT: ${{ needs.gate.outputs.release_commit }}

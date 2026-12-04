@@ -75,27 +75,35 @@ impl Drop for Relay {
 
 impl Relay {
     /// Failed activation attempts so far, from `runewarp_acme_events_total`. Every attempt
-    /// counts here, whether or not its cause is logged.
+    /// counts here, whether or not its cause is logged. Only called after a failure was
+    /// logged, so the series must exist.
     async fn attempts_failed(&self) -> u64 {
-        let mut stream = TcpStream::connect(self.metrics).await.unwrap();
+        let mut stream = TcpStream::connect(self.metrics)
+            .await
+            .expect("metrics listener accepts");
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n")
             .await
-            .unwrap();
+            .expect("metrics request is sent");
         let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        response
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("metrics response is read");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let count = response
             .lines()
             .find_map(|line| line.strip_prefix(r#"runewarp_acme_events_total{event="failure"} "#))
-            .map_or(0, |count| count.parse().unwrap())
+            .unwrap_or_else(|| panic!("no ACME failure count in {response}"));
+        count.parse().expect("the ACME failure count is an integer")
     }
 
     /// Waits until the Relay has retried twice more after the failures seen so far. An
     /// attempt counts its failure before deciding whether to log it, so waiting for three
     /// more counted failures means at least two retries have finished that decision.
     async fn wait_for_retries(&self) {
-        let target = self.attempts_failed().await + 3;
         timeout(Duration::from_secs(10), async {
+            let target = self.attempts_failed().await + 3;
             while self.attempts_failed().await < target {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -192,9 +200,10 @@ async fn symlinked_state_directory_then_ca_failure_each_log_their_cause_once() {
     let root_pem = authority.pem.clone();
     let fake = ca::FakeCa::new(authority, ingress.address).await;
     fake.fail_orders(true);
+    // A symlinked `committed` could redirect writes, so storage refuses it.
+    swappable_storage(path);
+    break_storage(path);
     let relay = relay(path, hostname, &root_pem, &fake.directory, &ingress).await;
-    // A symlink could redirect writes, so storage refuses it.
-    std::os::unix::fs::symlink(path.join("relay.toml"), path.join("state/committed")).unwrap();
     relay.controller.request_ownership();
 
     let lines = wait_for_failures(hostname, 1).await;
@@ -210,7 +219,7 @@ async fn symlinked_state_directory_then_ca_failure_each_log_their_cause_once() {
         Some("certificate storage unavailable")
     );
 
-    fs::remove_file(path.join("state/committed")).unwrap();
+    repair_storage(path);
     let lines = wait_for_failures(hostname, 2).await;
     assert!(
         lines[1].starts_with("ACME acquisition or persistence failed: order: ")
@@ -296,9 +305,11 @@ async fn unwritable_state_directory_logs_the_permission_cause() {
 }
 
 /// Makes `state` a symlink to `state-working`. Beside it, `state-broken` holds `committed` as
-/// a symlink to the working `committed`, which storage refuses. Swapping `state` between
-/// them is one `rename`, so a retrying Relay sees either layout and never a step between
-/// them, such as a missing `committed` it would log or recreate.
+/// a symlink to the working `committed`, which storage refuses when it opens, even while that
+/// target does not exist yet. Swapping `state` between them is one `rename`, so a retrying
+/// Relay sees either layout and never a step between them, such as a missing `committed` it
+/// would log or recreate. An attempt that opened storage just before the swap reads and syncs
+/// the same working files through the link, so it still reaches the CA and fails as before.
 fn swappable_storage(path: &Path) {
     for directory in ["state-working", "state-broken"] {
         fs::create_dir(path.join(directory)).unwrap();

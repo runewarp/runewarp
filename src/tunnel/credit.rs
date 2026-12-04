@@ -24,8 +24,8 @@ struct State {
 
 /// Minimum spacing of replacement-credit re-advertises on one connection.
 pub(super) const READVERTISE_PERIOD: Duration = Duration::from_millis(100);
-/// Re-advertising continues this long after the last permit release: the QUIC idle timeout,
-/// which bounds how late a peer can still acknowledge the released stream's FIN or RESET.
+/// Re-advertising continues this long after the last permit release, matching the QUIC idle
+/// timeout. A transport free later than this can still strand one credit until the next release.
 pub(super) const READVERTISE_WINDOW: Duration = crate::quic::IDLE_TIMEOUT;
 
 pub(super) struct VisitorCredits {
@@ -96,7 +96,8 @@ impl VisitorCredits {
         self.connection.set_max_concurrent_bi_streams(held);
     }
 
-    /// Record a handler permit release at `now` and re-advertise at once when spacing allows.
+    /// Record a handler permit release and re-advertise at once unless a repeat ran within the last
+    /// [`READVERTISE_PERIOD`]; then the session task's next periodic repeat covers it.
     ///
     /// Quinn frees the released stream's transport state only when the peer acknowledges its FIN
     /// or RESET, after the handler dropped its handles and after `before_drop` lowered the limit.
@@ -105,11 +106,13 @@ impl VisitorCredits {
     /// (quinn-rs/quinn#3071). Neither h3-quinn nor Quinn exposes that moment, so the session task
     /// repeats the update for [`READVERTISE_WINDOW`] after each release. The immediate repeat
     /// covers synchronous receive-stop cleanup.
-    fn released_at(&self, now: Instant) {
+    fn released(&self) {
         let mut state = self.state();
         if !state.maintaining {
             return;
         }
+        // Sample time under the mutex so concurrent releases and repeats stay ordered.
+        let now = Instant::now();
         state.last_release = Some(now);
         self.readvertise_locked(&mut state, now);
         drop(state);
@@ -119,6 +122,13 @@ impl VisitorCredits {
     /// Repeat the serialized limit update when the window is open and the last repeat is at
     /// least [`READVERTISE_PERIOD`] old, so a connection re-advertises at most ten times per
     /// second however often Visitors complete. Returns whether this call re-advertised.
+    pub(super) fn readvertise(&self) -> bool {
+        let mut state = self.state();
+        self.readvertise_locked(&mut state, Instant::now())
+    }
+
+    /// [`Self::readvertise`] at an explicit time, for window and spacing tests.
+    #[cfg(test)]
     pub(super) fn readvertise_at(&self, now: Instant) -> bool {
         let mut state = self.state();
         self.readvertise_locked(&mut state, now)
@@ -166,7 +176,7 @@ impl VisitorCredits {
     }
 
     /// Wait for a permit release that may open or extend the re-advertise window.
-    pub(super) async fn released(&self) {
+    pub(super) async fn wait_released(&self) {
         self.released.notified().await;
     }
 
@@ -317,7 +327,7 @@ impl Drop for VisitorPermit {
         self.credits.active.send_modify(|active| *active -= 1);
         self.credits.gauges.active.dec();
         // Both transport handles dropped before this resource.
-        self.credits.released_at(Instant::now());
+        self.credits.released();
     }
 }
 

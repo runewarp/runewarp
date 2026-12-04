@@ -367,10 +367,10 @@ impl EndpointTunnel {
                         continue;
                     }
                     () = &mut readvertise, if next_readvertise.is_some() => {
-                        credits.readvertise_at(Instant::now());
+                        credits.readvertise();
                         continue;
                     }
-                    () = credits.released(), if next_readvertise.is_none() => continue,
+                    () = credits.wait_released(), if next_readvertise.is_none() => continue,
                     _ = session_connection.closed() => break,
                 };
                 let Some(mut stream) = stream else {

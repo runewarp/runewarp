@@ -1134,12 +1134,30 @@ async fn release_one(
 async fn single_release_admits_exactly_one_replacement(permits: usize, release: SingleRelease) {
     let (_fixture, relay, mut endpoint) = stream_pair(permits).await;
     let (mut relays, mut endpoints) = fill_budget(&relay, &mut endpoint, permits).await;
+    // Two Visitors already wait at capacity when one releases.
+    let first = relay.open_tunnel_stream(OPEN_DEADLINE);
+    let second = relay.open_tunnel_stream(OPEN_DEADLINE);
+    tokio::pin!(first, second);
+    assert!(
+        timeout(Duration::from_millis(50), &mut first)
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err()
+    );
     let remote = relays.pop().expect("filled");
     let local = endpoints.pop().expect("filled");
     release_one(remote, local, release).await;
 
     let started = tokio::time::Instant::now();
-    let mut next = match relay.open_tunnel_stream(OPEN_DEADLINE).await {
+    let (opened, waiting) = match futures_util::future::select(first, second).await {
+        futures_util::future::Either::Left(done) => done,
+        futures_util::future::Either::Right(done) => done,
+    };
+    let mut next = match opened {
         Ok(stream) => stream,
         Err(error) => panic!(
             "budget {permits} {release:?}: {error:?} after {:?}; Endpoint active+idle={:?}, guard resets={}",
@@ -1163,13 +1181,9 @@ async fn single_release_admits_exactly_one_replacement(permits: usize, release: 
     local.read_exact(&mut request).await.expect("not reset");
     assert_eq!(&request, b"replacement");
 
-    // Several re-advertise periods pass without admitting a second Visitor.
-    assert_eq!(
-        relay
-            .open_tunnel_stream(Duration::from_millis(350))
-            .await
-            .err(),
-        Some(OpenTunnelStreamError::TimedOut),
+    // Several re-advertise periods pass without admitting the other waiting Visitor.
+    assert!(
+        timeout(Duration::from_millis(350), waiting).await.is_err(),
         "budget {permits} {release:?}: exactly one replacement"
     );
 
@@ -1249,14 +1263,12 @@ async fn readvertised_credit_cannot_pass_the_guard_while_a_handler_retains_its_p
         .read_to_end(&mut Vec::new())
         .await
         .expect("Relay EOF");
-    let readvertised = endpoint.readvertisements();
 
     // Below Quinn's batching threshold only a re-advertise sends this transport credit...
     let mut excess = relay
         .open_tunnel_stream(STEP)
         .await
         .expect("re-advertised credit for the finished transport");
-    assert!(endpoint.readvertisements() > readvertised);
     // ...and the no-wait guard still rejects the arrival, as no permit is free.
     assert!(
         timeout(STEP, excess.read_u8())

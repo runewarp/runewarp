@@ -62,6 +62,15 @@ Runtime diagnostics follow the same boundary.
 - decrypted application plaintext
 - Control snapshot input and opaque revision values
 - remote socket addresses for Relay tunnel lifecycle or forwarded-route events
+### Panic reports
+
+A panic message may carry peer-derived data, such as a hostname or address, and Rust's default panic hook prints it to stderr. The `runewarp` binary replaces that hook at startup, before any runtime task runs. Its report keeps the thread name, the source location and, when `RUST_BACKTRACE` asks for one, the stack backtrace, and never the message:
+
+```text
+thread 'tokio-runtime-worker' panicked at src/relay.rs:123:45; message omitted
+```
+
+The hook is process-wide, so only the binary installs it. The library installs none and leaves the embedding process's hook in place: an embedder that needs the same guarantee installs its own. Installing it inside the runtime would cover embedders too, but a library would then silently replace its host's hook. Panics are bugs, and the location plus backtrace is enough to find one without the message.
 
 ## Public traffic invariants
 
@@ -107,7 +116,7 @@ The Relay and Endpoint bound work at each public or authenticated trust boundary
 - per-source Visitor limits use the canonical source only after direct or trusted-PROXY tuple resolution
 - Relay ACME `acme-tls/1` challenge handshakes have their own fixed budget of **16** concurrent challenges, each bounded by a **10-second** deadline over TLS accept and shutdown and cancelled when shutdown or drain starts; a challenge over budget closes at once, so challenge floods can neither hold Visitor intake capacity nor grow without bound
 - the Relay accept loop serves Visitor and Tunnel listeners fairly, Quinn queues at most the handshake budget of connection attempts per Tunnel listener, and finished Visitor intake and handshake tasks are removed as new ones start, so sustained traffic cannot starve one listener or accumulate completed-task state
-- a panicking Visitor intake or handshake task releases its admission slots and never stops the Relay; its `relay task panicked` log line omits the panic message, though Rust's standard panic report on stderr still includes it
+- a panicking Visitor intake or handshake task releases its admission slots and never stops the Relay; its `relay task panicked` log line omits the panic message (see [Panic reports](#panic-reports))
 - HTTP redirect intake has its own bounded global and per-source pool, so plaintext floods cannot consume Visitor TLS admission
 - saturation rejects the newest work and never evicts a healthy Tunnel connection
 - authorization replacement commits routing and handshake admission together, then selectively revokes only affected connections or streams

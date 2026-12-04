@@ -101,9 +101,16 @@ impl TunnelConnectionStreamHandler {
         })
         .await;
         #[cfg(test)]
-        if !matches!(intake, Ok(Ok(_))) {
-            crate::burst_diagnostic::ENDPOINT_UNDECODED_FAILURES
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match &intake {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => crate::burst_diagnostic::record_undecoded(
+                crate::burst_diagnostic::Failure::of(error),
+            ),
+            Err(_) => {
+                crate::burst_diagnostic::record_undecoded(crate::burst_diagnostic::Failure::kind(
+                    crate::burst_diagnostic::FailureKind::TimedOut,
+                ))
+            }
         }
         let (addresses, parsed_client_hello) = match intake {
             Ok(Ok(intake)) => intake,

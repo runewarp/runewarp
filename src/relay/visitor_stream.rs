@@ -506,6 +506,24 @@ impl VisitorIntake {
             .await;
         let stream_open = open_started.elapsed();
         drop(stream_open_span);
+        #[cfg(test)]
+        if let Some(port) = visitor.diagnostic_port() {
+            use crate::burst_diagnostic::{Failure, FailureKind, Outcome};
+            let outcome = match &open_result {
+                Ok(_) => Outcome::Ok,
+                Err(crate::tunnel::OpenTunnelStreamError::TimedOut) => {
+                    Outcome::Failed(Failure::kind(FailureKind::TimedOut))
+                }
+                Err(crate::tunnel::OpenTunnelStreamError::Closed) => {
+                    Outcome::Failed(Failure::kind(FailureKind::TunnelClosed))
+                }
+            };
+            crate::burst_diagnostic::record(
+                port,
+                crate::burst_diagnostic::Step::RelayStreamOpen,
+                outcome,
+            );
+        }
         let stream = match open_result {
             Ok(stream) => stream,
             Err(_) => {

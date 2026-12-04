@@ -21,6 +21,8 @@ pub(crate) enum Step {
     /// The Relay's ClientHello intake failed with a native error (the rejection reason is
     /// recorded separately).
     RelayIntake,
+    /// The Relay's Tunnel stream open finished.
+    RelayStreamOpen,
     /// The Relay opened a Tunnel stream and placed the Visitor.
     RelayPlaced,
     /// The Relay's placed proxy ended.
@@ -33,7 +35,7 @@ pub(crate) enum Step {
     EndpointProxy,
 }
 
-const STEPS: usize = 7;
+const STEPS: usize = 8;
 const PORTS: usize = 1 << 16;
 
 /// How a step ended. `Failed` carries the native error.
@@ -61,10 +63,12 @@ pub(crate) enum FailureKind {
     TimedOut,
     /// Work ended without an I/O error, such as a cancelled task or a mismatched echo.
     Cancelled,
+    /// The Tunnel connection closed or stopped accepting Visitors (not an I/O error).
+    TunnelClosed,
     Other,
 }
 
-const KINDS: [FailureKind; 8] = [
+const KINDS: [FailureKind; 9] = [
     FailureKind::ConnectionReset,
     FailureKind::BrokenPipe,
     FailureKind::ConnectionAborted,
@@ -72,6 +76,7 @@ const KINDS: [FailureKind; 8] = [
     FailureKind::UnexpectedEof,
     FailureKind::TimedOut,
     FailureKind::Cancelled,
+    FailureKind::TunnelClosed,
     FailureKind::Other,
 ];
 
@@ -197,8 +202,26 @@ static TABLE: [[AtomicU32; STEPS]; PORTS] = [const { [const { AtomicU32::new(0) 
 static REJECTIONS: [AtomicU8; PORTS] = [const { AtomicU8::new(0) }; PORTS];
 /// Visitor streams the Endpoint accepted and spawned a handler for.
 pub(crate) static ENDPOINT_STREAMS_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
-/// Endpoint streams that failed before their framing (and so their port) was decoded.
-pub(crate) static ENDPOINT_UNDECODED_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// Endpoint streams that failed before their framing (and so their port) was decoded, by kind
+/// in `KINDS` order. Their individual Visitors cannot be identified.
+static ENDPOINT_UNDECODED_FAILURES: [AtomicUsize; KINDS.len()] =
+    [const { AtomicUsize::new(0) }; KINDS.len()];
+
+pub(crate) fn record_undecoded(failure: Failure) {
+    if let Some(index) = KINDS.iter().position(|kind| *kind == failure.kind) {
+        ENDPOINT_UNDECODED_FAILURES[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Nonzero undecoded Endpoint failure counts by kind name.
+fn undecoded_failures() -> std::collections::BTreeMap<String, usize> {
+    KINDS
+        .iter()
+        .zip(&ENDPOINT_UNDECODED_FAILURES)
+        .map(|(kind, count)| (format!("{kind:?}"), count.load(Ordering::Relaxed)))
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
 
 std::thread_local! {
     /// The port of the socket the Relay accept loop is handing to intake on this thread.
@@ -267,6 +290,7 @@ pub(crate) struct ServerRecord {
     pub(crate) relay_accept: Option<Outcome>,
     pub(crate) relay_rejection: Option<VisitorRejectReason>,
     pub(crate) relay_intake: Option<Outcome>,
+    pub(crate) relay_stream_open: Option<Outcome>,
     pub(crate) relay_placed: Option<Outcome>,
     pub(crate) relay_proxy: Option<Outcome>,
     pub(crate) endpoint_handoff: Option<Outcome>,
@@ -284,6 +308,7 @@ pub(crate) fn snapshot(port: u16) -> ServerRecord {
             .checked_sub(1)
             .and_then(|index| reject_reason(usize::from(index))),
         relay_intake: step(Step::RelayIntake),
+        relay_stream_open: step(Step::RelayStreamOpen),
         relay_placed: step(Step::RelayPlaced),
         relay_proxy: step(Step::RelayProxy),
         endpoint_handoff: step(Step::EndpointHandoff),
@@ -297,26 +322,29 @@ fn reject_reason(index: usize) -> Option<VisitorRejectReason> {
     VisitorRejectReason::ALL.get(index).copied()
 }
 
-/// The load client's view of one attempt, in order: connect, write, first read.
+/// The load client's view of one attempt, in order: connect, write, first read, full echo.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ClientRecord {
     pub(crate) connect: Outcome,
     pub(crate) write: Option<Outcome>,
-    /// The full echo; `Ok` only when every byte matched.
+    /// The first echoed byte.
     pub(crate) first_read: Option<Outcome>,
+    /// The rest of the echo; `Ok` only when every byte matched.
+    pub(crate) echo: Option<Outcome>,
 }
 
 impl ClientRecord {
     fn succeeded(&self) -> bool {
-        self.first_read == Some(Outcome::Ok)
+        self.echo == Some(Outcome::Ok)
     }
 
     /// The first failing client step, e.g. `first-read ConnectionReset (os 54)`.
     fn failure(&self) -> String {
-        match (self.connect, self.write, self.first_read) {
-            (Outcome::Failed(failure), _, _) => format!("connect {failure}"),
-            (_, Some(Outcome::Failed(failure)), _) => format!("write {failure}"),
-            (_, _, Some(Outcome::Failed(failure))) => format!("first-read {failure}"),
+        match (self.connect, self.write, self.first_read, self.echo) {
+            (Outcome::Failed(failure), ..) => format!("connect {failure}"),
+            (_, Some(Outcome::Failed(failure)), ..) => format!("write {failure}"),
+            (_, _, Some(Outcome::Failed(failure)), _) => format!("first-read {failure}"),
+            (.., Some(Outcome::Failed(failure))) => format!("echo {failure}"),
             _ => "client incomplete".to_owned(),
         }
     }
@@ -389,8 +417,10 @@ pub(crate) fn classify(client: &ClientRecord, server: &ServerRecord) -> Attribut
         };
         use crate::metrics::LabelValue as _;
         let mut cause = reason.as_str().to_owned();
-        if let Some(Outcome::Failed(failure)) = server.relay_intake {
-            cause = format!("{cause} {failure}");
+        for step in [server.relay_intake, server.relay_stream_open] {
+            if let Some(Outcome::Failed(failure)) = step {
+                cause = format!("{cause} {failure}");
+            }
         }
         return attribution(boundary, format!("{cause}; client {client_failure}"));
     }
@@ -478,6 +508,7 @@ async fn attempt(
         connect: Outcome::Ok,
         write: None,
         first_read: None,
+        echo: None,
     };
     let mut stream = match tokio::time::timeout_at(deadline, socket.connect(target)).await {
         Ok(Ok(stream)) => stream,
@@ -506,15 +537,26 @@ async fn attempt(
         return Ok((port, record, connect_time, None));
     }
     let mut response = vec![0; bytes.len()];
+    let (first, rest) = response.split_at_mut(1);
     record.first_read = Some(
-        match tokio::time::timeout_at(deadline, stream.read_exact(&mut response)).await {
+        match tokio::time::timeout_at(deadline, stream.read_exact(first)).await {
+            Ok(Ok(_)) => Outcome::Ok,
+            Ok(Err(error)) => failed(Ok(error)),
+            Err(elapsed) => failed(Err(elapsed)),
+        },
+    );
+    if record.first_read != Some(Outcome::Ok) {
+        return Ok((port, record, connect_time, None));
+    }
+    record.echo = Some(
+        match tokio::time::timeout_at(deadline, stream.read_exact(rest)).await {
             Ok(Ok(_)) if response == bytes => Outcome::Ok,
             Ok(Ok(_)) => Outcome::Failed(Failure::kind(FailureKind::Other)),
             Ok(Err(error)) => failed(Ok(error)),
             Err(elapsed) => failed(Err(elapsed)),
         },
     );
-    let held = (record.first_read == Some(Outcome::Ok)).then_some(stream);
+    let held = (record.echo == Some(Outcome::Ok)).then_some(stream);
     Ok((port, record, connect_time, held))
 }
 
@@ -693,7 +735,7 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
             OPEN_TIMEOUTS.load(Ordering::Relaxed),
             ADMISSION_REJECTIONS.load(Ordering::Relaxed),
             NO_ACTIVE_ROUTE.load(Ordering::Relaxed),
-            ENDPOINT_UNDECODED_FAILURES.load(Ordering::Relaxed),
+            undecoded_failures(),
             ENDPOINT_STREAMS_ACCEPTED.load(Ordering::Relaxed),
         );
 
@@ -704,10 +746,26 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut attempts = Vec::with_capacity(visitors);
         let mut held = Vec::new();
+        // A client socket that cannot be set up has no port to correlate; count it and keep
+        // every other attempt's record.
+        let mut setup_failures = BTreeMap::<String, usize>::new();
         while let Some(result) = tasks.join_next().await {
-            let (port, record, connect_time, socket) = result??;
-            held.extend(socket);
-            attempts.push((port, record, connect_time));
+            match result {
+                Ok(Ok((port, record, connect_time, socket))) => {
+                    held.extend(socket);
+                    attempts.push((port, record, connect_time));
+                }
+                Ok(Err(error)) => {
+                    *setup_failures
+                        .entry(format!("client setup {}", Failure::of(&error)))
+                        .or_default() += 1;
+                }
+                Err(_) => {
+                    *setup_failures
+                        .entry("client task panicked".to_owned())
+                        .or_default() += 1
+                }
+            }
         }
         let burst_seconds = started.elapsed().as_secs_f64();
         // Let failed Visitors' Relay and Endpoint outcomes land while successes stay open. This
@@ -801,7 +859,7 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
             OPEN_TIMEOUTS.load(Ordering::Relaxed),
             ADMISSION_REJECTIONS.load(Ordering::Relaxed),
             NO_ACTIVE_ROUTE.load(Ordering::Relaxed),
-            ENDPOINT_UNDECODED_FAILURES.load(Ordering::Relaxed),
+            undecoded_failures(),
             ENDPOINT_STREAMS_ACCEPTED.load(Ordering::Relaxed),
         );
         lines.push(format!(
@@ -820,16 +878,25 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
             "  no active route: {}",
             after.3 - counters_before.3
         ));
-        lines.push(format!(
-            "  endpoint undecoded failures: {}",
-            after.4 - counters_before.4
-        ));
+        let undecoded: BTreeMap<&String, usize> = after
+            .4
+            .iter()
+            .map(|(kind, count)| {
+                (
+                    kind,
+                    count - counters_before.4.get(kind).copied().unwrap_or_default(),
+                )
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        lines.push(format!("  endpoint undecoded failures: {undecoded:?}"));
         lines.push(format!(
             "  endpoint streams accepted: {}",
             after.5 - counters_before.5
         ));
         lines.push(format!("  foreign accepted ports: {foreign_accepts}"));
         lines.push(format!("  duplicate client ports: {duplicate_ports}"));
+        lines.push(format!("  client setup failures: {setup_failures:?}"));
         drop(held);
         Ok(lines.join("\n"))
     });
@@ -869,6 +936,7 @@ mod tests {
             connect: Outcome::Ok,
             write: Some(Outcome::Ok),
             first_read: Some(reset()),
+            echo: None,
         }
     }
 
@@ -924,6 +992,55 @@ mod tests {
         assert_eq!(super::snapshot(1), ServerRecord::default());
     }
 
+    /// A real Relay hands the accepted port to intake, so its rejection is correlated with the
+    /// client port. No Endpoint is connected, so the Relay rejects with `no_tunnel_connection`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_correlates_accept_and_rejection_with_the_client_port()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let directory = tempfile::tempdir()?;
+        crate::capacity_benchmark::setup(directory.path())?;
+        let tunnel_bind = tokio::net::lookup_host(("localhost", 0))
+            .await?
+            .next()
+            .ok_or("localhost has no address")?;
+        let relay = crate::RelayRuntime::prepare(
+            &crate::load_relay_config(&directory.path().join("relay.toml"))?,
+            crate::capacity_benchmark::address(0),
+            tunnel_bind,
+            crate::RelayRuntimeGeneration::generate(),
+        )
+        .await?;
+        let public = relay.visitor_addr()?;
+        let shutdown = relay.shutdown();
+        let relay = tokio::spawn(relay.run());
+
+        let socket = TcpSocket::new_v4()?;
+        socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+        let port = socket.local_addr()?.port();
+        let mut stream = socket.connect(public).await?;
+        stream
+            .write_all(&crate::capacity_benchmark::client_hello()?)
+            .await?;
+        let mut sink = Vec::new();
+        // The rejection is recorded before the Relay closes the socket.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut sink),
+        )
+        .await?;
+        let record = snapshot(port);
+
+        shutdown.begin_fast();
+        tokio::time::timeout(std::time::Duration::from_secs(5), relay).await???;
+        assert_eq!(record.relay_accept, Some(Outcome::Ok));
+        assert_eq!(
+            record.relay_rejection,
+            Some(VisitorRejectReason::NoTunnelConnection)
+        );
+        Ok(())
+    }
+
     #[test]
     fn accepted_port_is_recorded_and_handed_to_intake_once() {
         clear(2);
@@ -940,11 +1057,36 @@ mod tests {
             connect: Outcome::Ok,
             write: Some(Outcome::Ok),
             first_read: Some(Outcome::Ok),
+            echo: Some(Outcome::Ok),
         };
         assert_eq!(
             classify(&client, &ServerRecord::default()).boundary,
             Boundary::Ok
         );
+    }
+
+    #[test]
+    fn echo_failure_after_a_first_byte_is_named_separately() {
+        let client = ClientRecord {
+            connect: Outcome::Ok,
+            write: Some(Outcome::Ok),
+            first_read: Some(Outcome::Ok),
+            echo: Some(reset()),
+        };
+        let attribution = classify(&client, &ServerRecord::default());
+        assert_eq!(attribution.boundary, Boundary::PreAccept);
+        assert_eq!(attribution.cause, "echo ConnectionReset (os 54)");
+    }
+
+    #[test]
+    fn undecoded_endpoint_failures_are_counted_by_kind() {
+        let before = undecoded_failures();
+        record_undecoded(Failure::kind(FailureKind::TimedOut));
+        record_undecoded(Failure::of(&io::Error::from(io::ErrorKind::UnexpectedEof)));
+        let after = undecoded_failures();
+        // Other tests in this process may record concurrently, so compare at least.
+        assert!(after.get("TimedOut") > before.get("TimedOut"));
+        assert!(after.get("UnexpectedEof") > before.get("UnexpectedEof"));
     }
 
     #[test]
@@ -956,6 +1098,7 @@ mod tests {
             connect: failed(FailureKind::ConnectionRefused, Some(61)),
             write: None,
             first_read: None,
+            echo: None,
         };
         assert_eq!(
             classify(&connect, &ServerRecord::default()).cause,
@@ -985,9 +1128,12 @@ mod tests {
 
         server.relay_rejection = Some(VisitorRejectReason::StreamOpenFailed);
         server.relay_intake = None;
+        server.relay_stream_open = Some(failed(FailureKind::TunnelClosed, None));
+        let open = classify(&client_read_reset(), &server);
+        assert_eq!(open.boundary, Boundary::StreamOpen);
         assert_eq!(
-            classify(&client_read_reset(), &server).boundary,
-            Boundary::StreamOpen
+            open.cause,
+            "stream_open_failed TunnelClosed; client first-read ConnectionReset (os 54)"
         );
     }
 

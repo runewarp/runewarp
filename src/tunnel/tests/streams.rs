@@ -1060,3 +1060,388 @@ async fn zero_effective_budget_establishes_signaling_without_visitor_credit() {
     assert_eq!(endpoint.visitor_credit_counts(), (0, 0));
     assert_eq!(endpoint.guard_rejections(), 0);
 }
+
+/// The Relay's default `stream_open_timeout`.
+const OPEN_DEADLINE: Duration = Duration::from_secs(5);
+/// Single-release recovery must land well inside [`OPEN_DEADLINE`].
+const PROMPT_RECOVERY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug)]
+enum SingleRelease {
+    Fin,
+    RelayAbort,
+    EndpointAbort,
+}
+
+/// Fill `permits` Visitors on one connection, retaining their handlers.
+async fn fill_budget(
+    relay: &RelayTunnel,
+    endpoint: &mut EndpointTunnel,
+    permits: usize,
+) -> (
+    Vec<crate::tunnel::RelayTunnelStream>,
+    Vec<crate::tunnel::EndpointTunnelStream>,
+) {
+    use crate::tunnel::MAX_IDLE_VISITOR_CREDIT;
+    wait_for_credit(endpoint, 0, permits.min(MAX_IDLE_VISITOR_CREDIT)).await;
+    let mut relays = Vec::new();
+    let mut endpoints = Vec::new();
+    for _ in 0..permits {
+        let mut stream = relay.open_tunnel_stream(STEP).await.expect("fill credit");
+        stream.write_all(b"v").await.expect("Visitor byte");
+        stream.flush().await.expect("flush");
+        relays.push(stream);
+        let mut local = endpoint.accept_tunnel_stream().await.expect("Visitor");
+        assert_eq!(local.read_u8().await.expect("not reset"), b'v');
+        endpoints.push(local);
+    }
+    wait_for_credit(endpoint, permits, 0).await;
+    (relays, endpoints)
+}
+
+async fn release_one(
+    mut remote: crate::tunnel::RelayTunnelStream,
+    local: crate::tunnel::EndpointTunnelStream,
+    release: SingleRelease,
+) {
+    let mut bytes = Vec::new();
+    match release {
+        SingleRelease::Fin => {
+            let (mut read, mut write) = local.into_split();
+            remote.shutdown().await.expect("Relay FIN");
+            read.read_to_end(&mut bytes).await.expect("Endpoint EOF");
+            write.shutdown().await.expect("Endpoint FIN");
+            remote.read_to_end(&mut bytes).await.expect("Relay EOF");
+        }
+        SingleRelease::RelayAbort => {
+            drop(remote);
+            let mut local = local;
+            assert!(local.read_to_end(&mut bytes).await.is_err(), "Relay reset");
+        }
+        SingleRelease::EndpointAbort => {
+            drop(local);
+            assert!(
+                remote.read_to_end(&mut bytes).await.is_err(),
+                "Endpoint reset"
+            );
+        }
+    }
+}
+
+/// At a full budget, one completion or abort admits exactly one waiting Visitor through the
+/// production Endpoint path well before the open deadline. Quinn batches replacement
+/// MAX_STREAMS at budget / 8, so this needs the Endpoint's re-advertise window from budget 8.
+async fn single_release_admits_exactly_one_replacement(permits: usize, release: SingleRelease) {
+    let (_fixture, relay, mut endpoint) = stream_pair(permits).await;
+    let (mut relays, mut endpoints) = fill_budget(&relay, &mut endpoint, permits).await;
+    // Two Visitors already wait at capacity when one releases.
+    let first = relay.open_tunnel_stream(OPEN_DEADLINE);
+    let second = relay.open_tunnel_stream(OPEN_DEADLINE);
+    tokio::pin!(first, second);
+    assert!(
+        timeout(Duration::from_millis(50), &mut first)
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err()
+    );
+    let remote = relays.pop().expect("filled");
+    let local = endpoints.pop().expect("filled");
+    release_one(remote, local, release).await;
+
+    let started = tokio::time::Instant::now();
+    let (opened, waiting) = match futures_util::future::select(first, second).await {
+        futures_util::future::Either::Left(done) => done,
+        futures_util::future::Either::Right(done) => done,
+    };
+    let mut next = match opened {
+        Ok(stream) => stream,
+        Err(error) => panic!(
+            "budget {permits} {release:?}: {error:?} after {:?}; Endpoint active+idle={:?}, guard resets={}",
+            started.elapsed(),
+            endpoint.visitor_credit_counts(),
+            endpoint.guard_rejections()
+        ),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < PROMPT_RECOVERY,
+        "budget {permits} {release:?}: replacement took {elapsed:?}"
+    );
+    next.write_all(b"replacement").await.expect("Relay bytes");
+    next.flush().await.expect("flush");
+    let mut local = timeout(STEP, endpoint.accept_tunnel_stream())
+        .await
+        .expect("replacement handoff")
+        .expect("connection open");
+    let mut request = [0_u8; 11];
+    local.read_exact(&mut request).await.expect("not reset");
+    assert_eq!(&request, b"replacement");
+
+    // Several re-advertise periods pass without admitting the other waiting Visitor.
+    assert!(
+        timeout(Duration::from_millis(350), waiting).await.is_err(),
+        "budget {permits} {release:?}: exactly one replacement"
+    );
+
+    local.write_all(b"reply").await.expect("Endpoint bytes");
+    local.shutdown().await.expect("Endpoint FIN");
+    let mut reply = Vec::new();
+    next.read_to_end(&mut reply)
+        .await
+        .expect("Relay reads to FIN");
+    assert_eq!(reply, b"reply");
+    next.write_all(b"tail")
+        .await
+        .expect("Relay bytes after half-close");
+    next.shutdown().await.expect("Relay FIN");
+    let mut tail = Vec::new();
+    local
+        .read_to_end(&mut tail)
+        .await
+        .expect("Endpoint reads to FIN");
+    assert_eq!(tail, b"tail");
+    assert_eq!(endpoint.guard_rejections(), 0);
+    assert_eq!(endpoint.visitor_credit_counts(), (permits, 0));
+}
+
+macro_rules! single_release_matrix {
+    ($($name:ident: $permits:expr, $release:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            timeout(
+                Duration::from_secs(20),
+                single_release_admits_exactly_one_replacement($permits, $release),
+            )
+            .await
+            .expect("bounded single-release recovery");
+        }
+    )*};
+}
+
+single_release_matrix! {
+    single_fin_at_budget_8_admits_one_replacement: 8, SingleRelease::Fin;
+    single_relay_abort_at_budget_8_admits_one_replacement: 8, SingleRelease::RelayAbort;
+    single_endpoint_abort_at_budget_8_admits_one_replacement: 8, SingleRelease::EndpointAbort;
+    single_fin_at_budget_16_admits_one_replacement: 16, SingleRelease::Fin;
+    single_relay_abort_at_budget_16_admits_one_replacement: 16, SingleRelease::RelayAbort;
+    single_endpoint_abort_at_budget_16_admits_one_replacement: 16, SingleRelease::EndpointAbort;
+    single_fin_at_budget_256_admits_one_replacement: 256, SingleRelease::Fin;
+    single_relay_abort_at_budget_256_admits_one_replacement: 256, SingleRelease::RelayAbort;
+    single_endpoint_abort_at_budget_256_admits_one_replacement: 256, SingleRelease::EndpointAbort;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readvertised_credit_cannot_pass_the_guard_while_a_handler_retains_its_permit() {
+    let (_fixture, relay, mut endpoint) = stream_pair(8).await;
+    let (mut relays, mut endpoints) = fill_budget(&relay, &mut endpoint, 8).await;
+    // One release opens the re-advertise window; its replacement refills the budget.
+    let (remote, local) = (relays.pop(), endpoints.pop());
+    release_one(
+        remote.expect("filled"),
+        local.expect("filled"),
+        SingleRelease::Fin,
+    )
+    .await;
+    let replacement = relay.open_tunnel_stream(STEP).await.expect("replacement");
+    let replacement_local = endpoint.accept_tunnel_stream().await.expect("handoff");
+    wait_for_credit(&endpoint, 8, 0).await;
+
+    // Finish one transport while its handler retains both handles and its permit.
+    let mut remote = relays.pop().expect("filled");
+    let mut local = endpoints.pop().expect("filled");
+    remote.shutdown().await.expect("Relay FIN");
+    local
+        .read_to_end(&mut Vec::new())
+        .await
+        .expect("Endpoint EOF");
+    local.shutdown().await.expect("Endpoint FIN");
+    remote
+        .read_to_end(&mut Vec::new())
+        .await
+        .expect("Relay EOF");
+
+    // Below Quinn's batching threshold only a re-advertise sends this transport credit...
+    let mut excess = relay
+        .open_tunnel_stream(STEP)
+        .await
+        .expect("re-advertised credit for the finished transport");
+    // ...and the no-wait guard still rejects the arrival, as no permit is free.
+    assert!(
+        timeout(STEP, excess.read_u8())
+            .await
+            .expect("guard resets promptly")
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(20), endpoint.accept_tunnel_stream())
+            .await
+            .is_err(),
+        "guard never hands excess work to a handler"
+    );
+    assert_eq!(endpoint.guard_rejections(), 1);
+    assert_eq!(endpoint.visitor_credit_counts(), (8, 0));
+    drop((remote, local, excess, replacement, replacement_local));
+}
+
+/// Fill a budget of 8, release one Visitor and wait for a periodic re-advertise after the
+/// immediate one, returning the retained Visitors.
+async fn readvertising_pair() -> (
+    Fixture,
+    RelayTunnel,
+    EndpointTunnel,
+    Vec<crate::tunnel::RelayTunnelStream>,
+    Vec<crate::tunnel::EndpointTunnelStream>,
+) {
+    let (fixture, relay, mut endpoint) = stream_pair(8).await;
+    let (mut relays, mut endpoints) = fill_budget(&relay, &mut endpoint, 8).await;
+    assert_eq!(
+        endpoint.readvertisements(),
+        0,
+        "no release, no re-advertise"
+    );
+    let (remote, local) = (relays.pop(), endpoints.pop());
+    release_one(
+        remote.expect("filled"),
+        local.expect("filled"),
+        SingleRelease::Fin,
+    )
+    .await;
+    timeout(STEP, async {
+        while endpoint.readvertisements() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("periodic re-advertise follows the release");
+    (fixture, relay, endpoint, relays, endpoints)
+}
+
+/// Assert no re-advertise across several periods, including one more permit release.
+async fn assert_no_readvertise(
+    endpoint: &EndpointTunnel,
+    relays: &mut Vec<crate::tunnel::RelayTunnelStream>,
+    endpoints: &mut Vec<crate::tunnel::EndpointTunnelStream>,
+) {
+    let stopped = endpoint.readvertisements();
+    sleep(Duration::from_millis(350)).await;
+    drop((relays.pop(), endpoints.pop()));
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(endpoint.readvertisements(), stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placement_withdrawal_stops_readvertising() {
+    let (_fixture, _relay, endpoint, mut relays, mut endpoints) = readvertising_pair().await;
+    // Calling withdrawal stops replenishment at once; its request future need not run.
+    let _withdrawal = endpoint.withdrawal();
+    assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_stops_readvertising() {
+    let (_fixture, relay, endpoint, mut relays, mut endpoints) = readvertising_pair().await;
+    wait_for_credit(&endpoint, 7, 1).await;
+    // The Relay asks for DRAIN once its own Visitors finish; Endpoint handlers keep their permits.
+    relays.clear();
+    let relay = Arc::new(relay);
+    let shutdown = tokio::spawn({
+        let relay = relay.clone();
+        async move { relay.shutdown(STEP).await }
+    });
+    // DRAIN releases the replenished idle permit.
+    wait_for_credit(&endpoint, 7, 0).await;
+    assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
+    drop((relays, endpoints));
+    timeout(STEP, shutdown)
+        .await
+        .expect("drained Tunnel closes")
+        .expect("shutdown task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_stops_readvertising() {
+    let (_fixture, _relay, mut endpoint, mut relays, mut endpoints) = readvertising_pair().await;
+    // Observe from close itself, not from session cleanup.
+    endpoint.close();
+    assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
+    timeout(STEP, endpoint.session_observer_stopped_for_test())
+        .await
+        .expect("session task ends on close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readvertising_is_rate_bounded_under_churn_and_absent_without_releases() {
+    let (_fixture, relay, mut endpoint) = stream_pair(8).await;
+    wait_for_credit(&endpoint, 0, 8).await;
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        endpoint.readvertisements(),
+        0,
+        "quiet connections stay idle"
+    );
+
+    // Complete Visitors back to back; each completion releases a permit.
+    let started = tokio::time::Instant::now();
+    let mut releases = 0;
+    while started.elapsed() < Duration::from_secs(1) {
+        let mut remote = relay.open_tunnel_stream(STEP).await.expect("credit");
+        let local = endpoint.accept_tunnel_stream().await.expect("Visitor");
+        remote.write_all(b"v").await.expect("Visitor byte");
+        release_one(remote, local, SingleRelease::Fin).await;
+        releases += 1;
+    }
+    let elapsed = started.elapsed();
+    let readvertised = endpoint.readvertisements();
+    // One re-advertise per started period, however many releases landed in it.
+    let bound = (elapsed.as_millis() / 100) as usize + 1;
+    assert!(
+        releases > 2 * bound,
+        "churn outpaces the period: {releases} releases"
+    );
+    assert!(
+        (bound / 2..=bound).contains(&readvertised),
+        "{readvertised} re-advertises for {releases} releases in {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_readvertise_window_spaces_repeats_and_closes_after_the_idle_timeout() {
+    use crate::tunnel::credit::{READVERTISE_PERIOD, READVERTISE_WINDOW};
+    let fixture = Fixture::new().expect("fixture");
+    let (_relay, endpoint) = fixture.connect().await.expect("handshake");
+    let credits = crate::tunnel::credit::VisitorCredits::new(
+        endpoint,
+        budget(1),
+        None,
+        crate::metrics::CreditGauges::default(),
+    );
+    let now = tokio::time::Instant::now();
+    assert_eq!(credits.next_readvertise(now), None, "never released");
+    assert!(!credits.readvertise_at(now));
+
+    let permit = credits.assign().expect("the only permit");
+    let before = tokio::time::Instant::now();
+    drop(permit);
+    let after = tokio::time::Instant::now();
+    let count = || {
+        credits
+            .readvertisements
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(count(), 1, "release re-advertises at once");
+    let next = credits.next_readvertise(after).expect("window open");
+    assert!(before + READVERTISE_PERIOD <= next && next <= after + READVERTISE_PERIOD);
+    assert!(!credits.readvertise_at(next - Duration::from_millis(1)));
+    assert!(credits.readvertise_at(next));
+    assert!(!credits.readvertise_at(next + READVERTISE_PERIOD / 2));
+    let late = before + READVERTISE_WINDOW - READVERTISE_PERIOD;
+    assert!(credits.readvertise_at(late), "still within the window");
+    assert_eq!(count(), 3);
+    assert_eq!(credits.next_readvertise(after + READVERTISE_WINDOW), None);
+    assert!(!credits.readvertise_at(after + READVERTISE_WINDOW));
+    assert_eq!(count(), 3);
+}

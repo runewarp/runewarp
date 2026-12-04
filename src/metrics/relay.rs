@@ -373,6 +373,11 @@ impl VisitorTracker {
         self.diagnostic_port = Some(port);
     }
 
+    #[cfg(test)]
+    pub(crate) fn diagnostic_port(&self) -> Option<u16> {
+        self.diagnostic_port
+    }
+
     pub(crate) fn reject(mut self, reason: VisitorRejectReason) {
         self.finish_rejected(reason);
     }

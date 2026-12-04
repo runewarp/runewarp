@@ -944,11 +944,7 @@ fn process_public_accept(
     match accept_result {
         Ok((visitor_stream, _peer_address)) => {
             #[cfg(test)]
-            crate::burst_diagnostic::record(
-                _peer_address.port(),
-                crate::burst_diagnostic::Step::RelayAccept,
-                crate::burst_diagnostic::Outcome::Ok,
-            );
+            crate::burst_diagnostic::accepted(_peer_address.port());
             if accept_backoff.on_success() {
                 runtime_log::relay_visitor_listener_accept_recovered();
             }

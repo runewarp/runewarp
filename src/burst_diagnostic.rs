@@ -200,6 +200,22 @@ pub(crate) static ENDPOINT_STREAMS_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
 /// Endpoint streams that failed before their framing (and so their port) was decoded.
 pub(crate) static ENDPOINT_UNDECODED_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
+std::thread_local! {
+    /// The port of the socket the Relay accept loop is handing to intake on this thread.
+    static ACCEPTED_PORT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record a Relay accept and remember its port for the synchronous intake hand-off that follows.
+pub(crate) fn accepted(port: u16) {
+    record(port, Step::RelayAccept, Outcome::Ok);
+    ACCEPTED_PORT.set(Some(port));
+}
+
+/// The port of the socket just accepted on this thread, once.
+pub(crate) fn take_accepted_port() -> Option<u16> {
+    ACCEPTED_PORT.take()
+}
+
 /// Record the first outcome of `step` for `port`; later outcomes for the same step are ignored.
 pub(crate) fn record(port: u16, step: Step, outcome: Outcome) {
     let _ = TABLE[usize::from(port)][step as usize].compare_exchange(
@@ -906,6 +922,16 @@ mod tests {
         );
         clear(1);
         assert_eq!(super::snapshot(1), ServerRecord::default());
+    }
+
+    #[test]
+    fn accepted_port_is_recorded_and_handed_to_intake_once() {
+        clear(2);
+        super::accepted(2);
+        assert_eq!(snapshot(2).relay_accept, Some(Outcome::Ok));
+        assert_eq!(take_accepted_port(), Some(2));
+        assert_eq!(take_accepted_port(), None);
+        clear(2);
     }
 
     #[test]

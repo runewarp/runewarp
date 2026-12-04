@@ -115,7 +115,8 @@ impl VisitorIntake {
         shutdown: Option<crate::shutdown::OrderlyShutdown>,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         #[cfg(test)]
-        let diagnostic_port = visitor_stream.peer_addr().ok().map(|peer| peer.port());
+        // From `accept`: `peer_addr` fails on a socket the kernel already reset.
+        let diagnostic_port = crate::burst_diagnostic::take_accepted_port();
         let Some(admitted) = self.admit() else {
             #[cfg(test)]
             if let Some(port) = diagnostic_port {
@@ -194,6 +195,16 @@ impl VisitorIntake {
         let direct_addresses = match VisitorTcpAddresses::from_socket(&visitor_stream) {
             Ok(addresses) => addresses,
             Err(error) => {
+                #[cfg(test)]
+                if let Some(port) = admitted.visitor.diagnostic_port() {
+                    crate::burst_diagnostic::record(
+                        port,
+                        crate::burst_diagnostic::Step::RelayIntake,
+                        crate::burst_diagnostic::Outcome::Failed(
+                            crate::burst_diagnostic::Failure::of(&error),
+                        ),
+                    );
+                }
                 runtime_log::warning("relay", &format!("rejected Visitor stream: {error}"));
                 admitted.visitor.reject(VisitorRejectReason::ParseFailed);
                 admitted.trace.finish("rejected");

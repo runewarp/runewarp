@@ -40,10 +40,10 @@ where
     W: AsyncWrite + Send + Unpin,
 {
     let (tcp_reader, tcp_writer) = tcp_stream.into_split();
-    let mut tcp_reader = ReadFailure::new(CountedIo::new(tcp_reader, tcp_bytes.read, None));
-    let mut tcp_writer = CountedIo::new(tcp_writer, None, tcp_bytes.written);
-    let mut tunnel_recv = ReadFailure::new(tunnel_recv);
-    let to_tunnel = async {
+    let tcp_reader = ReadFailure::new(CountedIo::new(tcp_reader, tcp_bytes.read, None));
+    let tcp_writer = CountedIo::new(tcp_writer, None, tcp_bytes.written);
+    // Each direction owns its halves, so a direction that ends releases them at once.
+    let to_tunnel = async move {
         let initial = async {
             tunnel_send.write_all(&initial_bytes).await?;
             tunnel_send.flush().await
@@ -51,9 +51,9 @@ where
         if let Err(error) = initial.await {
             return DirectionEnd::WriteFailed(error);
         }
-        forward(&mut tcp_reader, &mut tunnel_send).await
+        forward(tcp_reader, tunnel_send).await
     };
-    let to_tcp = forward(&mut tunnel_recv, &mut tcp_writer);
+    let to_tcp = forward(ReadFailure::new(tunnel_recv), tcp_writer);
     let (mut to_tunnel, mut to_tcp) = (pin!(to_tunnel), pin!(to_tcp));
     let (first, rest): (_, Pin<&mut (dyn Future<Output = DirectionEnd> + Send)>) = tokio::select! {
         end = &mut to_tunnel => (end, to_tcp),
@@ -90,12 +90,12 @@ impl DirectionEnd {
 }
 
 /// Copy `reader` to `writer` until EOF, then end `writer` with FIN.
-async fn forward<R, W>(reader: &mut ReadFailure<R>, writer: &mut W) -> DirectionEnd
+async fn forward<R, W>(mut reader: ReadFailure<R>, mut writer: W) -> DirectionEnd
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    match copy(reader, writer).await {
+    match copy(&mut reader, &mut writer).await {
         Ok(_) => match writer.shutdown().await {
             Ok(()) => DirectionEnd::Finished,
             Err(error) => DirectionEnd::WriteFailed(error),
@@ -143,7 +143,7 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -228,6 +228,65 @@ mod tests {
         let _ = timeout(Duration::from_secs(2), tunnel_peer.read_to_end(&mut rest))
             .await
             .expect("the Tunnel send half is released");
+    }
+
+    /// A Tunnel send half whose peer stopped reading. It reports when it is dropped.
+    struct StoppedTunnelSend(Option<oneshot::Sender<()>>);
+
+    impl AsyncWrite for StoppedTunnelSend {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for StoppedTunnelSend {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_direction_releases_its_halves_while_the_response_continues() {
+        let (mut visitor, tcp) = proxied_socket_pair().await;
+        let (dropped, send_dropped) = oneshot::channel();
+        let (mut response_writer, tunnel_recv) = duplex(64);
+        let proxy = tokio::spawn(proxy_tcp_over_tunnel(
+            tcp,
+            b"request".to_vec(),
+            StoppedTunnelSend(Some(dropped)),
+            tunnel_recv,
+            Default::default(),
+        ));
+        timeout(Duration::from_secs(2), send_dropped)
+            .await
+            .expect("the failed direction drops its Tunnel send half at once")
+            .expect("drop signal");
+        response_writer
+            .write_all(b"response")
+            .await
+            .expect("response still flows");
+        drop(response_writer);
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(2), visitor.read_to_end(&mut response))
+            .await
+            .expect("response reaches FIN")
+            .expect("Visitor reads");
+        assert_eq!(response, b"response");
+        assert!(proxy.await.expect("proxy task").is_err());
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use h3::client::{RequestStream, SendRequest};
 use h3::error::{Code, StreamError};
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::RelayHostname;
 use crate::quic::{HANDSHAKE_TIMEOUT, with_handshake_timeout};
@@ -37,7 +37,9 @@ type ClientRequestStream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 /// After the gate and WebTransport session establishment it keeps up to [`MAX_IDLE_VISITOR_CREDIT`]
 /// idle credits reserved, each holding one permit from the Endpoint-instance stream budget, and
 /// replenishes credit as permits become available until WebTransport DRAIN releases idle capacity.
-/// GOAWAY alone preserves reservations for committed Visitors. Visitor streams are delivered by
+/// GOAWAY alone preserves reservations for committed Visitors. After each permit release it
+/// re-advertises already-backed stream credit for a bounded window (see `docs/protocol.md`,
+/// Saturation recovery). Visitor streams are delivered by
 /// [`EndpointTunnel::accept_tunnel_stream`]. [`EndpointTunnel::withdrawal`] withdraws the
 /// connection from placement during graceful Endpoint shutdown.
 ///
@@ -305,10 +307,19 @@ impl EndpointTunnel {
             let mut idle_stopped = false;
             let acquisition = Some(credits.budget().acquire_owned());
             tokio::pin!(acquisition);
+            // One timer serves every release's re-advertise window on this connection.
+            let readvertise = sleep_until(Instant::now());
+            tokio::pin!(readvertise);
             loop {
                 let needs_idle = credits.needs_idle();
                 if needs_idle && credits.budget().available_permits() == 0 {
                     credits.note_budget(false);
+                }
+                let next_readvertise = credits.next_readvertise(Instant::now());
+                if let Some(deadline) = next_readvertise
+                    && readvertise.deadline() != deadline
+                {
+                    readvertise.as_mut().reset(deadline);
                 }
                 let stream = tokio::select! {
                     _ = session.closed() => break,
@@ -355,6 +366,11 @@ impl EndpointTunnel {
                         acquisition.set(Some(credits.budget().acquire_owned()));
                         continue;
                     }
+                    () = &mut readvertise, if next_readvertise.is_some() => {
+                        credits.readvertise_at(Instant::now());
+                        continue;
+                    }
+                    () = credits.released(), if next_readvertise.is_none() => continue,
                     _ = session_connection.closed() => break,
                 };
                 let Some(mut stream) = stream else {
@@ -525,6 +541,13 @@ impl EndpointTunnel {
     #[cfg(test)]
     pub(crate) fn visitor_credit_counts(&self) -> (usize, usize) {
         self.credits.counts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readvertisements(&self) -> usize {
+        self.credits
+            .readvertisements
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]

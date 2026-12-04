@@ -1,8 +1,10 @@
 //! Permit-backed QUIC Visitor credit on one Endpoint connection.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Instant;
 
 use super::MAX_IDLE_VISITOR_CREDIT;
 use super::stream::StreamResource;
@@ -14,7 +16,17 @@ struct State {
     held: usize,
     maintaining: bool,
     closed: bool,
+    /// Last handler permit release; opens the re-advertise window.
+    last_release: Option<Instant>,
+    /// Last re-advertise, immediate or periodic; spaces them by [`READVERTISE_PERIOD`].
+    last_readvertise: Option<Instant>,
 }
+
+/// Minimum spacing of replacement-credit re-advertises on one connection.
+pub(super) const READVERTISE_PERIOD: Duration = Duration::from_millis(100);
+/// Re-advertising continues this long after the last permit release: the QUIC idle timeout,
+/// which bounds how late a peer can still acknowledge the released stream's FIN or RESET.
+pub(super) const READVERTISE_WINDOW: Duration = crate::quic::IDLE_TIMEOUT;
 
 pub(super) struct VisitorCredits {
     connection: quinn::Connection,
@@ -23,10 +35,14 @@ pub(super) struct VisitorCredits {
     active: watch::Sender<usize>,
     /// Published once idle maintenance stops, so the session task drops its pending acquisition.
     idle_stopped: watch::Sender<bool>,
+    /// Wakes the session task to schedule periodic re-advertises after a permit release.
+    released: Notify,
     observer: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     gauges: CreditGauges,
     #[cfg(test)]
     pub(super) guard_rejections: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) readvertisements: std::sync::atomic::AtomicUsize,
 }
 
 impl VisitorCredits {
@@ -44,13 +60,18 @@ impl VisitorCredits {
                 held: 0,
                 maintaining: true,
                 closed: false,
+                last_release: None,
+                last_readvertise: None,
             }),
             active: watch::Sender::new(0),
             idle_stopped: watch::Sender::new(false),
+            released: Notify::new(),
             observer,
             gauges,
             #[cfg(test)]
             guard_rejections: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            readvertisements: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -73,6 +94,80 @@ impl VisitorCredits {
         // See ADR 0007 and quinn-rs/quinn#1517, comment 1474555820.
         self.connection.set_max_concurrent_bi_streams(0_u8.into());
         self.connection.set_max_concurrent_bi_streams(held);
+    }
+
+    /// Record a handler permit release at `now` and re-advertise at once when spacing allows.
+    ///
+    /// Quinn frees the released stream's transport state only when the peer acknowledges its FIN
+    /// or RESET, after the handler dropped its handles and after `before_drop` lowered the limit.
+    /// That free raises Quinn's allocated credit without queueing MAX_STREAMS below its batching
+    /// threshold (configured concurrency / 8), stranding replacement credit at a full budget
+    /// (quinn-rs/quinn#3071). Neither h3-quinn nor Quinn exposes that moment, so the session task
+    /// repeats the update for [`READVERTISE_WINDOW`] after each release. The immediate repeat
+    /// covers synchronous receive-stop cleanup.
+    fn released_at(&self, now: Instant) {
+        let mut state = self.state();
+        if !state.maintaining {
+            return;
+        }
+        state.last_release = Some(now);
+        self.readvertise_locked(&mut state, now);
+        drop(state);
+        self.released.notify_one();
+    }
+
+    /// Repeat the serialized limit update when the window is open and the last repeat is at
+    /// least [`READVERTISE_PERIOD`] old, so a connection re-advertises at most ten times per
+    /// second however often Visitors complete. Returns whether this call re-advertised.
+    pub(super) fn readvertise_at(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        self.readvertise_locked(&mut state, now)
+    }
+
+    fn readvertise_locked(&self, state: &mut State, now: Instant) -> bool {
+        if !Self::window_open(state, now)
+            || state
+                .last_readvertise
+                .is_some_and(|last| now.saturating_duration_since(last) < READVERTISE_PERIOD)
+        {
+            return false;
+        }
+        state.last_readvertise = Some(now);
+        // Zero queues only credit Quinn already allocated against held permits, and restoring
+        // never targets more than held permits. Assign's no-wait guard still covers credit
+        // allocated to a finished transport whose handler retains its permit.
+        self.set_limit(state);
+        #[cfg(test)]
+        self.readvertisements
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    fn window_open(state: &State, now: Instant) -> bool {
+        state.maintaining
+            && state
+                .last_release
+                .is_some_and(|release| now.saturating_duration_since(release) < READVERTISE_WINDOW)
+    }
+
+    /// When the session task should next re-advertise, or `None` once the window has closed,
+    /// replenishment has stopped, or no permit was ever released.
+    pub(super) fn next_readvertise(&self, now: Instant) -> Option<Instant> {
+        let mut state = self.state();
+        if !Self::window_open(&state, now) {
+            state.last_release = None;
+            return None;
+        }
+        let next = state
+            .last_readvertise
+            .map_or(now, |last| last + READVERTISE_PERIOD);
+        let release = state.last_release?;
+        (next.saturating_duration_since(release) < READVERTISE_WINDOW).then_some(next)
+    }
+
+    /// Wait for a permit release that may open or extend the re-advertise window.
+    pub(super) async fn released(&self) {
+        self.released.notified().await;
     }
 
     pub(super) fn needs_idle(&self) -> bool {
@@ -221,6 +316,8 @@ impl Drop for VisitorPermit {
     fn drop(&mut self) {
         self.credits.active.send_modify(|active| *active -= 1);
         self.credits.gauges.active.dec();
+        // Both transport handles dropped before this resource.
+        self.credits.released_at(Instant::now());
     }
 }
 

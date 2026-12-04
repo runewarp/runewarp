@@ -4,12 +4,14 @@
 //! non-empty opaque revision plus a present `input` object. Role-specific
 //! `input` schema checks live in [`super::input`]. Complete snapshot bytes are
 //! bounded before any parsing. The envelope keeps `input` as raw JSON borrowed
-//! from the event data, so no generic JSON tree is built.
+//! from the event data, so no generic JSON tree is built, after checking it refuses
+//! nothing a tree would refuse.
 
 use std::fmt;
 
 use crate::opaque_control_token::{OpaqueControlTokenError, validate_opaque_control_token};
 use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
@@ -91,6 +93,9 @@ pub(crate) fn parse_snapshot_event<'a>(
         });
     }
 
+    // Two passes over at most the byte limit: the first checks `input` as a JSON tree
+    // would, the second borrows it raw.
+    serde_json::from_str::<CheckedEnvelope>(data).map_err(|_| SnapshotError::InvalidJson)?;
     let raw: RawSnapshot = serde_json::from_str(data).map_err(|_| SnapshotError::InvalidJson)?;
     let revision = raw.revision.ok_or(SnapshotError::MissingRevision)?;
     let revision_chars = revision.chars().count();
@@ -113,6 +118,120 @@ pub(crate) fn parse_snapshot_event<'a>(
     }
 
     Ok(SnapshotEnvelope { revision, input })
+}
+
+/// Reads a snapshot the way decoding `input` into a JSON tree would, keeping nothing. That
+/// refuses the same `input` content a tree refuses: out-of-range numbers, invalid string
+/// escapes and nesting past serde_json's depth limit. Other envelope fields are skipped
+/// unread, as the envelope always skipped them.
+struct CheckedEnvelope;
+
+impl<'de> Deserialize<'de> for CheckedEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_struct("snapshot", &[], CheckedEnvelope)
+    }
+}
+
+impl<'de> Visitor<'de> for CheckedEnvelope {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a snapshot envelope")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(is_input) = map.next_key_seed(IsInput)? {
+            if is_input {
+                map.next_value::<Checked>()?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// serde also reads a struct from an array: `revision`, then `input`.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            seq.next_element::<Checked>()?;
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+        }
+        Ok(self)
+    }
+}
+
+/// Whether an envelope key is `input`.
+struct IsInput;
+
+impl<'de> DeserializeSeed<'de> for IsInput {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de> Visitor<'de> for IsInput {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a field name")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<bool, E> {
+        Ok(key == "input")
+    }
+}
+
+/// Any JSON value, fully read as a JSON tree reads it but not kept.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Checked)
+    }
+}
+
+impl<'de> Visitor<'de> for Checked {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Checked>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(self)
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +374,50 @@ mod tests {
             parse_snapshot_event(Some("snapshot"), &at_limit, &limits()).unwrap_err(),
             SnapshotError::InvalidJson
         );
+    }
+
+    #[test]
+    fn input_a_json_tree_refused_still_fails_the_session() {
+        /// The envelope before #290, which decoded `input` into a `Value` tree.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            #[allow(dead_code)]
+            revision: Option<String>,
+            #[allow(dead_code)]
+            input: Option<serde_json::Value>,
+        }
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let mut inputs = vec![
+            r#"{"x":1e400}"#.to_owned(),
+            r#"{"x":"\ud800"}"#.to_owned(),
+            r#"{"\ud800":1}"#.to_owned(),
+            r#"{"x":[1,2,{"y":-1e999}]}"#.to_owned(),
+        ];
+        inputs.extend((118..=132).map(|depth| format!(r#"{{"x":{}}}"#, nested(depth))));
+        let mut refused = 0;
+        for input in inputs {
+            let payload = format!(r#"{{"revision":"rev-1","input":{input}}}"#);
+            let before = serde_json::from_str::<Before>(&payload);
+            let now = parse_snapshot_event(Some("snapshot"), &payload, &limits());
+            match before {
+                Ok(_) => assert!(now.is_ok(), "{input}"),
+                Err(_) => {
+                    refused += 1;
+                    assert_eq!(now.unwrap_err(), SnapshotError::InvalidJson, "{input}");
+                }
+            }
+        }
+        assert!(
+            refused > 4,
+            "the depth range must cross the recursion limit"
+        );
+
+        // Unknown envelope fields were skipped unchecked before, and still are.
+        let payload = format!(
+            r#"{{"revision":"rev-1","input":{{}},"x":1e400,"y":{}}}"#,
+            nested(200)
+        );
+        assert!(serde_json::from_str::<Before>(&payload).is_ok());
+        parse_snapshot_event(Some("snapshot"), &payload, &limits()).unwrap();
     }
 }

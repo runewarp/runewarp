@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry makes the input `Rejected`. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A field repeated in one `input` object or Tunnel entry keeps its last value. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -285,7 +285,7 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 
 Static Endpoint configuration uses the same production ceiling of 256 Relay addresses to bound assigned-address fanout, with a minimum of one. Managed assignments still allow an empty list.
 
-The snapshot byte limit is checked before any parsing. Core then decodes `input` straight into its known fields and skips unknown fields without keeping them, so the byte limit also bounds decoding. A snapshot at every count limit with every value at its longest, such as 4,096 Tunnels each with a 128-character ID, a 253-byte hostname and an identity, comes to about 2.1 MB, or 2.5 MB pretty-printed.
+The snapshot byte limit is checked before any parsing. Core then decodes `input` straight into its known fields and skips unknown fields without keeping them, so the byte limit also bounds decoding. `input` content that a JSON tree would refuse, such as an out-of-range number or nesting deeper than 128 levels, still fails the session, even inside an unknown field. A snapshot at every count limit with every value at its longest, such as 4,096 Tunnels each with a 128-character ID, a 253-byte hostname and an identity, comes to about 2.1 MB, or 2.5 MB pretty-printed.
 
 Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
 

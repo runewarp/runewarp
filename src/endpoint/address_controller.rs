@@ -1,7 +1,7 @@
 //! Endpoint **Address controller** owning the complete assigned **Relay address**
 //! lifecycle: maintenance intent, address workers, **Retiring**, **Assignment
 //! convergence**, managed apply acknowledgment, fatal worker completion, static
-//! **Endpoint readiness** policy, and shutdown draining.
+//! **Endpoint readiness** policy, the address-worker budget, and shutdown draining.
 //!
 //! Static Endpoint startup seeds the controller from configured **Relay addresses**
 //! via [`AddressController::for_static`] and [`AddressController::seed_configured`].
@@ -25,6 +25,12 @@ use super::managed_adapter::EndpointAssignmentApply;
 use crate::RelayAddress;
 use crate::shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 
+/// Most address workers, Maintaining and Retiring together, one controller keeps: twice the
+/// largest assignment, so an assignment always fits beside the Retiring workers of the one
+/// before it.
+pub(crate) const MAX_ADDRESS_WORKERS: usize =
+    2 * crate::relay_address::MAX_ENDPOINT_RELAY_ADDRESSES;
+
 /// Spawns one address worker for a normalized **Relay address**.
 pub type AddressWorkerFactory = Arc<
     dyn Fn(RelayAddress, AddressWorkerControl) -> BoxFuture<'static, Result<(), String>>
@@ -37,8 +43,9 @@ pub type AddressWorkerFactory = Arc<
 pub enum MaintenanceIntent {
     /// Dial and reconnect as needed.
     Maintain,
-    /// Stop dialing and reconnecting; leave any live connection until remote close
-    /// or process shutdown.
+    /// Stop dialing and reconnecting; leave any live connection until remote close,
+    /// process shutdown, or the controller closes it to stay within
+    /// [`MAX_ADDRESS_WORKERS`].
     Retire,
 }
 
@@ -131,6 +138,9 @@ impl AddressWorkerControl {
 struct WorkerSlot {
     maintenance_tx: watch::Sender<MaintenanceIntent>,
     generation: u64,
+    /// Order in which the worker last became Retiring; `None` while Maintaining.
+    retired: Option<u64>,
+    task: tokio::task::AbortHandle,
 }
 
 type RunningWorker = BoxFuture<'static, (RelayAddress, u64, Result<(), String>)>;
@@ -164,6 +174,7 @@ pub struct AddressController {
     shutdown_rx: watch::Receiver<bool>,
     orderly: OrderlyShutdown,
     next_generation: u64,
+    next_retirement: u64,
     mode: ControllerMode,
     shared_worker_count: Arc<AtomicUsize>,
 }
@@ -245,6 +256,7 @@ impl AddressController {
                 crate::relay::QUIC_CLOSE_FLUSH_DURATION,
             ),
             next_generation: 1,
+            next_retirement: 0,
             mode,
             shared_worker_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -391,8 +403,7 @@ impl AddressController {
                 if current == MaintenanceIntent::Maintain {
                     return false;
                 }
-                let _ = slot.maintenance_tx.send(MaintenanceIntent::Maintain);
-                return true;
+                return self.re_adopt(&address);
             }
             self.workers.remove(&address);
             self.decrement_shared_worker_count();
@@ -411,13 +422,18 @@ impl AddressController {
     ///
     /// Establishing / reconnecting workers should exit after observing
     /// [`MaintenanceIntent::Retire`]. Connected workers stay Retiring until remote
-    /// closure or process shutdown. Returns `false` when no live worker exists.
-    pub fn remove(&self, address: &RelayAddress) -> bool {
-        let Some(slot) = self.workers.get(address) else {
+    /// closure, process shutdown, or a budget close. Returns `false` when no live worker
+    /// exists.
+    pub fn remove(&mut self, address: &RelayAddress) -> bool {
+        let Some(slot) = self.workers.get_mut(address) else {
             return false;
         };
         if !slot.is_live() {
             return false;
+        }
+        if slot.retired.is_none() {
+            slot.retired = Some(self.next_retirement);
+            self.next_retirement += 1;
         }
         let _ = slot.maintenance_tx.send(MaintenanceIntent::Retire);
         true
@@ -426,13 +442,14 @@ impl AddressController {
     /// Restore maintenance for a live Retiring address without starting a second dial loop.
     ///
     /// Returns `false` when no live Retiring worker exists for `address`.
-    pub fn re_adopt(&self, address: &RelayAddress) -> bool {
-        let Some(slot) = self.workers.get(address) else {
+    pub fn re_adopt(&mut self, address: &RelayAddress) -> bool {
+        let Some(slot) = self.workers.get_mut(address) else {
             return false;
         };
         if !slot.is_live() || *slot.maintenance_tx.borrow() != MaintenanceIntent::Retire {
             return false;
         }
+        slot.retired = None;
         let _ = slot.maintenance_tx.send(MaintenanceIntent::Maintain);
         true
     }
@@ -629,6 +646,7 @@ impl AddressController {
         let worker_address = address.clone();
         let future = spawn(address.clone(), control);
         let join = tokio::spawn(future);
+        let task = join.abort_handle();
         self.running.push(Box::pin(async move {
             let result = match join.await {
                 Ok(result) => result,
@@ -641,9 +659,48 @@ impl AddressController {
             WorkerSlot {
                 maintenance_tx,
                 generation,
+                retired: None,
+                task,
             },
         );
         self.increment_shared_worker_count();
+        self.close_retiring_over_budget();
+    }
+
+    /// Close the oldest Retiring workers, by retirement order, until live workers fit
+    /// [`MAX_ADDRESS_WORKERS`]. Maintaining workers are never closed here.
+    ///
+    /// Aborting the worker drops its Tunnel connections, which closes them at once. Its slot
+    /// goes now, so a later assignment of the address starts a fresh worker.
+    fn close_retiring_over_budget(&mut self) {
+        let mut live = self.workers.values().filter(|slot| slot.is_live()).count();
+        while live > MAX_ADDRESS_WORKERS {
+            let Some(address) = self
+                .workers
+                .iter()
+                .filter(|(_, slot)| slot.is_live())
+                .filter_map(|(address, slot)| slot.retired.map(|retired| (retired, address)))
+                .min_by_key(|(retired, _)| *retired)
+                .map(|(_, address)| address.clone())
+            else {
+                return;
+            };
+            if let Some(slot) = self.workers.remove(&address) {
+                slot.task.abort();
+            }
+            self.decrement_shared_worker_count();
+            live -= 1;
+            if let Some(tracker) = self.convergence_tracker()
+                && let Some(status) = tracker.mark_disconnected(&address)
+            {
+                crate::runtime_log::endpoint_assignment_convergence(status);
+            }
+            crate::runtime_log::endpoint_tunnel_retiring_closed(&format!(
+                "{}:{}",
+                address.hostname().as_str(),
+                address.port()
+            ));
+        }
     }
 }
 
@@ -1675,6 +1732,248 @@ mod tests {
 
         shutdown.request();
         runtime.await.expect("runtime join").expect("drain");
+    }
+
+    #[tokio::test]
+    async fn successive_disjoint_assignments_close_the_oldest_retiring_workers_first() {
+        let workers = ConnectedWorkers::default();
+        let (mut controller, mut adapter) = AddressController::for_managed(workers.factory());
+        let view = controller.view();
+        let shutdown = controller.shutdown_handle();
+        let runtime = tokio::spawn(async move { controller.run().await });
+
+        let first = addresses("first", 256);
+        let second = addresses("second", 255);
+        let third = addresses("third", 256);
+        let fourth = addresses("fourth", 256);
+        let kept = first[0].clone();
+
+        workers.apply(&mut adapter, &view, &first, 256).await;
+        // `kept` stays assigned while the rest of `first` retires.
+        let second_assignment: Vec<_> = std::iter::once(kept.clone())
+            .chain(second.iter().cloned())
+            .collect();
+        workers
+            .apply(&mut adapter, &view, &second_assignment, 511)
+            .await;
+        // 767 workers would exceed the budget: the 255 retired first close, not `kept` or
+        // `second`, which retired later.
+        workers.apply(&mut adapter, &view, &third, 512).await;
+        workers
+            .wait_for_live(&[second_assignment.as_slice(), third.as_slice()].concat())
+            .await;
+        workers.apply(&mut adapter, &view, &fourth, 512).await;
+        workers
+            .wait_for_live(&[third.as_slice(), fourth.as_slice()].concat())
+            .await;
+
+        shutdown.request();
+        runtime.await.expect("runtime join").expect("drain");
+    }
+
+    #[tokio::test]
+    async fn retiring_workers_re_adopt_close_remotely_and_recover_within_the_budget() {
+        let workers = ConnectedWorkers::default();
+        let (mut controller, mut adapter) = AddressController::for_managed(workers.factory());
+        let view = controller.view();
+        let shutdown = controller.shutdown_handle();
+        let runtime = tokio::spawn(async move { controller.run().await });
+
+        let first = addresses("first", 256);
+        let second = addresses("second", 256);
+        let third = addresses("third", 256);
+        let readopted = first[0].clone();
+        let remotely_closed = first[1].clone();
+
+        workers.apply(&mut adapter, &view, &first, 256).await;
+        workers.apply(&mut adapter, &view, &second, 512).await;
+
+        // Re-adoption: a Retiring address returns without a second worker, and the address it
+        // replaces retires in its place. The total stays at the budget.
+        let mut readopting = second.clone();
+        let swapped_out = readopting[0].clone();
+        readopting[0] = readopted.clone();
+        workers.apply(&mut adapter, &view, &readopting, 512).await;
+        assert_eq!(workers.starts(&readopted), 1);
+
+        // Remote closure ends a Retiring worker and frees its place.
+        workers.close_remotely(&remotely_closed);
+        wait_until_or("the remotely closed worker is reaped", || {
+            view.worker_count() == 511
+        })
+        .await;
+
+        // 767 workers would exceed the budget. The 254 workers retired with `first` and
+        // `swapped_out`, retired next, close; `readopting` retired last and stays.
+        workers.apply(&mut adapter, &view, &third, 512).await;
+        workers
+            .wait_for_live(&[readopting.as_slice(), third.as_slice()].concat())
+            .await;
+        assert_eq!(workers.starts(&swapped_out), 1);
+
+        // Recovery: `first` returns. `readopted` re-adopts its live worker; closed addresses
+        // start fresh workers. A closed worker's connection no longer counts, so a fresh worker
+        // that has not connected keeps the assignment from converging.
+        let reconnecting = first[2].clone();
+        workers.stall_connect(&reconnecting);
+        workers.apply(&mut adapter, &view, &first, 512).await;
+        assert_eq!(workers.starts(&readopted), 1);
+        assert_eq!(workers.starts(&remotely_closed), 2);
+        assert_eq!(workers.starts(&reconnecting), 2);
+        workers
+            .wait_for_live(&[first.as_slice(), third.as_slice()].concat())
+            .await;
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            view.assignment_convergence(),
+            EndpointAssignmentConvergence::PartiallyConverged
+        );
+        workers.release_connect(&reconnecting);
+        wait_until_or("the recovered assignment converges", || {
+            view.assignment_convergence() == EndpointAssignmentConvergence::Converged
+        })
+        .await;
+
+        shutdown.request();
+        runtime.await.expect("runtime join").expect("drain");
+    }
+
+    fn addresses(prefix: &str, count: usize) -> Vec<RelayAddress> {
+        (0..count)
+            .map(|index| address(&format!("{prefix}-{index}.example.test")))
+            .collect()
+    }
+
+    /// Workers that connect at once and, like a Connected Retiring worker, stay live after
+    /// Retire until remote closure or shutdown.
+    #[derive(Clone, Default)]
+    struct ConnectedWorkers {
+        state: Arc<std::sync::Mutex<ConnectedWorkersState>>,
+    }
+
+    #[derive(Default)]
+    struct ConnectedWorkersState {
+        starts: HashMap<RelayAddress, usize>,
+        live: HashMap<RelayAddress, usize>,
+        remote_closures: HashMap<RelayAddress, Arc<tokio::sync::Notify>>,
+        /// Addresses whose next worker waits to connect until released.
+        stalled: HashMap<RelayAddress, Arc<tokio::sync::Notify>>,
+    }
+
+    /// Counts a worker live until its task ends, however it ends.
+    struct LiveWorker {
+        workers: ConnectedWorkers,
+        address: RelayAddress,
+    }
+
+    impl Drop for LiveWorker {
+        fn drop(&mut self) {
+            let mut state = self.workers.lock();
+            if let Some(count) = state.live.get_mut(&self.address) {
+                *count -= 1;
+                if *count == 0 {
+                    state.live.remove(&self.address);
+                }
+            }
+        }
+    }
+
+    impl ConnectedWorkers {
+        fn lock(&self) -> std::sync::MutexGuard<'_, ConnectedWorkersState> {
+            self.state.lock().expect("worker state")
+        }
+
+        fn factory(&self) -> AddressWorkerFactory {
+            let workers = self.clone();
+            Arc::new(move |relay_address, control| {
+                let remote_closure = Arc::new(tokio::sync::Notify::new());
+                let stalled;
+                {
+                    let mut state = workers.lock();
+                    *state.starts.entry(relay_address.clone()).or_default() += 1;
+                    *state.live.entry(relay_address.clone()).or_default() += 1;
+                    state
+                        .remote_closures
+                        .insert(relay_address.clone(), Arc::clone(&remote_closure));
+                    stalled = state.stalled.get(&relay_address).cloned();
+                }
+                let live = LiveWorker {
+                    workers: workers.clone(),
+                    address: relay_address.clone(),
+                };
+                async move {
+                    let _live = live;
+                    if let Some(stalled) = stalled {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&control) => return Ok(()),
+                            _ = stalled.notified() => {}
+                        }
+                    }
+                    let _ = control.observe_connected(&relay_address);
+                    tokio::select! {
+                        _ = wait_for_shutdown(&control) => {}
+                        _ = remote_closure.notified() => {}
+                    }
+                    let _ = control.observe_disconnected(&relay_address);
+                    Ok(())
+                }
+                .boxed()
+            })
+        }
+
+        fn starts(&self, address: &RelayAddress) -> usize {
+            self.lock().starts.get(address).copied().unwrap_or(0)
+        }
+
+        fn stall_connect(&self, address: &RelayAddress) {
+            self.lock()
+                .stalled
+                .insert(address.clone(), Arc::new(tokio::sync::Notify::new()));
+        }
+
+        fn release_connect(&self, address: &RelayAddress) {
+            let stalled = self.lock().stalled.remove(address);
+            stalled.expect("stalled address").notify_one();
+        }
+
+        fn close_remotely(&self, address: &RelayAddress) {
+            let closure = self.lock().remote_closures.get(address).cloned();
+            closure.expect("worker started").notify_one();
+        }
+
+        /// Apply `assignment`, then check the controller holds `workers` slots with every
+        /// assigned address live: Maintaining workers never close for the budget.
+        async fn apply(
+            &self,
+            adapter: &mut crate::EndpointAssignmentAdapter,
+            view: &super::AddressControllerView,
+            assignment: &[RelayAddress],
+            workers: usize,
+        ) {
+            apply_relays(adapter, assignment).await;
+            assert_eq!(view.worker_count(), workers);
+            assert!(view.worker_count() <= super::MAX_ADDRESS_WORKERS);
+            let live = || {
+                let state = self.lock();
+                assignment
+                    .iter()
+                    .all(|address| state.live.get(address) == Some(&1))
+            };
+            wait_until_or("every assigned address is live", live).await;
+        }
+
+        /// Wait until exactly `expected` addresses have live workers.
+        async fn wait_for_live(&self, expected: &[RelayAddress]) {
+            let expected: std::collections::HashSet<_> = expected.iter().cloned().collect();
+            wait_until_or("only the expected workers are live", || {
+                let state = self.lock();
+                state.live.len() == expected.len()
+                    && expected
+                        .iter()
+                        .all(|address| state.live.get(address) == Some(&1))
+            })
+            .await;
+        }
     }
 
     async fn wait_for_shutdown(control: &AddressWorkerControl) {

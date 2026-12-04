@@ -62,9 +62,10 @@ Runtime diagnostics follow the same boundary.
 - decrypted application plaintext
 - Control snapshot input and opaque revision values
 - remote socket addresses for Relay tunnel lifecycle or forwarded-route events
+
 ### Panic reports
 
-A panic message may carry peer-derived data, such as a hostname or address, and Rust's default panic hook prints it to stderr. The `runewarp` binary replaces that hook at startup, before any runtime task runs. Its report keeps the thread name, the source location and, when `RUST_BACKTRACE` asks for one, the stack backtrace, and never the message:
+A panic message may carry peer-derived data, such as a hostname or address, and Rust's default panic hook prints it to stderr. The `runewarp` binary replaces that hook at startup, before it builds the Tokio runtime. Its report keeps the thread name and the source location, and never the message. `RUST_BACKTRACE` controls the stack backtrace as it does for the default hook (`1` or any other value for short, `full` for full, unset or `0` for none, with the same hints), though a short backtrace still lists the runtime frames that the default hook trims. `RUST_LIB_BACKTRACE` has no effect on it:
 
 ```text
 thread 'tokio-runtime-worker' panicked at src/relay.rs:123:45; message omitted

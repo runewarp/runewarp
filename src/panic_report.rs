@@ -2,14 +2,27 @@
 //!
 //! Rust's default hook prints the panic message, which may carry peer-derived
 //! data such as a hostname or address. This hook keeps the thread name, the
-//! source location and, when `RUST_BACKTRACE` asks for one, the backtrace, but
-//! never the message. Only the binary installs it; the library leaves the host
-//! process's hook alone.
+//! source location, the backtrace `RUST_BACKTRACE` asks for and the default
+//! hook's hints, but never the message. Only the binary installs it; the
+//! library leaves the host process's hook alone.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
+use std::backtrace::Backtrace;
+use std::env;
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::panic::{self, Location, PanicHookInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+
+/// The default hook's hints, printed under the same conditions.
+const BACKTRACE_HINT: &str =
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+const SHORT_BACKTRACE_HINT: &str =
+    "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n";
+
+/// Whether no panic has been reported yet. Like the default hook, the report
+/// gives the `RUST_BACKTRACE=1` hint only once per process.
+static FIRST_PANIC: AtomicBool = AtomicBool::new(true);
 
 /// Replaces Rust's default panic hook for this process.
 pub(crate) fn install() {
@@ -19,13 +32,47 @@ pub(crate) fn install() {
 fn report(info: &PanicHookInfo<'_>) {
     let current = thread::current();
     let mut report = render(current.name(), info.location());
-    let backtrace = Backtrace::capture();
-    if backtrace.status() == BacktraceStatus::Captured {
-        report.push_str(&format!("stack backtrace:\n{backtrace}\n"));
+    match backtrace_style(env::var_os("RUST_BACKTRACE").as_deref()) {
+        BacktraceStyle::Off => {
+            if FIRST_PANIC.swap(false, Ordering::Relaxed) {
+                report.push_str(BACKTRACE_HINT);
+            }
+        }
+        BacktraceStyle::Short => {
+            report.push_str(&format!(
+                "stack backtrace:\n{}\n",
+                Backtrace::force_capture()
+            ));
+            report.push_str(SHORT_BACKTRACE_HINT);
+        }
+        BacktraceStyle::Full => {
+            report.push_str(&format!(
+                "stack backtrace:\n{:#}\n",
+                Backtrace::force_capture()
+            ));
+        }
     }
     // One write keeps concurrent reports from interleaving. A failed write has
     // nowhere better to go.
     let _ = io::stderr().lock().write_all(report.as_bytes());
+}
+
+/// How much backtrace a report carries, chosen from `RUST_BACKTRACE` exactly
+/// as the default hook chooses it. `RUST_LIB_BACKTRACE` plays no part.
+#[derive(Debug, PartialEq, Eq)]
+enum BacktraceStyle {
+    Off,
+    Short,
+    Full,
+}
+
+fn backtrace_style(value: Option<&OsStr>) -> BacktraceStyle {
+    match value {
+        None => BacktraceStyle::Off,
+        Some(value) if value == "0" => BacktraceStyle::Off,
+        Some(value) if value == "full" => BacktraceStyle::Full,
+        Some(_) => BacktraceStyle::Short,
+    }
 }
 
 fn render(thread: Option<&str>, location: Option<&Location<'_>>) -> String {
@@ -39,6 +86,7 @@ fn render(thread: Option<&str>, location: Option<&Location<'_>>) -> String {
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::ffi::OsStr;
     use std::process::Command;
     use std::thread;
 
@@ -89,22 +137,86 @@ mod tests {
     }
 
     #[test]
+    fn backtrace_style_follows_rust_backtrace_like_the_default_hook() {
+        assert_eq!(backtrace_style(None), BacktraceStyle::Off);
+        assert_eq!(backtrace_style(Some(OsStr::new("0"))), BacktraceStyle::Off);
+        assert_eq!(
+            backtrace_style(Some(OsStr::new("1"))),
+            BacktraceStyle::Short
+        );
+        assert_eq!(
+            backtrace_style(Some(OsStr::new("full"))),
+            BacktraceStyle::Full
+        );
+    }
+
+    #[test]
     fn installed_hook_keeps_peer_data_out_of_stderr() -> Result<(), Box<dyn std::error::Error>> {
+        let stderr = child_stderr(&[])?;
+
+        let report = stderr
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!("thread 'peer-task' panicked at {}:", file!()))
+            })
+            .ok_or("no panic report")?;
+        let (position, rest) = report.split_once(';').ok_or("no position")?;
+        let (line, column) = position.split_once(':').ok_or("no column")?;
+        line.parse::<u32>()?;
+        column.parse::<u32>()?;
+        assert_eq!(rest, " message omitted", "{stderr}");
+        assert!(stderr.contains(BACKTRACE_HINT), "{stderr}");
+        assert!(!stderr.contains("stack backtrace:"), "{stderr}");
+        assert_no_peer_data(&stderr);
+        Ok(())
+    }
+
+    #[test]
+    fn installed_hook_prints_a_short_backtrace_for_rust_backtrace_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stderr = child_stderr(&[("RUST_BACKTRACE", "1"), ("RUST_LIB_BACKTRACE", "0")])?;
+
+        assert!(
+            stderr.contains("message omitted\nstack backtrace:\n"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(SHORT_BACKTRACE_HINT), "{stderr}");
+        assert_no_peer_data(&stderr);
+        Ok(())
+    }
+
+    #[test]
+    fn installed_hook_prints_a_full_backtrace_without_the_short_hint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stderr = child_stderr(&[("RUST_BACKTRACE", "full")])?;
+
+        assert!(
+            stderr.contains("message omitted\nstack backtrace:\n"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(SHORT_BACKTRACE_HINT), "{stderr}");
+        assert_no_peer_data(&stderr);
+        Ok(())
+    }
+
+    /// Runs `child_panics_with_peer_data` in a fresh process with only the
+    /// given backtrace variables set, and returns its stderr.
+    fn child_stderr(vars: &[(&str, &str)]) -> Result<String, Box<dyn std::error::Error>> {
         let output = Command::new(env::current_exe()?)
             .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, "1")
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .envs(vars.iter().copied())
             .output()?;
         let stderr = String::from_utf8(output.stderr)?;
-
         assert!(output.status.success(), "child failed: {stderr}");
-        assert!(
-            stderr.contains(&format!("thread 'peer-task' panicked at {}:", file!())),
-            "{stderr}"
-        );
-        assert!(stderr.contains("message omitted"), "{stderr}");
+        Ok(stderr)
+    }
+
+    fn assert_no_peer_data(stderr: &str) {
         assert!(!stderr.contains("visitor.example.com"), "{stderr}");
         assert!(!stderr.contains("203.0.113.7"), "{stderr}");
         assert!(!stderr.contains("second line"), "{stderr}");
-        Ok(())
     }
 }

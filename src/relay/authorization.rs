@@ -294,11 +294,14 @@ fn build_authorization_maps(
             }
             endpoint_identity_to_tunnel.insert(endpoint_identity.clone(), index);
         }
-        for hostname in &tunnel.public_hostnames {
+        for (position, hostname) in tunnel.public_hostnames.iter().enumerate() {
             if hostname.is_exactly(relay_hostname.as_str()) {
+                // Managed rejections are logged, so name the position rather than the value.
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("tunnel[].hostnames must not include hostname `{relay_hostname}`"),
+                    format!(
+                        "tunnels[{index}].hostnames[{position}] must not be the Relay hostname"
+                    ),
                 ));
             }
             public_hostname_to_tunnel
@@ -720,7 +723,7 @@ mod wildcard_tests {
 
         assert_eq!(
             error.to_string(),
-            format!("tunnel[].hostnames must not include hostname `{RELAY_HOSTNAME}`")
+            "tunnels[0].hostnames[1] must not be the Relay hostname"
         );
     }
 

@@ -9,8 +9,6 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use super::input::InputError;
 use super::limits::ManagedSessionLimits;
 use super::state::RoleState;
@@ -42,8 +40,8 @@ impl std::error::Error for ApplyError {}
 pub trait RoleAdapter: Send {
     type Input: Send;
 
-    /// Validate role-specific snapshot `input` JSON.
-    fn parse_input(input: Value, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError>;
+    /// Validate role-specific snapshot `input`, given as the raw JSON text of that object.
+    fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError>;
 
     /// Atomically apply a validated input. Returning `Err` rejects the
     /// candidate without acknowledging its revision.

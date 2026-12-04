@@ -2,22 +2,24 @@
 //!
 //! Validates the shared envelope required to accept a downlink snapshot:
 //! non-empty opaque revision plus a present `input` object. Role-specific
-//! `input` schema checks live in [`super::input`]. Complete snapshot bytes and
-//! cumulative decoded allocation are bounded before role parsing.
+//! `input` schema checks live in [`super::input`]. Complete snapshot bytes are
+//! bounded before any parsing. The envelope keeps `input` as raw JSON borrowed
+//! from the event data, so the role decodes it straight into typed fields.
 
 use std::fmt;
 
 use crate::opaque_control_token::{OpaqueControlTokenError, validate_opaque_control_token};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 /// Validated v1 snapshot envelope from an SSE `snapshot` event.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SnapshotEnvelope {
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotEnvelope<'a> {
     pub revision: String,
-    pub input: Value,
+    /// Raw JSON text of the `input` object, borrowed from the event data.
+    pub input: &'a RawValue,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,7 +29,8 @@ pub(crate) enum SnapshotError {
     EmptyRevision,
     InvalidRevision(OpaqueControlTokenError),
     MissingInput,
-    UnknownEventType(String),
+    /// The event type is not kept: it is Control-supplied text and errors reach logs.
+    UnknownEventType,
     MissingEventType,
     LimitExceeded {
         limit: ManagedSessionLimitKind,
@@ -48,9 +51,7 @@ impl fmt::Display for SnapshotError {
             Self::MissingInput => {
                 formatter.write_str("snapshot input was missing or not an object")
             }
-            Self::UnknownEventType(event_type) => {
-                write!(formatter, "unknown SSE event type `{event_type}`")
-            }
+            Self::UnknownEventType => formatter.write_str("unknown SSE event type"),
             Self::MissingEventType => formatter.write_str("SSE event omitted event type"),
             Self::LimitExceeded { limit, value, max } => write!(
                 formatter,
@@ -64,20 +65,21 @@ impl fmt::Display for SnapshotError {
 impl std::error::Error for SnapshotError {}
 
 #[derive(Debug, Deserialize)]
-struct RawSnapshot {
+struct RawSnapshot<'a> {
     revision: Option<String>,
-    input: Option<Value>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
 }
 
 /// Interpret a completed SSE event as a v1 snapshot envelope.
-pub(crate) fn parse_snapshot_event(
+pub(crate) fn parse_snapshot_event<'a>(
     event_type: Option<&str>,
-    data: &str,
+    data: &'a str,
     limits: &ManagedSessionLimits,
-) -> Result<SnapshotEnvelope, SnapshotError> {
+) -> Result<SnapshotEnvelope<'a>, SnapshotError> {
     match event_type {
         Some("snapshot") => {}
-        Some(other) => return Err(SnapshotError::UnknownEventType(other.to_owned())),
+        Some(_) => return Err(SnapshotError::UnknownEventType),
         None => return Err(SnapshotError::MissingEventType),
     }
 
@@ -103,44 +105,18 @@ pub(crate) fn parse_snapshot_event(
         OpaqueControlTokenError::Empty => SnapshotError::EmptyRevision,
         other => SnapshotError::InvalidRevision(other),
     })?;
+    // `null` decodes as absent. A raw value holds no surrounding whitespace, so an object
+    // starts with `{`.
     let input = raw.input.ok_or(SnapshotError::MissingInput)?;
-    if !input.is_object() {
+    if !input.get().starts_with('{') {
         return Err(SnapshotError::MissingInput);
-    }
-
-    let decoded = data.len().saturating_add(estimate_json_allocation(&input));
-    if decoded > limits.max_decoded_allocation_bytes {
-        return Err(SnapshotError::LimitExceeded {
-            limit: ManagedSessionLimitKind::DecodedAllocationBytes,
-            value: decoded,
-            max: limits.max_decoded_allocation_bytes,
-        });
     }
 
     Ok(SnapshotEnvelope { revision, input })
 }
 
-/// Approximate retained allocation for a JSON value tree.
-pub(crate) fn estimate_json_allocation(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 1,
-        Value::Number(number) => number.to_string().len(),
-        Value::String(string) => string.len(),
-        Value::Array(items) => items
-            .iter()
-            .map(estimate_json_allocation)
-            .fold(items.len(), |acc, item| acc.saturating_add(item)),
-        Value::Object(map) => map.iter().fold(map.len(), |acc, (key, item)| {
-            acc.saturating_add(key.len())
-                .saturating_add(estimate_json_allocation(item))
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::{SnapshotError, parse_snapshot_event};
     use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
@@ -157,14 +133,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(envelope.revision, "rev-1");
-        assert_eq!(envelope.input, json!({"tunnels":[]}));
+        assert_eq!(envelope.input.get(), r#"{"tunnels":[]}"#);
     }
 
     #[test]
     fn rejects_unknown_event_types_and_missing_type() {
         assert_eq!(
             parse_snapshot_event(Some("patch"), "{}", &limits()).unwrap_err(),
-            SnapshotError::UnknownEventType("patch".to_owned())
+            SnapshotError::UnknownEventType
         );
         assert_eq!(
             parse_snapshot_event(None, "{}", &limits()).unwrap_err(),
@@ -199,6 +175,21 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(invalid_input, SnapshotError::MissingInput);
+        for input in ["[]", "\"{}\"", "1", "true"] {
+            let payload = format!(r#"{{"revision":"rev-1","input":{input}}}"#);
+            assert_eq!(
+                parse_snapshot_event(Some("snapshot"), &payload, &limits()).unwrap_err(),
+                SnapshotError::MissingInput,
+                "{input}"
+            );
+        }
+        let spaced = parse_snapshot_event(
+            Some("snapshot"),
+            "{\"revision\":\"rev-1\",\"input\" : \n {\"tunnels\":[]} }",
+            &limits(),
+        )
+        .unwrap();
+        assert_eq!(spaced.input.get(), r#"{"tunnels":[]}"#);
         assert_eq!(
             invalid_input.to_string(),
             "snapshot input was missing or not an object"
@@ -248,20 +239,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_decoded_allocation_budget() {
-        let limits = ManagedSessionLimits {
-            max_snapshot_bytes: 1024,
-            max_decoded_allocation_bytes: 40,
-            ..ManagedSessionLimits::default()
-        };
-        let payload =
-            r#"{"revision":"rev-1","input":{"tunnels":[],"pad":"abcdefghijklmnopqrstuvwxyz"}}"#;
-        assert!(matches!(
-            parse_snapshot_event(Some("snapshot"), payload, &limits).unwrap_err(),
+    fn rejects_a_snapshot_over_the_4_mib_default_before_parsing() {
+        // Not JSON at all: only a check made before parsing can name the byte limit.
+        let payload = "x".repeat(4 * 1024 * 1024 + 1);
+        assert_eq!(
+            parse_snapshot_event(Some("snapshot"), &payload, &limits()).unwrap_err(),
             SnapshotError::LimitExceeded {
-                limit: ManagedSessionLimitKind::DecodedAllocationBytes,
-                ..
+                limit: ManagedSessionLimitKind::SnapshotBytes,
+                value: 4 * 1024 * 1024 + 1,
+                max: 4 * 1024 * 1024,
             }
-        ));
+        );
+        let at_limit = "x".repeat(4 * 1024 * 1024);
+        assert_eq!(
+            parse_snapshot_event(Some("snapshot"), &at_limit, &limits()).unwrap_err(),
+            SnapshotError::InvalidJson
+        );
     }
 }

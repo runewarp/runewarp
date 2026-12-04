@@ -21,8 +21,6 @@ pub struct ManagedSessionLimits {
     pub max_sse_event_data_bytes: usize,
     /// Maximum complete snapshot JSON bytes.
     pub max_snapshot_bytes: usize,
-    /// Maximum cumulative decoded allocation while parsing a snapshot.
-    pub max_decoded_allocation_bytes: usize,
     /// Maximum opaque revision length in Unicode scalars.
     pub max_revision_chars: usize,
     /// Maximum tunnels in one Relay snapshot.
@@ -48,9 +46,8 @@ impl Default for ManagedSessionLimits {
         Self {
             max_sse_line_bytes: 4 * 1024,
             max_sse_event_type_bytes: 64,
-            max_sse_event_data_bytes: 1024 * 1024,
-            max_snapshot_bytes: 1024 * 1024,
-            max_decoded_allocation_bytes: 2 * 1024 * 1024,
+            max_sse_event_data_bytes: 4 * 1024 * 1024,
+            max_snapshot_bytes: 4 * 1024 * 1024,
             max_revision_chars: OPAQUE_CONTROL_TOKEN_MAX_CHARS,
             max_tunnels: 4_096,
             max_public_hostnames_total: 4_096,
@@ -93,7 +90,6 @@ pub enum ManagedSessionLimitKind {
     SseEventTypeBytes,
     SseEventDataBytes,
     SnapshotBytes,
-    DecodedAllocationBytes,
     RevisionChars,
     Tunnels,
     PublicHostnamesTotal,
@@ -120,7 +116,6 @@ impl ManagedSessionLimitKind {
             Self::SseEventTypeBytes => "sse-event-type-bytes",
             Self::SseEventDataBytes => "sse-event-data-bytes",
             Self::SnapshotBytes => "snapshot-bytes",
-            Self::DecodedAllocationBytes => "decoded-allocation-bytes",
             Self::RevisionChars => "revision-chars",
             Self::Tunnels => "tunnels",
             Self::PublicHostnamesTotal => "hostnames-total",
@@ -156,10 +151,6 @@ mod tests {
             "snapshot-bytes"
         );
         assert_eq!(
-            ManagedSessionLimitKind::DecodedAllocationBytes.as_str(),
-            "decoded-allocation-bytes"
-        );
-        assert_eq!(
             ManagedSessionLimitKind::RevisionChars.as_str(),
             "revision-chars"
         );
@@ -191,9 +182,8 @@ mod tests {
         let limits = ManagedSessionLimits::default();
         assert_eq!(limits.max_sse_line_bytes, 4 * 1024);
         assert_eq!(limits.max_sse_event_type_bytes, 64);
-        assert_eq!(limits.max_sse_event_data_bytes, 1024 * 1024);
-        assert_eq!(limits.max_snapshot_bytes, 1024 * 1024);
-        assert_eq!(limits.max_decoded_allocation_bytes, 2 * 1024 * 1024);
+        assert_eq!(limits.max_sse_event_data_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.max_snapshot_bytes, 4 * 1024 * 1024);
         assert_eq!(limits.max_revision_chars, OPAQUE_CONTROL_TOKEN_MAX_CHARS);
         assert_eq!(limits.max_tunnels, 4_096);
         assert_eq!(limits.max_public_hostnames_total, 4_096);

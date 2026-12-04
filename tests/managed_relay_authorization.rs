@@ -2413,3 +2413,64 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
     carve_backend.1.abort();
     harness.shutdown().await;
 }
+
+/// Marks the child process of the Relay-hostname redaction test.
+const RELAY_HOSTNAME_LOG_CHILD: &str = "RUNEWARP_RELAY_HOSTNAME_LOG_TEST_CHILD";
+const IDENTITY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+#[test]
+fn a_tunnel_claiming_the_relay_hostname_logs_its_position_not_the_hostname() {
+    const NAME: &str = "a_tunnel_claiming_the_relay_hostname_logs_its_position_not_the_hostname";
+    if std::env::var(RELAY_HOSTNAME_LOG_CHILD).is_ok() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // The process-wide logger on the real stderr, as `runewarp relay` installs it.
+                runewarp::runtime_log::install(runewarp::LogLevel::Info, runewarp::LogFormat::Json)
+                    .unwrap();
+                let mut harness = ManagedRelayHarness::start().await;
+                let hostname = RELAY_HOSTNAME.to_ascii_uppercase();
+                harness.push_authorization(
+                    "rev-bad",
+                    &format!(
+                        r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}","{hostname}."],"authorized_identities":["{IDENTITY}"]}}]}}"#
+                    ),
+                );
+                wait_for_rejected(&mut harness.event_rx, "rev-bad").await;
+                harness.shutdown().await;
+            });
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+        .env(RELAY_HOSTNAME_LOG_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    // Startup lines name the configured Relay hostname by design; the rejection must not.
+    let rejections = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["message"] == "managed session role input rejected")
+        .collect::<Vec<_>>();
+    assert_eq!(rejections.len(), 1, "{stderr}");
+    assert_eq!(
+        rejections[0]["error"], "tunnels[0].hostnames[1] must not be the Relay hostname",
+        "{stderr}"
+    );
+    assert!(
+        !rejections[0]
+            .to_string()
+            .to_ascii_lowercase()
+            .contains(RELAY_HOSTNAME),
+        "{stderr}"
+    );
+}

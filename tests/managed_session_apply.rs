@@ -39,9 +39,9 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use common::{
-    AcceptingEndpointAdapter, CONTROL_ALPN_H2, ControlMtlsMaterial, ENDPOINT_EVENTS_PATH,
-    ENDPOINT_STATE_PATH, PinnedSpkiAdmission, RELAY_EVENTS_PATH, RELAY_STATE_PATH,
-    generate_control_mtls_material, managed_fixture, write_control_ca_and_certs,
+    AcceptingEndpointAdapter, AcceptingRelayAdapter, CONTROL_ALPN_H2, ControlMtlsMaterial,
+    ENDPOINT_EVENTS_PATH, ENDPOINT_STATE_PATH, PinnedSpkiAdmission, RELAY_EVENTS_PATH,
+    RELAY_STATE_PATH, generate_control_mtls_material, managed_fixture, write_control_ca_and_certs,
 };
 
 #[derive(Clone, Debug)]
@@ -423,7 +423,7 @@ impl RoleAdapter for RecordingAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -466,7 +466,7 @@ impl RoleAdapter for GatedAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -525,7 +525,7 @@ impl RoleAdapter for FactReportingAdapter {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_relay_input(input, limits)
@@ -1909,6 +1909,138 @@ async fn snapshot_byte_limit_replaces_session() {
     fixture.shutdown().await;
 }
 
+/// Records how many Tunnels, Public hostnames and Endpoint identities each applied input had.
+struct CountingRelayAdapter {
+    applied: Arc<Mutex<Vec<(usize, usize, usize)>>>,
+}
+
+impl RoleAdapter for CountingRelayAdapter {
+    type Input = RelayManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &runewarp::ManagedSessionLimits,
+    ) -> Result<Self::Input, runewarp::InputError> {
+        parse_relay_input(input, limits)
+    }
+
+    async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
+        let count = |each: fn(&runewarp::RelayTunnelConfig) -> usize| {
+            input.tunnels.iter().map(each).sum::<usize>()
+        };
+        self.applied.lock().unwrap().push((
+            input.tunnels.len(),
+            count(|tunnel| tunnel.public_hostnames.len()),
+            count(|tunnel| tunnel.authorized_endpoint_identities.len()),
+        ));
+        Ok(())
+    }
+}
+
+/// A Relay snapshot at every total cardinality maximum, with every value at its longest:
+/// 4,096 Tunnels with 128-character IDs, 4,096 253-byte Public hostnames and 4,096 Endpoint
+/// identities. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
+/// 4 KiB SSE line limit.
+fn maximum_relay_snapshot_sse() -> String {
+    let label = |fill: char, len: usize| fill.to_string().repeat(len);
+    let tunnels = (0..4_096)
+        .map(|index| {
+            json!({
+                "id": format!("{index:05}{}", label('t', 123)),
+                "hostnames": [format!(
+                    "{index:05}{}.{}.{}.{}",
+                    label('a', 58),
+                    label('b', 63),
+                    label('c', 63),
+                    label('d', 61),
+                )],
+                "authorized_identities": [format!("{index:064x}")],
+                "http_redirect": true,
+            })
+        })
+        .collect::<Vec<_>>();
+    let snapshot = json!({
+        "revision": label('r', 128),
+        "input": {
+            "tunnels": tunnels,
+            "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
+            "drain": false,
+        },
+    });
+    let pretty = serde_json::to_string_pretty(&snapshot).unwrap();
+    assert!(pretty.len() > 2 * 1024 * 1024, "{}", pretty.len());
+    let mut sse = String::from("event: snapshot\n");
+    for line in pretty.lines() {
+        sse.push_str("data: ");
+        sse.push_str(line);
+        sse.push('\n');
+    }
+    sse.push('\n');
+    sse
+}
+
+#[tokio::test]
+async fn snapshot_at_every_cardinality_maximum_with_longest_values_applies() {
+    let material = generate_control_mtls_material("runewarp-relay-a");
+    let fixture = ControlFixture::start(&material, vec![maximum_relay_snapshot_sse()]).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay,
+        session_material,
+    )
+    .unwrap();
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = CountingRelayAdapter {
+        applied: applied.clone(),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    let event = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match event_rx.recv().await {
+                Some(event @ ManagedSessionEvent::Applied { .. })
+                | Some(event @ ManagedSessionEvent::Rejected { .. })
+                | Some(event @ ManagedSessionEvent::Reconnecting { .. }) => break event,
+                Some(_) => {}
+                None => panic!("session ended"),
+            }
+        }
+    })
+    .await
+    .expect("the maximum snapshot must be handled");
+    assert_eq!(
+        event,
+        ManagedSessionEvent::Applied {
+            revision: "r".repeat(128)
+        }
+    );
+    assert_eq!(*applied.lock().unwrap(), [(4_096, 4_096, 4_096)]);
+
+    let _ = stop_tx.send(());
+    let _ = runner.await;
+    fixture.shutdown().await;
+}
+
 /// Applies inputs without Relay addresses and rejects the rest.
 struct EmptyOnlyAdapter;
 
@@ -1916,7 +2048,7 @@ impl RoleAdapter for EmptyOnlyAdapter {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -2571,7 +2703,7 @@ impl RoleAdapter for FixedStateAdapter<RelayManagedInput> {
     type Input = RelayManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_relay_input(input, limits)
@@ -2591,7 +2723,7 @@ impl RoleAdapter for FixedStateAdapter<EndpointManagedInput> {
     type Input = EndpointManagedInput;
 
     fn parse_input(
-        input: Value,
+        input: &str,
         limits: &runewarp::ManagedSessionLimits,
     ) -> Result<Self::Input, runewarp::InputError> {
         parse_endpoint_input(input, limits)
@@ -2722,4 +2854,229 @@ async fn endpoint_sessions_use_endpoint_paths_and_send_fixture_state_documents()
         );
         assert_eq!(adapter.applied.lock().unwrap().len(), 1, "{snapshot}");
     }
+}
+
+/// Mode of the child process in the rejected-input redaction test.
+const REDACTION_CHILD: &str = "RUNEWARP_REDACTION_TEST_CHILD";
+
+const IDENTITY_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// Every rejected value carries this marker, so finding it in a log line means a value leaked.
+const LEAK: &str = "leak";
+/// A valid Endpoint identity rejected only as a duplicate; it has no room for the marker.
+const LEAK_IDENTITY: &str = "1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
+
+#[test]
+fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
+    const NAME: &str = "rejected_input_logs_carry_field_paths_but_no_values_or_control_characters";
+    if let Ok(mode) = std::env::var(REDACTION_CHILD) {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(reject_inputs_with_logs(mode == "json"));
+        return;
+    }
+    // Each child installs the process-wide logger on its real stderr, as `runewarp` does.
+    let run_child = |mode: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+            .env(REDACTION_CHILD, mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        assert!(
+            !stderr.to_ascii_lowercase().contains(LEAK) && !stderr.contains(LEAK_IDENTITY),
+            "a rejected value reached the logs:\n{stderr}"
+        );
+        assert!(
+            !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "a control character reached the logs:\n{stderr:?}"
+        );
+        stderr
+    };
+
+    let stderr = run_child("json");
+    let lines = stderr
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap_or_else(|_| panic!("{line}")))
+        .collect::<Vec<_>>();
+    let errors = |message: &str| {
+        lines
+            .iter()
+            .filter(|line| line["message"] == message)
+            .map(|line| line["error"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors("managed session role input invalid"),
+        [
+            "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
+            "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be 64 lowercase hex characters",
+            "tunnel ids must be unique across all tunnels: tunnels[1].id",
+            "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
+            "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",
+            "relay input was not a JSON object with tunnel entries",
+            "relays[0] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
+            "relays contains a duplicate Relay address: relays[1]",
+        ],
+        "{stderr}"
+    );
+    assert_eq!(
+        errors("managed session failed"),
+        ["unknown SSE event type"],
+        "{stderr}"
+    );
+
+    // Text lines write values unescaped, so a raw value could forge or split a line.
+    let stderr = run_child("text");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("managed session role input invalid"))
+            .count(),
+        9,
+        "{stderr}"
+    );
+}
+
+/// Run a Relay and then an Endpoint session that reject one input per rejection path.
+async fn reject_inputs_with_logs(json: bool) {
+    let format = if json {
+        runewarp::LogFormat::Json
+    } else {
+        runewarp::LogFormat::Text
+    };
+    runewarp::runtime_log::install(runewarp::LogLevel::Info, format).unwrap();
+    let bad = format!("{LEAK}\u{7}\n{LEAK}");
+    let tunnel = |id: &str, hostnames: &[&str], identities: &[&str]| {
+        json!({
+            "id": id,
+            "hostnames": hostnames,
+            "authorized_identities": identities,
+        })
+    };
+    let relay_inputs = [
+        json!({"tunnels": [tunnel(&bad, &["app.example.test"], &[IDENTITY_A])]}),
+        json!({"tunnels": [tunnel(
+            "t1",
+            &["app.example.test", &format!("{bad}.example.test")],
+            &[IDENTITY_A],
+        )]}),
+        json!({"tunnels": [tunnel("t1", &["app.example.test"], &[&bad])]}),
+        json!({"tunnels": [
+            tunnel("leak-id", &["app.example.test"], &[IDENTITY_A]),
+            tunnel("leak-id", &["api.example.test"], &[IDENTITY_B]),
+        ]}),
+        json!({"tunnels": [
+            tunnel("t1", &["leak.example.test"], &[IDENTITY_A]),
+            tunnel("t2", &["LEAK.example.test."], &[IDENTITY_B]),
+        ]}),
+        json!({"tunnels": [
+            tunnel("t1", &["app.example.test"], &[LEAK_IDENTITY]),
+            tunnel("t2", &["api.example.test"], &[LEAK_IDENTITY]),
+        ]}),
+        // A wrong-typed field fails decoding, and serde's message would quote the value.
+        json!({"tunnels": [], "drain": bad}),
+    ];
+    let mut relay_snapshots = relay_inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| snapshot_sse(&format!("rev-{index}"), &input.to_string()))
+        .collect::<Vec<_>>();
+    relay_snapshots.push(format!("event: {LEAK}\u{7}type\ndata: {{}}\n\n"));
+    reject_with_session(
+        "runewarp-relay-a",
+        ManagedSessionRole::Relay,
+        &mut AcceptingRelayAdapter,
+        relay_snapshots,
+        relay_inputs.len(),
+        true,
+    )
+    .await;
+
+    let endpoint_inputs = [
+        json!({"relays": [format!("{bad}.example.test")]}),
+        json!({"relays": ["leak.example.test", "LEAK.example.test.:443"]}),
+    ];
+    reject_with_session(
+        "runewarp-endpoint-a",
+        ManagedSessionRole::Endpoint,
+        &mut AcceptingEndpointAdapter,
+        endpoint_inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| snapshot_sse(&format!("rev-{index}"), &input.to_string()))
+            .collect(),
+        endpoint_inputs.len(),
+        false,
+    )
+    .await;
+}
+
+/// Run one session over `snapshots`, logging events as the runtimes do, until it rejects
+/// `rejections` revisions and, with `then_fails`, reconnects.
+async fn reject_with_session<A: RoleAdapter + Send + 'static>(
+    name: &str,
+    role: ManagedSessionRole,
+    adapter: &mut A,
+    snapshots: Vec<String>,
+    rejections: usize,
+    then_fails: bool,
+) {
+    let material = generate_control_mtls_material(name);
+    let fixture = ControlFixture::start(&material, snapshots).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
+    let mut session =
+        ManagedSession::new(fixture.control_address(), role, session_material).unwrap();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let run = session.run(
+        adapter,
+        move |event| {
+            let event_tx = event_tx.clone();
+            async move {
+                runewarp::runtime_log::managed_session_event(role, &event);
+                let _ = event_tx.send(event);
+            }
+        },
+        async {
+            let _ = stop_rx.await;
+        },
+    );
+    let watch = async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut rejected = 0;
+            loop {
+                match event_rx.recv().await {
+                    Some(ManagedSessionEvent::Rejected { .. }) => rejected += 1,
+                    Some(ManagedSessionEvent::Reconnecting { .. }) => {
+                        assert!(then_fails, "unexpected reconnect");
+                        break;
+                    }
+                    Some(_) => {}
+                    None => panic!("session ended"),
+                }
+                if rejected == rejections && !then_fails {
+                    break;
+                }
+            }
+            assert_eq!(rejected, rejections);
+        })
+        .await
+        .expect("every input is rejected");
+        let _ = stop_tx.send(());
+    };
+    tokio::join!(run, watch);
+    fixture.shutdown().await;
 }

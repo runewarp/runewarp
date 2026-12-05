@@ -218,7 +218,8 @@ While the switch holds a reason string:
 
 - `./scripts/check-distribution package-readiness` prints a one-line `skipped:` reason instead of running `cargo publish --dry-run`, then runs `cargo metadata --format-version 1 --locked` and fails if any package has a git source other than the allowlisted `h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`; upstream `hyperium/h3` and every other git repository are rejected, even for those crate names
 - the `crate-release` job runs `./scripts/check-crates-io-publishing`, which prints the same reason and writes `paused=true`; the `Publish crate to crates.io` and `Rehearse crate publish` steps are skipped on that output
-- the crates.io existence probe, release metadata, release summary, release notes, Docker promotion, and GitHub Release steps run unchanged
+- release-notes rendering omits `cargo install --version <version> runewarp` while paused, keeping Nix, `cargo install --git`, and Docker commands
+- the crates.io existence probe, release metadata, release summary, Docker promotion, and GitHub Release steps run unchanged
 
 When the switch is `nil`, `check-crates-io-publishing` writes `paused=false`, package readiness runs only `cargo publish --dry-run`, and the release publish steps run as described above. The maintainer procedure for resuming is in [the release guide](release-guide.md#cratesio-publishing-pause).
 

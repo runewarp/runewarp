@@ -37,7 +37,7 @@ class ReleaseArchivesTest < Minitest::Test
     File.write(File.join(@source, "Cargo.toml"), "[package]\nname = \"runewarp\"\nversion = \"#{version}\"\n")
     File.write(File.join(@source, "Cargo.lock"), "# lockfile for #{version}\n")
     File.write(File.join(@source, "LICENSE"), "MIT License\n")
-    File.write(File.join(@source, "README.md"), "# Runewarp\n")
+    File.write(File.join(@source, "README.md"), "# Runewarp — ingress\n")
     File.write(File.join(@source, "CHANGELOG.md"), "# Changelog\n")
   end
 
@@ -59,7 +59,7 @@ class ReleaseArchivesTest < Minitest::Test
     write_executable(File.join(@bin_dir, "readelf"), <<~'RUBY')
       #!/usr/bin/env ruby
       path = ARGV.last
-      target = File.read(path)[/TARGET=(\S+)/, 1]
+      target = File.binread(path)[/TARGET=(\S+)/n, 1]
       machine = ENV.fetch("FAKE_MACHINE_#{target.tr('-', '_')}", target.start_with?("x86_64") ? "Advanced Micro Devices X86-64" : "AArch64")
       interpreter = ENV.fetch("FAKE_INTERPRETER", target.start_with?("x86_64") ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1")
       glibc = ENV.fetch("FAKE_GLIBC", "2.31")
@@ -94,7 +94,7 @@ class ReleaseArchivesTest < Minitest::Test
   end
 
   def fake_binary(target, version_line: "runewarp #{VERSION}")
-    "#!/bin/sh\n# TARGET=#{target}\ncase \"$1\" in\n  --version) echo '#{version_line}' ;;\n  --help) echo 'Usage: runewarp <COMMAND>' ;;\n  *) exit 2 ;;\nesac\n"
+    "#!/bin/sh\n# TARGET=#{target}\n# non-ASCII bytes, like a real binary: é\xFF\ncase \"$1\" in\n  --version) echo '#{version_line}' ;;\n  --help) echo 'Usage: runewarp <COMMAND>' ;;\n  *) exit 2 ;;\nesac\n"
   end
 
   def write_binaries(dir, targets = TARGETS, **options)
@@ -418,11 +418,10 @@ class ReleaseArchivesTest < Minitest::Test
 
     assert(result.success?, result.stderr)
     runs = File.readlines(log, chomp: true)
-    Runewarp::ReleaseArchives::SMOKE_IMAGES.each do |image|
+    %w[debian:11 debian:13 ubuntu:26.04 rockylinux/rockylinux:9 fedora:latest].each do |image|
       assert(runs.any? { |run| run.include?(" #{image} ") && run.end_with?("--version") }, "missing --version run in #{image}")
       assert(runs.any? { |run| run.include?(" #{image} ") && run.end_with?("--help") }, "missing --help run in #{image}")
     end
-    assert_includes(Runewarp::ReleaseArchives::SMOKE_IMAGES, "debian:11")
   end
 
   def test_smoke_images_fails_when_a_distro_cannot_run_the_binary
@@ -528,7 +527,9 @@ class ReleaseArchiveReuseTest < Minitest::Test
     with_github_api do |output, _requests|
       error = assert_raises(Runewarp::Error) { capture_io { resolve!(output, event_name: "workflow_dispatch") } }
 
-      assert_includes(error.message, "no verified archives from the #{TAG} tag run")
+      assert_includes(error.message, "no verified archives from the #{TAG} tag run are listed")
+      # Purged expired artifacts vanish from the listing, after the 30-day rerun window.
+      assert_includes(error.message, "cut a new release tag")
     end
   end
 
@@ -538,6 +539,61 @@ class ReleaseArchiveReuseTest < Minitest::Test
 
       assert_includes(error.message, "expired")
       assert_includes(error.message, "cut a new release tag")
+    end
+  end
+
+  def with_run_artifacts(artifacts)
+    helper_singleton = Runewarp::WorkflowHelpers.singleton_class
+    original_fetch_json = helper_singleton.instance_method(:fetch_json)
+    requests = []
+    helper_singleton.define_method(:fetch_json) do |uri, _request, _label|
+      requests << uri.to_s
+      flunk("unexpected GitHub API request #{uri}") unless uri.path.end_with?("/actions/runs/88/artifacts")
+
+      { "artifacts" => artifacts }
+    end
+
+    Dir.mktmpdir do |dir|
+      output = File.join(dir, "github-output")
+      File.write(output, "")
+      yield output, requests
+    end
+  ensure
+    helper_singleton.define_method(:fetch_json, original_fetch_json)
+  end
+
+  def current_bundle!(output, reuse_run_id: "", reuse_artifact_id: "")
+    Runewarp::ReleaseArchives.current_bundle!(
+      repository: REPOSITORY, run_id: "88", name: "release-archives-#{TAG}", reuse_run_id: reuse_run_id,
+      reuse_artifact_id: reuse_artifact_id, token: "test-token", github_output: output
+    )
+  end
+
+  def test_verify_uses_the_gate_reuse_decision_when_there_is_one
+    with_run_artifacts([]) do |output, requests|
+      capture_io { current_bundle!(output, reuse_run_id: "77", reuse_artifact_id: "901") }
+
+      assert_equal({ "run_id" => "77", "artifact_id" => "901" }, outputs(output))
+      assert_empty(requests)
+    end
+  end
+
+  # Regression: a verify job interrupted after its upload kept the gate's empty reuse
+  # decision on rerun, repackaged, and could never upload under the same name again.
+  def test_a_rerun_verify_job_reuses_the_bundle_its_earlier_attempt_uploaded
+    with_run_artifacts([artifact(id: 905, run_id: 88)]) do |output, requests|
+      capture_io { current_bundle!(output) }
+
+      assert_equal({ "run_id" => "88", "artifact_id" => "905" }, outputs(output))
+      assert_includes(requests.first, "name=release-archives-#{TAG}")
+    end
+  end
+
+  def test_a_first_verify_attempt_packages_fresh_archives
+    with_run_artifacts([]) do |output, _requests|
+      capture_io { current_bundle!(output) }
+
+      assert_equal({ "run_id" => "", "artifact_id" => "" }, outputs(output))
     end
   end
 

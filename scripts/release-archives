@@ -4,7 +4,7 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|package|verify|resolve-reuse> " \
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|package|verify|resolve-reuse|current-bundle> " \
         "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
         "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE]"
 
@@ -56,6 +56,16 @@ Runewarp::Core.run_cli do
       commit: ENV.fetch("RELEASE_COMMIT"),
       workflow_mode: ENV.fetch("WORKFLOW_MODE"),
       event_name: ENV.fetch("EVENT_NAME"),
+      token: ENV.fetch("GITHUB_TOKEN"),
+      github_output: ENV.fetch("GITHUB_OUTPUT", nil)
+    )
+  when "current-bundle"
+    archives.current_bundle!(
+      repository: ENV.fetch("REPOSITORY"),
+      run_id: ENV.fetch("RUN_ID"),
+      name: ENV.fetch("BUNDLE_NAME"),
+      reuse_run_id: ENV.fetch("REUSE_RUN_ID", ""),
+      reuse_artifact_id: ENV.fetch("REUSE_ARTIFACT_ID", ""),
       token: ENV.fetch("GITHUB_TOKEN"),
       github_output: ENV.fetch("GITHUB_OUTPUT", nil)
     )

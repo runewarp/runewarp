@@ -18,6 +18,7 @@ class ReleaseAssetsTest < Minitest::Test
     "runewarp-0.3.0-sha256sums.txt",
     "runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
   ].freeze
+  UPLOAD_ATTEMPTS_TO_EXHAUST = 3
 
   FAKE_GH = <<~'RUBY'
     #!/usr/bin/env ruby
@@ -39,7 +40,7 @@ class ReleaseAssetsTest < Minitest::Test
       fail_with.("attestation verification failed for #{ARGV[2]}") if state["attestation_fail"]
     when "release"
       fail_with.("unexpected gh release #{ARGV[1]}") unless ARGV[1] == "create"
-      releases << { "id" => next_id.(), "tag_name" => ARGV[2], "draft" => ARGV.include?("--draft"), "name" => option.("--title"), "body" => File.read(option.("--notes-file")), "assets" => [] }
+      releases << { "id" => next_id.(), "tag_name" => ARGV[2], "draft" => ARGV.include?("--draft"), "name" => option.("--title"), "body" => option.("--notes-file") ? File.read(option.("--notes-file")) : option.("--notes"), "assets" => [] }
       save.()
     when "api"
       method = option.("--method") || "GET"
@@ -153,10 +154,27 @@ class ReleaseAssetsTest < Minitest::Test
 
     assert(result.success?, result.stderr)
     create = gh_calls.find { |call| call[0] == "release" }
-    assert_equal(["release", "create", TAG, "--repo", REPOSITORY, "--draft", "--verify-tag", "--title", VERSION, "--notes-file", @notes], create)
+    assert_equal(["release", "create", TAG, "--repo", REPOSITORY, "--draft", "--verify-tag", "--title", VERSION, "--notes", ""], create)
+    assert_equal("Release notes\n", staged_release["body"])
     assert(staged_release["draft"])
     assert_equal(ASSET_NAMES, staged_release["assets"].map { |entry| entry["name"] }.sort)
     assert_includes(result.stderr, "done: draft release #{TAG} holds every release asset")
+  end
+
+  # The notes advertise the archives, so they land only once the draft holds them all.
+  def test_notes_are_written_only_after_every_asset_is_verified_on_the_draft
+    write_state("releases" => [release], "upload_failures" => { ASSET_NAMES.last => UPLOAD_ATTEMPTS_TO_EXHAUST })
+    failed = stage
+    refute(failed.success?)
+    assert_equal("Old notes\n", staged_release["body"])
+
+    write_state("releases" => [release])
+    File.write(@log_path, "")
+    assert(stage.success?)
+    calls = mutating_calls
+    last_upload = calls.rindex { |call| call.include?("POST") }
+    notes = calls.index { |call| call.include?("PATCH") }
+    assert_operator(last_upload, :<, notes)
   end
 
   def test_every_asset_attestation_is_verified_before_the_release_changes
@@ -227,6 +245,21 @@ class ReleaseAssetsTest < Minitest::Test
     assert(mutating_calls.any? { |call| call.include?("DELETE") && call.any? { |arg| arg.end_with?("/releases/assets/11") } })
     uploaded = staged_release["assets"].find { |entry| entry["name"] == ASSET_NAMES.first }
     assert_equal("uploaded", uploaded["state"])
+  end
+
+  def test_only_an_empty_starter_asset_is_ever_deleted
+    partial = asset(ASSET_NAMES.first, id: 11, state: "starter", digest: nil).merge("size" => 512)
+    other = asset(ASSET_NAMES.last, id: 12, state: "open", digest: nil)
+    [partial, other].each do |remote|
+      write_state("releases" => [release(assets: [remote])])
+      File.write(@log_path, "")
+      result = stage
+
+      refute(result.success?)
+      assert_includes(result.stderr, "#{remote['name']} on release #{TAG} is #{remote['state']} with #{remote['size']} bytes")
+      refute(mutating_calls.any? { |call| call.include?("DELETE") })
+      assert(staged_release["assets"].any? { |entry| entry["id"] == remote["id"] }, "#{remote[%q(name)]} must survive")
+    end
   end
 
   def test_a_failed_upload_leaving_a_starter_asset_is_cleaned_up_and_retried

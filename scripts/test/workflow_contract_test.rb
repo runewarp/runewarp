@@ -104,15 +104,17 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ !cancelled() && !failure() }}", verify["if"])
     assert_equal("ubuntu-26.04", verify["runs-on"])
     assert_equal({ "contents" => "read", "actions" => "read" }, verify["permissions"])
-    assert_equal("inputs.reuse_artifact_id == ''", steps.fetch("Package release archives")["if"])
-    assert_equal("inputs.reuse_artifact_id != ''", steps.fetch("Download reused release archives")["if"])
-    assert_equal("${{ inputs.reuse_run_id }}", steps.fetch("Download reused release archives").dig("with", "run-id"))
-    assert_equal("${{ inputs.reuse_artifact_id }}", steps.fetch("Download reused release archives").dig("with", "artifact-ids"))
+    assert_equal("./scripts/release-archives current-bundle", steps.fetch("Resolve archives to verify")["run"])
+    assert_equal("${{ inputs.reuse_artifact_id }}", steps.fetch("Resolve archives to verify").dig("env", "REUSE_ARTIFACT_ID"))
+    assert_equal("steps.bytes.outputs.artifact_id == ''", steps.fetch("Package release archives")["if"])
+    assert_equal("steps.bytes.outputs.artifact_id != ''", steps.fetch("Download reused release archives")["if"])
+    assert_equal("${{ steps.bytes.outputs.run_id }}", steps.fetch("Download reused release archives").dig("with", "run-id"))
+    assert_equal("${{ steps.bytes.outputs.artifact_id }}", steps.fetch("Download reused release archives").dig("with", "artifact-ids"))
     assert_equal("error", steps.fetch("Download reused release archives").dig("with", "digest-mismatch"))
     assert_nil(steps.fetch("Verify release archives")["if"])
     assert_includes(steps.fetch("Verify release archives")["run"], "--run-target x86_64-unknown-linux-gnu")
     upload = steps.fetch("Upload verified release archives")
-    assert_equal("inputs.reuse_artifact_id == ''", upload["if"])
+    assert_equal("steps.bytes.outputs.artifact_id == ''", upload["if"])
     assert_equal("${{ inputs.bundle_name }}", upload.dig("with", "name"))
     assert_equal("${{ inputs.retention_days }}", upload.dig("with", "retention-days"))
     assert_equal(false, upload.dig("with", "overwrite"))
@@ -180,7 +182,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.lock].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])

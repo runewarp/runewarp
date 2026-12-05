@@ -28,13 +28,12 @@ module Runewarp
       end
 
       Core.section("Staging draft release #{tag}")
+      # The notes advertise the archives, so a new draft starts without notes and
+      # gets them only after every asset is verified on it.
       if release.nil?
-        Shell.run!("gh", "release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", version, "--notes-file", notes_path, out: $stderr)
+        Shell.run!("gh", "release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", version, "--notes", "", out: $stderr)
         release = find_release(repository, tag) || Core.die("draft release #{tag} is missing after creation")
         Core.note("Created draft release #{tag}")
-      else
-        update_notes!(repository, release, version, notes_path)
-        Core.note("Refreshed notes on draft release #{tag}")
       end
 
       assets.each { |name, asset| stage_asset!(repository, tag, release["id"], name, asset) }
@@ -42,6 +41,9 @@ module Runewarp
       release = find_release(repository, tag) || Core.die("draft release #{tag} disappeared while staging")
       missing = missing_assets(release, assets)
       Core.die("draft release #{tag} is missing #{missing.join(', ')} after staging") unless missing.empty?
+
+      update_notes!(repository, release, version, notes_path)
+      Core.note("Wrote notes on draft release #{tag}")
       Core.success("draft release #{tag} holds every release asset")
     end
 
@@ -130,7 +132,12 @@ module Runewarp
         end
 
         if existing
-          Core.warn("removing the empty #{existing['state']} asset #{name}")
+          # Only the empty placeholder a failed upload leaves behind is safe to delete.
+          unless existing["state"] == "starter" && existing["size"].to_i.zero?
+            Core.die("#{name} on release #{tag} is #{existing['state']} with #{existing['size'].to_i} bytes; only an empty starter asset is cleaned up, so remove it by hand after checking it")
+          end
+
+          Core.warn("removing the empty starter asset #{name}")
           Shell.capture!("gh", "api", "--method", "DELETE", "repos/#{repository}/releases/assets/#{existing['id']}")
         end
 

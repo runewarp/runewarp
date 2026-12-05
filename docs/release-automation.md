@@ -160,10 +160,10 @@ The verified set is uploaded once, as `release-archives-vX.Y.Z` with 90-day rete
 
 - a first tag run finds none and builds
 - a rerun of the tag run, failed jobs or all jobs, finds its own earlier upload and reuses it
-- a manual `publish` dispatch reuses the tag run's upload and fails if there is none
+- a manual `publish` dispatch reuses the tag run's upload and fails if none is listed; GitHub eventually purges expired artifacts from the listing, so the message covers both a tag run that never uploaded (rerun it within GitHub's 30-day rerun window) and purged bytes (cut a new tag). A tag rerun can't outlive the 90-day retention, so it never rebuilds expired bytes
 - if the matching artifact has expired, the run fails: the tested bytes are gone, so the version needs a new tag rather than a rebuild
 
-When reusing, the build and distro smoke jobs are skipped, and `Verify release archives` downloads the artifact by run and artifact ID, failing on any digest mismatch, and verifies it again. Rehearsal and pull request runs upload under other names, so their bytes can't be reused for a release.
+When reusing, the build and distro smoke jobs are skipped, and `Verify release archives` downloads the artifact by run and artifact ID, failing on any digest mismatch, and verifies it again. Without a reuse decision from the gate, `Verify release archives` first runs `./scripts/release-archives current-bundle`, which reuses a set that an earlier attempt of the same run already uploaded; a failed-job rerun keeps the gate's old decision, and the name can't be uploaded twice. Rehearsal and pull request runs upload under other names, so their bytes can't be reused for a release.
 
 Tag pushes and dispatches share one concurrency group, `release-vX.Y.Z`, so two runs for one version never overlap.
 
@@ -177,10 +177,10 @@ GitHub Releases in this repository are immutable once published: assets lock at 
 
 1. requires the three archives and the manifest, and runs `gh attestation verify` on each with `--signer-workflow runewarp/runewarp/.github/workflows/release.yml`, `--source-ref refs/tags/vX.Y.Z` and `--source-digest <release commit>`, before it changes anything
 2. lists releases to find the tag, because the tag lookup never returns drafts, and fails on any listing error instead of treating it as an absent release
-3. creates an absent release with `gh release create --draft --verify-tag`, or refreshes a draft's title and notes
+3. creates an absent release with `gh release create --draft --verify-tag` and empty notes
 4. uploads each missing asset, skips one whose GitHub `digest` matches the local SHA-256, and fails on a mismatch without touching it; versioned assets are never overwritten
-5. deletes an empty `starter` asset left by a failed upload and retries, up to three attempts per asset
-6. lists the draft again and requires every asset to be uploaded with the matching digest
+5. deletes an empty (0-byte) `starter` asset left by a failed upload and retries, up to three attempts per asset; any other asset that isn't fully uploaded fails staging and is left for the maintainer
+6. lists the draft again, requires every asset to be uploaded with the matching digest, and only then writes the title and notes, so the archive install block never sits on a draft that lacks the archives
 
 A release that is already published gets only its title and notes refreshed when it holds every asset with the matching digest; otherwise staging fails, because the missing assets can never be added. `--notes-only` refreshes the title and notes of an existing release without assets or attestations, for releases that predate archives such as `v0.2.0`; it never creates a release.
 
@@ -190,7 +190,7 @@ Release notes list the archives, the manifest and the `sha256sum` and `gh attest
 
 #### Archive check
 
-`Archive check` runs on pull requests that change `.github/workflows/archives.yml`, `.github/workflows/archive-check.yml`, `.github/workflows/release.yml`, `scripts/release-archives`, `scripts/stage-github-release`, `scripts/lib/runewarp/release_archives.rb`, `scripts/lib/runewarp/release_assets.rb`, `Cargo.toml`, `Cargo.lock` or `build.rs`. It describes the pull request's merge commit with `./scripts/release-archives describe-source` and runs the full `Release archives` workflow for it, uploading the verified set as `pr-archives` for seven days. It has only `contents: read` and `actions: read`, uses no secrets, and attests and publishes nothing.
+`Archive check` runs on pull requests that change `.github/workflows/archives.yml`, `.github/workflows/archive-check.yml`, `.github/workflows/release.yml`, `scripts/release-archives`, `scripts/stage-github-release`, `scripts/render-release-notes`, `scripts/lib/runewarp/release_archives.rb`, `scripts/lib/runewarp/release_assets.rb`, `scripts/lib/runewarp/release_docs.rb`, `scripts/lib/runewarp/image_lineage.rb` (the expected `--version` line), `Cargo.toml`, `Cargo.lock` or `build.rs`. It describes the pull request's merge commit with `./scripts/release-archives describe-source` and runs the full `Release archives` workflow for it, uploading the verified set as `pr-archives` for seven days. It has only `contents: read` and `actions: read`, uses no secrets, and attests and publishes nothing.
 
 ### crates.io publishing pause
 

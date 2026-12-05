@@ -232,7 +232,7 @@ module Runewarp
 
     def verify_archive_layout!(archive, version, target, docs, mtime)
       name = File.basename(archive)
-      tar = Zlib::GzipReader.open(archive, &:read)
+      tar = Zlib::GzipReader.open(archive) { |gzip| gzip.read.b }
       entries = read_tar(tar, name)
       root = "runewarp-#{version}-#{target}"
       expected_names = ["#{root}/", *DOC_FILES.sort.map { |doc| "#{root}/#{doc}" }, "#{root}/#{BINARY_NAME}"]
@@ -380,7 +380,7 @@ module Runewarp
 
       bundle = workflow_mode == "rehearsal" ? nil : trusted_bundle(repository: repository, name: name, tag: tag, commit: commit, token: token)
       if bundle.nil?
-        Core.die("no verified archives from the #{tag} tag run; rerun that run's failed jobs instead of dispatching") if event_name == "workflow_dispatch" && workflow_mode == "publish"
+        Core.die("no verified archives from the #{tag} tag run are listed; if the tag run never uploaded them, rerun its failed jobs (GitHub allows reruns for 30 days); if they expired and were purged, cut a new release tag") if event_name == "workflow_dispatch" && workflow_mode == "publish"
 
         Core.write_github_output(github_output, "reuse_run_id", "")
         Core.write_github_output(github_output, "reuse_artifact_id", "")
@@ -395,6 +395,34 @@ module Runewarp
       Core.write_github_output(github_output, "reuse_run_id", bundle.dig("workflow_run", "id").to_s)
       Core.write_github_output(github_output, "reuse_artifact_id", bundle["id"].to_s)
       Core.note("Reusing #{name} artifact #{bundle['id']} from run #{bundle.dig('workflow_run', 'id')} (#{bundle['digest']})")
+    end
+
+    # Decides which bytes the verify job checks. The gate's reuse decision wins; without
+    # one, an earlier attempt of this same run may already have uploaded the verified
+    # set (a failed-job rerun keeps the gate's old empty decision), and that upload is
+    # reused instead of repackaging, because its name can't be uploaded twice.
+    def current_bundle!(repository:, run_id:, name:, reuse_run_id:, reuse_artifact_id:, token:, github_output:)
+      Core.section("Resolving archives to verify")
+      unless reuse_artifact_id.to_s.empty?
+        Core.note("Reusing #{name} artifact #{reuse_artifact_id} from run #{reuse_run_id}")
+        Core.write_github_output(github_output, "run_id", reuse_run_id)
+        Core.write_github_output(github_output, "artifact_id", reuse_artifact_id)
+        return
+      end
+
+      uri = URI("https://api.github.com/repos/#{repository}/actions/runs/#{run_id}/artifacts?name=#{URI.encode_www_form_component(name)}&per_page=100")
+      artifacts = Array(WorkflowHelpers.fetch_json(uri, WorkflowHelpers.github_api_request(uri, token), "artifacts of run #{run_id}")["artifacts"])
+      earlier = artifacts.select { |artifact| artifact["name"] == name && !artifact["expired"] }.min_by { |artifact| artifact["id"].to_i }
+      if earlier.nil?
+        Core.note("Packaging fresh archives as #{name}")
+        Core.write_github_output(github_output, "run_id", "")
+        Core.write_github_output(github_output, "artifact_id", "")
+        return
+      end
+
+      Core.note("Reusing #{name} artifact #{earlier['id']} that an earlier attempt of run #{run_id} uploaded")
+      Core.write_github_output(github_output, "run_id", run_id)
+      Core.write_github_output(github_output, "artifact_id", earlier["id"].to_s)
     end
 
     def trusted_bundle(repository:, name:, tag:, commit:, token:)

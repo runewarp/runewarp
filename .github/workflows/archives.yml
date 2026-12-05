@@ -188,23 +188,34 @@ jobs:
       - name: Check release source
         run: ./scripts/release-archives check-source --repo-root "$PWD/release-source" --commit "$RELEASE_COMMIT" --version "$RELEASE_VERSION" --cargo-lock-sha256 "$CARGO_LOCK_SHA256"
 
+      - name: Resolve archives to verify
+        id: bytes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          BUNDLE_NAME: ${{ inputs.bundle_name }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          REUSE_ARTIFACT_ID: ${{ inputs.reuse_artifact_id }}
+        run: ./scripts/release-archives current-bundle
+
       - name: Download the built binaries
-        if: inputs.reuse_artifact_id == ''
+        if: steps.bytes.outputs.artifact_id == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-binary-*
           path: binaries
 
       - name: Package release archives
-        if: inputs.reuse_artifact_id == ''
+        if: steps.bytes.outputs.artifact_id == ''
         run: ./scripts/release-archives package --repo-root "$PWD/release-source" --binaries "$PWD/binaries" --version "$RELEASE_VERSION" --out "$PWD/dist"
 
       - name: Download reused release archives
-        if: inputs.reuse_artifact_id != ''
+        if: steps.bytes.outputs.artifact_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ inputs.reuse_artifact_id }}
-          run-id: ${{ inputs.reuse_run_id }}
+          artifact-ids: ${{ steps.bytes.outputs.artifact_id }}
+          run-id: ${{ steps.bytes.outputs.run_id }}
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
           digest-mismatch: error
@@ -215,7 +226,7 @@ jobs:
 
       - name: Upload verified release archives
         id: upload
-        if: inputs.reuse_artifact_id == ''
+        if: steps.bytes.outputs.artifact_id == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.bundle_name }}
@@ -227,8 +238,8 @@ jobs:
       - name: Record verified release archives
         id: bundle
         env:
-          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
-          REUSE_ARTIFACT_ID: ${{ inputs.reuse_artifact_id }}
+          REUSE_RUN_ID: ${{ steps.bytes.outputs.run_id }}
+          REUSE_ARTIFACT_ID: ${{ steps.bytes.outputs.artifact_id }}
           UPLOADED_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           RUN_ID: ${{ github.run_id }}
         run: |

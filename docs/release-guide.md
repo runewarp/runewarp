@@ -152,7 +152,7 @@ Pushed stable tags are immutable. Candidate defects consume that version even be
 
 If Docker Hub or crates.io publication has already succeeded but the workflow still fails overall, first decide whether the already-published artifact is acceptable.
 
-1. If the already-published crate or image is correct and the missing work is only the remaining release surfaces, fix the workflow on `main` if needed and rerun manual `publish` for the same tag. The workflow skips the surfaces that already exist and completes the missing ones.
+1. If the already-published crate or image is correct and the missing work is only the remaining release surfaces, rerun the tag run's failed jobs. If the tag run already attested its archives and only an automation fix on `main` is missing, land the fix and rerun manual `publish` for the same tag instead. Either way the workflow skips the surfaces that already exist and completes the missing ones.
 2. If any already-published public artifact is itself wrong, treat the version as spent.
 3. Fix the underlying problem on `main`.
 4. Prepare a new patch release with a new version.
@@ -160,10 +160,10 @@ If Docker Hub or crates.io publication has already succeeded but the workflow st
 
 ### Signing was interrupted
 
-If the Docker tags were promoted but the run stopped before the signature verified, for example because it was cancelled or timed out during signing, the GitHub Release was not finalized.
+If the Docker tags were promoted but the run stopped before the signature verified, for example because it was cancelled or timed out during signing, the archives were not attested and the draft GitHub Release was not staged.
 
-1. Rerun manual `publish` for the same tag.
-2. The run checks that the existing `X.Y.Z` tag points exactly at an index a successful `Images` run recorded, verifies that lineage, signs it once Docker Hub confirms it has no signature, verifies the signature, and then finalizes the GitHub Release.
+1. Rerun the tag run's failed jobs. Manual `publish` can't finish this release, because a dispatch never attests archives.
+2. The rerun reuses the verified archives, checks that the existing `X.Y.Z` tag points exactly at an index a successful `Images` run recorded, verifies that lineage, signs it once Docker Hub confirms it has no signature, verifies the signature, then attests the archives and stages the draft GitHub Release.
 3. If the run reports that `X.Y.Z` points at an index no successful `Images` run recorded, or that its signature doesn't verify for the release workflow identity, don't retry: treat the version as spent and cut a new patch release. A failed signature lookup is safe to retry.
 
 The fail-forward rule still applies when a published artifact is wrong. The new manual publish path only changes the recovery story for incomplete releases whose already-published surfaces are still valid and can be left untouched.

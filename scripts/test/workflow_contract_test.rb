@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require "open3"
 require "yaml"
 
 class WorkflowContractTest < Minitest::Test
@@ -323,10 +324,11 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(images_workflow, "runs-on: ubuntu-24.04-arm")
     assert_includes(release_workflow, "runs-on: ubuntu-26.04")
     refute_includes(release_workflow, "runs-on: ubuntu-latest")
+    assert_includes(nix_workflow, "runner: ubuntu-26.04")
+    assert_includes(nix_workflow, "runner: ubuntu-26.04-arm")
     assert_includes(nix_workflow, "runs-on: ubuntu-26.04")
-    assert_includes(nix_workflow, "runs-on: ubuntu-26.04-arm")
-    refute_includes(nix_workflow, "runs-on: ubuntu-latest")
-    refute_includes(nix_workflow, "runs-on: ubuntu-24.04-arm")
+    refute_includes(nix_workflow, "ubuntu-latest")
+    refute_includes(nix_workflow, "ubuntu-24.04-arm")
   end
 
   def test_ci_and_images_share_the_trusted_main_docker_cache_scope
@@ -476,6 +478,7 @@ class WorkflowContractTest < Minitest::Test
   def test_nix_workflow_runs_flake_check_and_version_smoke_on_three_platforms_with_aggregate_job
     workflow = YAML.safe_load(nix_workflow)
     triggers = workflow.fetch(true) # YAML reads the bare `on` key as true
+    concurrency = workflow.fetch("concurrency")
 
     assert_equal("Nix", workflow["name"])
     assert_equal({ "branches" => ["main"] }, triggers["push"])
@@ -484,26 +487,43 @@ class WorkflowContractTest < Minitest::Test
       triggers.dig("pull_request", "paths")
     )
     assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_equal("nix-${{ github.event.pull_request.number || github.sha }}", concurrency["group"])
+    assert_equal("${{ github.event_name == 'pull_request' }}", concurrency["cancel-in-progress"])
 
-    expected_platforms = {
-      "nix-x86_64-linux" => "ubuntu-26.04",
-      "nix-aarch64-linux" => "ubuntu-26.04-arm",
-      "nix-aarch64-darwin" => "macos-26"
-    }
-    expected_platforms.each do |job_id, runner|
-      job = nix_jobs.fetch(job_id)
-      steps = steps_named(job)
+    platform = nix_jobs.fetch("platform")
+    platform_steps = steps_named(platform)
 
-      assert_equal(runner, job["runs-on"])
-      assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, steps.fetch("Install Nix")["uses"])
-      assert_includes(steps.fetch("Run nix flake check")["run"], "nix flake check")
-      assert_includes(steps.fetch("Verify nix run --version")["run"], "nix run . -- --version")
-    end
+    assert_equal("Nix (${{ matrix.system }})", platform["name"])
+    assert_equal("${{ matrix.runner }}", platform["runs-on"])
+    assert_equal(false, platform.dig("strategy", "fail-fast"))
+    assert_equal(
+      [
+        { "system" => "x86_64-linux", "runner" => "ubuntu-26.04" },
+        { "system" => "aarch64-linux", "runner" => "ubuntu-26.04-arm" },
+        { "system" => "aarch64-darwin", "runner" => "macos-26" }
+      ],
+      platform.dig("strategy", "matrix", "include")
+    )
+    assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, platform_steps.fetch("Install Nix")["uses"])
+    assert_includes(platform_steps.fetch("Run nix flake check")["run"], "nix flake check")
+    assert_includes(platform_steps.fetch("Verify nix run --version")["run"], "nix run . -- --version")
 
     aggregate = nix_jobs.fetch("nix")
     assert_equal("Nix", aggregate["name"])
     assert_equal("always()", aggregate["if"])
-    assert_equal(expected_platforms.keys, aggregate["needs"])
+    assert_equal(["platform"], aggregate["needs"])
+
+    enforce_step = steps_named(aggregate).fetch("Enforce aggregate success")
+    assert_equal("${{ needs.platform.result }}", enforce_step.dig("env", "PLATFORM_RESULT"))
+
+    _stdout, _stderr, status = Open3.capture3({ "PLATFORM_RESULT" => "success" }, "bash", "-euo", "pipefail", "-c", enforce_step["run"])
+    assert(status.success?, "aggregate job must succeed when all platform jobs succeed")
+
+    %w[failure skipped cancelled].each do |result|
+      _stdout, stderr, status = Open3.capture3({ "PLATFORM_RESULT" => result }, "bash", "-euo", "pipefail", "-c", enforce_step["run"])
+      refute(status.success?, "aggregate job must fail when platform job finishes with #{result}")
+      assert_includes(stderr, "platform finished with #{result}")
+    end
   end
 
   def test_images_workflow_names_the_built_commit_and_records_the_index_digest

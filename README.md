@@ -16,24 +16,35 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 
 ## Install
 
-Runewarp is one `runewarp` binary for macOS (Apple silicon) and Linux (x86-64 and ARM64). Pick one channel:
+Runewarp is one `runewarp` binary for macOS on Apple silicon (`aarch64-apple-darwin`) and Linux on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`). Pick one channel:
 
 | Channel | Command |
 | --- | --- |
-| Homebrew (macOS and Linux) | `brew install runewarp/tap/runewarp` |
-| Debian and Ubuntu | Download the `.deb` for your architecture from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo apt install ./runewarp_*.deb` |
-| Fedora | Download the `.rpm` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo dnf install ./runewarp-*.rpm` |
-| Arch Linux (AUR) | `runewarp-bin` (prebuilt) or `runewarp` (built from source), for example `yay -S runewarp-bin` |
-| Nix | `nix profile install github:runewarp/runewarp/v0.3.0` |
-| Archive | Download the `.tar.gz` for your platform and the checksum file from the [latest release](https://github.com/runewarp/runewarp/releases/latest), verify it, and put `runewarp` on your `PATH` |
+| Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), verify them, unpack, and put `runewarp` on your `PATH` |
+| Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo apt install ./runewarp_0.3.0_<arch>.deb` |
+| Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo dnf install ./runewarp-0.3.0-1.<arch>.rpm` |
+| Nix (macOS Apple silicon, Linux x86-64/ARM64) | `nix run github:runewarp/runewarp/v0.3.0 -- --version` or `nix profile install github:runewarp/runewarp/v0.3.0` |
 | Docker | `docker pull runewarp/runewarp:0.3` (see [Run in Docker](docs/usage.md#run-in-docker)) |
 | From source | `cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked` |
+
+Each `runewarp-<version>-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`. Check downloaded archives and Linux packages against the release's SHA-256 manifest and build provenance:
+
+```bash
+sha256sum --ignore-missing -c runewarp-<version>-sha256sums.txt
+gh attestation verify <asset> --repo runewarp/runewarp
+```
 
 Check the install:
 
 ```bash
 runewarp --version
 ```
+
+> [!NOTE]
+> The Linux binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
+
+> [!NOTE]
+> The macOS binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
 
 crates.io publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 

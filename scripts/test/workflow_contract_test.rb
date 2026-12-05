@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require "open3"
 require "yaml"
 
 class WorkflowContractTest < Minitest::Test
@@ -18,6 +19,212 @@ class WorkflowContractTest < Minitest::Test
 
   def release_jobs
     @release_jobs ||= YAML.safe_load(release_workflow).fetch("jobs")
+  end
+
+  def archives_workflow
+    @archives_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "archives.yml"), encoding: "utf-8")
+  end
+
+  def archives_jobs
+    @archives_jobs ||= YAML.safe_load(archives_workflow).fetch("jobs")
+  end
+
+  def archive_check_workflow
+    @archive_check_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "archive-check.yml"), encoding: "utf-8")
+  end
+
+  def nix_workflow
+    @nix_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "nix.yml"), encoding: "utf-8")
+  end
+
+  def nix_jobs
+    @nix_jobs ||= YAML.safe_load(nix_workflow).fetch("jobs")
+  end
+
+  STAGE_RELEASE_IF = "${{ !cancelled() && (github.event_name == 'push' || inputs.mode == 'publish') && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-release.outputs.signature_verified == 'true' && (needs.archive-attest.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.archive-attest.result == 'skipped')) }}"
+  LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
+
+  def steps_named(job)
+    job.fetch("steps").to_h { |step| [step["name"], step] }
+  end
+
+  def test_archive_builds_run_on_native_runners_for_exactly_three_targets
+    build = archives_jobs.fetch("build")
+    matrix = build.dig("strategy", "matrix", "include")
+
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
+        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
+      ],
+      matrix
+    )
+    assert_equal("${{ matrix.runner }}", build["runs-on"])
+    assert_equal("inputs.reuse_artifact_id == ''", build["if"])
+    assert_equal({ "contents" => "read" }, build["permissions"])
+  end
+
+  def test_archive_builds_check_the_gated_source_before_a_locked_release_build
+    steps = archives_jobs.fetch("build").fetch("steps")
+    names = steps.map { |step| step["name"] }
+    source = steps_named(archives_jobs.fetch("build")).fetch("Check out release source")
+
+    assert_equal("${{ inputs.release_commit }}", source.dig("with", "ref"))
+    assert_operator(names.index("Check release source"), :<, names.index("Build Linux binary in the glibc 2.31 builder"))
+    assert_operator(names.index("Check release source"), :<, names.index("Build macOS binary"))
+    assert_includes(archives_workflow, "./scripts/release-archives check-source --repo-root \"$PWD/release-source\" --commit \"$RELEASE_COMMIT\" --version \"$RELEASE_VERSION\" --cargo-lock-sha256 \"$CARGO_LOCK_SHA256\"")
+    assert_equal(2, archives_workflow.scan("build --locked --release --bin runewarp").length)
+    assert_includes(archives_workflow, "RUST_TOOLCHAIN: 1.95.0")
+    assert_includes(archives_workflow, "LINUX_BUILDER_IMAGE: #{LINUX_BUILDER_IMAGE}")
+    assert_includes(archives_workflow, "MACOSX_DEPLOYMENT_TARGET: \"11.0\"")
+    assert_equal(2, archives_workflow.scan("./scripts/release-archives check-source").length, "build and verify both check the source")
+  end
+
+  def test_linux_binaries_build_in_the_container_while_packaging_stays_on_the_host
+    linux = steps_named(archives_jobs.fetch("build")).fetch("Build Linux binary in the glibc 2.31 builder")
+
+    assert_equal("runner.os == 'Linux'", linux["if"])
+    assert_includes(linux["run"], "docker run --rm")
+    assert_includes(linux["run"], "\"$LINUX_BUILDER_IMAGE\"")
+    refute(archives_jobs.values.any? { |job| job.key?("container") }, "checkout, packaging and artifacts run on the host")
+    assert_includes(archives_workflow, "./scripts/release-archives smoke --target \"$TARGET\"")
+  end
+
+  def test_linux_binaries_run_in_clean_distro_images_on_both_architectures
+    smoke = archives_jobs.fetch("smoke-linux")
+
+    assert_equal(["build"], smoke["needs"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
+      ],
+      smoke.dig("strategy", "matrix", "include")
+    )
+    assert_includes(archives_workflow, "./scripts/release-archives smoke-images --binary")
+  end
+
+  def test_one_verify_job_packages_or_reuses_and_verifies_the_whole_set
+    verify = archives_jobs.fetch("verify")
+    steps = steps_named(verify)
+
+    assert_equal(%w[build smoke-linux], verify["needs"])
+    assert_equal("${{ !cancelled() && !failure() }}", verify["if"])
+    assert_equal("ubuntu-26.04", verify["runs-on"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, verify["permissions"])
+    assert_equal("./scripts/release-archives current-bundle", steps.fetch("Resolve archives to verify")["run"])
+    assert_equal("${{ inputs.reuse_artifact_id }}", steps.fetch("Resolve archives to verify").dig("env", "REUSE_ARTIFACT_ID"))
+    assert_equal("steps.bytes.outputs.artifact_id == ''", steps.fetch("Install pinned nFPM")["if"])
+    assert_includes(archives_workflow, "NFPM_VERSION: 2.49.0")
+    assert_includes(archives_workflow, "NFPM_SHA256: 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7")
+    assert_includes(steps.fetch("Install pinned nFPM")["run"], "sha256sum --check")
+    assert_equal("steps.bytes.outputs.artifact_id == ''", steps.fetch("Package release archives")["if"])
+    assert_equal("steps.bytes.outputs.artifact_id != ''", steps.fetch("Download reused release archives")["if"])
+    assert_equal("${{ steps.bytes.outputs.run_id }}", steps.fetch("Download reused release archives").dig("with", "run-id"))
+    assert_equal("${{ steps.bytes.outputs.artifact_id }}", steps.fetch("Download reused release archives").dig("with", "artifact-ids"))
+    assert_equal("error", steps.fetch("Download reused release archives").dig("with", "digest-mismatch"))
+    assert_nil(steps.fetch("Verify release archives")["if"])
+    assert_includes(steps.fetch("Verify release archives")["run"], "--run-target x86_64-unknown-linux-gnu")
+    upload = steps.fetch("Upload verified release archives")
+    assert_equal("steps.bytes.outputs.artifact_id == ''", upload["if"])
+    assert_equal("${{ inputs.bundle_name }}", upload.dig("with", "name"))
+    assert_equal("${{ inputs.retention_days }}", upload.dig("with", "retention-days"))
+    assert_equal(false, upload.dig("with", "overwrite"))
+  end
+
+  def test_package_install_smoke_runs_per_architecture_after_verify_using_bundle_ids
+    smoke = archives_jobs.fetch("smoke-packages")
+    steps = steps_named(smoke)
+
+    assert_equal(["verify"], smoke["needs"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, smoke["permissions"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
+      ],
+      smoke.dig("strategy", "matrix", "include")
+    )
+    download = steps.fetch("Download verified release bundle")
+    assert_equal("${{ needs.verify.outputs.bundle_run_id }}", download.dig("with", "run-id"))
+    assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
+    assert_equal("error", download.dig("with", "digest-mismatch"))
+    assert_includes(steps.fetch("Install-test packages on clean distros")["run"], "./scripts/release-archives smoke-packages --dir \"$PWD/dist\" --target \"$TARGET\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
+  end
+
+  def test_release_builds_archives_from_the_gated_commit_through_the_shared_workflow
+    archives = release_jobs.fetch("archives")
+
+    assert_equal("./.github/workflows/archives.yml", archives["uses"])
+    assert_equal(
+      {
+        "release_commit" => "${{ needs.gate.outputs.release_commit }}",
+        "release_version" => "${{ needs.gate.outputs.release_version }}",
+        "cargo_lock_sha256" => "${{ needs.gate.outputs.cargo_lock_sha256 }}",
+        "bundle_name" => "${{ needs.gate.outputs.archive_bundle_name }}",
+        "retention_days" => 90,
+        "reuse_run_id" => "${{ needs.gate.outputs.archive_reuse_run_id }}",
+        "reuse_artifact_id" => "${{ needs.gate.outputs.archive_reuse_artifact_id }}"
+      },
+      archives["with"]
+    )
+    assert_equal({ "contents" => "read", "actions" => "read" }, archives["permissions"])
+    refute(archives.key?("secrets"))
+    gate_steps = steps_named(release_jobs.fetch("gate"))
+    assert_equal("./scripts/release-archives resolve-reuse", gate_steps.fetch("Resolve release archive bytes")["run"])
+    assert_equal("./scripts/release-archives describe-source --repo-root \"$PWD/release-source\"", gate_steps.fetch("Describe release archive source")["run"])
+  end
+
+  def test_release_attests_archives_in_the_only_job_that_can_write_attestations
+    attest = release_jobs.fetch("archive-attest")
+
+    assert_equal("github.event_name == 'push' && needs.docker-release.outputs.signature_verified == 'true'", attest["if"])
+    assert_equal({ "contents" => "read", "actions" => "read", "id-token" => "write", "attestations" => "write" }, attest["permissions"])
+    assert_includes(release_workflow, "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2")
+    assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp_*.deb\n            dist/runewarp-*.rpm\n            dist/runewarp-*-sha256sums.txt")
+
+    attesting = release_jobs.select { |_name, job| job.dig("permissions", "attestations") == "write" }.keys
+    assert_equal(["archive-attest"], attesting)
+    id_token = release_jobs.select { |_name, job| job.dig("permissions", "id-token") == "write" }.keys
+    assert_equal(%w[docker-release archive-attest], id_token)
+    refute_includes(archives_workflow, "id-token")
+    refute_includes(archives_workflow, "attestations:")
+  end
+
+  def test_release_stages_a_draft_after_the_docker_signature_and_attestations
+    stage = release_jobs.fetch("github-release")
+    steps = steps_named(stage)
+
+    assert_equal(STAGE_RELEASE_IF, stage["if"])
+    assert_equal({ "contents" => "write", "actions" => "read", "attestations" => "read" }, stage["permissions"])
+    assert_equal("${{ needs.archives.outputs.bundle_artifact_id }}", steps.fetch("Download verified release archives").dig("with", "artifact-ids"))
+    assert_equal("${{ needs.archives.outputs.bundle_run_id }}", steps.fetch("Download verified release archives").dig("with", "run-id"))
+    assert_equal("${{ needs.gate.outputs.release_commit }}", steps.fetch("Stage draft GitHub release").dig("env", "RELEASE_COMMIT"))
+    refute_includes(release_workflow, "--latest")
+  end
+
+  def test_release_tag_push_and_dispatch_share_one_concurrency_key
+    concurrency = YAML.safe_load(release_workflow).fetch("concurrency")
+
+    assert_equal("release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}", concurrency["group"])
+    assert_equal(false, concurrency["cancel-in-progress"])
+  end
+
+  def test_pull_requests_rehearse_the_archive_path_read_only
+    workflow = YAML.safe_load(archive_check_workflow)
+    paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
+
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+      assert_includes(paths, path)
+    end
+    assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
+    refute_includes(archive_check_workflow, "secrets.")
+    refute_includes(archive_check_workflow, "pull_request_target")
+    job = workflow.fetch("jobs").fetch("archives")
+    assert_equal("./.github/workflows/archives.yml", job["uses"])
+    assert_equal("", job.dig("with", "reuse_artifact_id").to_s)
+    assert_equal("pr-archives", job.dig("with", "bundle_name"))
   end
 
   def dockerfile
@@ -63,7 +270,9 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-publishing")
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-release")
     assert_includes(release_workflow, "run: ./scripts/release-docker-image")
-    assert_includes(release_workflow, "run: ./scripts/upsert-github-release")
+    assert_includes(release_workflow, "run: ./scripts/stage-github-release --assets-dir \"$PWD/dist\"")
+    assert_includes(release_workflow, "run: ./scripts/render-release-notes --version \"$RELEASE_VERSION\" --with-archives > /tmp/release-notes.md")
+    refute_includes(release_workflow, "upsert-github-release")
     refute_includes(release_workflow, "python - <<'PY'")
   end
 
@@ -139,6 +348,11 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(images_workflow, "runs-on: ubuntu-24.04-arm")
     assert_includes(release_workflow, "runs-on: ubuntu-26.04")
     refute_includes(release_workflow, "runs-on: ubuntu-latest")
+    assert_includes(nix_workflow, "runner: ubuntu-26.04")
+    assert_includes(nix_workflow, "runner: ubuntu-26.04-arm")
+    assert_includes(nix_workflow, "runs-on: ubuntu-26.04")
+    refute_includes(nix_workflow, "ubuntu-latest")
+    refute_includes(nix_workflow, "ubuntu-24.04-arm")
   end
 
   def test_ci_and_images_share_the_trusted_main_docker_cache_scope
@@ -196,14 +410,16 @@ class WorkflowContractTest < Minitest::Test
       docker-image
       lint-workflows
       merge-docker-manifest
+      release-archives
       release-docker-image
       render-release-notes
       resolve-images-lineage
       resolve-release-metadata
+      stage-github-release
       test-automation
-      upsert-github-release
       validate-release-gates
       validate-release-metadata
+      verify-published-packages
       write-release-summary
     ]
     scripts_dir = File.join(REPO_ROOT, "scripts")
@@ -216,8 +432,11 @@ class WorkflowContractTest < Minitest::Test
   def test_release_workflow_preserves_publish_ordering
     assert_includes(release_workflow, "steps:\n      - name: Check out the repository\n        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2")
     assert_includes(release_workflow, "crate-release:\n    name: Publish crates.io release\n    needs:\n      - gate")
-    assert_includes(release_workflow, "docker-release:\n    name: Promote Docker Hub release tags\n    if: github.event_name == 'push' || inputs.mode == 'publish'\n    needs:\n      - gate\n      - crate-release")
-    assert_includes(release_workflow, "github-release:\n    name: Finalize GitHub release\n    if: (github.event_name == 'push' || inputs.mode == 'publish') && needs.docker-release.outputs.signature_verified == 'true'\n    needs:\n      - gate\n      - crate-release\n      - docker-release")
+    assert_equal(%w[gate], release_jobs.fetch("archives").fetch("needs"))
+    assert_equal(%w[gate crate-release archives], release_jobs.fetch("docker-release").fetch("needs"))
+    assert_equal("github.event_name == 'push' || inputs.mode == 'publish'", release_jobs.fetch("docker-release").fetch("if"))
+    assert_equal(%w[gate archives docker-release], release_jobs.fetch("archive-attest").fetch("needs"))
+    assert_equal(%w[gate crate-release archives docker-release archive-attest], release_jobs.fetch("github-release").fetch("needs"))
   end
 
   def test_release_workflow_promotes_prebuilt_main_images_without_rebuilding
@@ -243,6 +462,93 @@ class WorkflowContractTest < Minitest::Test
   def test_release_workflow_accepts_ci_proof_only_from_the_ci_push_workflow
     assert_includes(release_workflow, "- name: Verify prior green CI")
     assert_includes(release_workflow, "CHECK_NAME: CI\n          WORKFLOW_PATH: .github/workflows/ci.yml\n          WORKFLOW_EVENT: push\n        run: ./scripts/check-github-check-run")
+  end
+
+  def test_release_workflow_accepts_nix_proof_only_from_the_nix_push_workflow
+    gate_steps = steps_named(release_jobs.fetch("gate"))
+    nix_step = gate_steps.fetch("Verify prior green Nix")
+
+    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", nix_step["if"])
+    assert_equal("./scripts/check-github-check-run", nix_step["run"])
+    assert_equal("Nix", nix_step.dig("env", "CHECK_NAME"))
+    assert_equal(".github/workflows/nix.yml", nix_step.dig("env", "WORKFLOW_PATH"))
+    assert_equal("push", nix_step.dig("env", "WORKFLOW_EVENT"))
+    assert_equal("${{ steps.release-source.outputs.release_commit }}", nix_step.dig("env", "COMMIT_SHA"))
+  end
+
+  def test_release_workflow_checks_public_tag_via_nix_on_all_three_systems
+    nix_tag = release_jobs.fetch("nix-tag-check")
+    matrix = nix_tag.dig("strategy", "matrix", "include")
+
+    assert_equal(["gate"], nix_tag["needs"])
+    assert_equal("github.event_name == 'push'", nix_tag["if"])
+    assert_equal({ "contents" => "read" }, nix_tag["permissions"])
+    assert_equal("${{ matrix.runner }}", nix_tag["runs-on"])
+    assert_equal(
+      [
+        { "system" => "x86_64-linux", "runner" => "ubuntu-26.04" },
+        { "system" => "aarch64-linux", "runner" => "ubuntu-26.04-arm" },
+        { "system" => "aarch64-darwin", "runner" => "macos-26" }
+      ],
+      matrix
+    )
+    install_step = steps_named(nix_tag).fetch("Install Nix")
+    assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, install_step["uses"])
+    run_step = steps_named(nix_tag).fetch("Verify public Nix tag")
+    assert_includes(run_step["run"], 'nix run "github:${REPOSITORY}/${RELEASE_TAG}" -- --version')
+    assert_equal("${{ needs.gate.outputs.release_tag }}", run_step.dig("env", "RELEASE_TAG"))
+    assert_equal("${{ needs.gate.outputs.release_version }}", run_step.dig("env", "RELEASE_VERSION"))
+  end
+
+  def test_nix_workflow_runs_flake_check_and_version_smoke_on_three_platforms_with_aggregate_job
+    workflow = YAML.safe_load(nix_workflow)
+    triggers = workflow.fetch(true) # YAML reads the bare `on` key as true
+    concurrency = workflow.fetch("concurrency")
+
+    assert_equal("Nix", workflow["name"])
+    assert_equal({ "branches" => ["main"] }, triggers["push"])
+    assert_equal(
+      %w[flake.nix flake.lock Cargo.toml Cargo.lock build.rs .github/workflows/nix.yml],
+      triggers.dig("pull_request", "paths")
+    )
+    assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_equal("nix-${{ github.event.pull_request.number || github.sha }}", concurrency["group"])
+    assert_equal("${{ github.event_name == 'pull_request' }}", concurrency["cancel-in-progress"])
+
+    platform = nix_jobs.fetch("platform")
+    platform_steps = steps_named(platform)
+
+    assert_equal("Nix (${{ matrix.system }})", platform["name"])
+    assert_equal("${{ matrix.runner }}", platform["runs-on"])
+    assert_equal(false, platform.dig("strategy", "fail-fast"))
+    assert_equal(
+      [
+        { "system" => "x86_64-linux", "runner" => "ubuntu-26.04" },
+        { "system" => "aarch64-linux", "runner" => "ubuntu-26.04-arm" },
+        { "system" => "aarch64-darwin", "runner" => "macos-26" }
+      ],
+      platform.dig("strategy", "matrix", "include")
+    )
+    assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, platform_steps.fetch("Install Nix")["uses"])
+    assert_includes(platform_steps.fetch("Run nix flake check")["run"], "nix flake check")
+    assert_includes(platform_steps.fetch("Verify nix run --version")["run"], "nix run . -- --version")
+
+    aggregate = nix_jobs.fetch("nix")
+    assert_equal("Nix", aggregate["name"])
+    assert_equal("always()", aggregate["if"])
+    assert_equal(["platform"], aggregate["needs"])
+
+    enforce_step = steps_named(aggregate).fetch("Enforce aggregate success")
+    assert_equal("${{ needs.platform.result }}", enforce_step.dig("env", "PLATFORM_RESULT"))
+
+    _stdout, _stderr, status = Open3.capture3({ "PLATFORM_RESULT" => "success" }, "bash", "-euo", "pipefail", "-c", enforce_step["run"])
+    assert(status.success?, "aggregate job must succeed when all platform jobs succeed")
+
+    %w[failure skipped cancelled].each do |result|
+      _stdout, stderr, status = Open3.capture3({ "PLATFORM_RESULT" => result }, "bash", "-euo", "pipefail", "-c", enforce_step["run"])
+      refute(status.success?, "aggregate job must fail when platform job finishes with #{result}")
+      assert_includes(stderr, "platform finished with #{result}")
+    end
   end
 
   def test_images_workflow_names_the_built_commit_and_records_the_index_digest
@@ -274,6 +580,7 @@ class WorkflowContractTest < Minitest::Test
         "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
         "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
         "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",
+        "RELEASE_VERSION" => "${{ needs.gate.outputs.release_version }}",
         "RELEASE_TAG" => "${{ needs.gate.outputs.release_tag }}"
       },
       release_step["env"]
@@ -303,10 +610,7 @@ class WorkflowContractTest < Minitest::Test
       refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image")
     end
     assert_equal("${{ steps.release-image.outputs.signature_verified }}", release_jobs.fetch("docker-release").dig("outputs", "signature_verified"))
-    assert_equal(
-      "(github.event_name == 'push' || inputs.mode == 'publish') && needs.docker-release.outputs.signature_verified == 'true'",
-      release_jobs.fetch("github-release").fetch("if")
-    )
+    assert_equal(STAGE_RELEASE_IF, release_jobs.fetch("github-release").fetch("if"))
   end
 
   def test_release_gate_can_read_workflow_runs_for_check_provenance
@@ -327,7 +631,13 @@ class WorkflowContractTest < Minitest::Test
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments
-    { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow }.each do |name, workflow|
+    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow }
+    workflows.each do |name, workflow|
+      workflow.lines.grep(/uses: [^.]/).each do |line|
+        assert_match(/@\h{40} # v\d/, line, "#{name} must pin every action to a full SHA: #{line}")
+      end
+    end
+    workflows.each do |name, workflow|
       workflow.lines.grep(/uses: /).each do |line|
         next unless line.include?("@")
 

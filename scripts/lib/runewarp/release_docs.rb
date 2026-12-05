@@ -62,7 +62,9 @@ module Runewarp
       render_release_notes(repo_root: repo_root, version: cargo_version)
     end
 
-    def render_release_notes(repo_root:, version:)
+    # Renders the release body. with_archives adds the archive downloads, manifest and
+    # attestation check; pass it only for a release that carries those assets.
+    def render_release_notes(repo_root:, version:, with_archives: false)
       changelog_path = File.join(repo_root, "CHANGELOG.md")
       Core.die("CHANGELOG.md is required at #{changelog_path}") unless File.file?(changelog_path)
 
@@ -72,7 +74,30 @@ module Runewarp
       Changelog.validate_section_subsection_headings!(changelog_path, release_heading)
       release_body = Changelog.print_release_section(changelog_path, release_heading)
 
-      "#{release_body}\n\n## Install\n\n```bash\ncargo install --version #{version} runewarp\ndocker pull runewarp/runewarp:#{version}\n```\n"
+      install = +"#{release_body}\n\n## Install\n\n"
+      install << archive_install_notes(version) if with_archives
+      install << "```bash\ncargo install --version #{version} runewarp\ndocker pull runewarp/runewarp:#{version}\n```\n"
+    end
+
+    def archive_install_notes(version)
+      linux = ReleaseArchives.archive_name(version, "x86_64-unknown-linux-gnu")
+      deb_amd64 = ReleaseArchives.deb_name(version, "x86_64-unknown-linux-gnu")
+      deb_arm64 = ReleaseArchives.deb_name(version, "aarch64-unknown-linux-gnu")
+      rpm_x86_64 = ReleaseArchives.rpm_name(version, "x86_64-unknown-linux-gnu")
+      rpm_aarch64 = ReleaseArchives.rpm_name(version, "aarch64-unknown-linux-gnu")
+      manifest = ReleaseArchives.manifest_name(version)
+      notes = +"Prebuilt archives (Linux needs glibc #{ReleaseArchives::GLIBC_FLOOR} or newer):\n\n"
+      notes << "- macOS (Apple silicon): `#{ReleaseArchives.archive_name(version, 'aarch64-apple-darwin')}`\n"
+      notes << "- Linux x86-64: `#{linux}`\n"
+      notes << "- Linux ARM64: `#{ReleaseArchives.archive_name(version, 'aarch64-unknown-linux-gnu')}`\n"
+      notes << "- Debian/Ubuntu: `#{deb_amd64}`, `#{deb_arm64}`\n"
+      notes << "- Rocky/RHEL/Fedora: `#{rpm_x86_64}`, `#{rpm_aarch64}`\n"
+      notes << "- SHA-256 manifest: `#{manifest}`\n\n"
+      notes << "Install a downloaded Linux package:\n\n"
+      notes << "```bash\nsudo apt install ./#{deb_amd64}\nsudo dnf install ./#{rpm_x86_64}\n```\n\n"
+      notes << "Check a download against the manifest and its build provenance:\n\n"
+      notes << "```bash\nsha256sum --ignore-missing -c #{manifest}\ngh attestation verify #{linux} --repo runewarp/runewarp\n```\n\n"
+      notes << "Or install with Cargo or Docker:\n\n"
     end
   end
 end

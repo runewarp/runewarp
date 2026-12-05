@@ -218,6 +218,49 @@ class WorkflowHelpersTest < Minitest::Test
     end
   end
 
+  def verify_nix_check!
+    Runewarp::WorkflowHelpers.verify_prior_green_ci!(
+      repository: "runewarp/runewarp",
+      commit_sha: COMMIT_SHA,
+      token: "test-token",
+      check_name: "Nix",
+      workflow_path: ".github/workflows/nix.yml",
+      workflow_event: "push"
+    )
+  end
+
+  def test_verify_prior_green_nix_accepts_authentic_push_check_and_ignores_pr_runs
+    pr_run = authentic_check_run(name: "Nix", run_id: 111, suite_id: 211)
+    push_run = authentic_check_run(name: "Nix", run_id: 112, suite_id: 212)
+
+    with_github_api(
+      check_runs: [pr_run, push_run],
+      workflow_runs: [
+        workflow_run(id: 111, suite_id: 211, path: ".github/workflows/nix.yml", event: "pull_request"),
+        workflow_run(id: 112, suite_id: 212, path: ".github/workflows/nix.yml", event: "push")
+      ]
+    ) do |requests|
+      verify_nix_check!
+
+      check_runs_uri, = requests.first
+      assert_includes(check_runs_uri.to_s, "check_name=Nix")
+    end
+  end
+
+  def test_verify_prior_green_nix_rejects_missing_push_check
+    pr_run = authentic_check_run(name: "Nix", run_id: 111, suite_id: 211)
+
+    with_github_api(
+      check_runs: [pr_run],
+      workflow_runs: [
+        workflow_run(id: 111, suite_id: 211, path: ".github/workflows/nix.yml", event: "pull_request")
+      ]
+    ) do
+      error = assert_raises(Runewarp::Error) { verify_nix_check! }
+      assert_includes(error.message, "commit #{COMMIT_SHA} has no Nix check run from the .github/workflows/nix.yml workflow")
+    end
+  end
+
   INDEX_DIGEST = ImageFixtures.digest("merged-index")
 
   def images_run(id:, conclusion: "success", title: "Images for #{COMMIT_SHA}", path: ".github/workflows/images.yml", head_repository: "runewarp/runewarp")

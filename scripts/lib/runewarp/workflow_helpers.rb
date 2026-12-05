@@ -219,18 +219,6 @@ module Runewarp
       File.open(step_summary_path, "a", encoding: "utf-8") { |handle| handle.write(summary) }
     end
 
-    def github_release_exists?(tag:, repository:)
-      Shell.successful?("gh", "release", "view", tag, "--repo", repository)
-    end
-
-    def upsert_github_release!(tag:, version:, repository:, notes_path:)
-      if github_release_exists?(tag: tag, repository: repository)
-        Shell.run!("gh", "release", "edit", tag, "--repo", repository, "--latest", "--title", version, "--notes-file", notes_path)
-      else
-        Shell.run!("gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--latest", "--title", version, "--notes-file", notes_path)
-      end
-    end
-
     def fetch_json(uri, request, label)
       response = http_response(uri, request, label)
       JSON.parse(response.body)

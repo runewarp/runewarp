@@ -1,0 +1,1112 @@
+# frozen_string_literal: true
+
+require_relative "support/test_helper"
+require_relative "../lib/runewarp"
+require "digest"
+require "json"
+require "zlib"
+
+class ReleaseArchivesTest < Minitest::Test
+  VERSION = "0.3.0"
+  TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
+  COMMIT_TIME = 1_764_892_800
+  LINUX_INTERPRETERS = {
+    "x86_64-unknown-linux-gnu" => "/lib64/ld-linux-x86-64.so.2",
+    "aarch64-unknown-linux-gnu" => "/lib/ld-linux-aarch64.so.1"
+  }.freeze
+  LINUX_MACHINES = {
+    "x86_64-unknown-linux-gnu" => "Advanced Micro Devices X86-64",
+    "aarch64-unknown-linux-gnu" => "AArch64"
+  }.freeze
+
+  def setup
+    @temp_dir = Dir.mktmpdir("release-archives-test")
+    @source = File.join(@temp_dir, "source")
+    @bin_dir = File.join(@temp_dir, "bin")
+    FileUtils.mkdir_p([@source, @bin_dir])
+    write_source(VERSION)
+    @commit = git_commit_all!
+    install_fake_tools
+  end
+
+  def teardown
+    FileUtils.rm_rf(@temp_dir)
+  end
+
+  def write_source(version)
+    File.write(File.join(@source, "Cargo.toml"), <<~TOML)
+      [package]
+      name = "runewarp"
+      version = "#{version}"
+      description = "Runewarp test description."
+    TOML
+    File.write(File.join(@source, "Cargo.lock"), "# lockfile for #{version}\n")
+    File.write(File.join(@source, "LICENSE"), "Apache-2.0 License\n")
+    File.write(File.join(@source, "README.md"), "# Runewarp — ingress\n")
+    File.write(File.join(@source, "CHANGELOG.md"), "# Changelog\n")
+    FileUtils.mkdir_p(File.join(@source, "packaging"))
+    FileUtils.cp(File.join(REPO_ROOT, "packaging", "nfpm.yaml"), File.join(@source, "packaging", "nfpm.yaml"))
+  end
+
+  def git_commit_all!
+    env = {
+      "GIT_AUTHOR_NAME" => "Test", "GIT_AUTHOR_EMAIL" => "test@example.com",
+      "GIT_COMMITTER_NAME" => "Test", "GIT_COMMITTER_EMAIL" => "test@example.com",
+      "GIT_AUTHOR_DATE" => "@#{COMMIT_TIME} +0000", "GIT_COMMITTER_DATE" => "@#{COMMIT_TIME} +0000"
+    }
+    run_command("git", "init", "-q", chdir: @source) unless File.directory?(File.join(@source, ".git"))
+    run_command("git", "add", "-A", chdir: @source)
+    run_command("git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "release", env: env, chdir: @source)
+    run_command("git", "rev-parse", "HEAD", chdir: @source).stdout.strip
+  end
+
+  # Fake binaries and platform tools. Each fake binary prints the version line from
+  # its own file, so a test can plant a wrong one; fake readelf answers from env vars.
+  def install_fake_tools
+    write_executable(File.join(@bin_dir, "readelf"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      path = ARGV.last
+      target = File.binread(path)[/TARGET=(\S+)/n, 1]
+      machine = ENV.fetch("FAKE_MACHINE_#{target.tr('-', '_')}", target.start_with?("x86_64") ? "Advanced Micro Devices X86-64" : "AArch64")
+      interpreter = ENV.fetch("FAKE_INTERPRETER", target.start_with?("x86_64") ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1")
+      glibc = ENV.fetch("FAKE_GLIBC", "2.31")
+      needed = ENV.fetch("FAKE_NEEDED", "libgcc_s.so.1 libpthread.so.0 libm.so.6 libdl.so.2 libc.so.6").split
+      puts "ELF Header:"
+      puts "  Class:                             ELF64"
+      puts "  Machine:                           #{machine}"
+      puts "      [Requesting program interpreter: #{interpreter}]"
+      needed.each { |lib| puts " 0x0000000000000001 (NEEDED)             Shared library: [#{lib}]" }
+      puts "Version needs section '.gnu.version_r' contains 2 entries:"
+      puts "  0x0010:   Name: GLIBC_2.2.5  Flags: none  Version: 3"
+      puts "  0x0020:   Name: GLIBC_2.17  Flags: none  Version: 4"
+      puts "  0x0030:   Name: #{glibc.start_with?('GLIBC') ? glibc : "GLIBC_#{glibc}"}  Flags: none  Version: 5"
+      puts "  0x0040:   Name: GCC_3.0  Flags: none  Version: 6"
+    RUBY
+    write_executable(File.join(@bin_dir, "codesign"), "#!/bin/sh\nexit ${FAKE_CODESIGN_STATUS:-0}\n")
+    write_executable(File.join(@bin_dir, "vtool"), "#!/bin/sh\nprintf 'Load command 9\\n      cmd LC_BUILD_VERSION\\n platform MACOS\\n    minos %s\\n      sdk 26.0\\n' \"${FAKE_MINOS:-11.0}\"\n")
+    write_executable(File.join(@bin_dir, "lipo"), "#!/bin/sh\necho \"${FAKE_ARCHS:-arm64}\"\n")
+    write_executable(File.join(@bin_dir, "docker"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      File.open(ENV.fetch("FAKE_DOCKER_LOG"), "a") { |log| log.puts(ARGV.join(" ")) } if ENV["FAKE_DOCKER_LOG"]
+      # docker run --rm [-v HOST:/opt/runewarp:ro] [--platform P] IMAGE ...
+      v_index = ARGV.index("-v")
+      host_dir = v_index ? ARGV[v_index + 1].split(":").first : nil
+      if ARGV.include?("sh") && ARGV.include?("-c")
+        image = ARGV[ARGV.index("sh") - 1]
+        exit 1 if image == ENV["FAKE_DOCKER_FAIL_IMAGE"]
+        if ENV["FAKE_DOCKER_EXEC_SMOKE_SH"] == "1"
+          script = ARGV[ARGV.index("-c") + 1]
+          exec("sh", "-eu", "-c", script)
+        end
+        exit 0
+      end
+      exit 1 if ARGV[-3] == ENV["FAKE_DOCKER_FAIL_IMAGE"]
+      exec(File.join(host_dir, File.basename(ARGV[-2])), ARGV[-1])
+    RUBY
+    install_fake_package_tools
+  end
+
+  def install_fake_package_tools
+    write_executable(File.join(@bin_dir, "nfpm"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "base64"
+      require "json"
+      require "yaml"
+
+      abort("expected nfpm package") unless ARGV[0] == "package"
+      option = ->(flag) { ARGV[ARGV.index(flag) + 1] }
+      config = YAML.safe_load(File.read(option.("--config")))
+      packager = option.("--packager")
+      target = option.("--target")
+
+      if ENV["FAKE_NFPM_LOG"]
+        File.open(ENV["FAKE_NFPM_LOG"], "a") do |log|
+          log.puts(JSON.generate("packager" => packager, "target" => target, "sources" => Array(config["contents"]).map { |c| c["src"] }))
+        end
+      end
+
+      if ENV["FAKE_NFPM_NONDETERMINISTIC"] == "1"
+        config = config.merge("_nonce" => target)
+      end
+
+      files = Array(config["contents"]).map do |entry|
+        info = entry.fetch("file_info", {})
+        mode = info.fetch("mode", 0o644)
+        mode = mode.is_a?(String) ? mode.to_i(8) : mode.to_i
+        {
+          "dst" => entry.fetch("dst"),
+          "mode" => mode,
+          "owner" => info.fetch("owner", "root"),
+          "group" => info.fetch("group", "root"),
+          "type" => entry["type"] || "file",
+          "bytes" => Base64.strict_encode64(File.binread(entry.fetch("src")))
+        }
+      end.sort_by { |entry| entry["dst"] }
+
+      rpm_arch = { "amd64" => "x86_64", "arm64" => "aarch64" }.fetch(config["arch"], config["arch"])
+      payload = {
+        "packager" => packager,
+        "name" => config["name"],
+        "version" => config["version"],
+        "release" => config["release"],
+        "arch" => packager == "rpm" ? rpm_arch : config["arch"],
+        "section" => config["section"],
+        "priority" => config["priority"],
+        "maintainer" => config["maintainer"],
+        "homepage" => config["homepage"],
+        "license" => config["license"],
+        "description" => config["description"],
+        "mtime" => config["mtime"],
+        "depends" => Array(config["depends"]),
+        "deb" => config["deb"] || {},
+        "rpm" => config["rpm"] || {},
+        "control_files" => %w[control md5sums],
+        "scripts" => "",
+        "triggers" => "",
+        "filetriggers" => "",
+        "files" => files
+      }
+      payload["_nonce"] = config["_nonce"] if config.key?("_nonce")
+      File.write(target, JSON.generate(payload))
+    RUBY
+
+    write_executable(File.join(@bin_dir, "dpkg-deb"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "base64"
+      require "fileutils"
+      require "json"
+
+      mode = ARGV.shift
+      pkg = JSON.parse(File.read(ARGV.shift))
+      case mode
+      when "-f"
+        fields = ARGV
+        deb_fields = pkg.dig("deb", "fields") || {}
+        values = {
+          "Package" => pkg["name"],
+          "Version" => pkg["release"] ? "#{pkg['version']}-#{pkg['release']}" : pkg["version"],
+          "Architecture" => pkg["arch"],
+          "Maintainer" => pkg["maintainer"],
+          "Homepage" => pkg["homepage"],
+          "Section" => pkg["section"],
+          "License" => deb_fields["License"],
+          "Depends" => Array(pkg["depends"]).join(", "),
+          "Description" => pkg["description"]
+        }
+        if fields.length == 1
+          puts values[fields.first].to_s
+        else
+          fields.each { |field| puts "#{field}: #{values[field]}" unless values[field].nil? || values[field].empty? }
+        end
+      when "-e"
+        dest = ARGV.shift
+        FileUtils.mkdir_p(dest)
+        Array(pkg["control_files"]).each { |name| File.write(File.join(dest, name), name) }
+      when "-c"
+        dirs = {}
+        pkg["files"].each do |entry|
+          parts = entry["dst"].delete_prefix("/").split("/")
+          (0...(parts.length - 1)).each do |idx|
+            dir = "./#{parts[0..idx].join('/')}/"
+            dirs[dir] = true
+          end
+        end
+        dirs.keys.sort.each { |dir| puts "drwxr-xr-x root/root 0 2026-12-05 00:00 #{dir}" }
+        pkg["files"].each do |entry|
+          perm = entry["mode"] == 0o755 ? "-rwxr-xr-x" : "-rw-r--r--"
+          puts "#{perm} #{entry['owner']}/#{entry['group']} #{Base64.strict_decode64(entry['bytes']).bytesize} 2026-12-05 00:00 .#{entry['dst']}"
+        end
+      when "-x"
+        dest = ARGV.shift
+        pkg["files"].each do |entry|
+          path = File.join(dest, entry["dst"].delete_prefix("/"))
+          FileUtils.mkdir_p(File.dirname(path))
+          File.binwrite(path, Base64.strict_decode64(entry["bytes"]))
+          File.chmod(entry["mode"], path)
+        end
+      else
+        abort("unexpected dpkg-deb mode: #{mode}")
+      end
+    RUBY
+
+    write_executable(File.join(@bin_dir, "rpm"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "json"
+
+      abort("expected rpm -qp") unless ARGV[0] == "-qp"
+      pkg = JSON.parse(File.read(ARGV.last))
+      if ARGV.include?("--requires")
+        puts "rpmlib(CompressedFileNames) <= 3.0.4-1"
+        Array(pkg["depends"]).each { |dep| puts dep }
+      elsif ARGV.include?("--scripts")
+        print pkg["scripts"].to_s
+      elsif ARGV.include?("--triggers")
+        print pkg["triggers"].to_s
+      elsif ARGV.include?("--filetriggers")
+        print pkg["filetriggers"].to_s
+      elsif ARGV.include?("--qf")
+        fmt = ARGV[ARGV.index("--qf") + 1]
+        if fmt.include?("%{FILENAMES}")
+          flag_map = { "doc" => "d", "license" => "l", "config" => "c", "file" => "" }
+          pkg["files"].each do |entry|
+            flags = entry["flags"] || flag_map.fetch(entry["type"], "")
+            puts "#{entry['dst']}\t#{entry['owner']}\t#{entry['group']}\t#{format('10%04o', entry['mode'])}\t#{flags}"
+          end
+        else
+          rpm = pkg["rpm"] || {}
+          values = {
+            "NAME" => pkg["name"],
+            "VERSION" => pkg["version"],
+            "RELEASE" => pkg["release"],
+            "ARCH" => pkg["arch"],
+            "PACKAGER" => rpm["packager"] || pkg["maintainer"],
+            "URL" => pkg["homepage"],
+            "LICENSE" => pkg["license"],
+            "GROUP" => rpm["group"],
+            "SUMMARY" => rpm["summary"] || pkg["description"],
+            "DESCRIPTION" => pkg["description"],
+            "BUILDHOST" => rpm["buildhost"]
+          }
+          puts fmt.gsub(/%\{([A-Z]+)\}/) { values.fetch(Regexp.last_match(1)).to_s }
+        end
+      else
+        abort("unexpected rpm args: #{ARGV.join(' ')}")
+      end
+    RUBY
+
+    write_executable(File.join(@bin_dir, "rpm2cpio"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      $stdout.binmode
+      $stdout.write(File.binread(ARGV.fetch(0)))
+    RUBY
+
+    write_executable(File.join(@bin_dir, "cpio"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "base64"
+      require "fileutils"
+      require "json"
+
+      pkg = JSON.parse($stdin.read)
+      pkg["files"].each do |entry|
+        path = File.join(Dir.pwd, entry["dst"].delete_prefix("/"))
+        FileUtils.mkdir_p(File.dirname(path))
+        File.binwrite(path, Base64.strict_decode64(entry["bytes"]))
+        File.chmod(entry["mode"], path)
+      end
+    RUBY
+  end
+
+  def write_executable(path, content)
+    File.write(path, content)
+    File.chmod(0o755, path)
+  end
+
+  def fake_binary(target, version_line: "runewarp #{VERSION}")
+    "#!/bin/sh\n# TARGET=#{target}\n# non-ASCII bytes, like a real binary: é\xFF\ncase \"$1\" in\n  --version) echo '#{version_line}' ;;\n  --help) echo 'Usage: runewarp <COMMAND>' ;;\n  *) exit 2 ;;\nesac\n"
+  end
+
+  def write_binaries(dir, targets = TARGETS, **options)
+    targets.each do |target|
+      path = File.join(dir, "release-binary-#{target}", "runewarp")
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, fake_binary(target, **options))
+      File.chmod(0o644, path)
+    end
+    dir
+  end
+
+  def release_archives(*args, env: {})
+    run_command(
+      ruby_script("scripts", "release-archives"),
+      *args,
+      env: { "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}" }.merge(env)
+    )
+  end
+
+  def package!(out_dir, binaries: write_binaries(File.join(@temp_dir, "binaries")))
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", out_dir)
+    assert(result.success?, result.stderr)
+    out_dir
+  end
+
+  def verify(dir, *extra, env: {})
+    release_archives("verify", "--dir", dir, "--repo-root", @source, "--version", VERSION, "--commit", @commit, *extra, env: env)
+  end
+
+  def archive_name(target, version: VERSION)
+    "runewarp-#{version}-#{target}.tar.gz"
+  end
+
+  def package_names(version: VERSION)
+    pkg_v = version.sub(/-dev\z/, "~dev")
+    [
+      "runewarp_#{pkg_v}_amd64.deb",
+      "runewarp_#{pkg_v}_arm64.deb",
+      "runewarp-#{pkg_v}-1.x86_64.rpm",
+      "runewarp-#{pkg_v}-1.aarch64.rpm"
+    ]
+  end
+
+  def asset_names(version: VERSION)
+    (TARGETS.map { |target| archive_name(target, version: version) } + package_names(version: version)).sort
+  end
+
+  def release_file_names(version: VERSION)
+    (asset_names(version: version) + ["runewarp-#{version}-sha256sums.txt"]).sort
+  end
+
+  def tar_entries(archive_path)
+    tar = Zlib::GzipReader.open(archive_path, &:read)
+    entries = []
+    offset = 0
+    while offset + 512 <= tar.bytesize
+      header = tar.byteslice(offset, 512)
+      break if header.bytes.all?(&:zero?)
+
+      name = header.byteslice(0, 100).delete("\0")
+      size = header.byteslice(124, 12).to_i(8)
+      entries << {
+        name: name,
+        mode: header.byteslice(100, 8).to_i(8),
+        uid: header.byteslice(108, 8).to_i(8),
+        gid: header.byteslice(116, 8).to_i(8),
+        mtime: header.byteslice(136, 12).to_i(8),
+        type: header.byteslice(156, 1),
+        data: tar.byteslice(offset + 512, size)
+      }
+      offset += 512 + (((size + 511) / 512) * 512)
+    end
+    entries
+  end
+
+  def test_describe_source_writes_the_commit_version_and_lockfile_hash
+    output = File.join(@temp_dir, "github-output")
+    result = release_archives("describe-source", "--repo-root", @source, env: { "GITHUB_OUTPUT" => output })
+
+    assert(result.success?, result.stderr)
+    assert_file_has_line(output, "release_commit=#{@commit}")
+    assert_file_has_line(output, "release_version=#{VERSION}")
+    assert_file_has_line(output, "cargo_lock_sha256=#{Digest::SHA256.file(File.join(@source, 'Cargo.lock')).hexdigest}")
+  end
+
+  def check_source(commit: @commit, version: VERSION, lock: Digest::SHA256.file(File.join(@source, "Cargo.lock")).hexdigest)
+    release_archives("check-source", "--repo-root", @source, "--commit", commit, "--version", version, "--cargo-lock-sha256", lock)
+  end
+
+  def test_check_source_accepts_the_gated_commit_version_and_lockfile
+    result = check_source
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "done: release source matches the gate")
+  end
+
+  def test_check_source_rejects_another_commit
+    result = check_source(commit: "f" * 40)
+
+    refute(result.success?)
+    assert_includes(result.stderr, "release source is at #{@commit}, expected #{'f' * 40}")
+  end
+
+  def test_check_source_requires_a_full_commit_sha
+    result = check_source(commit: @commit[0, 12])
+
+    refute(result.success?)
+    assert_includes(result.stderr, "must be a full 40-character commit SHA")
+  end
+
+  def test_check_source_rejects_another_cargo_version
+    result = check_source(version: "0.3.1")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "Cargo version is #{VERSION}, expected 0.3.1")
+  end
+
+  def test_check_source_rejects_another_lockfile
+    result = check_source(lock: "0" * 64)
+
+    refute(result.success?)
+    assert_includes(result.stderr, "Cargo.lock SHA-256 is")
+  end
+
+  def test_package_writes_archives_packages_and_a_sha256sum_manifest
+    out = package!(File.join(@temp_dir, "dist"))
+
+    expected = release_file_names
+    assert_equal(8, expected.length)
+    assert_equal(expected, Dir.children(out).sort)
+    manifest = File.read(File.join(out, "runewarp-#{VERSION}-sha256sums.txt"))
+    expected_manifest = asset_names.map { |name| "#{Digest::SHA256.file(File.join(out, name)).hexdigest}  #{name}\n" }.join
+    assert_equal(expected_manifest, manifest)
+
+    if Runewarp::Core.command_available?("sha256sum")
+      check = run_command("sha256sum", "-c", "runewarp-#{VERSION}-sha256sums.txt", chdir: out)
+      assert(check.success?, check.stderr)
+    end
+  end
+
+  def test_package_is_deterministic_across_independently_staged_inputs
+    nfpm_log = File.join(@temp_dir, "nfpm.log")
+    binaries = write_binaries(File.join(@temp_dir, "binaries"))
+    first = File.join(@temp_dir, "first")
+    result1 = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", first, env: { "FAKE_NFPM_LOG" => nfpm_log })
+    assert(result1.success?, result1.stderr)
+
+    # Every package must be built twice from distinct staged input paths.
+    invocations = File.readlines(nfpm_log, chomp: true).map { |line| JSON.parse(line) }
+    assert_equal(8, invocations.length, "expected 4 packages x 2 builds = 8 nFPM invocations")
+    invocations.each_slice(2) do |first_build, second_build|
+      assert_equal(first_build["packager"], second_build["packager"])
+      refute_equal(first_build["sources"], second_build["sources"], "the two builds must use independently staged input paths")
+    end
+
+    Dir.glob(File.join(binaries, "**", "*")).each { |path| File.utime(Time.now, Time.now, path) }
+    File.chmod(0o700, *Dir.glob(File.join(binaries, "*", "runewarp")))
+    second = package!(File.join(@temp_dir, "second"), binaries: binaries)
+
+    Dir.children(first).each do |name|
+      assert_equal(File.binread(File.join(first, name)), File.binread(File.join(second, name)), "#{name} differs between packagings")
+    end
+  end
+
+  def test_package_fails_when_two_package_builds_differ
+    binaries = write_binaries(File.join(@temp_dir, "binaries"))
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "nondet"), env: { "FAKE_NFPM_NONDETERMINISTIC" => "1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "packaging")
+    assert_includes(result.stderr, "gave different bytes")
+  end
+
+  def test_archive_holds_one_versioned_directory_with_the_binary_and_docs
+    out = package!(File.join(@temp_dir, "dist"))
+    target = "x86_64-unknown-linux-gnu"
+    root = "runewarp-#{VERSION}-#{target}"
+    entries = tar_entries(File.join(out, archive_name(target)))
+
+    assert_equal(["#{root}/", "#{root}/CHANGELOG.md", "#{root}/LICENSE", "#{root}/README.md", "#{root}/runewarp"], entries.map { |entry| entry[:name] })
+    assert_equal([0o755, 0o644, 0o644, 0o644, 0o755], entries.map { |entry| entry[:mode] })
+    assert(entries.all? { |entry| entry[:uid].zero? && entry[:gid].zero? && entry[:mtime] == COMMIT_TIME })
+    assert_equal("Apache-2.0 License\n", entries.find { |entry| entry[:name].end_with?("/LICENSE") }[:data])
+    assert_equal(fake_binary(target), entries.last[:data])
+  end
+
+  def test_executable_mode_survives_extraction
+    out = package!(File.join(@temp_dir, "dist"))
+    extract = File.join(@temp_dir, "extract")
+    FileUtils.mkdir_p(extract)
+    target = "aarch64-apple-darwin"
+
+    result = run_command("tar", "-xzf", File.join(out, archive_name(target)), "-C", extract)
+    assert(result.success?, result.stderr)
+    binary = File.join(extract, "runewarp-#{VERSION}-#{target}", "runewarp")
+    assert_equal(0o755, File.stat(binary).mode & 0o777)
+  end
+
+  def test_package_rejects_a_missing_target
+    binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS.first(2))
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "missing release binaries for x86_64-unknown-linux-gnu")
+  end
+
+  def test_package_rejects_an_extra_target
+    binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS + ["x86_64-apple-darwin"])
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release binaries: release-binary-x86_64-apple-darwin")
+  end
+
+  def test_verify_accepts_a_packaged_set_and_runs_the_host_binary
+    out = package!(File.join(@temp_dir, "dist"))
+    result = verify(out, "--run-target", "x86_64-unknown-linux-gnu")
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "x86_64-unknown-linux-gnu: highest GLIBC symbol 2.31")
+    assert_includes(result.stderr, "x86_64-unknown-linux-gnu --version: runewarp #{VERSION}")
+    assert_includes(result.stderr, "done: release archives are verified")
+  end
+
+  def test_verify_rejects_a_tampered_manifest
+    out = package!(File.join(@temp_dir, "dist"))
+    manifest = File.join(out, "runewarp-#{VERSION}-sha256sums.txt")
+    File.write(manifest, File.read(manifest).sub(/\A\h{64}/, "0" * 64))
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "does not match the archives")
+  end
+
+  def test_verify_requires_exactly_the_three_archives_and_the_manifest
+    out = package!(File.join(@temp_dir, "dist"))
+    File.write(File.join(out, "runewarp-#{VERSION}-x86_64-apple-darwin.tar.gz"), "extra")
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release files: runewarp-#{VERSION}-x86_64-apple-darwin.tar.gz")
+
+    FileUtils.rm(File.join(out, "runewarp-#{VERSION}-x86_64-apple-darwin.tar.gz"))
+    FileUtils.rm(File.join(out, archive_name("aarch64-apple-darwin")))
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "missing release files: #{archive_name('aarch64-apple-darwin')}")
+  end
+
+  def test_verify_rejects_an_archive_whose_binary_is_not_executable
+    out = package!(File.join(@temp_dir, "dist"))
+    target = "aarch64-unknown-linux-gnu"
+    staging = File.join(@temp_dir, "staging")
+    root = "runewarp-#{VERSION}-#{target}"
+    run_command("tar", "-xzf", File.join(out, archive_name(target)), "-C", FileUtils.mkdir_p(staging).first)
+    File.chmod(0o644, File.join(staging, root, "runewarp"))
+    run_command("tar", "-czf", File.join(out, archive_name(target)), root, chdir: staging)
+    rewrite_manifest(out)
+
+    result = verify(out)
+    refute(result.success?)
+    assert_match(/#{Regexp.escape(archive_name(target))}/, result.stderr)
+  end
+
+  def rewrite_manifest(out, version: VERSION)
+    manifest = asset_names(version: version).map { |name| "#{Digest::SHA256.file(File.join(out, name)).hexdigest}  #{name}\n" }.join
+    File.write(File.join(out, "runewarp-#{version}-sha256sums.txt"), manifest)
+  end
+
+  def test_verify_rejects_a_glibc_symbol_above_the_floor
+    out = package!(File.join(@temp_dir, "dist"))
+    result = verify(out, env: { "FAKE_GLIBC" => "2.34" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "requires GLIBC_2.34, above the 2.31 floor")
+  end
+
+  def test_verify_rejects_the_wrong_elf_machine
+    out = package!(File.join(@temp_dir, "dist"))
+    result = verify(out, env: { "FAKE_MACHINE_aarch64_unknown_linux_gnu" => "Advanced Micro Devices X86-64" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "aarch64-unknown-linux-gnu: ELF machine is Advanced Micro Devices X86-64, expected AArch64")
+  end
+
+  def test_verify_rejects_the_wrong_interpreter
+    out = package!(File.join(@temp_dir, "dist"))
+    result = verify(out, env: { "FAKE_INTERPRETER" => "/lib/ld-musl-x86_64.so.1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "interpreter is /lib/ld-musl-x86_64.so.1")
+  end
+
+  def test_verify_rejects_unexpected_shared_libraries
+    out = package!(File.join(@temp_dir, "dist"))
+    result = verify(out, env: { "FAKE_NEEDED" => "libc.so.6 libssl.so.3" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "needs unexpected shared libraries: libssl.so.3")
+  end
+
+  def test_verify_rejects_the_wrong_version_output
+    binaries = write_binaries(File.join(@temp_dir, "binaries"), version_line: "runewarp 0.2.0")
+    out = package!(File.join(@temp_dir, "dist"), binaries: binaries)
+    result = verify(out, "--run-target", "x86_64-unknown-linux-gnu")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "--version printed \"runewarp 0.2.0\", expected exactly \"runewarp #{VERSION}\"")
+  end
+
+  def mutate_package(dir, name, version: VERSION)
+    path = File.join(dir, name)
+    data = JSON.parse(File.read(path))
+    yield data
+    File.write(path, JSON.generate(data))
+    rewrite_manifest(dir, version: version)
+  end
+
+  def test_package_and_verify_map_dev_version_to_tilde_dev_and_set_rpm_release_only_for_rpm
+    dev_version = "0.3.0-dev"
+    write_source(dev_version)
+    dev_commit = git_commit_all!
+    binaries = write_binaries(File.join(@temp_dir, "dev-binaries"), version_line: "runewarp #{dev_version} (#{dev_commit[0, 12]})")
+    out = File.join(@temp_dir, "dev-dist")
+
+    pkg = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", dev_version, "--out", out)
+    assert(pkg.success?, pkg.stderr)
+    assert_equal(release_file_names(version: dev_version), Dir.children(out).sort)
+
+    deb_data = JSON.parse(File.read(File.join(out, "runewarp_0.3.0~dev_amd64.deb")))
+    assert_equal("0.3.0~dev", deb_data["version"])
+    assert_nil(deb_data["release"])
+
+    rpm_data = JSON.parse(File.read(File.join(out, "runewarp-0.3.0~dev-1.x86_64.rpm")))
+    assert_equal("0.3.0~dev", rpm_data["version"])
+    assert_equal("1", rpm_data["release"])
+    assert_equal("runewarp-release", rpm_data.dig("rpm", "buildhost"))
+
+    result = release_archives("verify", "--dir", out, "--repo-root", @source, "--version", dev_version, "--commit", dev_commit, "--run-target", "x86_64-unknown-linux-gnu")
+    assert(result.success?, result.stderr)
+  end
+
+  def test_package_and_verify_derive_libgcc_dependency_from_dt_needed
+    out = File.join(@temp_dir, "no-libgcc-dist")
+    binaries = write_binaries(File.join(@temp_dir, "no-libgcc-binaries"))
+    env = { "FAKE_NEEDED" => "libc.so.6 libm.so.6" }
+
+    pkg = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", out, env: env)
+    assert(pkg.success?, pkg.stderr)
+
+    deb_data = JSON.parse(File.read(File.join(out, "runewarp_#{VERSION}_amd64.deb")))
+    assert_equal(["libc6 (>= 2.31)"], deb_data["depends"])
+    rpm_data = JSON.parse(File.read(File.join(out, "runewarp-#{VERSION}-1.x86_64.rpm")))
+    assert_equal(["glibc >= 2.31"], rpm_data["depends"])
+
+    assert(verify(out, env: env).success?)
+    # Verification must reject when the binary's DT_NEEDED disagrees with declared Depends.
+    mismatched = verify(out)
+    refute(mismatched.success?)
+    assert_includes(mismatched.stderr, "Depends")
+  end
+
+  def test_verify_rejects_a_wrong_payload_package_even_with_a_recomputed_manifest
+    require "base64"
+    %w[runewarp_0.3.0_amd64.deb runewarp-0.3.0-1.aarch64.rpm].each do |pkg_name|
+      out = package!(File.join(@temp_dir, "tamper-#{pkg_name}"))
+      mutate_package(out, pkg_name) do |data|
+        bin = data["files"].find { |f| f["dst"] == "/usr/bin/runewarp" }
+        bin["bytes"] = Base64.strict_encode64("#!/bin/sh\necho tampered\n")
+      end
+
+      result = verify(out)
+      refute(result.success?, "#{pkg_name} with wrong binary must fail verify")
+      assert_includes(result.stderr, pkg_name)
+      assert_includes(result.stderr, "differs from the archive binary")
+    end
+  end
+
+  def test_verify_rejects_packages_with_scripts_or_triggers
+    out_deb = package!(File.join(@temp_dir, "deb-script"))
+    mutate_package(out_deb, "runewarp_#{VERSION}_amd64.deb") do |data|
+      data["control_files"] << "postinst"
+    end
+    res_deb = verify(out_deb)
+    refute(res_deb.success?)
+    assert_includes(res_deb.stderr, "postinst")
+
+    out_rpm = package!(File.join(@temp_dir, "rpm-script"))
+    mutate_package(out_rpm, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["scripts"] = "postinstall scriptlet (using /bin/sh):\necho hi\n"
+    end
+    res_rpm = verify(out_rpm)
+    refute(res_rpm.success?)
+    assert_includes(res_rpm.stderr, "scripts")
+
+    out_trig = package!(File.join(@temp_dir, "rpm-trigger"))
+    mutate_package(out_trig, "runewarp-#{VERSION}-1.aarch64.rpm") do |data|
+      data["triggers"] = "triggerin scriptlet\n"
+    end
+    res_trig = verify(out_trig)
+    refute(res_trig.success?)
+    assert_includes(res_trig.stderr, "triggers")
+
+    out_ftrig = package!(File.join(@temp_dir, "rpm-filetrigger"))
+    mutate_package(out_ftrig, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["filetriggers"] = "filetriggerin scriptlet\n"
+    end
+    res_ftrig = verify(out_ftrig)
+    refute(res_ftrig.success?)
+    assert_includes(res_ftrig.stderr, "file triggers")
+  end
+
+  def test_verify_rejects_wrong_package_headers_modes_owners_and_docs
+    require "base64"
+    out_mode = package!(File.join(@temp_dir, "bad-mode"))
+    mutate_package(out_mode, "runewarp_#{VERSION}_amd64.deb") do |data|
+      data["files"].find { |f| f["dst"] == "/usr/bin/runewarp" }["mode"] = 0o644
+    end
+    refute(verify(out_mode).success?)
+
+    out_owner = package!(File.join(@temp_dir, "bad-owner"))
+    mutate_package(out_owner, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["files"].find { |f| f["dst"] == "/usr/bin/runewarp" }["owner"] = "nobody"
+    end
+    refute(verify(out_owner).success?)
+
+    out_doc = package!(File.join(@temp_dir, "bad-doc"))
+    mutate_package(out_doc, "runewarp_#{VERSION}_arm64.deb") do |data|
+      data["files"].find { |f| f["dst"] == "/usr/share/doc/runewarp/copyright" }["bytes"] = Base64.strict_encode64("MIT\n")
+    end
+    refute(verify(out_doc).success?)
+
+    out_host = package!(File.join(@temp_dir, "bad-host"))
+    mutate_package(out_host, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["rpm"]["buildhost"] = "runner-123"
+    end
+    refute(verify(out_host).success?)
+
+    out_license = package!(File.join(@temp_dir, "bad-deb-license"))
+    mutate_package(out_license, "runewarp_#{VERSION}_amd64.deb") do |data|
+      data["deb"]["fields"].delete("License")
+    end
+    refute(verify(out_license).success?)
+
+    out_config_flag = package!(File.join(@temp_dir, "bad-rpm-config-flag"))
+    mutate_package(out_config_flag, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["files"].find { |f| f["dst"] == "/usr/share/doc/runewarp/README.md" }["flags"] = "c"
+    end
+    refute(verify(out_config_flag).success?)
+  end
+
+  def smoke(target, binary, version: VERSION, env: {})
+    release_archives("smoke", "--target", target, "--binary", binary, "--version", version, "--commit", @commit, env: env)
+  end
+
+  def single_binary(target, **options)
+    path = File.join(@temp_dir, "single", target, "runewarp")
+    FileUtils.mkdir_p(File.dirname(path))
+    write_executable(path, fake_binary(target, **options))
+    path
+  end
+
+  def test_smoke_runs_the_linux_binary_natively
+    result = smoke("x86_64-unknown-linux-gnu", single_binary("x86_64-unknown-linux-gnu"))
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "done: x86_64-unknown-linux-gnu binary passes its native smoke test")
+  end
+
+  def test_smoke_expects_the_short_commit_for_dev_builds
+    dev_line = "runewarp 0.3.0-dev (#{@commit[0, 12]})"
+    passing = smoke("x86_64-unknown-linux-gnu", single_binary("x86_64-unknown-linux-gnu", version_line: dev_line), version: "0.3.0-dev")
+    assert(passing.success?, passing.stderr)
+
+    failing = smoke("x86_64-unknown-linux-gnu", single_binary("x86_64-unknown-linux-gnu", version_line: "runewarp 0.3.0-dev"), version: "0.3.0-dev")
+    refute(failing.success?)
+    assert_includes(failing.stderr, "expected exactly #{dev_line.inspect}")
+  end
+
+  def test_smoke_checks_the_macos_signature_architecture_and_minimum_os
+    binary = single_binary("aarch64-apple-darwin")
+    assert(smoke("aarch64-apple-darwin", binary).success?)
+
+    unsigned = smoke("aarch64-apple-darwin", binary, env: { "FAKE_CODESIGN_STATUS" => "1" })
+    refute(unsigned.success?)
+    assert_includes(unsigned.stderr, "codesign -v")
+
+    newer = smoke("aarch64-apple-darwin", binary, env: { "FAKE_MINOS" => "12.0" })
+    refute(newer.success?)
+    assert_includes(newer.stderr, "minimum macOS is 12.0, expected 11.0")
+
+    intel = smoke("aarch64-apple-darwin", binary, env: { "FAKE_ARCHS" => "x86_64" })
+    refute(intel.success?)
+    assert_includes(intel.stderr, "architectures are x86_64, expected arm64")
+  end
+
+  def test_smoke_images_runs_the_binary_in_each_clean_distro_image
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary("x86_64-unknown-linux-gnu")
+    result = release_archives("smoke-images", "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+
+    assert(result.success?, result.stderr)
+    runs = File.readlines(log, chomp: true)
+    %w[debian:11 debian:13 ubuntu:26.04 rockylinux/rockylinux:9 fedora:latest].each do |image|
+      assert(runs.any? { |run| run.include?(" #{image} ") && run.end_with?("--version") }, "missing --version run in #{image}")
+      assert(runs.any? { |run| run.include?(" #{image} ") && run.end_with?("--help") }, "missing --help run in #{image}")
+    end
+  end
+
+  def test_smoke_images_fails_when_a_distro_cannot_run_the_binary
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary("x86_64-unknown-linux-gnu")
+    result = release_archives("smoke-images", "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_DOCKER_FAIL_IMAGE" => "debian:11" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "debian:11")
+  end
+
+  def test_smoke_packages_installs_checks_and_uninstalls_deb_and_rpm_via_docker
+    log = File.join(@temp_dir, "docker.log")
+    out = package!(File.join(@temp_dir, "dist"))
+    result = release_archives("smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+
+    assert(result.success?, result.stderr)
+    runs = File.readlines(log, chomp: true)
+    assert_equal(5, runs.length)
+    %w[debian:11 debian:13 ubuntu:26.04].each do |image|
+      run = runs.find { |line| line.include?(" #{image} ") }
+      refute_nil(run, "missing smoke-packages run for #{image}")
+      assert_includes(run, "apt-get install")
+      assert_includes(run, "/opt/runewarp/runewarp_#{VERSION}_amd64.deb")
+      assert_includes(run, "runewarp --version")
+      assert_includes(run, "runewarp --help")
+      assert_includes(run, "apt-get remove")
+      assert_includes(run, "/usr/bin/runewarp")
+    end
+    %w[rockylinux/rockylinux:9 fedora:latest].each do |image|
+      run = runs.find { |line| line.include?(" #{image} ") }
+      refute_nil(run, "missing smoke-packages run for #{image}")
+      assert_includes(run, "dnf install")
+      assert_includes(run, "/opt/runewarp/runewarp-#{VERSION}-1.x86_64.rpm")
+      assert_includes(run, "runewarp --version")
+      assert_includes(run, "runewarp --help")
+      assert_includes(run, "dnf remove")
+      assert_includes(run, "/usr/bin/runewarp")
+    end
+  end
+
+  def test_smoke_packages_fails_when_a_distro_image_fails
+    log = File.join(@temp_dir, "docker.log")
+    out = package!(File.join(@temp_dir, "dist"))
+    result = release_archives("smoke-packages", "--dir", out, "--target", "aarch64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_DOCKER_FAIL_IMAGE" => "fedora:latest" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "fedora:latest")
+  end
+
+  def test_smoke_packages_fails_when_help_prints_usage_but_exits_nonzero
+    out = package!(File.join(@temp_dir, "dist"))
+    stub_bin = File.join(@temp_dir, "smoke-stubs")
+    FileUtils.mkdir_p(stub_bin)
+    write_executable(File.join(stub_bin, "apt-get"), "#!/bin/sh\nexit 0\n")
+    write_executable(File.join(stub_bin, "dnf"), "#!/bin/sh\nexit 0\n")
+    write_executable(File.join(stub_bin, "runewarp"), <<~SH)
+      #!/bin/sh
+      case "$1" in
+        --version) echo "runewarp #{VERSION}" ;;
+        --help) echo "Usage: runewarp <COMMAND>"; exit 7 ;;
+      esac
+    SH
+
+    result = release_archives(
+      "smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit,
+      env: {
+        "PATH" => "#{@bin_dir}:#{stub_bin}:#{ENV.fetch('PATH')}",
+        "FAKE_DOCKER_EXEC_SMOKE_SH" => "1"
+      }
+    )
+
+    refute(result.success?, "smoke-packages must fail when --help exits nonzero even if it printed usage")
+  end
+
+  def test_verify_published_packages_downloads_and_smokes_both_architectures
+    out = package!(File.join(@temp_dir, "dist"))
+    docker_log = File.join(@temp_dir, "pub-docker.log")
+    gh_log = File.join(@temp_dir, "pub-gh.log")
+    write_executable(File.join(@bin_dir, "gh"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "fileutils"
+      File.open(ENV.fetch("FAKE_GH_LOG"), "a") { |log| log.puts(ARGV.join(" ")) }
+      dir = ARGV[ARGV.index("--dir") + 1]
+      FileUtils.mkdir_p(dir)
+      Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
+        next unless name.end_with?(".deb", ".rpm", "-sha256sums.txt")
+        FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
+      end
+    RUBY
+
+    result = run_command(
+      ruby_script("scripts", "verify-published-packages"),
+      "--tag", "v#{VERSION}",
+      env: {
+        "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
+        "FAKE_DOCKER_LOG" => docker_log,
+        "FAKE_GH_LOG" => gh_log,
+        "FAKE_RELEASE_DIR" => out
+      }
+    )
+
+    assert(result.success?, result.stderr)
+    gh_calls = File.readlines(gh_log, chomp: true)
+    assert_equal(1, gh_calls.length)
+    assert_includes(gh_calls.first, "release download v#{VERSION} --repo runewarp/runewarp")
+
+    runs = File.readlines(docker_log, chomp: true)
+    assert_equal(10, runs.length, "expected 5 distro images x 2 architectures = 10 docker runs")
+    assert(runs.any? { |line| line.include?("--platform linux/amd64") && line.include?("runewarp_#{VERSION}_amd64.deb") })
+    assert(runs.any? { |line| line.include?("--platform linux/arm64") && line.include?("runewarp_#{VERSION}_arm64.deb") })
+    assert(runs.any? { |line| line.include?("--platform linux/amd64") && line.include?("runewarp-#{VERSION}-1.x86_64.rpm") })
+    assert(runs.any? { |line| line.include?("--platform linux/arm64") && line.include?("runewarp-#{VERSION}-1.aarch64.rpm") })
+  end
+end
+
+class ReleaseArchiveReuseTest < Minitest::Test
+  REPOSITORY = "runewarp/runewarp"
+  TAG = "v0.3.0"
+  COMMIT = "1234567890abcdef1234567890abcdef12345678"
+
+  def artifact(id:, run_id:, expired: false, name: "release-archives-#{TAG}")
+    { "id" => id, "name" => name, "expired" => expired, "digest" => "sha256:#{'a' * 64}", "workflow_run" => { "id" => run_id, "head_sha" => COMMIT } }
+  end
+
+  def release_run(id:, path: ".github/workflows/release.yml", event: "push", head_branch: TAG, head_sha: COMMIT, repository: REPOSITORY)
+    {
+      "id" => id, "path" => path, "event" => event, "head_branch" => head_branch, "head_sha" => head_sha,
+      "repository" => { "full_name" => repository }, "head_repository" => { "full_name" => repository }
+    }
+  end
+
+  def with_github_api(artifacts: [], runs: [])
+    helper_singleton = Runewarp::WorkflowHelpers.singleton_class
+    original_fetch_json = helper_singleton.instance_method(:fetch_json)
+    requests = []
+
+    helper_singleton.define_method(:fetch_json) do |uri, _request, _label|
+      requests << uri.to_s
+      case uri.path
+      when %r{/actions/artifacts\z}
+        { "artifacts" => artifacts }
+      when %r{/actions/runs/(\d+)\z}
+        run_id = Regexp.last_match(1).to_i
+        runs.find { |run| run["id"] == run_id } || flunk("unexpected run lookup #{run_id}")
+      else
+        flunk("unexpected GitHub API request #{uri}")
+      end
+    end
+
+    Dir.mktmpdir do |dir|
+      output = File.join(dir, "github-output")
+      File.write(output, "")
+      yield output, requests
+    end
+  ensure
+    helper_singleton.define_method(:fetch_json, original_fetch_json)
+  end
+
+  def resolve!(output, workflow_mode: "publish", event_name: "push")
+    Runewarp::ReleaseArchives.resolve_reuse!(
+      repository: REPOSITORY, tag: TAG, commit: COMMIT, workflow_mode: workflow_mode,
+      event_name: event_name, token: "test-token", github_output: output
+    )
+  end
+
+  def outputs(path)
+    File.readlines(path, chomp: true).to_h { |line| line.split("=", 2) }
+  end
+
+  def test_rehearsal_builds_fresh_archives_under_its_own_name_without_lookups
+    with_github_api do |output, requests|
+      capture_io { resolve!(output, workflow_mode: "rehearsal", event_name: "workflow_dispatch") }
+
+      assert_equal({ "bundle_name" => "rehearsal-archives-#{TAG}", "reuse_run_id" => "", "reuse_artifact_id" => "" }, outputs(output))
+      assert_empty(requests)
+    end
+  end
+
+  def test_first_tag_run_builds_fresh_archives
+    with_github_api do |output, requests|
+      capture_io { resolve!(output) }
+
+      assert_equal({ "bundle_name" => "release-archives-#{TAG}", "reuse_run_id" => "", "reuse_artifact_id" => "" }, outputs(output))
+      assert_includes(requests.first, "name=release-archives-#{TAG}")
+    end
+  end
+
+  def test_a_rerun_reuses_the_first_verified_archives_of_the_tag_run
+    artifacts = [artifact(id: 902, run_id: 77), artifact(id: 901, run_id: 77)]
+    with_github_api(artifacts: artifacts, runs: [release_run(id: 77)]) do |output, _requests|
+      capture_io { resolve!(output) }
+
+      assert_equal({ "bundle_name" => "release-archives-#{TAG}", "reuse_run_id" => "77", "reuse_artifact_id" => "901" }, outputs(output))
+    end
+  end
+
+  def test_a_dispatch_publish_reuses_the_tag_run_archives
+    with_github_api(artifacts: [artifact(id: 901, run_id: 77)], runs: [release_run(id: 77)]) do |output, _requests|
+      capture_io { resolve!(output, event_name: "workflow_dispatch") }
+
+      assert_equal("901", outputs(output).fetch("reuse_artifact_id"))
+    end
+  end
+
+  def test_a_dispatch_publish_without_tag_run_archives_fails
+    with_github_api do |output, _requests|
+      error = assert_raises(Runewarp::Error) { capture_io { resolve!(output, event_name: "workflow_dispatch") } }
+
+      assert_includes(error.message, "no verified archives from the #{TAG} tag run are listed")
+      # Purged expired artifacts vanish from the listing, after the 30-day rerun window.
+      assert_includes(error.message, "cut a new release tag")
+    end
+  end
+
+  def test_expired_archives_fail_instead_of_rebuilding
+    with_github_api(artifacts: [artifact(id: 901, run_id: 77, expired: true)], runs: [release_run(id: 77)]) do |output, _requests|
+      error = assert_raises(Runewarp::Error) { capture_io { resolve!(output) } }
+
+      assert_includes(error.message, "expired")
+      assert_includes(error.message, "cut a new release tag")
+    end
+  end
+
+  def with_run_artifacts(artifacts)
+    helper_singleton = Runewarp::WorkflowHelpers.singleton_class
+    original_fetch_json = helper_singleton.instance_method(:fetch_json)
+    requests = []
+    helper_singleton.define_method(:fetch_json) do |uri, _request, _label|
+      requests << uri.to_s
+      flunk("unexpected GitHub API request #{uri}") unless uri.path.end_with?("/actions/runs/88/artifacts")
+
+      { "artifacts" => artifacts }
+    end
+
+    Dir.mktmpdir do |dir|
+      output = File.join(dir, "github-output")
+      File.write(output, "")
+      yield output, requests
+    end
+  ensure
+    helper_singleton.define_method(:fetch_json, original_fetch_json)
+  end
+
+  def current_bundle!(output, reuse_run_id: "", reuse_artifact_id: "")
+    Runewarp::ReleaseArchives.current_bundle!(
+      repository: REPOSITORY, run_id: "88", name: "release-archives-#{TAG}", reuse_run_id: reuse_run_id,
+      reuse_artifact_id: reuse_artifact_id, token: "test-token", github_output: output
+    )
+  end
+
+  def test_verify_uses_the_gate_reuse_decision_when_there_is_one
+    with_run_artifacts([]) do |output, requests|
+      capture_io { current_bundle!(output, reuse_run_id: "77", reuse_artifact_id: "901") }
+
+      assert_equal({ "run_id" => "77", "artifact_id" => "901" }, outputs(output))
+      assert_empty(requests)
+    end
+  end
+
+  # Regression: a verify job interrupted after its upload kept the gate's empty reuse
+  # decision on rerun, repackaged, and could never upload under the same name again.
+  def test_a_rerun_verify_job_reuses_the_bundle_its_earlier_attempt_uploaded
+    with_run_artifacts([artifact(id: 905, run_id: 88)]) do |output, requests|
+      capture_io { current_bundle!(output) }
+
+      assert_equal({ "run_id" => "88", "artifact_id" => "905" }, outputs(output))
+      assert_includes(requests.first, "name=release-archives-#{TAG}")
+    end
+  end
+
+  def test_a_first_verify_attempt_packages_fresh_archives
+    with_run_artifacts([]) do |output, _requests|
+      capture_io { current_bundle!(output) }
+
+      assert_equal({ "run_id" => "", "artifact_id" => "" }, outputs(output))
+    end
+  end
+
+  def test_archives_from_other_workflows_events_refs_or_forks_are_ignored
+    artifacts = [
+      artifact(id: 801, run_id: 61), artifact(id: 802, run_id: 62), artifact(id: 803, run_id: 63),
+      artifact(id: 804, run_id: 64), artifact(id: 805, run_id: 65), artifact(id: 806, run_id: 66, name: "release-archives-v0.3.1")
+    ]
+    runs = [
+      release_run(id: 61, path: ".github/workflows/archive-check.yml"),
+      release_run(id: 62, event: "workflow_dispatch", head_branch: "main"),
+      release_run(id: 63, head_branch: "v0.3.1"),
+      release_run(id: 64, head_sha: "f" * 40),
+      release_run(id: 65, repository: "someone/runewarp"),
+      release_run(id: 66)
+    ]
+    with_github_api(artifacts: artifacts, runs: runs) do |output, _requests|
+      capture_io { resolve!(output) }
+
+      assert_equal("", outputs(output).fetch("reuse_artifact_id"))
+    end
+  end
+end

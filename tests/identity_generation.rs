@@ -11,10 +11,11 @@ mod common;
 use common::assert_generated_endpoint_identity_certificate_profile;
 
 fn fingerprint_of(key: &KeyPair) -> String {
-    Sha256::digest(key.subject_public_key_info())
+    let digest = Sha256::digest(key.subject_public_key_info())
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect::<String>();
+    format!("rwid_{digest}")
 }
 
 fn error_message(pem: &str) -> String {
@@ -33,7 +34,7 @@ GO9Bnqm+bk4dvgshzS5AkA9+EExssRcbywLMHQ45bYS26jitCrFB5nV5
 -----END PRIVATE KEY-----
 ";
 const FIXED_P256_FINGERPRINT: &str =
-    "49e358eeca58e6867ba91169aefa31f4c9d38115b88a9a294d3e2995e9c178c0";
+    "rwid_49e358eeca58e6867ba91169aefa31f4c9d38115b88a9a294d3e2995e9c178c0";
 
 #[test]
 fn a_fixed_pkcs8_p256_key_keeps_its_independently_computed_fingerprint() {

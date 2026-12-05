@@ -3,8 +3,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::identity::{
-    HexFingerprintError, IdentityKey, IdentityKeyFileError, parse_lowercase_hex_fingerprint,
-    spki_fingerprint, write_lowercase_hex,
+    IdentityKey, IdentityKeyFileError, IdentityTextError, IdentityTextErrorKind,
+    parse_identity_text, spki_fingerprint, write_identity_text, write_identity_text_error,
 };
 
 /// Stable pinned-public-key Relay identity used to authenticate to Control.
@@ -23,41 +23,47 @@ impl RelayIdentity {
 
 impl fmt::Display for RelayIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_lowercase_hex(formatter, &self.0)
+        write_identity_text(formatter, &self.0)
     }
 }
 
 impl FromStr for RelayIdentity {
     type Err = ParseRelayIdentityError;
 
+    /// Parses only the canonical identity text form: `rwid_` and 64 lowercase hex characters.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        parse_lowercase_hex_fingerprint(value)
+        parse_identity_text(value)
             .map(Self)
             .map_err(|error| match error {
-                HexFingerprintError::WrongLength => ParseRelayIdentityError::WrongLength,
-                HexFingerprintError::InvalidHex => ParseRelayIdentityError::InvalidHex,
+                IdentityTextError::LegacyBareHex(bytes) => {
+                    ParseRelayIdentityError::LegacyBareHex(Self(bytes))
+                }
+                IdentityTextError::MissingPrefix => ParseRelayIdentityError::MissingPrefix,
+                IdentityTextError::WrongLength => ParseRelayIdentityError::WrongLength,
+                IdentityTextError::InvalidHex => ParseRelayIdentityError::InvalidHex,
             })
     }
 }
 
 #[derive(Debug)]
 pub enum ParseRelayIdentityError {
+    /// The value is the removed bare hex form. Carries the identity so the error can show its
+    /// canonical spelling.
+    LegacyBareHex(RelayIdentity),
+    MissingPrefix,
     WrongLength,
     InvalidHex,
 }
 
 impl fmt::Display for ParseRelayIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WrongLength => write!(
-                formatter,
-                "relay identity must be 64 lowercase hex characters"
-            ),
-            Self::InvalidHex => write!(
-                formatter,
-                "relay identity must use lowercase hex without separators"
-            ),
-        }
+        let kind = match self {
+            Self::LegacyBareHex(identity) => IdentityTextErrorKind::LegacyBareHex(identity),
+            Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
+            Self::WrongLength => IdentityTextErrorKind::WrongLength,
+            Self::InvalidHex => IdentityTextErrorKind::InvalidHex,
+        };
+        write_identity_text_error(formatter, "relay", kind)
     }
 }
 
@@ -73,21 +79,21 @@ mod tests {
     use super::RelayIdentity;
 
     #[test]
-    fn parses_lowercase_hex_relay_identities() {
-        let identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    fn parses_canonical_relay_identities() {
+        let identity = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
             .parse::<RelayIdentity>()
             .unwrap();
 
         assert_eq!(
             identity.to_string(),
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         );
     }
 
     #[test]
-    fn rejects_non_lowercase_hex_relay_identities() {
+    fn rejects_non_canonical_relay_identities() {
         assert!(
-            "00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
+            "rwid_00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
                 .parse::<RelayIdentity>()
                 .is_err()
         );

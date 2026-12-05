@@ -168,6 +168,7 @@ An Endpoint identity and a Relay identity are each one ECDSA P-256 private key f
 - The Relay's pinned Endpoint verifier authorizes the exact SPKI fingerprint. It ignores issuer, chain, SAN, validity, revocation, key usage and extended key usage, so no certificate detail can widen access.
 - The verifier accepts only ECDSA P-256 public keys and advertises and accepts only the `ecdsa_secp256r1_sha256` signature scheme. Ed25519, RSA, P-384 and other keys fail the handshake even when their fingerprint is authorized.
 - The canonical SPKI uses the uncompressed point, which Core always derives from the private key, so one key has one fingerprint. The verifier rejects a peer SPKI with a compressed point.
+- Fingerprint text is `rwid_` and 64 lowercase hex characters, matched against the whole value with no trimming or case folding, so one fingerprint has one spelling. The prefix only labels a public key fingerprint; a fingerprint never grants access without proof of possession of its key. See [ADR 0014](adr/0014-identity-text-form.md).
 - A loose key logs a startup warning but still runs. See [Private file permissions](#private-file-permissions).
 - `runewarp identity rotate` replaces the key atomically and therefore changes the identity.
 

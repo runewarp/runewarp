@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.3.0. The `rwid_` [identity fingerprint](configuration.md#identity-fingerprints) form replaced bare hex in `authorized_identities` before that release, as a coordinated break with no version bump. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -142,7 +142,7 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
     {
       "id": "<opaque Tunnel ID>",
       "hostnames": ["app.example.com"],
-      "authorized_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
+      "authorized_identities": ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
       "http_redirect": true
     }
   ],
@@ -155,6 +155,7 @@ Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
 - each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
+- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected`; its rejection log shows the `rwid_<the same 64 hex characters>` spelling but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
@@ -373,7 +374,7 @@ Before the first successful apply, remote and protocol failures keep the process
 
 ```text
 event: snapshot
-data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 

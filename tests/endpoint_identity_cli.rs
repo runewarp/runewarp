@@ -30,7 +30,7 @@ fn fingerprint_of(path: &Path) -> String {
         .to_string()
 }
 
-/// The documented operator recipe: SHA-256 over the DER SubjectPublicKeyInfo.
+/// The documented operator recipe: `rwid_` and the SHA-256 over the DER SubjectPublicKeyInfo.
 fn openssl_fingerprint(path: &Path) -> String {
     let public_key = ProcessCommand::new("openssl")
         .args(["pkey", "-in"])
@@ -47,12 +47,13 @@ fn openssl_fingerprint(path: &Path) -> String {
         .unwrap();
     std::io::Write::write_all(digest.stdin.as_mut().unwrap(), &public_key.stdout).unwrap();
     let output = digest.wait_with_output().unwrap();
-    String::from_utf8(output.stdout)
+    let digest = String::from_utf8(output.stdout)
         .unwrap()
         .split_whitespace()
         .next()
         .unwrap()
-        .to_owned()
+        .to_owned();
+    format!("rwid_{digest}")
 }
 
 #[cfg(unix)]

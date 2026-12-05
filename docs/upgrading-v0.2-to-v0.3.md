@@ -15,7 +15,7 @@ This is a hard break. There are no CLI aliases, config compatibility shims, or a
 | --- | --- | --- |
 | `runewarp client` | `runewarp serve` | Starts the Endpoint runtime |
 | `runewarp client identity init` | `runewarp identity init` | Writes `$XDG_DATA_HOME/runewarp/identity.key` (`0600`) |
-| `runewarp client identity show` | `runewarp identity show` | Prints the 64-character hex Endpoint identity fingerprint |
+| `runewarp client identity show` | `runewarp identity show` | Prints the Endpoint identity fingerprint as `rwid_` and 64 lowercase hex characters |
 | `runewarp client identity rotate` | `runewarp identity rotate` | Replaces the Endpoint identity key atomically and prints the new fingerprint |
 | `runewarp client public-cert {init,renew,rotate-ca}` | Removed | Core no longer runs a Service CA; each Terminate-mode `[[service]]` uses `[acme]` or its own `cert-file` and `key-file` |
 | `runewarp server` | `runewarp relay` | Starts the Relay runtime |
@@ -94,7 +94,25 @@ All plural keys (`relays`, `hostnames`, `authorized-identities`, `visitor-listen
 | `[server.acme]` (`email`, `state-dir`) | `[acme]` (`email`, `state-dir`) | Default `state-dir` is `$XDG_STATE_HOME/runewarp/acme/` |
 | `[[server.tunnels]]` | `[[tunnel]]` | Required non-empty in Static mode; forbidden in Managed mode |
 | `server.tunnels[].public-hostnames` | `tunnel[].hostnames` | Array of DNS hostnames |
-| `server.tunnels[].client-identity`, `server.tunnels[].client-identities` | `tunnel[].authorized-identities` | Array of 64-character lowercase hex SPKI fingerprints |
+| `server.tunnels[].client-identity`, `server.tunnels[].client-identities` | `tunnel[].authorized-identities` | Array of `rwid_` identity fingerprints: add `rwid_` before each v0.2 hex value |
+
+### Identity fingerprints
+
+v0.3 writes every identity fingerprint as `rwid_` followed by the same 64 lowercase hex characters v0.2 printed. The key and the digest are unchanged, so no key rotation or re-enrollment is needed: add `rwid_` to the front of each pinned value. Bare hex is rejected everywhere, with a hint showing the `rwid_` spelling, and there is no period where both forms are accepted.
+
+| v0.2 | v0.3 |
+| --- | --- |
+| `4f7b6f7a…cdef` in `client-identity` / `client-identities` | `rwid_4f7b6f7a…cdef` in `authorized-identities` |
+| `runewarp client identity show` prints bare hex | `runewarp identity show` prints `rwid_` and hex |
+| Logs show `client-identity=<hex>` | Logs show `endpoint-identity=rwid_<hex>` |
+
+Scripts that compute the fingerprint with OpenSSL need the prefix too:
+
+```sh
+openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
+```
+
+v0.2 had no Managed mode. If you ran a pre-release Managed build, Control must send `rwid_` values in `authorized_identities` in the same rollout as the new Relays: a new Relay rejects a snapshot with bare hex identities, and an older pre-release Relay can't read `rwid_` values. See [ADR 0014](adr/0014-identity-text-form.md).
 
 ### Default XDG paths
 
@@ -202,7 +220,7 @@ openssl pkcs8 -topk8 -nocrypt -in old.key -out "${XDG_DATA_HOME:-$HOME/.local/sh
 chmod 0600 "${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
 ```
 
-Verify the Endpoint fingerprint matches the authorized value on your Relay:
+Verify the Endpoint fingerprint matches the authorized value on your Relay. v0.3 prints the same digest with an `rwid_` prefix:
 
 ```bash
 runewarp identity show
@@ -270,7 +288,7 @@ tunnel-listeners = ["0.0.0.0:443"]
 
 [[tunnel]]
 hostnames = ["app.example.com"]
-authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
 ```
 
 **v0.3 `config.toml` (Endpoint host):**

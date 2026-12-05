@@ -60,7 +60,7 @@ From the repository root:
 - runs `runewarp relay cert --hostname tunnel.example.test` inside a short-lived container with its own writable `XDG_DATA_HOME`
 - runs `runewarp identity init` inside a short-lived container with its own writable `XDG_DATA_HOME`
 - copies the Relay certificate and key (`relay.crt`, `relay.key`), the single Endpoint identity key (`identity.key`), and a copy of `relay.crt` for the Endpoint's `ca-file` into the read-only trees under `examples/docker/generated/relay` and `examples/docker/generated/endpoint`
-- derives the Endpoint identity fingerprint from the key (SHA-256 of its DER SubjectPublicKeyInfo) and renders it into the Relay's `[[tunnel]]` entry
+- derives the Endpoint identity fingerprint from the key (`rwid_` and the SHA-256 of its DER SubjectPublicKeyInfo) and renders it into the Relay's `[[tunnel]]` entry
 - normalizes those runtime files for the distroless `nonroot` containers used by the example, so the stack boots cleanly on Linux CI without keeping extra staging trees in the repository
 - renders XDG-style runtime config and data trees under `examples/docker/generated/relay`, `examples/docker/generated/endpoint`, and `examples/docker/generated/caddy`, so the containers use default config discovery (`relay.toml` for `relay`, `config.toml` for `serve`) plus default material paths inside the example
 

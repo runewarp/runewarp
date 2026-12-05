@@ -21,6 +21,6 @@ email = "admin@example.com"
 
 [[tunnel]]
 hostnames = ["app.example.com", "api.example.com", "admin.example.com"]
-authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
 # With http-redirect-listeners set, false answers this Tunnel's hostnames on port 80 like unknown ones:
 # http-redirect = true

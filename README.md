@@ -29,6 +29,18 @@ Container image from [Docker Hub](https://hub.docker.com/r/runewarp/runewarp):
 docker pull runewarp/runewarp
 ```
 
+Prebuilt archives from [GitHub Releases](https://github.com/runewarp/runewarp/releases), starting with v0.3.0, for macOS on Apple silicon (`aarch64-apple-darwin`) and Linux on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`). Each `runewarp-<version>-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md` and `CHANGELOG.md`. Check downloads against the release's SHA-256 manifest and build provenance:
+```bash
+sha256sum --ignore-missing -c runewarp-<version>-sha256sums.txt
+gh attestation verify runewarp-<version>-<target>.tar.gz --repo runewarp/runewarp
+```
+
+> [!NOTE]
+> The Linux binaries need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023 and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
+
+> [!NOTE]
+> The macOS binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
+
 ## Get started
 
 Choose the path that matches what you want to do:

@@ -108,7 +108,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    runewarp identity init
    ```
 
-2. Ask your Control operator for the Control address and the Public hostnames assigned to you, then write `~/.config/runewarp/config.toml`:
+2. Ask your Control operator for the Control address (`hostname` or `hostname:port`; HTTPS, 443 by default) and the Public hostnames assigned to you, then write `~/.config/runewarp/config.toml`:
 
    ```toml
    control = "control.example.com"
@@ -117,7 +117,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    backend = "127.0.0.1:8443"
    ```
 
-   If Control uses a private CA, add `ca-file`, and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
+   If Control uses a private CA, add `ca-file = "<path>"` at the top of the file, above `[[service]]`, and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
 
 3. Start the Endpoint and wait for `endpoint assignment convergence: status=converged`:
 
@@ -131,7 +131,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    curl https://app.example.com/
    ```
 
-The Endpoint needs outbound TCP 443 to Control and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
 For multiple Services, Terminate mode, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 

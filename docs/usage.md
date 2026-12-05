@@ -24,7 +24,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - An **Endpoint** (`runewarp serve`) runs next to your **Local backend** and keeps outbound QUIC **Tunnel connections** to one or more Relays. It needs no inbound ports.
 - A **Relay** (`runewarp relay`) runs on a public host. It accepts **Visitor** TLS on TCP 443, reads the SNI, and forwards the still-encrypted stream to an Endpoint authorized for that **Public hostname**.
 - A **Service** (`[[service]]` in `config.toml`) maps Public hostnames to a backend. By default the Endpoint passes TLS through to the backend (**TLS passthrough**), so the backend holds the certificate. **Terminate mode** makes the Endpoint terminate TLS instead.
-- An **Endpoint identity** is a private key on the Endpoint host. Relays and Control recognize it by its fingerprint, `rwid_` followed by 64 hex characters.
+- An **Endpoint identity** is the fingerprint of the Endpoint's public key, `rwid_` followed by 64 hex characters. The matching private key stays on the Endpoint host in `identity.key`; the fingerprint is safe to share.
 
 | Mode | Who tells the Endpoint which Relays to dial | Who authorizes Public hostnames | Use it when |
 | --- | --- | --- | --- |
@@ -82,10 +82,23 @@ To use a key outside the default path, set `identity-key` in `config.toml` and p
 
 ### Rotate the identity
 
-`runewarp identity rotate` replaces the key atomically and prints the new fingerprint. A running Endpoint uses the new key from its next Tunnel connection or Managed session attempt, so get the new fingerprint authorized first:
+A running Endpoint reads its key on every Tunnel connection and Managed session attempt, so swap the key file only after the new fingerprint is authorized. Create the new key beside the old one, authorize it, then move it into place:
 
-- Static: add it to `authorized-identities` in the Relay's `[[tunnel]]`, restart the Relay, then rotate, then remove the old fingerprint.
-- Managed: ask your Control operator to enroll the new fingerprint, rotate with `--key`, then ask them to remove the old one.
+```bash
+key=~/.local/share/runewarp/identity.key
+runewarp identity init --key "$key.new"   # prints the new fingerprint
+```
+
+- Static: add the new fingerprint to the Relay's `authorized-identities` beside the old one and restart the Relay.
+- Managed: ask your Control operator to enroll the new fingerprint beside the old one.
+
+Then install the new key and remove the old fingerprint once the Endpoint has reconnected:
+
+```bash
+mv "$key.new" "$key"
+```
+
+`runewarp identity rotate` replaces the key in place in one step. Use it only when an outage until the new fingerprint is authorized is acceptable, such as replacing a compromised key.
 
 ## Static mode: run your own Relay
 
@@ -124,6 +137,7 @@ Relay, `~/.config/runewarp/relay.toml`:
 ```toml
 hostname = "relay.example.com"
 
+# Omit [acme] when you use `runewarp relay cert` or your own cert-file and key-file.
 [acme]
 email = "admin@example.com"
 
@@ -144,13 +158,17 @@ backend = "127.0.0.1:8443"
 
 That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
 
-If the Relay uses `runewarp relay cert` or a private CA, add `ca-file` to the Endpoint config:
+If the Relay uses `runewarp relay cert` or a private CA, copy its certificate to the Endpoint host and add `ca-file` at the top of the Endpoint config, above any `[[service]]`:
 
 ```toml
+relays = ["relay.example.com"]
 ca-file = "relay.crt"
+
+[[service]]
+backend = "127.0.0.1:8443"
 ```
 
-Relative paths in a config file resolve against that file's directory.
+Relative paths in a config file resolve against that file's directory, so this reads `~/.config/runewarp/relay.crt`.
 
 For fanout, list up to 256 Relay addresses in `relays`; the Endpoint keeps a Tunnel connection to each. For wildcard hostnames, multiple Tunnels, and every key, see the [configuration reference](configuration.md).
 
@@ -189,7 +207,7 @@ Give them your Endpoint fingerprint (`runewarp identity show`). Get back:
 - the Public hostnames assigned to you, already pointed at their Relays
 - the CA certificate for Control, only if Control does not use a publicly trusted certificate
 
-The Endpoint needs outbound TCP to Control and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
 ### Configure the Endpoint
 
@@ -284,11 +302,11 @@ runewarp_docker --rm runewarp/runewarp:0.3 identity init
 
 # Run the Endpoint
 runewarp_docker -d --name runewarp-endpoint --restart unless-stopped \
-  --add-host host.docker.internal:host-gateway \
+  --network host \
   runewarp/runewarp:0.3 serve
 ```
 
-Inside the container, `127.0.0.1` is the container itself. Point `backend` at `host.docker.internal:8443` for a service on the Docker host, or at a container name on a shared Docker network. Follow logs with `docker logs -f runewarp-endpoint`.
+On Linux, `--network host` lets the container reach a backend on `127.0.0.1` with the config unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `--network host` and point `backend` at a container on the same Docker network (`--network <name>`, then `backend = "<container>:8443"`), or on Docker Desktop at `host.docker.internal:8443`. Follow logs with `docker logs -f runewarp-endpoint`.
 
 A Relay container needs TCP 443 and UDP 443 published (`-p 443:443/tcp -p 443:443/udp`) and the `relay` command.
 
@@ -305,7 +323,7 @@ runewarp identity init --key ~/.local/share/runewarp/relay-identity.key
 runewarp identity show --key ~/.local/share/runewarp/relay-identity.key
 ```
 
-Register that fingerprint with Control. `runewarp identity rotate --key <path>` replaces the key; Control must accept the new fingerprint before the Relay's next connection attempt. The Relay still needs its own certificate, as in [Static mode](#2-choose-the-relay-certificate). Control implementers should read [`managed.md`](managed.md).
+Register that fingerprint with Control. To rotate without an outage, follow [Rotate the identity](#rotate-the-identity) with the Relay key path: create the new key at `relay-identity.key.new`, have Control accept its fingerprint, then move it into place. `runewarp identity rotate --key <path>` replaces the key in one step, and the Relay fails to reconnect until Control accepts the new fingerprint. The Relay still needs its own certificate, as in [Static mode](#2-choose-the-relay-certificate). Control implementers should read [`managed.md`](managed.md).
 
 ## Evaluate with the Docker example
 
@@ -344,7 +362,7 @@ Endpoint lines to know:
 Relay lines to know:
 
 - startup and listeners: `relay runtime started: relay-generation=<uuid>`, `relay visitor listener ready: bind-address=<addr>`, `relay tunnel listener ready: bind-address=<addr>`, `relay readiness listener enabled: bind-address=<addr> kind=tcp-probe-only`, `relay readiness gained`, `relay readiness lost`, `relay drain started`, `relay metrics listener enabled: bind-address=<addr>`, `relay trace export enabled: endpoint=<url> sample-ratio=<ratio>`
-- Tunnel connections: `accepted` and `closed` at INFO; `unauthorized`, `failed`, and `dropped` at WARN, with `endpoint-identity=<fingerprint>`
+- Tunnel connections: `accepted` and `closed` at INFO; `unauthorized`, `failed`, and `dropped` at WARN. All but `failed` carry `endpoint-identity=<fingerprint>`; `failed` means the handshake broke before an identity was known
 - admission: `relay admission saturated: scope=<scope> active-work=<n> limit=<n>` / `relay admission recovered: scope=<scope>`
 - task failures: ERROR `relay task panicked: task=<visitor-intake|tunnel-handshake>`, with that task's `relay-generation` and `connection-id` but never the panic message; the Relay keeps serving (see [security](security.md#panic-reports))
 
@@ -363,6 +381,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
+| `serve` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or switch the Service to `[acme]` |
 | `serve` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the configured path | Run `runewarp identity init` (add `-c <path>` for a non-default config, or `--key <path>` for a Managed config) |
 | `identity init` fails with "not supported for managed-mode configs without --key" | `config.toml` already sets `control` | Pass `--key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
 | Relay logs `unauthorized` with `endpoint-identity=rwid_...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |

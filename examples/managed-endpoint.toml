@@ -3,7 +3,7 @@
 #    to your Control operator:  runewarp identity init
 #    (Once a config sets `control`, identity init and rotate need --key <path>.)
 # 2. Copy to ~/.config/runewarp/config.toml, or pass with: runewarp serve -c managed-endpoint.toml
-# 3. Start with: runewarp serve
+# 3. Start with: runewarp serve (or runewarp serve -c managed-endpoint.toml if you did not copy it)
 # Guide: docs/usage.md#managed-mode-connect-to-a-control
 
 control = "control.example.com"

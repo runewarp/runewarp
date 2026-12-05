@@ -130,11 +130,19 @@ v0.2 had no Managed mode. If you ran a pre-release Managed build, Control must s
 | Endpoint ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
 | Implicit CA bundles | `client/server-ca.crt`, `control/ca.crt` | Removed (set `ca-file` or `--ca-file` explicitly) |
 
-### Metrics, traces, and logs
+### Logs, metrics, and traces
 
-Dashboards, alerts, and log queries that match v0.2 names need updating. Every rename is mechanical:
+Log queries that match v0.2 lines need updating:
 
-| Area | v0.2 | v0.3 |
+| v0.2 | v0.3 |
+| --- | --- |
+| `server ...`, `client ...` message prefixes | `relay ...`, `endpoint ...` |
+| `server public listener ready` | `relay visitor listener ready` |
+| `server-address=`, `server-hostname=`, `client-identity=` fields | `relay-address=`, `relay-hostname=`, `endpoint-identity=` |
+
+v0.2 had no metrics or trace export; both are new in v0.3. If you ran a pre-release build between v0.2 and v0.3, these names also changed:
+
+| Area | Pre-release | v0.3 |
 | --- | --- | --- |
 | Metric prefix | `runewarp_server_*`, `runewarp_client_*` | `runewarp_relay_*`, `runewarp_endpoint_*` (`runewarp_build_info`, `target_info`, and `runewarp_acme_events_total` keep their names) |
 | `runewarp_build_info` `role` label | `server`, `client` | `relay`, `endpoint` |
@@ -143,15 +151,14 @@ Dashboards, alerts, and log queries that match v0.2 names need updating. Every r
 | Admission `limit` label | `tunnel_connection_per_client_identity` | `tunnel_connection_per_endpoint_identity` |
 | Endpoint spans | `client.tunnel_connect`, `client.visitor` | `endpoint.tunnel_connect`, `endpoint.visitor` |
 | Span attribute | `runewarp.server_generation` | `runewarp.relay_generation` |
-| Log message prefix | `server ...`, `client ...`, `server public listener ...` | `relay ...`, `endpoint ...`, `relay visitor listener ...` |
-| Log fields | `server-generation`, `server-address`, `server-hostname`, `client-identity`, `role=server`/`role=client` | `relay-generation`, `relay-address`, `relay-hostname`, `endpoint-identity`, `role=relay`/`role=endpoint` |
+| Log fields | `server-generation`, `role=server`/`role=client` | `relay-generation`, `role=relay`/`role=endpoint` |
 | Log values | `reason=non-acme-server-hostname`, `scope=tunnel-connection-per-client-identity`, `config-key=server.metrics-bind-address` / `client.metrics-bind-address` | `reason=non-acme-relay-hostname`, `scope=tunnel-connection-per-endpoint-identity`, `config-key=metrics-listeners` |
 
-Series types, units, other labels, span boundaries, and JSON log `trace_id`/`span_id` correlation are unchanged. The [metrics](metrics.md), [traces](traces.md), and [runtime logs](usage.md#runtime-logs) references list the current names.
+The [metrics](metrics.md), [traces](traces.md), and [runtime logs](usage.md#runtime-logs) references list the current names.
 
 ### Managed session wire names
 
-Pre-release Managed builds used Server/Client wire names. A Control serving v0.3 runtimes must use `/v1/relay/{events,state}` and `/v1/endpoint/{events,state}`, Relay input fields `hostnames` and `authorized_identities`, and Endpoint input field `relays`; the old paths and fields are not accepted. Managed limit labels in logs follow the same rename (`hostnames-total`, `authorized-identities-total`, `relay-addresses`, and the per-Tunnel variants). See [`managed.md`](managed.md).
+Pre-release Managed builds used Server/Client wire names. A Control serving v0.3 runtimes must use `/v1/relay/{events,state}` and `/v1/endpoint/{events,state}`, Relay input fields `hostnames` and `authorized_identities`, and Endpoint input field `relays`. The old paths are gone. Core skips the old fields (`public_hostnames`, `client_identities`, `server_addresses`) like any unknown field, so a snapshot that carries only them is rejected as missing the new ones. The Endpoint state document reports `relays` where pre-release builds reported `servers`. Managed limit labels in logs follow the same rename (`hostnames-total`, `authorized-identities-total`, `relay-addresses`, and the per-Tunnel variants). See [`managed.md`](managed.md).
 
 ### Library embedders
 

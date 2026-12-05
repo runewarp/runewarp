@@ -321,7 +321,7 @@ pin=$(openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 
 
 The whole value must match `rwid_[0-9a-f]{64}`. Runewarp rejects surrounding whitespace, uppercase, separators, truncated values and other prefixes. A bare 64-character hex value, the form before v0.3, fails with a hint showing its `rwid_` spelling: add the prefix; the key and its identity stay the same. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0014](adr/0014-identity-text-form.md).
 
-Runewarp builds a self-signed certificate in memory from the key on each connection attempt. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
+Runewarp builds a self-signed certificate in memory from the key on each connection attempt, with SAN `runewarp-endpoint` or `runewarp-relay`. The certificate carries no meaning beyond the public key; peers check only its fingerprint, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
 
 For Managed Relays, `identity-key` authenticates the Relay to Control and is completely separate from the Relay certificate (`cert-file` / `key-file` or `[acme]`).
 

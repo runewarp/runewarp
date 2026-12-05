@@ -161,7 +161,14 @@ module Runewarp
       Core.die("docker-registry-image mode requires --image-ref") if blank?(image_ref)
       validate_expected_output!(mode: "docker-registry-image", expected_version: expected_version, expected_text: expected_text)
       probe_arg ||= expected_version ? "--version" : "--help"
+      output = docker_registry_image_output(image_ref: image_ref, probe_arg: probe_arg, platform: platform, retry_attempts: retry_attempts, retry_delay_seconds: retry_delay_seconds)
+      validate_version_output!("released docker image", output, expected_version || expected_text)
+      Core.success("docker registry image path is valid")
+    end
 
+    # Pulls image_ref, retrying until the registry serves it, and returns what running it
+    # with probe_arg prints.
+    def docker_registry_image_output(image_ref:, probe_arg:, platform:, retry_attempts:, retry_delay_seconds:)
       Core.require_command("docker")
       Core.section("Pulling Docker image")
       Core.note("Image ref: #{image_ref}")
@@ -179,9 +186,7 @@ module Runewarp
       run_command = ["docker", "run", "--rm"]
       run_command += ["--platform", platform] unless blank?(platform)
       run_command += [image_ref, probe_arg]
-      output = Shell.capture!(*run_command)
-      validate_version_output!("released docker image", output, expected_version || expected_text)
-      Core.success("docker registry image path is valid")
+      Shell.capture!(*run_command)
     end
 
     def validate_docker_registry_tag_absent(image_ref:)

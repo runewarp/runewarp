@@ -66,8 +66,12 @@ class ImageLineageTest < Minitest::Test
       tags.each { |tag| @tags[tag] = raw }
     end
 
-    def probe_version!(image_ref, platform:, expected_text:)
-      @probes << [image_ref, platform, expected_text]
+    # What the probed image prints for --version.
+    attr_writer :version_line
+
+    def version_output(image_ref, platform:)
+      @probes << [image_ref, platform]
+      @version_line || "runewarp 0.3.0\n"
     end
   end
 
@@ -145,6 +149,7 @@ class ImageLineageTest < Minitest::Test
       primary_image_ref: PRIMARY_REF,
       docker_tags: DOCKER_TAGS.join("\n"),
       release_commit: COMMIT,
+      release_version: @release_version || "0.3.0",
       release_tag: "v0.3.0",
       repository: "runewarp/runewarp",
       registry: @registry,
@@ -168,10 +173,47 @@ class ImageLineageTest < Minitest::Test
       release!(output_path)
 
       assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
-      assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64", "1234567890ab"]], @registry.probes)
+      assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64"]], @registry.probes)
       assert_equal([release_digest_ref], @signer.signed)
       assert_file_has_line(output_path, "digest=#{@source_digest}")
       assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_dev_release_promotes_an_image_reporting_the_baked_in_release_commit
+    @release_version = "0.3.0-dev"
+    @registry.version_line = "runewarp 0.3.0-dev (1234567890ab)\n"
+
+    with_output do |output_path|
+      release!(output_path)
+
+      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
+      assert_equal([release_digest_ref], @signer.signed)
+    end
+  end
+
+  def test_stable_release_is_not_promoted_when_the_image_reports_another_version
+    assert_version_line_rejected("runewarp 0.3.1\n")
+  end
+
+  def test_stable_release_is_not_promoted_when_the_image_reports_a_dev_build_of_the_version
+    assert_version_line_rejected("runewarp 0.3.0-dev (1234567890ab)\n")
+  end
+
+  def test_dev_release_is_not_promoted_when_the_image_reports_another_commit
+    @release_version = "0.3.0-dev"
+    assert_version_line_rejected("runewarp 0.3.0-dev (ffffffffffff)\n")
+  end
+
+  def assert_version_line_rejected(version_line)
+    @registry.version_line = version_line
+
+    with_output do |output_path|
+      error = assert_raises(Runewarp::Error) { release!(output_path) }
+
+      assert_includes(error.message, "expected exactly")
+      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 

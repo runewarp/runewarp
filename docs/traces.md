@@ -37,7 +37,7 @@ Every span has the `service.name` resource attribute `runewarp-relay` or `runewa
 | `intake` | Relay | Child of `visitor`: PROXY v2 and ClientHello intake. | Intake completes, fails or times out. | |
 | `route` | Relay | Child of `visitor`: Tunnel selection for the Public hostname. | A Tunnel connection is selected or the route is refused. | |
 | `stream_open` | Relay | Child of `visitor`: waiting for Visitor stream credit. | The stream opens, or the open fails or times out. | |
-| `tunnel_connection.handshake` | Relay | A Tunnel connection's QUIC handshake is admitted. | The connection is registered in a Tunnel pool or rejected. | `runewarp.outcome`, `runewarp.relay_generation` |
+| `tunnel_connection.handshake` | Relay | A Tunnel connection's QUIC handshake arrives, before handshake admission. | The connection is registered in a Tunnel pool or rejected. | `runewarp.outcome`, `runewarp.relay_generation` |
 | `endpoint.tunnel_connect` | Endpoint | A primary or candidate Tunnel connection attempt starts. | The connection is established or the attempt fails. | `runewarp.outcome`, `runewarp.candidate` |
 | `endpoint.visitor` | Endpoint | A Visitor stream is accepted. | The backend is connected or the stream is rejected. | `runewarp.outcome` |
 | `managed.apply` | Both | A validated Managed snapshot starts applying. | The apply succeeds or is rejected. | `runewarp.outcome`, `runewarp.role` (`relay` or `endpoint`), `runewarp.revision` |
@@ -55,7 +55,7 @@ Every span has the `service.name` resource attribute `runewarp-relay` or `runewa
 Genuine Relay and Endpoint failures set span status ERROR, with no description, so error ratios and status filters count them without matching `runewarp.outcome`. Expected rejections, such as an unauthorized Endpoint or an unroutable Visitor, leave the status unset, as do success and `cancelled`. ERROR is set on:
 
 - `tunnel_connection.handshake`: `handshake_failed`, including a handshake refused at the concurrent-handshake admission limit.
-- `visitor` and its `stream_open` child: `rejected` because the Tunnel stream open failed or timed out (`stream_open_failed` on `runewarp_relay_visitors_rejected_total`). Every other Visitor rejection, such as a parse failure, intake timeout, unknown or unauthorized Public hostname, missing Tunnel connection or admission limit, leaves it unset.
+- `visitor` and its `stream_open` child: when the Tunnel stream open fails or times out (`stream_open_failed` on `runewarp_relay_visitors_rejected_total`). The `visitor` span records `runewarp.outcome` `rejected`; `stream_open` has no attributes. Every other Visitor rejection, such as a parse failure, intake timeout, unknown or unauthorized Public hostname, missing Tunnel connection or admission limit, leaves it unset.
 - `endpoint.tunnel_connect`: `failed` and `resolution_failed`.
 - `endpoint.visitor`: `rejected` because the Local backend connect failed, in passthrough and terminate modes. Every other rejection, such as no matching Service, intake timeout, parse failure or TLS termination failure, leaves it unset.
 - `managed.apply`: `rejected`.

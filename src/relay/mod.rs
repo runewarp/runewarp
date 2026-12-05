@@ -1307,6 +1307,71 @@ mod tests {
         .map_err(|_| "failed handshakes should finish")?
     }
 
+    #[tokio::test]
+    async fn handshake_refused_at_the_admission_limit_sets_error_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "handshake_refused_at_the_admission_limit_sets_error_status",
+        ) {
+            return Ok(());
+        }
+        use crate::trace_export::test_support::{CapturedSpans, attribute};
+        let captured = CapturedSpans::new(1.0);
+        let _trace = captured.set_default();
+        let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
+        let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
+        let relay_endpoint = quinn::Endpoint::server(
+            crate::tunnel::test_support::test_relay_h3_config(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+                &[],
+            )?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let relay_addr = relay_endpoint.local_addr()?;
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone())?;
+        let client_config =
+            quinn::ClientConfig::with_root_certificates(std::sync::Arc::new(roots))?;
+        // No handshake budget, so the Relay refuses the connection before the handshake.
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            max_pending_handshakes: 0,
+            ..RelayAdmissionLimits::for_test()
+        });
+        let router = TunnelRouter::single(vec![
+            crate::PublicHostname::try_from("app.example.test").expect("literal hostname"),
+        ])?;
+        let metrics = router.metrics();
+        let mut handshakes = ReapedTasks::new(RelayTaskKind::TunnelHandshake);
+        let connecting = client.connect_with(client_config, relay_addr, hostname.as_str())?;
+        let incoming = tokio::time::timeout(Duration::from_secs(5), relay_endpoint.accept())
+            .await?
+            .ok_or("relay endpoint closed")?;
+        admit_tunnel_handshake(
+            &policy,
+            router,
+            incoming,
+            &mut handshakes,
+            hostname,
+            RelayTunnelEvents::new(RelayRuntimeGeneration::generate()),
+            metrics,
+        );
+        drop(connecting);
+
+        let span = captured
+            .span("tunnel_connection.handshake")
+            .ok_or("handshake span")?;
+        assert_eq!(
+            attribute(&span, crate::trace_export::OUTCOME).as_deref(),
+            Some("handshake_failed")
+        );
+        assert_eq!(span.status, opentelemetry::trace::Status::error(""));
+        Ok(())
+    }
+
     #[test]
     fn tunnel_endpoints_queue_at_most_the_handshake_budget()
     -> Result<(), Box<dyn std::error::Error>> {

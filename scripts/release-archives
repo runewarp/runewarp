@@ -4,9 +4,9 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|package|verify|resolve-reuse|current-bundle> " \
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|package|verify|resolve-reuse|current-bundle> " \
         "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
-        "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE]"
+        "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE] [--platform PLATFORM]"
 
 mode = ARGV.shift
 options = { images: [] }
@@ -25,6 +25,7 @@ Runewarp::Core.run_cli do
     parser.on("--dir DIR") { |value| options[:dir] = value }
     parser.on("--run-target TRIPLE") { |value| options[:run_target] = value }
     parser.on("--image IMAGE") { |value| options[:images] << value }
+    parser.on("--platform PLATFORM") { |value| options[:platform] = value }
   end.parse!
 
   fetch = lambda do |key|
@@ -45,6 +46,8 @@ Runewarp::Core.run_cli do
   when "smoke-images"
     images = options[:images].empty? ? archives::SMOKE_IMAGES : options[:images]
     archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images)
+  when "smoke-packages"
+    archives.smoke_packages!(dir: fetch.(:dir), target: fetch.(:target), version: fetch.(:version), commit: fetch.(:commit), platform: options[:platform])
   when "package"
     archives.package!(repo_root: fetch.(:repo_root), binaries_dir: fetch.(:binaries), version: fetch.(:version), out_dir: fetch.(:out))
   when "verify"

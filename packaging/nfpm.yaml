@@ -1,0 +1,15 @@
+# Base nFPM packaging configuration for Runewarp .deb and .rpm packages.
+# scripts/release-archives loads this file, fills in the version, commit mtime,
+# Cargo description, architecture, DT_NEEDED dependencies and staged payload
+# paths, and applies rpm_release only to .rpm packages.
+name: runewarp
+platform: linux
+section: net
+priority: optional
+maintainer: Runewarp Maintainers <maintainers@runewarp.com>
+homepage: https://runewarp.com
+license: Apache-2.0
+rpm_release: "1"
+rpm:
+  packager: Runewarp Maintainers <maintainers@runewarp.com>
+  buildhost: runewarp-release

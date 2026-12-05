@@ -326,6 +326,8 @@ jobs:
         with:
           subject-path: |
             dist/runewarp-*.tar.gz
+            dist/runewarp_*.deb
+            dist/runewarp-*.rpm
             dist/runewarp-*-sha256sums.txt
 
   github-release:

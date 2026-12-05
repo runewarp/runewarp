@@ -9,9 +9,11 @@ on:
       - .github/workflows/archives.yml
       - .github/workflows/archive-check.yml
       - .github/workflows/release.yml
+      - packaging/nfpm.yaml
       - scripts/release-archives
       - scripts/stage-github-release
       - scripts/render-release-notes
+      - scripts/verify-published-packages
       - scripts/lib/runewarp/release_archives.rb
       - scripts/lib/runewarp/release_assets.rb
       - scripts/lib/runewarp/release_docs.rb

@@ -397,11 +397,9 @@ jobs:
             runner: macos-26
     steps:
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
-          github_access_token: ${{ github.token }}
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          determinate: false
 
       - name: Verify public Nix tag
         env:

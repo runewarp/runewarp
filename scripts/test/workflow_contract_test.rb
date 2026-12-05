@@ -466,7 +466,7 @@ class WorkflowContractTest < Minitest::Test
       matrix
     )
     install_step = steps_named(nix_tag).fetch("Install Nix")
-    assert_match(%r{\Acachix/install-nix-action@\h{40}\z}, install_step["uses"])
+    assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, install_step["uses"])
     run_step = steps_named(nix_tag).fetch("Verify public Nix tag")
     assert_includes(run_step["run"], 'nix run "github:${REPOSITORY}/${RELEASE_TAG}" -- --version')
     assert_equal("${{ needs.gate.outputs.release_tag }}", run_step.dig("env", "RELEASE_TAG"))
@@ -495,7 +495,7 @@ class WorkflowContractTest < Minitest::Test
       steps = steps_named(job)
 
       assert_equal(runner, job["runs-on"])
-      assert_match(%r{\Acachix/install-nix-action@\h{40}\z}, steps.fetch("Install Nix")["uses"])
+      assert_match(%r{\ADeterminateSystems/nix-installer-action@\h{40}\z}, steps.fetch("Install Nix")["uses"])
       assert_includes(steps.fetch("Run nix flake check")["run"], "nix flake check")
       assert_includes(steps.fetch("Verify nix run --version")["run"], "nix run . -- --version")
     end

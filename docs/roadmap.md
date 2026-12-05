@@ -46,6 +46,8 @@ Visitor HTTP/3 QUIC passthrough needs its own UDP listener configuration key. A 
 - validated live config reload with explicit in-flight behavior
 - `config show`, `config init`, and `config edit` workflows
 - documented service-manager operation before any background-process CLI surface
+- shorter Endpoint startup forms, such as a `run` subcommand or positional `serve` arguments
+- IP-literal Relay addresses
 - clearer external/NAT port mapping, later per-hostname public ports, and IPv6 deployment guidance; Relay listeners already support multiple IPv4/IPv6 addresses and configurable ports through `visitor-listeners` and `tunnel-listeners`
 
 ## Performance and timeouts — Exploring

@@ -1,6 +1,6 @@
 # Upgrading from v0.2 to v0.3
 
-Runewarp v0.3 renames **Server** to **Relay** and **Client** to **Endpoint**, splits configuration into two flat files (`config.toml` for the Endpoint and `relay.toml` for the Relay), removes the built-in certificate authorities, and moves default XDG paths to `endpoint/` and `relay/`.
+Runewarp v0.3 renames **Server** to **Relay** and **Client** to **Endpoint**, splits configuration into two flat files (`config.toml` for the Endpoint and `relay.toml` for the Relay), removes the built-in certificate authorities, and flattens default XDG paths so data and state files sit directly under `runewarp/`.
 
 This is a hard break. There are no CLI aliases, config compatibility shims, or automatic file migrations. Old subcommands, `[server]`/`[client]`/`[control]` tables, old key names, and `RUNEWARP_SERVER_HOSTNAME` are rejected or ignored.
 
@@ -129,6 +129,40 @@ v0.2 had no Managed mode. If you ran a pre-release Managed build, Control must s
 | Manual Service certificates | `$XDG_DATA_HOME/runewarp/client/public-cert/{host}/public.{crt,key}` | Removed (set `service[].cert-file` and `service[].key-file` per Service) |
 | Endpoint ACME state | `$XDG_STATE_HOME/runewarp/client/acme/` | `$XDG_STATE_HOME/runewarp/acme/` |
 | Implicit CA bundles | `client/server-ca.crt`, `control/ca.crt` | Removed (set `ca-file` or `--ca-file` explicitly) |
+
+### Logs, metrics, and traces
+
+Log queries that match v0.2 lines need updating:
+
+| v0.2 | v0.3 |
+| --- | --- |
+| `server ...`, `client ...` message prefixes | `relay ...`, `endpoint ...` |
+| `server public listener ready` | `relay visitor listener ready` |
+| `server-address=`, `server-hostname=`, `client-identity=` fields | `relay-address=`, `relay-hostname=`, `endpoint-identity=` |
+
+v0.2 had no metrics or trace export; both are new in v0.3. If you ran a pre-release build between v0.2 and v0.3, these names also changed:
+
+| Area | Pre-release | v0.3 |
+| --- | --- | --- |
+| Metric prefix | `runewarp_server_*`, `runewarp_client_*` | `runewarp_relay_*`, `runewarp_endpoint_*` (`runewarp_build_info`, `target_info`, and `runewarp_acme_events_total` keep their names) |
+| `runewarp_build_info` `role` label | `server`, `client` | `relay`, `endpoint` |
+| `target_info` `service_name` and trace `service.name` | `runewarp-server`, `runewarp-client` | `runewarp-relay`, `runewarp-endpoint` |
+| Visitor rejection `reason` | `unknown_server_hostname` | `unknown_relay_hostname` |
+| Admission `limit` label | `tunnel_connection_per_client_identity` | `tunnel_connection_per_endpoint_identity` |
+| Endpoint spans | `client.tunnel_connect`, `client.visitor` | `endpoint.tunnel_connect`, `endpoint.visitor` |
+| Span attribute | `runewarp.server_generation` | `runewarp.relay_generation` |
+| Log fields | `server-generation`, `role=server`/`role=client` | `relay-generation`, `role=relay`/`role=endpoint` |
+| Log values | `reason=non-acme-server-hostname`, `scope=tunnel-connection-per-client-identity`, `config-key=server.metrics-bind-address` / `client.metrics-bind-address` | `reason=non-acme-relay-hostname`, `scope=tunnel-connection-per-endpoint-identity`, `config-key=metrics-listeners` |
+
+The [metrics](metrics.md), [traces](traces.md), and [runtime logs](usage.md#runtime-logs) references list the current names.
+
+### Managed session wire names
+
+Pre-release Managed builds used Server/Client wire names. A Control serving v0.3 runtimes must use `/v1/relay/{events,state}` and `/v1/endpoint/{events,state}`, Relay input fields `hostnames` and `authorized_identities`, and Endpoint input field `relays`. The old paths are gone. Core skips the old fields (`public_hostnames`, `client_identities`, `server_addresses`) like any unknown field, so a snapshot that carries only them is rejected as missing the new ones. The Endpoint state document reports `relays` where pre-release builds reported `servers`. Managed limit labels in logs follow the same rename (`hostnames-total`, `authorized-identities-total`, `relay-addresses`, and the per-Tunnel variants). See [`managed.md`](managed.md).
+
+### Library embedders
+
+Code that embeds the `runewarp` crate sees the same rename in Rust symbols. The [symbol rename map](v0.3-symbol-rename-map.md) lists every renamed public item.
 
 ## Certificate migration
 

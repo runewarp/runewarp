@@ -184,14 +184,18 @@ impl TracedStage {
         self.finished = true;
     }
 
-    /// Like [`Self::finish`], and set ERROR status so error ratios count the span. The status
-    /// has no description, so no error text leaves the process.
+    /// Like [`Self::finish`], and set ERROR status per [`set_error_status`].
     pub(crate) fn fail(self, outcome: &'static str) {
-        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        self.span
-            .set_status(opentelemetry::trace::Status::error(""));
+        set_error_status(&self.span);
         self.finish(outcome);
     }
+}
+
+/// Set ERROR status on `span` so error ratios count it. The status has no description, so no
+/// error text leaves the process.
+pub(crate) fn set_error_status(span: &Span) {
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    span.set_status(opentelemetry::trace::Status::error(""));
 }
 
 impl Drop for TracedStage {
@@ -915,6 +919,52 @@ mod tests {
         }
         let span = captured.span("probe").expect("probe span");
         assert_eq!(attribute(&span, OUTCOME).as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn failed_stage_sets_error_status_without_description() {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "failed_stage_sets_error_status_without_description",
+        ) {
+            return;
+        }
+        let captured = CapturedSpans::new(1.0);
+        {
+            let _guard = captured.set_default();
+            let probe = || {
+                TracedStage::new(tracing::info_span!(
+                    target: TARGET,
+                    "probe",
+                    runewarp.outcome = tracing::field::Empty
+                ))
+            };
+            probe().fail("rejected");
+            probe().finish("applied");
+            drop(probe());
+        }
+        let statuses: Vec<_> = captured
+            .finished()
+            .into_iter()
+            .map(|span| (attribute(&span, OUTCOME), span.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                (
+                    Some("rejected".to_owned()),
+                    opentelemetry::trace::Status::error("")
+                ),
+                (
+                    Some("applied".to_owned()),
+                    opentelemetry::trace::Status::Unset
+                ),
+                (
+                    Some("cancelled".to_owned()),
+                    opentelemetry::trace::Status::Unset
+                ),
+            ]
+        );
     }
 
     #[test]

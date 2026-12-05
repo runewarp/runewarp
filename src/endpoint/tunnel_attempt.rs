@@ -451,7 +451,13 @@ fn record_attempt(
         TunnelAttemptOutcome::FatalLocalMaterial(_) => Outcome::Failed,
     };
     metrics.tunnel_connection_attempt(label);
-    span.finish(label.as_str());
+    // Unauthorized and wrong-generation attempts are Relay answers, not failures.
+    match label {
+        Outcome::Failed | Outcome::ResolutionFailed => span.fail(label.as_str()),
+        Outcome::Connected | Outcome::Unauthorized | Outcome::WrongGeneration => {
+            span.finish(label.as_str())
+        }
+    }
     match outcome {
         TunnelAttemptOutcome::Connected {
             configured_relay_addr,
@@ -929,6 +935,73 @@ backend = "127.0.0.1:443"
         })
         .await
         .expect("incompatible attempt finishes promptly");
+    }
+
+    #[tokio::test]
+    async fn resolution_failure_sets_error_status_on_the_tunnel_connect_span() {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "resolution_failure_sets_error_status_on_the_tunnel_connect_span",
+        ) {
+            return;
+        }
+        let captured = crate::trace_export::test_support::CapturedSpans::with_role(
+            1.0,
+            crate::TraceRole::Endpoint,
+        );
+        let _trace = captured.set_default();
+        let directory = tempfile::tempdir().unwrap();
+        let identity = crate::generate_endpoint_identity().unwrap();
+        let certificate =
+            rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
+        std::fs::write(directory.path().join("ca.pem"), certificate.cert.pem()).unwrap();
+        std::fs::write(
+            directory.path().join("endpoint.key"),
+            &identity.private_key_pem,
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("config.toml"),
+            r#"
+relays = ["tunnel.example.test"]
+ca-file = "ca.pem"
+identity-key = "endpoint.key"
+
+[[service]]
+backend = "127.0.0.1:443"
+"#,
+        )
+        .unwrap();
+        let settings =
+            Arc::new(crate::load_endpoint_config(&directory.path().join("config.toml")).unwrap());
+        let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
+        let dial = EndpointTunnelAttempt::with_resolver(
+            settings,
+            instance,
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ScriptedResolver {
+                results: Mutex::new(VecDeque::from([Err(io::Error::other("no such host"))])),
+            }),
+        );
+
+        let outcome = dial
+            .establish(RelayAddress::parse("tunnel.example.test").unwrap())
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TunnelAttemptOutcome::Retryable(TunnelAttemptFailure {
+                kind: AttemptFailureKind::Resolution(_),
+                ..
+            })
+        ));
+        let span = captured.span("endpoint.tunnel_connect").expect("span");
+        assert_eq!(
+            crate::trace_export::test_support::attribute(&span, crate::trace_export::OUTCOME)
+                .as_deref(),
+            Some("resolution_failed")
+        );
+        assert_eq!(span.status, opentelemetry::trace::Status::error(""));
     }
 
     #[test]

@@ -148,6 +148,15 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
             "missing {child} span"
         );
     }
+    // Successful work leaves every span's status unset.
+    for span in &spans {
+        assert_eq!(
+            span.status,
+            opentelemetry::trace::Status::Unset,
+            "{}",
+            span.name
+        );
+    }
     let mut exported_names: Vec<&str> = spans.iter().map(|span| span.name.as_ref()).collect();
     exported_names.sort_unstable();
     exported_names.dedup();
@@ -181,5 +190,111 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     tokio::time::timeout(Duration::from_secs(5), endpoint).await??;
     tokio::time::timeout(Duration::from_secs(5), relay).await???;
     backend.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tunnel_failures_set_error_status_and_unauthorized_attempts_do_not()
+-> Result<(), Box<dyn Error>> {
+    if !crate::trace_export::test_support::isolated(
+        module_path!(),
+        "tunnel_failures_set_error_status_and_unauthorized_attempts_do_not",
+    ) {
+        return Ok(());
+    }
+    let generation = crate::RelayRuntimeGeneration::generate();
+    let captured = CapturedSpans::with_role(1.0, crate::TraceRole::Relay(generation));
+    let _trace = captured.set_default();
+    let directory = tempfile::tempdir()?;
+    setup(directory.path())?;
+    // A second setup supplies a CA the Relay's certificate does not chain to, and an identity
+    // the Relay does not authorize.
+    let other = tempfile::tempdir()?;
+    setup(other.path())?;
+    let tunnel_bind = tokio::net::lookup_host(("localhost", 0))
+        .await?
+        .next()
+        .ok_or("localhost has no address")?;
+    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    let relay =
+        crate::RelayRuntime::prepare(&relay_settings, address(0), tunnel_bind, generation).await?;
+    let port = relay.tunnel_addr()?.port();
+    let shutdown = relay.shutdown();
+    let relay = tokio::spawn(relay.run());
+
+    for (ca, identity, handshake, attempt) in [
+        // The Endpoint rejects the Relay's certificate: a genuine handshake failure.
+        (
+            other.path().join("cert/relay.crt"),
+            directory.path().join(crate::IDENTITY_KEY_FILENAME),
+            "handshake_failed",
+            "failed",
+        ),
+        // The Relay refuses an unknown identity: an expected answer, not a failure.
+        (
+            directory.path().join("cert/relay.crt"),
+            other.path().join(crate::IDENTITY_KEY_FILENAME),
+            "unauthorized",
+            "unauthorized",
+        ),
+    ] {
+        let config_path = directory.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "relays = [\"localhost:{port}\"]\nca-file = {ca:?}\nidentity-key = {identity:?}\n\n[[service]]\nbackend = \"127.0.0.1:9\"\n"
+            ),
+        )?;
+        let settings = crate::load_endpoint_config(&config_path)?;
+        let runtime = crate::EndpointRuntime::prepare(&settings, tunnel_bind).await?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let endpoint = runtime.run(async {
+            let _ = stopped.await;
+            Ok(crate::ShutdownMode::Fast)
+        });
+        tokio::pin!(endpoint);
+        let finished = |name: &str, outcome: &str| {
+            captured.finished().into_iter().find(|span| {
+                span.name == name && attribute(span, OUTCOME).as_deref() == Some(outcome)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let spans = async {
+            loop {
+                if let (Some(handshake_span), Some(attempt_span)) = (
+                    finished("tunnel_connection.handshake", handshake),
+                    finished("endpoint.tunnel_connect", attempt),
+                ) {
+                    return Ok::<_, Box<dyn Error>>((handshake_span, attempt_span));
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "no {handshake}/{attempt} spans in {:?}",
+                        captured.names()
+                    )
+                    .into());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (handshake_span, attempt_span) = tokio::select! {
+            spans = spans => spans?,
+            result = &mut endpoint => {
+                return Err(format!("Endpoint exited early: {result:?}").into())
+            }
+        };
+        let expected = if handshake == "handshake_failed" {
+            opentelemetry::trace::Status::error("")
+        } else {
+            opentelemetry::trace::Status::Unset
+        };
+        assert_eq!(handshake_span.status, expected, "{handshake}");
+        assert_eq!(attempt_span.status, expected, "{attempt}");
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), endpoint).await??;
+    }
+
+    shutdown.begin_fast();
+    tokio::time::timeout(Duration::from_secs(5), relay).await???;
     Ok(())
 }

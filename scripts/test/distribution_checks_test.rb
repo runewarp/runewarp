@@ -195,37 +195,6 @@ class DistributionChecksTest < Minitest::Test
     end
   end
 
-def run_registry_image_printing(output, *args)
-  Dir.mktmpdir do |temp_dir|
-    fake_bin_dir = File.join(temp_dir, "fake-bin")
-    FileUtils.mkdir_p(fake_bin_dir)
-    write_executable(
-      File.join(fake_bin_dir, "docker"),
-      <<~SCRIPT
-        #!/usr/bin/env ruby
-        exit(0) if ARGV.first == "pull"
-        puts(#{output.inspect}) if ARGV.first == "run"
-        exit(ARGV.first == "run" ? 0 : 1)
-      SCRIPT
-    )
-
-    run_command(ruby_script("scripts", "check-distribution"), "docker-registry-image", "--image-ref", "docker.io/runewarp/runewarp:0.3.0", "--probe-arg", "--version", *args, env: { "PATH" => "#{fake_bin_dir}:#{ENV.fetch('PATH')}" })
-  end
-end
-
-def test_docker_registry_image_mode_accepts_the_exact_expected_output
-  result = run_registry_image_printing("runewarp 0.3.0", "--expected-output", "runewarp 0.3.0")
-
-  assert(result.success?, result.stderr)
-end
-
-def test_docker_registry_image_mode_rejects_output_that_only_contains_the_expected_output
-  result = run_registry_image_printing("runewarp 0.3.0-dev (1234567890ab)", "--expected-output", "runewarp 0.3.0")
-
-  refute(result.success?)
-  assert_includes(result.stderr, "expected exactly: runewarp 0.3.0")
-end
-
   def test_docker_registry_image_mode_targets_an_explicit_platform
     Dir.mktmpdir do |repo_root|
       write_minimal_binary_crate(repo_root, version: "0.3.1")

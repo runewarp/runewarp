@@ -41,12 +41,9 @@ module Runewarp
         Shell.run!("docker", "buildx", "imagetools", "create", *tags.flat_map { |tag| ["-t", tag] }, source)
       end
 
-      def probe_version!(image_ref, platform:, expected_output:)
-        DistributionChecks.validate_docker_registry_image(
+      def version_output(image_ref, platform:)
+        DistributionChecks.docker_registry_image_output(
           image_ref: image_ref,
-          expected_version: nil,
-          expected_text: nil,
-          expected_output: expected_output,
           probe_arg: "--version",
           platform: platform,
           retry_attempts: 10,
@@ -112,11 +109,9 @@ module Runewarp
       source_platforms = platform_digests(source_index, "source image #{source_ref}")
       require_release_platforms!(source_platforms, "source image #{source_ref}")
       verify_provenance!(registry.provenance(source_ref), label: "source image #{source_ref}", release_commit: release_commit, repository: repository, images_run_id: lineage.fetch("run_id"))
-      registry.probe_version!(
-        digest_ref(image_repository, source_platforms.fetch("linux/amd64")),
-        platform: "linux/amd64",
-        expected_output: version_output(release_version, release_commit)
-      )
+      expected_line = expected_version_output(release_version, release_commit)
+      probed_output = registry.version_output(digest_ref(image_repository, source_platforms.fetch("linux/amd64")), platform: "linux/amd64").chomp
+      Core.die("source image #{source_ref} --version printed #{probed_output.inspect}, expected exactly #{expected_line.inspect}") unless probed_output == expected_line
       Core.success("source image lineage matches the release commit")
 
       Core.section("Promoting release tags")
@@ -139,14 +134,14 @@ module Runewarp
       Core.write_github_output(github_output, "signature_verified", "true")
     end
 
-# The exact `runewarp --version` line an image built from release_commit prints.
-# Stable builds print only the version; -dev builds append the baked-in short commit.
-# The release commit itself is bound by the provenance check, not by this probe.
-def version_output(release_version, release_commit)
-  return "runewarp #{release_version}" unless release_version.end_with?("-dev")
+    # The exact `runewarp --version` line an image built from release_commit prints.
+    # Stable builds print only the version; -dev builds append the baked-in short commit.
+    # The release commit itself is bound by the provenance check, not by this probe.
+    def expected_version_output(release_version, release_commit)
+      return "runewarp #{release_version}" unless release_version.end_with?("-dev")
 
-  "runewarp #{release_version} (#{ReleaseMetadata.main_commit_tag(release_commit)})"
-end
+      "runewarp #{release_version} (#{ReleaseMetadata.main_commit_tag(release_commit)})"
+    end
 
     def recorded_lineage!(images_lineages, release_ref, primary_image_ref, release_commit, release_tag)
       digest = release_ref.split("@", 2).last

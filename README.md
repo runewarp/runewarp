@@ -20,18 +20,18 @@ Runewarp is one `runewarp` binary for macOS on Apple silicon (`aarch64-apple-dar
 
 | Channel | Command |
 | --- | --- |
-| Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), verify them, unpack, and put `runewarp` on your `PATH` |
-| Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo apt install ./runewarp_0.3.0_<arch>.deb` |
-| Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [latest release](https://github.com/runewarp/runewarp/releases/latest), then `sudo dnf install ./runewarp-0.3.0-1.<arch>.rpm` |
+| Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), verify them, unpack, and put `runewarp` on your `PATH` |
+| Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo apt install ./runewarp_0.3.0_amd64.deb` (substituting `arm64` on ARM64) |
+| Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo dnf install ./runewarp-0.3.0-1.x86_64.rpm` (substituting `aarch64` on ARM64) |
 | Nix (macOS Apple silicon, Linux x86-64/ARM64) | `nix run github:runewarp/runewarp/v0.3.0 -- --version` or `nix profile install github:runewarp/runewarp/v0.3.0` |
 | Docker | `docker pull runewarp/runewarp:0.3` (see [Run in Docker](docs/usage.md#run-in-docker)) |
 | From source | `cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked` |
 
-Each `runewarp-<version>-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`. Check downloaded archives and Linux packages against the release's SHA-256 manifest and build provenance:
+Each `runewarp-0.3.0-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`. Check a downloaded archive or Linux package against the release's SHA-256 manifest and build provenance (substituting the filename you downloaded):
 
 ```bash
-sha256sum --ignore-missing -c runewarp-<version>-sha256sums.txt
-gh attestation verify <asset> --repo runewarp/runewarp
+sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt
+gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp
 ```
 
 Check the install:

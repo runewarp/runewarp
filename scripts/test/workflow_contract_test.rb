@@ -274,6 +274,7 @@ class WorkflowContractTest < Minitest::Test
         "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
         "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
         "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",
+        "RELEASE_VERSION" => "${{ needs.gate.outputs.release_version }}",
         "RELEASE_TAG" => "${{ needs.gate.outputs.release_tag }}"
       },
       release_step["env"]

@@ -66,8 +66,8 @@ class ImageLineageTest < Minitest::Test
       tags.each { |tag| @tags[tag] = raw }
     end
 
-    def probe_version!(image_ref, platform:, expected_text:)
-      @probes << [image_ref, platform, expected_text]
+    def probe_version!(image_ref, platform:, expected_output:)
+      @probes << [image_ref, platform, expected_output]
     end
   end
 
@@ -145,6 +145,7 @@ class ImageLineageTest < Minitest::Test
       primary_image_ref: PRIMARY_REF,
       docker_tags: DOCKER_TAGS.join("\n"),
       release_commit: COMMIT,
+      release_version: @release_version || "0.3.0",
       release_tag: "v0.3.0",
       repository: "runewarp/runewarp",
       registry: @registry,
@@ -168,12 +169,21 @@ class ImageLineageTest < Minitest::Test
       release!(output_path)
 
       assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
-      assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64", "1234567890ab"]], @registry.probes)
+      assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64", "runewarp 0.3.0"]], @registry.probes)
       assert_equal([release_digest_ref], @signer.signed)
       assert_file_has_line(output_path, "digest=#{@source_digest}")
       assert_file_has_line(output_path, "signature_verified=true")
     end
   end
+
+def test_dev_release_probe_expects_the_baked_in_release_commit
+  @release_version = "0.3.0-dev"
+  with_output do |output_path|
+    release!(output_path)
+
+    assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64", "runewarp 0.3.0-dev (1234567890ab)"]], @registry.probes)
+  end
+end
 
   def test_interrupted_signing_is_repaired_by_a_recovery_run
     @signer.interrupt_next_sign!

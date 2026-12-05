@@ -41,11 +41,12 @@ module Runewarp
         Shell.run!("docker", "buildx", "imagetools", "create", *tags.flat_map { |tag| ["-t", tag] }, source)
       end
 
-      def probe_version!(image_ref, platform:, expected_text:)
+      def probe_version!(image_ref, platform:, expected_output:)
         DistributionChecks.validate_docker_registry_image(
           image_ref: image_ref,
           expected_version: nil,
-          expected_text: expected_text,
+          expected_text: nil,
+          expected_output: expected_output,
           probe_arg: "--version",
           platform: platform,
           retry_attempts: 10,
@@ -87,7 +88,7 @@ module Runewarp
     # before promotion or signing, the version tag must end up at that exact digest,
     # signing happens only when the registry confirms there is no signature, and the run
     # finishes by verifying the release workflow's signature.
-    def release!(image_repository:, images_lineages:, primary_image_ref:, docker_tags:, release_commit:, release_tag:, repository:, registry:, signer:, github_output:)
+    def release!(image_repository:, images_lineages:, primary_image_ref:, docker_tags:, release_commit:, release_version:, release_tag:, repository:, registry:, signer:, github_output:)
       Core.die("no successful Images run recorded an image digest for #{release_commit}") if images_lineages.empty?
 
       Core.section("Selecting the trusted image lineage")
@@ -114,7 +115,7 @@ module Runewarp
       registry.probe_version!(
         digest_ref(image_repository, source_platforms.fetch("linux/amd64")),
         platform: "linux/amd64",
-        expected_text: ReleaseMetadata.main_commit_tag(release_commit)
+        expected_output: version_output(release_version, release_commit)
       )
       Core.success("source image lineage matches the release commit")
 
@@ -137,6 +138,15 @@ module Runewarp
       Core.write_github_output(github_output, "digest", lineage.fetch("digest"))
       Core.write_github_output(github_output, "signature_verified", "true")
     end
+
+# The exact `runewarp --version` line an image built from release_commit prints.
+# Stable builds print only the version; -dev builds append the baked-in short commit.
+# The release commit itself is bound by the provenance check, not by this probe.
+def version_output(release_version, release_commit)
+  return "runewarp #{release_version}" unless release_version.end_with?("-dev")
+
+  "runewarp #{release_version} (#{ReleaseMetadata.main_commit_tag(release_commit)})"
+end
 
     def recorded_lineage!(images_lineages, release_ref, primary_image_ref, release_commit, release_tag)
       digest = release_ref.split("@", 2).last

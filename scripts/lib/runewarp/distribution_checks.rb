@@ -4,7 +4,7 @@ module Runewarp
   module DistributionChecks
     module_function
 
-    def validate!(mode:, repo_root:, bin_name: nil, crate_name: nil, expected_version: nil, expected_text: nil, probe_arg: nil, image_tag: nil, image_ref: nil, platform: nil, retry_attempts: 10, retry_delay_seconds: 30)
+    def validate!(mode:, repo_root:, bin_name: nil, crate_name: nil, expected_version: nil, expected_text: nil, expected_output: nil, probe_arg: nil, image_tag: nil, image_ref: nil, platform: nil, retry_attempts: 10, retry_delay_seconds: 30)
       case mode
       when "cargo-install"
         validate_cargo_install(repo_root: repo_root, bin_name: bin_name, expected_version: expected_version, expected_text: expected_text, probe_arg: probe_arg)
@@ -15,7 +15,7 @@ module Runewarp
       when "docker-image"
         validate_docker_image(repo_root: repo_root, expected_version: expected_version, expected_text: expected_text, probe_arg: probe_arg, image_tag: image_tag)
       when "docker-registry-image"
-        validate_docker_registry_image(image_ref: image_ref, expected_version: expected_version, expected_text: expected_text, probe_arg: probe_arg, platform: platform, retry_attempts: retry_attempts, retry_delay_seconds: retry_delay_seconds)
+        validate_docker_registry_image(image_ref: image_ref, expected_version: expected_version, expected_text: expected_text, expected_output: expected_output, probe_arg: probe_arg, platform: platform, retry_attempts: retry_attempts, retry_delay_seconds: retry_delay_seconds)
       when "docker-registry-tag-absent"
         validate_docker_registry_tag_absent(image_ref: image_ref)
       else
@@ -157,9 +157,11 @@ module Runewarp
       Core.success("docker image path is valid")
     end
 
-    def validate_docker_registry_image(image_ref:, expected_version:, expected_text:, probe_arg:, platform:, retry_attempts:, retry_delay_seconds:)
+    # expected_output requires the probe to print exactly that line; expected_version and
+    # expected_text only require the output to contain them.
+    def validate_docker_registry_image(image_ref:, expected_version:, expected_text:, probe_arg:, platform:, retry_attempts:, retry_delay_seconds:, expected_output: nil)
       Core.die("docker-registry-image mode requires --image-ref") if blank?(image_ref)
-      validate_expected_output!(mode: "docker-registry-image", expected_version: expected_version, expected_text: expected_text)
+      validate_expected_output!(mode: "docker-registry-image", expected_version: expected_version, expected_text: expected_text) if blank?(expected_output)
       probe_arg ||= expected_version ? "--version" : "--help"
 
       Core.require_command("docker")
@@ -180,7 +182,11 @@ module Runewarp
       run_command += ["--platform", platform] unless blank?(platform)
       run_command += [image_ref, probe_arg]
       output = Shell.capture!(*run_command)
-      validate_version_output!("released docker image", output, expected_version || expected_text)
+      if blank?(expected_output)
+        validate_version_output!("released docker image", output, expected_version || expected_text)
+      else
+        validate_exact_output!("released docker image", output, expected_output)
+      end
       Core.success("docker registry image path is valid")
     end
 
@@ -209,6 +215,10 @@ module Runewarp
 
     def validate_version_output!(command_label, output, expected_text)
       Core.die("#{command_label} output did not include expected text: #{expected_text}") unless output.include?(expected_text)
+    end
+
+    def validate_exact_output!(command_label, output, expected_output)
+      Core.die("#{command_label} printed #{output.chomp.inspect}, expected exactly: #{expected_output}") unless output.chomp == expected_output
     end
 
     def blank?(value)

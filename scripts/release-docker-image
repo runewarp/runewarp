@@ -11,6 +11,7 @@ Runewarp::Core.run_cli do
     primary_image_ref: ENV.fetch("PRIMARY_IMAGE_REF"),
     docker_tags: ENV.fetch("DOCKER_TAGS"),
     release_commit: ENV.fetch("RELEASE_COMMIT"),
+    release_version: ENV.fetch("RELEASE_VERSION"),
     release_tag: ENV.fetch("RELEASE_TAG"),
     repository: ENV.fetch("REPOSITORY"),
     registry: Runewarp::ImageLineage::Registry.new,

@@ -104,8 +104,7 @@ v0.3 writes every identity fingerprint as `rwid_` followed by the same 64 lowerc
 | --- | --- |
 | `4f7b6f7a…cdef` in `client-identity` / `client-identities` | `rwid_4f7b6f7a…cdef` in `authorized-identities` |
 | `runewarp client identity show` prints bare hex | `runewarp identity show` prints `rwid_` and hex |
-| Managed snapshot `client_identities` hold bare hex | `authorized_identities` must hold `rwid_` values |
-| Logs show `endpoint-identity=<hex>` | Logs show `endpoint-identity=rwid_<hex>` |
+| Logs show `client-identity=<hex>` | Logs show `endpoint-identity=rwid_<hex>` |
 
 Scripts that compute the fingerprint with OpenSSL need the prefix too:
 
@@ -113,7 +112,7 @@ Scripts that compute the fingerprint with OpenSSL need the prefix too:
 openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
 ```
 
-A Managed Control plane must send `rwid_` values in the same rollout as v0.3 Relays: a v0.3 Relay rejects a snapshot with bare hex identities, and a v0.2 Relay can't read `rwid_` values. See [ADR 0014](adr/0014-identity-text-form.md).
+v0.2 had no Managed mode. If you ran a pre-release Managed build, Control must send `rwid_` values in `authorized_identities` in the same rollout as the new Relays: a new Relay rejects a snapshot with bare hex identities, and an older pre-release Relay can't read `rwid_` values. See [ADR 0014](adr/0014-identity-text-form.md).
 
 ### Default XDG paths
 

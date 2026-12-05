@@ -132,7 +132,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.3.0. The `rwid_` [identity fingerprint](configuration.md#identity-fingerprints) form replaced bare hex in `authorized_identities` before that release, as a coordinated break with no version bump. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 

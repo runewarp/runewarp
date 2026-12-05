@@ -1938,15 +1938,15 @@ impl RoleAdapter for CountingRelayAdapter {
 }
 
 /// A Relay snapshot at every total cardinality maximum, with every value at its longest:
-/// 4,096 Tunnels with 128-character IDs, 4,096 253-byte Public hostnames and 4,096 Endpoint
-/// identities. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
+/// 4,096 Tunnels with 128-character IDs of four-byte characters, 4,096 253-byte Public hostnames
+/// and 4,096 `rwid_` Endpoint identities, under a 128-character four-byte revision. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
 /// 4 KiB SSE line limit.
 fn maximum_relay_snapshot_sse() -> String {
     let label = |fill: char, len: usize| fill.to_string().repeat(len);
     let tunnels = (0..4_096)
         .map(|index| {
             json!({
-                "id": format!("{index:05}{}", label('t', 123)),
+                "id": format!("{index:05}{}", label('🦀', 123)),
                 "hostnames": [format!(
                     "{index:05}{}.{}.{}.{}",
                     label('a', 58),
@@ -1960,7 +1960,7 @@ fn maximum_relay_snapshot_sse() -> String {
         })
         .collect::<Vec<_>>();
     let snapshot = json!({
-        "revision": label('r', 128),
+        "revision": label('🦀', 128),
         "input": {
             "tunnels": tunnels,
             "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
@@ -2031,7 +2031,7 @@ async fn snapshot_at_every_cardinality_maximum_with_longest_values_applies() {
     assert_eq!(
         event,
         ManagedSessionEvent::Applied {
-            revision: "r".repeat(128)
+            revision: "🦀".repeat(128)
         }
     );
     assert_eq!(*applied.lock().unwrap(), [(4_096, 4_096, 4_096)]);
@@ -2866,6 +2866,8 @@ const IDENTITY_B: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0
 const LEAK: &str = "leak";
 /// A valid Endpoint identity rejected only as a duplicate; it has no room for the marker.
 const LEAK_IDENTITY: &str = "rwid_1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
+/// The removed bare hex form, rejected with a hint that must not echo the digest.
+const LEAK_BARE_HEX: &str = "1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
 
 #[test]
 fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
@@ -2893,7 +2895,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             "{stdout}\n{stderr}"
         );
         assert!(
-            !stderr.to_ascii_lowercase().contains(LEAK) && !stderr.contains(LEAK_IDENTITY),
+            !stderr.to_ascii_lowercase().contains(LEAK) && !stderr.contains(LEAK_BARE_HEX),
             "a rejected value reached the logs:\n{stderr}"
         );
         assert!(
@@ -2921,6 +2923,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
             "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
             "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity uses the removed bare hex form; add the `rwid_` prefix",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",
@@ -2943,7 +2946,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             .lines()
             .filter(|line| line.contains("managed session role input invalid"))
             .count(),
-        9,
+        10,
         "{stderr}"
     );
 }
@@ -2972,6 +2975,7 @@ async fn reject_inputs_with_logs(json: bool) {
             &[IDENTITY_A],
         )]}),
         json!({"tunnels": [tunnel("t1", &["app.example.test"], &[&bad])]}),
+        json!({"tunnels": [tunnel("t1", &["app.example.test"], &[LEAK_BARE_HEX])]}),
         json!({"tunnels": [
             tunnel("leak-id", &["app.example.test"], &[IDENTITY_A]),
             tunnel("leak-id", &["api.example.test"], &[IDENTITY_B]),

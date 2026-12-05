@@ -1100,44 +1100,6 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_snapshot_at_every_total_cap_fits_the_snapshot_byte_limit() {
-        // The longest value at each total cap: 4,096 Tunnels with the longest ID, hostname and
-        // canonical identity each, under the longest revision.
-        let limits = default_limits();
-        let tunnels = (0..limits.max_tunnels)
-            .map(|tunnel| {
-                json!({
-                    "id": format!("{tunnel:05}{}", "t".repeat(123)),
-                    "hostnames": [longest_hostname(tunnel)],
-                    "authorized_identities": [format!("rwid_{tunnel:064x}")],
-                    "http_redirect": false,
-                })
-            })
-            .collect::<Vec<_>>();
-        let data = json!({
-            "revision": "r".repeat(limits.max_revision_chars),
-            "input": {"tunnels": tunnels},
-        })
-        .to_string();
-
-        let envelope = crate::managed_session::snapshot::parse_snapshot_event(
-            Some("snapshot"),
-            &data,
-            &limits,
-        )
-        .unwrap();
-        let input = super::parse_relay_input(envelope.input.get(), &limits).unwrap();
-
-        assert_eq!(input.tunnels.len(), limits.max_endpoint_identities_total);
-        // Keep at least a quarter of the byte limit spare for future fields.
-        assert!(
-            data.len() < limits.max_snapshot_bytes * 3 / 4,
-            "{} bytes",
-            data.len()
-        );
-    }
-
-    #[test]
     fn inputs_at_the_per_tunnel_and_relay_address_maximums_parse() {
         // 16 Tunnels of 256 hostnames reach the hostname total too.
         let tunnels = (0..16)

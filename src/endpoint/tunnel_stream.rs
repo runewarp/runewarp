@@ -184,7 +184,7 @@ impl TunnelConnectionStreamHandler {
                     },
                 );
                 drop(stream);
-                trace.finish("rejected");
+                trace.fail("rejected");
                 return Err(error);
             }
         };
@@ -303,7 +303,7 @@ impl TunnelConnectionStreamHandler {
                         backend_address: service.backend_address.as_str(),
                     },
                 );
-                trace.finish("rejected");
+                trace.fail("rejected");
                 return Err(error);
             }
         };
@@ -1059,6 +1059,172 @@ mod tests {
             ],
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn backend_connect_failure_sets_error_status_on_the_endpoint_visitor_span()
+    -> io::Result<()> {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "backend_connect_failure_sets_error_status_on_the_endpoint_visitor_span",
+        ) {
+            return Ok(());
+        }
+        let captured = crate::trace_export::test_support::CapturedSpans::with_role(
+            1.0,
+            crate::TraceRole::Endpoint,
+        );
+        let _trace = captured.set_default();
+        let backend_address = unused_localhost_address().await?.to_string();
+        assert_rejected_stream(
+            vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
+                backend_address,
+                tls_mode: EndpointTlsMode::Passthrough,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            "app.example.test",
+            |result: io::Result<()>| assert!(result.is_err()),
+            &[],
+        )
+        .await?;
+
+        let span = captured.span("endpoint.visitor").expect("span exported");
+        assert_eq!(
+            crate::trace_export::test_support::attribute(&span, crate::trace_export::OUTCOME)
+                .as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(span.status, opentelemetry::trace::Status::error(""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminated_backend_connect_failure_sets_error_status_on_the_endpoint_visitor_span()
+    -> io::Result<()> {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "terminated_backend_connect_failure_sets_error_status_on_the_endpoint_visitor_span",
+        ) {
+            return Ok(());
+        }
+        let captured = crate::trace_export::test_support::CapturedSpans::with_role(
+            1.0,
+            crate::TraceRole::Endpoint,
+        );
+        let _trace = captured.set_default();
+        let hostname = "app.example.test";
+        let (service_cert, public_key) = make_self_signed_cert(hostname)?;
+        let tls_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![service_cert.clone()],
+                    private_key_from_der(&public_key),
+                )
+                .map_err(io::Error::other)?,
+        );
+        let mut tls_configs = crate::hostname::PublicHostnameMap::default();
+        tls_configs
+            .insert(
+                crate::PublicHostnamePattern::try_from(hostname).expect("valid pattern"),
+                tls_config,
+            )
+            .expect("unique pattern");
+        let stream_handler = TunnelConnectionStreamHandler::new(
+            vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname(hostname).into()]),
+                backend_address: unused_localhost_address().await?.to_string(),
+                tls_mode: EndpointTlsMode::Terminate,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            TerminationTlsConfigs::new(tls_configs, HashMap::new()),
+            EndpointStreamLimits::default(),
+        );
+        let fixture = TunnelConnectionFixture::connect().await?;
+        let relay_connection = fixture.relay_connection.clone();
+        let endpoint_connection = fixture.endpoint_connection.clone();
+
+        let handle_stream = async {
+            let (send, recv) = timeout(Duration::from_secs(1), endpoint_connection.accept_stream())
+                .await
+                .map_err(|_| timeout_error("handler should accept a tunnel stream"))?
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>(stream_handler.handle(endpoint_stream(send, recv)).await)
+        };
+        // The TLS handshake completes before the backend connect fails, so the request fails.
+        let request = request_plaintext_response_over_terminated_tunnel(
+            relay_connection,
+            &service_cert,
+            hostname,
+        );
+        let (handled, requested) = tokio::join!(handle_stream, request);
+        assert!(handled?.is_err());
+        assert!(requested.is_err());
+
+        let span = captured.span("endpoint.visitor").expect("span exported");
+        assert_eq!(
+            crate::trace_export::test_support::attribute(&span, crate::trace_export::OUTCOME)
+                .as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(span.status, opentelemetry::trace::Status::error(""));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expected_rejection_leaves_the_endpoint_visitor_span_status_unset() -> io::Result<()> {
+        if !crate::trace_export::test_support::isolated(
+            module_path!(),
+            "expected_rejection_leaves_the_endpoint_visitor_span_status_unset",
+        ) {
+            return Ok(());
+        }
+        let captured = crate::trace_export::test_support::CapturedSpans::with_role(
+            1.0,
+            crate::TraceRole::Endpoint,
+        );
+        let _trace = captured.set_default();
+        assert_rejected_stream(
+            vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
+                backend_address: "127.0.0.1:443".to_owned(),
+                tls_mode: EndpointTlsMode::Terminate,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            "app.example.test",
+            |result: io::Result<()>| assert!(result.is_err()),
+            &[],
+        )
+        .await?;
+        assert_rejected_stream(
+            vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
+                backend_address: "127.0.0.1:443".to_owned(),
+                tls_mode: EndpointTlsMode::Passthrough,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            "api.example.test",
+            |result: io::Result<()>| assert!(result.is_ok()),
+            &[],
+        )
+        .await?;
+
+        let spans = captured.finished();
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        for span in spans {
+            assert_eq!(
+                crate::trace_export::test_support::attribute(&span, crate::trace_export::OUTCOME)
+                    .as_deref(),
+                Some("rejected")
+            );
+            assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+        }
+        Ok(())
     }
 
     #[tokio::test]

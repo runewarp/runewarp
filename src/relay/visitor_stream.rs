@@ -505,6 +505,9 @@ impl VisitorIntake {
             .instrument(stream_open_span.clone())
             .await;
         let stream_open = open_started.elapsed();
+        if open_result.is_err() {
+            crate::trace_export::set_error_status(&stream_open_span);
+        }
         drop(stream_open_span);
         #[cfg(test)]
         if let Some(port) = visitor.diagnostic_port() {
@@ -533,7 +536,7 @@ impl VisitorIntake {
                     RelayRouteOutcome::NoActiveTunnelConnection,
                 );
                 visitor.reject(VisitorRejectReason::StreamOpenFailed);
-                trace.finish("rejected");
+                trace.fail("rejected");
                 return None;
             }
         };
@@ -1215,6 +1218,8 @@ mod tests {
             Some("rejected")
         );
         assert!(captured.span("stream_open").is_none());
+        // An unrouted Public hostname is an expected rejection, not a Relay failure.
+        assert_eq!(root.status, opentelemetry::trace::Status::Unset);
         Ok(())
     }
 
@@ -1310,6 +1315,14 @@ mod tests {
         // The stage line carries the nearest span, the stage; the route line its Visitor.
         assert_eq!(ids(&failed[0]), Some(span_ids(&stream_open)));
         assert_eq!(ids(&route[0]), Some(span_ids(&root)));
+        // A failed stream open is a Relay failure: both spans carry ERROR status, no text.
+        assert_eq!(
+            crate::trace_export::test_support::attribute(&root, crate::trace_export::OUTCOME)
+                .as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(root.status, opentelemetry::trace::Status::error(""));
+        assert_eq!(stream_open.status, opentelemetry::trace::Status::error(""));
         drop(visitor);
         Ok(())
     }

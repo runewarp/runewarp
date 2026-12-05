@@ -983,7 +983,7 @@ fn admit_tunnel_handshake(
             handshake
                 .span()
                 .in_scope(|| admission_policy.report_saturation(rejection));
-            handshake.finish(TunnelRejectReason::HandshakeFailed.as_str());
+            handshake.fail(TunnelRejectReason::HandshakeFailed.as_str());
             return;
         }
     };
@@ -1007,7 +1007,12 @@ fn admit_tunnel_handshake(
         )
         .instrument(span)
         .await;
-        handshake.finish(outcome);
+        // Unauthorized, pool-full and shutdown rejections are expected, not Relay failures.
+        if outcome == TunnelRejectReason::HandshakeFailed.as_str() {
+            handshake.fail(outcome);
+        } else {
+            handshake.finish(outcome);
+        }
     });
 }
 

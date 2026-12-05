@@ -13,10 +13,14 @@ class ReleaseAssetsTest < Minitest::Test
   VERSION = "0.3.0"
   COMMIT = "1234567890abcdef1234567890abcdef12345678"
   ASSET_NAMES = [
+    "runewarp-0.3.0-1.aarch64.rpm",
+    "runewarp-0.3.0-1.x86_64.rpm",
     "runewarp-0.3.0-aarch64-apple-darwin.tar.gz",
     "runewarp-0.3.0-aarch64-unknown-linux-gnu.tar.gz",
     "runewarp-0.3.0-sha256sums.txt",
-    "runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+    "runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+    "runewarp_0.3.0_amd64.deb",
+    "runewarp_0.3.0_arm64.deb"
   ].freeze
   UPLOAD_ATTEMPTS_TO_EXHAUST = 3
 
@@ -37,7 +41,7 @@ class ReleaseAssetsTest < Minitest::Test
 
     case ARGV[0]
     when "attestation"
-      fail_with.("attestation verification failed for #{ARGV[2]}") if state["attestation_fail"]
+      fail_with.("attestation verification failed for #{ARGV[2]}") if state["attestation_fail"] || state["attestation_fail_file"] == File.basename(ARGV[2])
     when "release"
       fail_with.("unexpected gh release #{ARGV[1]}") unless ARGV[1] == "create"
       releases << { "id" => next_id.(), "tag_name" => ARGV[2], "draft" => ARGV.include?("--draft"), "name" => option.("--title"), "body" => option.("--notes-file") ? File.read(option.("--notes-file")) : option.("--notes"), "assets" => [] }
@@ -199,6 +203,26 @@ class ReleaseAssetsTest < Minitest::Test
 
     refute(result.success?)
     assert_includes(result.stderr, "attestation")
+    assert_empty(mutating_calls)
+    assert_empty(state.fetch("releases"))
+  end
+
+  def test_a_missing_package_fails_staging_before_any_change
+    FileUtils.rm(File.join(@assets_dir, "runewarp_0.3.0_amd64.deb"))
+    result = stage
+
+    refute(result.success?)
+    assert_includes(result.stderr, "runewarp_0.3.0_amd64.deb is missing")
+    assert_empty(mutating_calls)
+    assert_empty(state.fetch("releases"))
+  end
+
+  def test_an_unattested_package_stops_staging_before_any_change
+    write_state("releases" => [], "attestation_fail_file" => "runewarp-0.3.0-1.x86_64.rpm")
+    result = stage
+
+    refute(result.success?)
+    assert_includes(result.stderr, "runewarp-0.3.0-1.x86_64.rpm")
     assert_empty(mutating_calls)
     assert_empty(state.fetch("releases"))
   end

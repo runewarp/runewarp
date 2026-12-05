@@ -115,6 +115,10 @@ class WorkflowContractTest < Minitest::Test
     assert_equal({ "contents" => "read", "actions" => "read" }, verify["permissions"])
     assert_equal("./scripts/release-archives current-bundle", steps.fetch("Resolve archives to verify")["run"])
     assert_equal("${{ inputs.reuse_artifact_id }}", steps.fetch("Resolve archives to verify").dig("env", "REUSE_ARTIFACT_ID"))
+    assert_equal("steps.bytes.outputs.artifact_id == ''", steps.fetch("Install pinned nFPM")["if"])
+    assert_includes(archives_workflow, "NFPM_VERSION: 2.49.0")
+    assert_includes(archives_workflow, "NFPM_SHA256: 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7")
+    assert_includes(steps.fetch("Install pinned nFPM")["run"], "sha256sum --check")
     assert_equal("steps.bytes.outputs.artifact_id == ''", steps.fetch("Package release archives")["if"])
     assert_equal("steps.bytes.outputs.artifact_id != ''", steps.fetch("Download reused release archives")["if"])
     assert_equal("${{ steps.bytes.outputs.run_id }}", steps.fetch("Download reused release archives").dig("with", "run-id"))
@@ -127,6 +131,26 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ inputs.bundle_name }}", upload.dig("with", "name"))
     assert_equal("${{ inputs.retention_days }}", upload.dig("with", "retention-days"))
     assert_equal(false, upload.dig("with", "overwrite"))
+  end
+
+  def test_package_install_smoke_runs_per_architecture_after_verify_using_bundle_ids
+    smoke = archives_jobs.fetch("smoke-packages")
+    steps = steps_named(smoke)
+
+    assert_equal(["verify"], smoke["needs"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, smoke["permissions"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
+      ],
+      smoke.dig("strategy", "matrix", "include")
+    )
+    download = steps.fetch("Download verified release bundle")
+    assert_equal("${{ needs.verify.outputs.bundle_run_id }}", download.dig("with", "run-id"))
+    assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
+    assert_equal("error", download.dig("with", "digest-mismatch"))
+    assert_includes(steps.fetch("Install-test packages on clean distros")["run"], "./scripts/release-archives smoke-packages --dir \"$PWD/dist\" --target \"$TARGET\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
   end
 
   def test_release_builds_archives_from_the_gated_commit_through_the_shared_workflow
@@ -158,7 +182,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("github.event_name == 'push' && needs.docker-release.outputs.signature_verified == 'true'", attest["if"])
     assert_equal({ "contents" => "read", "actions" => "read", "id-token" => "write", "attestations" => "write" }, attest["permissions"])
     assert_includes(release_workflow, "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2")
-    assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp-*-sha256sums.txt")
+    assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp_*.deb\n            dist/runewarp-*.rpm\n            dist/runewarp-*-sha256sums.txt")
 
     attesting = release_jobs.select { |_name, job| job.dig("permissions", "attestations") == "write" }.keys
     assert_equal(["archive-attest"], attesting)
@@ -191,7 +215,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -395,6 +419,7 @@ class WorkflowContractTest < Minitest::Test
       test-automation
       validate-release-gates
       validate-release-metadata
+      verify-published-packages
       write-release-summary
     ]
     scripts_dir = File.join(REPO_ROOT, "scripts")

@@ -10,9 +10,9 @@ Runewarp treats a stable release as one sequence:
 2. Merge that PR to `main` and wait for the aggregate `CI` and `Nix` checks (and `Images`) to finish green on the release commit.
 3. Optionally run a **Release rehearsal** through `workflow_dispatch` to prove the candidate release metadata and gates without publishing.
 4. Create and push an SSH-signed `vX.Y.Z` **Release tag** on that green `main` commit.
-5. Let the `Release` workflow build and verify the native release archives and publish crates.io (skipped while [crates.io publishing is paused](#cratesio-publishing-pause)), then promote the verified trusted main-image digest into the stable Docker tags and sign it, then attest the archives and stage them on a draft GitHub Release.
-6. If a trusted existing release tag needs a recovery rerun, rerun the tag run's failed jobs, or use manual **Release publish** through `workflow_dispatch` with the same tag once the tag run has verified archives; already-published surfaces are validated or skipped instead of being mutated, and a missing image signature is repaired.
-7. Leave the draft GitHub Release unpublished until the `.deb` and `.rpm` assets join it; publishing it is the packages gate's step (see [Draft release and publication](#draft-release-and-publication)).
+5. Let the `Release` workflow build, verify and install-test the native release archives and Linux `.deb`/`.rpm` packages and publish crates.io (skipped while [crates.io publishing is paused](#cratesio-publishing-pause)), then promote the verified trusted main-image digest into the stable Docker tags and sign it, then attest all eight assets and stage them on a draft GitHub Release.
+6. If a trusted existing release tag needs a recovery rerun, rerun the tag run's failed jobs, or use manual **Release publish** through `workflow_dispatch` with the same tag once the tag run has verified archives and packages; already-published surfaces are validated or skipped instead of being mutated, and a missing image signature is repaired.
+7. Check all eight draft assets locally with `sha256sum -c` and `gh attestation verify`, publish the draft GitHub Release, and run `./scripts/verify-published-packages --tag vX.Y.Z` to install-test the public `.deb` and `.rpm` packages on both architectures (see [Draft release and publication](#draft-release-and-publication)).
 8. Move `main` forward in a follow-up change to the next minor `-dev` version and reopen `CHANGELOG.md` with `Unreleased`.
 
 Normal release work goes through the release-prep PR. Direct pushes to `main` remain an escape hatch for repository recovery, not a second release path.
@@ -42,7 +42,7 @@ The release-prep PR is where the release candidate becomes reviewable.
 1. Update `Cargo.toml` and `Cargo.lock` to the target stable version.
 2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and a PR reference on each retained bullet.
 3. Review the release-facing docs and examples so they match the release claims.
-4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` digest in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
+4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` digest and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
 5. Merge the PR to `main` only after the aggregate `CI` check is green.
 
 If the repo is already on a stable version because the post-release rollover has not happened yet, do the rollover first and then prepare the next stable release from the resulting `-dev` state.
@@ -56,7 +56,7 @@ Use the `Release` workflow's manual form when you want a non-publishing rehearsa
 3. Set `release_tag` to the stable tag you intend to cut, in `vX.Y.Z` form.
 4. Confirm the workflow summary shows rehearsal mode, the workflow ref, the release source ref, the release commit, the trusted source image lineage, the exact stable Docker tags, and the rendered release notes preview.
 5. Confirm the crates.io existence probe completed as part of the rehearsal run before the dry-run publish step. While crates.io publishing is paused, confirm the dry-run step was skipped and the pause check printed its reason.
-6. Confirm the `Release archives` jobs passed: all three builds and native smoke tests, the clean-distro runs for both Linux architectures, and `Verify release archives`.
+6. Confirm the `Release archives` jobs passed: all three builds and native smoke tests, the clean-distro binary runs for both Linux architectures, `Verify release archives`, and per-architecture package install smoke (`smoke-packages`).
 7. Treat any rehearsal failure as a release-prep problem. Fix the candidate on `main`, let `CI` go green again, and rerun the rehearsal.
 
 Rehearsal validates release metadata and gates, runs `cargo publish --dry-run`, resolves the trusted source image lineage that real publish would promote, and builds and verifies the archives, but it does not push Docker images, publish the crate, promote Docker tags, sign images, attest archives, or create the GitHub Release. A real tag run rebuilds the archives; rehearsal bytes are never released.
@@ -73,9 +73,10 @@ Once the candidate is green, cut the real stable release:
 6. Confirm the public surfaces now agree on the released version:
    - Docker Hub has the released `X.Y.Z`, `X.Y`, `X`, and `latest` tags, and the `Promote Docker Hub release tags` log ends with `done: release signature is verified`.
    - crates.io serves the released `runewarp` version, unless crates.io publishing is paused.
-   - GitHub shows a draft release for `vX.Y.Z` holding the three `runewarp-X.Y.Z-<target>.tar.gz` archives and `runewarp-X.Y.Z-sha256sums.txt`, and the `Stage GitHub release draft` log ends with `done: draft release vX.Y.Z holds every release asset`.
+   - GitHub shows a draft release for `vX.Y.Z` holding all eight assets (the three `runewarp-X.Y.Z-<target>.tar.gz` archives, the four `.deb` and `.rpm` packages, and `runewarp-X.Y.Z-sha256sums.txt`), and the `Stage GitHub release draft` log ends with `done: draft release vX.Y.Z holds every release asset`.
    - The post-tag `Verify Nix tag` jobs passed on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, proving `nix run github:runewarp/runewarp/vX.Y.Z -- --version` prints `runewarp X.Y.Z`.
-   - Spot-check one archive from the draft: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`, `sha256sum -c runewarp-X.Y.Z-sha256sums.txt` in that directory, and `gh attestation verify <archive> --repo runewarp/runewarp`.
+   - Download and verify all eight draft assets locally before publishing: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`, `sha256sum -c runewarp-X.Y.Z-sha256sums.txt` in `/tmp/rw`, and `for f in /tmp/rw/*; do gh attestation verify "$f" --repo runewarp/runewarp; done`.
+   - Publish the draft GitHub Release once all eight assets verify, then run `./scripts/verify-published-packages --tag vX.Y.Z` to download the public `.deb` and `.rpm` files and run install, `--version`, `--help` and uninstall on both `linux/amd64` and `linux/arm64`.
 
 The pushed stable tag remains the primary publish trigger. Manual dispatch also supports a real `publish` mode for rerunning the current release automation against an existing trusted tag.
 
@@ -95,7 +96,13 @@ Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, pr
 
 ## Draft release and publication
 
-GitHub Releases in this repository are immutable: once a release is published, its assets can never change, be added or be removed. The `Release` workflow therefore only stages a draft. Don't publish the draft by hand until every asset for the version is on it; for v0.3.0 that means the `.deb` and `.rpm` packages from the packages gate in [#349](https://github.com/runewarp/runewarp/issues/349), which owns the publication step.
+GitHub Releases in this repository are immutable: once a release is published, its assets can never change, be added or be removed. The `Release` workflow therefore stages a draft holding all eight release assets (three `.tar.gz` archives, four `.deb`/`.rpm` packages, and the SHA-256 manifest). Before publishing the draft:
+
+1. Download all eight draft assets to a clean directory: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`.
+2. Check every asset's digest against the manifest: `(cd /tmp/rw && sha256sum -c runewarp-X.Y.Z-sha256sums.txt)`.
+3. Verify build provenance on every asset: `for f in /tmp/rw/*; do gh attestation verify "$f" --repo runewarp/runewarp; done`.
+4. Publish the draft GitHub Release (`gh release edit vX.Y.Z --draft=false` or in the GitHub UI).
+5. Run `./scripts/verify-published-packages --tag vX.Y.Z` to download the public `.deb` and `.rpm` assets and confirm install, `--version`, `--help` and uninstall on both `linux/amd64` and `linux/arm64`.
 
 If a published release lacks archives, staging fails rather than pretend it can add them. For a release that predates archives, such as `v0.2.0`, refresh only its notes:
 

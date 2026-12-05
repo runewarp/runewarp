@@ -3,13 +3,15 @@
 require "digest"
 require "fileutils"
 require "json"
+require "open3"
 require "stringio"
 require "uri"
+require "yaml"
 require "zlib"
 
 module Runewarp
-  # Native release archives: source checks, deterministic packaging, the SHA-256
-  # manifest, per-target smoke tests, archive-set verification and byte reuse.
+  # Native release archives and Linux packages: source checks, deterministic packaging,
+  # the SHA-256 manifest, per-target smoke tests, set verification and byte reuse.
   module ReleaseArchives
     module_function
 
@@ -19,6 +21,12 @@ module Runewarp
     BINARY_ARTIFACT_PREFIX = "release-binary-"
     GLIBC_FLOOR = "2.31"
     MACOS_MINIMUM = "11.0"
+    NFPM_CONFIG_PATH = "packaging/nfpm.yaml"
+    RPM_RELEASE = "1"
+    PACKAGE_TARGETS = {
+      "x86_64-unknown-linux-gnu" => { deb_arch: "amd64", rpm_arch: "x86_64", nfpm_arch: "amd64", docker_platform: "linux/amd64" },
+      "aarch64-unknown-linux-gnu" => { deb_arch: "arm64", rpm_arch: "aarch64", nfpm_arch: "arm64", docker_platform: "linux/arm64" }
+    }.freeze
     LINUX_ELF = {
       "x86_64-unknown-linux-gnu" => { machine: "Advanced Micro Devices X86-64", interpreter: "/lib64/ld-linux-x86-64.so.2" },
       "aarch64-unknown-linux-gnu" => { machine: "AArch64", interpreter: "/lib/ld-linux-aarch64.so.1" }
@@ -28,11 +36,33 @@ module Runewarp
       ld-linux-x86-64.so.2 ld-linux-aarch64.so.1
     ].freeze
     # Clean runtime images at the glibc floor (Debian 11) and on current distros.
-    SMOKE_IMAGES = %w[debian:11 debian:13 ubuntu:26.04 rockylinux/rockylinux:9 fedora:latest].freeze
+    DEB_SMOKE_IMAGES = %w[debian:11 debian:13 ubuntu:26.04].freeze
+    RPM_SMOKE_IMAGES = %w[rockylinux/rockylinux:9 fedora:latest].freeze
+    SMOKE_IMAGES = (DEB_SMOKE_IMAGES + RPM_SMOKE_IMAGES).freeze
     RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
 
     def archive_name(version, target)
       "runewarp-#{version}-#{target}.tar.gz"
+    end
+
+    def package_version(version)
+      version.sub(/-dev\z/, "~dev")
+    end
+
+    def deb_name(version, target)
+      "runewarp_#{package_version(version)}_#{PACKAGE_TARGETS.fetch(target).fetch(:deb_arch)}.deb"
+    end
+
+    def rpm_name(version, target, rpm_release: RPM_RELEASE)
+      "runewarp-#{package_version(version)}-#{rpm_release}.#{PACKAGE_TARGETS.fetch(target).fetch(:rpm_arch)}.rpm"
+    end
+
+    def package_names(version)
+      PACKAGE_TARGETS.keys.flat_map { |target| [deb_name(version, target), rpm_name(version, target)] }.sort
+    end
+
+    def asset_names(version)
+      (TARGETS.map { |target| archive_name(version, target) } + package_names(version)).sort
     end
 
     def manifest_name(version)
@@ -40,7 +70,7 @@ module Runewarp
     end
 
     def release_file_names(version)
-      (TARGETS.map { |target| archive_name(version, target) } + [manifest_name(version)]).sort
+      (asset_names(version) + [manifest_name(version)]).sort
     end
 
     def bundle_name(workflow_mode, tag)
@@ -89,12 +119,54 @@ module Runewarp
       Integer(Shell.capture!("git", "-C", repo_root, "log", "-1", "--format=%ct", "HEAD").strip)
     end
 
+    def cargo_description(repo_root)
+      cargo_toml = File.read(File.join(repo_root, "Cargo.toml"), encoding: "utf-8")
+      match = cargo_toml.match(/^\s*description\s*=\s*"([^"]+)"/)
+      description = match&.captures&.first
+      Core.die("failed to read description from #{File.join(repo_root, 'Cargo.toml')}") if description.nil? || description.empty?
+
+      description
+    end
+
+    def load_nfpm_base(repo_root)
+      path = File.join(repo_root, NFPM_CONFIG_PATH)
+      Core.die("packaging config is required at #{path}") unless File.file?(path)
+
+      config = YAML.safe_load(File.read(path, encoding: "utf-8"))
+      Core.die("packaging config #{path} must be a YAML mapping") unless config.is_a?(Hash)
+      %w[name platform section priority maintainer homepage license rpm_release].each do |key|
+        Core.die("packaging config #{path} is missing #{key}") if config[key].to_s.empty?
+      end
+      rpm = config["rpm"]
+      Core.die("packaging config #{path} is missing rpm.packager or rpm.buildhost") unless rpm.is_a?(Hash) && !rpm["packager"].to_s.empty? && !rpm["buildhost"].to_s.empty?
+
+      config
+    end
+
+    def package_depends(format, needed)
+      Core.die("Linux binary does not declare libc.so.6 in DT_NEEDED") unless needed.include?("libc.so.6")
+
+      case format
+      when :deb
+        deps = ["libc6 (>= #{GLIBC_FLOOR})"]
+        deps << "libgcc-s1" if needed.include?("libgcc_s.so.1")
+        deps
+      when :rpm
+        deps = ["glibc >= #{GLIBC_FLOOR}"]
+        deps << "libgcc" if needed.include?("libgcc_s.so.1")
+        deps
+      else
+        Core.die("unknown package format #{format}")
+      end
+    end
+
     # Packaging
 
-    # Packages each built binary with the release docs, twice, and fails unless both
-    # packagings match byte for byte; then writes the manifest.
+    # Packages each built binary into archives and Linux .deb/.rpm packages, twice
+    # from independently staged inputs, and fails unless both builds match byte for
+    # byte; then writes the manifest covering all seven assets.
     def package!(repo_root:, binaries_dir:, version:, out_dir:)
-      Core.section("Packaging release archives")
+      Core.section("Packaging release archives and Linux packages")
       binaries = binary_paths(binaries_dir)
       mtime = commit_time(repo_root)
       docs = DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }
@@ -109,8 +181,127 @@ module Runewarp
         Core.note("#{archive_name(version, target)}: sha256 #{Digest::SHA256.hexdigest(archive)}")
       end
 
+      package_linux_packages!(repo_root: repo_root, binaries: binaries, version: version, out_dir: out_dir, docs: docs, mtime: mtime)
+
       File.write(File.join(out_dir, manifest_name(version)), manifest(out_dir, version))
-      Core.success("packaged #{TARGETS.length} deterministic release archives")
+      Core.success("packaged #{TARGETS.length} deterministic release archives and #{package_names(version).length} Linux packages")
+    end
+
+    def package_linux_packages!(repo_root:, binaries:, version:, out_dir:, docs:, mtime:)
+      nfpm_base = load_nfpm_base(repo_root)
+      description = cargo_description(repo_root)
+      rpm_release = nfpm_base.fetch("rpm_release").to_s
+
+      Core.with_temp_dir("release-packages-build") do |scratch|
+        PACKAGE_TARGETS.keys.sort.each do |target|
+          binary_path = binaries.fetch(target)
+          binary = File.binread(binary_path)
+          elf = verify_elf!(target, binary_path)
+
+          [:deb, :rpm].each do |format|
+            name = format == :deb ? deb_name(version, target) : rpm_name(version, target, rpm_release: rpm_release)
+            depends = package_depends(format, elf.fetch(:needed))
+            first = build_package_once(
+              format: format, target: target, version: version, mtime: mtime,
+              description: description, nfpm_base: nfpm_base, depends: depends,
+              binary: binary, docs: docs, scratch: scratch, label: "#{target}-#{format}-a",
+              stage_mtime: mtime - 600, stage_binary_mode: 0o644
+            )
+            second = build_package_once(
+              format: format, target: target, version: version, mtime: mtime,
+              description: description, nfpm_base: nfpm_base, depends: depends,
+              binary: binary, docs: docs, scratch: scratch, label: "#{target}-#{format}-b",
+              stage_mtime: mtime + 600, stage_binary_mode: 0o700
+            )
+            Core.die("packaging #{name} twice gave different bytes") unless first == second
+
+            File.binwrite(File.join(out_dir, name), first)
+            Core.note("#{name}: sha256 #{Digest::SHA256.hexdigest(first)}")
+          end
+        end
+      end
+    end
+
+    def build_package_once(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, binary:, docs:, scratch:, label:, stage_mtime:, stage_binary_mode:)
+      stage_dir = File.join(scratch, label)
+      FileUtils.mkdir_p(stage_dir)
+
+      staged_binary = File.join(stage_dir, BINARY_NAME)
+      File.binwrite(staged_binary, binary)
+      File.chmod(stage_binary_mode, staged_binary)
+      File.utime(stage_mtime, stage_mtime, staged_binary)
+
+      docs.each do |doc_name, bytes|
+        doc_path = File.join(stage_dir, doc_name)
+        File.binwrite(doc_path, bytes)
+        File.chmod(0o644, doc_path)
+        File.utime(stage_mtime, stage_mtime, doc_path)
+      end
+
+      config = nfpm_config_for(
+        format: format, target: target, version: version, mtime: mtime,
+        description: description, nfpm_base: nfpm_base, depends: depends, stage_dir: stage_dir
+      )
+      config_path = File.join(stage_dir, "nfpm.yaml")
+      File.write(config_path, YAML.dump(config))
+
+      out_path = File.join(stage_dir, "out.#{format}")
+      Shell.capture!("nfpm", "package", "--config", config_path, "--packager", format.to_s, "--target", out_path)
+      File.binread(out_path)
+    end
+
+    def nfpm_config_for(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, stage_dir:)
+      config = {
+        "name" => nfpm_base.fetch("name"),
+        "arch" => PACKAGE_TARGETS.fetch(target).fetch(:nfpm_arch),
+        "platform" => nfpm_base.fetch("platform"),
+        "version" => package_version(version),
+        "section" => nfpm_base.fetch("section"),
+        "priority" => nfpm_base.fetch("priority"),
+        "maintainer" => nfpm_base.fetch("maintainer"),
+        "description" => description,
+        "homepage" => nfpm_base.fetch("homepage"),
+        "license" => nfpm_base.fetch("license"),
+        "mtime" => Time.at(mtime).utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "depends" => depends,
+        "contents" => package_contents(format, stage_dir)
+      }
+      if format == :rpm
+        config["release"] = nfpm_base.fetch("rpm_release").to_s
+        config["rpm"] = {
+          "packager" => nfpm_base.fetch("rpm").fetch("packager"),
+          "buildhost" => nfpm_base.fetch("rpm").fetch("buildhost"),
+          "summary" => description
+        }
+      end
+      config
+    end
+
+    def package_contents(format, stage_dir)
+      file_info = ->(mode) { { "mode" => mode, "owner" => "root", "group" => "root" } }
+      binary_entry = {
+        "src" => File.join(stage_dir, BINARY_NAME),
+        "dst" => "/usr/bin/#{BINARY_NAME}",
+        "file_info" => file_info.(0o755)
+      }
+      case format
+      when :deb
+        [
+          binary_entry,
+          { "src" => File.join(stage_dir, "CHANGELOG.md"), "dst" => "/usr/share/doc/runewarp/CHANGELOG.md", "file_info" => file_info.(0o644) },
+          { "src" => File.join(stage_dir, "README.md"), "dst" => "/usr/share/doc/runewarp/README.md", "file_info" => file_info.(0o644) },
+          { "src" => File.join(stage_dir, "LICENSE"), "dst" => "/usr/share/doc/runewarp/copyright", "file_info" => file_info.(0o644) }
+        ]
+      when :rpm
+        [
+          binary_entry,
+          { "src" => File.join(stage_dir, "CHANGELOG.md"), "dst" => "/usr/share/doc/runewarp/CHANGELOG.md", "type" => "doc", "file_info" => file_info.(0o644) },
+          { "src" => File.join(stage_dir, "README.md"), "dst" => "/usr/share/doc/runewarp/README.md", "type" => "doc", "file_info" => file_info.(0o644) },
+          { "src" => File.join(stage_dir, "LICENSE"), "dst" => "/usr/share/licenses/runewarp/LICENSE", "type" => "license", "file_info" => file_info.(0o644) }
+        ]
+      else
+        Core.die("unknown package format #{format}")
+      end
     end
 
     def binary_paths(binaries_dir)
@@ -190,7 +381,7 @@ module Runewarp
     end
 
     def manifest(dir, version)
-      TARGETS.map { |target| archive_name(version, target) }.sort.map do |name|
+      asset_names(version).map do |name|
         "#{Digest::SHA256.file(File.join(dir, name)).hexdigest}  #{name}\n"
       end.join
     end
@@ -213,21 +404,196 @@ module Runewarp
 
       mtime = commit_time(repo_root)
       docs = DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }
+      nfpm_base = load_nfpm_base(repo_root)
+      description = cargo_description(repo_root)
+      linux_binaries = {}
+      linux_elfs = {}
+
       Core.with_temp_dir("release-archives-verify") do |scratch|
         TARGETS.each do |target|
           archive = File.join(dir, archive_name(version, target))
           binary = verify_archive_layout!(archive, version, target, docs, mtime)
           binary_path = verify_extracted_binary!(archive, version, target, scratch)
           Core.die("#{archive_name(version, target)} extracted a different binary") unless File.binread(binary_path) == binary
-          verify_elf!(target, binary_path) if LINUX_ELF.key?(target)
+          if LINUX_ELF.key?(target)
+            linux_binaries[target] = binary
+            linux_elfs[target] = verify_elf!(target, binary_path)
+          end
           if target == run_target
             line = check_version_output!(target, [binary_path, "--version"], version, commit)
             Core.note("#{target} --version: #{line}")
           end
         end
+
+        PACKAGE_TARGETS.keys.sort.each do |target|
+          expected_binary = linux_binaries.fetch(target)
+          needed = linux_elfs.fetch(target).fetch(:needed)
+          verify_deb!(
+            path: File.join(dir, deb_name(version, target)),
+            target: target, version: version, nfpm_base: nfpm_base,
+            description: description, needed: needed,
+            expected_binary: expected_binary, docs: docs, scratch: scratch
+          )
+          verify_rpm!(
+            path: File.join(dir, rpm_name(version, target, rpm_release: nfpm_base.fetch("rpm_release").to_s)),
+            target: target, version: version, nfpm_base: nfpm_base,
+            description: description, needed: needed,
+            expected_binary: expected_binary, docs: docs, scratch: scratch
+          )
+        end
       end
 
       Core.success("release archives are verified")
+    end
+
+    def verify_deb!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, scratch:)
+      name = File.basename(path)
+      expected_arch = PACKAGE_TARGETS.fetch(target).fetch(:deb_arch)
+      expected_deps = package_depends(:deb, needed).join(", ")
+      expected_headers = {
+        "Package" => nfpm_base.fetch("name"),
+        "Version" => package_version(version),
+        "Architecture" => expected_arch,
+        "Maintainer" => nfpm_base.fetch("maintainer"),
+        "Homepage" => nfpm_base.fetch("homepage"),
+        "Section" => nfpm_base.fetch("section"),
+        "Depends" => expected_deps,
+        "Description" => description
+      }
+
+      raw_fields = Shell.capture!("dpkg-deb", "-f", path, *expected_headers.keys)
+      actual_headers = {}
+      raw_fields.each_line do |line|
+        key, value = line.chomp.split(/:\s*/, 2)
+        actual_headers[key] = value if key && !value.nil?
+      end
+      expected_headers.each do |key, expected_value|
+        actual = actual_headers[key]
+        Core.die("#{name}: header #{key} is #{actual.inspect}, expected #{expected_value.inspect}") unless actual == expected_value
+      end
+
+      ctrl_dir = File.join(scratch, "deb-ctrl-#{expected_arch}")
+      Shell.capture!("dpkg-deb", "-e", path, ctrl_dir)
+      ctrl_files = Dir.children(ctrl_dir).sort
+      Core.die("#{name}: control archive contains #{ctrl_files.join(', ')}, expected only control, md5sums") unless ctrl_files == %w[control md5sums]
+
+      expected_files = {
+        "./usr/bin/#{BINARY_NAME}" => "-rwxr-xr-x",
+        "./usr/share/doc/runewarp/CHANGELOG.md" => "-rw-r--r--",
+        "./usr/share/doc/runewarp/README.md" => "-rw-r--r--",
+        "./usr/share/doc/runewarp/copyright" => "-rw-r--r--"
+      }
+      allowed_dirs = %w[./ ./usr/ ./usr/bin/ ./usr/share/ ./usr/share/doc/ ./usr/share/doc/runewarp/]
+      seen_files = {}
+      Shell.capture!("dpkg-deb", "-c", path).each_line do |line|
+        next if line.strip.empty?
+
+        perms, owner_group, _size, _date, _time, entry_path = line.strip.split(/\s+/, 6)
+        Core.die("#{name}: #{entry_path} is owned by #{owner_group}, expected root/root") unless owner_group == "root/root"
+        if perms.start_with?("d")
+          Core.die("#{name}: unexpected directory #{entry_path}") unless allowed_dirs.include?(entry_path)
+          Core.die("#{name}: directory #{entry_path} has mode #{perms}, expected drwxr-xr-x") unless perms == "drwxr-xr-x"
+        elsif perms.start_with?("-")
+          seen_files[entry_path] = perms
+        else
+          Core.die("#{name}: unexpected non-regular entry #{entry_path} (#{perms})")
+        end
+      end
+      Core.die("#{name}: file list #{seen_files.keys.sort.join(', ')} differs from expected #{expected_files.keys.sort.join(', ')}") unless seen_files.keys.sort == expected_files.keys.sort
+      expected_files.each do |entry_path, expected_perms|
+        Core.die("#{name}: #{entry_path} has mode #{seen_files[entry_path]}, expected #{expected_perms}") unless seen_files[entry_path] == expected_perms
+      end
+
+      extract_dir = File.join(scratch, "deb-extract-#{expected_arch}")
+      FileUtils.mkdir_p(extract_dir)
+      Shell.capture!("dpkg-deb", "-x", path, extract_dir)
+      verify_extracted_package_bytes!(
+        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs,
+        license_rel: "usr/share/doc/runewarp/copyright"
+      )
+      Core.note("#{name}: headers, layout, absence of scripts and payload match")
+    end
+
+    def verify_rpm!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, scratch:)
+      name = File.basename(path)
+      expected_arch = PACKAGE_TARGETS.fetch(target).fetch(:rpm_arch)
+      rpm_meta = nfpm_base.fetch("rpm")
+      qf = "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n%{PACKAGER}\n%{URL}\n%{LICENSE}\n%{SUMMARY}\n%{BUILDHOST}\n%{DESCRIPTION}"
+      values = Shell.capture!("rpm", "-qp", "--qf", qf, path).split("\n", 10)
+      expected_fields = {
+        "NAME" => nfpm_base.fetch("name"),
+        "VERSION" => package_version(version),
+        "RELEASE" => nfpm_base.fetch("rpm_release").to_s,
+        "ARCH" => expected_arch,
+        "PACKAGER" => rpm_meta.fetch("packager"),
+        "URL" => nfpm_base.fetch("homepage"),
+        "LICENSE" => nfpm_base.fetch("license"),
+        "SUMMARY" => description,
+        "BUILDHOST" => rpm_meta.fetch("buildhost"),
+        "DESCRIPTION" => description
+      }
+      expected_fields.each_with_index do |(field, expected_value), index|
+        actual = values[index].to_s.strip
+        Core.die("#{name}: header #{field} is #{actual.inspect}, expected #{expected_value.inspect}") unless actual == expected_value
+      end
+
+      actual_requires = Shell.capture!("rpm", "-qp", "--requires", path).lines.map(&:strip).reject { |line| line.empty? || line.start_with?("rpmlib(") }.sort
+      expected_requires = package_depends(:rpm, needed).sort
+      Core.die("#{name}: Requires are #{actual_requires.join(', ')}, expected #{expected_requires.join(', ')}") unless actual_requires == expected_requires
+
+      scripts = Shell.capture!("rpm", "-qp", "--scripts", path).strip
+      Core.die("#{name}: unexpected RPM scripts present") unless scripts.empty?
+      triggers = Shell.capture!("rpm", "-qp", "--triggers", path).strip
+      Core.die("#{name}: unexpected RPM triggers present") unless triggers.empty?
+
+      expected_files = {
+        "/usr/bin/#{BINARY_NAME}" => "100755",
+        "/usr/share/doc/runewarp/CHANGELOG.md" => "100644",
+        "/usr/share/doc/runewarp/README.md" => "100644",
+        "/usr/share/licenses/runewarp/LICENSE" => "100644"
+      }
+      file_lines = Shell.capture!("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES:octal}\n]", path)
+      seen_files = {}
+      file_lines.each_line do |line|
+        next if line.strip.empty?
+
+        entry_path, owner, group, mode = line.chomp.split("\t", 4)
+        Core.die("#{name}: #{entry_path} is owned by #{owner}/#{group}, expected root/root") unless owner == "root" && group == "root"
+        seen_files[entry_path] = mode
+      end
+      Core.die("#{name}: file list #{seen_files.keys.sort.join(', ')} differs from expected #{expected_files.keys.sort.join(', ')}") unless seen_files.keys.sort == expected_files.keys.sort
+      expected_files.each do |entry_path, expected_mode|
+        Core.die("#{name}: #{entry_path} has mode #{seen_files[entry_path]}, expected #{expected_mode}") unless seen_files[entry_path] == expected_mode
+      end
+
+      extract_dir = File.join(scratch, "rpm-extract-#{expected_arch}")
+      FileUtils.mkdir_p(extract_dir)
+      cpio_bytes, rpm2cpio_err, rpm2cpio_status = Open3.capture3("rpm2cpio", path, binmode: true)
+      Core.die("#{name}: rpm2cpio failed: #{rpm2cpio_err.strip}") unless rpm2cpio_status.success?
+      _cpio_out, cpio_err, cpio_status = Open3.capture3("cpio", "-idmu", chdir: extract_dir, stdin_data: cpio_bytes, binmode: true)
+      Core.die("#{name}: cpio extraction failed: #{cpio_err.strip}") unless cpio_status.success?
+
+      verify_extracted_package_bytes!(
+        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs,
+        license_rel: "usr/share/licenses/runewarp/LICENSE"
+      )
+      Core.note("#{name}: headers, layout, absence of scripts and payload match")
+    end
+
+    def verify_extracted_package_bytes!(name:, extract_dir:, expected_binary:, docs:, license_rel:)
+      bin_path = File.join(extract_dir, "usr", "bin", BINARY_NAME)
+      Core.die("#{name}: extracted binary is missing") unless File.file?(bin_path)
+      Core.die("#{name}: binary differs from the archive binary") unless File.binread(bin_path) == expected_binary
+
+      {
+        "usr/share/doc/runewarp/README.md" => docs.fetch("README.md"),
+        "usr/share/doc/runewarp/CHANGELOG.md" => docs.fetch("CHANGELOG.md"),
+        license_rel => docs.fetch("LICENSE")
+      }.each do |rel, expected_bytes|
+        path = File.join(extract_dir, rel)
+        Core.die("#{name}: #{rel} is missing") unless File.file?(path)
+        Core.die("#{name}: #{rel} differs from the release source") unless File.binread(path) == expected_bytes
+      end
     end
 
     def verify_archive_layout!(archive, version, target, docs, mtime)
@@ -308,6 +674,7 @@ module Runewarp
 
       Core.note("#{target}: #{machine}, #{interpreter}, needs #{needed.join(' ')}")
       Core.note("#{target}: highest GLIBC symbol #{highest}")
+      { machine: machine, interpreter: interpreter, needed: needed, highest_glibc: highest }
     end
 
     # Smoke tests
@@ -346,6 +713,103 @@ module Runewarp
         Core.note("#{image}: --version and --help pass")
       end
       Core.success("binary runs in #{images.length} clean distro images")
+    end
+
+    def smoke_packages!(dir:, target:, version:, commit:, platform: nil, deb_images: DEB_SMOKE_IMAGES, rpm_images: RPM_SMOKE_IMAGES)
+      Core.section("Install-testing #{target} packages in clean distro images")
+      Core.die("unknown Linux package target #{target}") unless PACKAGE_TARGETS.key?(target)
+
+      deb_file = deb_name(version, target)
+      rpm_file = rpm_name(version, target)
+      [deb_file, rpm_file].each do |file|
+        path = File.join(dir, file)
+        Core.die("package #{path} is missing") unless File.file?(path)
+      end
+
+      expected = ImageLineage.expected_version_output(version, commit)
+      mount = "#{File.expand_path(dir)}:/opt/runewarp:ro"
+      docker_base = ["docker", "run", "--rm"]
+      docker_base += ["--platform", platform] if platform && !platform.empty?
+      docker_base += ["-v", mount]
+
+      deb_script = package_smoke_shell_script(
+        install: "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /opt/runewarp/#{deb_file}",
+        remove: "DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq #{BINARY_NAME}",
+        expected_version: expected
+      )
+      deb_images.each do |image|
+        run_probe(image, [*docker_base, image, "sh", "-eu", "-c", deb_script])
+        Core.note("#{image}: #{deb_file} install, --version, --help and uninstall pass")
+      end
+
+      rpm_script = package_smoke_shell_script(
+        install: "dnf install -y --disablerepo='*' /opt/runewarp/#{rpm_file}",
+        remove: "dnf remove -y #{BINARY_NAME}",
+        expected_version: expected
+      )
+      rpm_images.each do |image|
+        run_probe(image, [*docker_base, image, "sh", "-eu", "-c", rpm_script])
+        Core.note("#{image}: #{rpm_file} install, --version, --help and uninstall pass")
+      end
+
+      Core.success("#{target} packages pass install smoke in #{deb_images.length + rpm_images.length} clean distro images")
+    end
+
+    def package_smoke_shell_script(install:, remove:, expected_version:)
+      escaped = expected_version.gsub("'", "'\\\\''")
+      [
+        install,
+        "actual=\"$(#{BINARY_NAME} --version)\"",
+        "test \"$actual\" = '#{escaped}'",
+        "#{BINARY_NAME} --help | grep -q 'Usage: #{BINARY_NAME}'",
+        remove,
+        "test ! -e /usr/bin/#{BINARY_NAME}",
+        "! command -v #{BINARY_NAME} >/dev/null 2>&1"
+      ].join(" && ")
+    end
+
+    def verify_published_packages!(tag:, repository: "runewarp/runewarp")
+      version = ReleaseMetadata.version_from_tag(tag)
+      Core.section("Downloading published packages for #{tag} from #{repository}")
+      Core.with_temp_dir("verify-published-packages") do |dir|
+        Shell.run!(
+          "gh", "release", "download", tag,
+          "--repo", repository,
+          "--pattern", "*.deb",
+          "--pattern", "*.rpm",
+          "--pattern", manifest_name(version),
+          "--dir", dir,
+          out: $stderr
+        )
+
+        manifest_path = File.join(dir, manifest_name(version))
+        Core.die("manifest #{manifest_name(version)} was not downloaded") unless File.file?(manifest_path)
+        manifest_digests = File.readlines(manifest_path, chomp: true).each_with_object({}) do |line, hash|
+          digest, name = line.split(/\s+/, 2)
+          hash[name] = digest if digest && name
+        end
+
+        package_names(version).each do |name|
+          path = File.join(dir, name)
+          Core.die("published package #{name} was not downloaded") unless File.file?(path)
+          expected_digest = manifest_digests[name]
+          Core.die("#{name} is missing from #{manifest_name(version)}") if expected_digest.nil?
+          actual_digest = Digest::SHA256.file(path).hexdigest
+          Core.die("#{name} SHA-256 #{actual_digest} does not match manifest #{expected_digest}") unless actual_digest == expected_digest
+          Core.note("#{name}: matches #{manifest_name(version)}")
+        end
+
+        PACKAGE_TARGETS.keys.sort.each do |target|
+          smoke_packages!(
+            dir: dir,
+            target: target,
+            version: version,
+            commit: nil,
+            platform: PACKAGE_TARGETS.fetch(target).fetch(:docker_platform)
+          )
+        end
+      end
+      Core.success("published packages for #{tag} verified on both architectures")
     end
 
     def check_version_output!(label, command, version, commit)

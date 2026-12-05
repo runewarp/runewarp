@@ -1,0 +1,24 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "lib/runewarp"
+
+USAGE = "verify-published-packages --tag vX.Y.Z [--repository OWNER/REPO]"
+options = { repository: "runewarp/runewarp" }
+
+Runewarp::Core.run_cli do
+  OptionParser.new do |parser|
+    parser.banner = "usage: #{USAGE}"
+    parser.on("--tag TAG") { |value| options[:tag] = value }
+    parser.on("--repository REPO") { |value| options[:repository] = value }
+  end.parse!
+
+  tag = options[:tag]
+  Runewarp::Core.usage_error(USAGE) if tag.nil? || tag.empty?
+
+  Runewarp::ReleaseArchives.verify_published_packages!(
+    tag: tag,
+    repository: options[:repository]
+  )
+end

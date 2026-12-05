@@ -1,12 +1,16 @@
 # Runewarp Endpoint (Managed mode)
-# Copy to ~/.config/runewarp/config.toml or pass with: runewarp serve -c managed-endpoint.toml
-# Provision the Endpoint identity key registered with Control at ~/.local/share/runewarp/identity.key
-# (or set `identity-key`).
+# 1. Before copying this file, create the Endpoint identity and send the printed rwid_ fingerprint
+#    to your Control operator:  runewarp identity init
+#    (Once a config sets `control`, identity init and rotate need --key <path>.)
+# 2. Copy to ~/.config/runewarp/config.toml, or pass with: runewarp serve -c managed-endpoint.toml
+# 3. Start with: runewarp serve (or runewarp serve -c managed-endpoint.toml if you did not copy it)
+# Guide: docs/usage.md#managed-mode-connect-to-a-control
 
 control = "control.example.com"
 
 # Optional settings:
-# ca-file = "/etc/runewarp/control-ca.crt"
+# Exclusive trust for Control and every assigned Relay; include public roots if Relays use them.
+# ca-file = "control-ca.crt"
 # identity-key = "/etc/runewarp/endpoint-identity.key"
 # log-level = "info"
 # log-format = "text"

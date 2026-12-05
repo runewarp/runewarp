@@ -32,7 +32,7 @@ Set root `cert-file` and `key-file` in `relay.toml`. At startup the Relay checks
 
 The Endpoint's root `ca-file` (or `--ca-file`) selects **Exclusive CA trust** for every Relay and for Control. Every certificate in that bundle becomes a trust anchor, so a self-signed `relay.crt` works directly. A certificate with CA `basicConstraints` presented as the Relay's end-entity certificate fails with `CaUsedAsEndEntity`, and a hostname outside its SANs fails too. `tests/self_signed_relay_trust.rs` pins this behavior. Omit `ca-file` to use system roots, which is what Relay ACME needs. See [Trust (`ca-file`)](configuration.md#trust-ca-file).
 
-The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints check the certificate; Control checks the identity key (`identity-key`). Neither is derived from the other. There is no `relay identity` command; create the Relay identity key with `runewarp identity init --key ~/.local/share/runewarp/relay-identity.key`, as shown in [Managed Relay setup](usage.md#managed-relay-setup).
+The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints check the certificate; Control checks the identity key (`identity-key`). Neither is derived from the other. There is no `relay identity` command; create the Relay identity key with `runewarp identity init --key ~/.local/share/runewarp/relay-identity.key`, as shown in [Run a Managed Relay](usage.md#run-a-managed-relay).
 
 ## Service certificates
 
@@ -47,7 +47,7 @@ Core issues no Service certificates. For private ones, use a local CA tool such 
 
 Relay ACME separates ordinary certificate serving from ACME driving. A replacement Relay instance can serve an immutable, validated **Relay certificate snapshot** (certificate and key only) while the previous process retains exclusive renewal ownership. Neither the snapshot nor the certificate controller carries Public hostname authorization, Endpoint identities or ACME account material. Manual Relay certificates, Endpoint ACME and customer TLS passthrough retain their own paths.
 
-By default the Relay and the Endpoint share `$XDG_STATE_HOME/runewarp/acme/`. The Relay keeps its state in `owner.lock` and `committed/`, and the Endpoint keeps rustls-acme `cached_account_*` and `cached_cert_*` files beside them. Neither role reads the other's certificate, because certificates are keyed by hostname and the Relay hostname is never a Public hostname. Each role keeps its own Let's Encrypt account, even with the same `acme.email`. Both roles create a defaulted directory with mode `0700`; if you create a shared `state-dir` by hand, make it `0700` too, or both roles log a warning.
+By default the Relay and the Endpoint share `$XDG_STATE_HOME/runewarp/acme/`. The Relay keeps its state in `owner.lock` and `committed/` (holding the `current.json` manifest, a transient `candidate.json`, and `generations/`), and the Endpoint keeps rustls-acme `cached_account_*` and `cached_cert_*` files beside them. Neither role reads the other's certificate, because certificates are keyed by hostname and the Relay hostname is never a Public hostname. Each role keeps its own Let's Encrypt account, even with the same `acme.email`. Both roles create a defaulted directory with mode `0700`; if you create a shared `state-dir` by hand, make it `0700` too, or both roles log a warning.
 
 ### Ownership and persistence
 

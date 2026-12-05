@@ -1,6 +1,8 @@
 # Runewarp Endpoint (Static mode)
 # Copy to ~/.config/runewarp/config.toml or pass with: runewarp serve -c static-endpoint.toml
-# Initialize the Endpoint identity key once with: runewarp identity init
+# Create the Endpoint identity once with: runewarp identity init
+# Add the printed rwid_ fingerprint to the Relay's [[tunnel]] authorized-identities.
+# Guide: docs/usage.md#static-mode-run-your-own-relay
 
 relays = ["relay.example.com"]
 # Uses system roots by default, matching the ACME-backed `static-relay.toml` example.

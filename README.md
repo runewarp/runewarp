@@ -16,40 +16,135 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 
 ## Install
 
-CLI from [crates.io](https://crates.io/crates/runewarp):
+Runewarp is one `runewarp` binary for macOS on Apple silicon (`aarch64-apple-darwin`) and Linux on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`). Pick one channel:
+
+| Channel | Command |
+| --- | --- |
+| Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), verify them, unpack, and put `runewarp` on your `PATH` |
+| Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo apt install ./runewarp_0.3.0_amd64.deb` (substituting `arm64` on ARM64) |
+| Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo dnf install ./runewarp-0.3.0-1.x86_64.rpm` (substituting `aarch64` on ARM64) |
+| Nix (macOS Apple silicon, Linux x86-64/ARM64) | `nix run github:runewarp/runewarp/v0.3.0 -- --version` or `nix profile install github:runewarp/runewarp/v0.3.0` |
+| Docker | `docker pull runewarp/runewarp:0.3` (see [Run in Docker](docs/usage.md#run-in-docker)) |
+| From source | `cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked` |
+
+Each `runewarp-0.3.0-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`. Check a downloaded archive or Linux package against the release's SHA-256 manifest and build provenance (substituting the filename you downloaded):
+
 ```bash
-cargo install runewarp
+sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt
+gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp
+```
+
+Check the install:
+
+```bash
+runewarp --version
 ```
 
 > [!NOTE]
-> crates.io releases are temporarily paused and may lag behind the latest release while Runewarp depends on the git-pinned [`runewarp/h3` fork](https://github.com/runewarp/h3), following [#253](https://github.com/runewarp/runewarp/issues/253). Meanwhile, use the Docker image or install from Git with `cargo install --git https://github.com/runewarp/runewarp`.
-
-Container image from [Docker Hub](https://hub.docker.com/r/runewarp/runewarp):
-```bash
-docker pull runewarp/runewarp
-```
-
-Prebuilt archives from [GitHub Releases](https://github.com/runewarp/runewarp/releases), starting with v0.3.0, for macOS on Apple silicon (`aarch64-apple-darwin`) and Linux on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`). Each `runewarp-<version>-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md` and `CHANGELOG.md`. Check downloads against the release's SHA-256 manifest and build provenance:
-```bash
-sha256sum --ignore-missing -c runewarp-<version>-sha256sums.txt
-gh attestation verify runewarp-<version>-<target>.tar.gz --repo runewarp/runewarp
-```
-
-> [!NOTE]
-> The Linux binaries need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023 and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
+> The Linux binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
 
 > [!NOTE]
 > The macOS binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
 
-## Get started
+crates.io publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 
-Choose the path that matches what you want to do:
+## Quickstart
 
-- **Evaluate locally:** follow the tested [Docker example](examples/docker/README.md)
-- **Operate a self-hosted deployment:** use the [operator guide](docs/usage.md), then the [configuration reference](docs/configuration.md)
-- **Copy a starter config:** pick from [`examples/static-relay.toml`](examples/static-relay.toml), [`examples/static-endpoint.toml`](examples/static-endpoint.toml), [`examples/managed-relay.toml`](examples/managed-relay.toml), or [`examples/managed-endpoint.toml`](examples/managed-endpoint.toml)
-- **Upgrade from v0.2:** follow the [v0.2 to v0.3 upgrade guide](docs/upgrading-v0.2-to-v0.3.md)
-- **Understand the design:** start with [architecture](docs/architecture.md) and [security](docs/security.md)
+Runewarp has two runtime roles:
+
+- an **Endpoint** (`runewarp serve`) runs next to your service and dials out to one or more Relays
+- a **Relay** (`runewarp relay`) runs on a public host, accepts Visitor TLS, and routes each connection by SNI to the right Endpoint
+
+You can run both yourself with config files (**Static mode**), or point your Endpoint at a **Control** server that assigns its Relays (**Managed mode**).
+
+The examples forward to a Local backend at `127.0.0.1:8443` that serves TLS for `app.example.com`. Runewarp passes TLS through untouched by default, so the backend holds the certificate. If your backend speaks plain HTTP, use [Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint) instead.
+
+### Static: run your own Relay
+
+You need a Linux host with a public IP, TCP 443 and UDP 443 open, and DNS records for the Relay (`relay.example.com`, an A record to the host; Endpoints dial Relays over IPv4) and each Public hostname (`app.example.com`, CNAME to `relay.example.com`).
+
+1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`:
+
+   ```bash
+   runewarp identity init
+   ```
+
+2. On the Relay host, write `~/.config/runewarp/relay.toml`, pasting the fingerprint:
+
+   ```toml
+   hostname = "relay.example.com"
+
+   [acme]
+   email = "admin@example.com"
+
+   [[tunnel]]
+   hostnames = ["app.example.com"]
+   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   ```
+
+   Then start it. The Relay gets its certificate from Let's Encrypt on first boot and binds port 443, which needs root or `CAP_NET_BIND_SERVICE` on Linux (see the [operator guide](docs/usage.md#1-prepare-dns-and-the-network)):
+
+   ```bash
+   runewarp relay
+   ```
+
+3. On the Endpoint host, write `~/.config/runewarp/config.toml`:
+
+   ```toml
+   relays = ["relay.example.com"]
+
+   [[service]]
+   backend = "127.0.0.1:8443"
+   ```
+
+   Then start it and wait for `endpoint ready: relay-address=relay.example.com:443`:
+
+   ```bash
+   runewarp serve
+   ```
+
+4. From anywhere, check that your backend answers:
+
+   ```bash
+   curl https://app.example.com/
+   ```
+
+### Managed: connect to a Control
+
+Your Control operator enrolls your Endpoint, assigns it Relays, and points Public hostnames at those Relays. You keep your Services and backends in your own `config.toml`.
+
+1. Create the Endpoint identity before you write a Managed `config.toml`, and send the printed `rwid_` fingerprint to your Control operator. It is a public key fingerprint, so it is safe to share:
+
+   ```bash
+   runewarp identity init
+   ```
+
+2. Ask your Control operator for the Control address (`hostname` or `hostname:port`; HTTPS, 443 by default) and the Public hostnames assigned to you, then write `~/.config/runewarp/config.toml`:
+
+   ```toml
+   control = "control.example.com"
+
+   [[service]]
+   backend = "127.0.0.1:8443"
+   ```
+
+   If Control uses a private CA, add `ca-file = "<path>"` at the top of the file, above `[[service]]`, and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
+
+3. Start the Endpoint and wait for `endpoint assignment convergence: status=converged`:
+
+   ```bash
+   runewarp serve
+   ```
+
+4. Check that your backend answers on an assigned Public hostname:
+
+   ```bash
+   curl https://app.example.com/
+   ```
+
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+
+For multiple Services, Terminate mode, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 
 ## Goals
 
@@ -94,7 +189,7 @@ flowchart TD
     E -->|"select Service and proxy"| B
 ```
 
-Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. An opt-in `http-redirect-listeners` key lets the Relay answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS, without forwarding anything through a Tunnel. Relay listener keys (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`) take an array of 1 to 8 distinct socket addresses sharing the same runtime and admission limits; see the [configuration reference](docs/configuration.md).
+Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
 
 ## Comparison
 
@@ -130,32 +225,33 @@ A simple, open-source client/server tunneling tool whose config model and simple
 
 ## Documentation
 
-### Start here
-
-- [Docker example](examples/docker/README.md): verify the complete topology locally
-- [Operator guide](docs/usage.md): install, configure, start, verify, and troubleshoot
-- [Upgrading from v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md): CLI, flat config, path, and certificate migration steps
-
-### Examples
-
-- [`examples/static-relay.toml`](examples/static-relay.toml): standalone Static Relay config
-- [`examples/static-endpoint.toml`](examples/static-endpoint.toml): standalone Static Endpoint config
-- [`examples/managed-relay.toml`](examples/managed-relay.toml): standalone Managed Relay config
-- [`examples/managed-endpoint.toml`](examples/managed-endpoint.toml): standalone Managed Endpoint config
-
 ### Operators
 
+- [Operator guide](docs/usage.md): install, identity, Static and Managed setup, Docker, logs, and troubleshooting
 - [Configuration reference](docs/configuration.md): config shapes, keys, defaults, and validation
+- [Upgrading from v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md): CLI, flat config, path, certificate, and telemetry migration
+- [Relay certificates](docs/relay-certificates.md): Relay certificate sources, Endpoint trust, Service certificates, and Relay ACME ownership
 - [Metrics](docs/metrics.md): opt-in Prometheus series, labels, and boundaries
 - [Traces](docs/traces.md): opt-in OTLP span export, sampling, and span boundaries
+- [Docker example](examples/docker/README.md): a tested local Relay, Endpoint, and backend
+
+### Example configs
+
+- [`examples/static-endpoint.toml`](examples/static-endpoint.toml): Static Endpoint
+- [`examples/static-relay.toml`](examples/static-relay.toml): Static Relay
+- [`examples/managed-endpoint.toml`](examples/managed-endpoint.toml): Managed Endpoint
+- [`examples/managed-relay.toml`](examples/managed-relay.toml): Managed Relay
+
+### Design
+
 - [Architecture](docs/architecture.md): system structure, data paths, and current limits
 - [Security](docs/security.md): trust boundaries, visibility, certificates, and deployment trade-offs
-- [Relay certificates](docs/relay-certificates.md): Relay certificate sources, Endpoint trust, Service certificates, and Relay ACME ownership
+- [Architecture decision records](docs/adr/): why the design is the way it is
 
 ### Protocol specifications
 
 - [Tunnel protocol](docs/protocol.md): Tunnel wire behavior and runtime invariants
-- [Managed-session protocol](docs/managed.md): normative Control contract and interoperability checklist
+- [Managed-session protocol](docs/managed.md): normative contract for Control implementers
 - [SSE profile](docs/sse.md): event-stream rules shared by the Tunnel and Managed-session links
 
 ### Contributors and maintainers
@@ -163,9 +259,6 @@ A simple, open-source client/server tunneling tool whose config model and simple
 - [Contributing](CONTRIBUTING.md): development checks and documentation expectations
 - [Release guide](docs/release-guide.md): human release and recovery runbook
 - [Release automation](docs/release-automation.md): CI, publication gates, and artifact lineage
-
-### Roadmap
-
 - [Roadmap](docs/roadmap.md): forward-looking themes and live work
 
 ## License

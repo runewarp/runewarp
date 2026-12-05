@@ -94,6 +94,10 @@ class ReleaseArchivesTest < Minitest::Test
       if ARGV.include?("sh") && ARGV.include?("-c")
         image = ARGV[ARGV.index("sh") - 1]
         exit 1 if image == ENV["FAKE_DOCKER_FAIL_IMAGE"]
+        if ENV["FAKE_DOCKER_EXEC_SMOKE_SH"] == "1"
+          script = ARGV[ARGV.index("-c") + 1]
+          exec("sh", "-eu", "-c", script)
+        end
         exit 0
       end
       exit 1 if ARGV[-3] == ENV["FAKE_DOCKER_FAIL_IMAGE"]
@@ -154,10 +158,12 @@ class ReleaseArchivesTest < Minitest::Test
         "description" => config["description"],
         "mtime" => config["mtime"],
         "depends" => Array(config["depends"]),
+        "deb" => config["deb"] || {},
         "rpm" => config["rpm"] || {},
         "control_files" => %w[control md5sums],
         "scripts" => "",
         "triggers" => "",
+        "filetriggers" => "",
         "files" => files
       }
       payload["_nonce"] = config["_nonce"] if config.key?("_nonce")
@@ -175,6 +181,7 @@ class ReleaseArchivesTest < Minitest::Test
       case mode
       when "-f"
         fields = ARGV
+        deb_fields = pkg.dig("deb", "fields") || {}
         values = {
           "Package" => pkg["name"],
           "Version" => pkg["release"] ? "#{pkg['version']}-#{pkg['release']}" : pkg["version"],
@@ -182,6 +189,7 @@ class ReleaseArchivesTest < Minitest::Test
           "Maintainer" => pkg["maintainer"],
           "Homepage" => pkg["homepage"],
           "Section" => pkg["section"],
+          "License" => deb_fields["License"],
           "Depends" => Array(pkg["depends"]).join(", "),
           "Description" => pkg["description"]
         }
@@ -234,11 +242,15 @@ class ReleaseArchivesTest < Minitest::Test
         print pkg["scripts"].to_s
       elsif ARGV.include?("--triggers")
         print pkg["triggers"].to_s
+      elsif ARGV.include?("--filetriggers")
+        print pkg["filetriggers"].to_s
       elsif ARGV.include?("--qf")
         fmt = ARGV[ARGV.index("--qf") + 1]
         if fmt.include?("%{FILENAMES}")
+          flag_map = { "doc" => "d", "license" => "l", "config" => "c", "file" => "" }
           pkg["files"].each do |entry|
-            puts "#{entry['dst']}\t#{entry['owner']}\t#{entry['group']}\t#{format('10%04o', entry['mode'])}"
+            flags = entry["flags"] || flag_map.fetch(entry["type"], "")
+            puts "#{entry['dst']}\t#{entry['owner']}\t#{entry['group']}\t#{format('10%04o', entry['mode'])}\t#{flags}"
           end
         else
           rpm = pkg["rpm"] || {}
@@ -250,6 +262,7 @@ class ReleaseArchivesTest < Minitest::Test
             "PACKAGER" => rpm["packager"] || pkg["maintainer"],
             "URL" => pkg["homepage"],
             "LICENSE" => pkg["license"],
+            "GROUP" => rpm["group"],
             "SUMMARY" => rpm["summary"] || pkg["description"],
             "DESCRIPTION" => pkg["description"],
             "BUILDHOST" => rpm["buildhost"]
@@ -693,6 +706,14 @@ class ReleaseArchivesTest < Minitest::Test
     res_trig = verify(out_trig)
     refute(res_trig.success?)
     assert_includes(res_trig.stderr, "triggers")
+
+    out_ftrig = package!(File.join(@temp_dir, "rpm-filetrigger"))
+    mutate_package(out_ftrig, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["filetriggers"] = "filetriggerin scriptlet\n"
+    end
+    res_ftrig = verify(out_ftrig)
+    refute(res_ftrig.success?)
+    assert_includes(res_ftrig.stderr, "file triggers")
   end
 
   def test_verify_rejects_wrong_package_headers_modes_owners_and_docs
@@ -720,6 +741,18 @@ class ReleaseArchivesTest < Minitest::Test
       data["rpm"]["buildhost"] = "runner-123"
     end
     refute(verify(out_host).success?)
+
+    out_license = package!(File.join(@temp_dir, "bad-deb-license"))
+    mutate_package(out_license, "runewarp_#{VERSION}_amd64.deb") do |data|
+      data["deb"]["fields"].delete("License")
+    end
+    refute(verify(out_license).success?)
+
+    out_config_flag = package!(File.join(@temp_dir, "bad-rpm-config-flag"))
+    mutate_package(out_config_flag, "runewarp-#{VERSION}-1.x86_64.rpm") do |data|
+      data["files"].find { |f| f["dst"] == "/usr/share/doc/runewarp/README.md" }["flags"] = "c"
+    end
+    refute(verify(out_config_flag).success?)
   end
 
   def smoke(target, binary, version: VERSION, env: {})
@@ -826,6 +859,31 @@ class ReleaseArchivesTest < Minitest::Test
 
     refute(result.success?)
     assert_includes(result.stderr, "fedora:latest")
+  end
+
+  def test_smoke_packages_fails_when_help_prints_usage_but_exits_nonzero
+    out = package!(File.join(@temp_dir, "dist"))
+    stub_bin = File.join(@temp_dir, "smoke-stubs")
+    FileUtils.mkdir_p(stub_bin)
+    write_executable(File.join(stub_bin, "apt-get"), "#!/bin/sh\nexit 0\n")
+    write_executable(File.join(stub_bin, "dnf"), "#!/bin/sh\nexit 0\n")
+    write_executable(File.join(stub_bin, "runewarp"), <<~SH)
+      #!/bin/sh
+      case "$1" in
+        --version) echo "runewarp #{VERSION}" ;;
+        --help) echo "Usage: runewarp <COMMAND>"; exit 7 ;;
+      esac
+    SH
+
+    result = release_archives(
+      "smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit,
+      env: {
+        "PATH" => "#{@bin_dir}:#{stub_bin}:#{ENV.fetch('PATH')}",
+        "FAKE_DOCKER_EXEC_SMOKE_SH" => "1"
+      }
+    )
+
+    refute(result.success?, "smoke-packages must fail when --help exits nonzero even if it printed usage")
   end
 
   def test_verify_published_packages_downloads_and_smokes_both_architectures

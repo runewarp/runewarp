@@ -22,7 +22,8 @@ module Runewarp
     GLIBC_FLOOR = "2.31"
     MACOS_MINIMUM = "11.0"
     NFPM_CONFIG_PATH = "packaging/nfpm.yaml"
-    RPM_RELEASE = "1"
+    DEFAULT_NFPM_CONFIG = File.expand_path("../../../#{NFPM_CONFIG_PATH}", __dir__)
+    RPM_RELEASE = YAML.safe_load(File.read(DEFAULT_NFPM_CONFIG, encoding: "utf-8")).fetch("rpm_release").to_s.freeze
     PACKAGE_TARGETS = {
       "x86_64-unknown-linux-gnu" => { deb_arch: "amd64", rpm_arch: "x86_64", nfpm_arch: "amd64", docker_platform: "linux/amd64" },
       "aarch64-unknown-linux-gnu" => { deb_arch: "arm64", rpm_arch: "aarch64", nfpm_arch: "arm64", docker_platform: "linux/arm64" }
@@ -266,11 +267,18 @@ module Runewarp
         "depends" => depends,
         "contents" => package_contents(format, stage_dir)
       }
-      if format == :rpm
+      if format == :deb
+        config["deb"] = {
+          "fields" => {
+            "License" => nfpm_base.fetch("license")
+          }
+        }
+      elsif format == :rpm
         config["release"] = nfpm_base.fetch("rpm_release").to_s
         config["rpm"] = {
           "packager" => nfpm_base.fetch("rpm").fetch("packager"),
           "buildhost" => nfpm_base.fetch("rpm").fetch("buildhost"),
+          "group" => nfpm_base.fetch("section"),
           "summary" => description
         }
       end
@@ -457,6 +465,7 @@ module Runewarp
         "Maintainer" => nfpm_base.fetch("maintainer"),
         "Homepage" => nfpm_base.fetch("homepage"),
         "Section" => nfpm_base.fetch("section"),
+        "License" => nfpm_base.fetch("license"),
         "Depends" => expected_deps,
         "Description" => description
       }
@@ -518,8 +527,8 @@ module Runewarp
       name = File.basename(path)
       expected_arch = PACKAGE_TARGETS.fetch(target).fetch(:rpm_arch)
       rpm_meta = nfpm_base.fetch("rpm")
-      qf = "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n%{PACKAGER}\n%{URL}\n%{LICENSE}\n%{SUMMARY}\n%{BUILDHOST}\n%{DESCRIPTION}"
-      values = Shell.capture!("rpm", "-qp", "--qf", qf, path).split("\n", 10)
+      qf = "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n%{PACKAGER}\n%{URL}\n%{LICENSE}\n%{GROUP}\n%{SUMMARY}\n%{BUILDHOST}\n%{DESCRIPTION}"
+      values = Shell.capture!("rpm", "-qp", "--qf", qf, path).split("\n", 11)
       expected_fields = {
         "NAME" => nfpm_base.fetch("name"),
         "VERSION" => package_version(version),
@@ -528,6 +537,7 @@ module Runewarp
         "PACKAGER" => rpm_meta.fetch("packager"),
         "URL" => nfpm_base.fetch("homepage"),
         "LICENSE" => nfpm_base.fetch("license"),
+        "GROUP" => nfpm_base.fetch("section"),
         "SUMMARY" => description,
         "BUILDHOST" => rpm_meta.fetch("buildhost"),
         "DESCRIPTION" => description
@@ -545,25 +555,29 @@ module Runewarp
       Core.die("#{name}: unexpected RPM scripts present") unless scripts.empty?
       triggers = Shell.capture!("rpm", "-qp", "--triggers", path).strip
       Core.die("#{name}: unexpected RPM triggers present") unless triggers.empty?
+      filetriggers = Shell.capture!("rpm", "-qp", "--filetriggers", path).strip
+      Core.die("#{name}: unexpected RPM file triggers present") unless filetriggers.empty?
 
       expected_files = {
-        "/usr/bin/#{BINARY_NAME}" => "100755",
-        "/usr/share/doc/runewarp/CHANGELOG.md" => "100644",
-        "/usr/share/doc/runewarp/README.md" => "100644",
-        "/usr/share/licenses/runewarp/LICENSE" => "100644"
+        "/usr/bin/#{BINARY_NAME}" => { mode: "100755", flags: "" },
+        "/usr/share/doc/runewarp/CHANGELOG.md" => { mode: "100644", flags: "d" },
+        "/usr/share/doc/runewarp/README.md" => { mode: "100644", flags: "d" },
+        "/usr/share/licenses/runewarp/LICENSE" => { mode: "100644", flags: "l" }
       }
-      file_lines = Shell.capture!("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES:octal}\n]", path)
+      file_lines = Shell.capture!("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES:octal}\t%{FILEFLAGS:fflags}\n]", path)
       seen_files = {}
       file_lines.each_line do |line|
         next if line.strip.empty?
 
-        entry_path, owner, group, mode = line.chomp.split("\t", 4)
+        entry_path, owner, group, mode, flags = line.chomp.split("\t", 5)
         Core.die("#{name}: #{entry_path} is owned by #{owner}/#{group}, expected root/root") unless owner == "root" && group == "root"
-        seen_files[entry_path] = mode
+        seen_files[entry_path] = { mode: mode, flags: flags.to_s }
       end
       Core.die("#{name}: file list #{seen_files.keys.sort.join(', ')} differs from expected #{expected_files.keys.sort.join(', ')}") unless seen_files.keys.sort == expected_files.keys.sort
-      expected_files.each do |entry_path, expected_mode|
-        Core.die("#{name}: #{entry_path} has mode #{seen_files[entry_path]}, expected #{expected_mode}") unless seen_files[entry_path] == expected_mode
+      expected_files.each do |entry_path, expected|
+        actual = seen_files[entry_path]
+        Core.die("#{name}: #{entry_path} has mode #{actual[:mode]}, expected #{expected[:mode]}") unless actual[:mode] == expected[:mode]
+        Core.die("#{name}: #{entry_path} has file flags #{actual[:flags].inspect}, expected #{expected[:flags].inspect}") unless actual[:flags] == expected[:flags]
       end
 
       extract_dir = File.join(scratch, "rpm-extract-#{expected_arch}")
@@ -760,11 +774,13 @@ module Runewarp
       [
         install,
         "actual=\"$(#{BINARY_NAME} --version)\"",
-        "test \"$actual\" = '#{escaped}'",
-        "#{BINARY_NAME} --help | grep -q 'Usage: #{BINARY_NAME}'",
+        "test \"$actual\" = '#{escaped}' || { printf 'expected version %s, got %s\\n' '#{escaped}' \"$actual\" >&2; exit 1; }",
+        "help_out=\"$(#{BINARY_NAME} --help)\"",
+        "printf '%s\\n' \"$help_out\" | grep -q 'Usage: #{BINARY_NAME}' || { printf 'missing Usage line in --help\\n' >&2; exit 1; }",
         remove,
-        "test ! -e /usr/bin/#{BINARY_NAME}",
-        "! command -v #{BINARY_NAME} >/dev/null 2>&1"
+        "hash -r",
+        "test ! -e /usr/bin/#{BINARY_NAME} || { printf '/usr/bin/%s still exists after uninstall\\n' '#{BINARY_NAME}' >&2; exit 1; }",
+        "! command -v #{BINARY_NAME} >/dev/null 2>&1 || { printf '%s still on PATH after uninstall\\n' '#{BINARY_NAME}' >&2; exit 1; }"
       ].join(" && ")
     end
 

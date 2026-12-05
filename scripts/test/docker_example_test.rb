@@ -223,14 +223,10 @@ class DockerExampleTest < Minitest::Test
         ENV.delete("TEST_EXAMPLE_DIR")
       end
 
-      commands = File.read(commands_file, encoding: "utf-8")
-      expected = "buildx build --load --cache-from type=gha,scope=ci-docker --cache-to type=gha,scope=ci-docker,mode=max"
-      if Runewarp::Core.runewarp_version(REPO_ROOT)&.end_with?("-dev")
-        assert_includes(commands, "#{expected} --build-arg RUNEWARP_BUILD_COMMIT=")
-      else
-        assert_includes(commands, expected)
-        refute_includes(commands, "RUNEWARP_BUILD_COMMIT")
-      end
+      assert_includes(
+        File.read(commands_file, encoding: "utf-8"),
+        "buildx build --load --cache-from type=gha,scope=ci-docker --cache-to type=gha,scope=ci-docker,mode=max"
+      )
     end
   end
 

@@ -155,7 +155,7 @@ Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
 - each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
-- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected`; its rejection log names the missing prefix but not the value
+- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected`; its rejection log shows the `rwid_<the same 64 hex characters>` spelling but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel

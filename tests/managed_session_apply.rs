@@ -2923,7 +2923,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
             "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
             "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity uses the removed bare hex form; add the `rwid_` prefix",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity uses the removed bare hex form; write it as `rwid_<the same 64 hex characters>`",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",

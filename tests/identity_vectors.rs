@@ -127,6 +127,30 @@ fn legacy_bare_hex_fails_with_a_hint_showing_the_canonical_spelling() {
 }
 
 #[test]
+fn the_documented_openssl_recipe_prints_no_pin_for_an_unreadable_key() {
+    let directory = tempfile::tempdir().unwrap();
+
+    // The documented script form. A bare pipeline would still print `rwid_` and the digest of
+    // empty input, so the script must stop before it uses the value.
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"set -eo pipefail
+pin=$(openssl pkey -in "$1" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}')
+echo "$pin""#,
+        )
+        .arg("bash")
+        .arg(directory.path().join("missing.key"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .expect("bash and openssl must be installed to check the documented fingerprint recipe");
+
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
+}
+
+#[test]
 fn the_documented_openssl_recipe_produces_the_vector_identity() {
     let vectors = vectors();
     let directory = tempfile::tempdir().unwrap();

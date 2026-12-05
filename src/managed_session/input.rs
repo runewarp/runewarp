@@ -13,10 +13,10 @@ use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
+use crate::identity::IDENTITY_TEXT_PREFIX;
 use crate::tunnel::RelayRuntimeGeneration;
 use crate::{
-    EndpointIdentity, IDENTITY_TEXT_PREFIX, ParseEndpointIdentityError, PublicHostnamePattern,
-    RelayAddress, TunnelId,
+    EndpointIdentity, ParseEndpointIdentityError, PublicHostnamePattern, RelayAddress, TunnelId,
 };
 
 /// Validated Relay role input from a Managed-session snapshot.
@@ -299,7 +299,7 @@ fn parse_relay_tunnel(
             // the fix without spelling out the identity.
             let reason = match error {
                 ParseEndpointIdentityError::LegacyBareHex(_) => format!(
-                    "endpoint identity uses the removed bare hex form; add the `{IDENTITY_TEXT_PREFIX}` prefix"
+                    "endpoint identity uses the removed bare hex form; write it as `{IDENTITY_TEXT_PREFIX}<the same 64 hex characters>`"
                 ),
                 error => error.to_string(),
             };
@@ -759,7 +759,7 @@ mod tests {
         for (identity, reason) in [
             (
                 bare_hex,
-                "endpoint identity uses the removed bare hex form; add the `rwid_` prefix",
+                "endpoint identity uses the removed bare hex form; write it as `rwid_<the same 64 hex characters>`",
             ),
             (
                 &IDENTITY_A.to_ascii_uppercase()[..],

@@ -27,5 +27,5 @@ openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | a
 
 - Any future shared value, especially a secret, needs its own prefix that cannot be mistaken for `rwid_` and that secret scanners can match.
 - Hash agility comes from the prefix. A different digest scheme needs a new prefix and a staged change, because only the digest is pinned and stored, not the public key.
-- A Managed snapshot at the 4,096-identity cap grows by about 20 KB. With every Tunnel ID and revision at 128 four-byte characters, it still fits the 4 MiB snapshot limit.
+- A Managed snapshot at the 4,096-identity cap grows by about 20 KB. With every Tunnel ID and revision at 128 four-byte characters sent as raw UTF-8, it still fits the 4 MiB snapshot limit; `\u` escapes would not.
 - Components that exchange identity text must change together; old and new builds don't interoperate on identity text.

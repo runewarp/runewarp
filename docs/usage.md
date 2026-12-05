@@ -95,6 +95,13 @@ key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
 openssl pkey -in "$key" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
 ```
 
+In a script, capture the value under `set -eo pipefail`. A bare pipeline still prints `rwid_e3b0c442…b855`, the digest of empty input, when OpenSSL can't read the key:
+
+```bash
+set -eo pipefail
+pin=$(openssl pkey -in "$key" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}')
+```
+
 `runewarp identity rotate` replaces the key atomically and prints the new fingerprint. Update `authorized-identities` on the Relay; a running Endpoint picks up the new key on its next reconnect.
 
 ### 4. If needed, choose the Service certificate path for Terminate mode

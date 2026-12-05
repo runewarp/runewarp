@@ -312,6 +312,13 @@ The identity fingerprint (`authorized-identities` entry) is `rwid_` followed by 
 openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
 ```
 
+In a script, capture the value under `set -eo pipefail`. A bare pipeline still prints `rwid_e3b0c442…b855`, the digest of empty input, when OpenSSL can't read the key:
+
+```bash
+set -eo pipefail
+pin=$(openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}')
+```
+
 The whole value must match `rwid_[0-9a-f]{64}`. Runewarp rejects surrounding whitespace, uppercase, separators, truncated values and other prefixes. A bare 64-character hex value, the form before v0.3, fails with a hint showing its `rwid_` spelling: add the prefix; the key and its identity stay the same. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0014](adr/0014-identity-text-form.md).
 
 Runewarp builds a self-signed certificate in memory from the key on each connection attempt. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.

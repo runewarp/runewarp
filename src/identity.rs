@@ -61,7 +61,7 @@ impl fmt::Display for EndpointIdentity {
 impl FromStr for EndpointIdentity {
     type Err = ParseEndpointIdentityError;
 
-    /// Parses only the canonical identity text form. See [`IDENTITY_TEXT_PREFIX`].
+    /// Parses only the canonical identity text form: `rwid_` and 64 lowercase hex characters.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_identity_text(value)
             .map(Self)
@@ -578,7 +578,7 @@ pub(crate) fn spki_fingerprint(subject_public_key_info: &[u8]) -> [u8; 32] {
 /// The prefix tells a public key fingerprint apart from other SHA-256 values, such as artifact
 /// digests or secrets. It names a key; it is not a logical Relay or Endpoint ID and grants no
 /// authorization. Underscore keeps the whole value selectable with one double-click.
-pub const IDENTITY_TEXT_PREFIX: &str = "rwid_";
+pub(crate) const IDENTITY_TEXT_PREFIX: &str = "rwid_";
 
 const FINGERPRINT_HEX_LEN: usize = 64;
 

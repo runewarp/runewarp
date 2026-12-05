@@ -30,7 +30,7 @@ impl fmt::Display for RelayIdentity {
 impl FromStr for RelayIdentity {
     type Err = ParseRelayIdentityError;
 
-    /// Parses only the canonical identity text form. See [`crate::IDENTITY_TEXT_PREFIX`].
+    /// Parses only the canonical identity text form: `rwid_` and 64 lowercase hex characters.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_identity_text(value)
             .map(Self)

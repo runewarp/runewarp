@@ -6,15 +6,17 @@ require_relative "lib/runewarp"
 
 repo_root = File.expand_path("..", __dir__)
 version = nil
+with_archives = false
 
 Runewarp::Core.run_cli do
   OptionParser.new do |parser|
-    parser.banner = "usage: render-release-notes --version X.Y.Z [--repo-root PATH]"
+    parser.banner = "usage: render-release-notes --version X.Y.Z [--repo-root PATH] [--with-archives]"
     parser.on("--repo-root PATH") { |value| repo_root = value }
     parser.on("--version VERSION") { |value| version = value }
+    parser.on("--with-archives") { with_archives = true }
   end.parse!
 
-  Runewarp::Core.usage_error("render-release-notes --version X.Y.Z [--repo-root PATH]") if version.nil? || version.empty?
+  Runewarp::Core.usage_error("render-release-notes --version X.Y.Z [--repo-root PATH] [--with-archives]") if version.nil? || version.empty?
 
-  puts(Runewarp::ReleaseDocs.render_release_notes(repo_root: repo_root, version: version))
+  puts(Runewarp::ReleaseDocs.render_release_notes(repo_root: repo_root, version: version, with_archives: with_archives))
 end

@@ -91,6 +91,33 @@ class ReleaseDocsTest < Minitest::Test
     end
   end
 
+  def test_render_release_notes_leaves_archives_out_unless_the_release_carries_them
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.1.0", changelog: release_notes_changelog)
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.1.0")
+      assert(result.success?, result.stderr)
+      refute_includes(result.stdout, ".tar.gz")
+      refute_includes(result.stdout, "sha256sums")
+      refute_includes(result.stdout, "gh attestation verify")
+    end
+  end
+
+  def test_render_release_notes_lists_archives_manifest_and_attestation_check_when_carried
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.1.0", changelog: release_notes_changelog)
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.1.0", "--with-archives")
+      assert(result.success?, result.stderr)
+      %w[aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu].each do |target|
+        assert_includes(result.stdout, "runewarp-0.1.0-#{target}.tar.gz")
+      end
+      assert_includes(result.stdout, "runewarp-0.1.0-sha256sums.txt")
+      assert_includes(result.stdout, "sha256sum --ignore-missing -c runewarp-0.1.0-sha256sums.txt")
+      assert_includes(result.stdout, "gh attestation verify runewarp-0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp")
+      assert_includes(result.stdout, "glibc 2.31")
+      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.1.0")
+    end
+  end
+
   def test_render_release_notes_rejects_a_near_match_heading
     Dir.mktmpdir do |repo_root|
       write_repo_files(repo_root, version: "0.1.0", changelog: near_match_changelog)

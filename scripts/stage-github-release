@@ -1,0 +1,29 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "lib/runewarp"
+
+USAGE = "stage-github-release (--assets-dir DIR | --notes-only)"
+assets_dir = nil
+notes_only = false
+
+Runewarp::Core.run_cli do
+  OptionParser.new do |parser|
+    parser.banner = "usage: #{USAGE}"
+    parser.on("--assets-dir DIR") { |value| assets_dir = value }
+    parser.on("--notes-only") { notes_only = true }
+  end.parse!
+
+  Runewarp::Core.usage_error(USAGE) unless notes_only ^ !assets_dir.nil?
+
+  Runewarp::ReleaseAssets.stage!(
+    tag: ENV.fetch("RELEASE_TAG"),
+    version: ENV.fetch("RELEASE_VERSION"),
+    repository: ENV.fetch("REPOSITORY"),
+    notes_path: ENV.fetch("RELEASE_NOTES_PATH"),
+    assets_dir: assets_dir,
+    notes_only: notes_only,
+    release_commit: ENV.fetch("RELEASE_COMMIT", nil)
+  )
+end

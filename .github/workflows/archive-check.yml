@@ -1,0 +1,60 @@
+name: Archive check
+
+# Runs the release archive build, smoke tests and verification for pull requests
+# that change release automation or the build inputs, with a read-only token and without
+# any secret. Nothing is attested or published.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/archives.yml
+      - .github/workflows/archive-check.yml
+      - .github/workflows/release.yml
+      - scripts/release-archives
+      - scripts/stage-github-release
+      - scripts/lib/runewarp/release_archives.rb
+      - scripts/lib/runewarp/release_assets.rb
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: archive-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Describe archive source
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      release_commit: ${{ steps.source.outputs.release_commit }}
+      release_version: ${{ steps.source.outputs.release_version }}
+      cargo_lock_sha256: ${{ steps.source.outputs.cargo_lock_sha256 }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Describe the pull request source
+        id: source
+        run: ./scripts/release-archives describe-source --repo-root "$PWD"
+
+  archives:
+    name: Archives
+    needs:
+      - source
+    uses: ./.github/workflows/archives.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release_commit: ${{ needs.source.outputs.release_commit }}
+      release_version: ${{ needs.source.outputs.release_version }}
+      cargo_lock_sha256: ${{ needs.source.outputs.cargo_lock_sha256 }}
+      bundle_name: pr-archives
+      retention_days: 7

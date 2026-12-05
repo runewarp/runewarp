@@ -1,0 +1,65 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "lib/runewarp"
+
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|package|verify|resolve-reuse> " \
+        "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
+        "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE]"
+
+mode = ARGV.shift
+options = { images: [] }
+
+Runewarp::Core.run_cli do
+  OptionParser.new do |parser|
+    parser.banner = "usage: #{USAGE}"
+    parser.on("--repo-root PATH") { |value| options[:repo_root] = value }
+    parser.on("--commit SHA") { |value| options[:commit] = value }
+    parser.on("--version VERSION") { |value| options[:version] = value }
+    parser.on("--cargo-lock-sha256 HEX") { |value| options[:cargo_lock_sha256] = value }
+    parser.on("--target TRIPLE") { |value| options[:target] = value }
+    parser.on("--binary PATH") { |value| options[:binary] = value }
+    parser.on("--binaries DIR") { |value| options[:binaries] = value }
+    parser.on("--out DIR") { |value| options[:out] = value }
+    parser.on("--dir DIR") { |value| options[:dir] = value }
+    parser.on("--run-target TRIPLE") { |value| options[:run_target] = value }
+    parser.on("--image IMAGE") { |value| options[:images] << value }
+  end.parse!
+
+  fetch = lambda do |key|
+    value = options[key]
+    Runewarp::Core.usage_error("#{USAGE}\n#{mode} requires --#{key.to_s.tr('_', '-')}") if value.nil? || value.empty?
+
+    value
+  end
+
+  archives = Runewarp::ReleaseArchives
+  case mode
+  when "describe-source"
+    archives.describe_source!(repo_root: fetch.(:repo_root), github_output: ENV.fetch("GITHUB_OUTPUT", nil))
+  when "check-source"
+    archives.check_source!(repo_root: fetch.(:repo_root), commit: fetch.(:commit), version: fetch.(:version), cargo_lock_sha256: fetch.(:cargo_lock_sha256))
+  when "smoke"
+    archives.smoke!(target: fetch.(:target), binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit))
+  when "smoke-images"
+    images = options[:images].empty? ? archives::SMOKE_IMAGES : options[:images]
+    archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images)
+  when "package"
+    archives.package!(repo_root: fetch.(:repo_root), binaries_dir: fetch.(:binaries), version: fetch.(:version), out_dir: fetch.(:out))
+  when "verify"
+    archives.verify!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), version: fetch.(:version), commit: fetch.(:commit), run_target: options[:run_target])
+  when "resolve-reuse"
+    archives.resolve_reuse!(
+      repository: ENV.fetch("REPOSITORY"),
+      tag: ENV.fetch("RELEASE_TAG"),
+      commit: ENV.fetch("RELEASE_COMMIT"),
+      workflow_mode: ENV.fetch("WORKFLOW_MODE"),
+      event_name: ENV.fetch("EVENT_NAME"),
+      token: ENV.fetch("GITHUB_TOKEN"),
+      github_output: ENV.fetch("GITHUB_OUTPUT", nil)
+    )
+  else
+    Runewarp::Core.usage_error(USAGE)
+  end
+end

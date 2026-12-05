@@ -4,11 +4,13 @@ This is the canonical automation contract for CI, publication gates, trust and c
 
 ## CI coverage
 
-The repository now uses three top-level workflows:
+The repository now uses four top-level workflows and one shared workflow:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
 - `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, and records the merged index digest on its aggregate `Images` job.
-- `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag.
+- `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag, and builds, verifies, attests and stages the [native release archives](#native-release-archives) on a draft GitHub Release.
+- `Archive check` runs the shared `Release archives` workflow read-only on pull requests that change release automation or build inputs (see [Archive check](#archive-check)).
+- `Release archives` (`.github/workflows/archives.yml`) is the shared `workflow_call` workflow that builds, smoke tests, packages and verifies the archives for one source commit. Only `Release` and `Archive check` call it.
 
 The `CI` workflow is the required aggregate check for normal changes. It currently validates:
 
@@ -73,7 +75,8 @@ For tag pushes and manual `publish`, the workflow:
 9. unless `X.Y.Z` already exists, checks with `docker buildx imagetools create --dry-run` that promotion would publish exactly that digest, promotes it to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture, and fails unless `X.Y.Z` then resolves to exactly that digest
 10. treats an existing `X.Y.Z` that points at an index no successful `Images` run recorded as a spent version
 11. looks up the cosign signature tag `sha256-<hex>.sig` for that digest on Docker Hub; when Docker Hub confirms it is missing, signs the digest keylessly with Sigstore; when it exists, requires it to verify for the expected [release identity](#release-signature-identity); any other lookup answer fails; and finishes by verifying the expected identity
-12. upserts the GitHub Release title plus notes only after the crates.io job succeeds and the Docker job reports a verified signature
+12. builds and verifies the [native release archives](#native-release-archives) from the gated release commit in parallel with the crates.io job; Docker promotion in steps 8 to 11 waits for that verification
+13. after the Docker job reports a verified signature, attests the archives and manifest, then stages them on a draft GitHub Release, which it never publishes (see [Draft GitHub Release](#draft-github-release))
 
 A `CI` check run counts for step 4 only when the GitHub Actions app produced it and its details URL leads to this repository's own `push` run of `.github/workflows/ci.yml` for the tagged commit on `main`, in the same check suite. A same-named check from another app, workflow, fork, event or commit is ignored, and every check run that does count must be successful. In step 5, runs from another workflow file, a fork or another commit are likewise ignored. The workflow token has `actions: read` for these run lookups.
 
@@ -105,7 +108,8 @@ For manual `rehearsal`, the workflow:
 5. skips signed-tag and protected-tag enforcement because rehearsal happens before the irreversible tag is created
 6. runs `cargo publish --dry-run` against the current `main` release candidate, unless crates.io publishing is paused
 7. summarizes the workflow ref, release source ref, release commit, source image lineage, exact stable Docker tags, and rendered release notes that the real release would use
-8. skips Docker Hub publication, Sigstore signing, and GitHub Release mutation
+8. builds, smoke tests, packages and verifies fresh native release archives from the candidate commit, uploaded as `rehearsal-archives-vX.Y.Z`, which a real publish never reuses
+9. skips Docker Hub publication, Sigstore signing, archive attestation, and GitHub Release mutation
 
 Rehearsal still writes into the trusted release Rust cache scope for the selected `release_tag`, so the later real publish for that same tag can reuse the warmed crate build state.
 
@@ -119,7 +123,74 @@ For manual `publish`, the workflow:
 4. skips an already-published crates.io version instead of publishing it again
 5. validates an existing Docker Hub release tag instead of promoting again: it must point exactly at an index digest that a successful `Images` run for the commit recorded, even if a newer `Images` run has since rebuilt the commit
 6. signs the release digest if a run was interrupted before signing, fails if its signature doesn't verify for the release identity, and verifies the release signature before the GitHub Release is touched
-7. always refreshes the GitHub Release title and notes from the current workflow checkout on `main`, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
+7. reuses the verified archives the tag run uploaded, re-verifies them, and fails if they are missing or expired; it never builds archives (see [Byte reuse](#byte-reuse))
+8. creates no attestations; staging verifies the attestations the tag run created
+9. stages the draft GitHub Release from the current workflow checkout on `main`, or, for an already published complete release, refreshes only its title and notes, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
+
+### Native release archives
+
+`Release` builds one archive per advertised target from `gate.release_commit`, through the shared `Release archives` workflow:
+
+| Target | Runner | Builder |
+| --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | `ubuntu-26.04` | digest-pinned `rust:1.95.0-bullseye` container |
+| `aarch64-unknown-linux-gnu` | `ubuntu-26.04-arm` | the same multi-arch container |
+| `aarch64-apple-darwin` | `macos-26` | Rust 1.95.0 through `rustup`, `MACOSX_DEPLOYMENT_TARGET=11.0` |
+
+Each build job checks out the release commit by SHA, runs `./scripts/release-archives check-source` to assert the full SHA, the Cargo version and the `Cargo.lock` SHA-256 that the gate recorded, then runs `cargo build --locked --release --bin runewarp` with `RUNEWARP_BUILD_COMMIT` set. On Linux only the build runs inside the container; checkout, Ruby scripts and artifact actions run on the host. The bullseye builder sets the glibc 2.31 floor. Its OS is past Debian LTS, which is acceptable because it only supplies the link-time glibc; review its digest, like the `Dockerfile` digests, each release. Builds use no cache.
+
+Then:
+
+1. `./scripts/release-archives smoke` runs the binary on its native runner and requires the exact `--version` line (`runewarp X.Y.Z` for stable versions, plus the 12-character commit for `-dev` builds) and a usage line from `--help`. On macOS it also requires `lipo -archs` to report only `arm64`, `codesign -v` to pass (the linker's ad hoc signature; the binary is not notarized) and `vtool -show-build` to report `minos 11.0`.
+2. Each binary is uploaded as `release-binary-<target>`.
+3. `smoke-linux` runs `./scripts/release-archives smoke-images`, which runs `--version` and `--help` in clean `debian:11` (the glibc floor), `debian:13`, `ubuntu:26.04`, `rockylinux/rockylinux:9` and `fedora:latest` images on each Linux architecture's native runner.
+4. One `Verify release archives` job on `ubuntu-26.04` runs once the builds and distro smoke tests pass. It requires exactly the three binaries, packages them with `./scripts/release-archives package` and checks them with `./scripts/release-archives verify`, then uploads the set as one artifact.
+
+Archive contract:
+
+- Each archive is `runewarp-<version>-<target>.tar.gz` and holds one directory, `runewarp-<version>-<target>/`, with `runewarp` (mode 0755) and `LICENSE`, `README.md` and `CHANGELOG.md` (mode 0644) from the release commit.
+- Packaging is deterministic: one Ruby ustar writer on one runner, sorted entries, uid and gid 0, `root` user and group names, every mtime and the gzip header time set to the release commit time, and maximum compression. BSD tar is never used. Packaging each archive twice must give identical bytes.
+- The manifest is `runewarp-<version>-sha256sums.txt` in `sha256sum` format, sorted by file name.
+
+`verify` requires exactly the three archives and the manifest, recomputes the manifest, reads each archive's entries, names, modes, ownership, mtimes and docs, requires a fresh packaging of the archive's own binary to give the identical tar stream, extracts it with `tar` and requires `runewarp` to be mode 0755, and runs the extracted `x86_64-unknown-linux-gnu` binary for the exact `--version` line. For both Linux binaries `readelf` must report the expected ELF machine (`Advanced Micro Devices X86-64` or `AArch64`), the glibc interpreter (`/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`), only glibc and `libgcc_s` `NEEDED` libraries, and no `GLIBC_*` symbol version above 2.31.
+
+#### Byte reuse
+
+The verified set is uploaded once, as `release-archives-vX.Y.Z` with 90-day retention, and every later step uses those exact bytes. Before the build, the gate runs `./scripts/release-archives resolve-reuse`, which lists artifacts with that name and counts only those from this repository's own `.github/workflows/release.yml` `push` run for the tag at the release commit:
+
+- a first tag run finds none and builds
+- a rerun of the tag run, failed jobs or all jobs, finds its own earlier upload and reuses it
+- a manual `publish` dispatch reuses the tag run's upload and fails if there is none
+- if the matching artifact has expired, the run fails: the tested bytes are gone, so the version needs a new tag rather than a rebuild
+
+When reusing, the build and distro smoke jobs are skipped, and `Verify release archives` downloads the artifact by run and artifact ID, failing on any digest mismatch, and verifies it again. Rehearsal and pull request runs upload under other names, so their bytes can't be reused for a release.
+
+Tag pushes and dispatches share one concurrency group, `release-vX.Y.Z`, so two runs for one version never overlap.
+
+#### Archive attestation
+
+`archive-attest` runs only for tag pushes, after the Docker job reports a verified signature. It is the only job with `attestations: write` and, beside `docker-release`, the only one with `id-token: write`. It downloads the verified set by run and artifact ID and runs `actions/attest`, pinned to a SHA, for SLSA build provenance on each archive and the manifest. The provenance binds the bytes to `.github/workflows/release.yml` at `refs/tags/vX.Y.Z` and the release commit. A manual `publish` dispatch creates no attestations: a dispatch runs on `main`, so its provenance would name the wrong ref and commit.
+
+#### Draft GitHub Release
+
+GitHub Releases in this repository are immutable once published: assets lock at publication. `github-release` therefore only ever stages a draft. It runs after the crates.io job, the archives, the verified Docker signature and, for tag pushes, the attestations. It downloads the verified set, renders the notes with `--with-archives`, and runs `./scripts/stage-github-release --assets-dir`, which:
+
+1. requires the three archives and the manifest, and runs `gh attestation verify` on each with `--signer-workflow runewarp/runewarp/.github/workflows/release.yml`, `--source-ref refs/tags/vX.Y.Z` and `--source-digest <release commit>`, before it changes anything
+2. lists releases to find the tag, because the tag lookup never returns drafts, and fails on any listing error instead of treating it as an absent release
+3. creates an absent release with `gh release create --draft --verify-tag`, or refreshes a draft's title and notes
+4. uploads each missing asset, skips one whose GitHub `digest` matches the local SHA-256, and fails on a mismatch without touching it; versioned assets are never overwritten
+5. deletes an empty `starter` asset left by a failed upload and retries, up to three attempts per asset
+6. lists the draft again and requires every asset to be uploaded with the matching digest
+
+A release that is already published gets only its title and notes refreshed when it holds every asset with the matching digest; otherwise staging fails, because the missing assets can never be added. `--notes-only` refreshes the title and notes of an existing release without assets or attestations, for releases that predate archives such as `v0.2.0`; it never creates a release.
+
+The draft stays unpublished. Publication, after the `.deb` and `.rpm` assets join the same draft, belongs to the packages gate in [#349](https://github.com/runewarp/runewarp/issues/349).
+
+Release notes list the archives, the manifest and the `sha256sum` and `gh attestation verify` commands only when rendered with `--with-archives`, which only the staging job passes.
+
+#### Archive check
+
+`Archive check` runs on pull requests that change `.github/workflows/archives.yml`, `.github/workflows/archive-check.yml`, `.github/workflows/release.yml`, `scripts/release-archives`, `scripts/stage-github-release`, `scripts/lib/runewarp/release_archives.rb`, `scripts/lib/runewarp/release_assets.rb`, `Cargo.toml`, `Cargo.lock` or `build.rs`. It describes the pull request's merge commit with `./scripts/release-archives describe-source` and runs the full `Release archives` workflow for it, uploading the verified set as `pr-archives` for seven days. It has only `contents: read` and `actions: read`, uses no secrets, and attests and publishes nothing.
 
 ### crates.io publishing pause
 
@@ -143,7 +214,9 @@ The workflow keeps GitHub-specific orchestration and publish-job boundaries in Y
 - `scripts/lib/runewarp/release_docs.rb` owns changelog and version validation plus changelog-driven release-body rendering
 - `scripts/lib/runewarp/release_gates.rb` owns rehearsal/tag gate validation
 - `scripts/lib/runewarp/crates_io.rb` owns the crates.io pause switch and the git-dependency allowlist, `scripts/check-crates-io-publishing` is the workflow adapter for the pause output, and `scripts/check-distribution package-readiness` applies the allowlist while paused
-- `scripts/lib/runewarp/workflow_helpers.rb` owns the GitHub API (including check-producer verification and the trusted `Images` run and digest lookup behind `scripts/resolve-images-lineage`), crates.io API, digest-pinned `Images` manifest merge, release-summary, and GitHub Release upsert helpers that the workflows shell out to through Ruby entry points
+- `scripts/lib/runewarp/workflow_helpers.rb` owns the GitHub API (including check-producer verification and the trusted `Images` run and digest lookup behind `scripts/resolve-images-lineage`), crates.io API, digest-pinned `Images` manifest merge, and release-summary helpers that the workflows shell out to through Ruby entry points
+- `scripts/lib/runewarp/release_archives.rb` owns the archive contract: source checks, deterministic packaging, the manifest, native and distro smoke tests, ELF checks, set verification and byte-reuse lookup; `scripts/release-archives` is its adapter
+- `scripts/lib/runewarp/release_assets.rb` owns the draft GitHub Release state machine; `scripts/stage-github-release` is its adapter
 - native per-architecture Docker publication and the final manifest merge still live in `Images` because runner selection, registry login, smoke ordering, and trusted artifact publication are GitHub-hosted orchestration concerns
 - post-publish distribution-path probes live primarily in `Images`, while `Release` re-probes the source amd64 image's exact `--version` output by digest to confirm it carries the gated version; the recorded `Images` digest ties the lineage to the tagged commit
 
@@ -156,6 +229,7 @@ The repository uses cache scope as part of the automation trust boundary:
 - the trusted `main` Images publish jobs read and refresh the same trusted-`main` Docker cache namespace that trusted `main` CI warms
 - release rehearsal and release publish share only the release-scoped caches for the selected stable tag
 - release jobs do not consume PR artifacts and do not rebuild Docker images
+- archive builds use no cache, and release runs reuse only verified archives from their own tag run
 
 ## Release environment and secrets
 
@@ -167,7 +241,9 @@ The trusted `Images` publish job and the real `Release` publish jobs run in the 
 | `DOCKER_USERNAME` | Docker Hub login username for trusted main-image publication and stable-tag promotion |
 | `DOCKER_TOKEN` | Docker Hub access token for trusted main-image publication, stable-tag promotion, and pushing Sigstore signatures |
 
-For dress rehearsals, the workflow still rehearses the crate publish path unless crates.io publishing is paused, but it does not push to registries, promote Docker tags, sign images, or mutate the GitHub Release.
+For dress rehearsals, the workflow still rehearses the crate publish path unless crates.io publishing is paused, and builds and verifies archives, but it does not push to registries, promote Docker tags, sign images, attest archives, or mutate the GitHub Release.
+
+The archive build, smoke and verify jobs need no secrets and run outside the `release` environment with `contents: read` and `actions: read`. Archive attestation uses the workflow's OIDC token, and draft staging uses `contents: write` and `attestations: read`.
 
 Before the first real tag release, the `release` environment should allow rehearsal dispatches, manual publish dispatches, and stable `v*` tags. The repo-owned gate still keeps real publish paths constrained to commits already reachable from `origin/main`.
 

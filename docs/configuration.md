@@ -122,8 +122,8 @@ email = "admin@example.com"
 hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output.
 authorized-identities = [
-  "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
-  "91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e",
+  "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
+  "rwid_91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e",
 ]
 ```
 
@@ -218,7 +218,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `acme.email` | with `[acme]` | Let's Encrypt ACME contact email (TLS-ALPN-01 only). Mutually exclusive with `cert-file` and `key-file`. |
 | `acme.state-dir` | no | Writable directory for durable Relay ACME state. Explicit path must exist; omitted path defaults to `$XDG_STATE_HOME/runewarp/acme/` (shared with the Endpoint) and is created with mode `0700` at startup after validation. Written privately. A group- or other-writable directory logs a warning and lets those users plant ACME state, including the account key; keep it `0700` if that is a risk. The path may be a symlink to a directory; symlinks inside it are refused. |
 | `tunnel[].hostnames` | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
-| `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of 64-character lowercase hex SHA-256 SPKI fingerprints of authorized Endpoint identities. Unique across all Tunnels. |
+| `tunnel[].authorized-identities` | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rwid_` and 64 lowercase hex characters) of authorized Endpoint identities. Unique across all Tunnels. |
 | `tunnel[].http-redirect` | no | Boolean. Whether this Tunnel's Public hostnames get a `308` to HTTPS on the [HTTP redirect listener](protocol.md#http-redirect-listener). Defaults to `true`. `false` answers them with the same empty `421` as an unknown hostname. Rejected unless `http-redirect-listeners` is set. |
 
 Every listener key (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`) is array-only and accepts 1 to 8 distinct literal socket addresses (IPv4 or bracketed IPv6). Each address creates its own listener on the same Relay runtime; all listeners share authorization, Tunnel pools, runtime generation, admission limits, and graceful shutdown. HTTP redirect listeners have their own [admission pool](protocol.md#http-redirect-listener). Startup binds all mandatory listeners (Visitor, Tunnel, readiness, HTTP redirect) before accepting work; any bind failure fails startup and releases earlier sockets. For example, to bind separate IPv4 and IPv6 addresses:
@@ -304,11 +304,15 @@ The file must be an unencrypted PKCS#8 PEM file with exactly one `PRIVATE KEY` b
 
 A loose key logs one warning at startup and still runs (Kubernetes Secret mounts default to `0644`). See [Private file permissions](#private-file-permissions).
 
-The identity fingerprint (`authorized-identities` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo as 64 lowercase hex characters. Compute it without Runewarp:
+#### Identity fingerprints
+
+The identity fingerprint (`authorized-identities` entry) is `rwid_` followed by the SHA-256 of the key's DER SubjectPublicKeyInfo as 64 lowercase hex characters, for example `rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef`. Compute it without Runewarp:
 
 ```sh
-openssl pkey -in identity.key -pubout -outform DER -out spki.der && openssl dgst -sha256 spki.der
+openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
 ```
+
+The whole value must match `rwid_[0-9a-f]{64}`. Runewarp rejects surrounding whitespace, uppercase, separators, truncated values and other prefixes. A bare 64-character hex value, the form before v0.3, fails with a hint showing its `rwid_` spelling: add the prefix; the key and its identity stay the same. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0014](adr/0014-identity-text-form.md).
 
 Runewarp builds a self-signed certificate in memory from the key on each connection attempt. The certificate carries no meaning beyond the public key, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
 
@@ -344,7 +348,7 @@ When one or more `[[service]]` blocks set `tls-mode = "terminate"`, the Endpoint
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
 - Whenever `ca-file` or `--ca-file` is set, the PEM bundle is validated at startup (including Static `relay`) and fails closed if missing, unreadable, empty, or invalid.
-- Every `tunnel[].authorized-identities` entry must be 64 lowercase hex characters without colons and unique across all `[[tunnel]]` blocks.
+- Every `tunnel[].authorized-identities` entry must be an [identity fingerprint](#identity-fingerprints) (`rwid_` and 64 lowercase hex characters) and unique across all `[[tunnel]]` blocks.
 - `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, and `http-redirect-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.
 - `http-redirect-https-port` must be an integer from `1` to `65535` and requires `http-redirect-listeners`.
 - `tunnel[].http-redirect` must be a boolean and requires `http-redirect-listeners`.

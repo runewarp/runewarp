@@ -10,7 +10,7 @@ use runewarp::{
 };
 use serde_json::{Value, json};
 
-const IDENTITY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const IDENTITY_A: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn fixture_input(name: &str) -> Value {
     let mut snapshot: Value = serde_json::from_str(&managed_fixture(name)).unwrap();
@@ -74,14 +74,19 @@ fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redire
                 "550e8400-e29b-41d4-a716-446655440000".to_owned(),
                 vec!["app.example.com".to_owned(), "api.example.com".to_owned()],
                 vec![
-                    "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef".to_owned(),
-                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+                    "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"
+                        .to_owned(),
+                    "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_owned(),
                 ],
             ),
             (
                 "tun-admin".to_owned(),
                 vec!["admin.example.com".to_owned()],
-                vec!["fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned()],
+                vec![
+                    "rwid_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                        .to_owned()
+                ],
             ),
         ]
     );

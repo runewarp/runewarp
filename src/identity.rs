@@ -52,42 +52,49 @@ impl EndpointIdentity {
 }
 
 impl fmt::Display for EndpointIdentity {
+    /// Writes the canonical identity text form, `rwid_` and 64 lowercase hex characters.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_lowercase_hex(formatter, &self.0)
+        write_identity_text(formatter, &self.0)
     }
 }
 
 impl FromStr for EndpointIdentity {
     type Err = ParseEndpointIdentityError;
 
+    /// Parses only the canonical identity text form. See [`IDENTITY_TEXT_PREFIX`].
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        parse_lowercase_hex_fingerprint(value)
+        parse_identity_text(value)
             .map(Self)
             .map_err(|error| match error {
-                HexFingerprintError::WrongLength => ParseEndpointIdentityError::WrongLength,
-                HexFingerprintError::InvalidHex => ParseEndpointIdentityError::InvalidHex,
+                IdentityTextError::LegacyBareHex(bytes) => {
+                    ParseEndpointIdentityError::LegacyBareHex(Self(bytes))
+                }
+                IdentityTextError::MissingPrefix => ParseEndpointIdentityError::MissingPrefix,
+                IdentityTextError::WrongLength => ParseEndpointIdentityError::WrongLength,
+                IdentityTextError::InvalidHex => ParseEndpointIdentityError::InvalidHex,
             })
     }
 }
 
 #[derive(Debug)]
 pub enum ParseEndpointIdentityError {
+    /// The value is the removed bare hex form. Carries the identity so the error can show its
+    /// canonical spelling.
+    LegacyBareHex(EndpointIdentity),
+    MissingPrefix,
     WrongLength,
     InvalidHex,
 }
 
 impl fmt::Display for ParseEndpointIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WrongLength => write!(
-                formatter,
-                "endpoint identity must be 64 lowercase hex characters"
-            ),
-            Self::InvalidHex => write!(
-                formatter,
-                "endpoint identity must use lowercase hex without separators"
-            ),
-        }
+        let kind = match self {
+            Self::LegacyBareHex(identity) => IdentityTextErrorKind::LegacyBareHex(identity),
+            Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
+            Self::WrongLength => IdentityTextErrorKind::WrongLength,
+            Self::InvalidHex => IdentityTextErrorKind::InvalidHex,
+        };
+        write_identity_text_error(formatter, "endpoint", kind)
     }
 }
 
@@ -565,39 +572,104 @@ pub(crate) fn spki_fingerprint(subject_public_key_info: &[u8]) -> [u8; 32] {
     bytes
 }
 
-pub(crate) fn write_lowercase_hex(
+/// Prefix of the canonical identity text form: `rwid_` followed by the 64 lowercase hex
+/// characters of the SPKI SHA-256 fingerprint, with nothing before or after.
+///
+/// The prefix tells a public key fingerprint apart from other SHA-256 values, such as artifact
+/// digests or secrets. It names a key; it is not a logical Relay or Endpoint ID and grants no
+/// authorization. Underscore keeps the whole value selectable with one double-click.
+pub const IDENTITY_TEXT_PREFIX: &str = "rwid_";
+
+const FINGERPRINT_HEX_LEN: usize = 64;
+
+pub(crate) fn write_identity_text(
     formatter: &mut fmt::Formatter<'_>,
     bytes: &[u8; 32],
 ) -> fmt::Result {
+    formatter.write_str(IDENTITY_TEXT_PREFIX)?;
     for byte in bytes {
         write!(formatter, "{byte:02x}")?;
     }
     Ok(())
 }
 
-pub(crate) enum HexFingerprintError {
+pub(crate) enum IdentityTextError {
+    /// The whole value is 64 lowercase hex characters: the removed pre-`rwid_` form.
+    LegacyBareHex([u8; 32]),
+    MissingPrefix,
     WrongLength,
     InvalidHex,
 }
 
-pub(crate) fn parse_lowercase_hex_fingerprint(
-    value: &str,
-) -> Result<[u8; 32], HexFingerprintError> {
-    if value.len() != 64 {
-        return Err(HexFingerprintError::WrongLength);
+/// Parses the canonical identity text form, matched against the entire value. There is no
+/// trimming, case folding or legacy alias.
+pub(crate) fn parse_identity_text(value: &str) -> Result<[u8; 32], IdentityTextError> {
+    let Some(digest) = value.strip_prefix(IDENTITY_TEXT_PREFIX) else {
+        return Err(match parse_lowercase_hex(value) {
+            Some(bytes) => IdentityTextError::LegacyBareHex(bytes),
+            None => IdentityTextError::MissingPrefix,
+        });
+    };
+    if digest.len() != FINGERPRINT_HEX_LEN {
+        return Err(IdentityTextError::WrongLength);
+    }
+    parse_lowercase_hex(digest).ok_or(IdentityTextError::InvalidHex)
+}
+
+/// Decodes exactly 64 lowercase hex characters.
+fn parse_lowercase_hex(value: &str) -> Option<[u8; 32]> {
+    let (pairs, []) = value.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    if pairs.len() != 32 {
+        return None;
     }
     let mut bytes = [0_u8; 32];
-    for (index, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk).map_err(|_| HexFingerprintError::InvalidHex)?;
-        if pair
-            .chars()
-            .any(|character| !character.is_ascii_hexdigit() || character.is_ascii_uppercase())
-        {
-            return Err(HexFingerprintError::InvalidHex);
-        }
-        bytes[index] = u8::from_str_radix(pair, 16).map_err(|_| HexFingerprintError::InvalidHex)?;
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = (lowercase_hex_digit(*high)? << 4) | lowercase_hex_digit(*low)?;
     }
-    Ok(bytes)
+    Some(bytes)
+}
+
+fn lowercase_hex_digit(character: u8) -> Option<u8> {
+    match character {
+        b'0'..=b'9' => Some(character - b'0'),
+        b'a'..=b'f' => Some(character - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Role-neutral view of a parse error, so both identity roles share one set of messages.
+pub(crate) enum IdentityTextErrorKind<'a> {
+    LegacyBareHex(&'a dyn fmt::Display),
+    MissingPrefix,
+    WrongLength,
+    InvalidHex,
+}
+
+pub(crate) fn write_identity_text_error(
+    formatter: &mut fmt::Formatter<'_>,
+    role: &str,
+    kind: IdentityTextErrorKind<'_>,
+) -> fmt::Result {
+    match kind {
+        IdentityTextErrorKind::LegacyBareHex(canonical) => write!(
+            formatter,
+            "{role} identity uses the removed bare hex form; write it as `{canonical}`"
+        ),
+        IdentityTextErrorKind::MissingPrefix => write!(
+            formatter,
+            "{role} identity must start with `{IDENTITY_TEXT_PREFIX}`"
+        ),
+        IdentityTextErrorKind::WrongLength => write!(
+            formatter,
+            "{role} identity must be `{IDENTITY_TEXT_PREFIX}` followed by 64 lowercase hex characters"
+        ),
+        IdentityTextErrorKind::InvalidHex => write!(
+            formatter,
+            "{role} identity must use lowercase hex without separators after `{IDENTITY_TEXT_PREFIX}`"
+        ),
+    }
 }
 
 /// Labels of every `-----BEGIN <label>-----` line in `pem`.
@@ -622,26 +694,26 @@ mod tests {
     };
 
     #[test]
-    fn parses_lowercase_hex_endpoint_identities() {
-        let identity = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    fn parses_canonical_endpoint_identities() {
+        let identity = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
             .parse::<EndpointIdentity>()
             .unwrap();
 
         assert_eq!(
             identity.to_string(),
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         );
     }
 
     #[test]
-    fn rejects_non_lowercase_hex_endpoint_identities() {
+    fn rejects_non_canonical_endpoint_identities() {
         assert!(
-            "00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
+            "rwid_00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
                 .parse::<EndpointIdentity>()
                 .is_err()
         );
         assert!(
-            "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff0011223344556677"
+            "rwid_00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff0011223344556677"
                 .parse::<EndpointIdentity>()
                 .is_err()
         );
@@ -776,13 +848,14 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
         #[test]
-        fn endpoint_identities_round_trip_through_lowercase_hex(
+        fn endpoint_identities_round_trip_through_the_canonical_form(
             bytes in proptest::array::uniform32(any::<u8>()),
         ) {
-            let encoded = bytes
+            let digest = bytes
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
+            let encoded = format!("rwid_{digest}");
 
             let parsed = encoded.parse::<EndpointIdentity>().unwrap();
 

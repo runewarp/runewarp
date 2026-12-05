@@ -9,7 +9,7 @@ require_relative "../lib/runewarp"
 class DockerExampleTest < Minitest::Test
   ENDPOINT_KEY = OpenSSL::PKey::EC.generate("prime256v1")
   ENDPOINT_KEY_PEM = ENDPOINT_KEY.private_to_pem
-  ENDPOINT_IDENTITY = Digest::SHA256.hexdigest(ENDPOINT_KEY.public_to_der)
+  ENDPOINT_IDENTITY = "rwid_#{Digest::SHA256.hexdigest(ENDPOINT_KEY.public_to_der)}"
 
   def test_readme_describes_prepare_without_a_manual_reproduction_script
     readme = File.read(File.join(REPO_ROOT, "examples", "docker", "README.md"), encoding: "utf-8")

@@ -471,7 +471,7 @@ key-file = "certs/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
         )?;
 
@@ -513,7 +513,7 @@ ca-file = "config-ca.crt"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
         )?;
 
@@ -545,7 +545,7 @@ hostname = "relay.example.test"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#;
         let runtime = |log_format| RelayRuntimeArgs {
             hostname: None,
@@ -590,7 +590,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#;
         fs::write(&path, body)?;
         assert_eq!(crate::load_relay_config(&path)?.trace_export, None);
@@ -681,7 +681,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                 tunnel: vec![RawRelayTunnelConfig {
                     hostnames: Some(vec!["app.example.test".to_owned()]),
                     authorized_identities: Some(vec![
-                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                        "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
                     http_redirect: None,
@@ -739,7 +739,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                 tunnel: vec![RawRelayTunnelConfig {
                     hostnames: Some(vec!["app.example.test".to_owned()]),
                     authorized_identities: Some(vec![
-                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                        "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
                     http_redirect: None,
@@ -799,7 +799,7 @@ authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aa
                 tunnel: vec![RawRelayTunnelConfig {
                     hostnames: Some(vec!["app.example.test".to_owned()]),
                     authorized_identities: Some(vec![
-                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                        "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                             .to_owned(),
                     ]),
                     http_redirect: None,

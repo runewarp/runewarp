@@ -1954,7 +1954,7 @@ fn maximum_relay_snapshot_sse() -> String {
                     label('c', 63),
                     label('d', 61),
                 )],
-                "authorized_identities": [format!("{index:064x}")],
+                "authorized_identities": [format!("rwid_{index:064x}")],
                 "http_redirect": true,
             })
         })
@@ -2859,13 +2859,13 @@ async fn endpoint_sessions_use_endpoint_paths_and_send_fixture_state_documents()
 /// Mode of the child process in the rejected-input redaction test.
 const REDACTION_CHILD: &str = "RUNEWARP_REDACTION_TEST_CHILD";
 
-const IDENTITY_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-const IDENTITY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const IDENTITY_A: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY_B: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Every rejected value carries this marker, so finding it in a log line means a value leaked.
 const LEAK: &str = "leak";
 /// A valid Endpoint identity rejected only as a duplicate; it has no room for the marker.
-const LEAK_IDENTITY: &str = "1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
+const LEAK_IDENTITY: &str = "rwid_1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
 
 #[test]
 fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
@@ -2920,7 +2920,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
         [
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
             "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be 64 lowercase hex characters",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",

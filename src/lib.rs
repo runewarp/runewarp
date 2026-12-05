@@ -73,10 +73,10 @@ pub use hostname::{
     PublicHostname, PublicHostnameError, PublicHostnamePattern, RelayHostname, RelayHostnameError,
 };
 pub use identity::{
-    EndpointIdentity, IDENTITY_KEY_FILENAME, IdentityKey, IdentityKeyError, IdentityKeyFileError,
-    IdentityKeyInit, IdentityRole, IdentityTlsCredentials, ParseEndpointIdentityError,
-    PeerIdentityError, RELAY_IDENTITY_KEY_FILENAME, endpoint_identity_from_certificate_der,
-    init_identity_key, rotate_identity_key,
+    EndpointIdentity, IDENTITY_KEY_FILENAME, IDENTITY_TEXT_PREFIX, IdentityKey, IdentityKeyError,
+    IdentityKeyFileError, IdentityKeyInit, IdentityRole, IdentityTlsCredentials,
+    ParseEndpointIdentityError, PeerIdentityError, RELAY_IDENTITY_KEY_FILENAME,
+    endpoint_identity_from_certificate_der, init_identity_key, rotate_identity_key,
 };
 #[cfg(test)]
 pub(crate) use identity::{GeneratedEndpointIdentity, generate_endpoint_identity};

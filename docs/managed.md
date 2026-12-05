@@ -142,7 +142,7 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
     {
       "id": "<opaque Tunnel ID>",
       "hostnames": ["app.example.com"],
-      "authorized_identities": ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
+      "authorized_identities": ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
       "http_redirect": true
     }
   ],
@@ -155,6 +155,7 @@ Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
 - each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
+- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected`; its rejection log names the missing prefix but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
@@ -373,7 +374,7 @@ Before the first successful apply, remote and protocol failures keep the process
 
 ```text
 event: snapshot
-data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 

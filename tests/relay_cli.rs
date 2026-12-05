@@ -55,7 +55,7 @@ key-file = "missing-relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -88,7 +88,7 @@ key-file = "missing-relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -119,7 +119,7 @@ key-file = "missing-hostname-check.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -183,7 +183,7 @@ key-file = "missing.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -263,7 +263,7 @@ fn relay_uses_default_cert_and_key_paths_when_omitted() {
 hostname = "tunnel.example.test"
 
 [[tunnel]]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -301,7 +301,7 @@ hostname = "tunnel.example.test"
 email = "admin@example.test"
 
 [[tunnel]]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -357,7 +357,7 @@ email = "admin@example.test"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -412,7 +412,7 @@ tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
         ),
     )?;
@@ -452,7 +452,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -532,7 +532,7 @@ key-file = "missing.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -574,7 +574,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();

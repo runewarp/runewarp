@@ -14,7 +14,10 @@ use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
 use crate::tunnel::RelayRuntimeGeneration;
-use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
+use crate::{
+    EndpointIdentity, IDENTITY_TEXT_PREFIX, ParseEndpointIdentityError, PublicHostnamePattern,
+    RelayAddress, TunnelId,
+};
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,8 +295,16 @@ fn parse_relay_tunnel(
     let mut authorized_endpoint_identities = Vec::with_capacity(raw_identities.len());
     for (position, identity) in raw_identities.iter().enumerate() {
         let parsed = identity.parse::<EndpointIdentity>().map_err(|error| {
+            // Rejected-input logs carry field paths, never values, so the bare hex hint names
+            // the fix without spelling out the identity.
+            let reason = match error {
+                ParseEndpointIdentityError::LegacyBareHex(_) => format!(
+                    "endpoint identity uses the removed bare hex form; add the `{IDENTITY_TEXT_PREFIX}` prefix"
+                ),
+                error => error.to_string(),
+            };
             InputError::InvalidShape(format!(
-                "tunnels[{index}].authorized_identities[{position}] is invalid: {error}"
+                "tunnels[{index}].authorized_identities[{position}] is invalid: {reason}"
             ))
         })?;
         authorized_endpoint_identities.push(parsed);
@@ -377,8 +388,10 @@ mod tests {
     use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
     use crate::{EndpointIdentity, PublicHostname, RelayAddress, RelayTunnelConfig, TunnelId};
 
-    const IDENTITY_A: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    const IDENTITY_B: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const IDENTITY_A: &str =
+        "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const IDENTITY_B: &str =
+        "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn default_limits() -> ManagedSessionLimits {
         ManagedSessionLimits::default()
@@ -741,6 +754,41 @@ mod tests {
     }
 
     #[test]
+    fn relay_input_rejects_identities_outside_the_canonical_form_without_echoing_them() {
+        let bare_hex = IDENTITY_A.strip_prefix("rwid_").unwrap();
+        for (identity, reason) in [
+            (
+                bare_hex,
+                "endpoint identity uses the removed bare hex form; add the `rwid_` prefix",
+            ),
+            (
+                &IDENTITY_A.to_ascii_uppercase()[..],
+                "endpoint identity must start with `rwid_`",
+            ),
+        ] {
+            let error = parse_relay_input(
+                json!({
+                    "tunnels": [{
+                        "id": "t1",
+                        "hostnames": ["app.example.test"],
+                        "authorized_identities": [identity],
+                    }]
+                }),
+                &default_limits(),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error,
+                InputError::InvalidShape(format!(
+                    "tunnels[0].authorized_identities[0] is invalid: {reason}"
+                ))
+            );
+            assert!(!error.to_string().contains(bare_hex), "{error}");
+        }
+    }
+
+    #[test]
     fn relay_input_rejects_duplicate_hostnames_and_identities() {
         assert!(matches!(
             parse_relay_input(
@@ -1052,6 +1100,44 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_snapshot_at_every_total_cap_fits_the_snapshot_byte_limit() {
+        // The longest value at each total cap: 4,096 Tunnels with the longest ID, hostname and
+        // canonical identity each, under the longest revision.
+        let limits = default_limits();
+        let tunnels = (0..limits.max_tunnels)
+            .map(|tunnel| {
+                json!({
+                    "id": format!("{tunnel:05}{}", "t".repeat(123)),
+                    "hostnames": [longest_hostname(tunnel)],
+                    "authorized_identities": [format!("rwid_{tunnel:064x}")],
+                    "http_redirect": false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let data = json!({
+            "revision": "r".repeat(limits.max_revision_chars),
+            "input": {"tunnels": tunnels},
+        })
+        .to_string();
+
+        let envelope = crate::managed_session::snapshot::parse_snapshot_event(
+            Some("snapshot"),
+            &data,
+            &limits,
+        )
+        .unwrap();
+        let input = super::parse_relay_input(envelope.input.get(), &limits).unwrap();
+
+        assert_eq!(input.tunnels.len(), limits.max_endpoint_identities_total);
+        // Keep at least a quarter of the byte limit spare for future fields.
+        assert!(
+            data.len() < limits.max_snapshot_bytes * 3 / 4,
+            "{} bytes",
+            data.len()
+        );
+    }
+
+    #[test]
     fn inputs_at_the_per_tunnel_and_relay_address_maximums_parse() {
         // 16 Tunnels of 256 hostnames reach the hostname total too.
         let tunnels = (0..16)
@@ -1059,7 +1145,7 @@ mod tests {
                 json!({
                     "id": format!("{tunnel:05}{}", "t".repeat(123)),
                     "hostnames": (0..256).map(|host| longest_hostname(tunnel * 256 + host)).collect::<Vec<_>>(),
-                    "authorized_identities": (0..64).map(|identity| format!("{:064x}", tunnel * 64 + identity)).collect::<Vec<_>>(),
+                    "authorized_identities": (0..64).map(|identity| format!("rwid_{:064x}", tunnel * 64 + identity)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();

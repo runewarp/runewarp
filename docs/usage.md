@@ -78,7 +78,7 @@ Create the Endpoint identity key:
 runewarp identity init
 ```
 
-This writes `$XDG_DATA_HOME/runewarp/identity.key` with mode `0600` and prints its 64-character hex fingerprint. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid file.
+This writes `$XDG_DATA_HOME/runewarp/identity.key` with mode `0600` and prints its fingerprint, `rwid_` followed by 64 lowercase hex characters. Pass `--key <path>` to use another path. Rerunning `init` leaves an existing valid key alone and refuses to overwrite an unreadable or invalid file.
 
 Add the fingerprint to the Relay's `[[tunnel]]` block under `authorized-identities`.
 
@@ -88,11 +88,11 @@ To print only the fingerprint for scripts:
 runewarp identity show
 ```
 
-The fingerprint is the SHA-256 of the key's DER SubjectPublicKeyInfo, so you can compute it without Runewarp:
+The fingerprint is `rwid_` and the SHA-256 of the key's DER SubjectPublicKeyInfo, so you can compute it without Runewarp:
 
 ```bash
 key="${XDG_DATA_HOME:-$HOME/.local/share}/runewarp/identity.key"
-openssl pkey -in "$key" -pubout -outform DER -out spki.der && openssl dgst -sha256 spki.der
+openssl pkey -in "$key" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
 ```
 
 `runewarp identity rotate` replaces the key atomically and prints the new fingerprint. Update `authorized-identities` on the Relay; a running Endpoint picks up the new key on its next reconnect.
@@ -128,7 +128,7 @@ email = "admin@example.com"
 [[tunnel]]
 hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output.
-authorized-identities = ["4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
 ```
 
 ```toml

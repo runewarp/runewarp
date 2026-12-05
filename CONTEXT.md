@@ -166,6 +166,10 @@ _Avoid_: forwarding the ingress header, global backend emission
 The durable pinned public-key identity used by one or more **Endpoint instances** to authenticate to **Relay instances** and **Control**: the SHA-256 fingerprint derived from the SubjectPublicKeyInfo of a stored ECDSA P-256 private key. It is stored as one key file; key rotation changes it.
 _Avoid_: Client identity, certificate, serial number
 
+**Identity fingerprint**:
+The text form of an **Endpoint identity** or **Relay identity**: `rwid_` followed by 64 lowercase hex characters of the SPKI SHA-256. It names a key, not a logical Relay or Endpoint, and grants nothing by itself.
+_Avoid_: bare hex, key ID, Relay ID, Endpoint ID
+
 **Endpoint identity certificate**:
 The self-signed certificate an **Endpoint instance** builds in memory from its key on each connection attempt to carry its **Endpoint identity**. It is never stored and has no meaning beyond the public key.
 _Avoid_: Endpoint identity, Relay certificate

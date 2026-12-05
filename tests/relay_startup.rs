@@ -50,7 +50,7 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -115,7 +115,7 @@ http-redirect-listeners = ["127.0.0.1:0"]
 http-redirect-https-port = 8443
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -270,7 +270,7 @@ visitor-listeners = ["127.0.0.1:0", "[::1]:0"]
 tunnel-listeners = ["127.0.0.1:0", "[::1]:0"]
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -329,7 +329,7 @@ visitor-listeners = ["127.0.0.1:0"]
 tunnel-listeners = ["127.0.0.1:0"]
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -387,7 +387,7 @@ key-file = "relay-cert/relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -420,7 +420,7 @@ tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -458,7 +458,7 @@ readiness-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();
@@ -574,7 +574,7 @@ readiness-listeners = ["{readiness_addr}"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#
         ),
     )
@@ -1675,7 +1675,7 @@ state-dir = "acme-state"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#,
     )
     .unwrap();

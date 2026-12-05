@@ -2433,7 +2433,7 @@ mod tests {
             connection_id: 42,
         };
         let identity: EndpointIdentity =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .parse()
                 .unwrap();
         let events = || {
@@ -2940,7 +2940,7 @@ mod tests {
         let configured_relay_addr = "tunnel.example.test:443";
         let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let endpoint_identity = EndpointIdentity::from_str(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
         let remote_addr: SocketAddr = "203.0.113.11:443".parse().unwrap();
@@ -2994,7 +2994,7 @@ mod tests {
     #[test]
     fn relay_tunnel_lifecycle_logs_keep_remote_addresses_out_of_info_and_warn_lines() {
         let endpoint_identity = EndpointIdentity::from_str(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
         let first_remote_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
@@ -3023,7 +3023,7 @@ mod tests {
     fn unauthorized_tunnel_diagnostics_stay_concise_at_warn_and_keep_debug_detail() {
         let configured_relay_addr = "tunnel.example.test:443";
         let endpoint_identity = EndpointIdentity::from_str(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .unwrap();
 

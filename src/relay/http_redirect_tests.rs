@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const RELAY: &str = "tunnel.example.test";
-const IDENTITY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 struct Fixture {
     redirect: SocketAddr,

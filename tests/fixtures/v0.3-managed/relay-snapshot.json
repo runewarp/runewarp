@@ -9,8 +9,8 @@
           "api.example.com"
         ],
         "authorized_identities": [
-          "4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
-          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
+          "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         ],
         "http_redirect": true
       },
@@ -20,7 +20,7 @@
           "admin.example.com"
         ],
         "authorized_identities": [
-          "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+          "rwid_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         ],
         "http_redirect": false
       }

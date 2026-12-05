@@ -197,9 +197,9 @@ module Runewarp
       FileUtils.cp(File.join(example_dir, "endpoint", "config.toml.template"), paths[:endpoint_config_path])
     end
 
-    # SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp identity show` prints.
+    # `rwid_` and the SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp identity show` prints.
     def endpoint_identity_fingerprint(key_path)
-      Digest::SHA256.hexdigest(OpenSSL::PKey.read(File.read(key_path)).public_to_der)
+      "rwid_#{Digest::SHA256.hexdigest(OpenSSL::PKey.read(File.read(key_path)).public_to_der)}"
     end
 
     def write_compose_env(example_dir, image_ref)

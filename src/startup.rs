@@ -2329,7 +2329,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![
                     EndpointIdentity::from_str(
-                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                     )
                     .unwrap(),
                 ],

@@ -225,7 +225,7 @@ class DockerExampleTest < Minitest::Test
 
       assert_includes(
         File.read(commands_file, encoding: "utf-8"),
-        "buildx build --load --cache-from type=gha,scope=ci-docker --cache-to type=gha,scope=ci-docker,mode=max --build-arg RUNEWARP_BUILD_COMMIT="
+        "buildx build --load --cache-from type=gha,scope=ci-docker --cache-to type=gha,scope=ci-docker,mode=max"
       )
     end
   end

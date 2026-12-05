@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require_relative "../lib/runewarp"
 
 class ReleaseDocsTest < Minitest::Test
   def write_repo_files(repo_root, version:, changelog:)
@@ -78,16 +79,59 @@ class ReleaseDocsTest < Minitest::Test
 
   def test_render_release_notes_outputs_the_changelog_entry_and_install_appendix
     Dir.mktmpdir do |repo_root|
-      write_repo_files(repo_root, version: "0.1.0", changelog: release_notes_changelog)
-      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.1.0")
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.3.0")
       assert(result.success?, result.stderr)
       assert_includes(result.stdout, "\n## Added\n")
       refute_includes(result.stdout, "\n### Added\n")
       assert_includes(result.stdout, "- Public release metadata contract.")
       assert_includes(result.stdout, "\n## Security\n")
       assert_includes(result.stdout, "## Install")
-      assert_includes(result.stdout, "cargo install --version 0.1.0 runewarp")
-      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.1.0")
+      assert_includes(result.stdout, "nix run github:runewarp/runewarp/v0.3.0")
+      assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
+      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0")
+      if Runewarp::CratesIo.publishing_paused?
+        refute_includes(result.stdout, "cargo install --version 0.3.0 runewarp")
+      else
+        assert_includes(result.stdout, "cargo install --version 0.3.0 runewarp")
+      end
+    end
+  end
+
+  def test_render_release_notes_omits_nix_for_pre_flake_releases
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.2.0", changelog: release_notes_changelog_for("0.2.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.2.0")
+      assert(result.success?, result.stderr)
+      refute_includes(result.stdout, "nix run")
+      assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.2.0 --locked")
+      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.2.0")
+    end
+  end
+
+  def test_render_release_notes_omits_crates_io_install_while_paused_and_includes_it_when_enabled
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+
+      paused_notes = Runewarp::ReleaseDocs.render_release_notes(
+        repo_root: repo_root,
+        version: "0.3.0",
+        crates_io_paused: true
+      )
+      refute_includes(paused_notes, "cargo install --version 0.3.0 runewarp")
+      assert_includes(paused_notes, "nix run github:runewarp/runewarp/v0.3.0")
+      assert_includes(paused_notes, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
+      assert_includes(paused_notes, "docker pull runewarp/runewarp:0.3.0")
+
+      enabled_notes = Runewarp::ReleaseDocs.render_release_notes(
+        repo_root: repo_root,
+        version: "0.3.0",
+        crates_io_paused: false
+      )
+      assert_includes(enabled_notes, "cargo install --version 0.3.0 runewarp")
+      assert_includes(enabled_notes, "nix run github:runewarp/runewarp/v0.3.0")
+      assert_includes(enabled_notes, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
+      assert_includes(enabled_notes, "docker pull runewarp/runewarp:0.3.0")
     end
   end
 
@@ -106,23 +150,26 @@ class ReleaseDocsTest < Minitest::Test
 
   def test_render_release_notes_lists_archives_packages_manifest_and_attestation_check_when_carried
     Dir.mktmpdir do |repo_root|
-      write_repo_files(repo_root, version: "0.1.0", changelog: release_notes_changelog)
-      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.1.0", "--with-archives")
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.3.0", "--with-archives")
       assert(result.success?, result.stderr)
       %w[aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu].each do |target|
-        assert_includes(result.stdout, "runewarp-0.1.0-#{target}.tar.gz")
+        assert_includes(result.stdout, "runewarp-0.3.0-#{target}.tar.gz")
       end
-      assert_includes(result.stdout, "runewarp_0.1.0_amd64.deb")
-      assert_includes(result.stdout, "runewarp_0.1.0_arm64.deb")
-      assert_includes(result.stdout, "runewarp-0.1.0-1.x86_64.rpm")
-      assert_includes(result.stdout, "runewarp-0.1.0-1.aarch64.rpm")
-      assert_includes(result.stdout, "sudo apt install ./runewarp_0.1.0_amd64.deb")
-      assert_includes(result.stdout, "sudo dnf install ./runewarp-0.1.0-1.x86_64.rpm")
-      assert_includes(result.stdout, "runewarp-0.1.0-sha256sums.txt")
-      assert_includes(result.stdout, "sha256sum --ignore-missing -c runewarp-0.1.0-sha256sums.txt")
-      assert_includes(result.stdout, "gh attestation verify runewarp-0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp")
+      assert_includes(result.stdout, "runewarp_0.3.0_amd64.deb")
+      assert_includes(result.stdout, "runewarp_0.3.0_arm64.deb")
+      assert_includes(result.stdout, "runewarp-0.3.0-1.x86_64.rpm")
+      assert_includes(result.stdout, "runewarp-0.3.0-1.aarch64.rpm")
+      assert_includes(result.stdout, "sudo apt install ./runewarp_0.3.0_amd64.deb")
+      assert_includes(result.stdout, "sudo dnf install ./runewarp-0.3.0-1.x86_64.rpm")
+      assert_includes(result.stdout, "runewarp-0.3.0-sha256sums.txt")
+      assert_includes(result.stdout, "sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt")
+      assert_includes(result.stdout, "gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp")
       assert_includes(result.stdout, "glibc 2.31")
-      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.1.0")
+      assert_includes(result.stdout, "Or install with Nix, Cargo, or Docker:")
+      assert_includes(result.stdout, "nix run github:runewarp/runewarp/v0.3.0")
+      assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
+      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0")
     end
   end
 
@@ -177,7 +224,11 @@ class ReleaseDocsTest < Minitest::Test
   end
 
   def release_notes_changelog
-    "#{changelog_prelude}## [0.1.0] - 2026-05-29\n\n### Added\n\n- Public release metadata contract.\n\n### Security\n\n- Stable trust boundaries.\n"
+    release_notes_changelog_for("0.1.0")
+  end
+
+  def release_notes_changelog_for(version)
+    "#{changelog_prelude}## [#{version}] - 2026-05-29\n\n### Added\n\n- Public release metadata contract.\n\n### Security\n\n- Stable trust boundaries.\n"
   end
 
   def near_match_changelog

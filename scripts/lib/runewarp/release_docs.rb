@@ -2,6 +2,8 @@
 
 module Runewarp
   module ReleaseDocs
+    FIRST_NIX_FLAKE_VERSION = Gem::Version.new("0.3.0")
+
     module_function
 
     def validate_metadata!(mode:, repo_root:, tag_repo_root: nil, release_tag: nil)
@@ -64,7 +66,7 @@ module Runewarp
 
     # Renders the release body. with_archives adds the archive downloads, manifest and
     # attestation check; pass it only for a release that carries those assets.
-    def render_release_notes(repo_root:, version:, with_archives: false)
+    def render_release_notes(repo_root:, version:, with_archives: false, crates_io_paused: CratesIo.publishing_paused?)
       changelog_path = File.join(repo_root, "CHANGELOG.md")
       Core.die("CHANGELOG.md is required at #{changelog_path}") unless File.file?(changelog_path)
 
@@ -76,7 +78,20 @@ module Runewarp
 
       install = +"#{release_body}\n\n## Install\n\n"
       install << archive_install_notes(version) if with_archives
-      install << "```bash\ncargo install --version #{version} runewarp\ndocker pull runewarp/runewarp:#{version}\n```\n"
+      install << "```bash\n#{install_commands(version, crates_io_paused: crates_io_paused).join("\n")}\n```\n"
+    end
+
+    def install_commands(version, crates_io_paused:)
+      commands = []
+      commands << "nix run github:runewarp/runewarp/v#{version}" if nix_flake_available?(version)
+      commands << "cargo install --version #{version} runewarp" unless crates_io_paused
+      commands << "cargo install --git https://github.com/runewarp/runewarp --tag v#{version} --locked"
+      commands << "docker pull runewarp/runewarp:#{version}"
+      commands
+    end
+
+    def nix_flake_available?(version)
+      Gem::Version.correct?(version) && Gem::Version.new(version) >= FIRST_NIX_FLAKE_VERSION
     end
 
     def archive_install_notes(version)
@@ -97,7 +112,7 @@ module Runewarp
       notes << "```bash\nsudo apt install ./#{deb_amd64}\nsudo dnf install ./#{rpm_x86_64}\n```\n\n"
       notes << "Check a download against the manifest and its build provenance:\n\n"
       notes << "```bash\nsha256sum --ignore-missing -c #{manifest}\ngh attestation verify #{linux} --repo runewarp/runewarp\n```\n\n"
-      notes << "Or install with Cargo or Docker:\n\n"
+      notes << (nix_flake_available?(version) ? "Or install with Nix, Cargo, or Docker:\n\n" : "Or install with Cargo or Docker:\n\n")
     end
   end
 end

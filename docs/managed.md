@@ -2,7 +2,10 @@
 
 This is the Core contract for **Managed mode**: how a Runewarp **Relay** or **Endpoint instance** talks to a **Control** service, applies versioned full-input snapshots, and reports its state, including the successfully applied opaque revision.
 
-Use it when you operate managed Relay or Endpoint runtimes, or when you implement a compatible Control service. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`CONTEXT.md`](../CONTEXT.md).
+> [!TIP]
+> Running a Managed Endpoint against an existing Control? You need only the [Managed mode walkthrough](usage.md#managed-mode-connect-to-a-control) and the [configuration reference](configuration.md). This document is the wire contract for Control implementers.
+
+Use it when you implement a compatible Control service or integrate Core runtimes with one. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`CONTEXT.md`](../CONTEXT.md).
 
 This document describes what Core implements today. Product policy (lifecycle labels, persistence, certificate issuance, identity cardinality) is out of scope and called out explicitly.
 
@@ -24,7 +27,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | [`sse.md`](sse.md) | SSE profile shared by the downlink and the Tunnel event stream |
 | [`security.md`](security.md) | Authentication and revocation boundaries |
 | [`configuration.md`](configuration.md) | Root `control`, `ca-file`, identity keys, and validation |
-| [`usage.md`](usage.md) | Operator workflows and static-first setup |
+| [`usage.md`](usage.md) | Operator workflows for Static and Managed setup |
 | [`CONTEXT.md`](../CONTEXT.md) | Canonical domain vocabulary |
 | [`roadmap.md`](roadmap.md) | Forward-looking work outside this implemented contract |
 
@@ -66,7 +69,7 @@ Managed mode is enabled when an effective Control address is present after confi
 | Mode switch | Static↔managed requires config replacement plus process restart; no in-process switch or static fallback |
 | Restart | Applied input and revision are memory-only; a fresh process waits for a new first snapshot |
 
-Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md). The two roles keep separate key files, so a Relay and an Endpoint on one host never share an identity fingerprint. See [Managed Relay setup](usage.md#managed-relay-setup) for creating the Relay key.
+Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md). The two roles keep separate key files, so a Relay and an Endpoint on one host never share an identity fingerprint. See [Run a Managed Relay](usage.md#run-a-managed-relay) for creating the Relay key.
 
 ## Trust and identities
 
@@ -100,6 +103,8 @@ Core does not follow redirects, honor `Retry-After`, or attach runtime-instance 
 | Endpoint | `GET` | `/v1/endpoint/events` | same | same |
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
+
+Core v0.3 removed the v0.2 paths `/v1/server/*` and `/v1/client/*` with no alias. The v0.2 input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `hostnames`, `authorized_identities`, or `relays` fails validation as missing those fields. Core never emits the v0.2 Endpoint state field `servers`.
 
 SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, and wrong media types all fail the session and trigger reconnect. A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
 
@@ -290,6 +295,8 @@ The snapshot byte limit is checked before any parsing. Core then decodes `input`
 
 Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
 
+Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event-type-bytes`, `sse-event-data-bytes`, `snapshot-bytes`, `revision-chars`, `tunnels`, `hostnames-total`, `hostnames-per-tunnel`, `authorized-identities-total`, `authorized-identities-per-tunnel`, and `relay-addresses`.
+
 ## Timing and reconnect
 
 | Window | Value | Notes |
@@ -430,6 +437,21 @@ Successful response: `204` with an empty body.
 | Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
 
 Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
+
+### Wire fixtures
+
+Canonical JSON for each role and direction lives in [`tests/fixtures/v0.3-managed/`](../tests/fixtures/v0.3-managed/), and Core's parsing and serialization tests run against it. Control implementers can use the same files as conformance fixtures:
+
+| Fixture | Direction | Covers |
+| --- | --- | --- |
+| `relay-snapshot.json` | `GET /v1/relay/events` snapshot | Several Tunnels, `http_redirect` both ways, and `replacement_generation` |
+| `relay-snapshot-drain.json` | `GET /v1/relay/events` snapshot | Empty `tunnels` with `drain: true` |
+| `relay-state.json` | `PUT /v1/relay/state` body | Connected and unconnected Tunnels with in-flight Visitors |
+| `relay-state-quiescent.json` | `PUT /v1/relay/state` body | Reported quiescence after a drain |
+| `endpoint-snapshot.json` | `GET /v1/endpoint/events` snapshot | `relays` with the default port and an explicit port |
+| `endpoint-snapshot-empty.json` | `GET /v1/endpoint/events` snapshot | Empty `relays` assignment |
+| `endpoint-state.json` | `PUT /v1/endpoint/state` body | One connected generation, overlapping handover generations, and an unconnected Relay |
+| `endpoint-state-empty.json` | `PUT /v1/endpoint/state` body | Empty `relays` map |
 
 ## Interoperability checklist for Control
 

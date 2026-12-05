@@ -1,0 +1,158 @@
+name: Nix
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - flake.nix
+      - flake.lock
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - .github/workflows/nix.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  nix-x86_64-linux:
+    name: Nix (x86_64-linux)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run nix flake check
+        run: nix flake check --no-write-lock-file --print-build-logs
+
+      - name: Verify nix run --version
+        run: |
+          actual="$(nix run . -- --version)"
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          commit="$(git rev-parse HEAD)"
+          if [[ "$version" == *-dev ]]; then
+            expected="runewarp ${version} (${commit:0:12})"
+          else
+            expected="runewarp ${version}"
+          fi
+          printf 'Version output: %s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+
+  nix-aarch64-linux:
+    name: Nix (aarch64-linux)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run nix flake check
+        run: nix flake check --no-write-lock-file --print-build-logs
+
+      - name: Verify nix run --version
+        run: |
+          actual="$(nix run . -- --version)"
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          commit="$(git rev-parse HEAD)"
+          if [[ "$version" == *-dev ]]; then
+            expected="runewarp ${version} (${commit:0:12})"
+          else
+            expected="runewarp ${version}"
+          fi
+          printf 'Version output: %s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+
+  nix-aarch64-darwin:
+    name: Nix (aarch64-darwin)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run nix flake check
+        run: nix flake check --no-write-lock-file --print-build-logs
+
+      - name: Verify nix run --version
+        run: |
+          actual="$(nix run . -- --version)"
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          commit="$(git rev-parse HEAD)"
+          if [[ "$version" == *-dev ]]; then
+            expected="runewarp ${version} (${commit:0:12})"
+          else
+            expected="runewarp ${version}"
+          fi
+          printf 'Version output: %s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+
+  nix:
+    name: Nix
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs:
+      - nix-x86_64-linux
+      - nix-aarch64-linux
+      - nix-aarch64-darwin
+    steps:
+      - name: Enforce aggregate success
+        env:
+          X86_64_LINUX_RESULT: ${{ needs.nix-x86_64-linux.result }}
+          AARCH64_LINUX_RESULT: ${{ needs.nix-aarch64-linux.result }}
+          AARCH64_DARWIN_RESULT: ${{ needs.nix-aarch64-darwin.result }}
+        run: |
+          for check in \
+            "nix-x86_64-linux:$X86_64_LINUX_RESULT" \
+            "nix-aarch64-linux:$AARCH64_LINUX_RESULT" \
+            "nix-aarch64-darwin:$AARCH64_DARWIN_RESULT"; do
+            name="${check%%:*}"
+            result="${check#*:}"
+            if [[ "$result" != "success" ]]; then
+              printf 'error: required job %s finished with %s\n' "$name" "$result" >&2
+              exit 1
+            fi
+          done

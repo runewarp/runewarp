@@ -32,6 +32,14 @@ class WorkflowContractTest < Minitest::Test
     @archive_check_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "archive-check.yml"), encoding: "utf-8")
   end
 
+  def nix_workflow
+    @nix_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "nix.yml"), encoding: "utf-8")
+  end
+
+  def nix_jobs
+    @nix_jobs ||= YAML.safe_load(nix_workflow).fetch("jobs")
+  end
+
   STAGE_RELEASE_IF = "${{ !cancelled() && (github.event_name == 'push' || inputs.mode == 'publish') && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-release.outputs.signature_verified == 'true' && (needs.archive-attest.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.archive-attest.result == 'skipped')) }}"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
 
@@ -315,6 +323,10 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(images_workflow, "runs-on: ubuntu-24.04-arm")
     assert_includes(release_workflow, "runs-on: ubuntu-26.04")
     refute_includes(release_workflow, "runs-on: ubuntu-latest")
+    assert_includes(nix_workflow, "runs-on: ubuntu-26.04")
+    assert_includes(nix_workflow, "runs-on: ubuntu-26.04-arm")
+    refute_includes(nix_workflow, "runs-on: ubuntu-latest")
+    refute_includes(nix_workflow, "runs-on: ubuntu-24.04-arm")
   end
 
   def test_ci_and_images_share_the_trusted_main_docker_cache_scope
@@ -425,6 +437,75 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "CHECK_NAME: CI\n          WORKFLOW_PATH: .github/workflows/ci.yml\n          WORKFLOW_EVENT: push\n        run: ./scripts/check-github-check-run")
   end
 
+  def test_release_workflow_accepts_nix_proof_only_from_the_nix_push_workflow
+    gate_steps = steps_named(release_jobs.fetch("gate"))
+    nix_step = gate_steps.fetch("Verify prior green Nix")
+
+    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", nix_step["if"])
+    assert_equal("./scripts/check-github-check-run", nix_step["run"])
+    assert_equal("Nix", nix_step.dig("env", "CHECK_NAME"))
+    assert_equal(".github/workflows/nix.yml", nix_step.dig("env", "WORKFLOW_PATH"))
+    assert_equal("push", nix_step.dig("env", "WORKFLOW_EVENT"))
+    assert_equal("${{ steps.release-source.outputs.release_commit }}", nix_step.dig("env", "COMMIT_SHA"))
+  end
+
+  def test_release_workflow_checks_public_tag_via_nix_on_all_three_systems
+    nix_tag = release_jobs.fetch("nix-tag-check")
+    matrix = nix_tag.dig("strategy", "matrix", "include")
+
+    assert_equal(["gate"], nix_tag["needs"])
+    assert_equal("github.event_name == 'push'", nix_tag["if"])
+    assert_equal({ "contents" => "read" }, nix_tag["permissions"])
+    assert_equal("${{ matrix.runner }}", nix_tag["runs-on"])
+    assert_equal(
+      [
+        { "system" => "x86_64-linux", "runner" => "ubuntu-26.04" },
+        { "system" => "aarch64-linux", "runner" => "ubuntu-26.04-arm" },
+        { "system" => "aarch64-darwin", "runner" => "macos-26" }
+      ],
+      matrix
+    )
+    install_step = steps_named(nix_tag).fetch("Install Nix")
+    assert_match(%r{\Acachix/install-nix-action@\h{40}\z}, install_step["uses"])
+    run_step = steps_named(nix_tag).fetch("Verify public Nix tag")
+    assert_includes(run_step["run"], 'nix run "github:${REPOSITORY}/${RELEASE_TAG}" -- --version')
+    assert_equal("${{ needs.gate.outputs.release_tag }}", run_step.dig("env", "RELEASE_TAG"))
+    assert_equal("${{ needs.gate.outputs.release_version }}", run_step.dig("env", "RELEASE_VERSION"))
+  end
+
+  def test_nix_workflow_runs_flake_check_and_version_smoke_on_three_platforms_with_aggregate_job
+    workflow = YAML.safe_load(nix_workflow)
+    triggers = workflow.fetch(true) # YAML reads the bare `on` key as true
+
+    assert_equal("Nix", workflow["name"])
+    assert_equal({ "branches" => ["main"] }, triggers["push"])
+    assert_equal(
+      %w[flake.nix flake.lock Cargo.toml Cargo.lock build.rs .github/workflows/nix.yml],
+      triggers.dig("pull_request", "paths")
+    )
+    assert_equal({ "contents" => "read" }, workflow["permissions"])
+
+    expected_platforms = {
+      "nix-x86_64-linux" => "ubuntu-26.04",
+      "nix-aarch64-linux" => "ubuntu-26.04-arm",
+      "nix-aarch64-darwin" => "macos-26"
+    }
+    expected_platforms.each do |job_id, runner|
+      job = nix_jobs.fetch(job_id)
+      steps = steps_named(job)
+
+      assert_equal(runner, job["runs-on"])
+      assert_match(%r{\Acachix/install-nix-action@\h{40}\z}, steps.fetch("Install Nix")["uses"])
+      assert_includes(steps.fetch("Run nix flake check")["run"], "nix flake check")
+      assert_includes(steps.fetch("Verify nix run --version")["run"], "nix run . -- --version")
+    end
+
+    aggregate = nix_jobs.fetch("nix")
+    assert_equal("Nix", aggregate["name"])
+    assert_equal("always()", aggregate["if"])
+    assert_equal(expected_platforms.keys, aggregate["needs"])
+  end
+
   def test_images_workflow_names_the_built_commit_and_records_the_index_digest
     assert_includes(images_workflow, "run-name: Images for ${{ github.event.workflow_run.head_sha }}\n")
     assert_includes(images_workflow, "  images:\n    name: Images\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - merge\n")
@@ -505,7 +586,7 @@ class WorkflowContractTest < Minitest::Test
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments
-    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow }
+    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow }
     workflows.each do |name, workflow|
       workflow.lines.grep(/uses: [^.]/).each do |line|
         assert_match(/@\h{40} # v\d/, line, "#{name} must pin every action to a full SHA: #{line}")

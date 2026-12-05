@@ -7,7 +7,7 @@ This is the human runbook for stable releases: prerequisites, actions, verificat
 Runewarp treats a stable release as one sequence:
 
 1. Open a **Release-prep PR** that prepares the versioned release metadata.
-2. Merge that PR to `main` and wait for the aggregate `CI` check to finish green on the release commit.
+2. Merge that PR to `main` and wait for the aggregate `CI` and `Nix` checks (and `Images`) to finish green on the release commit.
 3. Optionally run a **Release rehearsal** through `workflow_dispatch` to prove the candidate release metadata and gates without publishing.
 4. Create and push an SSH-signed `vX.Y.Z` **Release tag** on that green `main` commit.
 5. Let the `Release` workflow build and verify the native release archives and publish crates.io (skipped while [crates.io publishing is paused](#cratesio-publishing-pause)), then promote the verified trusted main-image digest into the stable Docker tags and sign it, then attest the archives and stage them on a draft GitHub Release.
@@ -30,9 +30,10 @@ Before cutting a stable release, make sure all of these are already true:
 | Tag immutability | Docker Hub tag immutability is on for version and commit tags; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
 | CI | The aggregate `CI` check from the `CI` push run on `main` is green on the release commit before the release tag is pushed. |
+| Nix | The aggregate `Nix` check from the `Nix` push run on `main` is green on the release commit before the release tag is pushed. |
 | Images | The latest `Images for <release commit>` run succeeded: it published, smoke tested by digest and merged the image lineage and recorded the merged index digest. `Release` re-checks that digest's content and provenance against the tagged commit before promotion. Runs that predate digest recording can't be released; cut the release from a commit whose `Images` run recorded a digest. |
 
-The automation revalidates signed-tag, trusted-commit, prior-CI, published-image lineage, and secret-scope requirements. It counts a `CI` check or `Images` run only when it comes from this repository's own workflow run for the release commit, so a same-named check from another app or workflow doesn't help. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
+The automation revalidates signed-tag, trusted-commit, prior-CI, prior-Nix, published-image lineage, and secret-scope requirements. It counts a `CI` check, `Nix` check, or `Images` run only when it comes from this repository's own workflow run for the release commit, so a same-named check from another app or workflow doesn't help. See [Release workflow](release-automation.md#release-workflow) and [Release environment and secrets](release-automation.md#release-environment-and-secrets) for those mechanics.
 
 ## Release-prep PR
 
@@ -41,8 +42,8 @@ The release-prep PR is where the release candidate becomes reviewable.
 1. Update `Cargo.toml` and `Cargo.lock` to the target stable version.
 2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and a PR reference on each retained bullet.
 3. Review the release-facing docs and examples so they match the release claims.
-4. Review `Dockerfile` base-image digests and the `LINUX_BUILDER_IMAGE` digest in `.github/workflows/archives.yml` deliberately. Refresh them only when you intend to ship the newer base image or builder in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`.
-5. Merge the PR to `main` only after the aggregate `CI` check is green.
+4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` digest in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
+5. Merge the PR to `main` only after the aggregate `CI` and `Nix` checks are green.
 
 If the repo is already on a stable version because the post-release rollover has not happened yet, do the rollover first and then prepare the next stable release from the resulting `-dev` state.
 
@@ -73,6 +74,7 @@ Once the candidate is green, cut the real stable release:
    - Docker Hub has the released `X.Y.Z`, `X.Y`, `X`, and `latest` tags, and the `Promote Docker Hub release tags` log ends with `done: release signature is verified`.
    - crates.io serves the released `runewarp` version, unless crates.io publishing is paused.
    - GitHub shows a draft release for `vX.Y.Z` holding the three `runewarp-X.Y.Z-<target>.tar.gz` archives and `runewarp-X.Y.Z-sha256sums.txt`, and the `Stage GitHub release draft` log ends with `done: draft release vX.Y.Z holds every release asset`.
+   - The post-tag `Verify Nix tag` jobs passed on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, proving `nix run github:runewarp/runewarp/vX.Y.Z -- --version` prints `runewarp X.Y.Z`.
    - Spot-check one archive from the draft: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`, `sha256sum -c runewarp-X.Y.Z-sha256sums.txt` in that directory, and `gh attestation verify <archive> --repo runewarp/runewarp`.
 
 The pushed stable tag remains the primary publish trigger. Manual dispatch also supports a real `publish` mode for rerunning the current release automation against an existing trusted tag.
@@ -89,7 +91,7 @@ Use manual publish when the tag already exists and you need the current release 
 
 Manual publish never builds or attests archives: a dispatch runs on `main`, so its provenance couldn't name the tag. It fails if the tag run never uploaded verified archives, for example because the tag gate failed before the build, or if the tag run's archive attestation didn't finish. Rerun the tag run's failed jobs instead; the rerun builds archives only if none exist and reuses them otherwise. If the tag run's archives have expired (after 90 days), treat the version as spent and cut a new patch release.
 
-Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets the index digest that the commit's trusted `Images` run recorded, after re-verifying both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must point exactly at an index that a successful `Images` run for the commit recorded, and the GitHub Release is only touched after the release signature verifies. If a run stops with `promotion would publish another index`, no Docker tag changed: fix the automation on `main` and rerun manual publish. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
+Manual publish applies the same signed-tag, trusted-commit, prior-green-`CI`, prior-green-`Nix`, successful-`Images`, and trusted-image-lineage checks as the normal tag-driven release path. The workflow definition, Ruby release helpers, and release notes come from the current `main`, while crate publication still targets the selected release tag's source tree and Docker promotion still targets the index digest that the commit's trusted `Images` run recorded, after re-verifying both architectures, its provenance and its baked-in 12-character commit SHA. An existing `X.Y.Z` Docker tag must point exactly at an index that a successful `Images` run for the commit recorded, and the GitHub Release is only touched after the release signature verifies. If a run stops with `promotion would publish another index`, no Docker tag changed: fix the automation on `main` and rerun manual publish. If the GitHub release already exists, the workflow updates its title and notes to match the current rendered changelog entry for that version.
 
 ## Draft release and publication
 

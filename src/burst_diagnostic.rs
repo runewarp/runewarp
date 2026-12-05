@@ -456,25 +456,15 @@ pub(crate) fn classify(client: &ClientRecord, server: &ServerRecord) -> Attribut
     )
 }
 
-/// Visitor listener backlog for the burst harness; 0 keeps the product bind.
+/// Visitor listener backlog for the burst harness; 0 keeps the product backlog.
 static BACKLOG_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 
-/// The Relay's Visitor listener bind in tests. Without an override this is the product bind
-/// (`TcpListener::bind`, backlog 128). With one, it repeats Mio's bind (same address family,
-/// `SO_REUSEADDR`) with the requested backlog. The product listener is unchanged.
-pub(crate) async fn bind_visitor_listener(address: SocketAddr) -> io::Result<TcpListener> {
+/// The burst harness backlog that replaces the product Visitor listener backlog, for example
+/// 128 to reproduce Tokio's default.
+pub(crate) fn backlog_override() -> Option<u32> {
     match BACKLOG_OVERRIDE.load(Ordering::Relaxed) {
-        0 => TcpListener::bind(address).await,
-        backlog => {
-            let socket = if address.is_ipv4() {
-                TcpSocket::new_v4()?
-            } else {
-                TcpSocket::new_v6()?
-            };
-            socket.set_reuseaddr(true)?;
-            socket.bind(address)?;
-            socket.listen(backlog)
-        }
+        0 => None,
+        backlog => Some(backlog),
     }
 }
 
@@ -812,7 +802,10 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
             .count();
         let duplicate_ports = attempts.len() - ports.len();
         let backlog_label = if backlog == 0 {
-            "128 (product default)".to_owned()
+            format!(
+                "{} (product default)",
+                crate::relay::VISITOR_LISTENER_BACKLOG
+            )
         } else {
             backlog.to_string()
         };

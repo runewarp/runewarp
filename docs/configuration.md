@@ -229,6 +229,8 @@ visitor-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
 ```
 
+Each Visitor listener requests a listen backlog of 4,096 connections waiting for accept; the kernel clamps it to `net.core.somaxconn` on Linux or `kern.ipc.somaxconn` on macOS (see [Prepare DNS and deployment](usage.md#6-prepare-dns-and-deployment)). HTTP redirect listeners keep Tokio's default of 128.
+
 ### Endpoint keys (`config.toml`)
 
 | Key | Required | Notes |

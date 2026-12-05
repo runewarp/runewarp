@@ -12,11 +12,14 @@ mod readiness;
 mod reaped_tasks;
 mod tunnel_pool;
 mod tunnel_router;
+mod visitor_listener;
 mod visitor_stream;
 
 pub use self::authorization::{AuthorizationSnapshot, RelayAuthorization};
 pub(crate) use self::http_redirect::HttpRedirectSettings;
 pub use self::managed_adapter::RelayAuthorizationAdapter;
+#[cfg(test)]
+pub(crate) use self::visitor_listener::VISITOR_LISTENER_BACKLOG;
 pub use crate::relay_admission::RelayAdmission;
 
 use std::future::Future;
@@ -441,11 +444,7 @@ impl Relay {
         // collections on an error releases every earlier socket reservation.
         let mut visitor_listeners = Vec::new();
         for address in config.visitor_bind_addrs {
-            #[cfg(not(test))]
-            let bound = TcpListener::bind(address).await;
-            #[cfg(test)]
-            let bound = crate::burst_diagnostic::bind_visitor_listener(address).await;
-            let listener = bound.map_err(|source| {
+            let listener = visitor_listener::bind_visitor_listener(address).map_err(|source| {
                 io::Error::new(
                     source.kind(),
                     format!("failed to bind visitor-listeners {address}: {source}"),

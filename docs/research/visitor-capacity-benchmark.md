@@ -549,7 +549,7 @@ Recorded for [#268](https://github.com/runewarp/runewarp/issues/268) at `5bb0ce5
 RUNEWARP_BURST_VISITORS=2000 RUNEWARP_BURST_BACKLOG=4096 cargo test --release --lib burst_diagnostic::visitor_burst_attribution -- --ignored --exact --nocapture
 ```
 
-Omit `RUNEWARP_BURST_BACKLOG` (or leave it empty) for the product bind, which is Tokio's `TcpListener::bind` with backlog 128 on every OS. With a value, the Relay's Visitor listener repeats Mio's bind (same address family, `SO_REUSEADDR`) with that backlog. This override and every hook compile only under `cfg(test)`; the product listener is unchanged.
+Omit `RUNEWARP_BURST_BACKLOG` (or leave it empty) for the product bind. With a value, the Relay's Visitor listener binds with that backlog instead. The runs below predate [#361](https://github.com/runewarp/runewarp/issues/361), when the product bind was Tokio's `TcpListener::bind` with backlog 128 on every OS; it now requests 4096, so set `RUNEWARP_BURST_BACKLOG=128` to repeat the 128 runs. This override and every hook compile only under `cfg(test)`.
 
 ### Method
 
@@ -608,6 +608,8 @@ Two earlier macOS debugging iterations are also kept. In the first, the 500 and 
 
 ### Outcome for [#361](https://github.com/runewarp/runewarp/issues/361)
 
-On Linux, the default backlog of 128 is a demonstrated listen-queue defect for unpaced bursts: multi-second connect latency, and loss under an eight-second client deadline. A raised backlog removes both on the same kernel and namespace. This is the evidence #361 needs for a Linux Visitor-listener backlog change. #361 must still add its own Linux regression, red at 128 and green at the raised value through the production bind. On macOS, the backlog is capped by `kern.ipc.somaxconn`, so only operator documentation applies there.
+On Linux, the default backlog of 128 is a demonstrated listen-queue defect for unpaced bursts: multi-second connect latency, and loss under an eight-second client deadline. A raised backlog removes both on the same kernel and namespace. This was the evidence for #361's Linux Visitor-listener backlog change. On macOS, the backlog is capped by `kern.ipc.somaxconn`, so only operator documentation applies there.
+
+#361 shipped this: the Relay binds every Visitor listener with backlog 4096, keeping Mio's address-family handling and `SO_REUSEADDR`, and the HTTP redirect listener keeps 128. Its Linux regression, `relay::visitor_listener::tests`, holds 200 connections in the accept queue before any accept and fails at 128 (129 queued) under the same container settings as above.
 
 A further observation, not fixed here: during the second debugging iteration, macOS sockets reset between kernel accept and Relay intake were most likely rejected as `parse_failed`, because `VisitorTcpAddresses::from_socket` calls `peer_addr`, which fails on a reset socket. Each such rejection also logs an unthrottled `rejected Visitor stream` warning. A reset Visitor is therefore counted as a parse failure, and a burst can log one warning per reset Visitor.

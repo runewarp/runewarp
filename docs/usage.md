@@ -167,6 +167,7 @@ Run the **Relay** on a machine with a public IP so **Visitors** and **Endpoint i
 - create an A/AAAA record for the **Relay hostname** pointing to that machine's public IP
 - point each **Public hostname** at the **Relay hostname** with a CNAME (or directly at the same IP)
 - allow Visitor and ACME traffic to reach every address in `visitor-listeners` over TCP (TCP 443 by default)
+- for bursty Visitor traffic, check the kernel's listen-queue cap: each Visitor listener requests a backlog of 4,096 connections waiting for accept, and the kernel clamps it to `net.core.somaxconn` on Linux (default 4,096) or `kern.ipc.somaxconn` on macOS (default 128). On macOS, a burst beyond the cap resets connections before the Relay accepts them, so raise `kern.ipc.somaxconn` on a macOS Relay that takes bursts of more than 128 Visitors
 - allow Endpoints to reach every address in `tunnel-listeners` over UDP (UDP 443 by default)
 - if deploying behind NAT, a load balancer, or port mapping, preserve both transports and map their external ports to the configured listeners
 

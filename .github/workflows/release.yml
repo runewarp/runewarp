@@ -119,6 +119,17 @@ jobs:
           WORKFLOW_EVENT: push
         run: ./scripts/check-github-check-run
 
+      - name: Verify prior green Nix
+        if: steps.release-metadata.outputs.workflow_mode == 'publish'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ steps.release-source.outputs.release_commit }}
+          CHECK_NAME: Nix
+          WORKFLOW_PATH: .github/workflows/nix.yml
+          WORKFLOW_EVENT: push
+        run: ./scripts/check-github-check-run
+
       - name: Resolve trusted Images lineage
         id: images-lineage
         if: steps.release-metadata.outputs.workflow_mode == 'publish'
@@ -364,3 +375,42 @@ jobs:
           RELEASE_NOTES_PATH: /tmp/release-notes.md
           REPOSITORY: ${{ github.repository }}
         run: ./scripts/stage-github-release --assets-dir "$PWD/dist"
+
+  nix-tag-check:
+    name: Verify Nix tag (${{ matrix.system }})
+    if: github.event_name == 'push'
+    needs:
+      - gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-26.04
+          - system: aarch64-linux
+            runner: ubuntu-26.04-arm
+          - system: aarch64-darwin
+            runner: macos-26
+    steps:
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+
+      - name: Verify public Nix tag
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
+        run: |
+          actual="$(nix run "github:${REPOSITORY}/${RELEASE_TAG}" -- --version)"
+          expected="runewarp ${RELEASE_VERSION}"
+          printf 'Version output: %s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi

@@ -4,11 +4,12 @@ This is the canonical automation contract for CI, publication gates, trust and c
 
 ## CI coverage
 
-The repository now uses four top-level workflows and one shared workflow:
+The repository now uses five top-level workflows and one shared workflow:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
+- `Nix` builds and smoke-tests the first-party Nix flake on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on every push to `main` and on pull requests that touch the flake or Rust build inputs (see [Nix workflow](#nix-workflow)).
 - `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, and records the merged index digest on its aggregate `Images` job.
-- `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag, and builds, verifies, attests and stages the [native release archives](#native-release-archives) on a draft GitHub Release.
+- `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag, builds, verifies, attests and stages the [native release archives](#native-release-archives) on a draft GitHub Release, and verifies the public Nix tag on all three supported systems.
 - `Archive check` runs the shared `Release archives` workflow read-only on pull requests that change release automation or build inputs (see [Archive check](#archive-check)).
 - `Release archives` (`.github/workflows/archives.yml`) is the shared `workflow_call` workflow that builds, smoke tests, packages and verifies the archives for one source commit. Only `Release` and `Archive check` call it.
 
@@ -53,6 +54,17 @@ The recorded index digest is the release handoff artifact. Only the `Images` job
 
 For warm trusted-`main` repeats, `Images` reads and refreshes the same trusted-`main` GitHub Actions Buildx cache namespace that the x64 `CI` Docker contract job warms first. Pull request Docker caches stay isolated per pull request and never cross into trusted publish jobs.
 
+## Nix workflow
+
+The first-party Nix flake (`flake.nix` and `flake.lock`) builds Runewarp from source for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux` and exposes `packages`, `apps`, and `checks` (with no devShell, overlay, or NixOS module):
+
+- `nixpkgs` follows the current stable branch (`nixos-26.11`), with no Rust overlay; `flake.lock` updates are manual and reviewed during release prep.
+- `buildRustPackage` builds from the checked-in `Cargo.lock` with one fixed output hash in `cargoLock.outputHashes` (`"h3-0.0.8"`) covering the single `runewarp/h3` fork commit. Refresh that hash in the same change whenever the `runewarp/h3` fork commit is bumped.
+- `RUNEWARP_BUILD_COMMIT` comes from `self.rev` on clean Git and GitHub inputs, so `-dev` builds report the exact flake revision (`runewarp X.Y.Z-dev (<12-char rev>)`) and stable versions print `runewarp X.Y.Z`. A dirty local tree falls back to its parent commit (`self.dirtyRev` without the `-dirty` suffix); that fallback is local-only.
+- The package derivation sets `doCheck = false` because `CI` already runs `cargo test`. The flake `checks` are the package build (`package`) and a `--version` smoke check (`version`).
+
+The `Nix` workflow (`.github/workflows/nix.yml`) runs on every push to `main` and on pull requests that touch `flake.nix`, `flake.lock`, `Cargo.toml`, `Cargo.lock`, `build.rs`, or `.github/workflows/nix.yml`. It has three native platform jobs (`ubuntu-26.04`, `ubuntu-26.04-arm`, and `macos-26`) and an aggregate `Nix` job. Each platform job installs Nix through a SHA-pinned `DeterminateSystems/nix-installer-action`, runs `nix flake check --no-write-lock-file --print-build-logs`, and runs `nix run . -- --version`, asserting the exact version string derived from `Cargo.toml` and `git rev-parse HEAD`.
+
 ## Release workflow
 
 The `Release` workflow has two entry paths:
@@ -67,7 +79,7 @@ For tag pushes and manual `publish`, the workflow:
 1. validates release metadata against the selected release source tree
 2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot publish branch-only commits
 3. verifies the SSH-signed tag against `.github/release-allowed-signers`
-4. verifies that the tagged commit already has a successful aggregate `CI` check run from the `.github/workflows/ci.yml` push run on `main`
+4. verifies that the tagged commit already has a successful aggregate `CI` check run from the `.github/workflows/ci.yml` push run on `main`, and a successful aggregate `Nix` check run from the `.github/workflows/nix.yml` push run on `main`
 5. runs `./scripts/resolve-images-lineage`, which lists this repository's `.github/workflows/images.yml` `workflow_run` runs on `main` named `Images for <tagged commit>`, ignores skipped runs, requires the latest remaining run to have succeeded and recorded one `Image index digest` annotation on its `Images` job, and hands every successful run's recorded digest to the Docker job, newest first, so release cannot promote a lineage whose publish-time smoke failed or never completed. The search covers the newest 1,000 `Images` runs, the most the GitHub API lists for a filtered query
 6. renders the changelog-driven release notes preview
 7. checks whether crates.io publishing is paused and whether the crates.io version already exists; if either is true, the real publish step is skipped, otherwise it publishes the crate
@@ -77,8 +89,9 @@ For tag pushes and manual `publish`, the workflow:
 11. looks up the cosign signature tag `sha256-<hex>.sig` for that digest on Docker Hub; when Docker Hub confirms it is missing, signs the digest keylessly with Sigstore; when it exists, requires it to verify for the expected [release identity](#release-signature-identity); any other lookup answer fails; and finishes by verifying the expected identity
 12. builds and verifies the [native release archives](#native-release-archives) from the gated release commit in parallel with the crates.io job; Docker promotion in steps 8 to 11 waits for that verification
 13. after the Docker job reports a verified signature, attests the archives and manifest, then stages them on a draft GitHub Release, which it never publishes (see [Draft GitHub Release](#draft-github-release))
+14. on tag pushes, runs `nix-tag-check` in parallel after the gate passes, executing `nix run github:runewarp/runewarp/vX.Y.Z -- --version` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` and requiring `runewarp X.Y.Z`
 
-A `CI` check run counts for step 4 only when the GitHub Actions app produced it and its details URL leads to this repository's own `push` run of `.github/workflows/ci.yml` for the tagged commit on `main`, in the same check suite. A same-named check from another app, workflow, fork, event or commit is ignored, and every check run that does count must be successful. In step 5, runs from another workflow file, a fork or another commit are likewise ignored. The workflow token has `actions: read` for these run lookups.
+A `CI` or `Nix` check run counts for step 4 only when the GitHub Actions app produced it and its details URL leads to this repository's own `push` run of `.github/workflows/ci.yml` or `.github/workflows/nix.yml` for the tagged commit on `main`, in the same check suite. A same-named check from another app, workflow, fork, event or commit is ignored, and every check run that does count must be successful. In step 5, runs from another workflow file, a fork or another commit are likewise ignored. The workflow token has `actions: read` for these run lookups.
 
 ### Image provenance
 
@@ -119,7 +132,7 @@ For manual `publish`, the workflow:
 
 1. runs the current workflow definition and scripts from `main`
 2. checks out the selected existing `vX.Y.Z` tag as the release source tree
-3. applies the same signed-tag, trusted-commit, prior-green-`CI`, and successful-`Images` checks as the tag-driven publish path
+3. applies the same signed-tag, trusted-commit, prior-green-`CI`, prior-green-`Nix`, and successful-`Images` checks as the tag-driven publish path
 4. skips an already-published crates.io version instead of publishing it again
 5. validates an existing Docker Hub release tag instead of promoting again: it must point exactly at an index digest that a successful `Images` run for the commit recorded, even if a newer `Images` run has since rebuilt the commit
 6. signs the release digest if a run was interrupted before signing, fails if its signature doesn't verify for the release identity, and verifies the release signature before the GitHub Release is touched

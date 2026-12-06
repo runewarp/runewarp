@@ -335,11 +335,24 @@ class AurTest < Minitest::Test
 
       assert_raises(Runewarp::Error) { Runewarp::Aur.build_ssh_env(dir, private_key: "") }
     end
+
+    # Verify temporary SSH key directory is deleted once with_git_ssh_env returns.
+    key_file_path = nil
+    Runewarp::Aur.with_git_ssh_env("ssh://aur@aur.archlinux.org/runewarp-bin.git", private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----") do |env|
+      cmd_tokens = Shellwords.split(env.fetch("GIT_SSH_COMMAND"))
+      key_file_path = cmd_tokens[cmd_tokens.index("-i") + 1]
+      assert(File.file?(key_file_path))
+    end
+    refute(File.exist?(key_file_path), "temporary SSH key file must be removed after git SSH command")
   end
 
   def test_alpm_version_ordering_matches_pacman_vercmp_and_epoch
     assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0.a", "1.0.0"), :>, 0)
     assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0", "1.0.0.a"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0", "0.4.+"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.+", "0.4.0"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0", "1.."), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1..", "1.0.0"), :<, 0)
     assert_operator(Runewarp::Aur.alpm_vercmp("1:0.1.0", "2.0.0"), :>, 0)
     assert_operator(Runewarp::Aur.alpm_vercmp("2.0.0", "1:0.1.0"), :<, 0)
     assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0dev", "0.3.0"), :>, 0)
@@ -460,11 +473,12 @@ class AurTest < Minitest::Test
         assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgrel=2\n")
         assert_includes(git_out(bare, "show", "master:.SRCINFO"), "pkgrel = 2")
 
-        # 5. Unexpected tracked file (including spaces) fails closed without deleting it
+        # 5. Unexpected tracked file (with tab to exercise git ls-files -z) fails closed without deleting it
         scratch = File.join(dir, "scratch")
         system("git", "clone", "-q", bare, scratch, exception: true)
-        File.write(File.join(scratch, "my extra.patch"), "keep\n", encoding: "utf-8")
-        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "my extra.patch", exception: true)
+        tab_file = "my\textra.patch"
+        File.write(File.join(scratch, tab_file), "keep\n", encoding: "utf-8")
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", tab_file, exception: true)
         system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "add extra", exception: true)
         system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
         sha_with_extra = git_out(bare, "rev-parse", "refs/heads/master")
@@ -482,11 +496,11 @@ class AurTest < Minitest::Test
             rpc_fetcher: owned_rpc
           )
         end
-        assert_includes(err.message, "my extra.patch")
+        assert_includes(err.message, tab_file)
         assert_equal(sha_with_extra, git_out(bare, "rev-parse", "refs/heads/master"))
 
         # Clean up extra file so subsequent version upgrade/downgrade checks proceed
-        system("git", "-C", scratch, "rm", "-q", "my extra.patch", exception: true)
+        system("git", "-C", scratch, "rm", "-q", tab_file, exception: true)
         system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "remove extra", exception: true)
         system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
 
@@ -527,10 +541,10 @@ class AurTest < Minitest::Test
         end
         assert_equal(sha_040, git_out(bare, "rev-parse", "refs/heads/master"))
 
-        # Epoch=1 in existing PKGBUILD blocks epoch-0 publish even with numerically higher pkgver
+        # Indented epoch=1 in existing PKGBUILD blocks epoch-0 publish even with numerically higher pkgver
         system("git", "-C", scratch, "pull", "-q", "origin", "master", exception: true)
         pkgbuild_path = File.join(scratch, "PKGBUILD")
-        File.write(pkgbuild_path, File.read(pkgbuild_path, encoding: "utf-8").sub("pkgver=0.4.0\n", "epoch=1\npkgver=0.1.0\n"), encoding: "utf-8")
+        File.write(pkgbuild_path, File.read(pkgbuild_path, encoding: "utf-8").sub("pkgver=0.4.0\n", "  epoch=1\npkgver=0.1.0\n"), encoding: "utf-8")
         system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "PKGBUILD", exception: true)
         system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "set epoch", exception: true)
         system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)

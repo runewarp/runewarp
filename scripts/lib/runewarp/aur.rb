@@ -197,9 +197,9 @@ module Runewarp
     end
 
     def extract_pkgbuild_version(content)
-      pkgver_matches = content.scan(/^pkgver=([^\s#]+)/).flatten
-      pkgrel_matches = content.scan(/^pkgrel=([^\s#]+)/).flatten
-      epoch_matches = content.scan(/^epoch=([^\s#]+)/).flatten
+      pkgver_matches = content.scan(/^\s*pkgver=([^\s#]+)/).flatten
+      pkgrel_matches = content.scan(/^\s*pkgrel=([^\s#]+)/).flatten
+      epoch_matches = content.scan(/^\s*epoch=([^\s#]+)/).flatten
       Core.die("could not determine existing pkgver from PKGBUILD") unless pkgver_matches.length == 1
       Core.die("could not determine existing pkgrel from PKGBUILD") unless pkgrel_matches.length == 1
       Core.die("ambiguous epoch in PKGBUILD") if epoch_matches.length > 1
@@ -214,6 +214,39 @@ module Runewarp
         epoch_str.to_i
       end
       [pkgver, pkgrel, epoch]
+    end
+
+    def extract_srcinfo_version(content)
+      pkgver_matches = content.scan(/^\s*pkgver\s*=\s*(\S+)/).flatten
+      pkgrel_matches = content.scan(/^\s*pkgrel\s*=\s*(\S+)/).flatten
+      epoch_matches = content.scan(/^\s*epoch\s*=\s*(\S+)/).flatten
+      Core.die("could not determine existing pkgver from .SRCINFO") unless pkgver_matches.length == 1
+      Core.die("could not determine existing pkgrel from .SRCINFO") unless pkgrel_matches.length == 1
+      Core.die("ambiguous epoch in .SRCINFO") if epoch_matches.length > 1
+
+      pkgver = pkgver_matches.first
+      pkgrel = validate_pkgrel!(pkgrel_matches.first)
+      epoch = if epoch_matches.empty?
+        0
+      else
+        epoch_str = epoch_matches.first
+        Core.die("invalid epoch in .SRCINFO: #{epoch_str.inspect}") unless epoch_str.match?(/\A\d+\z/)
+        epoch_str.to_i
+      end
+      [pkgver, pkgrel, epoch]
+    end
+
+    def extract_existing_version(existing_files)
+      pkg_tuple = extract_pkgbuild_version(existing_files.fetch("PKGBUILD"))
+      return pkg_tuple unless existing_files.key?(".SRCINFO")
+
+      srcinfo_tuple = extract_srcinfo_version(existing_files.fetch(".SRCINFO"))
+      return pkg_tuple if pkg_tuple == srcinfo_tuple
+
+      # Use the higher version so neither PKGBUILD nor .SRCINFO can mask a downgrade.
+      pkg_full = pkg_tuple[2] > 0 ? "#{pkg_tuple[2]}:#{pkg_tuple[0]}" : pkg_tuple[0]
+      src_full = srcinfo_tuple[2] > 0 ? "#{srcinfo_tuple[2]}:#{srcinfo_tuple[0]}" : srcinfo_tuple[0]
+      compare_versions(src_full, pkg_full) > 0 ? srcinfo_tuple : pkg_tuple
     end
 
     def generate_srcinfo!(pkgbuild_content)
@@ -357,7 +390,7 @@ module Runewarp
         desired_files = nil
 
         if !empty_repo && existing_files.key?("PKGBUILD")
-          existing_pkgver, existing_pkgrel, existing_epoch = extract_pkgbuild_version(existing_files.fetch("PKGBUILD"))
+          existing_pkgver, existing_pkgrel, existing_epoch = extract_existing_version(existing_files)
           existing_full_ver = existing_epoch > 0 ? "#{existing_epoch}:#{existing_pkgver}" : existing_pkgver
           cmp = compare_versions(target_pkgver, existing_full_ver)
           if cmp < 0
@@ -469,11 +502,11 @@ module Runewarp
         sep_b_start = j
         j += 1 while j < b.length && !b[j].match?(/[0-9A-Za-z]/)
 
+        break if i >= a.length || j >= b.length
+
         if (i - sep_a_start) != (j - sep_b_start)
           return (i - sep_a_start) < (j - sep_b_start) ? -1 : 1
         end
-
-        break if i >= a.length || j >= b.length
 
         a_digit = a[i].match?(/[0-9]/)
         b_digit = b[j].match?(/[0-9]/)

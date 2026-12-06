@@ -16,7 +16,7 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 
 ## Quickstart
 
-[Install](#install) `runewarp` on each host first.
+[Install](#install) `runewarp` on each host first. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 
 Runewarp has two runtime roles:
 
@@ -118,7 +118,7 @@ For multiple Services, Terminate mode, running under Docker, logs, and troublesh
 
 Runewarp is a single `runewarp` binary for macOS on Apple silicon and Linux on x86-64 and ARM64. Pick one channel.
 
-**Homebrew** (macOS and Linux; add `--HEAD` to build `main`):
+**Homebrew** (macOS on Apple silicon, Linux x86-64/ARM64; add `--HEAD` to build `main` from source):
 
 ```bash
 brew install runewarp/tap/runewarp
@@ -143,7 +143,7 @@ sudo apt install ./runewarp_0.3.0_amd64.deb
 sudo dnf install https://github.com/runewarp/runewarp/releases/download/v0.3.0/runewarp-0.3.0-1.x86_64.rpm
 ```
 
-**Nix**:
+**Nix** (macOS on Apple silicon, Linux x86-64/ARM64; `nix run github:runewarp/runewarp/v0.3.0 -- --version` tries it without installing):
 
 ```bash
 nix profile install github:runewarp/runewarp/v0.3.0
@@ -153,6 +153,7 @@ nix profile install github:runewarp/runewarp/v0.3.0
 
 ```bash
 docker pull runewarp/runewarp:0.3
+docker run --rm runewarp/runewarp:0.3 --version
 ```
 
 **From source** (needs a Rust toolchain):
@@ -161,9 +162,7 @@ docker pull runewarp/runewarp:0.3
 cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked
 ```
 
-Then check the install with `runewarp --version`.
-
-Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
+Then check the install with `runewarp --version` (the Docker block runs its own check).
 
 <details>
 <summary>Release archives, checksums, and platform requirements</summary>

@@ -105,7 +105,8 @@ pub(crate) fn load_control_tls_material(
         .tls_credentials(material.identity.role)
         .map_err(|error| ControlTlsMaterialError::Identity(error.to_string()))?;
 
-    let mut client_config = crate::crypto::client_config_builder()
+    // Managed sessions are controlled links: TLS 1.3 with X25519MLKEM768 only.
+    let mut client_config = crate::crypto::controlled_client_config_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
         .map_err(ControlTlsMaterialError::ClientAuth)?;

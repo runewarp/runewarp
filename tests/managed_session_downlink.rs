@@ -2,6 +2,9 @@
 
 mod common;
 
+#[path = "common/log_capture.rs"]
+mod log_capture;
+
 use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
@@ -25,9 +28,11 @@ use runewarp::{
     ControlAddress, ControlRoleIdentityMaterial, ControlTrust, ManagedSession, ManagedSessionEvent,
     ManagedSessionRole, SessionMaterial,
 };
-use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{NamedGroup, ServerConfig};
 use std::sync::Mutex;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -69,6 +74,7 @@ struct FixtureMetrics {
     max_concurrent_sse: AtomicUsize,
     redirect_target_hits: AtomicUsize,
     negotiated_alpn: Mutex<Vec<Option<Vec<u8>>>>,
+    negotiated_groups: Mutex<Vec<Option<NamedGroup>>>,
 }
 
 impl FixtureMetrics {
@@ -81,11 +87,18 @@ impl FixtureMetrics {
             max_concurrent_sse: AtomicUsize::new(0),
             redirect_target_hits: AtomicUsize::new(0),
             negotiated_alpn: Mutex::new(Vec::new()),
+            negotiated_groups: Mutex::new(Vec::new()),
         }
     }
 
-    fn record_tls_accept(&self, alpn: Option<Vec<u8>>, peer_fingerprint: Option<String>) {
+    fn record_tls_accept(
+        &self,
+        alpn: Option<Vec<u8>>,
+        peer_fingerprint: Option<String>,
+        group: Option<NamedGroup>,
+    ) {
         self.tls_accepts.fetch_add(1, Ordering::SeqCst);
+        self.negotiated_groups.lock().unwrap().push(group);
         if let Some(fingerprint) = peer_fingerprint {
             self.peer_cert_fingerprints
                 .lock()
@@ -130,12 +143,20 @@ struct ControlFixture {
 
 impl ControlFixture {
     async fn start(material: &ControlMtlsMaterial, behavior: SseBehavior) -> Self {
+        Self::start_with_tls(material, behavior, ControlTls::Default).await
+    }
+
+    async fn start_with_tls(
+        material: &ControlMtlsMaterial,
+        behavior: SseBehavior,
+        tls: ControlTls,
+    ) -> Self {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
-        let acceptor = build_control_acceptor(material, &admission);
+        let acceptor = build_control_acceptor(material, &admission, tls);
         let metrics = Arc::new(FixtureMetrics::new());
         let behavior = Arc::new(Mutex::new(behavior));
         let shutdown = Arc::new(Notify::new());
@@ -165,7 +186,10 @@ impl ControlFixture {
                         .peer_certificates()
                         .and_then(|certs| certs.first())
                         .map(cert_fingerprint);
-                    metrics.record_tls_accept(alpn, peer_fingerprint);
+                    let group = connection
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name());
+                    metrics.record_tls_accept(alpn, peer_fingerprint, group);
 
                     let service = service_fn({
                         let metrics = metrics.clone();
@@ -235,9 +259,21 @@ fn key_fingerprint(key_pem: &str) -> String {
         .to_string()
 }
 
+/// TLS policy of the Control fixture's terminator. Every other part of its TLS stays the same.
+#[derive(Clone, Copy, Debug)]
+enum ControlTls {
+    /// The aws-lc-rs defaults: TLS 1.3 and 1.2, hybrid and classical key exchange groups.
+    Default,
+    /// A terminator without post-quantum key exchange.
+    ClassicalOnly,
+    /// A terminator without TLS 1.3.
+    Tls12Only,
+}
+
 fn build_control_acceptor(
     material: &ControlMtlsMaterial,
     admission: &PinnedSpkiAdmission,
+    tls: ControlTls,
 ) -> TlsAcceptor {
     let endpoint_verifier = admission.verifier();
 
@@ -247,7 +283,20 @@ fn build_control_acceptor(
             .unwrap();
     let control_key = PrivateKeyDer::from_pem_slice(material.control_key_pem.as_bytes()).unwrap();
 
-    let mut control_config = ServerConfig::builder()
+    let (provider, versions): (_, &[&rustls::SupportedProtocolVersion]) = match tls {
+        ControlTls::Default => (default_provider(), rustls::DEFAULT_VERSIONS),
+        ControlTls::ClassicalOnly => (
+            CryptoProvider {
+                kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+                ..default_provider()
+            },
+            rustls::DEFAULT_VERSIONS,
+        ),
+        ControlTls::Tls12Only => (default_provider(), &[&rustls::version::TLS12]),
+    };
+    let mut control_config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
         .with_client_cert_verifier(endpoint_verifier)
         .with_single_cert(control_certs, control_key)
         .unwrap();
@@ -1191,6 +1240,117 @@ async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_rol
                     .unwrap()
                     .iter()
                     .any(|path| path.ends_with("/state"))
+            );
+            handle.stop().await;
+            fixture.shutdown().await;
+        }
+    }
+}
+
+fn relay_session_material(
+    ca_cert: &std::path::Path,
+    relay_key: &std::path::Path,
+) -> SessionMaterial {
+    SessionMaterial {
+        control_hostname: "localhost".to_owned(),
+        trust: ControlTrust::CaFile(ca_cert.to_path_buf()),
+        identity: ControlRoleIdentityMaterial::relay(relay_key.to_path_buf()),
+    }
+}
+
+async fn spawn_role_session(
+    role: ManagedSessionRole,
+    address: ControlAddress,
+    paths: &common::ControlMtlsPaths,
+) -> SessionHandle {
+    match role {
+        ManagedSessionRole::Endpoint => {
+            let material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
+            spawn_endpoint_session(address, material).await
+        }
+        ManagedSessionRole::Relay => {
+            let material = relay_session_material(&paths.ca_cert, &paths.endpoint_key);
+            spawn_relay_session(address, material).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_roles_negotiate_hybrid_key_exchange_with_control() {
+    for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+        let material = generate_control_mtls_material("runewarp-participant");
+        let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
+        let dir = tempdir().unwrap();
+        let paths = write_control_ca_and_certs(dir.path(), &material);
+
+        let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_applied(&mut handle.event_rx),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the {role:?} session should apply the first snapshot"));
+
+        assert_eq!(
+            *fixture.metrics.negotiated_groups.lock().unwrap(),
+            [Some(NamedGroup::X25519MLKEM768)],
+            "{role:?}"
+        );
+        handle.stop().await;
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
+    let logs = log_capture::Logs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
+    let expected = "control TLS handshake failed: Control must upgrade its TLS terminator to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)";
+
+    for tls in [ControlTls::ClassicalOnly, ControlTls::Tls12Only] {
+        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+            let material = generate_control_mtls_material("runewarp-participant");
+            let fixture =
+                ControlFixture::start_with_tls(&material, SseBehavior::SuccessSnapshot, tls).await;
+            let dir = tempdir().unwrap();
+            let paths = write_control_ca_and_certs(dir.path(), &material);
+            let logged_before = logs.read().matches(expected).count();
+
+            let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+            let event = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_event(&mut handle.event_rx, |event| {
+                    matches!(
+                        event,
+                        ManagedSessionEvent::Applied { .. }
+                            | ManagedSessionEvent::Reconnecting { .. }
+                    )
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the {role:?} session against {tls:?} should end"));
+
+            assert!(
+                matches!(event, ManagedSessionEvent::Reconnecting { .. }),
+                "{role:?} against {tls:?} must fail closed, got {event:?}"
+            );
+            assert_eq!(
+                fixture.metrics.tls_accepts.load(Ordering::SeqCst),
+                0,
+                "{role:?} against {tls:?}"
+            );
+            assert_eq!(
+                logs.read().matches(expected).count(),
+                logged_before + 1,
+                "{role:?} against {tls:?}:\n{}",
+                logs.read()
             );
             handle.stop().await;
             fixture.shutdown().await;

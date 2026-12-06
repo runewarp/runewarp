@@ -49,6 +49,11 @@ impl fmt::Display for ConnectionError {
         match self {
             Self::Dns(error) => write!(formatter, "control DNS lookup failed: {error}"),
             Self::Connect(error) => write!(formatter, "control TCP connect failed: {error}"),
+            Self::Tls(error) if is_key_exchange_policy_failure(error) => write!(
+                formatter,
+                "control TLS handshake failed: Control must upgrade its TLS terminator {}: {error}",
+                crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED
+            ),
             Self::Tls(error) => write!(formatter, "control TLS handshake failed: {error}"),
             Self::Alpn => formatter.write_str("control TLS did not negotiate HTTP/2 ALPN"),
             Self::ServerName(name) => write!(formatter, "invalid control server name `{name}`"),
@@ -71,6 +76,14 @@ impl fmt::Display for ConnectionError {
             Self::Body(error) => write!(formatter, "control SSE body error: {error}"),
         }
     }
+}
+
+/// Whether a Control TLS handshake failed because Control lacks TLS 1.3 with X25519MLKEM768.
+fn is_key_exchange_policy_failure(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<rustls::Error>())
+        .is_some_and(crate::crypto::is_key_exchange_policy_failure)
 }
 
 impl std::error::Error for ConnectionError {

@@ -78,11 +78,12 @@ pub(crate) fn pinned_endpoint_auth_tls_builder(
     rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
     QuicConfigError,
 > {
-    let provider = crate::crypto::provider();
-    let verifier =
-        PinnedEndpointCertVerifier::new(admission, provider.signature_verification_algorithms);
-    Ok(rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let verifier = PinnedEndpointCertVerifier::new(
+        admission,
+        crate::crypto::provider().signature_verification_algorithms,
+    );
+    // Tunnel links are controlled links: TLS 1.3 with X25519MLKEM768 only.
+    Ok(crate::crypto::controlled_server_config_builder()
         .with_client_cert_verifier(Arc::new(verifier)))
 }
 
@@ -92,6 +93,19 @@ pub(crate) fn peer_endpoint_identity(connection: &quinn::Connection) -> Option<E
     let certificate_chain = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let certificate = certificate_chain.first()?;
     endpoint_identity_from_certificate_der(certificate.as_ref()).ok()
+}
+
+/// Whether a Tunnel handshake failed because a peer lacks TLS 1.3 with X25519MLKEM768, whether
+/// this side detected it or the peer reported it.
+pub(crate) fn is_key_exchange_policy_failure(error: &quinn::ConnectionError) -> bool {
+    let code = match error {
+        quinn::ConnectionError::TransportError(error) => error.code,
+        quinn::ConnectionError::ConnectionClosed(close) => close.error_code,
+        _ => return false,
+    };
+    crate::crypto::KEY_EXCHANGE_POLICY_ALERTS
+        .into_iter()
+        .any(|alert| code == quinn::TransportErrorCode::crypto(u8::from(alert)))
 }
 
 pub(crate) fn is_tls_access_denied(error: &quinn::ConnectionError) -> bool {

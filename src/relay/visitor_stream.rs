@@ -32,7 +32,9 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct VisitorIntake {
+pub(crate) struct VisitorIntake(Arc<VisitorIntakeInner>);
+
+pub(crate) struct VisitorIntakeInner {
     relay_hostname: RelayHostname,
     tunnel_router: TunnelRouter,
     visitor_tls_config: Option<Arc<rustls::ServerConfig>>,
@@ -40,6 +42,14 @@ pub(crate) struct VisitorIntake {
     visitor_proxy_protocol: Option<ProxyProtocolVersion>,
     visitor_proxy_trusted_networks: Vec<TrustedNetwork>,
     certificate: Option<crate::relay_certificate::RelayCertificateController>,
+}
+
+impl std::ops::Deref for VisitorIntake {
+    type Target = VisitorIntakeInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl VisitorIntake {
@@ -68,7 +78,7 @@ impl VisitorIntake {
         visitor_proxy_protocol: Option<ProxyProtocolVersion>,
         visitor_proxy_trusted_networks: Vec<TrustedNetwork>,
     ) -> io::Result<Self> {
-        Ok(Self {
+        Ok(Self(Arc::new(VisitorIntakeInner {
             relay_hostname,
             tunnel_router,
             visitor_tls_config,
@@ -76,15 +86,27 @@ impl VisitorIntake {
             visitor_proxy_protocol,
             visitor_proxy_trusted_networks,
             certificate: None,
-        })
+        })))
     }
 
     pub(crate) fn with_certificate(
-        mut self,
+        self,
         certificate: Option<crate::relay_certificate::RelayCertificateController>,
     ) -> Self {
-        self.certificate = certificate;
-        self
+        let mut inner = match Arc::try_unwrap(self.0) {
+            Ok(inner) => inner,
+            Err(shared) => VisitorIntakeInner {
+                relay_hostname: shared.relay_hostname.clone(),
+                tunnel_router: shared.tunnel_router.clone(),
+                visitor_tls_config: shared.visitor_tls_config.clone(),
+                admission_policy: shared.admission_policy.clone(),
+                visitor_proxy_protocol: shared.visitor_proxy_protocol,
+                visitor_proxy_trusted_networks: shared.visitor_proxy_trusted_networks.clone(),
+                certificate: shared.certificate.clone(),
+            },
+        };
+        inner.certificate = certificate;
+        Self(Arc::new(inner))
     }
 
     #[cfg(test)]

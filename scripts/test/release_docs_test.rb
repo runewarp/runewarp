@@ -88,6 +88,8 @@ class ReleaseDocsTest < Minitest::Test
       assert_includes(result.stdout, "\n## Security\n")
       assert_includes(result.stdout, "## Install")
       assert_includes(result.stdout, "nix run github:runewarp/runewarp/v0.3.0")
+      assert_includes(result.stdout, "brew install runewarp/tap/runewarp")
+      assert_includes(result.stdout, "yay -S runewarp-bin")
       assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
       assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0")
       if Runewarp::CratesIo.publishing_paused?
@@ -104,6 +106,8 @@ class ReleaseDocsTest < Minitest::Test
       result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.2.0")
       assert(result.success?, result.stderr)
       refute_includes(result.stdout, "nix run")
+      refute_includes(result.stdout, "brew install")
+      refute_includes(result.stdout, "yay -S")
       assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.2.0 --locked")
       assert_includes(result.stdout, "docker pull runewarp/runewarp:0.2.0")
     end
@@ -166,7 +170,7 @@ class ReleaseDocsTest < Minitest::Test
       assert_includes(result.stdout, "sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt")
       assert_includes(result.stdout, "gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp")
       assert_includes(result.stdout, "glibc 2.31")
-      assert_includes(result.stdout, "Or install with Nix, Cargo, or Docker:")
+      assert_includes(result.stdout, "Or install with Homebrew, the AUR, Nix, Cargo, or Docker:")
       assert_includes(result.stdout, "nix run github:runewarp/runewarp/v0.3.0")
       assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
       assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0")

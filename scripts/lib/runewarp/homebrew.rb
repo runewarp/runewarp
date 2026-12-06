@@ -102,11 +102,13 @@ module Runewarp
     end
 
     def extract_formula_version(content)
-      explicit = content.match(/^\s*version\s+["']([^"']+)["']/)
-      return explicit[1] if explicit
+      top_level = content.scan(/^  version\s+["']([^"']+)["']/).flatten.uniq
+      Core.die("ambiguous version stanzas in #{FORMULA_REL_PATH}") if top_level.length > 1
+      return top_level.first if top_level.length == 1
 
-      from_url = content.match(%r{runewarp-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:aarch64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu)\.tar\.gz})
-      return from_url[1] if from_url
+      from_urls = content.scan(%r{runewarp-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:aarch64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu)\.tar\.gz}).flatten.uniq
+      Core.die("ambiguous archive versions in #{FORMULA_REL_PATH}") if from_urls.length > 1
+      return from_urls.first if from_urls.length == 1
 
       nil
     end
@@ -144,16 +146,15 @@ module Runewarp
       end
 
       if !empty_tap && existing_content == rendered
-        if push && !head_pushed_to_origin_main?(tap_dir)
-          if dry_run
-            Core.note("Dry run: Formula/runewarp.rb matches #{version_str}, but local HEAD is not pushed to origin/main")
-            Core.success("dry run completed for #{version_str}")
-            return { status: :dry_run, formula_path: formula_path, version: version_str, empty_tap: false }
+        if !dry_run && push
+          remote_sha = origin_main_sha(tap_dir)
+          head_sha = Shell.capture!("git", "-C", tap_dir, "rev-parse", "HEAD").strip
+          if remote_sha != head_sha
+            verify_pending_publisher_commit!(tap_dir, head_sha: head_sha, remote_sha: remote_sha)
+            Shell.capture!("git", "-C", tap_dir, "push", "origin", "HEAD:refs/heads/main")
+            Core.success("pushed pending Homebrew tap commit for #{version_str}")
+            return { status: :pushed, formula_path: formula_path, version: version_str }
           end
-
-          Shell.capture!("git", "-C", tap_dir, "push", "origin", "HEAD:refs/heads/main")
-          Core.success("pushed pending Homebrew tap commit for #{version_str}")
-          return { status: :pushed, formula_path: formula_path, version: version_str }
         end
 
         Core.skipped("Formula/runewarp.rb is already up to date for #{version_str}")
@@ -201,12 +202,30 @@ module Runewarp
       status.success?
     end
 
-    def head_pushed_to_origin_main?(repo_dir)
-      head_sha = Shell.capture!("git", "-C", repo_dir, "rev-parse", "HEAD").strip
+    def origin_main_sha(repo_dir)
       remote_line = Shell.capture!("git", "-C", repo_dir, "ls-remote", "origin", "refs/heads/main").strip
-      return false if remote_line.empty?
+      return nil if remote_line.empty?
 
-      remote_line.split(/\s+/, 2).first == head_sha
+      remote_line.split(/\s+/, 2).first
+    end
+
+    def verify_pending_publisher_commit!(repo_dir, head_sha:, remote_sha:)
+      parents = Shell.capture!("git", "-C", repo_dir, "rev-list", "--parents", "-n", "1", head_sha).strip.split[1..]
+      expected_parents = remote_sha.nil? ? [] : [remote_sha]
+      unless parents == expected_parents
+        Core.die("refusing to push diverged or multi-commit local HEAD #{head_sha} against origin/main #{remote_sha || '(absent)'}")
+      end
+
+      author = Shell.capture!("git", "-C", repo_dir, "log", "-1", "--format=%an <%ae>", head_sha).strip
+      expected_author = "#{COMMIT_AUTHOR_NAME} <#{COMMIT_AUTHOR_EMAIL}>"
+      Core.die("refusing to push local commit #{head_sha} authored by #{author}") unless author == expected_author
+
+      changed_files = Shell.capture!("git", "-C", repo_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", head_sha).lines.map(&:strip).reject(&:empty?)
+      allowed_files = remote_sha.nil? ? [FORMULA_REL_PATH, "README.md"] : [FORMULA_REL_PATH]
+      unexpected = changed_files - allowed_files
+      unless changed_files.include?(FORMULA_REL_PATH) && unexpected.empty?
+        Core.die("refusing to push local commit #{head_sha} touching unexpected files: #{changed_files.join(', ')}")
+      end
     end
 
     def report_diff(existing_content, rendered)

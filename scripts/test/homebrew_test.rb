@@ -471,6 +471,7 @@ class HomebrewTest < Minitest::Test
       )
       refute(first.success?)
       refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/main").success?)
+      pending_sha = git_out(clone, "rev-parse", "HEAD")
 
       second = run_command(
         ruby_script("scripts", "publish-homebrew-tap"),
@@ -480,7 +481,40 @@ class HomebrewTest < Minitest::Test
         "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
       )
       assert(second.success?, second.stderr)
-      assert_equal(git_out(clone, "rev-parse", "HEAD"), git_out(bare, "rev-parse", "refs/heads/main"))
+      assert_equal(pending_sha, git_out(bare, "rev-parse", "refs/heads/main"))
+      assert_equal("1", git_out(clone, "rev-list", "--count", "HEAD"))
+    end
+  end
+
+  def test_publish_refuses_to_push_unrelated_local_commit_when_formula_is_unchanged
+    Dir.mktmpdir("homebrew-unrelated-commit") do |dir|
+      bare, clone = create_bare_tap_and_clone(dir)
+      manifest = write_manifest(dir, version: "0.3.0")
+
+      Runewarp::Homebrew.publish!(
+        tap_dir: clone,
+        version: "0.3.0",
+        manifest_path: manifest,
+        url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+        repo_root: REPO_ROOT,
+        dry_run: false
+      )
+      remote_sha = git_out(bare, "rev-parse", "refs/heads/main")
+
+      File.write(File.join(clone, "README.md"), "# Local unpushed edit\n", encoding: "utf-8")
+      system("git", "-C", clone, "-c", "user.name=Runewarp Maintainers", "-c", "user.email=maintainers@runewarp.com", "add", "README.md", exception: true)
+      system("git", "-C", clone, "-c", "user.name=Runewarp Maintainers", "-c", "user.email=maintainers@runewarp.com", "commit", "-q", "-m", "Unrelated README edit", exception: true)
+
+      result = run_command(
+        ruby_script("scripts", "publish-homebrew-tap"),
+        "--tap-dir", clone,
+        "--version", "0.3.0",
+        "--manifest", manifest,
+        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
+      )
+      refute(result.success?)
+      assert_includes(result.stderr, "unexpected files")
+      assert_equal(remote_sha, git_out(bare, "rev-parse", "refs/heads/main"))
     end
   end
 
@@ -522,6 +556,16 @@ class HomebrewTest < Minitest::Test
         )
       end
       assert_includes(downgrade.message, "0.5.0")
+
+      nested_formula = <<~RUBY
+        class Runewarp < Formula
+          resource "helper" do
+            version '0.1.0'
+          end
+          url "https://github.com/runewarp/runewarp/releases/download/v0.5.0/runewarp-0.5.0-aarch64-apple-darwin.tar.gz"
+        end
+      RUBY
+      assert_equal("0.5.0", Runewarp::Homebrew.extract_formula_version(nested_formula))
     end
   end
 end

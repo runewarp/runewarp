@@ -114,7 +114,7 @@ Once a release is published, dispatching `.github/workflows/publish.yml` (`Publi
    - `dry_run`: leave `true` first to rehearse without touching the `release` environment or credentials
 3. Confirm the dry run succeeds, then re-dispatch with `dry_run: false` for the needed targets.
 
-`Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips pushing when `Formula/runewarp.rb` is unchanged and refuses to downgrade below the version the tap already holds. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
+`Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips committing when `Formula/runewarp.rb` is unchanged (pushing only a verified pending publisher commit if a prior push failed in the same checkout, while workflow runs always start from a fresh clone; `--dry-run` checks local content without contacting the remote) and refuses to downgrade below the version the tap already holds. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
 
 ## Homebrew tap
 

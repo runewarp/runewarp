@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "lib/runewarp"
+
+USAGE = "publish-aur-package --package PACKAGE --version VERSION [--aur-account ACCOUNT] [--manifest PATH --url-base URL_BASE | --commit SHA [--git-url URL]] [--remote-url URL] [--rpc-url URL] [--repo-root PATH] [--allow-create] [--dry-run]"
+
+Runewarp::Core.run_cli do
+  ssh_private_key = ENV.delete("AUR_SSH_PRIVATE_KEY")
+  package = nil
+  version = nil
+  aur_account = ENV["AUR_ACCOUNT"].to_s.strip
+  aur_account = Runewarp::Aur::DEFAULT_AUR_ACCOUNT if aur_account.empty?
+  manifest = nil
+  url_base = nil
+  commit = nil
+  git_url = Runewarp::Aur::GIT_URL
+  remote_url = nil
+  rpc_url = Runewarp::Aur::AUR_RPC_URL
+  repo_root = File.expand_path("..", __dir__)
+  allow_create = false
+  dry_run = false
+
+  args = ARGV.dup
+  while (arg = args.shift)
+    case arg
+    when "--package"
+      package = args.shift
+    when "--version"
+      version = args.shift
+    when "--aur-account"
+      aur_account = args.shift
+    when "--manifest"
+      manifest = args.shift
+    when "--url-base"
+      url_base = args.shift
+    when "--commit"
+      commit = args.shift
+    when "--git-url"
+      git_url = args.shift
+    when "--remote-url"
+      remote_url = args.shift
+    when "--rpc-url"
+      rpc_url = args.shift
+    when "--repo-root"
+      repo_root = args.shift
+    when "--allow-create"
+      allow_create = true
+    when "--dry-run"
+      dry_run = true
+    else
+      Runewarp::Core.usage_error(USAGE)
+    end
+  end
+
+  if package.to_s.empty? || version.to_s.empty?
+    Runewarp::Core.usage_error(USAGE)
+  end
+
+  Runewarp::Aur.publish!(
+    package: package,
+    version: version,
+    aur_account: aur_account,
+    manifest_path: manifest,
+    url_base: url_base,
+    commit: commit,
+    git_url: git_url,
+    remote_url: remote_url,
+    ssh_private_key: ssh_private_key,
+    allow_create: allow_create,
+    dry_run: dry_run,
+    rpc_url: rpc_url,
+    repo_root: repo_root
+  )
+end

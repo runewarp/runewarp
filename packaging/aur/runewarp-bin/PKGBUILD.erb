@@ -1,0 +1,24 @@
+# Maintainer: <%= maintainer %>
+# Contributor: <%= contributor %>
+pkgname=runewarp-bin
+pkgver=<%= pkgver %>
+pkgrel=<%= pkgrel %>
+pkgdesc='<%= pkgdesc %>'
+arch=('x86_64' 'aarch64')
+url='<%= homepage %>'
+license=('<%= license %>')
+depends=('glibc' 'gcc-libs')
+provides=('runewarp')
+conflicts=('runewarp' 'runewarp-git')
+source_x86_64=("<%= linux_x64_url %>")
+source_aarch64=("<%= linux_arm_url %>")
+sha256sums_x86_64=('<%= linux_x64_sha256 %>')
+sha256sums_aarch64=('<%= linux_arm_sha256 %>')
+
+package() {
+  cd "${srcdir}/runewarp-<%= version %>-${CARCH}-unknown-linux-gnu"
+  install -Dm755 runewarp "${pkgdir}/usr/bin/runewarp"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
+  install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+}

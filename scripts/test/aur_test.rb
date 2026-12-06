@@ -1,0 +1,630 @@
+# frozen_string_literal: true
+
+require_relative "support/test_helper"
+require_relative "../lib/runewarp"
+require "json"
+require "socket"
+
+class AurTest < Minitest::Test
+  LINUX_X64_SHA = "a" * 64
+  LINUX_ARM_SHA = "b" * 64
+  RELEASE_COMMIT = "5521290417f9b67878738e1d965e569e0bac923e"
+
+  EXPECTED_BIN_PKGBUILD = <<~'SH'
+    # Maintainer: Runewarp Maintainers <maintainers@runewarp.com>
+    # Contributor: dtcristo
+    pkgname=runewarp-bin
+    pkgver=0.3.0
+    pkgrel=1
+    pkgdesc='Ingress tunneling platform for exposing local services over outbound QUIC'
+    arch=('x86_64' 'aarch64')
+    url='https://runewarp.com'
+    license=('Apache-2.0')
+    depends=('glibc' 'gcc-libs')
+    provides=('runewarp')
+    conflicts=('runewarp' 'runewarp-git')
+    source_x86_64=("https://github.com/runewarp/runewarp/releases/download/v0.3.0/runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz")
+    source_aarch64=("https://github.com/runewarp/runewarp/releases/download/v0.3.0/runewarp-0.3.0-aarch64-unknown-linux-gnu.tar.gz")
+    sha256sums_x86_64=('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    sha256sums_aarch64=('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+
+    package() {
+      cd "${srcdir}/runewarp-0.3.0-${CARCH}-unknown-linux-gnu"
+      install -Dm755 runewarp "${pkgdir}/usr/bin/runewarp"
+      install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
+      install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
+      install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+    }
+  SH
+
+  EXPECTED_SOURCE_PKGBUILD = <<~'SH'
+    # Maintainer: Runewarp Maintainers <maintainers@runewarp.com>
+    # Contributor: dtcristo
+    pkgname=runewarp
+    pkgver=0.3.0
+    pkgrel=1
+    pkgdesc='Ingress tunneling platform for exposing local services over outbound QUIC'
+    arch=('x86_64' 'aarch64')
+    url='https://runewarp.com'
+    license=('Apache-2.0')
+    depends=('glibc' 'gcc-libs')
+    makedepends=('cargo' 'git')
+    conflicts=('runewarp-bin' 'runewarp-git')
+    options=('!lto')
+    source=("runewarp::git+https://github.com/runewarp/runewarp.git#commit=5521290417f9b67878738e1d965e569e0bac923e")
+    sha256sums=('SKIP')
+
+    prepare() {
+      cd "${srcdir}/runewarp"
+      export RUSTUP_TOOLCHAIN=stable
+      cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+    }
+
+    build() {
+      cd "${srcdir}/runewarp"
+      export RUSTUP_TOOLCHAIN=stable
+      export CARGO_TARGET_DIR=target
+      RUNEWARP_BUILD_COMMIT='5521290417f9b67878738e1d965e569e0bac923e' cargo build --frozen --release
+    }
+
+    check() {
+      cd "${srcdir}/runewarp"
+      ./target/release/runewarp --version
+    }
+
+    package() {
+      cd "${srcdir}/runewarp"
+      install -Dm755 target/release/runewarp "${pkgdir}/usr/bin/runewarp"
+      install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
+      install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
+      install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+    }
+  SH
+
+  def write_manifest(dir, version:, linux_x64: LINUX_X64_SHA, linux_arm: LINUX_ARM_SHA)
+    path = File.join(dir, "runewarp-#{version}-sha256sums.txt")
+    lines = []
+    lines << "#{'1' * 64}  runewarp-#{version}-aarch64-apple-darwin.tar.gz"
+    lines << "#{linux_arm}  runewarp-#{version}-aarch64-unknown-linux-gnu.tar.gz" if linux_arm
+    lines << "#{linux_x64}  runewarp-#{version}-x86_64-unknown-linux-gnu.tar.gz" if linux_x64
+    File.write(path, "#{lines.sort.join("\n")}\n", encoding: "utf-8")
+    path
+  end
+
+  def test_render_runewarp_bin_matches_golden_pkgbuild
+    Dir.mktmpdir("aur-render-bin") do |dir|
+      manifest = write_manifest(dir, version: "0.3.0")
+
+      rendered = Runewarp::Aur.render(
+        package: "runewarp-bin",
+        version: "0.3.0",
+        manifest_path: manifest,
+        url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0/",
+        repo_root: REPO_ROOT
+      )
+
+      assert_equal(EXPECTED_BIN_PKGBUILD, rendered)
+    end
+  end
+
+  def test_render_runewarp_source_matches_golden_pkgbuild
+    rendered = Runewarp::Aur.render(
+      package: "runewarp",
+      version: "0.3.0",
+      commit: RELEASE_COMMIT,
+      repo_root: REPO_ROOT
+    )
+
+    assert_equal(EXPECTED_SOURCE_PKGBUILD, rendered)
+  end
+
+  def test_render_supports_dev_version_custom_contributor_pkgrel_and_local_urls
+    Dir.mktmpdir("aur-render-dev") do |dir|
+      manifest = write_manifest(dir, version: "0.4.0-dev")
+
+      bin_rendered = Runewarp::Aur.render(
+        package: "runewarp-bin",
+        version: "0.4.0-dev",
+        pkgrel: 2,
+        contributor: "runewarp",
+        manifest_path: manifest,
+        url_base: "file:///tmp/dist/",
+        repo_root: REPO_ROOT
+      )
+
+      assert_includes(bin_rendered, "# Contributor: runewarp\n")
+      assert_includes(bin_rendered, "pkgver=0.4.0dev\n")
+      assert_includes(bin_rendered, "pkgrel=2\n")
+      assert_includes(bin_rendered, 'source_x86_64=("file:///tmp/dist/runewarp-0.4.0-dev-x86_64-unknown-linux-gnu.tar.gz")')
+      assert_includes(bin_rendered, 'cd "${srcdir}/runewarp-0.4.0-dev-${CARCH}-unknown-linux-gnu"')
+
+      src_rendered = Runewarp::Aur.render(
+        package: "runewarp",
+        version: "0.4.0-dev",
+        pkgrel: 3,
+        contributor: "runewarp",
+        commit: RELEASE_COMMIT,
+        git_url: "file:///tmp/repo",
+        repo_root: REPO_ROOT
+      )
+
+      assert_includes(src_rendered, "# Contributor: runewarp\n")
+      assert_includes(src_rendered, "pkgver=0.4.0dev\n")
+      assert_includes(src_rendered, "pkgrel=3\n")
+      assert_includes(src_rendered, "source=(\"runewarp::git+file:///tmp/repo#commit=#{RELEASE_COMMIT}\")")
+    end
+  end
+
+  def test_render_rejects_invalid_inputs
+    Dir.mktmpdir("aur-render-invalid") do |dir|
+      manifest = write_manifest(dir, version: "0.3.0")
+      missing_arm = write_manifest(dir, version: "0.3.0", linux_arm: nil)
+
+      assert_raises(Runewarp::Error) do
+        Runewarp::Aur.render(package: "runewarp-git", version: "0.3.0", repo_root: REPO_ROOT)
+      end
+
+      err = assert_raises(Runewarp::Error) do
+        Runewarp::Aur.render(package: "runewarp-bin", version: "0.3.0", manifest_path: missing_arm, url_base: "https://example.invalid", repo_root: REPO_ROOT)
+      end
+      assert_includes(err.message, "aarch64-unknown-linux-gnu")
+
+      err = assert_raises(Runewarp::Error) do
+        Runewarp::Aur.render(package: "runewarp", version: "0.3.0", commit: "not-a-sha", repo_root: REPO_ROOT)
+      end
+      assert_includes(err.message, "40-character")
+
+      assert_raises(Runewarp::Error) do
+        Runewarp::Aur.render(package: "runewarp-bin", version: "0.3.0", pkgrel: 0, manifest_path: manifest, url_base: "https://example.invalid", repo_root: REPO_ROOT)
+      end
+    end
+  end
+
+  def test_render_entrypoint_writes_pkgbuild_to_stdout_and_file
+    Dir.mktmpdir("aur-render-cli") do |dir|
+      manifest = write_manifest(dir, version: "0.3.0")
+      out_path = File.join(dir, "runewarp-bin", "PKGBUILD")
+
+      stdout_result = run_command(
+        ruby_script("scripts", "render-aur-package"),
+        "--package", "runewarp-bin",
+        "--version", "0.3.0",
+        "--manifest", manifest,
+        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
+      )
+      assert(stdout_result.success?, stdout_result.stderr)
+      assert_equal(EXPECTED_BIN_PKGBUILD, stdout_result.stdout)
+
+      file_result = run_command(
+        ruby_script("scripts", "render-aur-package"),
+        "--package", "runewarp",
+        "--version", "0.3.0",
+        "--commit", RELEASE_COMMIT,
+        "--out", out_path
+      )
+      assert(file_result.success?, file_result.stderr)
+      assert_equal(EXPECTED_SOURCE_PKGBUILD, File.read(out_path, encoding: "utf-8"))
+      assert_includes(file_result.stderr, "==> Rendering AUR PKGBUILD")
+    end
+  end
+
+  FAKE_MAKEPKG = <<~'RUBY'
+    #!/usr/bin/env ruby
+    unless ARGV == ["--printsrcinfo"]
+      warn("fake makepkg only supports --printsrcinfo, got #{ARGV.inspect}")
+      exit 1
+    end
+    if ENV.key?("AUR_SSH_PRIVATE_KEY")
+      warn("AUR_SSH_PRIVATE_KEY leaked into makepkg environment")
+      exit 1
+    end
+
+    pkgbuild = File.read("PKGBUILD", encoding: "utf-8")
+    pkgname = pkgbuild[/^pkgname=(\S+)/, 1]
+    pkgver = pkgbuild[/^pkgver=(\S+)/, 1]
+    pkgrel = pkgbuild[/^pkgrel=(\S+)/, 1]
+    pkgdesc = pkgbuild[/^pkgdesc='([^']*)'/, 1]
+    url = pkgbuild[/^url='([^']*)'/, 1]
+    puts "pkgbase = #{pkgname}"
+    puts "\tpkgdesc = #{pkgdesc}"
+    puts "\tpkgver = #{pkgver}"
+    puts "\tpkgrel = #{pkgrel}"
+    puts "\turl = #{url}"
+    puts ""
+    puts "pkgname = #{pkgname}"
+  RUBY
+
+  def with_fake_makepkg
+    Dir.mktmpdir("fake-makepkg") do |bin_dir|
+      makepkg = File.join(bin_dir, "makepkg")
+      File.write(makepkg, FAKE_MAKEPKG, encoding: "utf-8")
+      File.chmod(0o755, makepkg)
+      original_path = ENV.fetch("PATH")
+      ENV["PATH"] = "#{bin_dir}:#{original_path}"
+      begin
+        yield bin_dir
+      ensure
+        ENV["PATH"] = original_path
+      end
+    end
+  end
+
+  def create_bare_aur_repo(dir, name: "runewarp-bin")
+    bare = File.join(dir, "#{name}.git")
+    system("git", "init", "--bare", "-q", "-b", "master", bare, exception: true)
+    bare
+  end
+
+  def git_out(repo, *args)
+    result = run_command("git", "-C", repo, *args)
+    assert(result.success?, "git #{args.join(' ')} failed: #{result.stderr}")
+    result.stdout.strip
+  end
+
+  def stub_rpc(results: nil, type: "multiinfo", error: nil)
+    lambda do |uri|
+      assert_includes(uri.to_s, "arg%5B%5D=")
+      payload = { "version" => 5, "type" => type, "resultcount" => Array(results).length, "results" => Array(results) }
+      payload["error"] = error if error
+      JSON.generate(payload)
+    end
+  end
+
+  def with_http_rpc_server(response_body)
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    thread = Thread.new do
+      loop do
+        client = server.accept
+        begin
+          _request_line = client.gets
+          while (line = client.gets) && line != "\r\n"
+            # drain headers
+          end
+          client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{response_body.bytesize}\r\nConnection: close\r\n\r\n#{response_body}")
+        ensure
+          client.close
+        end
+      end
+    rescue IOError
+      nil
+    end
+    yield "http://127.0.0.1:#{port}/rpc/v5/info"
+  ensure
+    server&.close
+    thread&.kill
+  end
+
+  def test_pinned_ssh_host_key_matches_expected_ed25519_fingerprint
+    assert_equal(
+      "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4",
+      Runewarp::Aur.host_key_fingerprint(Runewarp::Aur::AUR_SSH_HOST_KEY)
+    )
+    assert_equal(Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT, Runewarp::Aur.host_key_fingerprint)
+
+    err = assert_raises(Runewarp::Error) do
+      Runewarp::Aur.verify_host_key!("aur.archlinux.org ssh-ed25519 AAAA")
+    end
+    assert_includes(err.message, "fingerprint")
+
+    Dir.mktmpdir("aur-ssh-env") do |dir|
+      env = Runewarp::Aur.build_ssh_env(dir, private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----")
+      cmd = env.fetch("GIT_SSH_COMMAND")
+      assert_includes(cmd, "-F /dev/null")
+      assert_includes(cmd, "GlobalKnownHostsFile=/dev/null")
+      assert_includes(cmd, "HostKeyAlgorithms=ssh-ed25519")
+      assert_includes(cmd, "StrictHostKeyChecking=yes")
+      assert_includes(cmd, "IdentitiesOnly=yes")
+      assert_includes(cmd, "BatchMode=yes")
+      known_hosts = File.join(dir, "known_hosts")
+      assert_includes(cmd, "UserKnownHostsFile=#{known_hosts}")
+      assert_equal("#{Runewarp::Aur::AUR_SSH_HOST_KEY}\n", File.read(known_hosts, encoding: "utf-8"))
+      assert_equal(0o600, File.stat(known_hosts).mode & 0o777)
+      assert_equal(0o600, File.stat(File.join(dir, "aur_id_key")).mode & 0o777)
+
+      # Verify effective OpenSSH client resolution ignores ambient config and global known hosts.
+      ssh_args = Shellwords.split(cmd)[1..]
+      effective = run_command("ssh", "-G", *ssh_args, "aur@aur.archlinux.org")
+      assert(effective.success?, effective.stderr)
+      assert_match(/^stricthostkeychecking (?:yes|true)$/, effective.stdout)
+      assert_includes(effective.stdout, "identitiesonly yes\n")
+      assert_includes(effective.stdout, "batchmode yes\n")
+      assert_includes(effective.stdout, "globalknownhostsfile /dev/null\n")
+      assert_includes(effective.stdout, "userknownhostsfile #{known_hosts}\n")
+      assert_includes(effective.stdout, "hostkeyalgorithms ssh-ed25519\n")
+
+      assert_raises(Runewarp::Error) { Runewarp::Aur.build_ssh_env(dir, private_key: "") }
+    end
+
+    # Verify temporary SSH key directory is deleted once with_git_ssh_env returns.
+    key_file_path = nil
+    Runewarp::Aur.with_git_ssh_env("ssh://aur@aur.archlinux.org/runewarp-bin.git", private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----") do |env|
+      cmd_tokens = Shellwords.split(env.fetch("GIT_SSH_COMMAND"))
+      key_file_path = cmd_tokens[cmd_tokens.index("-i") + 1]
+      assert(File.file?(key_file_path))
+    end
+    refute(File.exist?(key_file_path), "temporary SSH key file must be removed after git SSH command")
+  end
+
+  def test_alpm_version_ordering_matches_pacman_vercmp_and_epoch
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0.a", "1.0.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0", "1.0.0.a"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0", "0.4.+"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.+", "0.4.0"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0", "1.."), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1..", "1.0.0"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1:0.1.0", "2.0.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("2.0.0", "1:0.1.0"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0dev", "0.3.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0", "0.4.0dev"), :>, 0)
+    assert_equal(0, Runewarp::Aur.alpm_vercmp("0.3.0", "0.3.0"))
+  end
+
+  def test_preflight_ownership_enforces_maintainer_and_allow_create
+    absent_rpc = stub_rpc(results: [])
+    err = assert_raises(Runewarp::Error) do
+      Runewarp::Aur.preflight_ownership!(package: "runewarp-bin", aur_account: "dtcristo", allow_create: false, rpc_fetcher: absent_rpc)
+    end
+    assert_includes(err.message, "--allow-create")
+
+    allowed = Runewarp::Aur.preflight_ownership!(package: "runewarp-bin", aur_account: "dtcristo", allow_create: true, rpc_fetcher: absent_rpc)
+    assert_equal(:absent, allowed[:status])
+
+    wrong_rpc = stub_rpc(results: [{ "Name" => "runewarp-bin", "Maintainer" => "someone-else", "Version" => "0.3.0-1" }])
+    [false, true].each do |allow_create|
+      err = assert_raises(Runewarp::Error) do
+        Runewarp::Aur.preflight_ownership!(package: "runewarp-bin", aur_account: "dtcristo", allow_create: allow_create, rpc_fetcher: wrong_rpc)
+      end
+      assert_includes(err.message, "someone-else")
+      assert_includes(err.message, "dtcristo")
+    end
+
+    owned_rpc = stub_rpc(results: [{ "Name" => "runewarp-bin", "Maintainer" => "runewarp", "Version" => "0.3.0-1" }])
+    owned = Runewarp::Aur.preflight_ownership!(package: "runewarp-bin", aur_account: "runewarp", allow_create: false, rpc_fetcher: owned_rpc)
+    assert_equal(:owned, owned[:status])
+    assert_equal("runewarp", owned[:maintainer])
+
+    error_rpc = stub_rpc(type: "error", error: "Incorrect request type specified.")
+    err = assert_raises(Runewarp::Error) do
+      Runewarp::Aur.preflight_ownership!(package: "runewarp-bin", aur_account: "dtcristo", allow_create: false, rpc_fetcher: error_rpc)
+    end
+    assert_includes(err.message, "Incorrect request type")
+  end
+
+  def test_publish_dry_run_initial_create_unchanged_pkgrel_bump_and_downgrade_refusal
+    with_fake_makepkg do
+      Dir.mktmpdir("aur-publish") do |dir|
+        bare = create_bare_aur_repo(dir, name: "runewarp-bin")
+        manifest_030 = write_manifest(dir, version: "0.3.0")
+        alt_dir = File.join(dir, "alt")
+        FileUtils.mkdir_p(alt_dir)
+        manifest_030_alt = write_manifest(alt_dir, version: "0.3.0", linux_x64: "c" * 64)
+        manifest_040 = write_manifest(dir, version: "0.4.0", linux_x64: "d" * 64, linux_arm: "e" * 64)
+        manifest_029 = write_manifest(dir, version: "0.2.9")
+
+        absent_rpc = stub_rpc(results: [])
+        owned_rpc = stub_rpc(results: [{ "Name" => "runewarp-bin", "Maintainer" => "dtcristo", "Version" => "0.3.0-1" }])
+
+        # 1. Dry run on empty repo with allow_create does not push
+        dry = Runewarp::Aur.publish!(
+          package: "runewarp-bin",
+          version: "0.3.0",
+          manifest_path: manifest_030,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          remote_url: bare,
+          allow_create: true,
+          dry_run: true,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: absent_rpc
+        )
+        assert_equal(:dry_run, dry[:status])
+        assert_equal(1, dry[:pkgrel])
+        refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+
+        # 2. Real initial push creates master with PKGBUILD and .SRCINFO
+        created = Runewarp::Aur.publish!(
+          package: "runewarp-bin",
+          version: "0.3.0",
+          manifest_path: manifest_030,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          remote_url: bare,
+          allow_create: true,
+          dry_run: false,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: absent_rpc
+        )
+        assert_equal(:created, created[:status])
+        assert_equal(1, created[:pkgrel])
+        first_sha = git_out(bare, "rev-parse", "refs/heads/master")
+        assert_equal("Runewarp Maintainers <maintainers@runewarp.com>", git_out(bare, "log", "-1", "--format=%an <%ae>", "master"))
+        assert_equal(%w[.SRCINFO PKGBUILD], git_out(bare, "ls-tree", "--name-only", "master").lines.map(&:strip).sort)
+        assert_equal(EXPECTED_BIN_PKGBUILD, git_out(bare, "show", "master:PKGBUILD") + "\n")
+        assert_includes(git_out(bare, "show", "master:.SRCINFO"), "pkgrel = 1")
+
+        # 3. Unchanged re-publish is a no-op
+        unchanged = Runewarp::Aur.publish!(
+          package: "runewarp-bin",
+          version: "0.3.0",
+          manifest_path: manifest_030,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          remote_url: bare,
+          allow_create: false,
+          dry_run: false,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:unchanged, unchanged[:status])
+        assert_equal(first_sha, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # 4. Same-version packaging-only change bumps pkgrel to 2 and updates .SRCINFO
+        bumped = Runewarp::Aur.publish!(
+          package: "runewarp-bin",
+          version: "0.3.0",
+          manifest_path: manifest_030_alt,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          remote_url: bare,
+          allow_create: false,
+          dry_run: false,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:updated, bumped[:status])
+        assert_equal(2, bumped[:pkgrel])
+        assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgrel=2\n")
+        assert_includes(git_out(bare, "show", "master:.SRCINFO"), "pkgrel = 2")
+
+        # 5. Unexpected tracked file (with tab to exercise git ls-files -z) fails closed without deleting it
+        scratch = File.join(dir, "scratch")
+        system("git", "clone", "-q", bare, scratch, exception: true)
+        tab_file = "my\textra.patch"
+        File.write(File.join(scratch, tab_file), "keep\n", encoding: "utf-8")
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", tab_file, exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "add extra", exception: true)
+        system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
+        sha_with_extra = git_out(bare, "rev-parse", "refs/heads/master")
+
+        err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.3.0",
+            manifest_path: manifest_030_alt,
+            url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+            remote_url: bare,
+            allow_create: false,
+            dry_run: false,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(err.message, tab_file)
+        assert_equal(sha_with_extra, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # Clean up extra file so subsequent version upgrade/downgrade checks proceed
+        system("git", "-C", scratch, "rm", "-q", tab_file, exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "remove extra", exception: true)
+        system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
+
+        # 6. Higher version resets pkgrel to 1
+        upgraded = Runewarp::Aur.publish!(
+          package: "runewarp-bin",
+          version: "0.4.0",
+          manifest_path: manifest_040,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.4.0",
+          remote_url: bare,
+          allow_create: false,
+          dry_run: false,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:updated, upgraded[:status])
+        assert_equal(1, upgraded[:pkgrel])
+        sha_040 = git_out(bare, "rev-parse", "refs/heads/master")
+        assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgver=0.4.0\npkgrel=1\n")
+
+        # 7. Lower version (and higher epoch) refused in both dry-run and real mode
+        [true, false].each do |dry_run|
+          err = assert_raises(Runewarp::Error) do
+            Runewarp::Aur.publish!(
+              package: "runewarp-bin",
+              version: "0.2.9",
+              manifest_path: manifest_029,
+              url_base: "https://github.com/runewarp/runewarp/releases/download/v0.2.9",
+              remote_url: bare,
+              allow_create: false,
+              dry_run: dry_run,
+              repo_root: REPO_ROOT,
+              rpc_fetcher: owned_rpc
+            )
+          end
+          assert_includes(err.message, "0.2.9")
+          assert_includes(err.message, "0.4.0")
+        end
+        assert_equal(sha_040, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # Indented epoch=1 in existing PKGBUILD blocks epoch-0 publish even with numerically higher pkgver
+        system("git", "-C", scratch, "pull", "-q", "origin", "master", exception: true)
+        pkgbuild_path = File.join(scratch, "PKGBUILD")
+        File.write(pkgbuild_path, File.read(pkgbuild_path, encoding: "utf-8").sub("pkgver=0.4.0\n", "  epoch=1\npkgver=0.1.0\n"), encoding: "utf-8")
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "PKGBUILD", exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "set epoch", exception: true)
+        system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
+
+        epoch_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.4.0",
+            manifest_path: manifest_040,
+            url_base: "https://github.com/runewarp/runewarp/releases/download/v0.4.0",
+            remote_url: bare,
+            allow_create: false,
+            dry_run: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(epoch_err.message, "1:0.1.0")
+      end
+    end
+  end
+
+  def test_publish_entrypoint_runs_rpc_preflight_dry_run_and_push
+    with_fake_makepkg do
+      Dir.mktmpdir("aur-publish-cli") do |dir|
+        bare = create_bare_aur_repo(dir, name: "runewarp")
+        rpc_body = JSON.generate(
+          "version" => 5,
+          "type" => "multiinfo",
+          "resultcount" => 0,
+          "results" => []
+        )
+
+        with_http_rpc_server(rpc_body) do |rpc_url|
+          # Absent without --allow-create fails
+          denied = run_command(
+            ruby_script("scripts", "publish-aur-package"),
+            "--package", "runewarp",
+            "--version", "0.3.0",
+            "--commit", RELEASE_COMMIT,
+            "--remote-url", bare,
+            "--rpc-url", rpc_url,
+            "--dry-run"
+          )
+          refute(denied.success?)
+          assert_includes(denied.stderr, "--allow-create")
+
+          # Dry run with --allow-create succeeds without pushing
+          dry = run_command(
+            ruby_script("scripts", "publish-aur-package"),
+            "--package", "runewarp",
+            "--version", "0.3.0",
+            "--commit", RELEASE_COMMIT,
+            "--remote-url", bare,
+            "--rpc-url", rpc_url,
+            "--allow-create",
+            "--dry-run"
+          )
+          assert(dry.success?, dry.stderr)
+          assert_includes(dry.stderr, "==> Publishing AUR package runewarp")
+          assert_includes(dry.stderr, "Dry run")
+          refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+
+          # Real push with --allow-create pushes master and strips AUR_SSH_PRIVATE_KEY from makepkg env
+          real = run_command(
+            ruby_script("scripts", "publish-aur-package"),
+            "--package", "runewarp",
+            "--version", "0.3.0",
+            "--commit", RELEASE_COMMIT,
+            "--remote-url", bare,
+            "--rpc-url", rpc_url,
+            "--allow-create",
+            env: { "AUR_SSH_PRIVATE_KEY" => "should-not-leak-to-makepkg" }
+          )
+          assert(real.success?, real.stderr)
+          assert_includes(real.stderr, "done:")
+          assert(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+          assert_equal(EXPECTED_SOURCE_PKGBUILD, git_out(bare, "show", "master:PKGBUILD") + "\n")
+        end
+      end
+    end
+  end
+end

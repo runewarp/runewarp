@@ -9,8 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Homebrew tap: `brew install runewarp/tap/runewarp` for macOS on Apple silicon and Linux x86-64/ARM64, with `--HEAD` to build `main`. See [Install](README.md#install). ([#408](https://github.com/runewarp/runewarp/pull/408))
-- AUR packages `runewarp-bin` (prebuilt) and `runewarp` (built from the release source). ([#409](https://github.com/runewarp/runewarp/pull/409))
-- AUR package `runewarp-git`, which builds `main`. ([#410](https://github.com/runewarp/runewarp/pull/410))
+- AUR packages `runewarp-bin` (prebuilt), `runewarp` (built from the release source), and `runewarp-git` (built from `main`). ([#409](https://github.com/runewarp/runewarp/pull/409), [#410](https://github.com/runewarp/runewarp/pull/410))
 
 ## [0.3.0] - 2026-12-06
 

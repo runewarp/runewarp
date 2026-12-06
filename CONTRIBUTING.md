@@ -32,7 +32,7 @@ The dependency audit treats vulnerabilities and informational RustSec findings a
 
 - keep all documents except the roadmap evergreen and synchronized with implementation
 - preserve the domain vocabulary in [`CONTEXT.md`](CONTEXT.md); record durable architectural trade-offs in [`docs/adr/`](docs/adr/)
-- update `CHANGELOG.md` for user-facing changes, following Keep a Changelog and referencing the introducing PR; omit internal-only refactors
+- update `CHANGELOG.md` for user-facing changes, following Keep a Changelog and referencing the introducing PR or PRs (related changes can share one item); omit internal-only refactors
 - keep commits focused and PR descriptions explicit about behavior, tests, and documentation
 
 Repository workflow conventions are in [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md), [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md), and [`docs/agents/domain.md`](docs/agents/domain.md). Maintainer publication procedures live in the [release guide](docs/release-guide.md); automation mechanics live in [release automation](docs/release-automation.md).

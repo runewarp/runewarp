@@ -1,0 +1,328 @@
+name: Publish
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published stable release tag, in vX.Y.Z form
+        required: true
+        type: string
+      targets:
+        description: Comma-separated publish targets (docker,crates,verify)
+        required: true
+        type: string
+        default: "docker,crates,verify"
+      dry_run:
+        description: Validate and rehearse without publishing or using release credentials
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_DEPENDENCY_CACHE_PATHS: |
+    ~/.cargo/registry/index/
+    ~/.cargo/registry/cache/
+    ~/.cargo/registry/src/
+    ~/.cargo/git/db/
+    ~/.cargo/git/checkouts/
+
+jobs:
+  verify-release:
+    name: Verify published release
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft && startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      should_publish: ${{ steps.verify.outputs.should_publish }}
+      dry_run: ${{ steps.verify.outputs.dry_run }}
+      release_id: ${{ steps.verify.outputs.release_id }}
+      release_tag: ${{ steps.verify.outputs.release_tag }}
+      release_version: ${{ steps.verify.outputs.release_version }}
+      release_commit: ${{ steps.verify.outputs.release_commit }}
+      image_ref: ${{ steps.verify.outputs.image_ref }}
+      image_digest: ${{ steps.verify.outputs.image_digest }}
+      run_docker: ${{ steps.verify.outputs.run_docker }}
+      run_crates: ${{ steps.verify.outputs.run_crates }}
+      run_verify: ${{ steps.verify.outputs.run_verify }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Verify published release
+        id: verify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
+          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGETS: ${{ inputs.targets }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: ./scripts/verify-published-release
+
+  docker:
+    name: Promote Docker Hub release tags
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_docker == 'true' && needs.verify-release.outputs.dry_run == 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment: release
+    concurrency:
+      group: publish-docker
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Promote Docker Hub release tags
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
+          SOURCE_IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+        run: ./scripts/release-docker-image promote
+
+  docker-dry-run:
+    name: Dry-run Docker Hub promotion
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_docker == 'true' && needs.verify-release.outputs.dry_run == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Dry-run Docker Hub promotion
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
+          SOURCE_IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+        run: ./scripts/release-docker-image promote --dry-run
+
+  crates:
+    name: Publish crate to crates.io
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_crates == 'true' && needs.verify-release.outputs.dry_run == 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    environment: release
+    concurrency:
+      group: publish-crates
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      RUST_CACHE_SCOPE: ${{ format('release-{0}', needs.verify-release.outputs.release_tag) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
+      - name: Restore Rust build cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            release-source/target/
+          key: ${{ runner.os }}-rust-release-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('release-source/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-release-${{ env.RUST_CACHE_SCOPE }}-
+
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustup toolchain install stable
+          rustup default stable
+
+      - name: Check whether crates.io publishing is paused
+        id: crate-publishing
+        run: ./scripts/check-crates-io-publishing
+
+      - name: Check whether crates.io version already exists
+        id: crate-status
+        env:
+          CRATE_NAME: runewarp
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: ./scripts/check-crates-io-release
+
+      - name: Publish crate to crates.io
+        if: steps.crate-publishing.outputs.paused != 'true' && steps.crate-status.outputs.exists != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+          CARGO_HTTP_MULTIPLEXING: "false"
+          CARGO_NET_RETRY: "5"
+        run: cargo publish --locked --manifest-path release-source/Cargo.toml
+
+  crates-dry-run:
+    name: Dry-run crates.io publish
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_crates == 'true' && needs.verify-release.outputs.dry_run == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RUST_CACHE_SCOPE: ${{ format('release-{0}', needs.verify-release.outputs.release_tag) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
+      - name: Restore Rust build cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            release-source/target/
+          key: ${{ runner.os }}-rust-release-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('release-source/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-release-${{ env.RUST_CACHE_SCOPE }}-
+
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustup toolchain install stable
+          rustup default stable
+
+      - name: Check whether crates.io publishing is paused
+        id: crate-publishing
+        run: ./scripts/check-crates-io-publishing
+
+      - name: Check whether crates.io version already exists
+        id: crate-status
+        env:
+          CRATE_NAME: runewarp
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: ./scripts/check-crates-io-release
+
+      - name: Dry-run crate publish
+        if: steps.crate-publishing.outputs.paused != 'true'
+        env:
+          CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+          CARGO_HTTP_MULTIPLEXING: "false"
+          CARGO_NET_RETRY: "5"
+        run: cargo publish --dry-run --locked --manifest-path release-source/Cargo.toml
+
+  verify-published:
+    name: Verify published (${{ matrix.target }})
+    needs:
+      - verify-release
+      - docker
+      - docker-dry-run
+      - crates
+      - crates-dry-run
+    if: ${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-26.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Verify published archives and packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/verify-published-packages --tag "$RELEASE_TAG" --repository "$REPOSITORY" --target "$TARGET"
+
+      - name: Set up Docker Buildx
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && needs.verify-release.outputs.image_ref != '' && needs.verify-release.outputs.dry_run == 'false'
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Verify published Docker version tags
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && needs.verify-release.outputs.image_ref != '' && needs.verify-release.outputs.dry_run == 'false'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
+          SOURCE_IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: ./scripts/release-docker-image verify-published

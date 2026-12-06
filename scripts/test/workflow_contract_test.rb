@@ -21,6 +21,14 @@ class WorkflowContractTest < Minitest::Test
     @release_jobs ||= YAML.safe_load(release_workflow).fetch("jobs")
   end
 
+  def publish_workflow
+    @publish_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "publish.yml"), encoding: "utf-8")
+  end
+
+  def publish_jobs
+    @publish_jobs ||= YAML.safe_load(publish_workflow).fetch("jobs")
+  end
+
   def archives_workflow
     @archives_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "archives.yml"), encoding: "utf-8")
   end
@@ -41,7 +49,7 @@ class WorkflowContractTest < Minitest::Test
     @nix_jobs ||= YAML.safe_load(nix_workflow).fetch("jobs")
   end
 
-  STAGE_RELEASE_IF = "${{ !cancelled() && (github.event_name == 'push' || inputs.mode == 'publish') && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-release.outputs.signature_verified == 'true' && (needs.archive-attest.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.archive-attest.result == 'skipped')) }}"
+  STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
 
   def steps_named(job)
@@ -179,15 +187,15 @@ class WorkflowContractTest < Minitest::Test
   def test_release_attests_archives_in_the_only_job_that_can_write_attestations
     attest = release_jobs.fetch("archive-attest")
 
-    assert_equal("github.event_name == 'push' && needs.docker-release.outputs.signature_verified == 'true'", attest["if"])
+    assert_equal("github.event_name == 'push' && needs.docker-candidate.outputs.signature_verified == 'true'", attest["if"])
     assert_equal({ "contents" => "read", "actions" => "read", "id-token" => "write", "attestations" => "write" }, attest["permissions"])
     assert_includes(release_workflow, "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2")
-    assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp_*.deb\n            dist/runewarp-*.rpm\n            dist/runewarp-*-sha256sums.txt")
+    assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp_*.deb\n            dist/runewarp-*.rpm\n            dist/runewarp-*-sha256sums.txt\n            dist/runewarp-*-image.txt")
 
     attesting = release_jobs.select { |_name, job| job.dig("permissions", "attestations") == "write" }.keys
     assert_equal(["archive-attest"], attesting)
     id_token = release_jobs.select { |_name, job| job.dig("permissions", "id-token") == "write" }.keys
-    assert_equal(%w[docker-release archive-attest], id_token)
+    assert_equal(%w[docker-candidate archive-attest], id_token)
     refute_includes(archives_workflow, "id-token")
     refute_includes(archives_workflow, "attestations:")
   end
@@ -201,6 +209,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ needs.archives.outputs.bundle_artifact_id }}", steps.fetch("Download verified release archives").dig("with", "artifact-ids"))
     assert_equal("${{ needs.archives.outputs.bundle_run_id }}", steps.fetch("Download verified release archives").dig("with", "run-id"))
     assert_equal("${{ needs.gate.outputs.release_commit }}", steps.fetch("Stage draft GitHub release").dig("env", "RELEASE_COMMIT"))
+    assert_includes(steps.fetch("Render release notes")["run"], '--image-digest "$IMAGE_DIGEST"')
     refute_includes(release_workflow, "--latest")
   end
 
@@ -216,8 +225,9 @@ class WorkflowContractTest < Minitest::Test
       ["gate/Check out release source", "${{ github.event_name == 'workflow_dispatch' && steps.release-metadata.outputs.release_source_ref || github.sha }}"],
       ["crate-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["crate-release/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
-      ["docker-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
-      ["github-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"]
+      ["docker-rehearsal/Check out the repository", "refs/heads/main"],
+      ["docker-candidate/Check out the repository", "${{ github.sha }}"],
+      ["github-release/Check out the repository", "${{ github.sha }}"]
     ]
 
     assert_equal(expected, checkouts)
@@ -291,9 +301,10 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "run: ./scripts/write-release-summary")
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-publishing")
     assert_includes(release_workflow, "run: ./scripts/check-crates-io-release")
-    assert_includes(release_workflow, "run: ./scripts/release-docker-image")
+    assert_includes(release_workflow, "run: ./scripts/release-docker-image candidate")
+    assert_includes(release_workflow, "run: ./scripts/release-docker-image rehearse")
     assert_includes(release_workflow, "run: ./scripts/stage-github-release --assets-dir \"$PWD/dist\"")
-    assert_includes(release_workflow, "run: ./scripts/render-release-notes --version \"$RELEASE_VERSION\" --with-archives > /tmp/release-notes.md")
+    assert_includes(release_workflow, "run: ./scripts/render-release-notes --version \"$RELEASE_VERSION\" --with-archives --image-digest \"$IMAGE_DIGEST\" > /tmp/release-notes.md")
     refute_includes(release_workflow, "upsert-github-release")
     refute_includes(release_workflow, "python - <<'PY'")
   end
@@ -410,11 +421,20 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(release_workflow, "if: github.event_name != 'workflow_dispatch' || inputs.mode == 'publish'\n        env:\n          CRATE_NAME: runewarp")
   end
 
-  def test_release_workflow_gates_cargo_publish_on_the_crates_io_pause_switch
+  def test_release_workflow_runs_only_cargo_publish_dry_run_without_mode_publish_or_version_tag_writes
+    workflow = YAML.safe_load(release_workflow)
+    mode_options = workflow.fetch(true).dig("workflow_dispatch", "inputs", "mode", "options")
+
+    assert_equal(["rehearsal"], mode_options)
+    refute_includes(release_workflow, "inputs.mode == 'publish'")
+    refute_includes(release_workflow, "CARGO_REGISTRY_TOKEN")
+    refute_includes(release_workflow, "release-docker-image promote")
+    refute_match(/cargo publish (?!.*--dry-run)/, release_workflow)
+
+    crate_job = release_jobs.fetch("crate-release")
+    assert_nil(crate_job["environment"], "crate dry-run in release.yml must not use release environment")
     assert_includes(release_workflow, "- name: Check whether crates.io publishing is paused\n        id: crate-publishing\n        run: ./scripts/check-crates-io-publishing")
-    assert_includes(release_workflow, "- name: Publish crate to crates.io\n        if: (github.event_name != 'workflow_dispatch' || inputs.mode == 'publish') && steps.crate-publishing.outputs.paused != 'true' && steps.crate-status.outputs.exists != 'true'")
-    assert_includes(release_workflow, "run: cargo publish --locked --manifest-path release-source/Cargo.toml")
-    assert_includes(release_workflow, "- name: Rehearse crate publish\n        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'rehearsal' && steps.crate-publishing.outputs.paused != 'true'")
+    assert_includes(release_workflow, "- name: Dry-run crate publish\n        if: steps.crate-publishing.outputs.paused != 'true'")
     assert_includes(release_workflow, "run: cargo publish --dry-run --locked --manifest-path release-source/Cargo.toml")
   end
 
@@ -442,6 +462,7 @@ class WorkflowContractTest < Minitest::Test
       validate-release-gates
       validate-release-metadata
       verify-published-packages
+      verify-published-release
       write-release-summary
     ]
     scripts_dir = File.join(REPO_ROOT, "scripts")
@@ -451,18 +472,21 @@ class WorkflowContractTest < Minitest::Test
     refute(public_entrypoints.any? { |entry| entry.include?("_") || entry.end_with?(".rb") })
   end
 
-  def test_release_workflow_preserves_publish_ordering
+  def test_release_workflow_preserves_candidate_ordering
     assert_includes(release_workflow, "steps:\n      - name: Check out the repository\n        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2")
-    assert_includes(release_workflow, "crate-release:\n    name: Publish crates.io release\n    needs:\n      - gate")
+    assert_equal(%w[gate], release_jobs.fetch("crate-release").fetch("needs"))
     assert_equal(%w[gate], release_jobs.fetch("archives").fetch("needs"))
-    assert_equal(%w[gate crate-release archives], release_jobs.fetch("docker-release").fetch("needs"))
-    assert_equal("github.event_name == 'push' || inputs.mode == 'publish'", release_jobs.fetch("docker-release").fetch("if"))
-    assert_equal(%w[gate archives docker-release], release_jobs.fetch("archive-attest").fetch("needs"))
-    assert_equal(%w[gate crate-release archives docker-release archive-attest], release_jobs.fetch("github-release").fetch("needs"))
+    assert_equal(%w[gate], release_jobs.fetch("docker-rehearsal").fetch("needs"))
+    assert_equal("github.event_name == 'workflow_dispatch'", release_jobs.fetch("docker-rehearsal").fetch("if"))
+    assert_nil(release_jobs.fetch("docker-rehearsal")["environment"])
+    assert_equal(%w[gate crate-release archives], release_jobs.fetch("docker-candidate").fetch("needs"))
+    assert_equal("github.event_name == 'push'", release_jobs.fetch("docker-candidate").fetch("if"))
+    assert_equal(%w[gate archives docker-candidate], release_jobs.fetch("archive-attest").fetch("needs"))
+    assert_equal(%w[gate crate-release archives docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
   end
 
-  def test_release_workflow_promotes_prebuilt_main_images_without_rebuilding
-    assert_includes(release_workflow, "run: ./scripts/release-docker-image")
+  def test_release_workflow_verifies_prebuilt_main_images_without_rebuilding
+    assert_includes(release_workflow, "run: ./scripts/release-docker-image candidate")
     refute_includes(release_workflow, "docker/build-push-action")
     refute_includes(release_workflow, "Build amd64 release image")
     refute_includes(release_workflow, "Build arm64 release image")
@@ -474,7 +498,7 @@ class WorkflowContractTest < Minitest::Test
 
     refute_nil(images_step)
     assert_equal("images-lineage", images_step["id"])
-    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", images_step["if"])
+    assert_nil(images_step["if"], "both tag runs and rehearsal resolve the commit's recorded Images lineage")
     assert_equal("./scripts/resolve-images-lineage", images_step["run"])
     assert_equal("${{ steps.release-source.outputs.release_commit }}", images_step.dig("env", "COMMIT_SHA"))
     assert_equal("${{ steps.images-lineage.outputs.images_lineages }}", gate.dig("outputs", "images_lineages"))
@@ -490,7 +514,7 @@ class WorkflowContractTest < Minitest::Test
     gate_steps = steps_named(release_jobs.fetch("gate"))
     nix_step = gate_steps.fetch("Verify prior green Nix")
 
-    assert_equal("steps.release-metadata.outputs.workflow_mode == 'publish'", nix_step["if"])
+    assert_equal("steps.release-metadata.outputs.workflow_mode == 'candidate'", nix_step["if"])
     assert_equal("./scripts/check-github-check-run", nix_step["run"])
     assert_equal("Nix", nix_step.dig("env", "CHECK_NAME"))
     assert_equal(".github/workflows/nix.yml", nix_step.dig("env", "WORKFLOW_PATH"))
@@ -588,51 +612,104 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
   end
 
-  def test_release_workflow_promotes_verifies_and_signs_through_one_release_image_step
-    docker_steps = release_jobs.fetch("docker-release").fetch("steps")
-    release_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image" }
+  def test_release_workflow_verifies_and_signs_candidate_through_one_docker_candidate_step
+    docker_job = release_jobs.fetch("docker-candidate")
+    docker_steps = docker_job.fetch("steps")
+    candidate_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image candidate" }
 
-    refute_nil(release_step)
-    assert_equal("release-image", release_step["id"])
+    refute_nil(candidate_step)
+    assert_equal("release-image", candidate_step["id"])
     assert_equal(
       {
         "REPOSITORY" => "${{ github.repository }}",
         "IMAGE_REPOSITORY" => "${{ needs.gate.outputs.image_repository }}",
         "IMAGES_LINEAGES" => "${{ needs.gate.outputs.images_lineages }}",
-        "PRIMARY_IMAGE_REF" => "${{ needs.gate.outputs.primary_image_ref }}",
         "DOCKER_TAGS" => "${{ needs.gate.outputs.docker_tags }}",
         "RELEASE_COMMIT" => "${{ needs.gate.outputs.release_commit }}",
         "RELEASE_VERSION" => "${{ needs.gate.outputs.release_version }}",
         "RELEASE_TAG" => "${{ needs.gate.outputs.release_tag }}"
       },
-      release_step["env"]
+      candidate_step["env"]
     )
-    assert_equal(
-      { "contents" => "read", "id-token" => "write" },
-      release_jobs.fetch("docker-release").fetch("permissions")
-    )
+    assert_equal({ "contents" => "read", "id-token" => "write" }, docker_job.fetch("permissions"))
+    assert_equal("release", docker_job["environment"])
+    assert_equal("${{ steps.release-image.outputs.digest }}", docker_job.dig("outputs", "digest"))
+    assert_equal("${{ steps.release-image.outputs.image_ref }}", docker_job.dig("outputs", "image_ref"))
+    assert_equal("${{ steps.release-image.outputs.signature_verified }}", docker_job.dig("outputs", "signature_verified"))
+    docker_steps.each do |step|
+      refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image candidate")
+    end
   end
 
-  # Regression: a run interrupted after promotion but before signing left a version tag
-  # whose existence skipped every later step, so a recovery run never signed it.
-  def test_release_recovery_after_interrupted_signing_still_signs_and_verifies
-    docker_steps = release_jobs.fetch("docker-release").fetch("steps")
+  def test_publish_workflow_triggers_inputs_and_prerelease_skip
+    workflow = YAML.safe_load(publish_workflow)
+    triggers = workflow.fetch(true)
 
-    %w[Log\ in\ to\ Docker\ Hub Install\ cosign].each do |name|
-      step = docker_steps.find { |candidate| candidate["name"] == name }
-      refute_nil(step, "docker-release must run #{name}")
-      assert_nil(step["if"], "#{name} must run on recovery runs too")
-    end
-    release_step = docker_steps.find { |step| step["run"] == "./scripts/release-docker-image" }
-    refute_nil(release_step, "docker-release must run ./scripts/release-docker-image")
-    assert_nil(release_step["if"], "the release image step must run on recovery runs too")
-    assert_nil(release_jobs.fetch("docker-release")["continue-on-error"])
-    docker_steps.each do |step|
-      refute_match(/exists/, step["if"].to_s, "#{step['name']} must not be skipped because a tag already exists")
-      refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image")
-    end
-    assert_equal("${{ steps.release-image.outputs.signature_verified }}", release_jobs.fetch("docker-release").dig("outputs", "signature_verified"))
-    assert_equal(STAGE_RELEASE_IF, release_jobs.fetch("github-release").fetch("if"))
+    assert_equal("Publish", workflow["name"])
+    assert_equal({ "types" => ["published"] }, triggers["release"])
+    inputs = triggers.dig("workflow_dispatch", "inputs")
+    assert_equal(%w[dry_run release_tag targets], inputs.keys.sort)
+    assert_equal("string", inputs.dig("release_tag", "type"))
+    assert_equal(true, inputs.dig("release_tag", "required"))
+    assert_equal("string", inputs.dig("targets", "type"))
+    assert_equal("docker,crates,verify", inputs.dig("targets", "default"))
+    assert_equal("boolean", inputs.dig("dry_run", "type"))
+    assert_equal(true, inputs.dig("dry_run", "default"))
+
+    verify = publish_jobs.fetch("verify-release")
+    assert_includes(verify["if"], "!github.event.release.prerelease")
+    assert_includes(verify["if"], "!github.event.release.draft")
+    assert_includes(verify["if"], "startsWith(github.event.release.tag_name, 'v')")
+    assert_equal({ "contents" => "read", "attestations" => "read" }, verify["permissions"])
+    assert_nil(verify["environment"])
+  end
+
+  def test_publish_workflow_environments_permissions_concurrency_needs_and_if_conditions
+    docker = publish_jobs.fetch("docker")
+    docker_dry = publish_jobs.fetch("docker-dry-run")
+    crates = publish_jobs.fetch("crates")
+    crates_dry = publish_jobs.fetch("crates-dry-run")
+    verify_pub = publish_jobs.fetch("verify-published")
+
+    assert_equal(["verify-release"], docker["needs"])
+    assert_equal("release", docker["environment"])
+    assert_equal({ "group" => "publish-docker", "cancel-in-progress" => false }, docker["concurrency"])
+    assert_equal({ "contents" => "read" }, docker["permissions"])
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_docker == 'true' && needs.verify-release.outputs.dry_run == 'false'", docker["if"])
+
+    assert_equal(["verify-release"], docker_dry["needs"])
+    assert_nil(docker_dry["environment"], "dry run must not use release environment")
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_docker == 'true' && needs.verify-release.outputs.dry_run == 'true'", docker_dry["if"])
+    refute_includes(YAML.dump(docker_dry), "secrets.")
+
+    assert_equal(["verify-release"], crates["needs"])
+    assert_equal("release", crates["environment"])
+    assert_equal({ "group" => "publish-crates", "cancel-in-progress" => false }, crates["concurrency"])
+    assert_equal({ "contents" => "read" }, crates["permissions"])
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_crates == 'true' && needs.verify-release.outputs.dry_run == 'false'", crates["if"])
+    crates_source = steps_named(crates).fetch("Check out release source")
+    assert_equal("${{ needs.verify-release.outputs.release_commit }}", crates_source.dig("with", "ref"))
+    assert_includes(steps_named(crates).fetch("Publish crate to crates.io")["if"], "steps.crate-publishing.outputs.paused != 'true'")
+    assert_includes(steps_named(crates).fetch("Publish crate to crates.io")["if"], "steps.crate-status.outputs.exists != 'true'")
+
+    assert_equal(["verify-release"], crates_dry["needs"])
+    assert_nil(crates_dry["environment"], "dry run must not use release environment")
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_crates == 'true' && needs.verify-release.outputs.dry_run == 'true'", crates_dry["if"])
+    refute_includes(YAML.dump(crates_dry), "secrets.")
+
+    assert_equal(%w[verify-release docker docker-dry-run crates crates-dry-run], verify_pub["needs"])
+    assert_equal("${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}", verify_pub["if"])
+    assert_nil(verify_pub["environment"])
+    assert_equal({ "contents" => "read" }, verify_pub["permissions"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
+      ],
+      verify_pub.dig("strategy", "matrix", "include")
+    )
+    assert_includes(steps_named(verify_pub).fetch("Verify published archives and packages")["run"], "./scripts/verify-published-packages")
+    assert_includes(steps_named(verify_pub).fetch("Verify published Docker version tags")["run"], "./scripts/release-docker-image verify-published")
   end
 
   def test_release_gate_can_read_workflow_runs_for_check_provenance
@@ -653,7 +730,7 @@ class WorkflowContractTest < Minitest::Test
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments
-    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow }
+    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "publish.yml" => publish_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow }
     workflows.each do |name, workflow|
       workflow.lines.grep(/uses: [^.]/).each do |line|
         assert_match(/@\h{40} # v\d/, line, "#{name} must pin every action to a full SHA: #{line}")

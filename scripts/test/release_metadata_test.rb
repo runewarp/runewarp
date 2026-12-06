@@ -22,14 +22,14 @@ class ReleaseMetadataTest < Minitest::Test
       )
 
       assert(result.success?, result.stderr)
-      assert_file_has_line(env_output, "WORKFLOW_MODE=publish")
+      assert_file_has_line(env_output, "WORKFLOW_MODE=candidate")
       assert_file_has_line(env_output, "RELEASE_TAG=v1.2.3")
       assert_file_has_line(env_output, "RELEASE_VERSION=1.2.3")
       assert_file_has_line(env_output, "RELEASE_SOURCE_REF=v1.2.3")
       assert_file_has_line(env_output, "IMAGE_REPOSITORY=docker.io/runewarp/runewarp")
       assert_file_has_line(env_output, "PRIMARY_IMAGE_REF=docker.io/runewarp/runewarp:1.2.3")
 
-      assert_file_has_line(step_output, "workflow_mode=publish")
+      assert_file_has_line(step_output, "workflow_mode=candidate")
       assert_file_has_line(step_output, "release_tag=v1.2.3")
       assert_file_has_line(step_output, "release_version=1.2.3")
       assert_file_has_line(step_output, "release_source_ref=v1.2.3")
@@ -75,7 +75,7 @@ class ReleaseMetadataTest < Minitest::Test
     end
   end
 
-  def test_publish_dispatch_uses_release_tag_as_source_ref
+  def test_publish_dispatch_mode_is_rejected
     Dir.mktmpdir do |temp_dir|
       env_output = File.join(temp_dir, "github-env")
       step_output = File.join(temp_dir, "github-output")
@@ -93,13 +93,8 @@ class ReleaseMetadataTest < Minitest::Test
         }
       )
 
-      assert(result.success?, result.stderr)
-      assert_file_has_line(env_output, "WORKFLOW_MODE=publish")
-      assert_file_has_line(env_output, "RELEASE_SOURCE_REF=v10.20.3")
-      assert_file_has_line(step_output, "release_version=10.20.3")
-      assert_file_has_line(step_output, "docker.io/runewarp/runewarp:10.20.3")
-      assert_file_has_line(step_output, "docker.io/runewarp/runewarp:10.20")
-      assert_file_has_line(step_output, "docker.io/runewarp/runewarp:10")
+      refute(result.success?)
+      assert_includes(result.stderr, "workflow_dispatch only supports mode=rehearsal")
     end
   end
 

@@ -886,7 +886,7 @@ class ReleaseArchivesTest < Minitest::Test
     refute(result.success?, "smoke-packages must fail when --help exits nonzero even if it printed usage")
   end
 
-  def test_verify_published_packages_downloads_and_smokes_both_architectures
+  def test_verify_published_packages_downloads_checks_tarballs_and_packages_and_smokes_both_architectures
     out = package!(File.join(@temp_dir, "dist"))
     docker_log = File.join(@temp_dir, "pub-docker.log")
     gh_log = File.join(@temp_dir, "pub-gh.log")
@@ -897,7 +897,7 @@ class ReleaseArchivesTest < Minitest::Test
       dir = ARGV[ARGV.index("--dir") + 1]
       FileUtils.mkdir_p(dir)
       Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
-        next unless name.end_with?(".deb", ".rpm", "-sha256sums.txt")
+        next unless name.end_with?(".tar.gz", ".deb", ".rpm", "-sha256sums.txt")
         FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
       end
     RUBY
@@ -917,6 +917,7 @@ class ReleaseArchivesTest < Minitest::Test
     gh_calls = File.readlines(gh_log, chomp: true)
     assert_equal(1, gh_calls.length)
     assert_includes(gh_calls.first, "release download v#{VERSION} --repo runewarp/runewarp")
+    assert_includes(gh_calls.first, "--pattern *.tar.gz")
 
     runs = File.readlines(docker_log, chomp: true)
     assert_equal(10, runs.length, "expected 5 distro images x 2 architectures = 10 docker runs")
@@ -924,6 +925,75 @@ class ReleaseArchivesTest < Minitest::Test
     assert(runs.any? { |line| line.include?("--platform linux/arm64") && line.include?("runewarp_#{VERSION}_arm64.deb") })
     assert(runs.any? { |line| line.include?("--platform linux/amd64") && line.include?("runewarp-#{VERSION}-1.x86_64.rpm") })
     assert(runs.any? { |line| line.include?("--platform linux/arm64") && line.include?("runewarp-#{VERSION}-1.aarch64.rpm") })
+  end
+
+  def test_verify_published_packages_target_flag_smokes_only_the_native_target
+    out = package!(File.join(@temp_dir, "dist"))
+    docker_log = File.join(@temp_dir, "pub-docker-native.log")
+    gh_log = File.join(@temp_dir, "pub-gh-native.log")
+    write_executable(File.join(@bin_dir, "gh"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "fileutils"
+      File.open(ENV.fetch("FAKE_GH_LOG"), "a") { |log| log.puts(ARGV.join(" ")) }
+      dir = ARGV[ARGV.index("--dir") + 1]
+      FileUtils.mkdir_p(dir)
+      Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
+        next unless name.end_with?(".tar.gz", ".deb", ".rpm", "-sha256sums.txt")
+        FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
+      end
+    RUBY
+
+    result = run_command(
+      ruby_script("scripts", "verify-published-packages"),
+      "--tag", "v#{VERSION}",
+      "--target", "aarch64-unknown-linux-gnu",
+      env: {
+        "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
+        "FAKE_DOCKER_LOG" => docker_log,
+        "FAKE_GH_LOG" => gh_log,
+        "FAKE_RELEASE_DIR" => out
+      }
+    )
+
+    assert(result.success?, result.stderr)
+    runs = File.readlines(docker_log, chomp: true)
+    assert_equal(5, runs.length, "expected 5 distro images for one native architecture")
+    refute(runs.any? { |line| line.include?("--platform") }, "native runner smoke must not pass --platform")
+    assert(runs.any? { |line| line.include?("runewarp_#{VERSION}_arm64.deb") })
+    assert(runs.any? { |line| line.include?("runewarp-#{VERSION}-1.aarch64.rpm") })
+  end
+
+  def test_verify_published_packages_fails_when_a_tarball_digest_mismatches_manifest
+    out = package!(File.join(@temp_dir, "dist"))
+    tampered = File.join(@temp_dir, "tampered")
+    FileUtils.cp_r(out, tampered)
+    File.write(File.join(tampered, "runewarp-#{VERSION}-aarch64-apple-darwin.tar.gz"), "corrupt")
+    docker_log = File.join(@temp_dir, "pub-docker-bad.log")
+    write_executable(File.join(@bin_dir, "gh"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "fileutils"
+      dir = ARGV[ARGV.index("--dir") + 1]
+      FileUtils.mkdir_p(dir)
+      Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
+        next unless name.end_with?(".tar.gz", ".deb", ".rpm", "-sha256sums.txt")
+        FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
+      end
+    RUBY
+
+    result = run_command(
+      ruby_script("scripts", "verify-published-packages"),
+      "--tag", "v#{VERSION}",
+      "--target", "x86_64-unknown-linux-gnu",
+      env: {
+        "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
+        "FAKE_DOCKER_LOG" => docker_log,
+        "FAKE_RELEASE_DIR" => tampered
+      }
+    )
+
+    refute(result.success?)
+    assert_includes(result.stderr, "does not match manifest")
+    refute(File.exist?(docker_log))
   end
 end
 

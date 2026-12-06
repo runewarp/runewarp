@@ -12,7 +12,6 @@ on:
         type: choice
         options:
           - rehearsal
-          - publish
       release_tag:
         description: Stable release tag, in vX.Y.Z form
         required: true
@@ -51,6 +50,7 @@ jobs:
       source_image_ref: ${{ steps.release-lineage.outputs.source_image_ref }}
       docker_tags: ${{ steps.release-metadata.outputs.docker_tags }}
       images_lineages: ${{ steps.images-lineage.outputs.images_lineages }}
+      candidate_digest: ${{ steps.images-lineage.outputs.candidate_digest }}
       cargo_lock_sha256: ${{ steps.archive-source.outputs.cargo_lock_sha256 }}
       archive_bundle_name: ${{ steps.archive-bytes.outputs.bundle_name }}
       archive_reuse_run_id: ${{ steps.archive-bytes.outputs.reuse_run_id }}
@@ -105,11 +105,11 @@ jobs:
         run: ./scripts/validate-release-gates rehearsal --repo-root "$PWD/release-source" --tag "$RELEASE_TAG"
 
       - name: Validate signed release tag
-        if: steps.release-metadata.outputs.workflow_mode == 'publish'
+        if: steps.release-metadata.outputs.workflow_mode == 'candidate'
         run: ./scripts/validate-release-gates tag --repo-root "$PWD" --metadata-repo-root "$PWD/release-source" --tag "$RELEASE_TAG" --allowed-signers-file "$PWD/.github/release-allowed-signers"
 
       - name: Verify prior green CI
-        if: steps.release-metadata.outputs.workflow_mode == 'publish'
+        if: steps.release-metadata.outputs.workflow_mode == 'candidate'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -120,7 +120,7 @@ jobs:
         run: ./scripts/check-github-check-run
 
       - name: Verify prior green Nix
-        if: steps.release-metadata.outputs.workflow_mode == 'publish'
+        if: steps.release-metadata.outputs.workflow_mode == 'candidate'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -132,7 +132,6 @@ jobs:
 
       - name: Resolve trusted Images lineage
         id: images-lineage
-        if: steps.release-metadata.outputs.workflow_mode == 'publish'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -156,6 +155,7 @@ jobs:
         env:
           RELEASE_COMMIT: ${{ steps.release-source.outputs.release_commit }}
           RELEASE_NOTES_PATH: /tmp/release-notes.md
+          CANDIDATE_IMAGE_DIGEST: ${{ steps.images-lineage.outputs.candidate_digest }}
         run: ./scripts/write-release-summary
 
   archives:
@@ -176,12 +176,11 @@ jobs:
       reuse_artifact_id: ${{ needs.gate.outputs.archive_reuse_artifact_id }}
 
   crate-release:
-    name: Publish crates.io release
+    name: Verify crates.io package
     needs:
       - gate
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    environment: release
     permissions:
       contents: read
     env:
@@ -229,26 +228,43 @@ jobs:
           RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
         run: ./scripts/check-crates-io-release
 
-      - name: Publish crate to crates.io
-        if: (github.event_name != 'workflow_dispatch' || inputs.mode == 'publish') && steps.crate-publishing.outputs.paused != 'true' && steps.crate-status.outputs.exists != 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-          CARGO_HTTP_MULTIPLEXING: "false"
-          CARGO_NET_RETRY: "5"
-        run: cargo publish --locked --manifest-path release-source/Cargo.toml
-
-      - name: Rehearse crate publish
-        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'rehearsal' && steps.crate-publishing.outputs.paused != 'true'
+      - name: Dry-run crate publish
+        if: steps.crate-publishing.outputs.paused != 'true'
         env:
           CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
           CARGO_HTTP_MULTIPLEXING: "false"
           CARGO_NET_RETRY: "5"
         run: cargo publish --dry-run --locked --manifest-path release-source/Cargo.toml
 
-  docker-release:
-    name: Promote Docker Hub release tags
-    if: github.event_name == 'push' || inputs.mode == 'publish'
+  docker-rehearsal:
+    name: Rehearse Docker Hub index comparison
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+      - gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: refs/heads/main
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Rehearse planned promotion index
+        env:
+          IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
+          IMAGES_LINEAGES: ${{ needs.gate.outputs.images_lineages }}
+          DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
+        run: ./scripts/release-docker-image rehearse
+
+  docker-candidate:
+    name: Verify and sign candidate Docker image
+    if: github.event_name == 'push'
     needs:
       - gate
       - crate-release
@@ -261,6 +277,7 @@ jobs:
       id-token: write
     outputs:
       digest: ${{ steps.release-image.outputs.digest }}
+      image_ref: ${{ steps.release-image.outputs.image_ref }}
       signature_verified: ${{ steps.release-image.outputs.signature_verified }}
     steps:
       - name: Check out the repository
@@ -268,7 +285,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Set up Docker Buildx
         if: ${{ !cancelled() }}
@@ -283,26 +300,35 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
-      - name: Promote, verify and sign the release image
+      - name: Verify and sign candidate image
         id: release-image
         env:
           REPOSITORY: ${{ github.repository }}
           IMAGE_REPOSITORY: ${{ needs.gate.outputs.image_repository }}
           IMAGES_LINEAGES: ${{ needs.gate.outputs.images_lineages }}
-          PRIMARY_IMAGE_REF: ${{ needs.gate.outputs.primary_image_ref }}
           DOCKER_TAGS: ${{ needs.gate.outputs.docker_tags }}
           RELEASE_COMMIT: ${{ needs.gate.outputs.release_commit }}
           RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
           RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
-        run: ./scripts/release-docker-image
+        run: ./scripts/release-docker-image candidate
+
+      - name: Summarize candidate image
+        env:
+          IMAGE_REF: ${{ steps.release-image.outputs.image_ref }}
+        run: |
+          {
+            printf '## Candidate Docker image\n\n'
+            printf -- "- Signed candidate digest: \`%s\`\n" "$IMAGE_REF"
+            printf -- "- Pull command: \`docker pull %s\`\n" "${IMAGE_REF#docker.io/}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   archive-attest:
     name: Attest release archives
-    if: github.event_name == 'push' && needs.docker-release.outputs.signature_verified == 'true'
+    if: github.event_name == 'push' && needs.docker-candidate.outputs.signature_verified == 'true'
     needs:
       - gate
       - archives
-      - docker-release
+      - docker-candidate
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -321,6 +347,12 @@ jobs:
           digest-mismatch: error
           path: dist
 
+      - name: Write candidate image record
+        env:
+          RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
+          IMAGE_REF: ${{ needs.docker-candidate.outputs.image_ref }}
+        run: printf '%s\n' "$IMAGE_REF" > "dist/runewarp-${RELEASE_VERSION}-image.txt"
+
       - name: Attest release archives and manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -329,15 +361,16 @@ jobs:
             dist/runewarp_*.deb
             dist/runewarp-*.rpm
             dist/runewarp-*-sha256sums.txt
+            dist/runewarp-*-image.txt
 
   github-release:
     name: Stage GitHub release draft
-    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.mode == 'publish') && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-release.outputs.signature_verified == 'true' && (needs.archive-attest.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.archive-attest.result == 'skipped')) }}
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}
     needs:
       - gate
       - crate-release
       - archives
-      - docker-release
+      - docker-candidate
       - archive-attest
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -351,7 +384,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Download verified release archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -363,10 +396,17 @@ jobs:
           digest-mismatch: error
           path: dist
 
+      - name: Write candidate image record
+        env:
+          RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
+          IMAGE_REF: ${{ needs.docker-candidate.outputs.image_ref }}
+        run: printf '%s\n' "$IMAGE_REF" > "dist/runewarp-${RELEASE_VERSION}-image.txt"
+
       - name: Render release notes
         env:
           RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
-        run: ./scripts/render-release-notes --version "$RELEASE_VERSION" --with-archives > /tmp/release-notes.md
+          IMAGE_DIGEST: ${{ needs.docker-candidate.outputs.digest }}
+        run: ./scripts/render-release-notes --version "$RELEASE_VERSION" --with-archives --image-digest "$IMAGE_DIGEST" > /tmp/release-notes.md
 
       - name: Stage draft GitHub release
         env:

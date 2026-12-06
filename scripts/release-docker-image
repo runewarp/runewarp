@@ -4,18 +4,65 @@
 require "json"
 require_relative "lib/runewarp"
 
+USAGE = "release-docker-image <candidate|rehearse|promote|verify-published> [--dry-run]"
+
 Runewarp::Core.run_cli do
-  Runewarp::ImageLineage.release!(
-    image_repository: ENV.fetch("IMAGE_REPOSITORY"),
-    images_lineages: JSON.parse(ENV.fetch("IMAGES_LINEAGES")),
-    primary_image_ref: ENV.fetch("PRIMARY_IMAGE_REF"),
-    docker_tags: ENV.fetch("DOCKER_TAGS"),
-    release_commit: ENV.fetch("RELEASE_COMMIT"),
-    release_version: ENV.fetch("RELEASE_VERSION"),
-    release_tag: ENV.fetch("RELEASE_TAG"),
-    repository: ENV.fetch("REPOSITORY"),
-    registry: Runewarp::ImageLineage::Registry.new,
-    signer: Runewarp::ImageLineage::Cosign.new,
-    github_output: ENV.fetch("GITHUB_OUTPUT")
-  )
+  subcommand = ARGV.shift
+  dry_run = ARGV.include?("--dry-run")
+  extra = ARGV.reject { |arg| arg == "--dry-run" }
+  Runewarp::Core.usage_error(USAGE) if subcommand.nil? || !extra.empty?
+
+  registry = Runewarp::ImageLineage::Registry.new
+  signer = Runewarp::ImageLineage::Cosign.new
+
+  case subcommand
+  when "candidate"
+    Runewarp::Core.usage_error(USAGE) if dry_run
+    Runewarp::ImageLineage.candidate!(
+      image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+      images_lineages: JSON.parse(ENV.fetch("IMAGES_LINEAGES")),
+      docker_tags: ENV.fetch("DOCKER_TAGS"),
+      release_commit: ENV.fetch("RELEASE_COMMIT"),
+      release_version: ENV.fetch("RELEASE_VERSION"),
+      release_tag: ENV.fetch("RELEASE_TAG"),
+      repository: ENV.fetch("REPOSITORY"),
+      registry: registry,
+      signer: signer,
+      github_output: ENV.fetch("GITHUB_OUTPUT")
+    )
+  when "rehearse"
+    Runewarp::Core.usage_error(USAGE) if dry_run
+    Runewarp::ImageLineage.rehearse!(
+      image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+      images_lineages: JSON.parse(ENV.fetch("IMAGES_LINEAGES")),
+      docker_tags: ENV.fetch("DOCKER_TAGS"),
+      registry: registry
+    )
+  when "promote"
+    repository = ENV.fetch("REPOSITORY")
+    Runewarp::ImageLineage.promote!(
+      image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+      source_ref: ENV.fetch("SOURCE_IMAGE_REF"),
+      release_version: ENV.fetch("RELEASE_VERSION"),
+      release_tag: ENV.fetch("RELEASE_TAG"),
+      repository: repository,
+      registry: registry,
+      signer: signer,
+      published_versions: -> { Runewarp::ImageLineage.published_stable_versions(repository) },
+      dry_run: dry_run,
+      github_output: ENV["GITHUB_OUTPUT"]
+    )
+  when "verify-published"
+    Runewarp::Core.usage_error(USAGE) if dry_run
+    repository = ENV.fetch("REPOSITORY")
+    Runewarp::ImageLineage.verify_published!(
+      image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+      source_ref: ENV.fetch("SOURCE_IMAGE_REF"),
+      release_version: ENV.fetch("RELEASE_VERSION"),
+      registry: registry,
+      published_versions: -> { Runewarp::ImageLineage.published_stable_versions(repository) }
+    )
+  else
+    Runewarp::Core.usage_error(USAGE)
+  end
 end

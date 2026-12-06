@@ -14,6 +14,7 @@ Runewarp::Core.run_cli do
     release_commit: ENV.fetch("RELEASE_COMMIT"),
     image_repository: ENV.fetch("IMAGE_REPOSITORY"),
     docker_tags: ENV.fetch("DOCKER_TAGS"),
-    release_notes_path: ENV.fetch("RELEASE_NOTES_PATH")
+    release_notes_path: ENV.fetch("RELEASE_NOTES_PATH"),
+    candidate_image_digest: ENV["CANDIDATE_IMAGE_DIGEST"]
   )
 end

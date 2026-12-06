@@ -100,8 +100,14 @@ module Runewarp
       Core.success("published release #{tag} is complete; refreshed its notes")
     end
 
-    def local_assets(assets_dir, version)
-      ReleaseArchives.release_file_names(version).to_h do |name|
+    def expected_asset_names(version, include_image_record: true)
+      names = ReleaseArchives.release_file_names(version)
+      names += [ReleaseArchives.image_record_name(version)] if include_image_record
+      names.sort
+    end
+
+    def local_assets(assets_dir, version, include_image_record: true)
+      expected_asset_names(version, include_image_record: include_image_record).to_h do |name|
         path = File.join(assets_dir, name)
         Core.die("release asset #{path} is missing") unless File.file?(path)
 
@@ -208,6 +214,13 @@ module Runewarp
     end
 
     def verify_remote_tag!(repository, tag, release_commit)
+      target_sha = verified_remote_tag_commit!(repository, tag)
+      return if target_sha == release_commit
+
+      Core.die("remote tag refs/tags/#{tag} peels to commit:#{target_sha}, expected commit:#{release_commit}")
+    end
+
+    def verified_remote_tag_commit!(repository, tag)
       ref_output = Shell.capture!("gh", "api", "repos/#{repository}/git/ref/tags/#{tag}")
       ref_data = JSON.parse(ref_output)
       ref_object = ref_data["object"]
@@ -233,9 +246,9 @@ module Runewarp
 
       target_type = tag_object.dig("object", "type")
       target_sha = tag_object.dig("object", "sha")
-      return if target_type == "commit" && target_sha == release_commit
+      return target_sha if target_type == "commit" && target_sha.to_s.match?(ReleaseMetadata::FULL_COMMIT_SHA)
 
-      Core.die("remote tag refs/tags/#{tag} peels to #{target_type}:#{target_sha}, expected commit:#{release_commit}")
+      Core.die("remote tag refs/tags/#{tag} peels to #{target_type}:#{target_sha}, expected a commit")
     rescue Error => error
       raise error if error.message.include?("remote tag refs/tags/#{tag}")
 

@@ -9,15 +9,19 @@ class ImageLineageTest < Minitest::Test
   COMMIT = ImageFixtures::RELEASE_COMMIT
   SOURCE_TAG_REF = "#{REPOSITORY}:1234567890ab".freeze
   PRIMARY_REF = "#{REPOSITORY}:0.3.0".freeze
-  DOCKER_TAGS = ["#{REPOSITORY}:0.3.0", "#{REPOSITORY}:0.3", "#{REPOSITORY}:0", "#{REPOSITORY}:latest"].freeze
+  MINOR_REF = "#{REPOSITORY}:0.3".freeze
+  MAJOR_REF = "#{REPOSITORY}:0".freeze
+  LATEST_REF = "#{REPOSITORY}:latest".freeze
+  DOCKER_TAGS = [PRIMARY_REF, MINOR_REF, MAJOR_REF, LATEST_REF].freeze
   TAG_IDENTITY = "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/tags/v0.3.0"
+  IMAGES_IDENTITY = "https://github.com/runewarp/runewarp/.github/workflows/images.yml@refs/heads/main"
   AMD64_IMAGE = ImageFixtures.digest("amd64-image")
   ARM64_IMAGE = ImageFixtures.digest("arm64-image")
 
   # An in-memory registry: tags point at raw manifests, and digest refs resolve any raw
   # manifest pushed so far.
   class FakeRegistry
-    attr_reader :created, :probes
+    attr_reader :created, :probes, :planned_calls
 
     def initialize
       @tags = {}
@@ -25,14 +29,25 @@ class ImageLineageTest < Minitest::Test
       @provenance = {}
       @created = []
       @probes = []
+      @planned_calls = []
+      @on_create = nil
+      @on_planned = nil
     end
 
-    def push(tag_ref, raw, provenance:)
+    def push(tag_ref, raw, provenance: nil)
       digest = ImageFixtures.index_digest(raw)
       @manifests[digest] = raw
-      @provenance[digest] = provenance
+      @provenance[digest] = provenance if provenance
       @tags[tag_ref] = raw unless tag_ref.nil?
       digest
+    end
+
+    def on_create(&block)
+      @on_create = block
+    end
+
+    def on_planned(&block)
+      @on_planned = block
     end
 
     def tag_exists?(image_ref)
@@ -64,6 +79,8 @@ class ImageLineageTest < Minitest::Test
 
     # Matches `docker buildx imagetools create --dry-run`, which prints a trailing newline.
     def planned_index(tags:, source:)
+      @planned_calls << [tags, source]
+      @on_planned&.call(tags, source)
       "#{created_index(source)}#{@planned_index_suffix || "\n"}"
     end
 
@@ -71,6 +88,7 @@ class ImageLineageTest < Minitest::Test
       @created << [tags, source]
       raw = created_index(source)
       tags.each { |tag| @tags[tag] = raw }
+      @on_create&.call(tags, source)
     end
 
     # What the probed image prints for --version.
@@ -90,10 +108,15 @@ class ImageLineageTest < Minitest::Test
       @signatures = Hash.new { |hash, key| hash[key] = [] }
       @signed = []
       @interrupt_next_sign = false
+      @sign_identity_override = nil
     end
 
     def interrupt_next_sign!
       @interrupt_next_sign = true
+    end
+
+    def sign_with_identity(identity)
+      @sign_identity_override = identity
     end
 
     def add_signature(image_ref, identity)
@@ -121,7 +144,7 @@ class ImageLineageTest < Minitest::Test
       end
 
       @signed << image_ref
-      add_signature(image_ref, @identity)
+      add_signature(image_ref, @sign_identity_override || @identity)
     end
   end
 
@@ -149,11 +172,10 @@ class ImageLineageTest < Minitest::Test
     "#{REPOSITORY}@#{@source_digest}"
   end
 
-  def release!(output_path)
-    Runewarp::ImageLineage.release!(
+  def candidate!(output_path)
+    Runewarp::ImageLineage.candidate!(
       image_repository: REPOSITORY,
       images_lineages: @lineages || [{ "run_id" => "4242", "digest" => @source_digest }],
-      primary_image_ref: PRIMARY_REF,
       docker_tags: DOCKER_TAGS.join("\n"),
       release_commit: COMMIT,
       release_version: @release_version || "0.3.0",
@@ -162,6 +184,40 @@ class ImageLineageTest < Minitest::Test
       registry: @registry,
       signer: @signer,
       github_output: output_path
+    )
+  end
+
+  def rehearse!
+    Runewarp::ImageLineage.rehearse!(
+      image_repository: REPOSITORY,
+      images_lineages: @lineages || [{ "run_id" => "4242", "digest" => @source_digest }],
+      docker_tags: DOCKER_TAGS.join("\n"),
+      registry: @registry
+    )
+  end
+
+  def promote!(output_path: nil, published_versions: -> { ["0.3.0"] }, dry_run: false, release_version: "0.3.0", release_tag: "v0.3.0", source_ref: release_digest_ref)
+    Runewarp::ImageLineage.promote!(
+      image_repository: REPOSITORY,
+      source_ref: source_ref,
+      release_version: release_version,
+      release_tag: release_tag,
+      repository: "runewarp/runewarp",
+      registry: @registry,
+      signer: @signer,
+      published_versions: published_versions,
+      dry_run: dry_run,
+      github_output: output_path
+    )
+  end
+
+  def verify_published!(published_versions: -> { ["0.3.0"] }, release_version: "0.3.0", source_ref: release_digest_ref)
+    Runewarp::ImageLineage.verify_published!(
+      image_repository: REPOSITORY,
+      source_ref: source_ref,
+      release_version: release_version,
+      registry: @registry,
+      published_versions: published_versions
     )
   end
 
@@ -175,39 +231,99 @@ class ImageLineageTest < Minitest::Test
     assert_equal("sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", Runewarp::ImageLineage.index_digest("{}"))
   end
 
-  def test_first_release_promotes_the_verified_source_digest_and_signs_it
-    with_output do |output_path|
-      release!(output_path)
+  # Candidate step
 
-      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
+  def test_candidate_verifies_dry_runs_and_signs_without_creating_tags
+    with_output do |output_path|
+      candidate!(output_path)
+
+      assert_empty(@registry.created, "candidate must not create Docker tags")
+      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.planned_calls)
       assert_equal([["#{REPOSITORY}@#{AMD64_IMAGE}", "linux/amd64"]], @registry.probes)
+      assert_equal([release_digest_ref], @signer.signed)
+      assert_file_has_line(output_path, "digest=#{@source_digest}")
+      assert_file_has_line(output_path, "image_ref=#{release_digest_ref}")
+      assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_candidate_signs_release_identity_when_another_identity_already_signed_the_digest
+    @signer.add_signature(release_digest_ref, IMAGES_IDENTITY)
+
+    with_output do |output_path|
+      candidate!(output_path)
+
+      assert_equal([release_digest_ref], @signer.signed)
+      assert(@signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.signing_identity_pattern("runewarp/runewarp", "v0.3.0")))
+      assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_candidate_rerun_skips_signing_when_release_identity_already_verifies
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    with_output do |output_path|
+      candidate!(output_path)
+
+      assert_empty(@signer.signed)
+      assert_empty(@registry.created)
+      assert_file_has_line(output_path, "digest=#{@source_digest}")
+      assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_candidate_fails_when_signature_still_does_not_verify_after_signing
+    @signer.sign_with_identity("https://github.com/someone/fork/.github/workflows/release.yml@refs/tags/v0.3.0")
+
+    with_output do |output_path|
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
+
+      assert_includes(error.message, "did not verify after signing")
+      assert_equal([release_digest_ref], @signer.signed)
+    end
+  end
+
+  def test_candidate_interrupted_signing_is_repaired_by_a_rerun
+    @signer.interrupt_next_sign!
+
+    with_output do |output_path|
+      assert_raises(Interrupt) { candidate!(output_path) }
+
+      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
+    end
+
+    with_output do |output_path|
+      candidate!(output_path)
+
+      assert_empty(@registry.created)
       assert_equal([release_digest_ref], @signer.signed)
       assert_file_has_line(output_path, "digest=#{@source_digest}")
       assert_file_has_line(output_path, "signature_verified=true")
     end
   end
 
-  def test_dev_release_promotes_an_image_reporting_the_baked_in_release_commit
+  def test_candidate_accepts_dev_image_reporting_baked_in_release_commit
     @release_version = "0.3.0-dev"
     @registry.version_line = "runewarp 0.3.0-dev (1234567890ab)\n"
 
     with_output do |output_path|
-      release!(output_path)
+      candidate!(output_path)
 
-      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
+      assert_empty(@registry.created)
       assert_equal([release_digest_ref], @signer.signed)
     end
   end
 
-  def test_stable_release_is_not_promoted_when_the_image_reports_another_version
+  def test_candidate_rejects_wrong_stable_version_output
     assert_version_line_rejected("runewarp 0.3.1\n")
   end
 
-  def test_stable_release_is_not_promoted_when_the_image_reports_a_dev_build_of_the_version
+  def test_candidate_rejects_dev_build_for_stable_release
     assert_version_line_rejected("runewarp 0.3.0-dev (1234567890ab)\n")
   end
 
-  def test_dev_release_is_not_promoted_when_the_image_reports_another_commit
+  def test_candidate_rejects_wrong_commit_in_dev_version_output
     @release_version = "0.3.0-dev"
     assert_version_line_rejected("runewarp 0.3.0-dev (ffffffffffff)\n")
   end
@@ -216,7 +332,7 @@ class ImageLineageTest < Minitest::Test
     @registry.version_line = version_line
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "expected exactly")
       assert_empty(@registry.created)
@@ -224,187 +340,87 @@ class ImageLineageTest < Minitest::Test
     end
   end
 
-  def test_interrupted_signing_is_repaired_by_a_recovery_run
-    @signer.interrupt_next_sign!
-
-    with_output do |output_path|
-      assert_raises(Interrupt) { release!(output_path) }
-
-      assert(@registry.tag_exists?(PRIMARY_REF), "the interrupted run promoted the version tag")
-      assert_empty(@signer.signed)
-      refute(File.exist?(output_path) && File.read(output_path).include?("signature_verified"))
-    end
-
-    with_output do |output_path|
-      release!(output_path)
-
-      assert_equal(1, @registry.created.length, "the recovery run must not promote again")
-      assert_equal([release_digest_ref], @signer.signed)
-      assert_file_has_line(output_path, "digest=#{@source_digest}")
-      assert_file_has_line(output_path, "signature_verified=true")
-    end
-  end
-
-  def test_existing_release_signed_by_the_release_workflow_is_left_as_is
-    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
-    @signer.add_signature(release_digest_ref, "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/heads/main")
-
-    with_output do |output_path|
-      release!(output_path)
-
-      assert_empty(@registry.created)
-      assert_empty(@signer.signed)
-      assert_file_has_line(output_path, "signature_verified=true")
-    end
-  end
-
-  def test_existing_release_with_different_content_fails
-    other_index = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ImageFixtures.digest("other-arm64-image"))
-    @registry.push(PRIMARY_REF, other_index, provenance: authentic_provenance)
-
-    with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
-
-      assert_includes(error.message, "#{PRIMARY_REF} is #{REPOSITORY}@#{ImageFixtures.index_digest(other_index)}, which no successful Images run for #{COMMIT} recorded")
-      assert_empty(@signer.signed)
-    end
-  end
-
-  def test_existing_release_with_the_same_images_but_another_index_fails
-    other_attestations = JSON.generate(JSON.parse(@source_index).merge("annotations" => { "org.example" => "other" }))
-    @registry.push(PRIMARY_REF, other_attestations, provenance: authentic_provenance)
-
-    with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
-
-      assert_includes(error.message, "which no successful Images run for #{COMMIT} recorded")
-      assert_empty(@signer.signed)
-    end
-  end
-
-  def test_recovery_validates_against_the_recording_run_when_a_newer_images_run_exists
-    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
-    rebuilt = ImageFixtures.image_index("linux/amd64" => ImageFixtures.digest("rebuilt-amd64"), "linux/arm64" => ImageFixtures.digest("rebuilt-arm64"))
-    rebuilt_digest = @registry.push(SOURCE_TAG_REF, rebuilt, provenance: authentic_provenance(run_id: 5000))
-    @lineages = [{ "run_id" => "5000", "digest" => rebuilt_digest }, { "run_id" => "4242", "digest" => @source_digest }]
-
-    with_output do |output_path|
-      release!(output_path)
-
-      assert_empty(@registry.created)
-      assert_equal([release_digest_ref], @signer.signed)
-      assert_file_has_line(output_path, "digest=#{@source_digest}")
-    end
-  end
-
-  def test_promotion_that_would_change_the_index_digest_stops_before_tagging
+  def test_candidate_stops_when_planned_index_changes_digest
     @registry.reserialize_on_create!
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
-      DOCKER_TAGS.each { |tag| refute(@registry.tag_exists?(tag)) }
-      refute(@signer.signature_present?(release_digest_ref))
+      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 
-  def test_promotion_tolerates_crlf_line_ending_from_dry_run
+  def test_candidate_tolerates_crlf_line_ending_from_dry_run
     @registry.planned_index_suffix = "\r\n"
 
     with_output do |output_path|
-      release!(output_path)
+      candidate!(output_path)
 
-      DOCKER_TAGS.each do |tag|
-        assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(tag)))
-      end
-      assert(@signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.signing_identity_pattern("runewarp/runewarp", "v0.3.0")))
+      assert_empty(@registry.created)
       assert_file_has_line(output_path, "digest=#{@source_digest}")
       assert_file_has_line(output_path, "signature_verified=true")
     end
   end
 
-  def test_promotion_rejects_extra_trailing_newline_from_dry_run
+  def test_candidate_rejects_extra_trailing_newline_from_dry_run
     @registry.planned_index_suffix = "\n\n"
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
-      DOCKER_TAGS.each { |tag| refute(@registry.tag_exists?(tag)) }
-      refute(@signer.signature_present?(release_digest_ref))
-    end
-  end
-
-  def test_existing_release_signed_by_another_identity_fails
-    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
-    @signer.add_signature(release_digest_ref, "https://github.com/someone/fork/.github/workflows/release.yml@refs/tags/v0.3.0")
-
-    with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
-
-      assert_includes(error.message, "has a signature that does not verify for the release workflow identity")
       assert_empty(@signer.signed)
     end
   end
 
-  def test_signature_lookup_failure_does_not_sign
-    @registry.push(PRIMARY_REF, @source_index, provenance: authentic_provenance)
-    @signer.fail_signature_lookup!
-
-    with_output do |output_path|
-      assert_raises(Runewarp::Error) { release!(output_path) }
-
-      assert_empty(@signer.signed)
-    end
-  end
-
-  def test_source_built_from_another_commit_is_not_promoted
+  def test_candidate_rejects_source_built_from_another_commit
     repush_source(authentic_provenance(commit: "f" * 40))
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "linux/amd64 provenance was built from commit \"#{'f' * 40}\", expected #{COMMIT}")
-      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 
-  def test_source_built_outside_the_trusted_images_run_is_not_promoted
+  def test_candidate_rejects_source_built_outside_trusted_images_run
     repush_source(authentic_provenance(run_id: 9999))
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "linux/amd64 provenance builder \"https://github.com/runewarp/runewarp/actions/runs/9999\" is not the trusted Images run 4242")
-      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 
-  def test_source_without_both_release_architectures_is_not_promoted
+  def test_candidate_rejects_source_without_both_release_architectures
     amd64_only = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE)
     @source_digest = @registry.push(SOURCE_TAG_REF, amd64_only, provenance: ImageFixtures.provenance("linux/amd64" => ImageFixtures.slsa_v02))
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "must contain exactly linux/amd64 and linux/arm64, found linux/amd64")
-      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 
-  def test_source_missing_arm64_provenance_is_not_promoted
+  def test_candidate_rejects_source_missing_arm64_provenance
     repush_source(ImageFixtures.provenance("linux/amd64" => ImageFixtures.slsa_v02))
 
     with_output do |output_path|
-      error = assert_raises(Runewarp::Error) { release!(output_path) }
+      error = assert_raises(Runewarp::Error) { candidate!(output_path) }
 
       assert_includes(error.message, "has no linux/arm64 provenance")
-      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
     end
   end
 
-  def test_slsa_v1_provenance_is_accepted
+  def test_candidate_accepts_slsa_v1_provenance
     v1 = {
       "buildDefinition" => { "externalParameters" => { "request" => { "args" => { "build-arg:RUNEWARP_BUILD_COMMIT" => COMMIT } } } },
       "runDetails" => { "builder" => { "id" => "https://github.com/runewarp/runewarp/actions/runs/4242/attempts/2" } }
@@ -412,18 +428,176 @@ class ImageLineageTest < Minitest::Test
     repush_source(ImageFixtures.provenance("linux/amd64" => v1, "linux/arm64" => v1))
 
     with_output do |output_path|
-      release!(output_path)
+      candidate!(output_path)
 
       assert_file_has_line(output_path, "signature_verified=true")
     end
   end
+
+  # Rehearse step
+
+  def test_rehearse_runs_planned_index_comparison_without_creating_tags_or_signing
+    rehearse!
+
+    assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.planned_calls)
+    assert_empty(@registry.created)
+    assert_empty(@signer.signed)
+  end
+
+  def test_rehearse_fails_when_planned_index_changes_digest
+    @registry.reserialize_on_create!
+
+    error = assert_raises(Runewarp::Error) { rehearse! }
+
+    assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
+    assert_empty(@registry.created)
+  end
+
+  # Promote step
+
+  def test_promote_writes_version_tag_and_all_owned_aliases_and_verifies_signature
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    with_output do |output_path|
+      promote!(output_path: output_path)
+
+      DOCKER_TAGS.each do |tag|
+        assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(tag)))
+      end
+      assert_file_has_line(output_path, "digest=#{@source_digest}")
+      assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_promote_for_older_release_does_not_move_floating_aliases_backwards
+    newer_index = ImageFixtures.image_index("linux/amd64" => ImageFixtures.digest("newer-amd64"), "linux/arm64" => ImageFixtures.digest("newer-arm64"))
+    newer_digest = @registry.push("#{REPOSITORY}:0.4.0", newer_index)
+    @registry.push(MAJOR_REF, newer_index)
+    @registry.push(LATEST_REF, newer_index)
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    promote!(published_versions: -> { %w[0.3.0 0.4.0] })
+
+    assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(PRIMARY_REF)))
+    assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MINOR_REF)))
+    assert_equal(newer_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MAJOR_REF)), "0 must stay at 0.4.0")
+    assert_equal(newer_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(LATEST_REF)), "latest must stay at 0.4.0")
+    assert_equal([[[PRIMARY_REF], release_digest_ref], [[MINOR_REF], release_digest_ref]], @registry.created)
+  end
+
+  def test_promote_for_older_patch_moves_no_floating_aliases
+    newer_index = ImageFixtures.image_index("linux/amd64" => ImageFixtures.digest("patch-amd64"), "linux/arm64" => ImageFixtures.digest("patch-arm64"))
+    newer_digest = @registry.push("#{REPOSITORY}:0.3.1", newer_index)
+    @registry.push(MINOR_REF, newer_index)
+    @registry.push(MAJOR_REF, newer_index)
+    @registry.push(LATEST_REF, newer_index)
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    promote!(published_versions: -> { %w[0.3.0 0.3.1] })
+
+    assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(PRIMARY_REF)))
+    assert_equal(newer_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MINOR_REF)))
+    assert_equal(newer_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MAJOR_REF)))
+    assert_equal(newer_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(LATEST_REF)))
+    assert_equal([[[PRIMARY_REF], release_digest_ref]], @registry.created)
+  end
+
+  def test_promote_rechecks_alias_ownership_right_before_each_write
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+    versions = %w[0.3.0]
+    @registry.on_planned do |tags, _source|
+      versions = %w[0.3.0 0.4.0] if tags == [MAJOR_REF]
+    end
+
+    promote!(published_versions: -> { versions })
+
+    assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(PRIMARY_REF)))
+    assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MINOR_REF)))
+    refute(@registry.tag_exists?(MAJOR_REF), "0 became owned by 0.4.0 during its dry run before write")
+    refute(@registry.tag_exists?(LATEST_REF), "latest became owned by 0.4.0 before write")
+  end
+
+  def test_promote_recovers_floating_aliases_after_interruption_past_version_tag
+    @registry.push(PRIMARY_REF, @source_index)
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    promote!
+
+    DOCKER_TAGS.each do |tag|
+      assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(tag)))
+    end
+    assert_equal(
+      [[[MINOR_REF], release_digest_ref], [[MAJOR_REF], release_digest_ref], [[LATEST_REF], release_digest_ref]],
+      @registry.created
+    )
+  end
+
+  def test_promote_rerun_makes_no_writes_when_all_owned_tags_already_match
+    DOCKER_TAGS.each { |tag| @registry.push(tag, @source_index) }
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    promote!
+
+    assert_empty(@registry.created)
+  end
+
+  def test_promote_fails_when_existing_version_tag_points_at_another_digest
+    other_index = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ImageFixtures.digest("other-arm64"))
+    @registry.push(PRIMARY_REF, other_index)
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    error = assert_raises(Runewarp::Error) { promote! }
+
+    assert_includes(error.message, "#{PRIMARY_REF} already points at")
+    assert_empty(@registry.created)
+    refute(@registry.tag_exists?(LATEST_REF))
+  end
+
+  def test_promote_fails_when_signature_is_missing_or_wrong_identity
+    error = assert_raises(Runewarp::Error) { promote! }
+    assert_includes(error.message, "has no signature")
+    assert_empty(@registry.created)
+
+    @signer.add_signature(release_digest_ref, IMAGES_IDENTITY)
+    error = assert_raises(Runewarp::Error) { promote! }
+    assert_includes(error.message, "does not verify for the release workflow identity")
+    assert_empty(@registry.created)
+  end
+
+  def test_promote_dry_run_validates_without_writing_tags
+    @signer.add_signature(release_digest_ref, TAG_IDENTITY)
+
+    promote!(dry_run: true)
+
+    assert_empty(@registry.created)
+    refute_empty(@registry.planned_calls)
+  end
+
+  # Verify published tags
+
+  def test_verify_published_checks_version_tag_and_owned_aliases_against_recorded_digest
+    newer_index = ImageFixtures.image_index("linux/amd64" => ImageFixtures.digest("newer-amd64"), "linux/arm64" => ImageFixtures.digest("newer-arm64"))
+    @registry.push(PRIMARY_REF, @source_index)
+    @registry.push(MINOR_REF, @source_index)
+    @registry.push(MAJOR_REF, newer_index)
+    @registry.push(LATEST_REF, newer_index)
+
+    verify_published!(published_versions: -> { %w[0.3.0 0.4.0] })
+
+    @registry.push(MINOR_REF, newer_index)
+    error = assert_raises(Runewarp::Error) { verify_published!(published_versions: -> { %w[0.3.0 0.4.0] }) }
+    assert_includes(error.message, "#{MINOR_REF} points at")
+  end
+
+  # Cosign and signing identity
+
   def test_cosign_finds_signatures_at_the_digest_signature_tag
     hex = @source_digest.delete_prefix("sha256:")
 
     assert_equal("#{REPOSITORY}:sha256-#{hex}.sig", Runewarp::ImageLineage::Cosign.signature_tag_ref(release_digest_ref))
   end
 
-  def test_cosign_verifies_against_the_release_workflow_identity_and_github_issuer
+  def test_cosign_verifies_only_against_the_release_workflow_tag_identity_and_github_issuer
     shell_singleton = Runewarp::Shell.singleton_class
     original_successful = shell_singleton.instance_method(:successful?)
     commands = []
@@ -440,7 +614,7 @@ class ImageLineageTest < Minitest::Test
       commands.first
     )
     assert_match(Regexp.new(pattern), TAG_IDENTITY)
-    assert_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/heads/main")
+    refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/heads/main")
     refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/heads/feature")
     refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/images.yml@refs/heads/main")
     refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/tags/v0.3.01")

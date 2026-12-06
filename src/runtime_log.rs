@@ -224,20 +224,22 @@ pub async fn shutdown_trace_export() {
     let _ = tokio::task::spawn_blocking(move || crate::trace_export::shutdown(&provider)).await;
 }
 
-pub fn emit(level: EventLevel, message: &str) {
-    let correlated;
-    let message = if let Some(context) =
-        crate::relay_connection_log::current().filter(|_| message.starts_with("relay "))
-    {
-        let separator = if message.contains(':') { " " } else { ": " };
-        correlated = format!(
-            "{message}{separator}relay-generation={} connection-id={}",
-            context.generation, context.connection_id
-        );
-        correlated.as_str()
-    } else {
-        message
-    };
+struct LazyDisplay<F>(F);
+
+impl<F> std::fmt::Display for LazyDisplay<F>
+where
+    F: Fn(&mut std::fmt::Formatter<'_>) -> std::fmt::Result,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (self.0)(f)
+    }
+}
+
+fn emit_lazy<F>(level: EventLevel, format_message: F)
+where
+    F: Fn(&mut std::fmt::Formatter<'_>) -> std::fmt::Result,
+{
+    let message = LazyDisplay(format_message);
     match level {
         EventLevel::Error => tracing::error!("{message}"),
         EventLevel::Warn => tracing::warn!("{message}"),
@@ -245,6 +247,25 @@ pub fn emit(level: EventLevel, message: &str) {
         EventLevel::Debug => tracing::debug!("{message}"),
         EventLevel::Trace => tracing::trace!("{message}"),
     }
+}
+
+fn write_correlated_message(f: &mut std::fmt::Formatter<'_>, message: &str) -> std::fmt::Result {
+    f.write_str(message)?;
+    if let Some(context) =
+        crate::relay_connection_log::current().filter(|_| message.starts_with("relay "))
+    {
+        let separator = if message.contains(':') { " " } else { ": " };
+        write!(
+            f,
+            "{separator}relay-generation={} connection-id={}",
+            context.generation, context.connection_id
+        )?;
+    }
+    Ok(())
+}
+
+pub fn emit(level: EventLevel, message: &str) {
+    emit_lazy(level, |f| write_correlated_message(f, message));
 }
 
 /// Stream-open diagnostics exclude peer-provided reason strings and transport internals.
@@ -262,19 +283,49 @@ pub fn relay_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) 
     }
 }
 
+fn relay_route_level(outcome: RelayRouteOutcome) -> EventLevel {
+    match outcome {
+        RelayRouteOutcome::NoActiveTunnelConnection | RelayRouteOutcome::MissingAcmeTlsConfig => {
+            EventLevel::Warn
+        }
+        RelayRouteOutcome::Forwarded
+        | RelayRouteOutcome::RejectedRelayHostname
+        | RelayRouteOutcome::RejectedUnauthorized
+        | RelayRouteOutcome::AcmeChallenge => EventLevel::Debug,
+    }
+}
+
+fn endpoint_route_level(outcome: &EndpointRouteOutcome<'_>) -> EventLevel {
+    match outcome {
+        EndpointRouteOutcome::Passthrough { .. } | EndpointRouteOutcome::Terminated { .. } => {
+            EventLevel::Debug
+        }
+        EndpointRouteOutcome::RejectedNoMatchingService
+        | EndpointRouteOutcome::BackendConnectFailed { .. }
+        | EndpointRouteOutcome::BackendWriteFailed { .. }
+        | EndpointRouteOutcome::MissingTlsConfig => EventLevel::Warn,
+    }
+}
+
 pub fn relay_route(public_hostname: &str, outcome: RelayRouteOutcome) {
-    let (level, message) = relay_route_event(public_hostname, outcome);
-    emit(level, &message);
+    emit_lazy(relay_route_level(outcome), |f| {
+        let (_, message) = relay_route_event(public_hostname, outcome);
+        write_correlated_message(f, &message)
+    });
 }
 
 pub fn relay_route_rejected_client_hello(error: &ClientHelloError) {
-    let (level, message) = relay_route_rejected_client_hello_event(error);
-    emit(level, &message);
+    emit_lazy(EventLevel::Debug, |f| {
+        let (_, message) = relay_route_rejected_client_hello_event(error);
+        write_correlated_message(f, &message)
+    });
 }
 
 pub fn endpoint_route(public_hostname: &str, outcome: EndpointRouteOutcome<'_>) {
-    let (level, message) = endpoint_route_event(public_hostname, outcome);
-    emit(level, &message);
+    emit_lazy(endpoint_route_level(&outcome), |f| {
+        let (_, message) = endpoint_route_event(public_hostname, outcome);
+        write_correlated_message(f, &message)
+    });
 }
 
 pub fn relay_tunnel_connection_accepted(endpoint_identity: &EndpointIdentity) {
@@ -3093,5 +3144,61 @@ mod tests {
             super::error_chain(&error),
             "certificate storage unavailable: committed: permission denied"
         );
+    }
+
+    #[test]
+    fn route_emitters_deliver_events_to_event_only_subscribers() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct EventOnlyCapture(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventOnlyCapture {
+            fn enabled(
+                &self,
+                meta: &tracing::Metadata<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) -> bool {
+                meta.is_event() && meta.fields().field("message").is_some()
+            }
+
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Visitor(String);
+                impl tracing::field::Visit for Visitor {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut visitor = Visitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(EventOnlyCapture(captured.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            relay_route("app.example.test", RelayRouteOutcome::Forwarded);
+            endpoint_route(
+                "app.example.test",
+                EndpointRouteOutcome::Passthrough {
+                    backend_address: "127.0.0.1:8443",
+                },
+            );
+        });
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(lines.len(), 2, "captured lines: {lines:?}");
+        assert!(lines[0].contains("relay route forwarded"));
+        assert!(lines[1].contains("endpoint route passthrough"));
     }
 }

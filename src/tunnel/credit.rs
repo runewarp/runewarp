@@ -183,8 +183,15 @@ impl VisitorCredits {
     }
 
     pub(super) fn needs_idle(&self) -> bool {
+        self.idle_deficit() > 0
+    }
+
+    pub(super) fn idle_deficit(&self) -> usize {
         let state = self.state();
-        state.maintaining && state.idle.len() < MAX_IDLE_VISITOR_CREDIT
+        if !state.maintaining {
+            return 0;
+        }
+        MAX_IDLE_VISITOR_CREDIT.saturating_sub(state.idle.len())
     }
 
     pub(super) fn budget(&self) -> Arc<Semaphore> {
@@ -197,17 +204,32 @@ impl VisitorCredits {
         }
     }
 
-    pub(super) fn offer(&self, permit: OwnedSemaphorePermit) {
+    pub(super) fn offer_batch(&self, permits: Vec<OwnedSemaphorePermit>) {
+        if permits.is_empty() {
+            return;
+        }
         let mut state = self.state();
         if !state.maintaining {
             return;
         }
-        state.idle.push(permit);
-        state.held += 1;
+        let room = MAX_IDLE_VISITOR_CREDIT.saturating_sub(state.idle.len());
+        let take = permits.len().min(room);
+        if take == 0 {
+            return;
+        }
+        state.idle.extend(permits.into_iter().take(take));
+        state.held += take;
         self.set_limit(&state);
-        self.gauges.available.inc();
+        for _ in 0..take {
+            self.gauges.available.inc();
+        }
         drop(state);
         self.note_budget(true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn offer(&self, permit: OwnedSemaphorePermit) {
+        self.offer_batch(vec![permit]);
     }
 
     /// Transfer one already-reserved permit to a handler. Irrevocable credit can outlive a

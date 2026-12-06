@@ -4,7 +4,7 @@
 require "json"
 require_relative "lib/runewarp"
 
-USAGE = "release-docker-image <candidate|rehearse|promote|verify-published> [--dry-run]"
+USAGE = "release-docker-image <candidate|rehearse|promote|verify-published|sign-main> [--dry-run]"
 
 Runewarp::Core.run_cli do
   subcommand = ARGV.shift
@@ -61,6 +61,14 @@ Runewarp::Core.run_cli do
       release_version: ENV.fetch("RELEASE_VERSION"),
       registry: registry,
       published_versions: -> { Runewarp::ImageLineage.published_stable_versions(repository) }
+    )
+  when "sign-main"
+    Runewarp::Core.usage_error(USAGE) if dry_run
+    Runewarp::ImageLineage.sign_main!(
+      image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+      digest: ENV.fetch("IMAGE_DIGEST"),
+      repository: ENV.fetch("REPOSITORY"),
+      signer: signer
     )
   else
     Runewarp::Core.usage_error(USAGE)

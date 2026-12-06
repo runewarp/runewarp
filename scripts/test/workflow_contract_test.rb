@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/test_helper"
+require_relative "../lib/runewarp"
 require "open3"
 require "yaml"
 
@@ -11,6 +12,10 @@ class WorkflowContractTest < Minitest::Test
 
   def images_workflow
     @images_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "images.yml"), encoding: "utf-8")
+  end
+
+  def images_jobs
+    @images_jobs ||= YAML.safe_load(images_workflow).fetch("jobs")
   end
 
   def release_workflow
@@ -610,6 +615,46 @@ class WorkflowContractTest < Minitest::Test
     assert_nil(record_step["if"], "the digest record must be written whenever the Images job runs")
     assert_nil(images_job["continue-on-error"])
     assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
+  end
+
+  def test_images_workflow_merge_job_signs_and_verifies_the_merged_index_by_digest
+    merge_job = images_jobs.fetch("merge")
+    merge_steps = merge_job.fetch("steps")
+    step_names = merge_steps.map { |step| step["name"] }
+    steps = steps_named(merge_job)
+
+    assert_equal({ "contents" => "read", "id-token" => "write" }, merge_job["permissions"])
+    id_token_jobs = images_jobs.select { |_name, job| job.dig("permissions", "id-token") == "write" }.keys
+    assert_equal(["merge"], id_token_jobs)
+
+    release_cosign_uses = steps_named(release_jobs.fetch("docker-candidate")).fetch("Install cosign").fetch("uses")
+    install_cosign = steps.fetch("Install cosign")
+    assert_equal("sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac", install_cosign["uses"])
+    assert_equal(release_cosign_uses, install_cosign["uses"])
+
+    sign_step = steps.fetch("Sign and verify merged main image")
+    assert_operator(step_names.index("Merge trusted main image lineage"), :<, step_names.index("Sign and verify merged main image"))
+    assert_operator(step_names.index("Install cosign"), :<, step_names.index("Sign and verify merged main image"))
+    assert_nil(sign_step["if"])
+    assert_nil(sign_step["continue-on-error"])
+    assert_equal("./scripts/release-docker-image sign-main", sign_step["run"])
+    assert_equal(
+      {
+        "REPOSITORY" => "${{ github.repository }}",
+        "IMAGE_REPOSITORY" => "${{ env.IMAGE_REPOSITORY }}",
+        "IMAGE_DIGEST" => "${{ steps.merge.outputs.digest }}"
+      },
+      sign_step["env"]
+    )
+    merge_steps.each do |step|
+      refute_match(/cosign sign/, step["run"].to_s, "signing must go through ./scripts/release-docker-image sign-main")
+    end
+
+    assert_equal(
+      '^https://github\.com/runewarp/runewarp/\.github/workflows/images\.yml@refs/heads/main$',
+      Runewarp::ImageLineage.images_signing_identity_pattern("runewarp/runewarp")
+    )
+    assert_equal("https://token.actions.githubusercontent.com", Runewarp::ImageLineage::SIGNING_ISSUER)
   end
 
   def test_release_workflow_verifies_and_signs_candidate_through_one_docker_candidate_step

@@ -109,7 +109,7 @@ module Runewarp
       check_planned_index!(registry: registry, tags: tags, source_ref: source_ref, expected_digest: source_digest)
       Core.success("planned promotion index matches #{source_ref}")
 
-      ensure_release_signature!(source_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer)
+      ensure_signature!(source_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer, label: "release")
 
       Core.write_github_output(github_output, "digest", source_digest)
       Core.write_github_output(github_output, "image_ref", source_ref)
@@ -131,6 +131,20 @@ module Runewarp
 
       check_planned_index!(registry: registry, tags: normalize_tags(docker_tags), source_ref: source_ref, expected_digest: source_digest)
       Core.success("planned promotion index matches #{source_ref}")
+    end
+
+    # Signs and verifies a merged main image index by digest for the Images workflow
+    # identity. Idempotent per identity: skips signing if already verified for the
+    # Images identity, otherwise signs and requires verification to pass.
+    def sign_main!(image_repository:, digest:, repository:, signer: Cosign.new)
+      image_ref = digest_ref(image_repository, digest)
+      require_digest_ref!(image_ref, "merged image")
+      ensure_signature!(
+        image_ref,
+        identity_pattern: images_signing_identity_pattern(repository),
+        signer: signer,
+        label: "Images"
+      )
     end
 
     # Promotes a verified, release-signed candidate digest to the immutable X.Y.Z tag
@@ -331,22 +345,22 @@ module Runewarp
       "runewarp #{release_version} (#{ReleaseMetadata.main_commit_tag(release_commit)})"
     end
 
-    # Idempotent per identity: if the release identity does not yet verify (whether no
-    # .sig exists or another workflow such as Images signed the digest), sign and then
-    # require verification for the release identity.
-    def ensure_release_signature!(release_ref, identity_pattern:, signer:)
-      Core.section("Verifying release signature")
+    # Idempotent per identity: if the expected workflow identity does not yet verify
+    # (whether no .sig exists or another workflow signed the digest), sign and then
+    # require verification for that identity.
+    def ensure_signature!(image_ref, identity_pattern:, signer:, label:)
+      Core.section("Verifying #{label} signature")
       Core.note("Expected identity: #{identity_pattern}")
 
-      if signer.verified?(release_ref, identity_pattern: identity_pattern)
-        Core.skipped("#{release_ref} is already signed by the release workflow")
+      if signer.verified?(image_ref, identity_pattern: identity_pattern)
+        Core.skipped("#{image_ref} is already signed by the #{label} workflow")
       else
-        Core.note("Release workflow signature not yet verified; signing")
-        signer.sign(release_ref)
-        Core.die("signature for #{release_ref} did not verify after signing") unless signer.verified?(release_ref, identity_pattern: identity_pattern)
+        Core.note("#{label.capitalize} workflow signature not yet verified; signing")
+        signer.sign(image_ref)
+        Core.die("signature for #{image_ref} did not verify after signing") unless signer.verified?(image_ref, identity_pattern: identity_pattern)
       end
 
-      Core.success("release signature is verified")
+      Core.success("#{label} signature is verified")
     end
 
     def verify_release_signature!(release_ref, identity_pattern:, signer:)
@@ -363,6 +377,12 @@ module Runewarp
     def signing_identity_pattern(repository, release_tag)
       workflow = Regexp.escape("https://github.com/#{repository}/.github/workflows/release.yml")
       "^#{workflow}@refs/tags/#{Regexp.escape(release_tag)}$"
+    end
+
+    # Keyless signatures from this repository's Images workflow run on main.
+    def images_signing_identity_pattern(repository)
+      workflow = Regexp.escape("https://github.com/#{repository}/.github/workflows/images.yml")
+      "^#{workflow}@refs/heads/main$"
     end
 
     # Checks the BuildKit provenance of every release platform: built from the release

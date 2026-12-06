@@ -8,7 +8,7 @@ The repository now uses six top-level workflows and one shared workflow:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
 - `Nix` builds and smoke-tests the first-party Nix flake on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on every push to `main` and on pull requests that touch the flake or Rust build inputs (see [Nix workflow](#nix-workflow)).
-- `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, and records the merged index digest on its aggregate `Images` job.
+- `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, cosign-signs and verifies the merged index by digest, and records the merged index digest on its aggregate `Images` job.
 - `Release` validates, verifies, signs, attests, and stages one release candidate for a signed stable `vX.Y.Z` tag without publishing public Docker tags or crates, and verifies the public Nix tag on all three supported systems.
 - `Publish` runs when the draft GitHub Release is published (or via manual `workflow_dispatch` from `main` for post-publish recovery), verifies the published release and its attestations, promotes the signed candidate digest to Docker version and floating tags, publishes the crate to crates.io (unless paused), and verifies the published archives, packages, and Docker tags (see [Publish workflow](#publish-workflow)).
 - `Archive check` runs the shared `Release archives` workflow read-only on pull requests that change release automation, packaging config, or build inputs (see [Archive check](#archive-check)).
@@ -47,7 +47,22 @@ The `Images` workflow is the trusted mainline publication stage. It:
 3. publishes per-architecture commit tags for that exact commit from native `ubuntu-26.04` and `ubuntu-26.04-arm` runners, with max-mode BuildKit provenance that records the commit as the `RUNEWARP_BUILD_COMMIT` build argument and the `Images` run URL as the builder ID, and passes each pushed digest to later jobs
 4. smoke tests each published architecture by that digest, on its native runner, before any manifest merge
 5. builds the merged index from those exact digests into the mutable `main` tag plus the bare 12-character commit tag, then fails unless the commit tag lists exactly the manifests of the smoked sources, image and attestation manifests alike
-6. once the merge succeeds, has its aggregate `Images` job write the merged index digest as a notice annotation titled `Image index digest`
+6. installs pinned `sigstore/cosign-installer` and runs `./scripts/release-docker-image sign-main` (with `id-token: write` scoped only to the `merge` job) to cosign-sign the merged index by the digest the merge step recorded (keyless, idempotent per identity) and verify the signature against the `Images` workflow identity; if signing or verification fails after the tags moved, the run fails without rolling tags back
+7. once the merge and signing succeed, has its aggregate `Images` job write the merged index digest as a notice annotation titled `Image index digest`
+
+### Main image signature identity
+
+The expected signer for `main` and commit-tag images is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `^https://github\.com/runewarp/runewarp/\.github/workflows/images\.yml@refs/heads/main$`. Signing is idempotent per identity, and a later `Release` tag run on the same digest still adds and verifies its own `release.yml@refs/tags/<tag>` signature without conflict.
+
+Consumers such as `runewarp-cloud` must verify the digest before deployment and deploy only digests that verify, so an unsigned image left behind by a failed signing step is never deployed:
+
+```sh
+IMAGE_DIGEST="sha256:..."
+cosign verify \
+  --certificate-identity-regexp '^https://github\.com/runewarp/runewarp/\.github/workflows/images\.yml@refs/heads/main$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "docker.io/runewarp/runewarp@${IMAGE_DIGEST}"
+```
 
 Each run is named `Images for <commit SHA>` after the commit it builds. GitHub attaches a `workflow_run` run, and its checks, to the default-branch tip when it starts rather than to that commit, so the run name is how `Release` finds it. Runs triggered by pull request or failed `CI` completions are skipped and also land on the tip.
 
@@ -229,7 +244,7 @@ The workflow keeps GitHub-specific orchestration and publish-job boundaries in Y
 
 - `scripts/lib/runewarp/release_metadata.rb` owns stable release-tag parsing, main-image commit-tag derivation, and derived release metadata, and `scripts/resolve-release-metadata` is the GitHub Actions adapter that writes those results into the gate job environment and outputs
 - `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution plus HTTP status lookups; `scripts/check-docker-hub-tag` prints a tag's existence, `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks, and release promotion uses it to decide whether the version tag exists
-- `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, candidate verification and signing, rehearsal dry-run comparison, post-publish tag promotion with floating-alias ownership checks, and post-publish Docker tag verification; `scripts/release-docker-image` is its CLI adapter
+- `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, `main`-image signing (`sign-main`), candidate verification and signing, rehearsal dry-run comparison, post-publish tag promotion with floating-alias ownership checks, and post-publish Docker tag verification; `scripts/release-docker-image` is its CLI adapter
 - `scripts/lib/runewarp/publish_release.rb` owns published-release verification and dispatch target validation; `scripts/verify-published-release` is its CLI adapter
 - `scripts/lib/runewarp/release_docs.rb` owns changelog and version validation plus changelog-driven release-body rendering
 - `scripts/lib/runewarp/release_gates.rb` owns rehearsal/tag gate validation
@@ -253,7 +268,7 @@ The repository uses cache scope as part of the automation trust boundary:
 
 ## Release environment and secrets
 
-The trusted `Images` publish jobs, `Release`'s `docker-candidate` job (for pushing the cosign `.sig` tag), and `Publish`'s real `docker` and `crates` jobs run in the GitHub `release` environment. Dry runs (`Release` rehearsal and `Publish` with `dry_run=true`) never attach to the `release` environment and never receive publication credentials. The workflows expect:
+The trusted `Images` publish and merge jobs (including pushing the `main` cosign `.sig` tag with `id-token: write` on `merge`), `Release`'s `docker-candidate` job (for pushing the release cosign `.sig` tag), and `Publish`'s real `docker` and `crates` jobs run in the GitHub `release` environment. Dry runs (`Release` rehearsal and `Publish` with `dry_run=true`) never attach to the `release` environment and never receive publication credentials. The workflows expect:
 
 | Secret | Purpose |
 | --- | --- |
@@ -278,5 +293,5 @@ Before the first real tag release, the `release` environment should allow rehear
 - if the bare release tag `X.Y.Z` already exists, a manual publish rerun validates it against the verified lineage and never moves it
 - stable public Docker tags are created by promoting the verified index digest recorded by the trusted `Images` run
 - `latest` only moves on stable releases
-- the released index is signed keylessly with Sigstore in every publish path, and the GitHub Release waits for that signature to verify
+- merged `main` indices are signed keylessly with Sigstore by `Images` (`images.yml@refs/heads/main`), and released indices are signed keylessly with Sigstore by `Release` (`release.yml@refs/tags/<tag>`) before the GitHub Release is staged
 - base images stay pinned by digest in `Dockerfile`; refreshing those digests is an intentional release-prep review step

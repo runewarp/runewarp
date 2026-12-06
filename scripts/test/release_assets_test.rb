@@ -38,6 +38,15 @@ class ReleaseAssetsTest < Minitest::Test
     releases = state.fetch("releases")
     find_release = ->(id) { releases.find { |release| release["id"] == id } || fail_with.("HTTP 404: release #{id}") }
     next_id = -> { state["next_id"] = state.fetch("next_id", 1000) + 1 }
+    move_remote_tags = lambda do |move|
+      state["git_tags"] ||= {}
+      state.fetch("remote_tags", {}).each do |name, tag_obj|
+        state["git_tags"][tag_obj["ref_sha"]] ||= tag_obj.dup
+        moved_obj = tag_obj.merge("ref_sha" => move.fetch("ref_sha"), "commit_sha" => move.fetch("commit_sha"))
+        state["git_tags"][moved_obj["ref_sha"]] = moved_obj
+        state["remote_tags"][name] = moved_obj
+      end
+    end
     fields = lambda do
       parsed = {}
       ARGV.each_cons(2) do |flag, value|
@@ -138,14 +147,7 @@ class ReleaseAssetsTest < Minitest::Test
         end
         release = find_release.(release_id)
         if state["move_tag_on_final_get"] && release["assets"].length == state.fetch("expected_asset_count", 8)
-          move = state.delete("move_tag_on_final_get")
-          state["git_tags"] ||= {}
-          state.fetch("remote_tags", {}).each do |name, tag_obj|
-            state["git_tags"][tag_obj["ref_sha"]] ||= tag_obj.dup
-            moved_obj = tag_obj.merge("ref_sha" => move.fetch("ref_sha"), "commit_sha" => move.fetch("commit_sha"))
-            state["git_tags"][moved_obj["ref_sha"]] = moved_obj
-            state["remote_tags"][name] = moved_obj
-          end
+          move_remote_tags.(state.delete("move_tag_on_final_get"))
           save.()
         end
         puts JSON.generate(release)
@@ -177,16 +179,7 @@ class ReleaseAssetsTest < Minitest::Test
         end
         bytes = File.binread(option.("--input"))
         release["assets"] << { "id" => next_id.(), "name" => name, "state" => "uploaded", "size" => bytes.bytesize, "digest" => "sha256:#{Digest::SHA256.hexdigest(bytes)}" }
-        if state["move_tag_on_upload"]
-          move = state.delete("move_tag_on_upload")
-          state["git_tags"] ||= {}
-          state.fetch("remote_tags", {}).each do |name, tag_obj|
-            state["git_tags"][tag_obj["ref_sha"]] ||= tag_obj.dup
-            moved_obj = tag_obj.merge("ref_sha" => move.fetch("ref_sha"), "commit_sha" => move.fetch("commit_sha"))
-            state["git_tags"][moved_obj["ref_sha"]] = moved_obj
-            state["remote_tags"][name] = moved_obj
-          end
-        end
+        move_remote_tags.(state.delete("move_tag_on_upload")) if state["move_tag_on_upload"]
         if state["mutate_release_on_upload"]
           release.merge!(state["mutate_release_on_upload"])
           state["mutate_release_on_upload"] = nil
@@ -497,7 +490,7 @@ class ReleaseAssetsTest < Minitest::Test
     result = stage(extra_env: { "RELEASE_ASSETS_RETRY_DELAY_SECONDS" => "-1" })
 
     refute(result.success?)
-    assert_includes(result.stderr, "retry")
+    assert_includes(result.stderr, "RELEASE_ASSETS_RETRY_DELAY_SECONDS")
     assert_empty(gh_calls)
     assert_empty(state.fetch("releases"))
   end

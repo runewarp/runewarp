@@ -177,7 +177,7 @@ module Runewarp
         )
         return [adopted.fetch("id"), false] if adopted
 
-        Core.die("creating draft release #{tag} did not return a response and no matching draft appeared after #{LOOKUP_ATTEMPTS} listing attempts; rerun staging once GitHub settles to avoid creating a duplicate draft")
+        Core.die("creating draft release #{tag} did not return a response and no matching draft appeared after #{LOOKUP_ATTEMPTS} listing attempts; check GitHub Releases for an existing draft before rerunning staging to avoid creating a duplicate")
       end
     end
 

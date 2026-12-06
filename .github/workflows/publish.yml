@@ -20,6 +20,11 @@ on:
         required: true
         type: boolean
         default: true
+      allow_create:
+        description: Go-live only. Allow creating AUR packages that don't exist on the AUR yet
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -567,10 +572,15 @@ jobs:
           RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
           RELEASE_COMMIT: ${{ needs.verify-release.outputs.release_commit }}
           AUR_ACCOUNT: ${{ vars.AUR_ACCOUNT || 'dtcristo' }}
+          AUR_ALLOW_CREATE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           id -u builder >/dev/null 2>&1 || useradd -m builder
+          create_args=()
+          if [ "$AUR_ALLOW_CREATE" = true ]; then
+            create_args=(--allow-create)
+          fi
           if [ "$PACKAGE" = "runewarp-bin" ]; then
             runuser -m -u builder -- env HOME=/home/builder \
               ./scripts/publish-aur-package \
@@ -579,7 +589,8 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
                 --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
-                --repo-root "$PWD"
+                --repo-root "$PWD" \
+                "${create_args[@]}"
           else
             runuser -m -u builder -- env HOME=/home/builder \
               ./scripts/publish-aur-package \
@@ -588,7 +599,8 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --commit "$RELEASE_COMMIT" \
                 --git-url "https://github.com/${REPOSITORY}.git" \
-                --repo-root "$PWD"
+                --repo-root "$PWD" \
+                "${create_args[@]}"
           fi
 
   aur-dry-run:
@@ -711,9 +723,14 @@ jobs:
           RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
           RELEASE_COMMIT: ${{ needs.verify-release.outputs.release_commit }}
           AUR_ACCOUNT: ${{ vars.AUR_ACCOUNT || 'dtcristo' }}
+          AUR_ALLOW_CREATE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}
         run: |
           set -euo pipefail
           id -u builder >/dev/null 2>&1 || useradd -m builder
+          create_args=()
+          if [ "$AUR_ALLOW_CREATE" = true ]; then
+            create_args=(--allow-create)
+          fi
           if [ "$PACKAGE" = "runewarp-bin" ]; then
             runuser -m -u builder -- env HOME=/home/builder \
               ./scripts/publish-aur-package \
@@ -723,6 +740,7 @@ jobs:
                 --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
                 --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
                 --repo-root "$PWD" \
+                "${create_args[@]}" \
                 --dry-run
           else
             runuser -m -u builder -- env HOME=/home/builder \
@@ -733,6 +751,7 @@ jobs:
                 --commit "$RELEASE_COMMIT" \
                 --git-url "https://github.com/${REPOSITORY}.git" \
                 --repo-root "$PWD" \
+                "${create_args[@]}" \
                 --dry-run
           fi
 

@@ -75,6 +75,8 @@ struct FixtureMetrics {
     redirect_target_hits: AtomicUsize,
     negotiated_alpn: Mutex<Vec<Option<Vec<u8>>>>,
     negotiated_groups: Mutex<Vec<Option<NamedGroup>>>,
+    /// The fixture terminator's own reason for each TLS handshake it rejected.
+    tls_rejections: Mutex<Vec<String>>,
 }
 
 impl FixtureMetrics {
@@ -88,6 +90,7 @@ impl FixtureMetrics {
             redirect_target_hits: AtomicUsize::new(0),
             negotiated_alpn: Mutex::new(Vec::new()),
             negotiated_groups: Mutex::new(Vec::new()),
+            tls_rejections: Mutex::new(Vec::new()),
         }
     }
 
@@ -177,8 +180,16 @@ impl ControlFixture {
                 let metrics = metrics_task.clone();
                 let behavior = behavior_task.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
+                    let tls = match acceptor.accept(tcp).await {
+                        Ok(tls) => tls,
+                        Err(error) => {
+                            metrics
+                                .tls_rejections
+                                .lock()
+                                .unwrap()
+                                .push(error.to_string());
+                            return;
+                        }
                     };
                     let (_, connection) = tls.get_ref();
                     let alpn = connection.alpn_protocol().map(|value| value.to_vec());
@@ -1344,6 +1355,18 @@ async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
             assert_eq!(
                 fixture.metrics.tls_accepts.load(Ordering::SeqCst),
                 0,
+                "{role:?} against {tls:?}"
+            );
+            // The terminator itself names the policy that failed, so a client that lost its
+            // TLS 1.3 pin can't pass the TLS 1.2 case on its group alone.
+            let rejection = match tls {
+                ControlTls::ClassicalOnly => "peer is incompatible: NoKxGroupsInCommon",
+                ControlTls::Tls12Only => "peer is incompatible: Tls12NotOfferedOrEnabled",
+                ControlTls::Default => unreachable!("the default terminator accepts"),
+            };
+            assert_eq!(
+                *fixture.metrics.tls_rejections.lock().unwrap(),
+                [rejection],
                 "{role:?} against {tls:?}"
             );
             assert_eq!(

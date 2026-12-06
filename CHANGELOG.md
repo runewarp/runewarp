@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Homebrew tap: `brew install runewarp/tap/runewarp` for macOS on Apple silicon and Linux x86-64/ARM64, with `--HEAD` to build `main`. See [Install](README.md#install). ([#408](https://github.com/runewarp/runewarp/pull/408))
 - AUR packages `runewarp-bin` (prebuilt), `runewarp` (built from the release source), and `runewarp-git` (built from `main`). ([#409](https://github.com/runewarp/runewarp/pull/409), [#410](https://github.com/runewarp/runewarp/pull/410))
 
+### Changed
+
+- TLS connections now prefer hybrid post-quantum key exchange (X25519MLKEM768) and fall back to classical groups. Runewarp switched its TLS crypto provider from ring to aws-lc-rs and no longer reads a process-wide default provider installed by an embedding host. Identity keys and their `rwid_` values are unchanged. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange). ([#PR](https://github.com/runewarp/runewarp/pull/PR))
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

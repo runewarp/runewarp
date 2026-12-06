@@ -173,6 +173,26 @@ class ReleaseDocsTest < Minitest::Test
     end
   end
 
+  def test_render_release_notes_includes_candidate_image_digest_line_when_provided
+    Dir.mktmpdir do |repo_root|
+      digest = "sha256:#{'a' * 64}"
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.3.0", "--with-archives", "--image-digest", digest)
+      assert(result.success?, result.stderr)
+      assert_includes(result.stdout, "runewarp-0.3.0-image.txt")
+      assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0\ndocker pull runewarp/runewarp@#{digest}\n")
+    end
+  end
+
+  def test_render_release_notes_rejects_malformed_image_digest
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.3.0", "--image-digest", "not-a-digest")
+      refute(result.success?)
+      assert_includes(result.stderr, "sha256 digest")
+    end
+  end
+
   def test_render_release_notes_rejects_a_near_match_heading
     Dir.mktmpdir do |repo_root|
       write_repo_files(repo_root, version: "0.1.0", changelog: near_match_changelog)

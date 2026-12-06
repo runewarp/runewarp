@@ -66,9 +66,11 @@ module Runewarp
 
     # Renders the release body. with_archives adds the archive downloads, manifest and
     # attestation check; pass it only for a release that carries those assets.
-    def render_release_notes(repo_root:, version:, with_archives: false, crates_io_paused: CratesIo.publishing_paused?)
+    def render_release_notes(repo_root:, version:, with_archives: false, crates_io_paused: CratesIo.publishing_paused?, image_digest: nil)
       changelog_path = File.join(repo_root, "CHANGELOG.md")
       Core.die("CHANGELOG.md is required at #{changelog_path}") unless File.file?(changelog_path)
+
+      validated_digest = validate_image_digest(image_digest)
 
       release_heading = Changelog.find_release_heading(changelog_path, version)
       Core.die("CHANGELOG.md does not contain a release entry for #{version}") if release_heading.nil? || release_heading.empty?
@@ -77,16 +79,26 @@ module Runewarp
       release_body = Changelog.print_release_section(changelog_path, release_heading)
 
       install = +"#{release_body}\n\n## Install\n\n"
-      install << archive_install_notes(version) if with_archives
-      install << "```bash\n#{install_commands(version, crates_io_paused: crates_io_paused).join("\n")}\n```\n"
+      install << archive_install_notes(version, image_digest: validated_digest) if with_archives
+      install << "```bash\n#{install_commands(version, crates_io_paused: crates_io_paused, image_digest: validated_digest).join("\n")}\n```\n"
     end
 
-    def install_commands(version, crates_io_paused:)
+    def validate_image_digest(image_digest)
+      return nil if image_digest.nil? || image_digest.empty?
+
+      digest = image_digest.strip
+      Core.die("image digest #{digest.inspect} must be a sha256 digest") unless digest.match?(/\Asha256:[0-9a-f]{64}\z/)
+
+      digest
+    end
+
+    def install_commands(version, crates_io_paused:, image_digest: nil)
       commands = []
       commands << "nix run github:runewarp/runewarp/v#{version}" if nix_flake_available?(version)
       commands << "cargo install --version #{version} runewarp" unless crates_io_paused
       commands << "cargo install --git https://github.com/runewarp/runewarp --tag v#{version} --locked"
       commands << "docker pull runewarp/runewarp:#{version}"
+      commands << "docker pull runewarp/runewarp@#{image_digest}" if image_digest
       commands
     end
 
@@ -94,7 +106,7 @@ module Runewarp
       Gem::Version.correct?(version) && Gem::Version.new(version) >= FIRST_NIX_FLAKE_VERSION
     end
 
-    def archive_install_notes(version)
+    def archive_install_notes(version, image_digest: nil)
       linux = ReleaseArchives.archive_name(version, "x86_64-unknown-linux-gnu")
       deb_amd64 = ReleaseArchives.deb_name(version, "x86_64-unknown-linux-gnu")
       deb_arm64 = ReleaseArchives.deb_name(version, "aarch64-unknown-linux-gnu")
@@ -107,7 +119,9 @@ module Runewarp
       notes << "- Linux ARM64: `#{ReleaseArchives.archive_name(version, 'aarch64-unknown-linux-gnu')}`\n"
       notes << "- Debian/Ubuntu: `#{deb_amd64}`, `#{deb_arm64}`\n"
       notes << "- Rocky/RHEL/Fedora: `#{rpm_x86_64}`, `#{rpm_aarch64}`\n"
-      notes << "- SHA-256 manifest: `#{manifest}`\n\n"
+      notes << "- SHA-256 manifest: `#{manifest}`\n"
+      notes << "- Image digest record: `#{ReleaseArchives.image_record_name(version)}`\n" if image_digest
+      notes << "\n"
       notes << "Install a downloaded Linux package:\n\n"
       notes << "```bash\nsudo apt install ./#{deb_amd64}\nsudo dnf install ./#{rpm_x86_64}\n```\n\n"
       notes << "Check a download against the manifest and its build provenance:\n\n"

@@ -4,12 +4,13 @@ This is the canonical automation contract for CI, publication gates, trust and c
 
 ## CI coverage
 
-The repository now uses five top-level workflows and one shared workflow:
+The repository now uses six top-level workflows and one shared workflow:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
 - `Nix` builds and smoke-tests the first-party Nix flake on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on every push to `main` and on pull requests that touch the flake or Rust build inputs (see [Nix workflow](#nix-workflow)).
 - `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, and records the merged index digest on its aggregate `Images` job.
-- `Release` promotes one already-published trusted `main` image lineage into stable Docker tags for a signed stable tag, builds, verifies, install-tests, attests and stages the [native release archives and Linux packages](#native-release-archives) on a draft GitHub Release, and verifies the public Nix tag on all three supported systems.
+- `Release` validates, verifies, signs, attests, and stages one release candidate for a signed stable `vX.Y.Z` tag without publishing public Docker tags or crates, and verifies the public Nix tag on all three supported systems.
+- `Publish` runs when the draft GitHub Release is published (or via manual `workflow_dispatch` from `main` for post-publish recovery), verifies the published release and its attestations, promotes the signed candidate digest to Docker version and floating tags, publishes the crate to crates.io (unless paused), and verifies the published archives, packages, and Docker tags (see [Publish workflow](#publish-workflow)).
 - `Archive check` runs the shared `Release archives` workflow read-only on pull requests that change release automation, packaging config, or build inputs (see [Archive check](#archive-check)).
 - `Release archives` (`.github/workflows/archives.yml`) is the shared `workflow_call` workflow that builds, smoke tests, packages, verifies and install-tests the archives and `.deb`/`.rpm` packages for one source commit. Only `Release` and `Archive check` call it.
 
@@ -67,78 +68,76 @@ The `Nix` workflow (`.github/workflows/nix.yml`) runs on every push to `main` an
 
 ## Release workflow
 
-The `Release` workflow has two entry paths:
+The `Release` workflow stages release candidates and publishes nothing public except the cosign signature on the candidate image digest. Publishing the draft GitHub Release is the single release gate (see [Publish workflow](#publish-workflow)). `Release` has two entry paths:
 
-- pushing a stable `vX.Y.Z` tag for the real release gate
-- `workflow_dispatch` with `mode` plus `release_tag`, where `mode=rehearsal` validates the current `main` candidate without publishing and `mode=publish` runs the current release automation against an existing stable tag
+- pushing a stable `vX.Y.Z` tag for the candidate run
+- `workflow_dispatch` with `mode=rehearsal` plus `release_tag` to validate the current `main` candidate without signing, attesting, or staging
 
-### Signed tag gate
+### Candidate tag run
 
-For tag pushes and manual `publish`, the workflow (pinning all tag-push checkouts to the event commit `github.sha` rather than the mutable tag ref):
+For `vX.Y.Z` tag pushes, the workflow pins every checkout to the event commit (`github.sha`) rather than the mutable tag ref and:
 
-1. validates release metadata against the selected release source tree
-2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot publish branch-only commits
+1. validates release metadata against the tagged source tree
+2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot stage branch-only commits
 3. verifies the SSH-signed tag against `.github/release-allowed-signers`
 4. verifies that the tagged commit already has a successful aggregate `CI` check run from the `.github/workflows/ci.yml` push run on `main`, and a successful aggregate `Nix` check run from the `.github/workflows/nix.yml` push run on `main`
-5. runs `./scripts/resolve-images-lineage`, which lists this repository's `.github/workflows/images.yml` `workflow_run` runs on `main` named `Images for <tagged commit>`, ignores skipped runs, requires the latest remaining run to have succeeded and recorded one `Image index digest` annotation on its `Images` job, and hands every successful run's recorded digest to the Docker job, newest first, so release cannot promote a lineage whose publish-time smoke failed or never completed. The search covers the newest 1,000 `Images` runs, the most the GitHub API lists for a filtered query
-6. renders the changelog-driven release notes preview
-7. checks whether crates.io publishing is paused and whether the crates.io version already exists; if either is true, the real publish step is skipped, otherwise it publishes the crate
-8. runs `./scripts/release-docker-image`, which picks the newest recorded digest for a first release, or, when `X.Y.Z` already exists, the recorded digest that `X.Y.Z` points at exactly (failing if it points at any other index), then reads that index, requires exactly one `linux/amd64` and one `linux/arm64` image manifest, verifies both architectures' provenance (see [Image provenance](#image-provenance)), and probes the amd64 image by digest for exactly the `runewarp X.Y.Z` line of the gated version. Stable binaries print no commit, so the probe checks only the version; the image is tied to the release commit by the recorded digest of the trusted `Images` run, with provenance as a consistency check
-9. unless `X.Y.Z` already exists, checks with `docker buildx imagetools create --dry-run` that promotion would publish exactly that digest, promotes it to the public Docker tags `X.Y.Z`, `X.Y`, `X`, and `latest` without rebuilding either architecture, and fails unless `X.Y.Z` then resolves to exactly that digest
-10. treats an existing `X.Y.Z` that points at an index no successful `Images` run recorded as a spent version
-11. looks up the cosign signature tag `sha256-<hex>.sig` for that digest on Docker Hub; when Docker Hub confirms it is missing, signs the digest keylessly with Sigstore; when it exists, requires it to verify for the expected [release identity](#release-signature-identity); any other lookup answer fails; and finishes by verifying the expected identity
-12. builds, verifies and install-tests the [native release archives and Linux packages](#native-release-archives) from the gated release commit in parallel with the crates.io job; Docker promotion in steps 8 to 11 waits for the entire archive pipeline, including package install smoke
-13. after the Docker job reports a verified signature, attests the archives, `.deb` and `.rpm` packages and manifest, then stages all eight assets on a draft GitHub Release, which it never publishes (see [Draft GitHub Release](#draft-github-release))
-14. on tag pushes, runs `nix-tag-check` in parallel after the gate passes, executing `nix run github:runewarp/runewarp/vX.Y.Z -- --version` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` and requiring `runewarp X.Y.Z`
+5. runs `./scripts/resolve-images-lineage`, which lists this repository's `.github/workflows/images.yml` `workflow_run` runs on `main` named `Images for <tagged commit>`, ignores skipped runs, requires the latest remaining run to have succeeded and recorded one `Image index digest` annotation on its `Images` job, and outputs the recorded digests newest first plus `candidate_digest` for the run summary. The search covers the newest 1,000 `Images` runs, the most the GitHub API lists for a filtered query
+6. renders the changelog-driven release notes preview and writes the run summary including the candidate image digest
+7. checks whether crates.io publishing is paused and whether the crates.io version already exists, and runs only `cargo publish --dry-run` (outside the `release` environment, with no registry credentials) unless paused
+8. builds, verifies, and install-tests the [native release archives and Linux packages](#native-release-archives) from the gated release commit in parallel with the crate dry-run job
+9. after the crate dry-run and archive pipeline pass, runs `docker-candidate` (`./scripts/release-docker-image candidate`) in the `release` environment: picks the newest recorded digest, verifies both `linux/amd64` and `linux/arm64` manifests, verifies both architectures' provenance (see [Image provenance](#image-provenance)), probes the amd64 image by digest for exactly `runewarp X.Y.Z`, checks with `docker buildx imagetools create --dry-run` that promotion would publish that exact digest, cosign-signs the candidate digest keylessly if the release identity does not yet verify, verifies the signature for the [release identity](#release-signature-identity), creates no Docker tags, and outputs `digest`, `image_ref`, and `signature_verified` plus a candidate-image summary
+10. after `docker-candidate` reports `signature_verified=true`, runs `archive-attest`: downloads the verified archive bundle, writes `runewarp-X.Y.Z-image.txt` containing the full `docker.io/runewarp/runewarp@sha256:…` reference, and attests all nine files (three `.tar.gz` archives, four `.deb`/`.rpm` packages, `runewarp-X.Y.Z-sha256sums.txt`, and `runewarp-X.Y.Z-image.txt`)
+11. stages all nine attested assets on a draft GitHub Release with notes that include both `docker pull runewarp/runewarp:X.Y.Z` and `docker pull runewarp/runewarp@sha256:…`, and never publishes the draft (see [Draft GitHub Release](#draft-github-release))
+12. runs `nix-tag-check` in parallel after the gate passes, executing `nix run github:runewarp/runewarp/vX.Y.Z -- --version` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` and requiring `runewarp X.Y.Z`
 
 A `CI` or `Nix` check run counts for step 4 only when the GitHub Actions app produced it and its details URL leads to this repository's own `push` run of `.github/workflows/ci.yml` or `.github/workflows/nix.yml` for the tagged commit on `main`, in the same check suite. A same-named check from another app, workflow, fork, event or commit is ignored, and every check run that does count must be successful. In step 5, runs from another workflow file, a fork or another commit are likewise ignored. The workflow token has `actions: read` for these run lookups.
 
 ### Image provenance
 
-Before promoting or signing, `./scripts/release-docker-image` reads the BuildKit provenance of the index (`docker buildx imagetools inspect --format '{{json .Provenance}}'`) and, for both `linux/amd64` and `linux/arm64`, requires:
+Before signing, `./scripts/release-docker-image candidate` reads the BuildKit provenance of the index (`docker buildx imagetools inspect --format '{{json .Provenance}}'`) and, for both `linux/amd64` and `linux/arm64`, requires:
 
 - the `RUNEWARP_BUILD_COMMIT` build argument to equal the full release commit SHA
 - the builder ID to be the URL of the trusted `Images` run from step 5, with or without `/attempts/N`
 
-SLSA v0.2 and v1 provenance predicates are both read. A missing platform, a missing predicate or any mismatch fails the release before promotion or signing. BuildKit provenance is unsigned registry metadata, so this is a consistency check; the binding between digest, run and commit comes from the run's annotation.
+SLSA v0.2 and v1 provenance predicates are both read. A missing platform, a missing predicate or any mismatch fails the candidate before signing. BuildKit provenance is unsigned registry metadata, so this is a consistency check; the binding between digest, run and commit comes from the run's annotation.
 
 ### Release signature identity
 
-The expected signer is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `https://github.com/runewarp/runewarp/.github/workflows/release.yml`, run from `refs/tags/vX.Y.Z` (tag push) or `refs/heads/main` (manual publish). Every publish run, first or recovery, ends with `cosign verify` against that identity, and the job writes `signature_verified=true` only after it passes.
+The expected signer is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `^https://github\.com/runewarp/runewarp/\.github/workflows/release\.yml@refs/tags/<escaped tag>$`. Signing is idempotent per identity: if a `.sig` tag already exists from another identity (such as `images.yml`) and does not verify for the release tag identity, `candidate` signs the digest to add the release identity's signature and fails only if verification still fails after signing.
 
 The GitHub Release title is the bare semantic version string (for example `0.1.0`), not a prefixed product name.
 
-Protected release tags are enforced as a GitHub-side prerequisite through repository rules or rulesets rather than re-checked at workflow runtime.
-
 ### Rehearsal mode
 
-For manual `rehearsal`, the workflow:
+For manual `rehearsal` (`workflow_dispatch` with `mode=rehearsal`), the workflow runs entirely outside the `release` environment with no secrets and:
 
 1. runs the current workflow definition and scripts from `main`
 2. requires a stable `release_tag` input that matches `Cargo.toml`
 3. validates release metadata and release-notes rendering
-4. checks whether the crates.io version already exists through the same repo-owned probe used by the real publish path
-5. skips signed-tag and protected-tag enforcement because rehearsal happens before the irreversible tag is created
-6. runs `cargo publish --dry-run` against the current `main` release candidate, unless crates.io publishing is paused
-7. summarizes the workflow ref, release source ref, release commit, source image lineage, exact stable Docker tags, and rendered release notes that the real release would use
-8. builds, smoke tests, packages and verifies fresh native release archives from the candidate commit, uploaded as `rehearsal-archives-vX.Y.Z`, which a real publish never reuses
-9. skips Docker Hub publication, Sigstore signing, archive attestation, and GitHub Release mutation
+4. skips signed-tag, prior-CI, and prior-Nix checks because rehearsal happens before a candidate tag is pushed
+5. resolves the `main` commit's recorded `Images` index digest via `./scripts/resolve-images-lineage` and runs `docker-rehearsal` (`./scripts/release-docker-image rehearse`) to check the `imagetools create --dry-run` planned-index comparison against that recorded index without running provenance/`--version` probes, signing, or creating tags
+6. checks whether crates.io publishing is paused and whether the version already exists, and runs `cargo publish --dry-run` unless paused
+7. summarizes the workflow ref, release source ref, release commit, candidate image digest, planned Docker tags, and rendered release notes preview
+8. builds, smoke tests, packages and verifies fresh native release archives from the candidate commit, uploaded as `rehearsal-archives-vX.Y.Z`, which a real tag run never reuses
+9. skips candidate image signing, archive attestation, and GitHub Release staging
 
-Rehearsal still writes into the trusted release Rust cache scope for the selected `release_tag`, so the later real publish for that same tag can reuse the warmed crate build state.
+Rehearsal still writes into the trusted release Rust cache scope for the selected `release_tag`, so the later candidate tag run can reuse the warmed crate build state.
 
-### Manual publish mode
+## Publish workflow
 
-For manual `publish`, the workflow:
+`.github/workflows/publish.yml` (`Publish`) turns draft publication into the single release gate. It triggers on:
 
-1. runs the current workflow definition and scripts from `main`
-2. checks out the selected existing `vX.Y.Z` tag as the release source tree
-3. applies the same signed-tag, trusted-commit, prior-green-`CI`, prior-green-`Nix`, and successful-`Images` checks as the tag-driven publish path
-4. skips an already-published crates.io version instead of publishing it again
-5. validates an existing Docker Hub release tag instead of promoting again: it must point exactly at an index digest that a successful `Images` run for the commit recorded, even if a newer `Images` run has since rebuilt the commit
-6. signs the release digest if a run was interrupted before signing, fails if its signature doesn't verify for the release identity, and verifies the release signature before the GitHub Release is touched
-7. reuses the verified archives the tag run uploaded, re-verifies them, and fails if they are missing or expired; it never builds archives (see [Byte reuse](#byte-reuse))
-8. creates no attestations; staging verifies the attestations the tag run created
-9. stages the draft GitHub Release from the current workflow checkout on `main`, or, for an already published complete release, refreshes only its title and notes, so release-note fixes can be replayed for an existing tag without rebuilding artifacts from a new commit
+- `release: types: [published]` (runs the workflow file at the tag commit with ref `refs/tags/vX.Y.Z`; prereleases, drafts, and non-`vX.Y.Z` tags are skipped)
+- `workflow_dispatch` from `main` with inputs `release_tag` (required `vX.Y.Z`), `targets` (validated comma-separated subset of `docker,crates,verify`, default `docker,crates,verify`), and `dry_run` (boolean, default `true`)
+
+Because `release: published` runs the workflow at the tag commit, the publish gate is active starting from the first tag whose commit contains `.github/workflows/publish.yml`. Post-publish recovery and legacy releases use `workflow_dispatch` from `main`.
+
+Job graph and contracts:
+
+1. `verify-release` (always runs, no `release` environment, `contents: read`, `attestations: read`): fetches the release by event id (or by tag for dispatch), requires it to be published and non-prerelease, peels and verifies the remote signed tag `refs/tags/vX.Y.Z` to `release_commit`, requires the exact expected asset set (nine files when `docker` is selected; eight or nine files when `docker` is omitted so legacy releases without an image record pass), downloads every asset and verifies its build attestation (`release.yml`, `refs/tags/vX.Y.Z`, `release_commit`), verifies every archive and package against `runewarp-X.Y.Z-sha256sums.txt`, verifies GitHub's immutable-release attestation with `gh release verify`, and when `docker` is selected reads `runewarp-X.Y.Z-image.txt` and verifies the cosign signature for the release tag identity.
+2. `docker` (and `docker-dry-run` when `dry_run=true`): promotes the verified candidate digest from `runewarp-X.Y.Z-image.txt` via `./scripts/release-docker-image promote` (with `--dry-run` in `docker-dry-run`, which has no `release` environment and no credentials). Real `docker` runs in `environment: release` under concurrency group `publish-docker` (`cancel-in-progress: false`) across all versions. It writes `X.Y.Z` (failing if `X.Y.Z` already exists on a different digest) and recovers each floating alias (`X.Y`, `X`, `latest`) independently, running planned-index dry-run, re-reading each tag after write, checking the cosign signature, and rechecking alias ownership right before each write (`latest` = highest published stable release, `X` = highest in `X.*`, `X.Y` = highest in `X.Y.*`).
+3. `crates` (and `crates-dry-run` when `dry_run=true`): checks out `release-source` pinned to `needs.verify-release.outputs.release_commit`. Real `crates` runs in `environment: release` under concurrency group `publish-crates` (`cancel-in-progress: false`) across all versions and publishes behind the existing pause switch and crates.io version-existence check. `crates-dry-run` uses no `release` environment and no `CARGO_REGISTRY_TOKEN` and runs only `cargo publish --dry-run`.
+4. `verify-published`: runs whenever `verify-release` passed regardless of sibling job results (`always() && !cancelled() && needs.verify-release.result == 'success' && ...`) on native `ubuntu-26.04` and `ubuntu-26.04-arm` runners. Each runner runs `./scripts/verify-published-packages --tag <tag> --repository <repo> --target <target>` to verify all seven tarballs and `.deb`/`.rpm` packages against `sha256sums.txt` and run native distro install smokes; the amd64 runner also runs `./scripts/release-docker-image verify-published` (on non-dry-runs with an image record) to confirm `X.Y.Z` and every currently owned floating alias resolve to the recorded digest.
 
 ### Native release archives
 
@@ -187,13 +186,13 @@ Tag pushes and dispatches share one concurrency group, `release-vX.Y.Z`, so two 
 
 #### Archive attestation
 
-`archive-attest` runs only for tag pushes, after the Docker job reports a verified signature. It is the only job with `attestations: write` and, beside `docker-release`, the only one with `id-token: write`. It downloads the verified set by run and artifact ID and runs `actions/attest`, pinned to a SHA, for SLSA build provenance on each archive, `.deb` package, `.rpm` package and the manifest. The provenance binds the bytes to `.github/workflows/release.yml` at `refs/tags/vX.Y.Z` and the release commit. A manual `publish` dispatch creates no attestations: a dispatch runs on `main`, so its provenance would name the wrong ref and commit.
+`archive-attest` runs only for tag pushes, after `docker-candidate` reports a verified signature. It is the only job with `attestations: write` and, beside `docker-candidate`, the only one with `id-token: write`. It downloads the verified set by run and artifact ID, writes `runewarp-X.Y.Z-image.txt` containing the signed candidate image ref, and runs `actions/attest`, pinned to a SHA, for SLSA build provenance on each archive, `.deb` package, `.rpm` package, the manifest, and `runewarp-X.Y.Z-image.txt`. The provenance binds all nine files to `.github/workflows/release.yml` at `refs/tags/vX.Y.Z` and the release commit.
 
 #### Draft GitHub Release
 
-GitHub Releases in this repository are immutable once published: assets lock at publication. `github-release` therefore only ever stages a draft. It runs after the crates.io job, the archives and package install smoke, the verified Docker signature and, for tag pushes, the attestations. It downloads the verified set, renders the notes with `--with-archives`, and runs `./scripts/stage-github-release --assets-dir`, which:
+GitHub Releases in this repository are immutable once published: assets lock at publication. `github-release` therefore only ever stages a draft. It runs after the crate dry-run, the archives and package install smoke, the verified candidate Docker signature, and the attestations. It downloads the verified set, writes `runewarp-X.Y.Z-image.txt`, renders the notes with `--with-archives --image-digest`, and runs `./scripts/stage-github-release --assets-dir`, which:
 
-1. requires all eight assets (three archives, four packages and the manifest), and runs `gh attestation verify` on each with `--signer-workflow runewarp/runewarp/.github/workflows/release.yml`, `--source-ref refs/tags/vX.Y.Z` and `--source-digest <release commit>`, before it changes anything
+1. requires all nine assets (three archives, four packages, the manifest, and `runewarp-X.Y.Z-image.txt`), and runs `gh attestation verify` on each with `--signer-workflow runewarp/runewarp/.github/workflows/release.yml`, `--source-ref refs/tags/vX.Y.Z` and `--source-digest <release commit>`, before it changes anything
 2. lists releases to find an existing release for `vX.Y.Z` or a matching `untagged-*` draft, because the tag lookup never returns drafts, and fails on any listing error instead of treating it as an absent release
 3. verifies that remote `refs/tags/vX.Y.Z` is a signed annotated tag object peeling to the run's release commit before creating a draft, before any `untagged-*` binding repair, and at final acceptance; a missing, lightweight, unsigned, or moved tag fails staging
 4. creates an absent draft through `POST repos/<repo>/releases` with `draft: true`, `tag_name` set to `vX.Y.Z`, `target_commitish` set to the release commit, and empty notes, keeps the returned release id, and re-reads it by `GET repos/<repo>/releases/{id}` with bounded retries; if the create call's response is lost, staging lists releases with bounded retries to adopt any matching draft and fails without issuing a second create if none appears
@@ -230,7 +229,8 @@ The workflow keeps GitHub-specific orchestration and publish-job boundaries in Y
 
 - `scripts/lib/runewarp/release_metadata.rb` owns stable release-tag parsing, main-image commit-tag derivation, and derived release metadata, and `scripts/resolve-release-metadata` is the GitHub Actions adapter that writes those results into the gate job environment and outputs
 - `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution plus HTTP status lookups; `scripts/check-docker-hub-tag` prints a tag's existence, `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks, and release promotion uses it to decide whether the version tag exists
-- `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, release promotion or existing-tag validation, and Sigstore signature repair and verification; `scripts/release-docker-image` is the `Release` adapter
+- `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, candidate verification and signing, rehearsal dry-run comparison, post-publish tag promotion with floating-alias ownership checks, and post-publish Docker tag verification; `scripts/release-docker-image` is its CLI adapter
+- `scripts/lib/runewarp/publish_release.rb` owns published-release verification and dispatch target validation; `scripts/verify-published-release` is its CLI adapter
 - `scripts/lib/runewarp/release_docs.rb` owns changelog and version validation plus changelog-driven release-body rendering
 - `scripts/lib/runewarp/release_gates.rb` owns rehearsal/tag gate validation
 - `scripts/lib/runewarp/crates_io.rb` owns the crates.io pause switch and the git-dependency allowlist, `scripts/check-crates-io-publishing` is the workflow adapter for the pause output, and `scripts/check-distribution package-readiness` applies the allowlist while paused
@@ -253,7 +253,7 @@ The repository uses cache scope as part of the automation trust boundary:
 
 ## Release environment and secrets
 
-The trusted `Images` publish job and the real `Release` publish jobs run in the GitHub `release` environment. The current workflow expects:
+The trusted `Images` publish jobs, `Release`'s `docker-candidate` job (for pushing the cosign `.sig` tag), and `Publish`'s real `docker` and `crates` jobs run in the GitHub `release` environment. Dry runs (`Release` rehearsal and `Publish` with `dry_run=true`) never attach to the `release` environment and never receive publication credentials. The workflows expect:
 
 | Secret | Purpose |
 | --- | --- |

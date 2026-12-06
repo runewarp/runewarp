@@ -36,17 +36,14 @@ module Runewarp
 
     def resolve(event_name:, push_tag:, workflow_mode_input:, workflow_tag:, image_repository:, release_commit: nil)
       if event_name == "workflow_dispatch"
+        raise Error, "error: workflow_dispatch only supports mode=rehearsal" unless workflow_mode_input == "rehearsal"
+
         release_tag = workflow_tag
-        if workflow_mode_input == "publish"
-          workflow_mode = "publish"
-          release_source_ref = release_tag
-        else
-          workflow_mode = "rehearsal"
-          release_source_ref = "refs/heads/main"
-        end
+        workflow_mode = "rehearsal"
+        release_source_ref = "refs/heads/main"
       else
         release_tag = push_tag
-        workflow_mode = "publish"
+        workflow_mode = "candidate"
         release_source_ref = release_tag
       end
 

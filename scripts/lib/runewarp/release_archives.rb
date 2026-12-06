@@ -70,6 +70,10 @@ module Runewarp
       "runewarp-#{version}-sha256sums.txt"
     end
 
+    def image_record_name(version)
+      "runewarp-#{version}-image.txt"
+    end
+
     def release_file_names(version)
       (asset_names(version) + [manifest_name(version)]).sort
     end
@@ -784,13 +788,18 @@ module Runewarp
       ].join(" && ")
     end
 
-    def verify_published_packages!(tag:, repository: "runewarp/runewarp")
+    def verify_published_packages!(tag:, repository: "runewarp/runewarp", target: nil)
       version = ReleaseMetadata.version_from_tag(tag)
-      Core.section("Downloading published packages for #{tag} from #{repository}")
+      if target && !PACKAGE_TARGETS.key?(target)
+        Core.die("unknown Linux package target #{target}")
+      end
+
+      Core.section("Downloading published archives and packages for #{tag} from #{repository}")
       Core.with_temp_dir("verify-published-packages") do |dir|
         Shell.run!(
           "gh", "release", "download", tag,
           "--repo", repository,
+          "--pattern", "*.tar.gz",
           "--pattern", "*.deb",
           "--pattern", "*.rpm",
           "--pattern", manifest_name(version),
@@ -805,9 +814,9 @@ module Runewarp
           hash[name] = digest if digest && name
         end
 
-        package_names(version).each do |name|
+        asset_names(version).each do |name|
           path = File.join(dir, name)
-          Core.die("published package #{name} was not downloaded") unless File.file?(path)
+          Core.die("published asset #{name} was not downloaded") unless File.file?(path)
           expected_digest = manifest_digests[name]
           Core.die("#{name} is missing from #{manifest_name(version)}") if expected_digest.nil?
           actual_digest = Digest::SHA256.file(path).hexdigest
@@ -815,17 +824,27 @@ module Runewarp
           Core.note("#{name}: matches #{manifest_name(version)}")
         end
 
-        PACKAGE_TARGETS.keys.sort.each do |target|
+        if target
           smoke_packages!(
             dir: dir,
             target: target,
             version: version,
             commit: nil,
-            platform: PACKAGE_TARGETS.fetch(target).fetch(:docker_platform)
+            platform: nil
           )
+        else
+          PACKAGE_TARGETS.keys.sort.each do |package_target|
+            smoke_packages!(
+              dir: dir,
+              target: package_target,
+              version: version,
+              commit: nil,
+              platform: PACKAGE_TARGETS.fetch(package_target).fetch(:docker_platform)
+            )
+          end
         end
       end
-      Core.success("published packages for #{tag} verified on both architectures")
+      Core.success("published archives and packages for #{tag} verified#{target ? " on #{target}" : ' on both architectures'}")
     end
 
     def check_version_output!(label, command, version, commit)

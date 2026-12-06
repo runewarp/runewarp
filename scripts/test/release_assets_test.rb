@@ -17,6 +17,7 @@ class ReleaseAssetsTest < Minitest::Test
     "runewarp-0.3.0-1.x86_64.rpm",
     "runewarp-0.3.0-aarch64-apple-darwin.tar.gz",
     "runewarp-0.3.0-aarch64-unknown-linux-gnu.tar.gz",
+    "runewarp-0.3.0-image.txt",
     "runewarp-0.3.0-sha256sums.txt",
     "runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz",
     "runewarp_0.3.0_amd64.deb",

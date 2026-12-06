@@ -4,14 +4,15 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "verify-published-packages --tag vX.Y.Z [--repository OWNER/REPO]"
-options = { repository: "runewarp/runewarp" }
+USAGE = "verify-published-packages --tag vX.Y.Z [--repository OWNER/REPO] [--target TARGET]"
+options = { repository: "runewarp/runewarp", target: nil }
 
 Runewarp::Core.run_cli do
   OptionParser.new do |parser|
     parser.banner = "usage: #{USAGE}"
     parser.on("--tag TAG") { |value| options[:tag] = value }
     parser.on("--repository REPO") { |value| options[:repository] = value }
+    parser.on("--target TARGET") { |value| options[:target] = value }
   end.parse!
 
   tag = options[:tag]
@@ -19,6 +20,7 @@ Runewarp::Core.run_cli do
 
   Runewarp::ReleaseArchives.verify_published_packages!(
     tag: tag,
-    repository: options[:repository]
+    repository: options[:repository],
+    target: options[:target]
   )
 end

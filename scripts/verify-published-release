@@ -1,0 +1,18 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "lib/runewarp"
+
+Runewarp::Core.run_cli do
+  Runewarp::PublishRelease.verify_release!(
+    event_name: ENV.fetch("EVENT_NAME"),
+    repository: ENV.fetch("REPOSITORY"),
+    image_repository: ENV.fetch("IMAGE_REPOSITORY"),
+    release_id: ENV["RELEASE_ID"],
+    release_tag: ENV["RELEASE_TAG"],
+    targets: ENV["TARGETS"],
+    dry_run: ENV["DRY_RUN"],
+    signer: Runewarp::ImageLineage::Cosign.new,
+    github_output: ENV.fetch("GITHUB_OUTPUT")
+  )
+end

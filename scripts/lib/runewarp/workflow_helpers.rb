@@ -105,6 +105,7 @@ module Runewarp
       lineages.each { |lineage| Core.note("Images run #{lineage['run_id']}: #{lineage['digest']}") }
 
       Core.write_github_output(github_output, "images_lineages", JSON.generate(lineages))
+      Core.write_github_output(github_output, "candidate_digest", lineages.first.fetch("digest")) unless lineages.empty?
       Core.success("Images lineage is trusted")
     end
 
@@ -203,7 +204,7 @@ module Runewarp
       Shell.capture!("docker", "buildx", "imagetools", "inspect", image_ref, "--raw")
     end
 
-    def write_release_summary!(step_summary_path:, workflow_mode:, release_tag:, release_version:, github_ref:, release_source_ref:, release_commit:, image_repository:, docker_tags:, release_notes_path:)
+    def write_release_summary!(step_summary_path:, workflow_mode:, release_tag:, release_version:, github_ref:, release_source_ref:, release_commit:, image_repository:, docker_tags:, release_notes_path:, candidate_image_digest: nil)
       stripped_tags = docker_tags.lines(chomp: true).reject(&:empty?).map { |tag| tag.delete_prefix("#{image_repository}:") }
       summary = +"## Release workflow\n\n"
       summary << "- Mode: #{workflow_mode}\n"
@@ -212,6 +213,7 @@ module Runewarp
       summary << "- Workflow ref: `#{github_ref}`\n"
       summary << "- Release source ref: `#{release_source_ref}`\n"
       summary << "- Release commit: `#{release_commit}`\n"
+      summary << "- Candidate image digest: `#{image_repository}@#{candidate_image_digest}`\n" unless candidate_image_digest.nil? || candidate_image_digest.empty?
       summary << "- Docker tags: #{stripped_tags.map { |tag| "`#{tag}`" }.join(', ')}\n"
       summary << "\n## Release notes preview\n\n"
       summary << File.read(release_notes_path, encoding: "utf-8")

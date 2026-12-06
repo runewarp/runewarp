@@ -1,0 +1,199 @@
+# frozen_string_literal: true
+
+require "erb"
+require "fileutils"
+require "open3"
+
+module Runewarp
+  # Renders Formula/runewarp.rb from packaging/homebrew/runewarp.rb.erb and publishes
+  # updates to the runewarp/homebrew-tap repository.
+  module Homebrew
+    TEMPLATE_PATH = "packaging/homebrew/runewarp.rb.erb"
+    DEFAULT_TEMPLATE = File.expand_path("../../../#{TEMPLATE_PATH}", __dir__)
+    HOMEPAGE = "https://runewarp.com"
+    LICENSE = "Apache-2.0"
+    HEAD_URL = "https://github.com/runewarp/runewarp.git"
+    FORMULA_REL_PATH = "Formula/runewarp.rb"
+    COMMIT_AUTHOR_NAME = "Runewarp Maintainers"
+    COMMIT_AUTHOR_EMAIL = "maintainers@runewarp.com"
+    TAP_README = <<~MARKDOWN
+      # Runewarp Homebrew Tap
+
+      Official Homebrew tap for [Runewarp](https://runewarp.com).
+
+      ```sh
+      brew install runewarp/tap/runewarp
+      ```
+    MARKDOWN
+
+    module_function
+
+    def render(version:, manifest_path:, url_base:, repo_root: File.expand_path("../../..", __dir__), template_path: DEFAULT_TEMPLATE)
+      version_str = version.to_s.strip
+      Core.die("version is required") if version_str.empty?
+      base = url_base.to_s.strip.sub(%r{/+\z}, "")
+      Core.die("url_base is required") if base.empty?
+
+      checksums = parse_manifest(manifest_path, version_str)
+      description = normalize_description(ReleaseArchives.cargo_description(repo_root))
+      homepage = HOMEPAGE
+      license = LICENSE
+      head_url = HEAD_URL
+      # Homebrew scans plain X.Y.Z from the tarball URL and rejects a redundant
+      # `version` stanza under `brew audit --strict`; emit explicit `version` only
+      # for non-X.Y.Z versions (such as `-dev` builds in PR archive checks).
+      explicit_version = !version_str.match?(/\A\d+\.\d+\.\d+\z/)
+
+      macos_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-apple-darwin")
+      linux_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-unknown-linux-gnu")
+      linux_intel_archive = ReleaseArchives.archive_name(version_str, "x86_64-unknown-linux-gnu")
+
+      macos_arm_url = "#{base}/#{macos_arm_archive}"
+      macos_arm_sha256 = checksums.fetch(macos_arm_archive)
+      linux_arm_url = "#{base}/#{linux_arm_archive}"
+      linux_arm_sha256 = checksums.fetch(linux_arm_archive)
+      linux_intel_url = "#{base}/#{linux_intel_archive}"
+      linux_intel_sha256 = checksums.fetch(linux_intel_archive)
+
+      template = File.read(template_path, encoding: "utf-8")
+      ERB.new(template, trim_mode: "-").result(binding)
+    end
+
+    def normalize_description(raw)
+      desc = raw.to_s.strip
+      desc = desc.sub(/\ARunewarp\s+is\s+(?:an?\s+)?/i, "")
+      desc = desc.sub(/\ARunewarp\s+/i, "")
+      desc = desc.sub(/\A(?:a|an|the)\s+/i, "")
+      desc = desc.sub(/\.+\z/, "").strip
+      if desc.length > 80
+        desc = desc.sub(/\bfor securely exposing\b/, "for exposing")
+        desc = desc.sub(/\s+connections\z/, "")
+      end
+      if desc.length > 80
+        desc = desc[0, 80].sub(/\s+\S*\z/, "").strip
+      end
+      Core.die("Cargo.toml description produced an empty Homebrew desc") if desc.empty?
+
+      desc[0].upcase + desc[1..]
+    end
+
+    def parse_manifest(manifest_path, version)
+      Core.die("manifest #{manifest_path} is missing") unless File.file?(manifest_path.to_s)
+
+      entries = {}
+      File.readlines(manifest_path, chomp: true, encoding: "utf-8").each do |line|
+        next if line.strip.empty?
+
+        match = line.match(/\A(\h{64})  (\S+)\z/)
+        Core.die("invalid manifest line in #{manifest_path}: #{line.inspect}") unless match
+
+        digest, name = match.captures
+        Core.die("duplicate manifest entry for #{name}") if entries.key?(name)
+        entries[name] = digest
+      end
+
+      ReleaseArchives::TARGETS.each_with_object({}) do |target, result|
+        archive = ReleaseArchives.archive_name(version, target)
+        digest = entries[archive]
+        Core.die("manifest #{manifest_path} is missing #{archive}") if digest.nil?
+
+        result[archive] = digest
+      end
+    end
+
+    def extract_formula_version(content)
+      explicit = content.match(/^\s*version\s+"([^"]+)"/)
+      return explicit[1] if explicit
+
+      from_url = content.match(%r{runewarp-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:aarch64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu)\.tar\.gz})
+      return from_url[1] if from_url
+
+      nil
+    end
+
+    def publish!(tap_dir:, version:, manifest_path:, url_base:, repo_root: File.expand_path("../../..", __dir__), template_path: DEFAULT_TEMPLATE, dry_run: false, push: true)
+      version_str = version.to_s.strip
+      Core.die("tap_dir #{tap_dir} is not a directory") unless File.directory?(tap_dir.to_s)
+      Core.die("tap_dir #{tap_dir} is not a git repository") unless git_succeeds?(tap_dir, "rev-parse", "--git-dir")
+
+      Core.section("Publishing Homebrew formula")
+      Core.note("Version: #{version_str}")
+      Core.note("Tap checkout: #{tap_dir}")
+
+      rendered = render(
+        version: version_str,
+        manifest_path: manifest_path,
+        url_base: url_base,
+        repo_root: repo_root,
+        template_path: template_path
+      )
+
+      empty_tap = !git_succeeds?(tap_dir, "rev-parse", "--verify", "HEAD")
+      formula_path = File.join(tap_dir, FORMULA_REL_PATH)
+      existing_content = File.file?(formula_path) ? File.read(formula_path, encoding: "utf-8") : nil
+
+      if existing_content
+        existing_version = extract_formula_version(existing_content)
+        if existing_version && Gem::Version.new(version_str) < Gem::Version.new(existing_version)
+          Core.die("refusing to downgrade Homebrew formula from #{existing_version} to #{version_str}")
+        end
+      end
+
+      if !empty_tap && existing_content == rendered
+        Core.skipped("Formula/runewarp.rb is already up to date for #{version_str}")
+        return { status: :unchanged, formula_path: formula_path, version: version_str }
+      end
+
+      if dry_run
+        Core.note(empty_tap ? "Dry run: would bootstrap empty tap on main with #{FORMULA_REL_PATH} and README.md" : "Dry run: would update #{FORMULA_REL_PATH} for #{version_str}")
+        report_diff(existing_content, rendered)
+        Core.success("dry run completed for #{version_str}")
+        return { status: :dry_run, formula_path: formula_path, version: version_str, empty_tap: empty_tap }
+      end
+
+      files_to_stage = [FORMULA_REL_PATH]
+      if empty_tap
+        Shell.capture!("git", "-C", tap_dir, "checkout", "-B", "main")
+        readme_path = File.join(tap_dir, "README.md")
+        unless File.file?(readme_path)
+          File.write(readme_path, TAP_README, encoding: "utf-8")
+          files_to_stage << "README.md"
+        end
+      end
+
+      FileUtils.mkdir_p(File.dirname(formula_path))
+      File.write(formula_path, rendered, encoding: "utf-8")
+      Shell.capture!("git", "-C", tap_dir, "add", "--", *files_to_stage)
+
+      commit_message = empty_tap ? "Bootstrap Homebrew tap with runewarp #{version_str}" : "Update runewarp to #{version_str}"
+      commit_env = {
+        "GIT_AUTHOR_NAME" => COMMIT_AUTHOR_NAME,
+        "GIT_AUTHOR_EMAIL" => COMMIT_AUTHOR_EMAIL,
+        "GIT_COMMITTER_NAME" => COMMIT_AUTHOR_NAME,
+        "GIT_COMMITTER_EMAIL" => COMMIT_AUTHOR_EMAIL
+      }
+      Shell.capture!("git", "-C", tap_dir, "commit", "-m", commit_message, env: commit_env)
+      Shell.capture!("git", "-C", tap_dir, "push", "origin", "HEAD:refs/heads/main") if push
+
+      status = empty_tap ? :bootstrapped : :updated
+      Core.success("#{empty_tap ? 'bootstrapped' : 'updated'} Homebrew tap for #{version_str}")
+      { status: status, formula_path: formula_path, version: version_str }
+    end
+
+    def git_succeeds?(repo_dir, *args)
+      _out, _err, status = Open3.capture3("git", "-C", repo_dir, *args)
+      status.success?
+    end
+
+    def report_diff(existing_content, rendered)
+      Core.with_temp_dir("homebrew-diff") do |dir|
+        old_path = File.join(dir, "old.rb")
+        new_path = File.join(dir, "new.rb")
+        File.write(old_path, existing_content.to_s, encoding: "utf-8")
+        File.write(new_path, rendered, encoding: "utf-8")
+        diff_out, _err, _status = Open3.capture3("diff", "-u", "--label", "a/#{FORMULA_REL_PATH}", "--label", "b/#{FORMULA_REL_PATH}", old_path, new_path)
+        $stderr.write(diff_out) unless diff_out.empty?
+      end
+    end
+  end
+end

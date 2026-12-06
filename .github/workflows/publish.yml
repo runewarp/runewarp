@@ -11,10 +11,10 @@ on:
         required: true
         type: string
       targets:
-        description: Comma-separated publish targets (docker,crates,verify)
+        description: Comma-separated publish targets (docker,crates,homebrew,verify)
         required: true
         type: string
-        default: "docker,crates,verify"
+        default: "docker,crates,homebrew,verify"
       dry_run:
         description: Validate and rehearse without publishing or using release credentials
         required: true
@@ -52,6 +52,7 @@ jobs:
       image_digest: ${{ steps.verify.outputs.image_digest }}
       run_docker: ${{ steps.verify.outputs.run_docker }}
       run_crates: ${{ steps.verify.outputs.run_crates }}
+      run_homebrew: ${{ steps.verify.outputs.run_homebrew }}
       run_verify: ${{ steps.verify.outputs.run_verify }}
     steps:
       - name: Check out the repository
@@ -277,6 +278,169 @@ jobs:
           CARGO_NET_RETRY: "5"
         run: cargo publish --dry-run --locked --manifest-path release-source/Cargo.toml
 
+  homebrew:
+    name: Publish Homebrew formula
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: publish-homebrew
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Mint Homebrew tap token
+        id: tap-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.TAP_APP_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: runewarp
+          repositories: homebrew-tap
+
+      - name: Verify Homebrew tap access
+        env:
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+        run: gh api repos/runewarp/homebrew-tap --jq '.full_name'
+
+      - name: Download release checksum manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern "runewarp-${RELEASE_VERSION}-sha256sums.txt" --dir dist
+
+      - name: Publish Homebrew formula
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${auth_header}" clone https://github.com/runewarp/homebrew-tap.git homebrew-tap
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_header" \
+            ./scripts/publish-homebrew-tap \
+              --tap-dir "$PWD/homebrew-tap" \
+              --version "$RELEASE_VERSION" \
+              --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
+              --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
+              --repo-root "$PWD"
+
+  homebrew-dry-run:
+    name: Dry-run Homebrew formula
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Download release checksum manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern "runewarp-${RELEASE_VERSION}-sha256sums.txt" --dir dist
+
+      - name: Dry-run Homebrew formula
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          git clone https://github.com/runewarp/homebrew-tap.git homebrew-tap
+          ./scripts/publish-homebrew-tap \
+            --tap-dir "$PWD/homebrew-tap" \
+            --version "$RELEASE_VERSION" \
+            --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
+            --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
+            --repo-root "$PWD" \
+            --dry-run
+
+  homebrew-verify:
+    name: Verify Homebrew tap (${{ matrix.target }})
+    needs:
+      - verify-release
+      - homebrew
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.homebrew.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-26.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Install Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v brew >/dev/null 2>&1 && [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            {
+              printf 'HOMEBREW_PREFIX=/home/linuxbrew/.linuxbrew\n'
+              printf 'HOMEBREW_CELLAR=/home/linuxbrew/.linuxbrew/Cellar\n'
+              printf 'HOMEBREW_REPOSITORY=/home/linuxbrew/.linuxbrew/Homebrew\n'
+            } >> "$GITHUB_ENV"
+            printf '%s\n%s\n' "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify published Homebrew formula
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          brew tap runewarp/tap
+          if brew help trust >/dev/null 2>&1; then
+            brew trust runewarp/tap
+          fi
+          brew install runewarp/tap/runewarp
+          actual="$("$(brew --prefix)/bin/runewarp" --version)"
+          expected="runewarp ${RELEASE_VERSION}"
+          printf 'Version output: %s\n' "$actual"
+          if [ "$actual" != "$expected" ]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+          brew uninstall runewarp/tap/runewarp
+
   verify-published:
     name: Verify published (${{ matrix.target }})
     needs:
@@ -285,6 +449,9 @@ jobs:
       - docker-dry-run
       - crates
       - crates-dry-run
+      - homebrew
+      - homebrew-dry-run
+      - homebrew-verify
     if: ${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}
     strategy:
       fail-fast: false

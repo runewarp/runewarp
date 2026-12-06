@@ -9,7 +9,7 @@ Everything here was checked on 2026-12-07 against Core at `a5fdb148a460f9dda4cc7
 | Profile | Released upstream code | Result |
 | --- | --- | --- |
 | Composite ML-DSA-65 + ECDSA P-256 (`id-MLDSA65-ECDSA-P256-SHA512`) | No | Blocked: no TLS codepoint, and no composite support in AWS-LC, aws-lc-rs, rustls-pki-types, rustls-webpki, rustls or rcgen. See [Composite blockers](#composite-blockers). |
-| Pure ML-DSA-65 | Yes | Works: the [witness](#pure-ml-dsa-65-witness) authenticates both directions with `mldsa65` (0x0905) over QUIC. Core can't reload an ML-DSA identity key through rcgen yet; rustls can. |
+| Pure ML-DSA-65 | Yes | Works upstream: the [witness](#pure-ml-dsa-65-witness) runs Core's stack (rustls, Quinn, aws-lc-rs and Core's controlled provider) on both peers and authenticates both directions with `mldsa65` (0x0905). Core itself still pins P-256 and needs its own changes, listed under [#423](#for-423-pq-participant-identity-profile); the only upstream gap among them is that no released rcgen reloads an ML-DSA key. |
 
 Usable TLS support means a released rustls can sign and verify `CertificateVerify` with the scheme in both directions, and a certificate verifier accepts the key. Primitive support in aws-lc-rs alone is not enough.
 
@@ -60,7 +60,7 @@ Source commits come from each published crate's `.cargo_vcs_info.json`. The newe
 
 ### Quinn
 
-Quinn 0.11.12 passes the rustls `ServerConfig` and `ClientConfig` through unchanged. It doesn't filter signature schemes or certificate types, so ML-DSA works over QUIC without Quinn changes. ML-DSA certificates make the handshake larger: the witness's Endpoint sent 14,144 bytes in 12 datagrams and received 10,707 bytes in 9 datagrams on loopback, with a 5.5 KB Relay leaf and a 5.5 KB Endpoint certificate. This research measured no P-256 baseline, latency, loss or anti-amplification behaviour.
+Quinn 0.11.12 passes the rustls `ServerConfig` and `ClientConfig` through unchanged. It doesn't filter signature schemes or certificate types, so ML-DSA works over QUIC without Quinn changes. ML-DSA certificates make the handshake larger: the witness's Endpoint sent about 14.1 KB in 12 datagrams and received about 10.8 KB in 9 or 10 datagrams on loopback (counts vary slightly between runs), with a 5.5 KB Relay leaf and a 5.5 KB Endpoint certificate. This research measured no P-256 baseline, latency, loss or anti-amplification behaviour.
 
 ### rcgen
 
@@ -70,7 +70,7 @@ Quinn 0.11.12 passes the rustls `ServerConfig` and `ClientConfig` through unchan
 
 ### x509-parser
 
-x509-parser 0.18.1 parses ML-DSA certificates generically: the witness reads their signature and SPKI algorithm OIDs as 2.16.840.1.101.3.4.3.18 with absent parameters, and the raw SPKI bytes. oid-registry 0.8.1 has no ML-DSA names ([oid-registry#25](https://github.com/rusticata/oid-registry/pull/25), open), and x509-parser can't verify ML-DSA signatures ([x509-parser#264](https://github.com/rusticata/x509-parser/issues/264), [x509-parser#265](https://github.com/rusticata/x509-parser/pull/265), both open). Core uses x509-parser only to read the SPKI for `rwid_`, and never to verify, so neither gap blocks Core. Core's own `endpoint_identity_from_certificate_der` rejects any SPKI that isn't P-256 by design.
+x509-parser 0.18.1 parses ML-DSA certificates generically: the witness reads their signature and SPKI algorithm OIDs as 2.16.840.1.101.3.4.3.18 with absent parameters, and the raw SPKI bytes. oid-registry 0.8.1 has no ML-DSA names ([oid-registry#25](https://github.com/rusticata/oid-registry/pull/25), open), and x509-parser can't verify ML-DSA signatures ([x509-parser#264](https://github.com/rusticata/x509-parser/issues/264), [x509-parser#265](https://github.com/rusticata/x509-parser/pull/265), both open). Core uses x509-parser to read the SPKI for `rwid_` and to check file and ACME Relay certificates' DNS names and validity, and never to verify signatures, so neither gap blocks Core. Those paths read fields that don't depend on the signature algorithm. Core's own `endpoint_identity_from_certificate_der` rejects any SPKI that isn't P-256 by design.
 
 ### PKCS#8 and SPKI encodings
 
@@ -78,7 +78,7 @@ x509-parser 0.18.1 parses ML-DSA certificates generically: the witness reads the
 | --- | --- | --- |
 | Algorithm OID | 2.16.840.1.101.3.4.3.18, parameters absent | 1.3.6.1.5.5.7.6.45, parameters absent |
 | SPKI public key | 1,952-byte raw key; SPKI is 1,974 bytes | ML-DSA public key followed by the 65-byte uncompressed P-256 point |
-| PKCS#8 private key | `seed [0]` (32 bytes), `expandedKey`, or `both`; aws-lc-rs writes the seed | 32-byte ML-DSA seed followed by the ECDSA private key |
+| PKCS#8 private key | `seed [0]` (32 bytes), `expandedKey`, or `both`; aws-lc-rs writes the seed | 32-byte ML-DSA seed followed by a DER `ECPrivateKey` (RFC 5915) with the `secp256r1` named-curve parameter and no `publicKey` field |
 | Signature | 3,309 bytes | ML-DSA signature followed by the DER ECDSA signature |
 | TLS SignatureScheme | `mldsa65` 0x0905 | `mldsa65_ecdsa_secp256r1_sha512`, TBD |
 
@@ -92,7 +92,7 @@ x509-parser 0.18.1 parses ML-DSA certificates generically: the witness reads the
 - The Relay requires a client certificate and admits it by the SHA-256 of its SPKI, as `quic::PinnedEndpointCertVerifier` does, but it advertises and accepts only `mldsa65`.
 - The Endpoint verifies the Relay's chain with rustls's `WebPkiServerVerifier` against a root store, as `tunnel::config` does. The root CA, the Relay leaf and the Endpoint's self-signed identity certificate are all ML-DSA-65.
 - Each verifier records the `CertificateVerify` scheme it checked, and the run fails unless both are `ML_DSA_65` and a stream echoes.
-- Two negative cases must fail on the Relay: a pinned P-256 Endpoint, and an unpinned ML-DSA-65 Endpoint.
+- Two negative cases must fail the handshake on the Relay with a specific TLS alert: a pinned P-256 Endpoint with `certificate_required` (116), and an unpinned ML-DSA-65 Endpoint with `access_denied` (49). Any other failure, such as a setup error or timeout, fails the witness.
 
 Run it from a clean checkout (AWS-LC builds from source, so it needs a C compiler and CMake):
 
@@ -112,7 +112,7 @@ root CA: cert 5485 bytes, signatureAlgorithm 2.16.840.1.101.3.4.3.18 (params: ab
 Relay leaf: cert 5478 bytes, signatureAlgorithm 2.16.840.1.101.3.4.3.18 (params: absent), SPKI algorithm 2.16.840.1.101.3.4.3.18 (params: absent), SPKI 1974 bytes, public key 1952 bytes
 Endpoint identity: cert 5453 bytes, signatureAlgorithm 2.16.840.1.101.3.4.3.18 (params: absent), SPKI algorithm 2.16.840.1.101.3.4.3.18 (params: absent), SPKI 1974 bytes, public key 1952 bytes
 Endpoint identity PKCS#8: 54 bytes, version 0, algorithm 2.16.840.1.101.3.4.3.18, privateKey form: seed [0], 32 bytes
-Endpoint pin (SPKI SHA-256): 632840f72d68f08dc9d175a61205bf4e8f05255105d24b12ca0150f674c10b19
+Endpoint pin (SPKI SHA-256): 3e6d8c459719f84e31260698843980bde17f23e6dd045c44cde552f80b454a2d
 rcgen KeyPair::try_from(ML-DSA-65 PKCS#8): error: Could not parse key pair
 
 == Positive: ML-DSA-65 in both directions
@@ -121,18 +121,18 @@ ALPN: Some("runewarp-pq-witness")
 Relay CertificateVerify scheme, verified by Endpoint: Some(ML_DSA_65)
 Endpoint CertificateVerify scheme, verified by Relay: Some(ML_DSA_65)
 echoed over a bidirectional stream: "ping"
-Endpoint UDP at handshake completion: sent 14144 bytes in 12 datagrams, received 10707 bytes in 9 datagrams
+Endpoint UDP at handshake completion: sent 14144 bytes in 12 datagrams, received 10840 bytes in 10 datagrams
 
 == Negative: P-256 Endpoint identity, pinned
-rejected: Endpoint: read error: connection lost; Relay: the cryptographic handshake failed: error 116: peer sent no certificates
+rejected with CertificateRequired: Endpoint: read error: connection lost; Relay: the cryptographic handshake failed: error 116: peer sent no certificates
 
 == Negative: unpinned ML-DSA-65 Endpoint identity
-rejected: Endpoint: read error: connection lost; Relay: the cryptographic handshake failed: error 49: invalid peer certificate: ApplicationVerificationFailure
+rejected with AccessDenied: Endpoint: read error: connection lost; Relay: the cryptographic handshake failed: error 49: invalid peer certificate: ApplicationVerificationFailure
 
 Witness passed.
 ```
 
-The P-256 Endpoint sends no certificate because the Relay's CertificateRequest lists only `mldsa65`, so rustls finds no usable client key. In TLS 1.3 the client completes its handshake before the server checks its certificate, so a rejected Endpoint fails later, on its first stream. Depending on timing it sees a lost connection or the Relay's close reason; the Relay's error is the same every run.
+The P-256 Endpoint sends no certificate because the Relay's CertificateRequest lists only `mldsa65`, so rustls finds no usable client key. In TLS 1.3 the client completes its handshake before the server checks its certificate, so a rejected Endpoint fails later, on its first stream. Depending on timing it sees a lost connection or the Relay's close reason, so the witness checks the Relay's alert instead.
 
 The witness doesn't exercise Core's own builders, the `rwid_` text form, ACME, the Managed HTTP/2 session to a Control server, or handshakes over lossy or 1,200-byte paths.
 
@@ -163,8 +163,8 @@ These are findings for the downstream tickets, not decisions.
 
 ### For #422 (PQ authentication of server certificates)
 
-- An Endpoint on Core's current controlled provider already verifies an ML-DSA-65 Relay chain through rustls's `WebPkiServerVerifier`, because the aws-lc-rs provider lists ML-DSA by default. Relay certificate authentication is limited by which certificates exist and are trusted, not by rustls.
-- rcgen 0.14.10 and later can sign a self-signed or private-CA ML-DSA-65 Relay certificate, which `runewarp relay cert` and exclusive `ca-file` trust could use. Loading an existing ML-DSA key into rcgen needs the unreleased fix above.
+- An Endpoint on Core's current controlled provider already verifies an ML-DSA-65 Relay chain through rustls's `WebPkiServerVerifier`, because the aws-lc-rs provider lists ML-DSA by default. For verification, the limit is which certificates exist and are trusted, not rustls.
+- rcgen 0.14.10 and later can sign a self-signed or private-CA ML-DSA-65 Relay certificate for exclusive `ca-file` trust. `runewarp relay cert` generates P-256 today, so it would need a change to produce one. Loading one on the Relay differs by path. File `cert-file`/`key-file` material loads through rustls, which accepts ML-DSA PKCS#8 keys, though this research didn't run that path. Validating an ACME or cached `RelayCertificateSnapshot` re-serializes the key through `rcgen::KeyPair::try_from`, which rejects ML-DSA until the unreleased rcgen fix above ships.
 - This research didn't check whether ACME or public CAs issue ML-DSA or composite certificates. Composite Relay certificates have the same blockers as composite identities.
 
 ## Sources

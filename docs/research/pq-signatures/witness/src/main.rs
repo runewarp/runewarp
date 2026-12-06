@@ -33,8 +33,8 @@ use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
-    CertificateError, DigitallySignedStruct, DistinguishedName, PeerMisbehaved, RootCertStore,
-    SignatureScheme,
+    AlertDescription, CertificateError, DigitallySignedStruct, DistinguishedName, PeerMisbehaved,
+    RootCertStore, SignatureScheme,
 };
 
 const ALPN: &[u8] = b"runewarp-pq-witness";
@@ -97,6 +97,9 @@ async fn main() -> Result<()> {
         pinned_spki,
     )
     .await?;
+    let Handshake::Accepted(outcome) = outcome else {
+        return Err(format!("expected the Relay to accept the Endpoint: {outcome}").into());
+    };
     println!("{outcome}");
     if outcome.relay_verified != Some(IDENTITY_SCHEME)
         || outcome.endpoint_verified != Some(IDENTITY_SCHEME)
@@ -117,7 +120,8 @@ async fn main() -> Result<()> {
             &classical,
             classical_pin,
         )
-        .await,
+        .await?,
+        AlertDescription::CertificateRequired,
     )?;
 
     println!("== Negative: unpinned ML-DSA-65 Endpoint identity");
@@ -131,7 +135,8 @@ async fn main() -> Result<()> {
             &stranger,
             pinned_spki,
         )
-        .await,
+        .await?,
+        AlertDescription::AccessDenied,
     )?;
 
     println!("Witness passed.");
@@ -210,7 +215,7 @@ async fn handshake(
     relay_key: &PrivateKeyDer<'static>,
     endpoint: &Identity,
     pinned_spki: [u8; 32],
-) -> Result<Outcome> {
+) -> Result<Handshake> {
     let relay_verifier = Arc::new(PinnedIdentityVerifier {
         pinned_spki,
         provider: Arc::clone(provider),
@@ -249,14 +254,18 @@ async fn handshake(
     )));
 
     let server = tokio::spawn(async move {
-        let incoming = relay.accept().await.ok_or("Relay endpoint closed")?;
-        let connection = incoming.await?;
-        let (mut send, mut recv) = connection.accept_bi().await?;
-        let request = recv.read_to_end(64).await?;
-        send.write_all(&request).await?;
-        send.finish()?;
+        let incoming = relay
+            .accept()
+            .await
+            .ok_or_else(|| RelayFailure::Other("Relay endpoint closed".into()))?;
+        let connection = incoming.await.map_err(RelayFailure::Handshake)?;
+        let other = |error: &dyn fmt::Display| RelayFailure::Other(error.to_string());
+        let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| other(&e))?;
+        let request = recv.read_to_end(64).await.map_err(|e| other(&e))?;
+        send.write_all(&request).await.map_err(|e| other(&e))?;
+        send.finish().map_err(|e| other(&e))?;
         connection.closed().await;
-        Ok::<_, Box<dyn Error + Send + Sync>>(())
+        Ok::<_, RelayFailure>(())
     });
 
     let result = async {
@@ -283,30 +292,77 @@ async fn handshake(
     match result {
         Ok(outcome) => {
             server.abort();
-            Ok(outcome)
+            Ok(Handshake::Accepted(Box::new(outcome)))
         }
         // In TLS 1.3 the client finishes its handshake before the server checks the client
         // certificate, so a rejected Endpoint fails later, on its first stream, and what it sees
         // depends on timing. Report the Relay's own error too.
         Err(endpoint_error) => {
-            let relay_error = match tokio::time::timeout(Duration::from_secs(5), server).await {
-                Ok(Ok(Err(error))) => error.to_string(),
-                Ok(Ok(Ok(()))) => "accepted".into(),
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "no result within 5 s".into(),
+            let relay = match tokio::time::timeout(Duration::from_secs(5), server).await {
+                Ok(Ok(Err(failure))) => failure,
+                Ok(Ok(Ok(()))) => {
+                    RelayFailure::Other("Relay accepted and served the stream".into())
+                }
+                Ok(Err(error)) => RelayFailure::Other(error.to_string()),
+                Err(_) => RelayFailure::Other("no Relay result within 5 s".into()),
             };
-            Err(format!("Endpoint: {endpoint_error}; Relay: {relay_error}").into())
+            Ok(Handshake::Rejected {
+                endpoint: endpoint_error.to_string(),
+                relay,
+            })
         }
     }
 }
 
-fn expect_rejection(result: Result<Outcome>) -> Result<()> {
-    match result {
-        Ok(outcome) => Err(format!("expected the Relay to reject the Endpoint:\n{outcome}").into()),
-        Err(error) => {
-            println!("rejected: {error}");
+/// Requires that the Relay failed the handshake with the TLS alert `expected`.
+fn expect_rejection(handshake: Handshake, expected: AlertDescription) -> Result<()> {
+    let expected_code = quinn::TransportErrorCode::crypto(u8::from(expected));
+    match &handshake {
+        Handshake::Rejected {
+            relay: RelayFailure::Handshake(quinn::ConnectionError::TransportError(error)),
+            ..
+        } if error.code == expected_code => {
+            println!("rejected with {expected:?}: {handshake}");
             println!();
             Ok(())
+        }
+        _ => Err(format!(
+            "expected the Relay to fail the handshake with {expected:?}: {handshake}"
+        )
+        .into()),
+    }
+}
+
+enum Handshake {
+    Accepted(Box<Outcome>),
+    Rejected {
+        endpoint: String,
+        relay: RelayFailure,
+    },
+}
+
+impl fmt::Display for Handshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accepted(outcome) => write!(f, "accepted\n{outcome}"),
+            Self::Rejected { endpoint, relay } => write!(f, "Endpoint: {endpoint}; Relay: {relay}"),
+        }
+    }
+}
+
+/// Why the Relay side of a handshake attempt ended without serving the stream.
+enum RelayFailure {
+    /// The QUIC handshake failed, carrying the TLS alert the Relay sent.
+    Handshake(quinn::ConnectionError),
+    /// Anything else, which never counts as an expected rejection.
+    Other(String),
+}
+
+impl fmt::Display for RelayFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handshake(error) => write!(f, "{error}"),
+            Self::Other(error) => write!(f, "{error}"),
         }
     }
 }

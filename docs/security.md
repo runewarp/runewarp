@@ -157,6 +157,15 @@ The successful Managed downlink must carry exactly one canonical UUIDv7 `runewar
 
 Identity keys and trust material are loaded when establishing each new Managed-session connection. Post-start reload failures remain recoverable in-process through the existing reconnect policy.
 
+## Crypto provider and key exchange
+
+Every TLS connection Runewarp makes or accepts uses rustls with the aws-lc-rs crypto provider, and only that provider. ring is not in the build. See [ADR 0015](adr/0015-aws-lc-rs-crypto-provider.md).
+
+- Key exchange prefers the hybrid post-quantum group X25519MLKEM768 and falls back to classical groups (P-384, X25519, P-256) when the peer doesn't offer it. This applies to Tunnel connections, Managed sessions, Visitor TLS termination, ACME, OTLP trace export and Relay certificate checks. Two Runewarp peers negotiate X25519MLKEM768; a classical-only Visitor or server still connects with a classical group.
+- Hybrid key exchange protects recorded traffic against later decryption by a quantum computer. It does not change authentication. Participant identities stay ECDSA P-256, the pinned Endpoint verifier still accepts only `ecdsa_secp256r1_sha256`, and certificate chains still use classical signatures.
+- Visitor TLS passthrough is unchanged. The Visitor and the Local backend negotiate end to end, and Runewarp never sees that handshake.
+- Runewarp passes its provider explicitly to every rustls and Quinn configuration and never installs a process-wide default. A host that embeds Runewarp and installs its own default provider doesn't change Runewarp's links.
+
 ## Certificate and identity lifecycle
 
 ### Participant identities

@@ -4,6 +4,7 @@ mod cert_file_ops;
 mod client_hello;
 pub mod config;
 mod control_address;
+mod crypto;
 mod endpoint;
 mod endpoint_admission;
 mod endpoint_runtime;

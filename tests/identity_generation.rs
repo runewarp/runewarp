@@ -137,7 +137,7 @@ fn in_memory_certificates_pin_the_key_spki_for_both_roles() {
 }
 
 #[test]
-fn p521_keys_that_ring_cannot_load_get_the_algorithm_error() {
+fn p521_keys_get_the_p256_algorithm_error() {
     let output = std::process::Command::new("openssl")
         .args([
             "genpkey",

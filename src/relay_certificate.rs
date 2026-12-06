@@ -118,16 +118,15 @@ impl RelayCertificateSnapshot {
             .map_err(|_| invalid_certificate())?;
         let leaf = chain.first().ok_or_else(invalid_certificate)?;
         let private_key = PrivateKeyDer::from_pem_slice(pem).map_err(|_| invalid_certificate())?;
-        let key = CertifiedKey::from_der(
-            chain.clone(),
-            private_key,
-            &rustls::crypto::ring::default_provider(),
-        )
-        .map_err(|_| invalid_certificate())?;
-        key.keys_match().map_err(|_| invalid_certificate())?;
-        let verifier = WebPkiServerVerifier::builder(policy.roots.clone())
-            .build()
+        let key = CertifiedKey::from_der(chain.clone(), private_key, &crate::crypto::provider())
             .map_err(|_| invalid_certificate())?;
+        key.keys_match().map_err(|_| invalid_certificate())?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            policy.roots.clone(),
+            crate::crypto::provider(),
+        )
+        .build()
+        .map_err(|_| invalid_certificate())?;
         let name = ServerName::try_from(policy.hostname.as_str().to_owned())
             .map_err(|_| invalid_certificate())?;
         verifier

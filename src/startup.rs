@@ -1141,7 +1141,7 @@ fn load_manual_termination_tls_configs(
             &certificate.key_file,
         );
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, private_key)
                 .map_err(|error| {
@@ -1187,8 +1187,10 @@ async fn build_acme_termination_configs(
     for hostname in hostnames {
         let hostname_set = vec![hostname.to_string()];
         let acme_state = build_endpoint_acme_state(&hostname_set, email, state_directory);
-        let tls_config: Arc<rustls::ServerConfig> = acme_state.default_rustls_config();
-        let challenge_tls_config: Arc<rustls::ServerConfig> = acme_state.challenge_rustls_config();
+        let tls_config: Arc<rustls::ServerConfig> =
+            acme_state.default_rustls_config_with_provider(crate::crypto::provider());
+        let challenge_tls_config: Arc<rustls::ServerConfig> =
+            acme_state.challenge_rustls_config_with_provider(crate::crypto::provider());
         let acme_lifecycle = AcmeLifecycle::endpoint(hostname.as_str(), state_directory).await;
         challenge_configs.insert(hostname.to_string(), challenge_tls_config);
         configs

@@ -161,8 +161,8 @@ impl IdentityKey {
         }
         let pkcs8 = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
             .map_err(|_| IdentityKeyError::InvalidPkcs8)?;
-        // Classify by the PKCS#8 algorithm identifier first, so keys the signer backend cannot
-        // load (such as P-521) still get the algorithm error rather than a format error.
+        // Classify by the PKCS#8 algorithm identifier first, so every non-P-256 key (such as
+        // P-521) gets the algorithm error whether or not the signer backend could load it.
         check_pkcs8_algorithm(pkcs8.secret_pkcs8_der())?;
         let key_pair = KeyPair::try_from(&PrivateKeyDer::Pkcs8(pkcs8))
             .map_err(|_| IdentityKeyError::InvalidPkcs8)?;

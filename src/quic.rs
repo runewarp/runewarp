@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
-};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
@@ -80,7 +78,7 @@ pub(crate) fn pinned_endpoint_auth_tls_builder(
     rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
     QuicConfigError,
 > {
-    let provider = server_crypto_provider();
+    let provider = crate::crypto::provider();
     let verifier =
         PinnedEndpointCertVerifier::new(admission, provider.signature_verification_algorithms);
     Ok(rustls::ServerConfig::builder_with_provider(provider)
@@ -118,12 +116,6 @@ where
         Ok(result) => result,
         Err(_) => Err(on_timeout()),
     }
-}
-
-fn server_crypto_provider() -> Arc<CryptoProvider> {
-    CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }
 
 #[cfg(test)]
@@ -307,7 +299,7 @@ mod tests {
             .cert_chain
             .remove(0);
         let endpoint_identity = key.endpoint_identity();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::crypto::provider();
         let verifier = PinnedEndpointCertVerifier::new(
             Arc::new(StaticEndpointIdentityAdmission::from_identities(&[])),
             provider.signature_verification_algorithms,
@@ -365,7 +357,7 @@ mod tests {
         );
         let verifier = PinnedEndpointCertVerifier::new(
             Arc::new(StaticEndpointIdentityAdmission::from_identities(&[pinned])),
-            rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            crate::crypto::provider().signature_verification_algorithms,
         );
 
         let result =
@@ -378,7 +370,7 @@ mod tests {
     fn verifier_advertises_only_the_p256_signature_scheme() {
         let verifier = PinnedEndpointCertVerifier::new(
             Arc::new(StaticEndpointIdentityAdmission::from_identities(&[])),
-            rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            crate::crypto::provider().signature_verification_algorithms,
         );
 
         assert_eq!(

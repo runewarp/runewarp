@@ -631,7 +631,7 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
 
 /// Start a raw TLS ClientHello for `hostname` against the Visitor listener.
 async fn tls_visitor(address: SocketAddr, hostname: &str) -> io::Result<TcpStream> {
-    let config = rustls::ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut tls = rustls::ClientConnection::new(

@@ -49,7 +49,7 @@ pub(crate) fn record_backend_error(error: &std::io::Error) {
 }
 
 pub(crate) fn client_hello() -> Result<Vec<u8>, Box<dyn Error>> {
-    let config = rustls::ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut endpoint = rustls::ClientConnection::new(

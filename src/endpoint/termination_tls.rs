@@ -144,7 +144,7 @@ mod tests {
         let cert_der = CertificateDer::from(certified_key.cert);
         let key_der = PrivatePkcs8KeyDer::from(certified_key.signing_key.serialize_der());
 
-        rustls::ServerConfig::builder()
+        crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], PrivateKeyDer::from(key_der))
             .map_err(io::Error::other)

@@ -190,7 +190,7 @@ pub(crate) fn validate_leaf_tls_material(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsMaterialError> {
     let cert_chain = load_certificate_chain(cert_file)?;
     let private_key = load_private_key(key_file)?;
-    rustls::ServerConfig::builder()
+    crate::crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain.clone(), private_key.clone_key())
         .map_err(|source| match source {

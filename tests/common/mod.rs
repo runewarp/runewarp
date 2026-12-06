@@ -181,7 +181,8 @@ impl PinnedSpkiAdmission {
     pub fn verifier(&self) -> Arc<dyn ClientCertVerifier> {
         Arc::new(PinnedSpkiVerifier {
             admission: self.clone(),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         })
     }
 }

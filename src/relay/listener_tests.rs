@@ -83,7 +83,7 @@ async fn connect(
 }
 
 async fn visitor(address: SocketAddr) -> io::Result<TcpStream> {
-    let config = rustls::ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut tls = rustls::ClientConnection::new(

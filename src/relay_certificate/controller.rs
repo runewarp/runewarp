@@ -72,7 +72,7 @@ impl RelayAcmeOptions {
             Duration::from_secs(3600),
         )?;
         let endpoint = Arc::new(
-            rustls::ClientConfig::builder()
+            crate::crypto::client_config_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -331,7 +331,7 @@ impl RelayCertificateController {
         })
     }
     pub(crate) fn challenge_config(&self) -> Arc<rustls::ServerConfig> {
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(Resolver {
                 controller: self.clone(),
@@ -716,12 +716,8 @@ fn route_proof(hostname: crate::RelayHostname) -> io::Result<(ChallengeRouteRequ
     let certificate = generated.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::try_from(generated.signing_key.serialize_der())
         .map_err(io::Error::other)?;
-    let key = CertifiedKey::from_der(
-        vec![certificate.clone()],
-        key,
-        &rustls::crypto::ring::default_provider(),
-    )
-    .map_err(io::Error::other)?;
+    let key = CertifiedKey::from_der(vec![certificate.clone()], key, &crate::crypto::provider())
+        .map_err(io::Error::other)?;
     let fingerprint = hex_digest(certificate.as_ref());
     Ok((
         ChallengeRouteRequest {

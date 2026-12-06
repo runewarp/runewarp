@@ -644,7 +644,7 @@ mod tests {
     }
 
     fn client_hello(server_name: &str) -> Vec<u8> {
-        let config = rustls::ClientConfig::builder()
+        let config = crate::crypto::client_config_builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         let mut connection = rustls::ClientConnection::new(

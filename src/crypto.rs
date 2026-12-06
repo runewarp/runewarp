@@ -37,35 +37,3 @@ pub(crate) fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifi
 /// TLS 1.2, so selecting the default versions cannot fail.
 const DEFAULT_VERSIONS_SUPPORTED: &str =
     "the aws-lc-rs default provider supports the default TLS versions";
-
-#[cfg(test)]
-mod tests {
-    use rustls::NamedGroup;
-
-    #[test]
-    fn the_provider_prefers_hybrid_key_exchange_with_classical_fallback() {
-        let groups = super::provider()
-            .kx_groups
-            .iter()
-            .map(|group| group.name())
-            .collect::<Vec<_>>();
-
-        assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
-        assert!(groups.contains(&NamedGroup::X25519));
-    }
-
-    #[test]
-    fn config_builders_use_the_runewarp_provider() {
-        let server = super::server_config_builder();
-        let client = super::client_config_builder();
-
-        assert!(std::sync::Arc::ptr_eq(
-            server.crypto_provider(),
-            &super::provider()
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            client.crypto_provider(),
-            &super::provider()
-        ));
-    }
-}

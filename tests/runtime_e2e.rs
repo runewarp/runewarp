@@ -1714,13 +1714,16 @@ async fn forwards_tls_terminate_end_to_end() {
     // Plain TCP backend — receives decrypted traffic after Endpoint terminates TLS
     let backend_listener = TcpListener::bind(localhost(0)).await.unwrap();
     let backend_address = backend_listener.local_addr().unwrap();
+    // One connection per Visitor below: the default visitor, then the key exchange checks.
     let backend_task = tokio::spawn(async move {
-        let (mut tcp_stream, _) = backend_listener.accept().await.unwrap();
-        let mut request = [0_u8; 4];
-        tcp_stream.read_exact(&mut request).await.unwrap();
-        assert_eq!(&request, b"ping");
-        tcp_stream.write_all(b"pong").await.unwrap();
-        tcp_stream.shutdown().await.unwrap();
+        for _ in 0..3 {
+            let (mut tcp_stream, _) = backend_listener.accept().await.unwrap();
+            let mut request = [0_u8; 4];
+            tcp_stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"ping");
+            tcp_stream.write_all(b"pong").await.unwrap();
+            tcp_stream.shutdown().await.unwrap();
+        }
     });
 
     std::fs::write(
@@ -1776,6 +1779,25 @@ key-file = "service-cert/service.key"
         .await
         .unwrap();
     assert_eq!(response, *b"pong");
+
+    // Termination prefers hybrid key exchange and still accepts classical-only Visitors.
+    let default_visitor = rustls::crypto::aws_lc_rs::default_provider();
+    assert_eq!(
+        terminated_key_exchange_group(visitor_addr, &public_ca_cert, default_visitor)
+            .await
+            .unwrap(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    let classical_visitor = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    assert_eq!(
+        terminated_key_exchange_group(visitor_addr, &public_ca_cert, classical_visitor)
+            .await
+            .unwrap(),
+        rustls::NamedGroup::X25519
+    );
 
     backend_task.await.unwrap();
     relay_task.abort();
@@ -3040,6 +3062,39 @@ async fn request_tls_response(
     let mut response = [0_u8; 4];
     tls_stream.read_exact(&mut response).await?;
     Ok(response)
+}
+
+/// Sends one terminated `app.example.test` request with `provider` and returns the key exchange
+/// group the Visitor negotiated.
+async fn terminated_key_exchange_group(
+    visitor_addr: SocketAddr,
+    service_cert: &CertificateDer<'static>,
+    provider: rustls::crypto::CryptoProvider,
+) -> io::Result<rustls::NamedGroup> {
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(root_store_with(service_cert))
+            .with_no_client_auth(),
+    ));
+    let tcp_stream = TcpStream::connect(visitor_addr).await?;
+    let mut tls_stream = connector
+        .connect(
+            ServerName::try_from("app.example.test").map_err(io::Error::other)?,
+            tcp_stream,
+        )
+        .await?;
+    tls_stream.write_all(b"ping").await?;
+    let mut response = [0_u8; 4];
+    tls_stream.read_exact(&mut response).await?;
+    assert_eq!(response, *b"pong");
+    tls_stream
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| group.name())
+        .ok_or_else(|| io::Error::other("no key exchange group negotiated"))
 }
 
 async fn wait_for_tls_response(

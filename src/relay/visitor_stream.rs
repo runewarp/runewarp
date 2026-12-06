@@ -2598,7 +2598,9 @@ mod tests {
             let visitor_addr = listener.local_addr()?;
             let intake_task = spawn_intake_task(listener, intake);
             let connector = TlsConnector::from(Arc::new(
-                rustls::ClientConfig::builder_with_protocol_versions(&[version])
+                rustls::ClientConfig::builder_with_provider(crate::crypto::provider())
+                    .with_protocol_versions(&[version])
+                    .map_err(io::Error::other)?
                     .with_root_certificates(RootCertStore::empty())
                     .with_no_client_auth(),
             ));

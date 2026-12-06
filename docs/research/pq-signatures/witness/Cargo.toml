@@ -1,0 +1,17 @@
+[package]
+name = "pq-signatures-witness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Witness for Core issue #420: Endpoint-Relay QUIC mTLS authenticated with ML-DSA-65 in both directions."
+
+# Standalone research project: not a member of the Core workspace.
+[workspace]
+
+[dependencies]
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "time"] }
+x509-parser = "=0.18.1"

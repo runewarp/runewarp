@@ -984,6 +984,7 @@ fn process_public_accept(
         Ok((visitor_stream, _peer_address)) => {
             #[cfg(test)]
             crate::burst_diagnostic::accepted(_peer_address.port());
+            #[cfg(feature = "latency-probes")]
             crate::latency_probes::record(
                 _peer_address.port(),
                 crate::latency_probes::Stage::RelayAccepted,

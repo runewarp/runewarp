@@ -139,6 +139,7 @@ impl TunnelConnectionStreamHandler {
             crate::burst_diagnostic::Step::EndpointHandoff,
             crate::burst_diagnostic::Outcome::Ok,
         );
+        #[cfg(feature = "latency-probes")]
         crate::latency_probes::record(
             addresses.source.port(),
             crate::latency_probes::Stage::EndpointReadDone,
@@ -180,6 +181,7 @@ impl TunnelConnectionStreamHandler {
         );
         let backend_stream = match connected {
             Ok(stream) => {
+                #[cfg(feature = "latency-probes")]
                 crate::latency_probes::record(
                     addresses.source.port(),
                     crate::latency_probes::Stage::BackendConnected,

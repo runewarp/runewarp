@@ -1,4 +1,4 @@
-//! Fast in-process Visitor latency benchmark harness with per-Visitor stage attribution.
+//! Fast in-process Visitor latency and throughput benchmark harness with stage attribution.
 //!
 //! Runs real `RelayRuntime` and `EndpointRuntime` on separate 4-worker Tokio runtimes alongside
 //! an immediate-echo local backend and a 4-worker load generator.
@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use runewarp::latency_probes::{self, Stage};
+use runewarp::latency_probes::{self, STAGE_COUNT, Stage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, watch};
 
 const ATTEMPT_DEADLINE: Duration = Duration::from_secs(8);
+const STEADY_PROBE_DEADLINE: Duration = Duration::from_secs(5);
+const THROUGHPUT_TRANSFER_DEADLINE: Duration = Duration::from_secs(30);
 const SERIAL_COUNT: usize = 500;
 const SUBCAPACITY_COUNT: usize = 256;
 const SUBCAPACITY_BATCH: usize = 32;
@@ -33,6 +35,9 @@ const BURST_QUICK_COUNT: usize = 1000;
 const STEADY_PROBES: usize = 1000;
 const THROUGHPUT_CONNS: usize = 32;
 const THROUGHPUT_BYTES_PER_CONN: usize = 1024 * 1024;
+
+type StageSnapshot = [Option<u64>; STAGE_COUNT];
+type ColdAttemptResult = Result<(StageSnapshot, f64, Option<TcpStream>), AttemptError>;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -106,10 +111,10 @@ struct ColdScenarioResult {
     failures: usize,
     timeouts: usize,
     error_counts: BTreeMap<String, usize>,
-    ttfb_p50_ms: f64,
-    ttfb_p95_ms: f64,
-    ttfb_p99_ms: f64,
-    ttfb_mean_ms: f64,
+    ttfb_p50_ms: Option<f64>,
+    ttfb_p95_ms: Option<f64>,
+    ttfb_p99_ms: Option<f64>,
+    ttfb_mean_ms: Option<f64>,
     elapsed_secs: f64,
     rss_mib: Option<f64>,
     stages: Option<StageBreakdown>,
@@ -118,10 +123,14 @@ struct ColdScenarioResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SteadyRttResult {
     probes: usize,
+    succeeded: usize,
+    failures: usize,
+    timeouts: usize,
+    error_counts: BTreeMap<String, usize>,
     payload_bytes: usize,
-    p50_ms: f64,
-    p99_ms: f64,
-    mean_ms: f64,
+    p50_ms: Option<f64>,
+    p99_ms: Option<f64>,
+    mean_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +139,8 @@ struct ThroughputResult {
     bytes_per_conn: usize,
     succeeded: usize,
     failures: usize,
+    timeouts: usize,
+    error_counts: BTreeMap<String, usize>,
     elapsed_secs: f64,
     mib_per_sec: f64,
     rss_mib: Option<f64>,
@@ -208,51 +219,54 @@ fn git_head() -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-fn percentile(sorted: &[f64], p: usize) -> f64 {
+fn percentile(sorted: &[f64], p: usize) -> Option<f64> {
     if sorted.is_empty() {
-        return f64::NAN;
+        return None;
     }
     let idx = (sorted.len().saturating_sub(1) * p) / 100;
-    sorted[idx]
+    Some(sorted[idx])
 }
 
-fn mean(values: &[f64]) -> f64 {
+fn mean(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
-        return f64::NAN;
+        return None;
     }
-    values.iter().sum::<f64>() / values.len() as f64
+    Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
 fn summarize_stage(values: &mut [f64], total_mean: f64) -> StageStats {
     values.sort_by(f64::total_cmp);
-    let m = mean(values);
+    let m = mean(values).unwrap_or(0.0);
     let pct = if total_mean > 0.0 {
         (m / total_mean) * 100.0
     } else {
         0.0
     };
     StageStats {
-        p50_ms: percentile(values, 50),
+        p50_ms: percentile(values, 50).unwrap_or(0.0),
         mean_ms: m,
         pct_of_mean: pct,
     }
 }
 
-fn build_stage_breakdown(ports: &[u16], total_mean_ms: f64) -> Option<StageBreakdown> {
+fn build_stage_breakdown(
+    snapshots: &[StageSnapshot],
+    total_mean_ms: Option<f64>,
+) -> Option<StageBreakdown> {
     if !cfg!(feature = "latency-probes") {
         return None;
     }
-    let mut s_launch_accept = Vec::with_capacity(ports.len());
-    let mut s_accept_intake = Vec::with_capacity(ports.len());
-    let mut s_intake_routed = Vec::with_capacity(ports.len());
-    let mut s_routed_open = Vec::with_capacity(ports.len());
-    let mut s_open_ep_read = Vec::with_capacity(ports.len());
-    let mut s_ep_read_backend = Vec::with_capacity(ports.len());
-    let mut s_backend_first = Vec::with_capacity(ports.len());
-    let mut s_launch_tcp = Vec::with_capacity(ports.len());
+    let total_mean_ms = total_mean_ms?;
+    let mut s_launch_accept = Vec::with_capacity(snapshots.len());
+    let mut s_accept_intake = Vec::with_capacity(snapshots.len());
+    let mut s_intake_routed = Vec::with_capacity(snapshots.len());
+    let mut s_routed_open = Vec::with_capacity(snapshots.len());
+    let mut s_open_ep_read = Vec::with_capacity(snapshots.len());
+    let mut s_ep_read_backend = Vec::with_capacity(snapshots.len());
+    let mut s_backend_first = Vec::with_capacity(snapshots.len());
+    let mut s_launch_tcp = Vec::with_capacity(snapshots.len());
 
-    for &port in ports {
-        let ts = latency_probes::snapshot(port);
+    for ts in snapshots {
         let (
             Some(t_launch),
             Some(t_tcp),
@@ -315,7 +329,7 @@ struct BurstGate {
     total: usize,
     ready: AtomicUsize,
     all_ready: Notify,
-    start: watch::Receiver<bool>,
+    release: watch::Receiver<Option<(Instant, u64)>>,
 }
 
 impl BurstGate {
@@ -342,7 +356,7 @@ async fn run_cold_attempt(
     index: usize,
     burst_gate: Option<Arc<BurstGate>>,
     hold_socket: bool,
-) -> Result<(u16, f64, Option<TcpStream>), AttemptError> {
+) -> Result<(StageSnapshot, f64, Option<TcpStream>), AttemptError> {
     let bind_result = (|| -> Result<(TcpSocket, u16), AttemptError> {
         let socket = TcpSocket::new_v4().map_err(|e| AttemptError::Io(format!("socket: {e}")))?;
         let _ = socket.set_reuseaddr(true);
@@ -361,14 +375,19 @@ async fn run_cold_attempt(
     }
     let (socket, port) = bind_result?;
 
-    if let Some(gate) = burst_gate {
-        let mut rx = gate.start.clone();
-        let _ = rx.wait_for(|&go| go).await;
-    }
+    let (started, launch_ns) = if let Some(gate) = burst_gate {
+        let mut rx = gate.release.clone();
+        rx.wait_for(|v| v.is_some())
+            .await
+            .ok()
+            .and_then(|v| *v)
+            .unwrap_or_else(|| (Instant::now(), latency_probes::now_ns()))
+    } else {
+        (Instant::now(), latency_probes::now_ns())
+    };
 
     latency_probes::clear_port(port);
-    let started = Instant::now();
-    latency_probes::record(port, Stage::ScheduledLaunch);
+    latency_probes::record_at(port, Stage::ScheduledLaunch, launch_ns);
     let deadline = tokio::time::Instant::now() + ATTEMPT_DEADLINE;
 
     let mut stream = match tokio::time::timeout_at(deadline, socket.connect(target)).await {
@@ -398,6 +417,7 @@ async fn run_cold_attempt(
     }
     let ttfb_ms = started.elapsed().as_secs_f64() * 1000.0;
     latency_probes::record(port, Stage::FirstByte);
+    let stage_snap = latency_probes::snapshot(port);
 
     match tokio::time::timeout_at(deadline, stream.read_exact(&mut response[1..])).await {
         Ok(Ok(_)) => {}
@@ -409,55 +429,118 @@ async fn run_cold_attempt(
     }
 
     let held = hold_socket.then_some(stream);
-    Ok((port, ttfb_ms, held))
+    Ok((stage_snap, ttfb_ms, held))
+}
+
+struct ColdAccumulator {
+    attempted: usize,
+    ttfbs: Vec<f64>,
+    snapshots: Vec<StageSnapshot>,
+    failures: usize,
+    timeouts: usize,
+    error_counts: BTreeMap<String, usize>,
+}
+
+impl ColdAccumulator {
+    fn new(attempted: usize) -> Self {
+        Self {
+            attempted,
+            ttfbs: Vec::with_capacity(attempted),
+            snapshots: Vec::with_capacity(attempted),
+            failures: 0,
+            timeouts: 0,
+            error_counts: BTreeMap::new(),
+        }
+    }
+
+    fn record_ok(&mut self, snap: StageSnapshot, ttfb: f64) {
+        self.ttfbs.push(ttfb);
+        self.snapshots.push(snap);
+    }
+
+    fn record_err(&mut self, err: AttemptError) {
+        self.failures += 1;
+        match err {
+            AttemptError::Timeout => {
+                self.timeouts += 1;
+                *self.error_counts.entry("timeout".to_owned()).or_default() += 1;
+            }
+            AttemptError::Io(msg) => {
+                *self.error_counts.entry(msg).or_default() += 1;
+            }
+        }
+    }
+
+    fn record_join_err(&mut self, err: tokio::task::JoinError) {
+        self.failures += 1;
+        *self.error_counts.entry(format!("join: {err}")).or_default() += 1;
+    }
+
+    fn finish(mut self, elapsed_secs: f64, rss_mib: Option<f64>) -> ColdScenarioResult {
+        self.ttfbs.sort_by(f64::total_cmp);
+        let ttfb_mean_ms = mean(&self.ttfbs);
+        let stages = build_stage_breakdown(&self.snapshots, ttfb_mean_ms);
+        ColdScenarioResult {
+            attempted: self.attempted,
+            succeeded: self.ttfbs.len(),
+            failures: self.failures,
+            timeouts: self.timeouts,
+            error_counts: self.error_counts,
+            ttfb_p50_ms: percentile(&self.ttfbs, 50),
+            ttfb_p95_ms: percentile(&self.ttfbs, 95),
+            ttfb_p99_ms: percentile(&self.ttfbs, 99),
+            ttfb_mean_ms,
+            elapsed_secs,
+            rss_mib,
+            stages,
+        }
+    }
+}
+
+async fn collect_cold_tasks(
+    attempted: usize,
+    started: Instant,
+    mut tasks: tokio::task::JoinSet<ColdAttemptResult>,
+) -> ColdScenarioResult {
+    let mut acc = ColdAccumulator::new(attempted);
+    let mut held = Vec::with_capacity(attempted);
+
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(Ok((snap, ttfb, stream))) => {
+                acc.record_ok(snap, ttfb);
+                if let Some(s) = stream {
+                    held.push(s);
+                }
+            }
+            Ok(Err(err)) => acc.record_err(err),
+            Err(err) => acc.record_join_err(err),
+        }
+    }
+
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let rss_mib = current_rss_mib();
+    drop(held);
+    latency_probes::disable();
+    acc.finish(elapsed_secs, rss_mib)
 }
 
 async fn run_serial_scenario(target: SocketAddr, hello: Arc<[u8]>) -> ColdScenarioResult {
     latency_probes::reset_and_enable();
     let started = Instant::now();
-    let mut ttfbs = Vec::with_capacity(SERIAL_COUNT);
-    let mut ports = Vec::with_capacity(SERIAL_COUNT);
-    let mut failures = 0;
-    let mut timeouts = 0;
-    let mut error_counts = BTreeMap::new();
+    let mut acc = ColdAccumulator::new(SERIAL_COUNT);
 
     for index in 0..SERIAL_COUNT {
         match run_cold_attempt(target, Arc::clone(&hello), index, None, false).await {
-            Ok((port, ttfb, _)) => {
-                ttfbs.push(ttfb);
-                ports.push(port);
-            }
-            Err(AttemptError::Timeout) => {
-                failures += 1;
-                timeouts += 1;
-                *error_counts.entry("timeout".to_owned()).or_default() += 1;
-            }
-            Err(AttemptError::Io(msg)) => {
-                failures += 1;
-                *error_counts.entry(msg).or_default() += 1;
-            }
+            Ok((snap, ttfb, _)) => acc.record_ok(snap, ttfb),
+            Err(err) => acc.record_err(err),
         }
     }
 
     let elapsed_secs = started.elapsed().as_secs_f64();
+    let rss_mib = current_rss_mib();
     latency_probes::disable();
-    ttfbs.sort_by(f64::total_cmp);
-    let ttfb_mean_ms = mean(&ttfbs);
-    let stages = build_stage_breakdown(&ports, ttfb_mean_ms);
-    ColdScenarioResult {
-        attempted: SERIAL_COUNT,
-        succeeded: ttfbs.len(),
-        failures,
-        timeouts,
-        error_counts,
-        ttfb_p50_ms: percentile(&ttfbs, 50),
-        ttfb_p95_ms: percentile(&ttfbs, 95),
-        ttfb_p99_ms: percentile(&ttfbs, 99),
-        ttfb_mean_ms,
-        elapsed_secs,
-        rss_mib: current_rss_mib(),
-        stages,
-    }
+    acc.finish(elapsed_secs, rss_mib)
 }
 
 async fn run_subcapacity_scenario(target: SocketAddr, hello: Arc<[u8]>) -> ColdScenarioResult {
@@ -471,60 +554,7 @@ async fn run_subcapacity_scenario(target: SocketAddr, hello: Arc<[u8]>) -> ColdS
             tokio::time::sleep(SUBCAPACITY_PACING).await;
         }
     }
-
-    let mut ttfbs = Vec::with_capacity(SUBCAPACITY_COUNT);
-    let mut ports = Vec::with_capacity(SUBCAPACITY_COUNT);
-    let mut held = Vec::with_capacity(SUBCAPACITY_COUNT);
-    let mut failures = 0;
-    let mut timeouts = 0;
-    let mut error_counts = BTreeMap::new();
-
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(Ok((port, ttfb, stream))) => {
-                ttfbs.push(ttfb);
-                ports.push(port);
-                if let Some(s) = stream {
-                    held.push(s);
-                }
-            }
-            Ok(Err(AttemptError::Timeout)) => {
-                failures += 1;
-                timeouts += 1;
-                *error_counts.entry("timeout".to_owned()).or_default() += 1;
-            }
-            Ok(Err(AttemptError::Io(msg))) => {
-                failures += 1;
-                *error_counts.entry(msg).or_default() += 1;
-            }
-            Err(e) => {
-                failures += 1;
-                *error_counts.entry(format!("join: {e}")).or_default() += 1;
-            }
-        }
-    }
-
-    let elapsed_secs = started.elapsed().as_secs_f64();
-    let rss_mib = current_rss_mib();
-    drop(held);
-    latency_probes::disable();
-    ttfbs.sort_by(f64::total_cmp);
-    let ttfb_mean_ms = mean(&ttfbs);
-    let stages = build_stage_breakdown(&ports, ttfb_mean_ms);
-    ColdScenarioResult {
-        attempted: SUBCAPACITY_COUNT,
-        succeeded: ttfbs.len(),
-        failures,
-        timeouts,
-        error_counts,
-        ttfb_p50_ms: percentile(&ttfbs, 50),
-        ttfb_p95_ms: percentile(&ttfbs, 95),
-        ttfb_p99_ms: percentile(&ttfbs, 99),
-        ttfb_mean_ms,
-        elapsed_secs,
-        rss_mib,
-        stages,
-    }
+    collect_cold_tasks(SUBCAPACITY_COUNT, started, tasks).await
 }
 
 async fn run_burst_scenario(
@@ -533,12 +563,12 @@ async fn run_burst_scenario(
     count: usize,
 ) -> ColdScenarioResult {
     latency_probes::reset_and_enable();
-    let (start_tx, start_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(None);
     let gate = Arc::new(BurstGate {
         total: count,
         ready: AtomicUsize::new(0),
         all_ready: Notify::new(),
-        start: start_rx,
+        release: release_rx,
     });
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..count {
@@ -549,28 +579,229 @@ async fn run_burst_scenario(
     // Wait until every task has finished binding (or failed bind) before releasing the burst.
     gate.wait_all_ready().await;
     let started = Instant::now();
-    let _ = start_tx.send(true);
+    let launch_ns = latency_probes::now_ns();
+    let _ = release_tx.send(Some((started, launch_ns)));
+    collect_cold_tasks(count, started, tasks).await
+}
 
-    let mut ttfbs = Vec::with_capacity(count);
-    let mut ports = Vec::with_capacity(count);
-    let mut held = Vec::with_capacity(count);
+async fn run_steady_rtt_scenario(
+    target: SocketAddr,
+    hello: Arc<[u8]>,
+    payload_bytes: usize,
+) -> SteadyRttResult {
+    let mut error_counts = BTreeMap::new();
+    let mut stream = match run_cold_attempt(target, hello, 0, None, true).await {
+        Ok((_, _, Some(s))) => s,
+        Ok((_, _, None)) => {
+            *error_counts
+                .entry("setup: missing stream".to_owned())
+                .or_default() += 1;
+            return SteadyRttResult {
+                probes: STEADY_PROBES,
+                succeeded: 0,
+                failures: STEADY_PROBES,
+                timeouts: 0,
+                error_counts,
+                payload_bytes,
+                p50_ms: None,
+                p99_ms: None,
+                mean_ms: None,
+            };
+        }
+        Err(AttemptError::Timeout) => {
+            *error_counts.entry("setup: timeout".to_owned()).or_default() += 1;
+            return SteadyRttResult {
+                probes: STEADY_PROBES,
+                succeeded: 0,
+                failures: STEADY_PROBES,
+                timeouts: STEADY_PROBES,
+                error_counts,
+                payload_bytes,
+                p50_ms: None,
+                p99_ms: None,
+                mean_ms: None,
+            };
+        }
+        Err(AttemptError::Io(msg)) => {
+            *error_counts.entry(format!("setup: {msg}")).or_default() += 1;
+            return SteadyRttResult {
+                probes: STEADY_PROBES,
+                succeeded: 0,
+                failures: STEADY_PROBES,
+                timeouts: 0,
+                error_counts,
+                payload_bytes,
+                p50_ms: None,
+                p99_ms: None,
+                mean_ms: None,
+            };
+        }
+    };
+
+    let payload = vec![0x42u8; payload_bytes];
+    let mut response = vec![0u8; payload_bytes];
+    let mut rtts = Vec::with_capacity(STEADY_PROBES);
+    let mut failures = 0;
+    let mut timeouts = 0;
+
+    // Warmup 10 probes.
+    for _ in 0..10 {
+        let warmup = tokio::time::timeout(STEADY_PROBE_DEADLINE, async {
+            stream.write_all(&payload).await?;
+            stream.read_exact(&mut response).await?;
+            Ok::<(), io::Error>(())
+        })
+        .await;
+        match warmup {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                *error_counts
+                    .entry(format!("warmup: {:?}", e.kind()))
+                    .or_default() += 1;
+                return SteadyRttResult {
+                    probes: STEADY_PROBES,
+                    succeeded: 0,
+                    failures: STEADY_PROBES,
+                    timeouts: 0,
+                    error_counts,
+                    payload_bytes,
+                    p50_ms: None,
+                    p99_ms: None,
+                    mean_ms: None,
+                };
+            }
+            Err(_) => {
+                *error_counts
+                    .entry("warmup: timeout".to_owned())
+                    .or_default() += 1;
+                return SteadyRttResult {
+                    probes: STEADY_PROBES,
+                    succeeded: 0,
+                    failures: STEADY_PROBES,
+                    timeouts: STEADY_PROBES,
+                    error_counts,
+                    payload_bytes,
+                    p50_ms: None,
+                    p99_ms: None,
+                    mean_ms: None,
+                };
+            }
+        }
+    }
+
+    for i in 0..STEADY_PROBES {
+        let t0 = Instant::now();
+        let probe = tokio::time::timeout(STEADY_PROBE_DEADLINE, async {
+            stream.write_all(&payload).await?;
+            stream.read_exact(&mut response).await?;
+            if response != payload {
+                return Err(io::Error::other("steady_echo_mismatch"));
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await;
+        match probe {
+            Ok(Ok(())) => rtts.push(t0.elapsed().as_secs_f64() * 1000.0),
+            Ok(Err(e)) => {
+                let remaining = STEADY_PROBES - i;
+                failures += remaining;
+                *error_counts
+                    .entry(format!("probe: {:?}", e.kind()))
+                    .or_default() += 1;
+                break;
+            }
+            Err(_) => {
+                let remaining = STEADY_PROBES - i;
+                failures += remaining;
+                timeouts += remaining;
+                *error_counts.entry("probe: timeout".to_owned()).or_default() += 1;
+                break;
+            }
+        }
+    }
+
+    rtts.sort_by(f64::total_cmp);
+    SteadyRttResult {
+        probes: STEADY_PROBES,
+        succeeded: rtts.len(),
+        failures,
+        timeouts,
+        error_counts,
+        payload_bytes,
+        p50_ms: percentile(&rtts, 50),
+        p99_ms: percentile(&rtts, 99),
+        mean_ms: mean(&rtts),
+    }
+}
+
+async fn run_throughput_scenario(target: SocketAddr, hello: Arc<[u8]>) -> ThroughputResult {
+    let mut streams = Vec::with_capacity(THROUGHPUT_CONNS);
     let mut failures = 0;
     let mut timeouts = 0;
     let mut error_counts = BTreeMap::new();
 
+    for index in 0..THROUGHPUT_CONNS {
+        match run_cold_attempt(target, Arc::clone(&hello), index, None, true).await {
+            Ok((_, _, Some(s))) => streams.push(s),
+            Ok((_, _, None)) => {
+                failures += 1;
+                *error_counts
+                    .entry("setup: missing stream".to_owned())
+                    .or_default() += 1;
+            }
+            Err(AttemptError::Timeout) => {
+                failures += 1;
+                timeouts += 1;
+                *error_counts.entry("setup: timeout".to_owned()).or_default() += 1;
+            }
+            Err(AttemptError::Io(msg)) => {
+                failures += 1;
+                *error_counts.entry(format!("setup: {msg}")).or_default() += 1;
+            }
+        }
+    }
+
+    let payload = Arc::new(vec![0x71u8; THROUGHPUT_BYTES_PER_CONN]);
+    let started = Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut stream in streams {
+        let payload = Arc::clone(&payload);
+        tasks.spawn(async move {
+            let transfer = async {
+                let (mut r, mut w) = stream.split();
+                let write_fut = async {
+                    w.write_all(&payload).await?;
+                    Ok::<(), io::Error>(())
+                };
+                let read_fut = async {
+                    let mut buf = vec![0u8; THROUGHPUT_BYTES_PER_CONN];
+                    r.read_exact(&mut buf).await?;
+                    if buf != *payload {
+                        return Err(io::Error::other("throughput mismatch"));
+                    }
+                    Ok::<(), io::Error>(())
+                };
+                tokio::try_join!(write_fut, read_fut)?;
+                Ok::<(), io::Error>(())
+            };
+            match tokio::time::timeout(THROUGHPUT_TRANSFER_DEADLINE, transfer).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(AttemptError::Io(format!("transfer: {:?}", e.kind()))),
+                Err(_) => Err(AttemptError::Timeout),
+            }
+        });
+    }
+
+    let mut succeeded = 0;
     while let Some(res) = tasks.join_next().await {
         match res {
-            Ok(Ok((port, ttfb, stream))) => {
-                ttfbs.push(ttfb);
-                ports.push(port);
-                if let Some(s) = stream {
-                    held.push(s);
-                }
-            }
+            Ok(Ok(())) => succeeded += 1,
             Ok(Err(AttemptError::Timeout)) => {
                 failures += 1;
                 timeouts += 1;
-                *error_counts.entry("timeout".to_owned()).or_default() += 1;
+                *error_counts
+                    .entry("transfer: timeout".to_owned())
+                    .or_default() += 1;
             }
             Ok(Err(AttemptError::Io(msg))) => {
                 failures += 1;
@@ -582,120 +813,15 @@ async fn run_burst_scenario(
             }
         }
     }
-
-    let elapsed_secs = started.elapsed().as_secs_f64();
-    let rss_mib = current_rss_mib();
-    drop(held);
-    latency_probes::disable();
-    ttfbs.sort_by(f64::total_cmp);
-    let ttfb_mean_ms = mean(&ttfbs);
-    let stages = build_stage_breakdown(&ports, ttfb_mean_ms);
-    ColdScenarioResult {
-        attempted: count,
-        succeeded: ttfbs.len(),
-        failures,
-        timeouts,
-        error_counts,
-        ttfb_p50_ms: percentile(&ttfbs, 50),
-        ttfb_p95_ms: percentile(&ttfbs, 95),
-        ttfb_p99_ms: percentile(&ttfbs, 99),
-        ttfb_mean_ms,
-        elapsed_secs,
-        rss_mib,
-        stages,
-    }
-}
-
-async fn run_steady_rtt_scenario(
-    target: SocketAddr,
-    hello: Arc<[u8]>,
-    payload_bytes: usize,
-) -> Result<SteadyRttResult, Box<dyn Error>> {
-    let (_, _, stream) = run_cold_attempt(target, hello, 0, None, true)
-        .await
-        .map_err(|_| "steady-rtt setup failed")?;
-    let mut stream = stream.ok_or("steady-rtt missing stream")?;
-
-    let payload = vec![0x42u8; payload_bytes];
-    let mut response = vec![0u8; payload_bytes];
-    let mut rtts = Vec::with_capacity(STEADY_PROBES);
-
-    // Warmup 10 probes.
-    for _ in 0..10 {
-        stream.write_all(&payload).await?;
-        stream.read_exact(&mut response).await?;
-    }
-
-    for _ in 0..STEADY_PROBES {
-        let t0 = Instant::now();
-        stream.write_all(&payload).await?;
-        stream.read_exact(&mut response).await?;
-        rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
-    }
-
-    rtts.sort_by(f64::total_cmp);
-    Ok(SteadyRttResult {
-        probes: STEADY_PROBES,
-        payload_bytes,
-        p50_ms: percentile(&rtts, 50),
-        p99_ms: percentile(&rtts, 99),
-        mean_ms: mean(&rtts),
-    })
-}
-
-async fn run_throughput_scenario(
-    target: SocketAddr,
-    hello: Arc<[u8]>,
-) -> Result<ThroughputResult, Box<dyn Error>> {
-    let mut streams = Vec::with_capacity(THROUGHPUT_CONNS);
-    for index in 0..THROUGHPUT_CONNS {
-        let (_, _, stream) = run_cold_attempt(target, Arc::clone(&hello), index, None, true)
-            .await
-            .map_err(|_| "throughput setup failed")?;
-        if let Some(s) = stream {
-            streams.push(s);
-        }
-    }
-
-    let payload = Arc::new(vec![0x71u8; THROUGHPUT_BYTES_PER_CONN]);
-    let started = Instant::now();
-    let mut tasks = tokio::task::JoinSet::new();
-    for mut stream in streams {
-        let payload = Arc::clone(&payload);
-        tasks.spawn(async move {
-            let (mut r, mut w) = stream.split();
-            let write_fut = async {
-                w.write_all(&payload).await?;
-                Ok::<(), io::Error>(())
-            };
-            let read_fut = async {
-                let mut buf = vec![0u8; THROUGHPUT_BYTES_PER_CONN];
-                r.read_exact(&mut buf).await?;
-                if buf != *payload {
-                    return Err(io::Error::other("throughput mismatch"));
-                }
-                Ok::<(), io::Error>(())
-            };
-            tokio::try_join!(write_fut, read_fut)?;
-            Ok::<(), io::Error>(())
-        });
-    }
-
-    let mut succeeded = 0;
-    let mut failures = 0;
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(Ok(())) => succeeded += 1,
-            _ => failures += 1,
-        }
-    }
     let elapsed_secs = started.elapsed().as_secs_f64();
     let total_mib = (succeeded * THROUGHPUT_BYTES_PER_CONN) as f64 / (1024.0 * 1024.0);
-    Ok(ThroughputResult {
+    ThroughputResult {
         connections: THROUGHPUT_CONNS,
         bytes_per_conn: THROUGHPUT_BYTES_PER_CONN,
         succeeded,
         failures,
+        timeouts,
+        error_counts,
         elapsed_secs,
         mib_per_sec: if elapsed_secs > 0.0 {
             total_mib / elapsed_secs
@@ -703,7 +829,11 @@ async fn run_throughput_scenario(
             0.0
         },
         rss_mib: current_rss_mib(),
-    })
+    }
+}
+
+fn fmt_opt_ms(v: Option<f64>) -> String {
+    v.map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.3} ms"))
 }
 
 fn print_stage_table(name: &str, stages: &StageBreakdown) {
@@ -738,6 +868,24 @@ fn print_stage_table(name: &str, stages: &StageBreakdown) {
     }
 }
 
+fn print_delta_line(label: &str, cur: Option<f64>, base: Option<f64>, note: Option<&str>) {
+    match (cur, base) {
+        (Some(c), Some(b)) if b > 0.0 => {
+            let pct = ((c - b) / b) * 100.0;
+            if let Some(note) = note {
+                println!("  {label:<16} {b:.3} -> {c:.3} ms ({pct:+.1}%)  [{note}]");
+            } else {
+                println!("  {label:<16} {b:.3} -> {c:.3} ms ({pct:+.1}%)");
+            }
+        }
+        _ => println!(
+            "  {label:<16} {} -> {} (n/a)",
+            fmt_opt_ms(base),
+            fmt_opt_ms(cur)
+        ),
+    }
+}
+
 fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
     println!(
         "\n=== Visitor Latency Scoreboard [{}] (head={}, probes={}, quick={}, wall={:.2}s, peak_rss={:.1} MiB) ===",
@@ -751,15 +899,15 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
 
     if let Some(s) = &sb.serial_ttfb {
         println!(
-            "serial-ttfb ({}/{} ok, {} fail, {} timeout): p50={:.3} ms  p95={:.3} ms  p99={:.3} ms  mean={:.3} ms  ({:.2}s)",
+            "serial-ttfb ({}/{} ok, {} fail, {} timeout): p50={}  p95={}  p99={}  mean={}  ({:.2}s)",
             s.succeeded,
             s.attempted,
             s.failures,
             s.timeouts,
-            s.ttfb_p50_ms,
-            s.ttfb_p95_ms,
-            s.ttfb_p99_ms,
-            s.ttfb_mean_ms,
+            fmt_opt_ms(s.ttfb_p50_ms),
+            fmt_opt_ms(s.ttfb_p95_ms),
+            fmt_opt_ms(s.ttfb_p99_ms),
+            fmt_opt_ms(s.ttfb_mean_ms),
             s.elapsed_secs
         );
         if !s.error_counts.is_empty() {
@@ -771,14 +919,14 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
     }
     if let Some(s) = &sb.subcapacity_ttfb {
         println!(
-            "subcapacity-ttfb ({}/{} ok, {} fail, {} timeout): p50={:.3} ms  p99={:.3} ms  mean={:.3} ms  ({:.2}s)",
+            "subcapacity-ttfb ({}/{} ok, {} fail, {} timeout): p50={}  p99={}  mean={}  ({:.2}s)",
             s.succeeded,
             s.attempted,
             s.failures,
             s.timeouts,
-            s.ttfb_p50_ms,
-            s.ttfb_p99_ms,
-            s.ttfb_mean_ms,
+            fmt_opt_ms(s.ttfb_p50_ms),
+            fmt_opt_ms(s.ttfb_p99_ms),
+            fmt_opt_ms(s.ttfb_mean_ms),
             s.elapsed_secs
         );
         if !s.error_counts.is_empty() {
@@ -790,14 +938,14 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
     }
     if let Some(s) = &sb.burst_ttfb {
         println!(
-            "burst-ttfb ({}/{} ok, {} fail, {} timeout): p50={:.3} ms  p99={:.3} ms  mean={:.3} ms  ({:.2}s)",
+            "burst-ttfb ({}/{} ok, {} fail, {} timeout): p50={}  p99={}  mean={}  ({:.2}s)",
             s.succeeded,
             s.attempted,
             s.failures,
             s.timeouts,
-            s.ttfb_p50_ms,
-            s.ttfb_p99_ms,
-            s.ttfb_mean_ms,
+            fmt_opt_ms(s.ttfb_p50_ms),
+            fmt_opt_ms(s.ttfb_p99_ms),
+            fmt_opt_ms(s.ttfb_mean_ms),
             s.elapsed_secs
         );
         if !s.error_counts.is_empty() {
@@ -809,21 +957,42 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
     }
     if let Some(r) = &sb.steady_rtt_64b {
         println!(
-            "steady-rtt-64B (n={}): p50={:.3} ms  p99={:.3} ms  mean={:.3} ms",
-            r.probes, r.p50_ms, r.p99_ms, r.mean_ms
+            "steady-rtt-64B ({}/{} ok, {} fail, {} timeout): p50={}  p99={}  mean={}",
+            r.succeeded,
+            r.probes,
+            r.failures,
+            r.timeouts,
+            fmt_opt_ms(r.p50_ms),
+            fmt_opt_ms(r.p99_ms),
+            fmt_opt_ms(r.mean_ms)
         );
+        if !r.error_counts.is_empty() {
+            println!("  errors: {:?}", r.error_counts);
+        }
     }
     if let Some(r) = &sb.steady_rtt_4k {
         println!(
-            "steady-rtt-4KiB (n={}): p50={:.3} ms  p99={:.3} ms  mean={:.3} ms",
-            r.probes, r.p50_ms, r.p99_ms, r.mean_ms
+            "steady-rtt-4KiB ({}/{} ok, {} fail, {} timeout): p50={}  p99={}  mean={}",
+            r.succeeded,
+            r.probes,
+            r.failures,
+            r.timeouts,
+            fmt_opt_ms(r.p50_ms),
+            fmt_opt_ms(r.p99_ms),
+            fmt_opt_ms(r.mean_ms)
         );
+        if !r.error_counts.is_empty() {
+            println!("  errors: {:?}", r.error_counts);
+        }
     }
     if let Some(t) = &sb.throughput {
         println!(
-            "throughput ({}/{} x 1 MiB): {:.2} MiB/s  ({:.2}s)",
-            t.succeeded, t.connections, t.mib_per_sec, t.elapsed_secs
+            "throughput ({}/{} x 1 MiB, {} fail, {} timeout): {:.2} MiB/s  ({:.2}s)",
+            t.succeeded, t.connections, t.failures, t.timeouts, t.mib_per_sec, t.elapsed_secs
         );
+        if !t.error_counts.is_empty() {
+            println!("  errors: {:?}", t.error_counts);
+        }
     }
 
     if let Some(base) = baseline {
@@ -831,70 +1000,82 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
             "\n--- Comparison vs baseline [{}] (head={}) ---",
             base.label, base.git_head
         );
-        let pct_delta = |cur: f64, b: f64| ((cur - b) / b) * 100.0;
+        if sb.probes_enabled != base.probes_enabled {
+            println!(
+                "  WARNING: instrumentation mismatch (current probes={}, baseline probes={})",
+                sb.probes_enabled, base.probes_enabled
+            );
+        }
+        if sb.quick != base.quick {
+            println!(
+                "  WARNING: workload mismatch (current quick={}, baseline quick={}); skipping burst delta",
+                sb.quick, base.quick
+            );
+        }
         if let (Some(c), Some(b)) = (&sb.serial_ttfb, &base.serial_ttfb) {
-            println!(
-                "  serial p50:      {:.3} -> {:.3} ms ({:+.1}%)  [target <= {:.3} ms]",
-                b.ttfb_p50_ms,
+            let target = b
+                .ttfb_p50_ms
+                .map(|v| format!("target <= {:.3} ms", v * 0.2));
+            print_delta_line(
+                "serial p50:",
                 c.ttfb_p50_ms,
-                pct_delta(c.ttfb_p50_ms, b.ttfb_p50_ms),
-                b.ttfb_p50_ms * 0.2
+                b.ttfb_p50_ms,
+                target.as_deref(),
             );
-            println!(
-                "  serial p99:      {:.3} -> {:.3} ms ({:+.1}%)",
-                b.ttfb_p99_ms,
-                c.ttfb_p99_ms,
-                pct_delta(c.ttfb_p99_ms, b.ttfb_p99_ms)
-            );
+            print_delta_line("serial p99:", c.ttfb_p99_ms, b.ttfb_p99_ms, None);
         }
         if let (Some(c), Some(b)) = (&sb.subcapacity_ttfb, &base.subcapacity_ttfb) {
-            println!(
-                "  subcapacity p50: {:.3} -> {:.3} ms ({:+.1}%)  [target <= {:.3} ms]",
-                b.ttfb_p50_ms,
+            let t50 = b
+                .ttfb_p50_ms
+                .map(|v| format!("target <= {:.3} ms", v * 0.2));
+            let t99 = b
+                .ttfb_p99_ms
+                .map(|v| format!("target <= {:.3} ms", v * 0.2));
+            print_delta_line(
+                "subcapacity p50:",
                 c.ttfb_p50_ms,
-                pct_delta(c.ttfb_p50_ms, b.ttfb_p50_ms),
-                b.ttfb_p50_ms * 0.2
+                b.ttfb_p50_ms,
+                t50.as_deref(),
             );
-            println!(
-                "  subcapacity p99: {:.3} -> {:.3} ms ({:+.1}%)  [target <= {:.3} ms]",
-                b.ttfb_p99_ms,
+            print_delta_line(
+                "subcapacity p99:",
                 c.ttfb_p99_ms,
-                pct_delta(c.ttfb_p99_ms, b.ttfb_p99_ms),
-                b.ttfb_p99_ms * 0.2
+                b.ttfb_p99_ms,
+                t99.as_deref(),
             );
         }
-        if let (Some(c), Some(b)) = (&sb.burst_ttfb, &base.burst_ttfb) {
-            println!(
-                "  burst p50:       {:.3} -> {:.3} ms ({:+.1}%)  [target <= {:.3} ms]",
-                b.ttfb_p50_ms,
-                c.ttfb_p50_ms,
-                pct_delta(c.ttfb_p50_ms, b.ttfb_p50_ms),
-                b.ttfb_p50_ms * 0.2
-            );
-            println!(
-                "  burst p99:       {:.3} -> {:.3} ms ({:+.1}%)  [target <= {:.3} ms]",
-                b.ttfb_p99_ms,
-                c.ttfb_p99_ms,
-                pct_delta(c.ttfb_p99_ms, b.ttfb_p99_ms),
-                b.ttfb_p99_ms * 0.2
-            );
+        if sb.quick == base.quick
+            && let (Some(c), Some(b)) = (&sb.burst_ttfb, &base.burst_ttfb)
+        {
+            let t50 = b
+                .ttfb_p50_ms
+                .map(|v| format!("target <= {:.3} ms", v * 0.2));
+            let t99 = b
+                .ttfb_p99_ms
+                .map(|v| format!("target <= {:.3} ms", v * 0.2));
+            print_delta_line("burst p50:", c.ttfb_p50_ms, b.ttfb_p50_ms, t50.as_deref());
+            print_delta_line("burst p99:", c.ttfb_p99_ms, b.ttfb_p99_ms, t99.as_deref());
         }
         if let (Some(c), Some(b)) = (&sb.steady_rtt_64b, &base.steady_rtt_64b) {
-            let d = pct_delta(c.p50_ms, b.p50_ms);
-            println!(
-                "  steady 64B p50:  {:.3} -> {:.3} ms ({:+.1}%)  [guardrail <= +5.0%]",
-                b.p50_ms, c.p50_ms, d
+            print_delta_line(
+                "steady 64B p50:",
+                c.p50_ms,
+                b.p50_ms,
+                Some("guardrail <= +5.0%"),
             );
         }
         if let (Some(c), Some(b)) = (&sb.steady_rtt_4k, &base.steady_rtt_4k) {
-            let d = pct_delta(c.p50_ms, b.p50_ms);
-            println!(
-                "  steady 4KiB p50: {:.3} -> {:.3} ms ({:+.1}%)  [guardrail <= +5.0%]",
-                b.p50_ms, c.p50_ms, d
+            print_delta_line(
+                "steady 4KiB p50:",
+                c.p50_ms,
+                b.p50_ms,
+                Some("guardrail <= +5.0%"),
             );
         }
-        if let (Some(c), Some(b)) = (&sb.throughput, &base.throughput) {
-            let d = pct_delta(c.mib_per_sec, b.mib_per_sec);
+        if let (Some(c), Some(b)) = (&sb.throughput, &base.throughput)
+            && b.mib_per_sec > 0.0
+        {
+            let d = ((c.mib_per_sec - b.mib_per_sec) / b.mib_per_sec) * 100.0;
             println!(
                 "  throughput:      {:.2} -> {:.2} MiB/s ({:+.1}%)  [guardrail >= -5.0%]",
                 b.mib_per_sec, c.mib_per_sec, d
@@ -1079,7 +1260,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         let subcapacity_ttfb = if run_scenario("subcapacity") {
             let r = run_subcapacity_scenario(public_addr, Arc::clone(&hello)).await;
             track_rss(r.rss_mib);
-            // Brief drain pause so closed sockets finish teardown before burst.
             tokio::time::sleep(Duration::from_millis(100)).await;
             Some(r)
         } else {
@@ -1101,15 +1281,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
 
         let (steady_rtt_64b, steady_rtt_4k) = if run_scenario("steady") {
-            let r64 = run_steady_rtt_scenario(public_addr, Arc::clone(&hello), 64).await?;
-            let r4k = run_steady_rtt_scenario(public_addr, Arc::clone(&hello), 4096).await?;
+            let r64 = run_steady_rtt_scenario(public_addr, Arc::clone(&hello), 64).await;
+            let r4k = run_steady_rtt_scenario(public_addr, Arc::clone(&hello), 4096).await;
             (Some(r64), Some(r4k))
         } else {
             (None, None)
         };
 
         let throughput = if run_scenario("throughput") {
-            let r = run_throughput_scenario(public_addr, Arc::clone(&hello)).await?;
+            let r = run_throughput_scenario(public_addr, Arc::clone(&hello)).await;
             track_rss(r.rss_mib);
             Some(r)
         } else {

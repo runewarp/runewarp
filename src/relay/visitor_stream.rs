@@ -356,6 +356,7 @@ impl VisitorIntake {
                 return None;
             }
         };
+        #[cfg(feature = "latency-probes")]
         crate::latency_probes::record(
             addresses.source.port(),
             crate::latency_probes::Stage::IntakeDone,
@@ -437,6 +438,7 @@ impl VisitorIntake {
         // Pre-routing capacity ends where Tunnel forwarding begins. Routed Visitor traffic
         // must remain independent from admission saturation.
         drop(admission_permit);
+        #[cfg(feature = "latency-probes")]
         crate::latency_probes::record(
             addresses.source.port(),
             crate::latency_probes::Stage::Routed,
@@ -570,6 +572,7 @@ impl VisitorIntake {
                 return None;
             }
         };
+        #[cfg(feature = "latency-probes")]
         crate::latency_probes::record(
             addresses.source.port(),
             crate::latency_probes::Stage::StreamOpened,

@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- TLS connections now prefer hybrid post-quantum key exchange (X25519MLKEM768) and fall back to classical groups. Runewarp switched its TLS crypto provider from ring to aws-lc-rs and no longer reads a process-wide default provider installed by an embedding host. Identity keys and their `rwid_` values are unchanged. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange). ([#425](https://github.com/runewarp/runewarp/pull/425))
+- **Breaking:** Tunnel connections and Managed sessions now require hybrid post-quantum key exchange: TLS 1.3 with X25519MLKEM768 only, with no classical fallback. 0.3 Endpoints and Relays can't connect to upgraded peers, and a Control server's TLS terminator must support TLS 1.3 with X25519MLKEM768. Upgrade the Control TLS terminator first, then Relays and Endpoints together; rolling back means downgrading both peers. A handshake that fails this way logs which peer must support it. Other TLS connections (Visitor termination, ACME, OTLP, Relay certificate checks) prefer X25519MLKEM768 and fall back to classical groups. Runewarp switched its TLS crypto provider from ring to aws-lc-rs and no longer reads a process-wide default provider installed by an embedding host. Identity keys and their `rwid_` values are unchanged. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange) and [ADR 0016](docs/adr/0016-controlled-links-require-hybrid-key-exchange.md). ([#425](https://github.com/runewarp/runewarp/pull/425), [#426](https://github.com/runewarp/runewarp/pull/426))
 
 ## [0.3.0] - 2026-12-06
 

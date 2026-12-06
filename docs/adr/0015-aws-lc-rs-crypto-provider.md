@@ -1,10 +1,10 @@
 # aws-lc-rs is the only crypto provider
 
-Runewarp moves every TLS connection from ring to the aws-lc-rs rustls provider. ring has no post-quantum key exchange groups, and rustls 0.23.48 deprecates its ring provider. aws-lc-rs ships hybrid X25519MLKEM768 in its default groups, first in preference order, with classical groups after it. Every Runewarp link now prefers hybrid key exchange, and a peer without it still connects with a classical group. Nothing restricts groups or TLS versions yet.
+Runewarp moves every TLS connection from ring to the aws-lc-rs rustls provider. ring has no post-quantum key exchange groups, and rustls 0.23.48 deprecates its ring provider. aws-lc-rs ships hybrid X25519MLKEM768 in its default groups, first in preference order, with classical groups after it. Every link prefers hybrid key exchange. On uncontrolled links a peer without it still connects with a classical group. Controlled links require it; see [ADR 0016](0016-controlled-links-require-hybrid-key-exchange.md).
 
 ring is not built for any supported target, in normal or dev builds. Quinn still declares it for `wasm32-unknown-unknown`, which Runewarp doesn't target. If both providers are compiled and nothing installs a process default, rustls can't choose one, and an implicit `ServerConfig::builder()` or `ClientConfig::builder()` panics at runtime. A test runs `cargo tree` for the host target and fails if ring comes back.
 
-One internal function, `crypto::provider()`, returns the provider, and every rustls and Quinn configuration in Core takes it explicitly. That covers Tunnel connections, Managed sessions, Visitor TLS termination, ACME, OTLP export, Relay certificate checks, and certificate loading. Core never calls `install_default`. Before this change the Relay's Tunnel server read the process default when one was installed. Now a host that embeds Runewarp and installs its own provider, for example one with only classical groups, changes nothing about Runewarp's links. The host's provider still governs the host's own TLS.
+One internal function, `crypto::provider()`, returns the provider, and every rustls and Quinn configuration in Core takes it, or the controlled-link variant built from it, explicitly. That covers Tunnel connections, Managed sessions, Visitor TLS termination, ACME, OTLP export, Relay certificate checks, and certificate loading. Core never calls `install_default`. Before this change the Relay's Tunnel server read the process default when one was installed. Now a host that embeds Runewarp and installs its own provider, for example one with only classical groups, changes nothing about Runewarp's links. The host's provider still governs the host's own TLS.
 
 Two algorithm sets stay separate:
 
@@ -24,5 +24,5 @@ Existing P-256 PKCS#8 identity keys load unchanged and keep their `rwid_` value.
 
 - Building Core compiles AWS-LC from C, so it needs a C compiler. ring needed one too, so build requirements don't change on supported targets.
 - The macOS release binary grows by about 1.3 MB (9%).
-- Restricting groups or TLS versions on controlled links is a separate decision. It builds on the same explicit provider.
+- Restricting groups and TLS versions on controlled links builds on the same explicit provider ([ADR 0016](0016-controlled-links-require-hybrid-key-exchange.md)).
 - Embedders who relied on their installed default provider to configure Runewarp must stop relying on it. No setting replaces it.

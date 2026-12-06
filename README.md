@@ -199,6 +199,8 @@ gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo rune
 
 Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes. If you are upgrading from v0.2, see [`docs/upgrading-v0.2-to-v0.3.md`](docs/upgrading-v0.2-to-v0.3.md).
 
+Relays and Endpoints built from `main` require hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) on Tunnel connections and Managed sessions, so they can't connect to 0.3 Relays, Endpoints or Control TLS terminators without it. Upgrade a Control server's TLS terminator first, then Relays and Endpoints together. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange).
+
 ## Architecture
 
 ```mermaid

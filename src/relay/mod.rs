@@ -1049,7 +1049,7 @@ async fn register_tunnel_connection(
         Ok(connecting) => connecting,
         Err(error) => {
             metrics.tunnel_connection_rejected(TunnelRejectReason::HandshakeFailed);
-            report_tunnel_handshake_failure(&admission_policy, &error.to_string());
+            report_tunnel_handshake_failure(&admission_policy, &tunnel_handshake_failure(&error));
             return TunnelRejectReason::HandshakeFailed.as_str();
         }
     };
@@ -1062,7 +1062,7 @@ async fn register_tunnel_connection(
                 } else {
                     TunnelRejectReason::HandshakeFailed
                 };
-                (reason, error.to_string())
+                (reason, tunnel_handshake_failure(&error))
             })?;
             RelayTunnel::establish(connection, relay_hostname, tunnel_events)
                 .await
@@ -1108,6 +1108,15 @@ async fn register_tunnel_connection(
             report_tunnel_handshake_failure(&admission_policy, &error);
             reason.as_str()
         }
+    }
+}
+
+/// The cause a Relay logs for a failed Tunnel handshake.
+fn tunnel_handshake_failure(error: &quinn::ConnectionError) -> String {
+    if crate::quic::is_key_exchange_policy_failure(error) {
+        format!("Endpoint {}", crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED)
+    } else {
+        error.to_string()
     }
 }
 

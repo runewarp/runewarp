@@ -106,6 +106,13 @@ impl fmt::Display for EndpointConnectError {
         match self {
             Self::Bind(_) => formatter.write_str("failed to bind the QUIC socket"),
             Self::Connect(_) => formatter.write_str("failed to start the QUIC connection"),
+            Self::Handshake(error) if crate::quic::is_key_exchange_policy_failure(error) => {
+                write!(
+                    formatter,
+                    "Relay {}",
+                    crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED
+                )
+            }
             Self::Handshake(_) => formatter.write_str("QUIC handshake failed"),
             Self::Tunnel(error) => error.fmt(formatter),
         }

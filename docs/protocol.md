@@ -136,7 +136,7 @@ Each **Endpoint instance** establishes one long-lived QUIC connection per effect
 
 1. Resolve the hostname portion of one effective **Relay address**.
 2. Dial the UDP port from that **Relay address**, defaulting to `443` when the port is omitted.
-3. Negotiate QUIC with ALPN `h3`.
+3. Negotiate QUIC with ALPN `h3` over TLS 1.3 with the hybrid post-quantum key exchange group X25519MLKEM768, the only group either peer offers or accepts.
 4. Validate the Relay certificate for that **Relay address**'s **Relay hostname**, using either system trust (default) or root `ca-file` / `--ca-file` with an exclusive PEM trust bundle.
 5. Present a certificate built in memory from the Endpoint `identity-key`. The Relay accepts only an ECDSA P-256 public key with an uncompressed point and the `ecdsa_secp256r1_sha256` signature scheme, and authenticates one of the Tunnel's pinned `authorized-identities` values from that public key.
 6. Start HTTP/3 with Extended CONNECT, WebTransport draft07 and H3 Datagrams enabled in both peers' SETTINGS. The Endpoint opens a bodyless `GET /v1/tunnel/events` and waits for the first valid snapshot. No Runewarp-specific SETTINGS marker is sent or required.
@@ -145,6 +145,8 @@ Each **Endpoint instance** establishes one long-lived QUIC connection per effect
 Rules:
 
 - QUIC **0-RTT is disabled**
+- both peers require X25519MLKEM768 and fail closed against a peer without it, such as a 0.3 release; the Relay logs that the Endpoint must support it and the Endpoint logs that the Relay must support it ([ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md))
+- the hybrid ClientHello spans two 1,200-byte QUIC Initial datagrams; losing one costs a retransmission within the handshake timeout
 - when DNS returns multiple addresses, the Endpoint selects the first result in resolver order without preferring an address family
 - reconnect attempts re-resolve the hostname portion of each effective **Relay address** every time, including the first jittered retry window
 - every attempt reloads the selected system or exclusive-CA trust roots and the Endpoint certificate/key; exclusive-CA mode never loads or combines system roots

@@ -86,7 +86,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 
 Each Managed session:
 
-1. Dials the Control hostname over TLS with ALPN `h2` only (no HTTP/1.1 fallback).
+1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control's TLS terminator must support it. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 2. Presents a certificate built in memory from the role identity key and validates Control through the configured trust mode.
 3. Opens exactly one role-specific SSE downlink on that connection.
 4. Validates exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.
@@ -368,6 +368,7 @@ Service selection, Services, Local backends, and TLS mode remain Endpoint-local 
 | Invalid snapshot input or apply error | `Rejected`; SSE stays open; prior live state retained |
 | State `PUT` failure | Close HTTP/2 connection; reconnect in-process; report the new connection's first snapshot |
 | Post-start TLS material reload failure | Recoverable in-process via reconnect |
+| Control TLS terminator without TLS 1.3 or X25519MLKEM768 | Handshake fails; reconnect in-process; log names the upgrade |
 | Per-address DNS / connect / authorization failures (Endpoint) | Isolated worker retry |
 | Unrecoverable Endpoint controller or worker-task failure | Exit nonzero |
 | Unrecoverable Relay failure after authorization commit begins | Drop readiness; exit nonzero |
@@ -429,6 +430,7 @@ Successful response: `204` with an empty body.
 | `event: patch` | Session failure → reconnect | Black-box / integration fixtures |
 | Endpoint `relays` containing an IP literal | `Rejected`; SSE stays open | `tests/managed_session_apply.rs` |
 | Relay `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_relay_authorization.rs` |
+| Control TLS terminator offering only classical groups or only TLS 1.2 | Session failure → reconnect, before any HTTP/2 | `tests/managed_session_downlink.rs` |
 | SSE response `307` redirect | Session failure → reconnect (redirects not followed) | `tests/managed_session_downlink.rs` |
 | State response `500` | Session failure → reconnect; equal first snapshot is reported again without re-apply | `tests/managed_session_apply.rs` |
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
@@ -460,6 +462,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 ### Control must
 
 - [ ] Serve HTTPS with a certificate the runtime trusts under system roots or `ca-file`
+- [ ] Terminate TLS 1.3 with the X25519MLKEM768 key exchange group; Core offers no other group or version. Upgrade the TLS terminator before upgrading Relays and Endpoints
 - [ ] Require TLS client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
 - [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`

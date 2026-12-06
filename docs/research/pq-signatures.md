@@ -132,7 +132,7 @@ rejected: Endpoint: read error: connection lost; Relay: the cryptographic handsh
 Witness passed.
 ```
 
-The P-256 Endpoint sends no certificate because the Relay's CertificateRequest lists only `mldsa65`, so rustls finds no usable client key. In TLS 1.3 the client completes its handshake before the server checks its certificate, so a rejected Endpoint sees only a lost connection and the Relay holds the reason.
+The P-256 Endpoint sends no certificate because the Relay's CertificateRequest lists only `mldsa65`, so rustls finds no usable client key. In TLS 1.3 the client completes its handshake before the server checks its certificate, so a rejected Endpoint fails later, on its first stream. Depending on timing it sees a lost connection or the Relay's close reason; the Relay's error is the same every run.
 
 The witness doesn't exercise Core's own builders, the `rwid_` text form, ACME, the Managed HTTP/2 session to a Control server, or handshakes over lossy or 1,200-byte paths.
 

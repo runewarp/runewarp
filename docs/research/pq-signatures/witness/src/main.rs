@@ -286,8 +286,8 @@ async fn handshake(
             Ok(outcome)
         }
         // In TLS 1.3 the client finishes its handshake before the server checks the client
-        // certificate, so a rejected Endpoint sees only a closed connection. Report the Relay's
-        // own error.
+        // certificate, so a rejected Endpoint fails later, on its first stream, and what it sees
+        // depends on timing. Report the Relay's own error too.
         Err(endpoint_error) => {
             let relay_error = match tokio::time::timeout(Duration::from_secs(5), server).await {
                 Ok(Ok(Err(error))) => error.to_string(),

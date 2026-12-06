@@ -1141,7 +1141,7 @@ fn load_manual_termination_tls_configs(
             &certificate.key_file,
         );
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, private_key)
                 .map_err(|error| {
@@ -1187,8 +1187,10 @@ async fn build_acme_termination_configs(
     for hostname in hostnames {
         let hostname_set = vec![hostname.to_string()];
         let acme_state = build_endpoint_acme_state(&hostname_set, email, state_directory);
-        let tls_config: Arc<rustls::ServerConfig> = acme_state.default_rustls_config();
-        let challenge_tls_config: Arc<rustls::ServerConfig> = acme_state.challenge_rustls_config();
+        let tls_config: Arc<rustls::ServerConfig> =
+            acme_state.default_rustls_config_with_provider(crate::crypto::provider());
+        let challenge_tls_config: Arc<rustls::ServerConfig> =
+            acme_state.challenge_rustls_config_with_provider(crate::crypto::provider());
         let acme_lifecycle = AcmeLifecycle::endpoint(hostname.as_str(), state_directory).await;
         challenge_configs.insert(hostname.to_string(), challenge_tls_config);
         configs
@@ -1719,6 +1721,111 @@ mod tests {
         assert!(acme_runtimes.is_empty());
         assert!(configs.default_server_config("app.example.test").is_some());
         assert!(configs.default_server_config("api.example.test").is_some());
+    }
+
+    /// Visitor TLS termination prefers hybrid post-quantum key exchange and still accepts
+    /// classical-only Visitors.
+    #[tokio::test]
+    async fn manual_termination_prefers_hybrid_key_exchange_and_accepts_classical_visitors() {
+        use rustls::NamedGroup;
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["app.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_file = tempdir.path().join("service.crt");
+        let key_file = tempdir.path().join("service.key");
+        fs::write(&cert_file, cert.pem()).unwrap();
+        fs::write(&key_file, key.serialize_pem()).unwrap();
+        let settings = EndpointConfig {
+            max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
+            graceful_shutdown_duration: std::time::Duration::from_secs(60),
+            metrics_bind_addresses: Vec::new(),
+            relay_addresses: vec![relay_address("tunnel.example.test")],
+            relay_hostname: relay_hostname("tunnel.example.test"),
+            relay_port: 443,
+            log_level: LogLevel::Info,
+            log_format: crate::LogFormat::Text,
+            trace_export: None,
+            relay_trust: crate::RelayTrust::System,
+            identity_key: tempdir.path().join("endpoint-identity"),
+            services: vec![ServiceConfig {
+                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
+                backend_address: "127.0.0.1:8080".to_owned(),
+                tls_mode: EndpointTlsMode::Terminate,
+                proxy_protocol: None,
+                certificate: Some(ServiceCertificateFiles {
+                    cert_file,
+                    key_file,
+                }),
+            }],
+            acme: None,
+            control: None,
+            admission: crate::EndpointAdmission::Static,
+        };
+        let (configs, _) = super::load_termination_tls_configs(&settings)
+            .await
+            .expect("manual termination configs should build");
+        let server_config = configs
+            .default_server_config("app.example.test")
+            .expect("terminating hostname has a config")
+            .clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let visitor = |provider: rustls::crypto::CryptoProvider| {
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots.clone())
+                    .with_no_client_auth(),
+            )
+        };
+
+        let default_visitor = visitor(default_provider());
+        assert_eq!(
+            terminated_key_exchange_group(default_visitor, server_config.clone()),
+            NamedGroup::X25519MLKEM768
+        );
+        let classical_visitor = visitor(rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::X25519],
+            ..default_provider()
+        });
+        assert_eq!(
+            terminated_key_exchange_group(classical_visitor, server_config),
+            NamedGroup::X25519
+        );
+    }
+
+    /// Completes an in-memory TLS handshake for `app.example.test` and returns the group the
+    /// terminating side negotiated.
+    fn terminated_key_exchange_group(
+        client_config: Arc<rustls::ClientConfig>,
+        server_config: Arc<rustls::ServerConfig>,
+    ) -> rustls::NamedGroup {
+        let mut client = rustls::ClientConnection::new(
+            client_config,
+            rustls::pki_types::ServerName::try_from("app.example.test").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut buffer = Vec::new();
+            client.write_tls(&mut buffer).unwrap();
+            server.read_tls(&mut buffer.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            buffer.clear();
+            server.write_tls(&mut buffer).unwrap();
+            client.read_tls(&mut buffer.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        server
+            .negotiated_key_exchange_group()
+            .expect("a completed handshake negotiated a group")
+            .name()
     }
 
     /// A loose TLS private key warns in both roles with one wording, and still loads.

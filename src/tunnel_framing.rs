@@ -144,7 +144,7 @@ mod tests {
         let trusted_cert = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(trusted_cert.cert)).unwrap();
-        let config = rustls::ClientConfig::builder()
+        let config = crate::crypto::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let server_name = ServerName::try_from(server_name).unwrap();

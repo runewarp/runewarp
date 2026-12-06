@@ -2157,7 +2157,7 @@ mod tests {
             max_active_acme_challenges: 1,
             ..RelayAdmissionLimits::for_test()
         });
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(NoChallengeCertificate));
         config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
@@ -2934,7 +2934,7 @@ mod tests {
             Duration::from_secs(3_600),
             Duration::from_secs(60),
         )?;
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::crypto::client_config_builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         let options = crate::relay_certificate::RelayAcmeOptions::new(
@@ -3646,7 +3646,7 @@ mod tests {
         intake: &VisitorIntake,
         shutdown: Option<crate::shutdown::OrderlyShutdown>,
     ) -> io::Result<TcpStream> {
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
@@ -3792,7 +3792,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).map_err(io::Error::other)?;
 
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = alpn_protocols;
@@ -3870,7 +3870,7 @@ mod tests {
         server_name: &str,
     ) -> io::Result<(CertificateDer<'static>, Arc<rustls::ServerConfig>)> {
         let (certificate, private_key) = make_self_signed_cert(server_name)?;
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![certificate.clone()],
@@ -3885,7 +3885,7 @@ mod tests {
         certificate: &CertificateDer<'static>,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> io::Result<Arc<rustls::ClientConfig>> {
-        let mut config = rustls::ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .with_root_certificates(root_store_with(certificate)?)
             .with_no_client_auth();
         config.alpn_protocols = alpn_protocols;

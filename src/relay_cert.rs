@@ -253,12 +253,10 @@ mod tests {
         // Self-signed cert verifies as its own root with WebPkiServerVerifier.
         let mut roots = RootCertStore::empty();
         roots.add(certs[0].clone()).unwrap();
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .unwrap();
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crate::crypto::provider())
+                .build()
+                .unwrap();
         verifier
             .verify_server_cert(
                 &certs[0],

@@ -1117,7 +1117,7 @@ mod tests {
         let hostname = "app.example.test";
         let (service_cert, public_key) = make_self_signed_cert(hostname)?;
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![service_cert.clone()],
@@ -1569,7 +1569,7 @@ mod tests {
         let listener = TcpListener::bind(localhost(0)).await?;
         let address = listener.local_addr()?.to_string();
         let acceptor = TlsAcceptor::from(Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate], private_key)
                 .map_err(io::Error::other)?,
@@ -1613,7 +1613,7 @@ mod tests {
         send.write_all(&framing).await?;
         send.flush().await?;
         let connector = TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            crate::crypto::client_config_builder()
                 .with_root_certificates(root_store_with(backend_cert)?)
                 .with_no_client_auth(),
         ));
@@ -1736,7 +1736,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).map_err(io::Error::other)?;
 
-        let config = rustls::ClientConfig::builder()
+        let config = crate::crypto::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut connection = ClientConnection::new(
@@ -1917,7 +1917,7 @@ mod tests {
         let hostname = "app.example.test";
         let (service_cert, public_key) = make_self_signed_cert(hostname)?;
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![service_cert.clone()],
@@ -2288,7 +2288,7 @@ mod tests {
     async fn assert_acme_success_after_handshake(reset: bool) -> io::Result<()> {
         let hostname = "app.example.test";
         let (certificate, key) = make_self_signed_cert(hostname)?;
-        let mut challenge_config = rustls::ServerConfig::builder()
+        let mut challenge_config = crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![certificate.clone()], private_key_from_der(&key))
             .map_err(io::Error::other)?;
@@ -2321,7 +2321,7 @@ mod tests {
                     let (send, recv) = endpoint.accept_stream().await?;
                     handler.handle(endpoint_stream(send, recv)).await
                 });
-                let mut config = rustls::ClientConfig::builder()
+                let mut config = crate::crypto::client_config_builder()
                     .with_root_certificates(root_store_with(&certificate)?)
                     .with_no_client_auth();
                 config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
@@ -2370,7 +2370,7 @@ mod tests {
         let hostname = "app.example.test";
         let (service_cert, public_key) = make_self_signed_cert(hostname)?;
         let default_tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![service_cert.clone()],
@@ -2378,7 +2378,7 @@ mod tests {
                 )
                 .map_err(io::Error::other)?,
         );
-        let mut challenge_server_config = rustls::ServerConfig::builder()
+        let mut challenge_server_config = crate::crypto::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![service_cert.clone()],
@@ -2476,7 +2476,7 @@ mod tests {
                         .map_err(io::Error::other)?;
                 send.write_all(&internal_stream_bytes(&[])).await?;
                 send.flush().await?;
-                let mut client_tls_config = rustls::ClientConfig::builder()
+                let mut client_tls_config = crate::crypto::client_config_builder()
                     .with_root_certificates(root_store_with(&service_cert)?)
                     .with_no_client_auth();
                 client_tls_config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
@@ -2543,7 +2543,7 @@ mod tests {
         send.write_all(&internal_stream_bytes(&[])).await?;
         send.flush().await?;
         let connector = TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            crate::crypto::client_config_builder()
                 .with_root_certificates(root_store_with(service_cert)?)
                 .with_no_client_auth(),
         ));
@@ -2582,7 +2582,7 @@ mod tests {
         // TLS material for the terminating service (Endpoint terminates, backend gets plaintext)
         let (terminate_cert, terminate_key) = make_self_signed_cert(terminate_hostname)?;
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![terminate_cert.clone()],

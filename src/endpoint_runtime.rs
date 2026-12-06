@@ -417,7 +417,7 @@ mod tests {
         let backend_listener = TcpListener::bind(localhost(0)).await?;
         let backend_address = backend_listener.local_addr()?;
         let backend_acceptor = TlsAcceptor::from(Arc::new(
-            rustls::ServerConfig::builder()
+            crate::crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![backend_cert.clone()],
@@ -624,7 +624,7 @@ mod tests {
         server_name: &str,
     ) -> io::Result<[u8; 4]> {
         let connector = TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            crate::crypto::client_config_builder()
                 .with_root_certificates(root_store_with(backend_cert)?)
                 .with_no_client_auth(),
         ));

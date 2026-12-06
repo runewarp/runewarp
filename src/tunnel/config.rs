@@ -78,7 +78,7 @@ pub fn make_endpoint_tunnel_h3_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<quinn::ClientConfig, QuicConfigError> {
-    let mut client_crypto = rustls::ClientConfig::builder()
+    let mut client_crypto = crate::crypto::client_config_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(cert_chain, private_key)?;
     client_crypto.alpn_protocols = vec![TUNNEL_H3_ALPN.to_vec()];

@@ -307,7 +307,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
 
-        let config = rustls::ClientConfig::builder()
+        let config = crate::crypto::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut connection = ClientConnection::new(Arc::new(config), server_name).unwrap();

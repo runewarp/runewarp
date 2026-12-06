@@ -74,7 +74,7 @@ impl ChallengeRouteObserver for TcpChallengeRoute {
             roots
                 .add(request.certificate.clone())
                 .map_err(io::Error::other)?;
-            let mut config = rustls::ClientConfig::builder()
+            let mut config = crate::crypto::client_config_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             config.alpn_protocols = vec![crate::acme::ACME_TLS_ALPN.to_vec()];

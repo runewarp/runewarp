@@ -2876,7 +2876,7 @@ fn certified_key(
 ) -> CertifiedKey {
     CertifiedKey::new(
         vec![certificate],
-        rustls::crypto::ring::sign::any_supported_type(&private_key).unwrap(),
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&private_key).unwrap(),
     )
 }
 

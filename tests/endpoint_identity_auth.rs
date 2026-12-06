@@ -178,7 +178,7 @@ impl rustls::server::danger::ClientCertVerifier for OlderRelayVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -192,12 +192,12 @@ impl rustls::server::danger::ClientCertVerifier for OlderRelayVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -217,24 +217,8 @@ fn self_signed_identity(key: KeyPair) -> GeneratedEndpointIdentity {
     }
 }
 
-/// ring cannot generate RSA keys, so the RSA fixture comes from openssl.
 fn rsa_key_pair() -> KeyPair {
-    let output = std::process::Command::new("openssl")
-        .args([
-            "genpkey",
-            "-algorithm",
-            "RSA",
-            "-pkeyopt",
-            "rsa_keygen_bits:2048",
-        ])
-        .output()
-        .expect("openssl must be installed to build the RSA identity fixture");
-    assert!(output.status.success(), "openssl genpkey failed");
-    KeyPair::from_pem_and_sign_algo(
-        std::str::from_utf8(&output.stdout).unwrap(),
-        &rcgen::PKCS_RSA_SHA256,
-    )
-    .unwrap()
+    KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap()
 }
 
 async fn assert_handshake_rejected(

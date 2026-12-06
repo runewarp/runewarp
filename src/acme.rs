@@ -25,7 +25,7 @@ pub(crate) fn build_endpoint_acme_state(
     email: &str,
     state_directory: &Path,
 ) -> ManagedAcmeState {
-    AcmeConfig::new(hostnames)
+    AcmeConfig::new_with_provider(hostnames, crate::crypto::provider())
         .contact_push(format!("mailto:{email}"))
         .directory_lets_encrypt(true)
         .cache(EndpointAcmeCache::new(state_directory.to_path_buf()))

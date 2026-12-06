@@ -392,9 +392,11 @@ jobs:
             printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
             exit 1
           fi
-          test -f /usr/share/doc/runewarp/README.md
-          test -f /usr/share/doc/runewarp/CHANGELOG.md
-          test -f /usr/share/licenses/runewarp/LICENSE
+          # The Arch container image skips usr/share/doc on install (pacman NoExtract), so check the package contents.
+          bin_files="$(bsdtar -tf "$bin_pkg")"
+          grep -qx "usr/share/doc/runewarp/README.md" <<<"$bin_files"
+          grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$bin_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$bin_files"
 
           pacman -U --noconfirm --ask=4 "$src_pkg"
           pacman -Q runewarp

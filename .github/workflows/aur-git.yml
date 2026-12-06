@@ -109,9 +109,11 @@ jobs:
             printf 'error: unexpected runewarp-git version output: %s\n' "$actual" >&2
             exit 1
           fi
-          test -f /usr/share/doc/runewarp/README.md
-          test -f /usr/share/doc/runewarp/CHANGELOG.md
-          test -f /usr/share/licenses/runewarp/LICENSE
+          # The Arch container image skips usr/share/doc on install (pacman NoExtract), so check the package contents.
+          pkg_files="$(bsdtar -tf "$pkg_file")"
+          grep -qx "usr/share/doc/runewarp/README.md" <<<"$pkg_files"
+          grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$pkg_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$pkg_files"
 
           pacman -Rns --noconfirm runewarp-git
           if command -v runewarp >/dev/null 2>&1; then

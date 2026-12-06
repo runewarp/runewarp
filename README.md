@@ -17,10 +17,10 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 ## Why Runewarp
 
 - **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
-- **TLS stays end to end:** the Relay routes by SNI and never decrypts Visitor traffic, so it never sees HTTP headers or application plaintext.
+- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default TLS runs end to end to your backend; a Service can opt into [Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint) to terminate TLS on the Endpoint instead.
 - **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp serve`) and the Relay (`runewarp relay`), on infrastructure you control.
 - **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
-- **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on the Relay.
+- **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
 
 ## Quickstart
 

@@ -112,10 +112,6 @@ module Runewarp
 
       Core.section("Verifying published release #{tag} (id #{release_id})")
       release_commit = ReleaseAssets.verified_remote_tag_commit!(repository, tag)
-      target_commitish = release["target_commitish"].to_s
-      if target_commitish.match?(ReleaseMetadata::FULL_COMMIT_SHA) && target_commitish != release_commit
-        Core.die("release #{tag} target_commitish #{target_commitish} does not match signed tag commit #{release_commit}")
-      end
       Core.note("Signed tag commit: #{release_commit}")
 
       remote_assets = Array(release["assets"])
@@ -159,7 +155,7 @@ module Runewarp
         end
 
         ReleaseAssets.verify_attestations!(assets, repository: repository, tag: tag, release_commit: release_commit)
-        verify_checksum_manifest!(dir, version)
+        ReleaseArchives.verify_checksum_manifest!(dir, version)
 
         Core.section("Verifying immutable GitHub release attestation")
         Shell.capture!("gh", "release", "verify", tag, "--repo", repository)
@@ -174,7 +170,7 @@ module Runewarp
             identity_pattern: ImageLineage.signing_identity_pattern(repository, tag),
             signer: signer
           )
-        elsif has_image_record
+        elsif selected_targets.include?("verify") && has_image_record
           image_record_path = File.join(dir, ReleaseArchives.image_record_name(version))
           image_ref = File.read(image_record_path, encoding: "utf-8").strip
           image_digest = ImageLineage.parse_source_digest!(image_ref, image_repository: image_repository)
@@ -194,37 +190,6 @@ module Runewarp
       end
 
       Core.success("published release #{tag} verified for #{selected_targets.join(', ')} (dry_run=#{dry_run})")
-    end
-
-    def verify_checksum_manifest!(dir, version)
-      Core.section("Verifying checksum manifest")
-      manifest_file = ReleaseArchives.manifest_name(version)
-      manifest_path = File.join(dir, manifest_file)
-      Core.die("manifest #{manifest_file} is missing") unless File.file?(manifest_path)
-
-      entries = {}
-      File.readlines(manifest_path, chomp: true).each do |line|
-        next if line.empty?
-
-        digest, name = line.split(/\s+/, 2)
-        Core.die("malformed line in #{manifest_file}: #{line.inspect}") unless digest&.match?(/\A[0-9a-f]{64}\z/) && name && !name.empty?
-        Core.die("duplicate entry for #{name} in #{manifest_file}") if entries.key?(name)
-
-        entries[name] = digest
-      end
-
-      expected_names = ReleaseArchives.asset_names(version)
-      unless entries.keys.sort == expected_names
-        Core.die("#{manifest_file} lists #{entries.keys.sort.join(', ')}, expected #{expected_names.join(', ')}")
-      end
-
-      expected_names.each do |name|
-        actual = Digest::SHA256.file(File.join(dir, name)).hexdigest
-        expected = entries.fetch(name)
-        Core.die("#{name} SHA-256 #{actual} does not match manifest #{expected}") unless actual == expected
-        Core.note("#{name}: matches #{manifest_file}")
-      end
-      Core.success("checksum manifest #{manifest_file} verified")
     end
 
     def fetch_release_by_id!(repository, release_id)

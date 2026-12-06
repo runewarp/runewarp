@@ -154,15 +154,12 @@ module Runewarp
       )
 
       floating_alias_specs(image_repository, release_version).each do |spec|
-        versions = published_versions.call
-        unless owns_alias?(release_version, spec[:scope], versions)
-          Core.skipped("#{spec[:tag]} is owned by a newer published release")
-          next
-        end
-
         promote_floating_tag!(
           registry: registry,
           alias_tag: spec[:tag],
+          scope: spec[:scope],
+          release_version: release_version,
+          published_versions: published_versions,
           source_ref: source_ref,
           expected_digest: expected_digest,
           dry_run: dry_run
@@ -180,22 +177,29 @@ module Runewarp
       expected_digest = parse_source_digest!(source_ref, image_repository: image_repository)
       Core.section("Verifying published Docker tags for #{release_version}")
 
-      tags_to_check = ["#{image_repository}:#{release_version}"]
+      version_tag = "#{image_repository}:#{release_version}"
+      Core.die("#{version_tag} does not exist on Docker Hub") unless registry.tag_exists?(version_tag)
+      actual_version_digest = index_digest(registry.raw_manifest(version_tag))
+      Core.die("#{version_tag} points at #{image_repository}@#{actual_version_digest}, expected #{source_ref}") unless actual_version_digest == expected_digest
+      Core.note("#{version_tag} matches #{source_ref}")
+
       versions = published_versions.call
       floating_alias_specs(image_repository, release_version).each do |spec|
-        if owns_alias?(release_version, spec[:scope], versions)
-          tags_to_check << spec[:tag]
-        else
+        unless owns_alias?(release_version, spec[:scope], versions)
           Core.skipped("#{spec[:tag]} is owned by a newer published release")
+          next
         end
-      end
 
-      tags_to_check.each do |tag|
-        Core.die("#{tag} does not exist on Docker Hub") unless registry.tag_exists?(tag)
-
-        actual_digest = index_digest(registry.raw_manifest(tag))
-        Core.die("#{tag} points at #{image_repository}@#{actual_digest}, expected #{source_ref}") unless actual_digest == expected_digest
-        Core.note("#{tag} matches #{source_ref}")
+        Core.die("#{spec[:tag]} does not exist on Docker Hub") unless registry.tag_exists?(spec[:tag])
+        actual_digest = index_digest(registry.raw_manifest(spec[:tag]))
+        if actual_digest != expected_digest
+          unless owns_alias?(release_version, spec[:scope], published_versions.call)
+            Core.skipped("#{spec[:tag]} moved to a newer published release")
+            next
+          end
+          Core.die("#{spec[:tag]} points at #{image_repository}@#{actual_digest}, expected #{source_ref}")
+        end
+        Core.note("#{spec[:tag]} matches #{source_ref}")
       end
 
       Core.success("published Docker tags match #{source_ref}")
@@ -240,7 +244,12 @@ module Runewarp
       Core.success("promoted #{version_tag} to #{source_ref}")
     end
 
-    def promote_floating_tag!(registry:, alias_tag:, source_ref:, expected_digest:, dry_run:)
+    def promote_floating_tag!(registry:, alias_tag:, scope:, release_version:, published_versions:, source_ref:, expected_digest:, dry_run:)
+      unless owns_alias?(release_version, scope, published_versions.call)
+        Core.skipped("#{alias_tag} is owned by a newer published release")
+        return
+      end
+
       if registry.tag_exists?(alias_tag)
         existing_digest = index_digest(registry.raw_manifest(alias_tag))
         if existing_digest == expected_digest
@@ -252,6 +261,11 @@ module Runewarp
       check_planned_index!(registry: registry, tags: [alias_tag], source_ref: source_ref, expected_digest: expected_digest)
       if dry_run
         Core.note("Dry run: would promote #{alias_tag} to #{source_ref}")
+        return
+      end
+
+      unless owns_alias?(release_version, scope, published_versions.call)
+        Core.skipped("#{alias_tag} became owned by a newer published release before write")
         return
       end
 
@@ -289,7 +303,9 @@ module Runewarp
       # `docker buildx imagetools create --dry-run` prints the planned index with a
       # single trailing newline; strip only that line ending before hashing.
       planned = index_digest(registry.planned_index(tags: tags, source: source_ref).sub(/\r?\n\z/, ""))
-      Core.die("promotion would publish another index than #{source_ref} (#{planned}); no tags were changed") unless planned == expected_digest
+      return if planned == expected_digest
+
+      Core.die("promotion would publish another index than #{source_ref} (#{planned}); #{tags.join(', ')} not written")
     end
 
     def normalize_tags(docker_tags)

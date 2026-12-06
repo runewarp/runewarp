@@ -283,6 +283,48 @@ class PublishReleaseTest < Minitest::Test
     assert_includes(error.message, "unexpected asset set")
   end
 
+  def test_verify_release_rejects_failed_asset_attestation_without_enabling_publish
+    write_state!(releases: [published_release], attestation_fail_file: ARCHIVE_ASSETS.first)
+
+    error = assert_raises(Runewarp::Error) do
+      Runewarp::PublishRelease.verify_release!(
+        event_name: "release",
+        repository: REPOSITORY,
+        image_repository: IMAGE_REPOSITORY,
+        release_id: "500",
+        signer: FakeCosign.new,
+        github_output: @output_path
+      )
+    end
+
+    assert_includes(error.message, "attestation failed")
+    refute(File.exist?(@output_path), "failed gate must not write publish-enabling outputs")
+  end
+
+  def test_crates_only_dispatch_does_not_parse_image_record
+    assets = build_release_assets!(include_image_record: true)
+    File.write(File.join(@assets_dir, "runewarp-#{VERSION}-image.txt"), "malformed-not-a-digest\n")
+    assets.find { |a| a["name"] == "runewarp-#{VERSION}-image.txt" }["digest"] =
+      "sha256:#{Digest::SHA256.file(File.join(@assets_dir, "runewarp-#{VERSION}-image.txt")).hexdigest}"
+    write_state!(releases: [published_release(assets: assets)])
+
+    Runewarp::PublishRelease.verify_release!(
+      event_name: "workflow_dispatch",
+      repository: REPOSITORY,
+      image_repository: IMAGE_REPOSITORY,
+      release_tag: TAG,
+      targets: "crates",
+      dry_run: true,
+      signer: FakeCosign.new(present: false, verified: false),
+      github_output: @output_path
+    )
+
+    assert_equal("true", outputs["should_publish"])
+    assert_equal("false", outputs["run_docker"])
+    assert_equal("true", outputs["run_crates"])
+    assert_equal("", outputs["image_ref"])
+  end
+
   def test_verify_release_rejects_extra_assets_corrupt_manifest_failed_release_verify_and_bad_cosign
     write_state!(releases: [published_release(assets: build_release_assets!(extra_file: "sneaky.bin"))])
     assert_raises(Runewarp::Error) do

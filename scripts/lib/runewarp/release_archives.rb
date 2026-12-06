@@ -788,6 +788,40 @@ module Runewarp
       ].join(" && ")
     end
 
+    def verify_checksum_manifest!(dir, version)
+      Core.section("Verifying checksum manifest")
+      manifest_file = manifest_name(version)
+      manifest_path = File.join(dir, manifest_file)
+      Core.die("manifest #{manifest_file} is missing") unless File.file?(manifest_path)
+
+      entries = {}
+      File.readlines(manifest_path, chomp: true).each do |line|
+        next if line.empty?
+
+        digest, name = line.split(/\s+/, 2)
+        Core.die("malformed line in #{manifest_file}: #{line.inspect}") unless digest&.match?(/\A[0-9a-f]{64}\z/) && name && !name.empty?
+        Core.die("duplicate entry for #{name} in #{manifest_file}") if entries.key?(name)
+
+        entries[name] = digest
+      end
+
+      expected_names = asset_names(version)
+      unless entries.keys.sort == expected_names
+        Core.die("#{manifest_file} lists #{entries.keys.sort.join(', ')}, expected #{expected_names.join(', ')}")
+      end
+
+      expected_names.each do |name|
+        path = File.join(dir, name)
+        Core.die("published asset #{name} was not downloaded") unless File.file?(path)
+
+        actual = Digest::SHA256.file(path).hexdigest
+        expected = entries.fetch(name)
+        Core.die("#{name} SHA-256 #{actual} does not match manifest #{expected}") unless actual == expected
+        Core.note("#{name}: matches #{manifest_file}")
+      end
+      Core.success("checksum manifest #{manifest_file} verified")
+    end
+
     def verify_published_packages!(tag:, repository: "runewarp/runewarp", target: nil)
       version = ReleaseMetadata.version_from_tag(tag)
       if target && !PACKAGE_TARGETS.key?(target)
@@ -807,22 +841,7 @@ module Runewarp
           out: $stderr
         )
 
-        manifest_path = File.join(dir, manifest_name(version))
-        Core.die("manifest #{manifest_name(version)} was not downloaded") unless File.file?(manifest_path)
-        manifest_digests = File.readlines(manifest_path, chomp: true).each_with_object({}) do |line, hash|
-          digest, name = line.split(/\s+/, 2)
-          hash[name] = digest if digest && name
-        end
-
-        asset_names(version).each do |name|
-          path = File.join(dir, name)
-          Core.die("published asset #{name} was not downloaded") unless File.file?(path)
-          expected_digest = manifest_digests[name]
-          Core.die("#{name} is missing from #{manifest_name(version)}") if expected_digest.nil?
-          actual_digest = Digest::SHA256.file(path).hexdigest
-          Core.die("#{name} SHA-256 #{actual_digest} does not match manifest #{expected_digest}") unless actual_digest == expected_digest
-          Core.note("#{name}: matches #{manifest_name(version)}")
-        end
+        verify_checksum_manifest!(dir, version)
 
         if target
           smoke_packages!(

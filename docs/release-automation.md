@@ -177,7 +177,7 @@ The verified set is uploaded once, as `release-archives-vX.Y.Z` with 90-day rete
 
 - a first tag run finds none and builds
 - a rerun of the tag run, failed jobs or all jobs, finds its own earlier upload and reuses it
-- a manual `publish` dispatch reuses the tag run's upload and fails if none is listed; GitHub eventually purges expired artifacts from the listing, so the message covers both a tag run that never uploaded (rerun it within GitHub's 30-day rerun window) and purged bytes (cut a new tag). A tag rerun can't outlive the 90-day retention, so it never rebuilds expired bytes
+- post-publish recovery runs through `.github/workflows/publish.yml` from the published GitHub Release assets rather than reusing Actions artifacts
 - if the matching artifact has expired, the run fails: the tested bytes are gone, so the version needs a new tag rather than a rebuild
 
 When reusing, the build and distro smoke jobs are skipped, and `Verify release archives` downloads the artifact by run and artifact ID, failing on any digest mismatch, and verifies it again. Without a reuse decision from the gate, `Verify release archives` first runs `./scripts/release-archives current-bundle`, which reuses a set that an earlier attempt of the same run already uploaded; a failed-job rerun keeps the gate's old decision, and the name can't be uploaded twice. Rehearsal and pull request runs upload under other names, so their bytes can't be reused for a release.
@@ -202,7 +202,7 @@ GitHub Releases in this repository are immutable once published: assets lock at 
 
 A release that is already published gets only its title and notes refreshed when it holds every asset with the matching digest; otherwise staging fails, because the missing assets can never be added. `--notes-only` refreshes the title and notes of an existing release without assets or attestations, for releases that predate archives such as `v0.2.0`; it never creates a release.
 
-The draft stays unpublished until the maintainer verifies all eight assets locally with `sha256sum -c` and `gh attestation verify` and publishes it, then runs `./scripts/verify-published-packages --tag vX.Y.Z` to install-test the public `.deb` and `.rpm` packages on both architectures (see [Draft release and publication](release-guide.md#draft-release-and-publication)).
+The draft stays unpublished until the maintainer completes the pre-publish checklist (exact-candidate Managed smoke matched to draft id, tag commit, and candidate image digest, `sha256sum -c` on all seven archives/packages, and `gh attestation verify` on all nine assets) and publishes it, which triggers `Publish` to promote Docker tags, publish the crate, and run `verify-published` automatically (see [Draft release and publication](release-guide.md#draft-release-and-publication)).
 
 Release notes list the archives, `.deb` and `.rpm` packages with install commands, the manifest and the `sha256sum` and `gh attestation verify` commands only when rendered with `--with-archives`, which only the staging job passes.
 

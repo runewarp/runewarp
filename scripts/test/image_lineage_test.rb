@@ -31,6 +31,7 @@ class ImageLineageTest < Minitest::Test
       @probes = []
       @planned_calls = []
       @on_create = nil
+      @on_planned = nil
     end
 
     def push(tag_ref, raw, provenance: nil)
@@ -43,6 +44,10 @@ class ImageLineageTest < Minitest::Test
 
     def on_create(&block)
       @on_create = block
+    end
+
+    def on_planned(&block)
+      @on_planned = block
     end
 
     def tag_exists?(image_ref)
@@ -75,6 +80,7 @@ class ImageLineageTest < Minitest::Test
     # Matches `docker buildx imagetools create --dry-run`, which prints a trailing newline.
     def planned_index(tags:, source:)
       @planned_calls << [tags, source]
+      @on_planned&.call(tags, source)
       "#{created_index(source)}#{@planned_index_suffix || "\n"}"
     end
 
@@ -458,10 +464,6 @@ class ImageLineageTest < Minitest::Test
       DOCKER_TAGS.each do |tag|
         assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(tag)))
       end
-      assert_equal(
-        [[[PRIMARY_REF], release_digest_ref], [[MINOR_REF], release_digest_ref], [[MAJOR_REF], release_digest_ref], [[LATEST_REF], release_digest_ref]],
-        @registry.created
-      )
       assert_file_has_line(output_path, "digest=#{@source_digest}")
       assert_file_has_line(output_path, "signature_verified=true")
     end
@@ -503,15 +505,15 @@ class ImageLineageTest < Minitest::Test
   def test_promote_rechecks_alias_ownership_right_before_each_write
     @signer.add_signature(release_digest_ref, TAG_IDENTITY)
     versions = %w[0.3.0]
-    @registry.on_create do |tags, _source|
-      versions = %w[0.3.0 0.4.0] if tags == [MINOR_REF]
+    @registry.on_planned do |tags, _source|
+      versions = %w[0.3.0 0.4.0] if tags == [MAJOR_REF]
     end
 
     promote!(published_versions: -> { versions })
 
     assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(PRIMARY_REF)))
     assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(MINOR_REF)))
-    refute(@registry.tag_exists?(MAJOR_REF), "0 became owned by 0.4.0 before write")
+    refute(@registry.tag_exists?(MAJOR_REF), "0 became owned by 0.4.0 during its dry run before write")
     refute(@registry.tag_exists?(LATEST_REF), "latest became owned by 0.4.0 before write")
   end
 

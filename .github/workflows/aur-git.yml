@@ -27,6 +27,12 @@ on:
   schedule:
     - cron: "37 4 * * 0"
   workflow_dispatch:
+    inputs:
+      allow_create:
+        description: Go-live only. Create runewarp-git on the AUR if it doesn't exist yet
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -149,13 +155,19 @@ jobs:
         shell: bash
         env:
           AUR_ACCOUNT: ${{ vars.AUR_ACCOUNT || 'dtcristo' }}
+          AUR_ALLOW_CREATE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           id -u builder >/dev/null 2>&1 || useradd -m builder
+          # Only the one-time go-live dispatch creates the package; every other run skips until it exists.
+          presence_arg=--skip-if-absent
+          if [ "$AUR_ALLOW_CREATE" = true ]; then
+            presence_arg=--allow-create
+          fi
           runuser -m -u builder -- env HOME=/home/builder \
             ./scripts/publish-aur-package \
               --package runewarp-git \
               --aur-account "$AUR_ACCOUNT" \
               --repo-root "$PWD" \
-              --skip-if-absent
+              "$presence_arg"

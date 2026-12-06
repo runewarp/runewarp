@@ -718,7 +718,9 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("Publish", workflow["name"])
     assert_equal({ "types" => ["published"] }, triggers["release"])
     inputs = triggers.dig("workflow_dispatch", "inputs")
-    assert_equal(%w[dry_run release_tag targets], inputs.keys.sort)
+    assert_equal(%w[allow_create dry_run release_tag targets], inputs.keys.sort)
+    assert_equal("boolean", inputs.dig("allow_create", "type"))
+    assert_equal(false, inputs.dig("allow_create", "default"))
     assert_equal("string", inputs.dig("release_tag", "type"))
     assert_equal(true, inputs.dig("release_tag", "required"))
     assert_equal("string", inputs.dig("targets", "type"))
@@ -1065,6 +1067,9 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ secrets.AUR_SSH_PRIVATE_KEY }}", publish_step.dig("env", "AUR_SSH_PRIVATE_KEY"))
     assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
     assert_includes(publish_step["run"], "./scripts/publish-aur-package")
+    assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", publish_step.dig("env", "AUR_ALLOW_CREATE"))
+    assert_includes(publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
+    assert_includes(publish_step["run"], %q{"${create_args[@]}"})
 
     assert_equal(["verify-release"], aur_dry["needs"])
     assert_nil(aur_dry["environment"], "dry run must not use release environment")
@@ -1078,6 +1083,9 @@ class WorkflowContractTest < Minitest::Test
     dry_publish_step = steps_named(aur_dry).fetch("Dry-run AUR package publish")
     assert_includes(dry_publish_step["run"], "./scripts/publish-aur-package")
     assert_includes(dry_publish_step["run"], "--dry-run")
+    assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", dry_publish_step.dig("env", "AUR_ALLOW_CREATE"))
+    assert_includes(dry_publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
+    assert_includes(dry_publish_step["run"], %q{"${create_args[@]}"})
 
     refute_includes(verify_pub["needs"], "aur")
     refute_includes(verify_pub["needs"], "aur-dry-run")
@@ -1107,6 +1115,9 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(expected_paths.sort, triggers.dig("push", "paths").sort)
     assert_equal([{ "cron" => "37 4 * * 0" }], triggers["schedule"])
     assert(triggers.key?("workflow_dispatch"), "aur-git workflow must allow workflow_dispatch")
+    assert_equal(%w[allow_create], triggers.dig("workflow_dispatch", "inputs").keys)
+    assert_equal("boolean", triggers.dig("workflow_dispatch", "inputs", "allow_create", "type"))
+    assert_equal(false, triggers.dig("workflow_dispatch", "inputs", "allow_create", "default"))
 
     validate = aur_git_jobs.fetch("validate")
     assert_nil(validate["environment"], "PR validation must not attach to the release environment")
@@ -1159,8 +1170,10 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
     assert_includes(publish_step["run"], "./scripts/publish-aur-package")
     assert_includes(publish_step["run"], "--package runewarp-git")
-    assert_includes(publish_step["run"], "--skip-if-absent")
-    refute_includes(publish_step["run"], "--allow-create", "automated workflow must never create the AUR package")
+    assert_includes(publish_step["run"], "presence_arg=--skip-if-absent")
+    assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", publish_step.dig("env", "AUR_ALLOW_CREATE"), "only a manual go-live dispatch may create the AUR package")
+    assert_includes(publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
+    assert_includes(publish_step["run"], %q{"$presence_arg"})
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments

@@ -807,7 +807,7 @@ impl Relay {
                             }
                         }
                         drained += 1;
-                        if drained >= 32 {
+                        if drained >= 32 || fatal.has_fired() || shutdown.mode().is_some() {
                             break;
                         }
                         current =
@@ -910,22 +910,27 @@ fn tunnel_server_config(
     config
 }
 
+fn poll_public_listeners(
+    listeners: &[TcpListener],
+    cursor: &mut usize,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<io::Result<(tokio::net::TcpStream, SocketAddr)>> {
+    for offset in 0..listeners.len() {
+        let index = (*cursor + offset) % listeners.len();
+        if let std::task::Poll::Ready(result) = listeners[index].poll_accept(cx) {
+            *cursor = (index + 1) % listeners.len();
+            return std::task::Poll::Ready(result);
+        }
+    }
+    std::task::Poll::Pending
+}
+
 fn try_accept_public_connection(
     listeners: &[TcpListener],
     cursor: &mut usize,
 ) -> Option<io::Result<(tokio::net::TcpStream, SocketAddr)>> {
     use futures_util::FutureExt as _;
-    std::future::poll_fn(|cx| {
-        for offset in 0..listeners.len() {
-            let index = (*cursor + offset) % listeners.len();
-            if let std::task::Poll::Ready(result) = listeners[index].poll_accept(cx) {
-                *cursor = (index + 1) % listeners.len();
-                return std::task::Poll::Ready(result);
-            }
-        }
-        std::task::Poll::Pending
-    })
-    .now_or_never()
+    std::future::poll_fn(|cx| poll_public_listeners(listeners, cursor, cx)).now_or_never()
 }
 
 // Poll every listener without spawning accept tasks or buffering accepted work ahead
@@ -936,17 +941,7 @@ async fn accept_public_connections(
     not_before: Option<tokio::time::Instant>,
 ) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
     wait_before_public_accept(not_before).await;
-    std::future::poll_fn(|cx| {
-        for offset in 0..listeners.len() {
-            let index = (*cursor + offset) % listeners.len();
-            if let std::task::Poll::Ready(result) = listeners[index].poll_accept(cx) {
-                *cursor = (index + 1) % listeners.len();
-                return std::task::Poll::Ready(result);
-            }
-        }
-        std::task::Poll::Pending
-    })
-    .await
+    std::future::poll_fn(|cx| poll_public_listeners(listeners, cursor, cx)).await
 }
 
 async fn poll_tunnel_connections<'a>(

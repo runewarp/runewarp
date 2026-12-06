@@ -568,14 +568,7 @@ impl Terminated<'_> {
 }
 
 async fn connect_backend(backend_address: &str, timeout: Duration) -> io::Result<TcpStream> {
-    let connect_fut = async {
-        if let Ok(socket_addr) = backend_address.parse::<std::net::SocketAddr>() {
-            TcpStream::connect(socket_addr).await
-        } else {
-            TcpStream::connect(backend_address).await
-        }
-    };
-    let result = match tokio::time::timeout(timeout, connect_fut).await {
+    let result = match tokio::time::timeout(timeout, TcpStream::connect(backend_address)).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,

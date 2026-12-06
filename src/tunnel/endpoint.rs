@@ -422,21 +422,6 @@ impl EndpointTunnel {
                 if closed_during_drain {
                     break;
                 }
-                // Immediately replenish idle credits for the drained batch in one Quinn update.
-                let deficit = credits.idle_deficit();
-                if deficit > 0 {
-                    let mut batch = Vec::with_capacity(deficit);
-                    let budget = credits.budget();
-                    while batch.len() < deficit {
-                        match budget.clone().try_acquire_owned() {
-                            Ok(permit) => batch.push(permit),
-                            Err(_) => break,
-                        }
-                    }
-                    if !batch.is_empty() {
-                        credits.offer_batch(batch);
-                    }
-                }
             }
             if session_connection.close_reason().is_none() {
                 close_connection(&session_connection, Code::H3_NO_ERROR);

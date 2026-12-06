@@ -786,7 +786,7 @@ class AurTest < Minitest::Test
         assert_equal(:skipped_absent, skipped[:status])
         refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
 
-        # 2. Combining allow_create and skip_if_absent is rejected
+        # 2. Combining allow_create and skip_if_absent is rejected, and skip_if_absent is rejected for release packages
         assert_raises(Runewarp::Error) do
           Runewarp::Aur.publish!(
             package: "runewarp-git",
@@ -797,6 +797,31 @@ class AurTest < Minitest::Test
             rpc_fetcher: absent_rpc
           )
         end
+
+        non_static_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.3.0",
+            remote_url: bare,
+            skip_if_absent: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: absent_rpc
+          )
+        end
+        assert_includes(non_static_err.message, "static AUR packages")
+
+        # Owned RPC with an unexpectedly empty bare repo refuses initial create without allow_create
+        empty_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-git",
+            remote_url: bare,
+            skip_if_absent: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(empty_err.message, "empty")
+        refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
 
         # 3. Initial go-live with allow_create copies static PKGBUILD + .SRCINFO verbatim
         created = Runewarp::Aur.publish!(
@@ -831,8 +856,9 @@ class AurTest < Minitest::Test
         edited_pkg_dir = File.join(edited_repo, "packaging", "aur", "runewarp-git")
         FileUtils.mkdir_p(edited_pkg_dir)
         edited_pkgbuild = static_pkgbuild.sub("options=('!lto')", "options=('!lto' '!debug')")
+        edited_srcinfo = static_srcinfo.sub("\toptions = !lto\n", "\toptions = !lto\n\toptions = !debug\n")
         File.write(File.join(edited_pkg_dir, "PKGBUILD"), edited_pkgbuild, encoding: "utf-8")
-        File.write(File.join(edited_pkg_dir, ".SRCINFO"), Runewarp::Aur.generate_srcinfo!(edited_pkgbuild), encoding: "utf-8")
+        File.write(File.join(edited_pkg_dir, ".SRCINFO"), edited_srcinfo, encoding: "utf-8")
 
         bumped = Runewarp::Aur.publish!(
           package: "runewarp-git",
@@ -865,8 +891,9 @@ class AurTest < Minitest::Test
         downgrade_pkg_dir = File.join(downgrade_repo, "packaging", "aur", "runewarp-git")
         FileUtils.mkdir_p(downgrade_pkg_dir)
         downgrade_pkgbuild = static_pkgbuild.sub("pkgver=0.3.0.r0.g0000000", "pkgver=0.2.0.r0.g0000000")
+        downgrade_srcinfo = static_srcinfo.sub("\tpkgver = 0.3.0.r0.g0000000\n", "\tpkgver = 0.2.0.r0.g0000000\n")
         File.write(File.join(downgrade_pkg_dir, "PKGBUILD"), downgrade_pkgbuild, encoding: "utf-8")
-        File.write(File.join(downgrade_pkg_dir, ".SRCINFO"), Runewarp::Aur.generate_srcinfo!(downgrade_pkgbuild), encoding: "utf-8")
+        File.write(File.join(downgrade_pkg_dir, ".SRCINFO"), downgrade_srcinfo, encoding: "utf-8")
 
         err = assert_raises(Runewarp::Error) do
           Runewarp::Aur.publish!(

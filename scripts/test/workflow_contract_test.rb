@@ -1101,10 +1101,11 @@ class WorkflowContractTest < Minitest::Test
 
     assert_equal("AUR runewarp-git", workflow["name"])
     assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_nil(workflow["env"], "workflow-level env must not expose credentials to PR jobs")
     assert_equal(expected_paths.sort, triggers.dig("pull_request", "paths").sort)
     assert_equal(["main"], triggers.dig("push", "branches"))
     assert_equal(expected_paths.sort, triggers.dig("push", "paths").sort)
-    refute_empty(Array(triggers["schedule"]), "aur-git workflow must include a weekly schedule")
+    assert_equal([{ "cron" => "37 4 * * 0" }], triggers["schedule"])
     assert(triggers.key?("workflow_dispatch"), "aur-git workflow must allow workflow_dispatch")
 
     validate = aur_git_jobs.fetch("validate")
@@ -1112,12 +1113,22 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("ubuntu-26.04", validate["runs-on"])
     assert_equal(ARCH_CONTAINER_IMAGE, validate.dig("container", "image"))
     assert_equal({ "contents" => "read" }, validate["permissions"])
-    refute_includes(YAML.dump(validate), "secrets.", "validate job must never receive secrets")
+    validate_yaml = YAML.dump(validate)
+    refute_includes(validate_yaml, "secrets.", "validate job must never receive secrets")
+    refute_includes(validate_yaml, "secrets[", "validate job must never receive secrets")
 
     validate_steps = steps_named(validate)
+    assert_equal(false, validate_steps.fetch("Check out the repository").dig("with", "persist-credentials"))
     assert_includes(validate_steps.fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
     validate_run = validate_steps.fetch("Validate AUR runewarp-git package")["run"]
     assert_includes(validate_run, "useradd -m builder")
+    assert_includes(validate_run, "chown -R builder:builder \"$work_dir\"")
+    assert_operator(
+      validate_run.index('chown -R builder:builder "$work_dir"'),
+      :<,
+      validate_run.index("makepkg --printsrcinfo"),
+      "work_dir must be chowned to builder before makepkg --printsrcinfo"
+    )
     assert_includes(validate_run, "makepkg --printsrcinfo")
     assert_includes(validate_run, "diff -u")
     assert_includes(validate_run, "runuser -u builder -- namcap")
@@ -1125,6 +1136,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(validate_run, "makepkg --noconfirm")
     assert_includes(validate_run, "pacman -U --noconfirm")
     assert_includes(validate_run, "/usr/bin/runewarp --version")
+    assert_includes(validate_run, '[[ "$actual" != "runewarp "* || "$actual" == *$\'\n\'* ]]')
     assert_includes(validate_run, "pacman -Rns --noconfirm runewarp-git")
 
     publish = aur_git_jobs.fetch("publish")

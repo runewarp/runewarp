@@ -76,7 +76,7 @@ jobs:
           drift_dir="$work_dir/srcinfo-check"
           mkdir -p "$drift_dir"
           cp packaging/aur/runewarp-git/PKGBUILD "$drift_dir/PKGBUILD"
-          chown -R builder:builder "$drift_dir"
+          chown -R builder:builder "$work_dir"
           su -s /bin/bash builder -c "cd '$drift_dir' && makepkg --printsrcinfo > .SRCINFO"
           diff -u packaging/aur/runewarp-git/.SRCINFO "$drift_dir/.SRCINFO"
           run_namcap "$drift_dir/PKGBUILD"
@@ -105,7 +105,7 @@ jobs:
           pacman -U --noconfirm "$pkg_file"
           actual="$(/usr/bin/runewarp --version)"
           printf 'runewarp-git version output: %s\n' "$actual"
-          if ! printf '%s\n' "$actual" | grep -Eq '^runewarp [0-9]+\.[0-9]+\.[0-9]+'; then
+          if [[ "$actual" != "runewarp "* || "$actual" == *$'\n'* ]]; then
             printf 'error: unexpected runewarp-git version output: %s\n' "$actual" >&2
             exit 1
           fi

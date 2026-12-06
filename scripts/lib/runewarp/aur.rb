@@ -145,6 +145,9 @@ module Runewarp
       pkg = package.to_s.strip
       Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PUBLISHABLE_PACKAGES.join(', ')})") unless PUBLISHABLE_PACKAGES.include?(pkg)
       Core.die("--allow-create and --skip-if-absent cannot be combined") if allow_create && skip_if_absent
+      if skip_if_absent && !STATIC_PACKAGES.include?(pkg)
+        Core.die("--skip-if-absent is only supported for static AUR packages (#{STATIC_PACKAGES.join(', ')})")
+      end
       account = validate_contributor!(aur_account)
 
       query = "arg%5B%5D=#{URI.encode_www_form_component(pkg)}"
@@ -351,8 +354,11 @@ module Runewarp
       pkg = package.to_s.strip
       Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PUBLISHABLE_PACKAGES.join(', ')})") unless PUBLISHABLE_PACKAGES.include?(pkg)
       Core.die("--allow-create and --skip-if-absent cannot be combined") if allow_create && skip_if_absent
-      account = validate_contributor!(aur_account)
       is_static = STATIC_PACKAGES.include?(pkg)
+      if skip_if_absent && !is_static
+        Core.die("--skip-if-absent is only supported for static AUR packages (#{STATIC_PACKAGES.join(', ')})")
+      end
+      account = validate_contributor!(aur_account)
 
       static_recipe = nil
       version_str = nil
@@ -414,6 +420,9 @@ module Runewarp
         end
 
         empty_repo = !git_succeeds?(repo_dir, "rev-parse", "--verify", "HEAD")
+        if empty_repo && !allow_create
+          Core.die("AUR repository #{pkg} is empty (pass --allow-create for initial go-live)")
+        end
         existing_tracked = if empty_repo
           []
         else

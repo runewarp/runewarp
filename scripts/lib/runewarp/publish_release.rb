@@ -5,9 +5,9 @@ require "json"
 
 module Runewarp
   # Validates a published GitHub Release before downstream publish channels promote
-  # Docker tags, publish the crate, or run post-publish verification.
+  # Docker tags, publish the crate, update the Homebrew tap, or run post-publish verification.
   module PublishRelease
-    VALID_TARGETS = %w[docker crates verify].freeze
+    VALID_TARGETS = %w[docker crates homebrew verify].freeze
 
     module_function
 

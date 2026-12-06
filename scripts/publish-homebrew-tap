@@ -1,0 +1,48 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "lib/runewarp"
+
+USAGE = "publish-homebrew-tap --tap-dir PATH --version VERSION --manifest PATH --url-base URL_BASE [--repo-root PATH] [--dry-run]"
+
+Runewarp::Core.run_cli do
+  tap_dir = nil
+  version = nil
+  manifest = nil
+  url_base = nil
+  repo_root = File.expand_path("..", __dir__)
+  dry_run = false
+
+  args = ARGV.dup
+  while (arg = args.shift)
+    case arg
+    when "--tap-dir"
+      tap_dir = args.shift
+    when "--version"
+      version = args.shift
+    when "--manifest"
+      manifest = args.shift
+    when "--url-base"
+      url_base = args.shift
+    when "--repo-root"
+      repo_root = args.shift
+    when "--dry-run"
+      dry_run = true
+    else
+      Runewarp::Core.usage_error(USAGE)
+    end
+  end
+
+  if tap_dir.to_s.empty? || version.to_s.empty? || manifest.to_s.empty? || url_base.to_s.empty?
+    Runewarp::Core.usage_error(USAGE)
+  end
+
+  Runewarp::Homebrew.publish!(
+    tap_dir: tap_dir,
+    version: version,
+    manifest_path: manifest,
+    url_base: url_base,
+    repo_root: repo_root,
+    dry_run: dry_run
+  )
+end

@@ -62,7 +62,8 @@ class WorkflowContractTest < Minitest::Test
     @prune_docker_tags_jobs ||= YAML.safe_load(prune_docker_tags_workflow).fetch("jobs")
   end
 
-  STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
+  STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.homebrew-candidate.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
+  TAP_TOKEN_ACTION = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
 
   def steps_named(job)
@@ -239,6 +240,7 @@ class WorkflowContractTest < Minitest::Test
       ["crate-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["crate-release/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["docker-rehearsal/Check out the repository", "refs/heads/main"],
+      ["homebrew-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["docker-candidate/Check out the repository", "${{ github.sha }}"],
       ["github-release/Check out the repository", "${{ github.sha }}"]
     ]
@@ -466,8 +468,10 @@ class WorkflowContractTest < Minitest::Test
       lint-workflows
       merge-docker-manifest
       prune-docker-commit-tags
+      publish-homebrew-tap
       release-archives
       release-docker-image
+      render-homebrew-formula
       render-release-notes
       resolve-images-lineage
       resolve-release-metadata
@@ -496,7 +500,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(%w[gate crate-release archives], release_jobs.fetch("docker-candidate").fetch("needs"))
     assert_equal("github.event_name == 'push'", release_jobs.fetch("docker-candidate").fetch("if"))
     assert_equal(%w[gate archives docker-candidate], release_jobs.fetch("archive-attest").fetch("needs"))
-    assert_equal(%w[gate crate-release archives docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
+    assert_equal(%w[gate crate-release archives homebrew-candidate docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
   end
 
   def test_release_workflow_verifies_prebuilt_main_images_without_rebuilding
@@ -706,7 +710,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("string", inputs.dig("release_tag", "type"))
     assert_equal(true, inputs.dig("release_tag", "required"))
     assert_equal("string", inputs.dig("targets", "type"))
-    assert_equal("docker,crates,verify", inputs.dig("targets", "default"))
+    assert_equal("docker,crates,homebrew,verify", inputs.dig("targets", "default"))
     assert_equal("boolean", inputs.dig("dry_run", "type"))
     assert_equal(true, inputs.dig("dry_run", "default"))
 
@@ -817,6 +821,135 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ secrets.DOCKER_USERNAME }}", delete_step.dig("env", "DOCKER_USERNAME"))
     assert_equal("${{ secrets.DOCKER_PRUNE_TOKEN }}", delete_step.dig("env", "DOCKER_PRUNE_TOKEN"))
     assert_equal("refs/heads/main", steps_named(delete_job).fetch("Check out the repository").dig("with", "ref"))
+  end
+
+  def test_release_homebrew_candidate_matrix_and_staging_gate
+    candidate = release_jobs.fetch("homebrew-candidate")
+    stage = release_jobs.fetch("github-release")
+
+    assert_equal(%w[gate archives], candidate["needs"])
+    assert_nil(candidate["if"], "homebrew-candidate must run on both tag push and rehearsal")
+    assert_nil(candidate["environment"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, candidate["permissions"])
+    refute_includes(YAML.dump(candidate), "secrets.")
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
+        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
+      ],
+      candidate.dig("strategy", "matrix", "include")
+    )
+
+    steps = steps_named(candidate)
+    download = steps.fetch("Download verified release archives")
+    assert_equal("${{ needs.archives.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
+    assert_equal("${{ needs.archives.outputs.bundle_run_id }}", download.dig("with", "run-id"))
+    assert_equal("error", download.dig("with", "digest-mismatch"))
+
+    validate_run = steps.fetch("Validate Homebrew candidate formula")["run"]
+    assert_includes(validate_run, "./scripts/render-homebrew-formula")
+    assert_includes(validate_run, "file://$PWD/dist")
+    assert_includes(validate_run, "brew install")
+    assert_includes(validate_run, "brew test")
+    assert_includes(validate_run, "brew audit --strict")
+    assert_includes(validate_run, "brew uninstall")
+
+    assert_includes(stage["needs"], "homebrew-candidate")
+    assert_includes(stage["if"], "needs.homebrew-candidate.result == 'success'")
+  end
+
+  def test_archive_check_runs_homebrew_candidate_and_head_on_formula_change_and_weekly_schedule
+    workflow = YAML.safe_load(archive_check_workflow)
+    triggers = workflow.fetch(true)
+    paths = triggers.dig("pull_request", "paths")
+    jobs = workflow.fetch("jobs")
+
+    %w[
+      packaging/homebrew/runewarp.rb.erb
+      scripts/render-homebrew-formula
+      scripts/publish-homebrew-tap
+      scripts/lib/runewarp/homebrew.rb
+    ].each do |path|
+      assert_includes(paths, path)
+    end
+    refute_empty(Array(triggers["schedule"]), "archive-check must include a weekly schedule for --HEAD")
+
+    candidate = jobs.fetch("homebrew-candidate")
+    assert_equal("github.event_name == 'pull_request'", candidate["if"])
+    assert_equal(%w[source archives], candidate["needs"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
+        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
+      ],
+      candidate.dig("strategy", "matrix", "include")
+    )
+
+    head_job = jobs.fetch("homebrew-head")
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
+      ],
+      head_job.dig("strategy", "matrix", "include")
+    )
+    assert_includes(head_job["if"], "github.event_name == 'schedule'")
+    assert_includes(head_job["if"], "needs.source.outputs.formula_changed == 'true'")
+    head_run = steps_named(head_job).fetch("Validate Homebrew HEAD formula")["run"]
+    assert_includes(head_run, "brew install --HEAD")
+    assert_includes(head_run, "brew test")
+    assert_includes(head_run, "brew uninstall")
+  end
+
+  def test_publish_workflow_homebrew_publish_dry_run_and_verify_contracts
+    verify_release = publish_jobs.fetch("verify-release")
+    homebrew = publish_jobs.fetch("homebrew")
+    homebrew_dry = publish_jobs.fetch("homebrew-dry-run")
+    homebrew_verify = publish_jobs.fetch("homebrew-verify")
+
+    assert_equal("${{ steps.verify.outputs.run_homebrew }}", verify_release.dig("outputs", "run_homebrew"))
+
+    assert_equal(["verify-release"], homebrew["needs"])
+    assert_equal("release", homebrew["environment"])
+    assert_equal({ "group" => "publish-homebrew", "cancel-in-progress" => false }, homebrew["concurrency"])
+    assert_equal({ "contents" => "read" }, homebrew["permissions"])
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'false'", homebrew["if"])
+
+    hb_steps = steps_named(homebrew)
+    token_step = hb_steps.fetch("Mint Homebrew tap token")
+    assert_equal(TAP_TOKEN_ACTION, token_step["uses"])
+    assert_equal("${{ vars.TAP_APP_ID }}", token_step.dig("with", "app-id"))
+    assert_equal("${{ secrets.TAP_APP_PRIVATE_KEY }}", token_step.dig("with", "private-key"))
+    assert_equal("runewarp", token_step.dig("with", "owner"))
+    assert_equal("homebrew-tap", token_step.dig("with", "repositories"))
+    assert_includes(hb_steps.fetch("Verify Homebrew tap access")["run"], "repos/runewarp/homebrew-tap")
+    assert_includes(hb_steps.fetch("Publish Homebrew formula")["run"], "./scripts/publish-homebrew-tap")
+
+    assert_equal(["verify-release"], homebrew_dry["needs"])
+    assert_nil(homebrew_dry["environment"], "dry run must not use release environment")
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'true'", homebrew_dry["if"])
+    refute_includes(YAML.dump(homebrew_dry), "secrets.")
+    assert_includes(steps_named(homebrew_dry).fetch("Dry-run Homebrew formula")["run"], "./scripts/publish-homebrew-tap")
+    assert_includes(steps_named(homebrew_dry).fetch("Dry-run Homebrew formula")["run"], "--dry-run")
+
+    assert_equal(%w[verify-release homebrew], homebrew_verify["needs"])
+    assert_nil(homebrew_verify["environment"])
+    assert_equal({ "contents" => "read" }, homebrew_verify["permissions"])
+    refute_includes(YAML.dump(homebrew_verify), "secrets.")
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_homebrew == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.homebrew.result == 'success'", homebrew_verify["if"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
+        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
+      ],
+      homebrew_verify.dig("strategy", "matrix", "include")
+    )
+    verify_run = steps_named(homebrew_verify).fetch("Verify published Homebrew formula")["run"]
+    assert_includes(verify_run, "brew install runewarp/tap/runewarp")
+    assert_includes(verify_run, "brew uninstall runewarp/tap/runewarp")
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments

@@ -1,0 +1,55 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "fileutils"
+require_relative "lib/runewarp"
+
+USAGE = "render-homebrew-formula --version VERSION --manifest PATH --url-base URL_BASE [--repo-root PATH] [--out PATH]"
+
+Runewarp::Core.run_cli do
+  version = nil
+  manifest = nil
+  url_base = nil
+  repo_root = File.expand_path("..", __dir__)
+  out_path = nil
+
+  args = ARGV.dup
+  while (arg = args.shift)
+    case arg
+    when "--version"
+      version = args.shift
+    when "--manifest"
+      manifest = args.shift
+    when "--url-base"
+      url_base = args.shift
+    when "--repo-root"
+      repo_root = args.shift
+    when "--out"
+      out_path = args.shift
+    else
+      Runewarp::Core.usage_error(USAGE)
+    end
+  end
+
+  if version.to_s.empty? || manifest.to_s.empty? || url_base.to_s.empty?
+    Runewarp::Core.usage_error(USAGE)
+  end
+
+  rendered = Runewarp::Homebrew.render(
+    version: version,
+    manifest_path: manifest,
+    url_base: url_base,
+    repo_root: repo_root
+  )
+
+  if out_path && !out_path.empty?
+    Runewarp::Core.section("Rendering Homebrew formula")
+    FileUtils.mkdir_p(File.dirname(out_path))
+    File.write(out_path, rendered, encoding: "utf-8")
+    Runewarp::Core.note("Version: #{version}")
+    Runewarp::Core.note("Output: #{out_path}")
+    Runewarp::Core.success("rendered #{out_path}")
+  else
+    $stdout.write(rendered)
+  end
+end

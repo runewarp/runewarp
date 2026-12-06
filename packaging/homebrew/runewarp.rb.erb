@@ -1,0 +1,44 @@
+class Runewarp < Formula
+  desc <%= description.inspect %>
+  homepage <%= homepage.inspect %>
+<% if explicit_version -%>
+  version <%= version.inspect %>
+<% end -%>
+  license <%= license.inspect %>
+
+  head do
+    url <%= head_url.inspect %>, branch: "main"
+    depends_on "rust" => :build
+  end
+
+  on_macos do
+    on_arm do
+      url <%= macos_arm_url.inspect %>
+      sha256 <%= macos_arm_sha256.inspect %>
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url <%= linux_arm_url.inspect %>
+      sha256 <%= linux_arm_sha256.inspect %>
+    end
+
+    on_intel do
+      url <%= linux_intel_url.inspect %>
+      sha256 <%= linux_intel_sha256.inspect %>
+    end
+  end
+
+  def install
+    if build.head?
+      system "cargo", "install", *std_cargo_args
+    else
+      bin.install "runewarp"
+    end
+  end
+
+  test do
+    assert_match(/\Arunewarp \d+\.\d+\.\d+/, shell_output("#{bin}/runewarp --version"))
+  end
+end

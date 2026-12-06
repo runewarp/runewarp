@@ -969,6 +969,7 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(YAML.dump(candidate), "secrets.")
 
     steps = steps_named(candidate)
+    assert_includes(steps.fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
     download = steps.fetch("Download verified release archives")
     assert_equal("${{ needs.archives.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
     assert_equal("${{ needs.archives.outputs.bundle_run_id }}", download.dig("with", "run-id"))
@@ -978,9 +979,9 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(validate_run, "useradd -m builder")
     assert_includes(validate_run, "./scripts/render-aur-package")
     assert_includes(validate_run, "file://$PWD/dist")
-    assert_includes(validate_run, "file://$PWD")
+    assert_includes(validate_run, "file://$work_dir/source.git")
     assert_includes(validate_run, "makepkg --printsrcinfo")
-    assert_includes(validate_run, "namcap")
+    assert_includes(validate_run, "runuser -u builder -- namcap")
     assert_includes(validate_run, "sha256sums_aarch64")
     assert_includes(validate_run, "pacman -U --noconfirm")
     assert_includes(validate_run, "--ask=4")
@@ -996,10 +997,13 @@ class WorkflowContractTest < Minitest::Test
     jobs = workflow.fetch("jobs")
 
     %w[
+      .github/workflows/publish.yml
       packaging/aur/runewarp-bin/PKGBUILD.erb
       packaging/aur/runewarp/PKGBUILD.erb
       scripts/render-aur-package
       scripts/publish-aur-package
+      scripts/lib/runewarp.rb
+      scripts/lib/runewarp/publish_release.rb
       scripts/lib/runewarp/aur.rb
     ].each do |path|
       assert_includes(paths, path)
@@ -1014,9 +1018,11 @@ class WorkflowContractTest < Minitest::Test
     assert_equal({ "contents" => "read", "actions" => "read" }, candidate["permissions"])
     refute_includes(YAML.dump(candidate), "secrets.")
 
+    assert_includes(steps_named(candidate).fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
     validate_run = steps_named(candidate).fetch("Validate AUR candidate packages")["run"]
+    assert_includes(validate_run, "file://$work_dir/source.git")
     assert_includes(validate_run, "makepkg --printsrcinfo")
-    assert_includes(validate_run, "namcap")
+    assert_includes(validate_run, "runuser -u builder -- namcap")
     assert_includes(validate_run, "--ask=4")
     assert_includes(validate_run, "pacman -Rns --noconfirm runewarp")
   end
@@ -1040,9 +1046,10 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(1, aur.dig("strategy", "max-parallel"))
 
     aur_steps = steps_named(aur)
+    assert_includes(aur_steps.fetch("Install Arch build and publish tools")["run"], "ruby-stdlib")
     validate_step = aur_steps.fetch("Validate AUR package")
     assert_includes(validate_step["run"], "makepkg --printsrcinfo")
-    assert_includes(validate_step["run"], "namcap")
+    assert_includes(validate_step["run"], "runuser -u builder -- namcap")
     assert_includes(validate_step["run"], "pacman -U --noconfirm")
     assert_includes(validate_step["run"], "pacman -Rns --noconfirm")
 
@@ -1058,6 +1065,8 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_aur == 'true' && needs.verify-release.outputs.dry_run == 'true'", aur_dry["if"])
     assert_equal(%w[runewarp-bin runewarp], aur_dry.dig("strategy", "matrix", "package"))
     refute_includes(YAML.dump(aur_dry), "secrets.")
+    assert_includes(steps_named(aur_dry).fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
+    assert_includes(steps_named(aur_dry).fetch("Validate AUR package")["run"], "runuser -u builder -- namcap")
     dry_publish_step = steps_named(aur_dry).fetch("Dry-run AUR package publish")
     assert_includes(dry_publish_step["run"], "./scripts/publish-aur-package")
     assert_includes(dry_publish_step["run"], "--dry-run")

@@ -77,7 +77,7 @@ module Runewarp
       desc[0].upcase + desc[1..]
     end
 
-    def parse_manifest(manifest_path, version)
+    def parse_manifest(manifest_path, version, targets: ReleaseArchives::TARGETS)
       Core.die("manifest #{manifest_path} is missing") unless File.file?(manifest_path.to_s)
 
       entries = {}
@@ -92,7 +92,7 @@ module Runewarp
         entries[name] = digest
       end
 
-      ReleaseArchives::TARGETS.each_with_object({}) do |target, result|
+      targets.each_with_object({}) do |target, result|
         archive = ReleaseArchives.archive_name(version, target)
         digest = entries[archive]
         Core.die("manifest #{manifest_path} is missing #{archive}") if digest.nil?

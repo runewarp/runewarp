@@ -214,6 +214,10 @@ class AurTest < Minitest::Test
       warn("fake makepkg only supports --printsrcinfo, got #{ARGV.inspect}")
       exit 1
     end
+    if ENV.key?("AUR_SSH_PRIVATE_KEY")
+      warn("AUR_SSH_PRIVATE_KEY leaked into makepkg environment")
+      exit 1
+    end
 
     pkgbuild = File.read("PKGBUILD", encoding: "utf-8")
     pkgname = pkgbuild[/^pkgname=(\S+)/, 1]
@@ -306,6 +310,9 @@ class AurTest < Minitest::Test
     Dir.mktmpdir("aur-ssh-env") do |dir|
       env = Runewarp::Aur.build_ssh_env(dir, private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----")
       cmd = env.fetch("GIT_SSH_COMMAND")
+      assert_includes(cmd, "-F /dev/null")
+      assert_includes(cmd, "GlobalKnownHostsFile=/dev/null")
+      assert_includes(cmd, "HostKeyAlgorithms=ssh-ed25519")
       assert_includes(cmd, "StrictHostKeyChecking=yes")
       assert_includes(cmd, "IdentitiesOnly=yes")
       assert_includes(cmd, "BatchMode=yes")
@@ -315,8 +322,29 @@ class AurTest < Minitest::Test
       assert_equal(0o600, File.stat(known_hosts).mode & 0o777)
       assert_equal(0o600, File.stat(File.join(dir, "aur_id_key")).mode & 0o777)
 
+      # Verify effective OpenSSH client resolution ignores ambient config and global known hosts.
+      ssh_args = Shellwords.split(cmd)[1..]
+      effective = run_command("ssh", "-G", *ssh_args, "aur@aur.archlinux.org")
+      assert(effective.success?, effective.stderr)
+      assert_match(/^stricthostkeychecking (?:yes|true)$/, effective.stdout)
+      assert_includes(effective.stdout, "identitiesonly yes\n")
+      assert_includes(effective.stdout, "batchmode yes\n")
+      assert_includes(effective.stdout, "globalknownhostsfile /dev/null\n")
+      assert_includes(effective.stdout, "userknownhostsfile #{known_hosts}\n")
+      assert_includes(effective.stdout, "hostkeyalgorithms ssh-ed25519\n")
+
       assert_raises(Runewarp::Error) { Runewarp::Aur.build_ssh_env(dir, private_key: "") }
     end
+  end
+
+  def test_alpm_version_ordering_matches_pacman_vercmp_and_epoch
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0.a", "1.0.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1.0.0", "1.0.0.a"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("1:0.1.0", "2.0.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("2.0.0", "1:0.1.0"), :<, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0dev", "0.3.0"), :>, 0)
+    assert_operator(Runewarp::Aur.alpm_vercmp("0.4.0", "0.4.0dev"), :>, 0)
+    assert_equal(0, Runewarp::Aur.alpm_vercmp("0.3.0", "0.3.0"))
   end
 
   def test_preflight_ownership_enforces_maintainer_and_allow_create
@@ -432,28 +460,35 @@ class AurTest < Minitest::Test
         assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgrel=2\n")
         assert_includes(git_out(bare, "show", "master:.SRCINFO"), "pkgrel = 2")
 
-        # 5. Stale extra tracked file triggers removal + pkgrel bump to 3
+        # 5. Unexpected tracked file (including spaces) fails closed without deleting it
         scratch = File.join(dir, "scratch")
         system("git", "clone", "-q", bare, scratch, exception: true)
-        File.write(File.join(scratch, "stale.patch"), "old\n", encoding: "utf-8")
-        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "stale.patch", exception: true)
-        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "add stale", exception: true)
+        File.write(File.join(scratch, "my extra.patch"), "keep\n", encoding: "utf-8")
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "my extra.patch", exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "add extra", exception: true)
         system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
+        sha_with_extra = git_out(bare, "rev-parse", "refs/heads/master")
 
-        cleaned = Runewarp::Aur.publish!(
-          package: "runewarp-bin",
-          version: "0.3.0",
-          manifest_path: manifest_030_alt,
-          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
-          remote_url: bare,
-          allow_create: false,
-          dry_run: false,
-          repo_root: REPO_ROOT,
-          rpc_fetcher: owned_rpc
-        )
-        assert_equal(:updated, cleaned[:status])
-        assert_equal(3, cleaned[:pkgrel])
-        assert_equal(%w[.SRCINFO PKGBUILD], git_out(bare, "ls-tree", "--name-only", "master").lines.map(&:strip).sort)
+        err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.3.0",
+            manifest_path: manifest_030_alt,
+            url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+            remote_url: bare,
+            allow_create: false,
+            dry_run: false,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(err.message, "my extra.patch")
+        assert_equal(sha_with_extra, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # Clean up extra file so subsequent version upgrade/downgrade checks proceed
+        system("git", "-C", scratch, "rm", "-q", "my extra.patch", exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "remove extra", exception: true)
+        system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
 
         # 6. Higher version resets pkgrel to 1
         upgraded = Runewarp::Aur.publish!(
@@ -472,7 +507,7 @@ class AurTest < Minitest::Test
         sha_040 = git_out(bare, "rev-parse", "refs/heads/master")
         assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgver=0.4.0\npkgrel=1\n")
 
-        # 7. Lower version refused in both dry-run and real mode
+        # 7. Lower version (and higher epoch) refused in both dry-run and real mode
         [true, false].each do |dry_run|
           err = assert_raises(Runewarp::Error) do
             Runewarp::Aur.publish!(
@@ -491,6 +526,29 @@ class AurTest < Minitest::Test
           assert_includes(err.message, "0.4.0")
         end
         assert_equal(sha_040, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # Epoch=1 in existing PKGBUILD blocks epoch-0 publish even with numerically higher pkgver
+        system("git", "-C", scratch, "pull", "-q", "origin", "master", exception: true)
+        pkgbuild_path = File.join(scratch, "PKGBUILD")
+        File.write(pkgbuild_path, File.read(pkgbuild_path, encoding: "utf-8").sub("pkgver=0.4.0\n", "epoch=1\npkgver=0.1.0\n"), encoding: "utf-8")
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "add", "PKGBUILD", exception: true)
+        system("git", "-C", scratch, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "set epoch", exception: true)
+        system("git", "-C", scratch, "push", "-q", "origin", "master", exception: true)
+
+        epoch_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.4.0",
+            manifest_path: manifest_040,
+            url_base: "https://github.com/runewarp/runewarp/releases/download/v0.4.0",
+            remote_url: bare,
+            allow_create: false,
+            dry_run: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(epoch_err.message, "1:0.1.0")
       end
     end
   end
@@ -536,7 +594,7 @@ class AurTest < Minitest::Test
           assert_includes(dry.stderr, "Dry run")
           refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
 
-          # Real push with --allow-create pushes master
+          # Real push with --allow-create pushes master and strips AUR_SSH_PRIVATE_KEY from makepkg env
           real = run_command(
             ruby_script("scripts", "publish-aur-package"),
             "--package", "runewarp",
@@ -544,7 +602,8 @@ class AurTest < Minitest::Test
             "--commit", RELEASE_COMMIT,
             "--remote-url", bare,
             "--rpc-url", rpc_url,
-            "--allow-create"
+            "--allow-create",
+            env: { "AUR_SSH_PRIVATE_KEY" => "should-not-leak-to-makepkg" }
           )
           assert(real.success?, real.stderr)
           assert_includes(real.stderr, "done:")

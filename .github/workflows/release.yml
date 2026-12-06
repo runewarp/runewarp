@@ -373,7 +373,7 @@ jobs:
       actions: read
     steps:
       - name: Install Arch build and validation tools
-        run: pacman -Syu --noconfirm --needed git ruby namcap rust
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust
 
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -393,6 +393,7 @@ jobs:
           path: dist
 
       - name: Validate AUR candidate packages
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
           RELEASE_COMMIT: ${{ needs.gate.outputs.release_commit }}
@@ -407,6 +408,9 @@ jobs:
           trap cleanup EXIT
 
           mkdir -p "$work_dir/runewarp-bin" "$work_dir/runewarp"
+          git init --bare -q "$work_dir/source.git"
+          git -c safe.directory="$PWD" push -q "$work_dir/source.git" "${RELEASE_COMMIT}:refs/heads/release-candidate"
+
           ./scripts/render-aur-package \
             --package runewarp-bin \
             --version "$RELEASE_VERSION" \
@@ -419,17 +423,16 @@ jobs:
             --package runewarp \
             --version "$RELEASE_VERSION" \
             --commit "$RELEASE_COMMIT" \
-            --git-url "file://$PWD" \
+            --git-url "file://$work_dir/source.git" \
             --repo-root "$PWD" \
             --out "$work_dir/runewarp/PKGBUILD"
 
           chown -R builder:builder "$work_dir"
-          su -s /bin/bash builder -c "git config --global --add safe.directory '*'"
 
           run_namcap() {
             local target="$1"
             local output
-            output="$(namcap "$target")"
+            output="$(runuser -u builder -- namcap "$target")"
             printf '%s\n' "$output"
             if printf '%s\n' "$output" | grep -Eq '^([^[:space:]]+|PKGBUILD \([^)]+\)) E:'; then
               printf 'error: namcap reported errors for %s\n' "$target" >&2

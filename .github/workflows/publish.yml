@@ -466,7 +466,7 @@ jobs:
       contents: read
     steps:
       - name: Install Arch build and publish tools
-        run: pacman -Syu --noconfirm --needed git ruby namcap rust openssh github-cli
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust openssh github-cli
 
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -486,6 +486,7 @@ jobs:
           gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern "runewarp-${RELEASE_VERSION}-sha256sums.txt" --dir dist
 
       - name: Validate AUR package
+        shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
           REPOSITORY: ${{ github.repository }}
@@ -529,7 +530,7 @@ jobs:
           run_namcap() {
             local target="$1"
             local output
-            output="$(namcap "$target")"
+            output="$(runuser -u builder -- namcap "$target")"
             printf '%s\n' "$output"
             if printf '%s\n' "$output" | grep -Eq '^([^[:space:]]+|PKGBUILD \([^)]+\)) E:'; then
               printf 'error: namcap reported errors for %s\n' "$target" >&2
@@ -558,6 +559,7 @@ jobs:
           pacman -Rns --noconfirm "$PACKAGE"
 
       - name: Publish AUR package
+        shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
           REPOSITORY: ${{ github.repository }}
@@ -608,7 +610,7 @@ jobs:
       contents: read
     steps:
       - name: Install Arch build and validation tools
-        run: pacman -Syu --noconfirm --needed git ruby namcap rust github-cli
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust github-cli
 
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -628,6 +630,7 @@ jobs:
           gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern "runewarp-${RELEASE_VERSION}-sha256sums.txt" --dir dist
 
       - name: Validate AUR package
+        shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
           REPOSITORY: ${{ github.repository }}
@@ -671,7 +674,7 @@ jobs:
           run_namcap() {
             local target="$1"
             local output
-            output="$(namcap "$target")"
+            output="$(runuser -u builder -- namcap "$target")"
             printf '%s\n' "$output"
             if printf '%s\n' "$output" | grep -Eq '^([^[:space:]]+|PKGBUILD \([^)]+\)) E:'; then
               printf 'error: namcap reported errors for %s\n' "$target" >&2
@@ -700,6 +703,7 @@ jobs:
           pacman -Rns --noconfirm "$PACKAGE"
 
       - name: Dry-run AUR package publish
+        shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
           REPOSITORY: ${{ github.repository }}

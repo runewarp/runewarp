@@ -136,27 +136,7 @@ module Runewarp
     end
 
     def parse_linux_manifest(manifest_path, version)
-      Core.die("manifest #{manifest_path} is missing") unless File.file?(manifest_path.to_s)
-
-      entries = {}
-      File.readlines(manifest_path, chomp: true, encoding: "utf-8").each do |line|
-        next if line.strip.empty?
-
-        match = line.match(/\A(\h{64})  (\S+)\z/)
-        Core.die("invalid manifest line in #{manifest_path}: #{line.inspect}") unless match
-
-        digest, name = match.captures
-        Core.die("duplicate manifest entry for #{name}") if entries.key?(name)
-        entries[name] = digest
-      end
-
-      LINUX_TARGETS.each_with_object({}) do |target, result|
-        archive = ReleaseArchives.archive_name(version, target)
-        digest = entries[archive]
-        Core.die("manifest #{manifest_path} is missing #{archive}") if digest.nil?
-
-        result[archive] = digest
-      end
+      Homebrew.parse_manifest(manifest_path, version, targets: LINUX_TARGETS)
     end
 
     def preflight_ownership!(package:, aur_account: DEFAULT_AUR_ACCOUNT, allow_create: false, rpc_url: AUR_RPC_URL, rpc_fetcher: nil)
@@ -219,18 +199,27 @@ module Runewarp
     def extract_pkgbuild_version(content)
       pkgver_matches = content.scan(/^pkgver=([^\s#]+)/).flatten
       pkgrel_matches = content.scan(/^pkgrel=([^\s#]+)/).flatten
+      epoch_matches = content.scan(/^epoch=([^\s#]+)/).flatten
       Core.die("could not determine existing pkgver from PKGBUILD") unless pkgver_matches.length == 1
       Core.die("could not determine existing pkgrel from PKGBUILD") unless pkgrel_matches.length == 1
+      Core.die("ambiguous epoch in PKGBUILD") if epoch_matches.length > 1
 
       pkgver = pkgver_matches.first.gsub(/\A['"]|['"]\z/, "")
       pkgrel = validate_pkgrel!(pkgrel_matches.first.gsub(/\A['"]|['"]\z/, ""))
-      [pkgver, pkgrel]
+      epoch = if epoch_matches.empty?
+        0
+      else
+        epoch_str = epoch_matches.first.gsub(/\A['"]|['"]\z/, "")
+        Core.die("invalid epoch in PKGBUILD: #{epoch_str.inspect}") unless epoch_str.match?(/\A\d+\z/)
+        epoch_str.to_i
+      end
+      [pkgver, pkgrel, epoch]
     end
 
     def generate_srcinfo!(pkgbuild_content)
       Core.with_temp_dir("aur-srcinfo") do |dir|
         File.write(File.join(dir, "PKGBUILD"), pkgbuild_content, encoding: "utf-8")
-        Shell.capture!("makepkg", "--printsrcinfo", chdir: dir)
+        Shell.capture!("makepkg", "--printsrcinfo", chdir: dir, env: { "AUR_SSH_PRIVATE_KEY" => nil })
       end
     end
 
@@ -250,14 +239,27 @@ module Runewarp
 
       ssh_cmd = [
         "ssh",
+        "-F", "/dev/null",
         "-i", Shellwords.escape(key_path),
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=yes",
+        "-o", "GlobalKnownHostsFile=/dev/null",
         "-o", "UserKnownHostsFile=#{Shellwords.escape(known_hosts_path)}",
+        "-o", "HostKeyAlgorithms=#{AUR_SSH_HOST_KEY_TYPE}",
         "-o", "BatchMode=yes"
       ].join(" ")
 
       { "GIT_SSH_COMMAND" => ssh_cmd }
+    end
+
+    def with_git_ssh_env(remote_url, private_key:)
+      unless remote_url.start_with?("ssh://")
+        return yield({})
+      end
+
+      Core.with_temp_dir("aur-ssh") do |ssh_dir|
+        yield build_ssh_env(ssh_dir, private_key: private_key)
+      end
     end
 
     def publish!(
@@ -309,21 +311,26 @@ module Runewarp
       end
 
       Core.with_temp_dir("aur-publish-#{pkg}") do |work_dir|
-        git_env = if resolved_remote.start_with?("ssh://")
-          build_ssh_env(work_dir, private_key: ssh_private_key)
-        else
-          {}
-        end
-
         repo_dir = File.join(work_dir, pkg)
         if dry_run && preflight[:status] == :absent && resolved_remote.start_with?("https://")
           Shell.capture!("git", "init", "-q", "-b", "master", repo_dir)
         else
-          Shell.capture!("git", "clone", resolved_remote, repo_dir, env: git_env)
+          with_git_ssh_env(resolved_remote, private_key: ssh_private_key) do |git_env|
+            Shell.capture!("git", "clone", resolved_remote, repo_dir, env: git_env)
+          end
         end
 
         empty_repo = !git_succeeds?(repo_dir, "rev-parse", "--verify", "HEAD")
-        existing_tracked = empty_repo ? [] : Shell.capture!("git", "-C", repo_dir, "ls-files").lines.map(&:strip).reject(&:empty?).sort
+        existing_tracked = if empty_repo
+          []
+        else
+          Shell.capture!("git", "-C", repo_dir, "ls-files", "-z").split("\0").reject(&:empty?).sort
+        end
+        unexpected_tracked = existing_tracked - %w[PKGBUILD .SRCINFO]
+        unless unexpected_tracked.empty?
+          Core.die("refusing to modify AUR repository #{pkg} containing unexpected tracked file(s): #{unexpected_tracked.join(', ')}")
+        end
+
         existing_files = existing_tracked.each_with_object({}) do |rel_path, map|
           full_path = File.join(repo_dir, rel_path)
           map[rel_path] = File.file?(full_path) ? File.read(full_path, encoding: "utf-8") : nil
@@ -350,10 +357,11 @@ module Runewarp
         desired_files = nil
 
         if !empty_repo && existing_files.key?("PKGBUILD")
-          existing_pkgver, existing_pkgrel = extract_pkgbuild_version(existing_files.fetch("PKGBUILD"))
-          cmp = compare_versions(target_pkgver, existing_pkgver)
+          existing_pkgver, existing_pkgrel, existing_epoch = extract_pkgbuild_version(existing_files.fetch("PKGBUILD"))
+          existing_full_ver = existing_epoch > 0 ? "#{existing_epoch}:#{existing_pkgver}" : existing_pkgver
+          cmp = compare_versions(target_pkgver, existing_full_ver)
           if cmp < 0
-            Core.die("refusing to downgrade AUR package #{pkg} from #{existing_pkgver} to #{target_pkgver}")
+            Core.die("refusing to downgrade AUR package #{pkg} from #{existing_full_ver} to #{target_pkgver}")
           elsif cmp == 0
             candidate_files = render_pair.call(existing_pkgrel)
             if tracked_files_equal?(existing_files, candidate_files)
@@ -379,11 +387,6 @@ module Runewarp
 
         Shell.capture!("git", "-C", repo_dir, "checkout", "-B", "master") if empty_repo
 
-        stale_files = existing_tracked - desired_files.keys
-        unless stale_files.empty?
-          Shell.capture!("git", "-C", repo_dir, "rm", "-f", "--", *stale_files)
-        end
-
         desired_files.each do |rel_path, content|
           File.write(File.join(repo_dir, rel_path), content, encoding: "utf-8")
         end
@@ -397,7 +400,9 @@ module Runewarp
           "GIT_COMMITTER_EMAIL" => COMMIT_AUTHOR_EMAIL
         }
         Shell.capture!("git", "-C", repo_dir, "commit", "-m", commit_message, env: commit_env)
-        Shell.capture!("git", "-C", repo_dir, "push", "origin", "HEAD:refs/heads/master", env: git_env)
+        with_git_ssh_env(resolved_remote, private_key: ssh_private_key) do |git_env|
+          Shell.capture!("git", "-C", repo_dir, "push", "origin", "HEAD:refs/heads/master", env: git_env)
+        end
 
         status = empty_repo ? :created : :updated
         Core.success("#{empty_repo ? 'published' : 'updated'} AUR package #{pkg} #{target_pkgver}-#{target_pkgrel}")
@@ -406,7 +411,97 @@ module Runewarp
     end
 
     def compare_versions(left, right)
-      Gem::Version.new(left) <=> Gem::Version.new(right)
+      if Core.command_available?("vercmp")
+        out = Shell.capture!("vercmp", left.to_s, right.to_s).strip
+        return out.to_i
+      end
+
+      alpm_vercmp(left.to_s, right.to_s)
+    end
+
+    # Pure-Ruby fallback matching libalpm's vercmp ([epoch:]pkgver[-pkgrel]) for hosts without vercmp.
+    def alpm_vercmp(left, right)
+      return 0 if left == right
+
+      left_epoch, left_ver, left_rel = split_alpm_evr(left)
+      right_epoch, right_ver, right_rel = split_alpm_evr(right)
+
+      cmp = rpmvercmp(left_epoch, right_epoch)
+      return cmp unless cmp == 0
+
+      cmp = rpmvercmp(left_ver, right_ver)
+      return cmp unless cmp == 0
+
+      return 0 if left_rel.nil? || right_rel.nil?
+
+      rpmvercmp(left_rel, right_rel)
+    end
+
+    def split_alpm_evr(raw)
+      str = raw.to_s
+      if str.include?(":")
+        epoch, rest = str.split(":", 2)
+        epoch = "0" if epoch.empty?
+      else
+        epoch = "0"
+        rest = str
+      end
+
+      if rest.include?("-")
+        idx = rest.rindex("-")
+        ver = rest[0...idx]
+        rel = rest[(idx + 1)..]
+      else
+        ver = rest
+        rel = nil
+      end
+      [epoch, ver, rel]
+    end
+
+    def rpmvercmp(a, b)
+      return 0 if a == b
+
+      i = 0
+      j = 0
+      while i < a.length && j < b.length
+        sep_a_start = i
+        i += 1 while i < a.length && !a[i].match?(/[0-9A-Za-z]/)
+        sep_b_start = j
+        j += 1 while j < b.length && !b[j].match?(/[0-9A-Za-z]/)
+
+        if (i - sep_a_start) != (j - sep_b_start)
+          return (i - sep_a_start) < (j - sep_b_start) ? -1 : 1
+        end
+
+        break if i >= a.length || j >= b.length
+
+        a_digit = a[i].match?(/[0-9]/)
+        b_digit = b[j].match?(/[0-9]/)
+        return a_digit ? 1 : -1 if a_digit != b_digit
+
+        seg_a_start = i
+        seg_b_start = j
+        if a_digit
+          i += 1 while i < a.length && a[i].match?(/[0-9]/)
+          j += 1 while j < b.length && b[j].match?(/[0-9]/)
+          seg_a = a[seg_a_start...i].sub(/\A0+/, "")
+          seg_b = b[seg_b_start...j].sub(/\A0+/, "")
+          return seg_a.length <=> seg_b.length unless seg_a.length == seg_b.length
+          return seg_a <=> seg_b unless seg_a == seg_b
+        else
+          i += 1 while i < a.length && a[i].match?(/[A-Za-z]/)
+          j += 1 while j < b.length && b[j].match?(/[A-Za-z]/)
+          seg_a = a[seg_a_start...i]
+          seg_b = b[seg_b_start...j]
+          return seg_a <=> seg_b unless seg_a == seg_b
+        end
+      end
+
+      return 0 if i >= a.length && j >= b.length
+      if i >= a.length
+        return b[j].match?(/[A-Za-z]/) ? 1 : -1
+      end
+      a[i].match?(/[A-Za-z]/) ? -1 : 1
     end
 
     def tracked_files_equal?(existing_files, desired_files)

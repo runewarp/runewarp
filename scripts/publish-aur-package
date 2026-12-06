@@ -6,6 +6,7 @@ require_relative "lib/runewarp"
 USAGE = "publish-aur-package --package PACKAGE --version VERSION [--aur-account ACCOUNT] [--manifest PATH --url-base URL_BASE | --commit SHA [--git-url URL]] [--remote-url URL] [--rpc-url URL] [--repo-root PATH] [--allow-create] [--dry-run]"
 
 Runewarp::Core.run_cli do
+  ssh_private_key = ENV.delete("AUR_SSH_PRIVATE_KEY")
   package = nil
   version = nil
   aur_account = ENV["AUR_ACCOUNT"].to_s.strip
@@ -65,7 +66,7 @@ Runewarp::Core.run_cli do
     commit: commit,
     git_url: git_url,
     remote_url: remote_url,
-    ssh_private_key: ENV["AUR_SSH_PRIVATE_KEY"],
+    ssh_private_key: ssh_private_key,
     allow_create: allow_create,
     dry_run: dry_run,
     rpc_url: rpc_url,

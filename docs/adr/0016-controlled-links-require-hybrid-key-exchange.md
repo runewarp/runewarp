@@ -15,13 +15,13 @@ Hybrid key exchange protects recorded traffic against later decryption. It does 
 
 ## Failure reporting
 
-When a handshake fails because a peer lacks TLS 1.3 or X25519MLKEM768, each side says which peer must upgrade:
+When a handshake fails in a way that may mean a peer lacks TLS 1.3 or X25519MLKEM768, each side names the peer and the requirement:
 
-- A Relay logs `relay tunnel connection failed: Endpoint must upgrade to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)`.
-- An Endpoint logs `endpoint tunnel connection failed: ... Relay must upgrade to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)`.
-- A Managed session logs `managed session failed` with `control TLS handshake failed: Control must upgrade its TLS terminator to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)`.
+- A Relay logs `relay tunnel connection failed: Endpoint must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't`.
+- An Endpoint logs `endpoint tunnel connection failed: ... Relay must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't`.
+- A Managed session logs `managed session failed` with `control TLS handshake failed: Control's TLS terminator must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't`, followed by the TLS error.
 
-A side that detects the mismatch itself knows the cause. A side that receives a `handshake_failure`, `protocol_version` or `insufficient_security` alert infers it, since both peers share every other TLS 1.3 default.
+The messages state the requirement instead of claiming the cause. A `handshake_failure`, `protocol_version` or `insufficient_security` alert also covers other mismatches, such as cipher suites or signature schemes, so a side that only receives the alert can't be sure. Between Runewarp peers, which share every other TLS 1.3 default, the key exchange policy is the likely cause.
 
 ## Considered options
 

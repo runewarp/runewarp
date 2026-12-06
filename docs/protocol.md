@@ -145,7 +145,7 @@ Each **Endpoint instance** establishes one long-lived QUIC connection per effect
 Rules:
 
 - QUIC **0-RTT is disabled**
-- both peers require X25519MLKEM768 and fail closed against a peer without it, such as a 0.3 release; the Relay logs that the Endpoint must upgrade and the Endpoint logs that the Relay must upgrade ([ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md))
+- both peers require X25519MLKEM768 and fail closed against a peer without it, such as a 0.3 release; the Relay logs that the Endpoint must support it and the Endpoint logs that the Relay must support it ([ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md))
 - the hybrid ClientHello spans two 1,200-byte QUIC Initial datagrams; losing one costs a retransmission within the handshake timeout
 - when DNS returns multiple addresses, the Endpoint selects the first result in resolver order without preferring an address family
 - reconnect attempts re-resolve the hostname portion of each effective **Relay address** every time, including the first jittered retry window

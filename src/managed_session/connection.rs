@@ -51,7 +51,7 @@ impl fmt::Display for ConnectionError {
             Self::Connect(error) => write!(formatter, "control TCP connect failed: {error}"),
             Self::Tls(error) if is_key_exchange_policy_failure(error) => write!(
                 formatter,
-                "control TLS handshake failed: Control must upgrade its TLS terminator {}: {error}",
+                "control TLS handshake failed: Control's TLS terminator {}: {error}",
                 crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED
             ),
             Self::Tls(error) => write!(formatter, "control TLS handshake failed: {error}"),

@@ -67,12 +67,11 @@ pub(crate) fn controlled_client_config_builder() -> ConfigBuilder<ClientConfig, 
         .expect(TLS13_SUPPORTED)
 }
 
-/// Whether a failed controlled-link handshake most likely means the peer lacks TLS 1.3 or
-/// X25519MLKEM768.
+/// Whether a failed controlled-link handshake may mean the peer lacks TLS 1.3 or X25519MLKEM768.
 ///
-/// A failure this side detects is certain. A failure the peer reports arrives as an alert, and a
-/// handshake_failure or protocol_version alert from a peer means it found no common group or
-/// version, since both peers share the other TLS 1.3 defaults.
+/// A failure this side detects is certain. A failure the peer reports arrives as a
+/// handshake_failure, protocol_version or insufficient_security alert. Those alerts also cover
+/// other mismatches, such as cipher suites or signature schemes, so they are only likely.
 pub(crate) fn is_key_exchange_policy_failure(error: &rustls::Error) -> bool {
     use rustls::PeerIncompatible::{
         NoKxGroupsInCommon, ServerTlsVersionIsDisabledByOurConfig,
@@ -100,8 +99,10 @@ pub(crate) const KEY_EXCHANGE_POLICY_ALERTS: [AlertDescription; 3] = [
 ];
 
 /// What a controlled-link peer needs when [`is_key_exchange_policy_failure`] holds.
-pub(crate) const HYBRID_KEY_EXCHANGE_REQUIRED: &str =
-    "to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)";
+///
+/// A received alert can't prove the cause, so this states the requirement rather than claiming
+/// the peer lacks it.
+pub(crate) const HYBRID_KEY_EXCHANGE_REQUIRED: &str = "must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't";
 
 /// The aws-lc-rs default provider has cipher suites and key exchange groups for TLS 1.3 and
 /// TLS 1.2, so selecting the default versions cannot fail.

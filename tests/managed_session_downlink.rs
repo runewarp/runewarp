@@ -1312,7 +1312,7 @@ async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
             .with_target(false)
             .finish(),
     );
-    let expected = "control TLS handshake failed: Control must upgrade its TLS terminator to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)";
+    let expected = "control TLS handshake failed: Control's TLS terminator must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't: ";
 
     for tls in [ControlTls::ClassicalOnly, ControlTls::Tls12Only] {
         for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {

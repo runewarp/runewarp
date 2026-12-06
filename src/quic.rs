@@ -69,22 +69,18 @@ pub(crate) fn pinned_endpoint_auth_tls_crypto(
     private_key: PrivateKeyDer<'static>,
     admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<rustls::ServerConfig, QuicConfigError> {
-    Ok(pinned_endpoint_auth_tls_builder(admission)?.with_single_cert(cert_chain, private_key)?)
+    Ok(pinned_endpoint_auth_tls_builder(admission).with_single_cert(cert_chain, private_key)?)
 }
 
 pub(crate) fn pinned_endpoint_auth_tls_builder(
     admission: Arc<dyn EndpointIdentityAdmission>,
-) -> Result<
-    rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
-    QuicConfigError,
-> {
+) -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert> {
     let verifier = PinnedEndpointCertVerifier::new(
         admission,
         crate::crypto::provider().signature_verification_algorithms,
     );
     // Tunnel links are controlled links: TLS 1.3 with X25519MLKEM768 only.
-    Ok(crate::crypto::controlled_server_config_builder()
-        .with_client_cert_verifier(Arc::new(verifier)))
+    crate::crypto::controlled_server_config_builder().with_client_cert_verifier(Arc::new(verifier))
 }
 
 /// Pinned Endpoint identity of an authenticated QUIC connection's leaf certificate.

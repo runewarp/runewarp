@@ -161,7 +161,7 @@ Identity keys and trust material are loaded when establishing each new Managed-s
 
 Every TLS connection Runewarp makes or accepts uses rustls with the aws-lc-rs crypto provider, and only that provider. ring is not in the build. See [ADR 0015](adr/0015-aws-lc-rs-crypto-provider.md).
 
-- Controlled links require hybrid post-quantum key exchange and fail closed. Tunnel connections (both peers) and Managed sessions (to a Control server's TLS terminator) accept only TLS 1.3 with X25519MLKEM768. A peer without it fails the handshake, and the log names the peer that must upgrade. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
+- Controlled links require hybrid post-quantum key exchange and fail closed. Tunnel connections (both peers) and Managed sessions (to a Control server's TLS terminator) accept only TLS 1.3 with X25519MLKEM768. A peer without it fails the handshake, and the log names the peer and the requirement. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 - Uncontrolled links prefer X25519MLKEM768 and fall back to classical groups (P-384, X25519, P-256) and TLS 1.2 when the peer doesn't offer it. This applies to Visitor TLS termination, ACME, OTLP trace export, Relay certificate checks and other outbound HTTPS. A classical-only Visitor or server still connects.
 - Hybrid key exchange protects recorded traffic against later decryption by a quantum computer. It does not change authentication. Participant identities stay ECDSA P-256, the pinned Endpoint verifier still accepts only `ecdsa_secp256r1_sha256`, and certificate chains still use classical signatures.
 - Visitor TLS passthrough is unchanged. The Visitor and the Local backend negotiate end to end, and Runewarp never sees that handshake.

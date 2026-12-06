@@ -312,7 +312,7 @@ async fn relay_rejects_a_classical_only_endpoint_and_logs_why() -> Result<()> {
     )
     .await;
     assert!(classical.is_err(), "a classical-only Endpoint must fail");
-    let expected = "relay tunnel connection failed: Endpoint must upgrade to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) ";
+    let expected = "relay tunnel connection failed: Endpoint must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't ";
     let logged = || {
         logs.read()
             .lines()
@@ -391,7 +391,7 @@ async fn endpoint_rejects_a_classical_only_relay_and_says_why() -> Result<()> {
     assert!(!error.is_unauthorized_endpoint_identity());
     assert_eq!(
         error.to_string(),
-        "Relay must upgrade to support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768)"
+        "Relay must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't"
     );
     Ok(())
 }
@@ -512,18 +512,18 @@ async fn measure_tunnel_handshake_cost() -> Result<()> {
     const SAMPLES: usize = 100;
     let credentials = Credentials::generate()?;
     let server = quinn::Endpoint::server(credentials.relay_server_config()?, localhost())?;
-    let path = LossyPath::start(server.local_addr()?, false).await?;
     let client_config = credentials.endpoint_client_config()?;
-    let mut client = quinn::Endpoint::client(localhost())?;
-    client.set_default_client_config(client_config);
 
     let mut latencies = Vec::with_capacity(SAMPLES);
     let mut client_datagrams = Vec::with_capacity(SAMPLES);
     let mut server_datagrams = Vec::with_capacity(SAMPLES);
     let mut groups = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        let client_before = path.client_datagrams.load(Ordering::SeqCst);
-        let server_before = path.server_datagrams.load(Ordering::SeqCst);
+        // A fresh path and client socket per sample, so late packets from an earlier connection
+        // never reach this sample's counters.
+        let path = LossyPath::start(server.local_addr()?, false).await?;
+        let mut client = quinn::Endpoint::client(localhost())?;
+        client.set_default_client_config(client_config.clone());
         let started = Instant::now();
         let (relay, endpoint) = tokio::join!(accept_one(&server), async {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
@@ -532,8 +532,8 @@ async fn measure_tunnel_handshake_cost() -> Result<()> {
         });
         let (relay, endpoint) = (relay?, endpoint?);
         latencies.push(started.elapsed());
-        client_datagrams.push(path.client_datagrams.load(Ordering::SeqCst) - client_before);
-        server_datagrams.push(path.server_datagrams.load(Ordering::SeqCst) - server_before);
+        client_datagrams.push(path.client_datagrams.load(Ordering::SeqCst));
+        server_datagrams.push(path.server_datagrams.load(Ordering::SeqCst));
         groups.push(negotiated_group(&relay));
         endpoint.close(0u32.into(), b"done");
         relay.close(0u32.into(), b"done");
@@ -543,7 +543,7 @@ async fn measure_tunnel_handshake_cost() -> Result<()> {
     server_datagrams.sort_unstable();
     println!(
         "groups={:?} handshake latency p50={:?} p90={:?} max={:?}; \
-         datagrams until the Endpoint's handshake completed: Endpoint->Relay p50={} max={}, Relay->Endpoint p50={} max={}",
+         datagrams until both handshakes completed: Endpoint->Relay p50={} max={}, Relay->Endpoint p50={} max={}",
         groups.first(),
         latencies[SAMPLES / 2],
         latencies[SAMPLES * 9 / 10],

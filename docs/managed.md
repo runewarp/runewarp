@@ -86,7 +86,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 
 Each Managed session:
 
-1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control must upgrade its TLS terminator. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
+1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control's TLS terminator must support it. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 2. Presents a certificate built in memory from the role identity key and validates Control through the configured trust mode.
 3. Opens exactly one role-specific SSE downlink on that connection.
 4. Validates exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.

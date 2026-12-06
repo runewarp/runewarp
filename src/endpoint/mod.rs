@@ -109,7 +109,7 @@ impl fmt::Display for EndpointConnectError {
             Self::Handshake(error) if crate::quic::is_key_exchange_policy_failure(error) => {
                 write!(
                     formatter,
-                    "Relay must upgrade {}",
+                    "Relay {}",
                     crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED
                 )
             }

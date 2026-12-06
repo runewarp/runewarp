@@ -1114,10 +1114,7 @@ async fn register_tunnel_connection(
 /// The cause a Relay logs for a failed Tunnel handshake.
 fn tunnel_handshake_failure(error: &quinn::ConnectionError) -> String {
     if crate::quic::is_key_exchange_policy_failure(error) {
-        format!(
-            "Endpoint must upgrade {}",
-            crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED
-        )
+        format!("Endpoint {}", crate::crypto::HYBRID_KEY_EXCHANGE_REQUIRED)
     } else {
         error.to_string()
     }

@@ -54,7 +54,7 @@ pub fn make_relay_tunnel_h3_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     admission: Arc<dyn EndpointIdentityAdmission>,
 ) -> Result<quinn::ServerConfig, QuicConfigError> {
-    relay_config(pinned_endpoint_auth_tls_builder(admission)?.with_cert_resolver(resolver))
+    relay_config(pinned_endpoint_auth_tls_builder(admission).with_cert_resolver(resolver))
 }
 
 fn relay_config(

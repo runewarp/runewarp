@@ -119,7 +119,9 @@ module Runewarp
         Core.skipped("#{primary_image_ref} already holds the verified index; not promoting again")
       else
         tags = docker_tags.lines(chomp: true).reject(&:empty?)
-        planned = index_digest(registry.planned_index(tags: tags, source: source_ref))
+        # `docker buildx imagetools create --dry-run` prints the planned index with a
+        # single trailing newline; strip only that line ending before hashing.
+        planned = index_digest(registry.planned_index(tags: tags, source: source_ref).sub(/\r?\n\z/, ""))
         Core.die("promotion would publish another index than #{source_ref} (#{planned}); no tags were changed") unless planned == lineage.fetch("digest")
 
         registry.create_index(tags: tags, source: source_ref)

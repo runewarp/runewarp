@@ -430,13 +430,13 @@ impl VisitorAdmissionPermit {
 
 impl Drop for VisitorAdmissionPermit {
     fn drop(&mut self) {
+        let Some(source) = self.source else {
+            return;
+        };
         let mut sources = self
             .pending_visitors_by_source
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(source) = self.source else {
-            return;
-        };
         let Some(active) = sources.get_mut(&source) else {
             return;
         };
@@ -545,14 +545,20 @@ impl Drop for TunnelConnectionPermit {
 pub(crate) struct AdmissionLogGate {
     last_logged: Arc<Mutex<HashMap<AdmissionLogOutcome, Instant>>>,
     active: Arc<Mutex<HashSet<AdmissionLogOutcome>>>,
+    any_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AdmissionLogGate {
     fn should_log(&self, outcome: AdmissionLogOutcome, now: Instant) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(outcome);
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.insert(outcome);
+            self.any_active
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut last_logged = self
             .last_logged
             .lock()
@@ -568,10 +574,19 @@ impl AdmissionLogGate {
     }
 
     fn take_recovered(&self, outcome: AdmissionLogOutcome) -> bool {
-        self.active
+        if !self.any_active.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let mut active = self
+            .active
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&outcome)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = active.remove(&outcome);
+        if active.is_empty() {
+            self.any_active
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        removed
     }
 }
 
@@ -936,5 +951,26 @@ mod tests {
             AdmissionLogOutcome::TunnelHandshakeFailure,
             start + Duration::from_secs(9)
         ));
+    }
+
+    #[test]
+    fn admission_log_gate_recovers_all_active_outcomes_and_rearms() {
+        let gate = AdmissionLogGate::default();
+        let start = Instant::now();
+        let visitors = AdmissionLogOutcome::Saturation(AdmissionLimit::VisitorsGlobal);
+        let handshakes = AdmissionLogOutcome::Saturation(AdmissionLimit::Handshakes);
+
+        assert!(!gate.take_recovered(visitors));
+        assert!(gate.should_log(visitors, start));
+        assert!(gate.should_log(handshakes, start));
+        assert!(gate.take_recovered(visitors));
+        assert!(gate.take_recovered(handshakes));
+        assert!(!gate.take_recovered(visitors));
+        assert!(!gate.take_recovered(handshakes));
+
+        // Re-arming after the active set empties still reports recovery once.
+        assert!(gate.should_log(visitors, start + Duration::from_secs(10)));
+        assert!(gate.take_recovered(visitors));
+        assert!(!gate.take_recovered(visitors));
     }
 }

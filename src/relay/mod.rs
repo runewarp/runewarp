@@ -745,6 +745,10 @@ impl Relay {
         }));
         let mut public_cursor = 0;
         let mut tunnel_cursor = 0;
+        let mut tunnel_accepts: Vec<std::pin::Pin<Box<quinn::Accept<'_>>>> = tunnel_endpoints
+            .iter()
+            .map(|endpoint| Box::pin(endpoint.accept()))
+            .collect();
         let mut accept_backoff = AcceptBackoff::default();
         let mut accept_turn = AcceptTurn::default();
         let mut public_accept_not_before = None;
@@ -765,7 +769,7 @@ impl Relay {
                     &mut public_cursor,
                     public_accept_not_before,
                 ),
-                accept_tunnel_connections(&tunnel_endpoints, &mut tunnel_cursor),
+                poll_tunnel_connections(&tunnel_endpoints, &mut tunnel_accepts, &mut tunnel_cursor),
             )
             .await
             {
@@ -778,21 +782,39 @@ impl Relay {
                 }
                 NextRelayEvent::Shutdown => break,
                 NextRelayEvent::Visitor(accept_result) => {
-                    match process_public_accept(
-                        accept_result,
-                        &mut accept_backoff,
-                        &admission_policy,
-                        &visitor_intake,
-                        shutdown.clone(),
-                        &mut visitor_intakes,
-                        tunnel_events.relay_generation(),
-                    ) {
-                        Ok(not_before) => public_accept_not_before = not_before,
-                        Err(error) => {
-                            terminal_error = Some(error);
-                            let _ = shutdown.begin_fast();
+                    let mut current = Some(accept_result);
+                    let mut drained = 0usize;
+                    while let Some(result) = current.take() {
+                        match process_public_accept(
+                            result,
+                            &mut accept_backoff,
+                            &admission_policy,
+                            &visitor_intake,
+                            shutdown.clone(),
+                            &mut visitor_intakes,
+                            tunnel_events.relay_generation(),
+                        ) {
+                            Ok(not_before) => {
+                                public_accept_not_before = not_before;
+                                if not_before.is_some() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                terminal_error = Some(error);
+                                let _ = shutdown.begin_fast();
+                                break;
+                            }
+                        }
+                        drained += 1;
+                        if drained >= 32 {
                             break;
                         }
+                        current =
+                            try_accept_public_connection(&visitor_listeners, &mut public_cursor);
+                    }
+                    if terminal_error.is_some() {
+                        break;
                     }
                 }
                 NextRelayEvent::Tunnel(incoming) => {
@@ -839,6 +861,7 @@ impl Relay {
             readiness_probe.close().await;
         }
         drop(visitor_listeners);
+        drop(tunnel_accepts);
         drop(tunnel_endpoints);
         // A handshake cut short by shutdown records no outcome of its own.
         for _ in 0..handshakes.abort_and_join().await {
@@ -887,6 +910,24 @@ fn tunnel_server_config(
     config
 }
 
+fn try_accept_public_connection(
+    listeners: &[TcpListener],
+    cursor: &mut usize,
+) -> Option<io::Result<(tokio::net::TcpStream, SocketAddr)>> {
+    use futures_util::FutureExt as _;
+    std::future::poll_fn(|cx| {
+        for offset in 0..listeners.len() {
+            let index = (*cursor + offset) % listeners.len();
+            if let std::task::Poll::Ready(result) = listeners[index].poll_accept(cx) {
+                *cursor = (index + 1) % listeners.len();
+                return std::task::Poll::Ready(result);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .now_or_never()
+}
+
 // Poll every listener without spawning accept tasks or buffering accepted work ahead
 // of admission. Rotate after each accept so a busy address cannot starve its siblings.
 async fn accept_public_connections(
@@ -908,21 +949,25 @@ async fn accept_public_connections(
     .await
 }
 
-async fn accept_tunnel_connections(
-    endpoints: &[quinn::Endpoint],
+async fn poll_tunnel_connections<'a>(
+    endpoints: &'a [quinn::Endpoint],
+    accepts: &mut [std::pin::Pin<Box<quinn::Accept<'a>>>],
     cursor: &mut usize,
 ) -> Option<quinn::Incoming> {
-    // Quinn's accept future owns a Notify registration. Keep the futures alive
-    // across Pending polls so incoming packets can wake this accept loop.
-    let accepts = endpoints
-        .iter()
-        .cycle()
-        .skip(*cursor)
-        .take(endpoints.len())
-        .map(|endpoint| Box::pin(endpoint.accept()));
-    let (incoming, index, _) = futures_util::future::select_all(accepts).await;
-    *cursor = (*cursor + index + 1) % endpoints.len();
-    incoming
+    // Keep Quinn's Accept futures pinned across Visitor accepts so each Visitor
+    // does not reallocate and re-register Notify waiters on every Tunnel endpoint.
+    std::future::poll_fn(|cx| {
+        for offset in 0..accepts.len() {
+            let index = (*cursor + offset) % accepts.len();
+            if let std::task::Poll::Ready(incoming) = accepts[index].as_mut().poll(cx) {
+                accepts[index] = Box::pin(endpoints[index].accept());
+                *cursor = (index + 1) % accepts.len();
+                return std::task::Poll::Ready(incoming);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 async fn wait_before_public_accept(not_before: Option<tokio::time::Instant>) {

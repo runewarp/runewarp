@@ -360,7 +360,19 @@ impl EndpointTunnel {
                             .expect("idle maintenance owns an acquisition").await
                     }, if needs_idle => {
                         match permit {
-                            Ok(permit) => credits.offer(permit),
+                            Ok(permit) => {
+                                let deficit = credits.idle_deficit();
+                                let mut batch = Vec::with_capacity(deficit.max(1));
+                                batch.push(permit);
+                                let budget = credits.budget();
+                                while batch.len() < deficit {
+                                    match budget.clone().try_acquire_owned() {
+                                        Ok(extra) => batch.push(extra),
+                                        Err(_) => break,
+                                    }
+                                }
+                                credits.offer_batch(batch);
+                            }
                             Err(_) => break,
                         }
                         acquisition.set(Some(credits.budget().acquire_owned()));
@@ -373,21 +385,57 @@ impl EndpointTunnel {
                     () = credits.wait_released(), if next_readvertise.is_none() => continue,
                     _ = session_connection.closed() => break,
                 };
-                let Some(mut stream) = stream else {
+                let Some(first_stream) = stream else {
                     break;
                 };
                 use h3::quic::{BidiStream, RecvStream, SendStream};
-                if let Some(permit) = credits.assign() {
-                    let (send, recv) = stream.split();
-                    if assigned_sender
-                        .send(TunnelStream::new(recv, send, permit))
-                        .is_err()
-                    {
+                let mut closed_during_drain = false;
+                let mut current = Some(first_stream);
+                let mut drained = 0usize;
+                while let Some(mut stream) = current.take() {
+                    if let Some(permit) = credits.assign() {
+                        let (send, recv) = stream.split();
+                        if assigned_sender
+                            .send(TunnelStream::new(recv, send, permit))
+                            .is_err()
+                        {
+                            closed_during_drain = true;
+                            break;
+                        }
+                    } else {
+                        stream.reset(Code::H3_REQUEST_REJECTED.value());
+                        stream.stop_sending(Code::H3_REQUEST_REJECTED.value());
+                    }
+                    drained += 1;
+                    if drained >= 64 {
                         break;
                     }
-                } else {
-                    stream.reset(Code::H3_REQUEST_REJECTED.value());
-                    stream.stop_sending(Code::H3_REQUEST_REJECTED.value());
+                    match session.accept_bi().now_or_never() {
+                        Some(Some(next)) => current = Some(next),
+                        Some(None) => {
+                            closed_during_drain = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                if closed_during_drain {
+                    break;
+                }
+                // Immediately replenish idle credits for the drained batch in one Quinn update.
+                let deficit = credits.idle_deficit();
+                if deficit > 0 {
+                    let mut batch = Vec::with_capacity(deficit);
+                    let budget = credits.budget();
+                    while batch.len() < deficit {
+                        match budget.clone().try_acquire_owned() {
+                            Ok(permit) => batch.push(permit),
+                            Err(_) => break,
+                        }
+                    }
+                    if !batch.is_empty() {
+                        credits.offer_batch(batch);
+                    }
                 }
             }
             if session_connection.close_reason().is_none() {

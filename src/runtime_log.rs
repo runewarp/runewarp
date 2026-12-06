@@ -224,7 +224,20 @@ pub async fn shutdown_trace_export() {
     let _ = tokio::task::spawn_blocking(move || crate::trace_export::shutdown(&provider)).await;
 }
 
+fn event_level_enabled(level: EventLevel) -> bool {
+    match level {
+        EventLevel::Error => tracing::enabled!(tracing::Level::ERROR),
+        EventLevel::Warn => tracing::enabled!(tracing::Level::WARN),
+        EventLevel::Info => tracing::enabled!(tracing::Level::INFO),
+        EventLevel::Debug => tracing::enabled!(tracing::Level::DEBUG),
+        EventLevel::Trace => tracing::enabled!(tracing::Level::TRACE),
+    }
+}
+
 pub fn emit(level: EventLevel, message: &str) {
+    if !event_level_enabled(level) {
+        return;
+    }
     let correlated;
     let message = if let Some(context) =
         crate::relay_connection_log::current().filter(|_| message.starts_with("relay "))
@@ -262,17 +275,50 @@ pub fn relay_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) 
     }
 }
 
+fn relay_route_level(outcome: RelayRouteOutcome) -> EventLevel {
+    match outcome {
+        RelayRouteOutcome::NoActiveTunnelConnection | RelayRouteOutcome::MissingAcmeTlsConfig => {
+            EventLevel::Warn
+        }
+        RelayRouteOutcome::Forwarded
+        | RelayRouteOutcome::RejectedRelayHostname
+        | RelayRouteOutcome::RejectedUnauthorized
+        | RelayRouteOutcome::AcmeChallenge => EventLevel::Debug,
+    }
+}
+
+fn endpoint_route_level(outcome: &EndpointRouteOutcome<'_>) -> EventLevel {
+    match outcome {
+        EndpointRouteOutcome::Passthrough { .. } | EndpointRouteOutcome::Terminated { .. } => {
+            EventLevel::Debug
+        }
+        EndpointRouteOutcome::RejectedNoMatchingService
+        | EndpointRouteOutcome::BackendConnectFailed { .. }
+        | EndpointRouteOutcome::BackendWriteFailed { .. }
+        | EndpointRouteOutcome::MissingTlsConfig => EventLevel::Warn,
+    }
+}
+
 pub fn relay_route(public_hostname: &str, outcome: RelayRouteOutcome) {
+    if !event_level_enabled(relay_route_level(outcome)) {
+        return;
+    }
     let (level, message) = relay_route_event(public_hostname, outcome);
     emit(level, &message);
 }
 
 pub fn relay_route_rejected_client_hello(error: &ClientHelloError) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let (level, message) = relay_route_rejected_client_hello_event(error);
     emit(level, &message);
 }
 
 pub fn endpoint_route(public_hostname: &str, outcome: EndpointRouteOutcome<'_>) {
+    if !event_level_enabled(endpoint_route_level(&outcome)) {
+        return;
+    }
     let (level, message) = endpoint_route_event(public_hostname, outcome);
     emit(level, &message);
 }

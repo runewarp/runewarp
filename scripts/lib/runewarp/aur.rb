@@ -15,6 +15,8 @@ module Runewarp
   # ownership through the AUR RPC info endpoint, and publishes updates over SSH.
   module Aur
     PACKAGES = %w[runewarp-bin runewarp].freeze
+    STATIC_PACKAGES = %w[runewarp-git].freeze
+    PUBLISHABLE_PACKAGES = (PACKAGES + STATIC_PACKAGES).freeze
     TEMPLATES = {
       "runewarp-bin" => "packaging/aur/runewarp-bin/PKGBUILD.erb",
       "runewarp" => "packaging/aur/runewarp/PKGBUILD.erb"
@@ -139,9 +141,13 @@ module Runewarp
       Homebrew.parse_manifest(manifest_path, version, targets: LINUX_TARGETS)
     end
 
-    def preflight_ownership!(package:, aur_account: DEFAULT_AUR_ACCOUNT, allow_create: false, rpc_url: AUR_RPC_URL, rpc_fetcher: nil)
+    def preflight_ownership!(package:, aur_account: DEFAULT_AUR_ACCOUNT, allow_create: false, skip_if_absent: false, rpc_url: AUR_RPC_URL, rpc_fetcher: nil)
       pkg = package.to_s.strip
-      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PACKAGES.join(', ')})") unless PACKAGES.include?(pkg)
+      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PUBLISHABLE_PACKAGES.join(', ')})") unless PUBLISHABLE_PACKAGES.include?(pkg)
+      Core.die("--allow-create and --skip-if-absent cannot be combined") if allow_create && skip_if_absent
+      if skip_if_absent && !STATIC_PACKAGES.include?(pkg)
+        Core.die("--skip-if-absent is only supported for static AUR packages (#{STATIC_PACKAGES.join(', ')})")
+      end
       account = validate_contributor!(aur_account)
 
       query = "arg%5B%5D=#{URI.encode_www_form_component(pkg)}"
@@ -160,7 +166,7 @@ module Runewarp
 
       entry = payload["results"].find { |item| item.is_a?(Hash) && item["Name"] == pkg }
       if entry.nil?
-        if allow_create
+        if allow_create || skip_if_absent
           return { status: :absent, maintainer: nil, version: nil }
         end
 
@@ -295,9 +301,41 @@ module Runewarp
       end
     end
 
+    def load_static_recipe(package:, repo_root:)
+      pkg_dir = File.join(repo_root, "packaging", "aur", package)
+      pkgbuild_path = File.join(pkg_dir, "PKGBUILD")
+      srcinfo_path = File.join(pkg_dir, ".SRCINFO")
+      Core.die("static PKGBUILD not found at #{pkgbuild_path}") unless File.file?(pkgbuild_path)
+      Core.die("static .SRCINFO not found at #{srcinfo_path}") unless File.file?(srcinfo_path)
+
+      pkgbuild = File.read(pkgbuild_path, encoding: "utf-8")
+      srcinfo = File.read(srcinfo_path, encoding: "utf-8")
+      pkg_tuple = extract_pkgbuild_version(pkgbuild)
+      srcinfo_tuple = extract_srcinfo_version(srcinfo)
+      unless pkg_tuple == srcinfo_tuple
+        Core.die("static PKGBUILD and .SRCINFO versions disagree for #{package}")
+      end
+
+      {
+        pkgbuild: pkgbuild,
+        srcinfo: srcinfo,
+        pkgver: pkg_tuple[0],
+        pkgrel: pkg_tuple[1],
+        epoch: pkg_tuple[2]
+      }
+    end
+
+    def substitute_pkgrel(pkgbuild, pkgrel)
+      rel = validate_pkgrel!(pkgrel)
+      matches = pkgbuild.scan(/^(\s*pkgrel=)([^\s#]+)/)
+      Core.die("could not substitute pkgrel in PKGBUILD") unless matches.length == 1
+
+      pkgbuild.sub(/^(\s*pkgrel=)([^\s#]+)/, "\\1#{rel}")
+    end
+
     def publish!(
       package:,
-      version:,
+      version: nil,
       aur_account: DEFAULT_AUR_ACCOUNT,
       manifest_path: nil,
       url_base: nil,
@@ -306,6 +344,7 @@ module Runewarp
       remote_url: nil,
       ssh_private_key: nil,
       allow_create: false,
+      skip_if_absent: false,
       dry_run: false,
       rpc_url: AUR_RPC_URL,
       rpc_fetcher: nil,
@@ -313,23 +352,50 @@ module Runewarp
       template_path: nil
     )
       pkg = package.to_s.strip
-      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PACKAGES.join(', ')})") unless PACKAGES.include?(pkg)
+      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PUBLISHABLE_PACKAGES.join(', ')})") unless PUBLISHABLE_PACKAGES.include?(pkg)
+      Core.die("--allow-create and --skip-if-absent cannot be combined") if allow_create && skip_if_absent
+      is_static = STATIC_PACKAGES.include?(pkg)
+      if skip_if_absent && !is_static
+        Core.die("--skip-if-absent is only supported for static AUR packages (#{STATIC_PACKAGES.join(', ')})")
+      end
       account = validate_contributor!(aur_account)
-      version_str = version.to_s.strip
-      target_pkgver = aur_pkgver(version_str)
+
+      static_recipe = nil
+      version_str = nil
+      if is_static
+        static_recipe = load_static_recipe(package: pkg, repo_root: repo_root)
+        target_pkgver = static_recipe[:pkgver]
+        base_pkgrel = static_recipe[:pkgrel]
+        target_epoch = static_recipe[:epoch]
+        target_full_ver = target_epoch > 0 ? "#{target_epoch}:#{target_pkgver}" : target_pkgver
+      else
+        version_str = version.to_s.strip
+        target_pkgver = aur_pkgver(version_str)
+        base_pkgrel = 1
+        target_full_ver = target_pkgver
+      end
 
       Core.section("Publishing AUR package #{pkg}")
-      Core.note("Version: #{version_str} (pkgver=#{target_pkgver})")
+      if is_static
+        Core.note("Static recipe: #{target_full_ver}-#{base_pkgrel}")
+      else
+        Core.note("Version: #{version_str} (pkgver=#{target_pkgver})")
+      end
       Core.note("AUR account: #{account}")
 
       preflight = preflight_ownership!(
         package: pkg,
         aur_account: account,
         allow_create: allow_create,
+        skip_if_absent: skip_if_absent,
         rpc_url: rpc_url,
         rpc_fetcher: rpc_fetcher
       )
       if preflight[:status] == :absent
+        if skip_if_absent
+          Core.skipped("AUR package #{pkg} does not exist yet on AUR; skipping until go-live creates it")
+          return { status: :skipped_absent, package: pkg }
+        end
         Core.note("AUR RPC preflight: package absent (--allow-create enabled)")
       else
         Core.note("AUR RPC preflight: owned by #{preflight[:maintainer]} (current version: #{preflight[:version]})")
@@ -354,6 +420,9 @@ module Runewarp
         end
 
         empty_repo = !git_succeeds?(repo_dir, "rev-parse", "--verify", "HEAD")
+        if empty_repo && !allow_create
+          Core.die("AUR repository #{pkg} is empty (pass --allow-create for initial go-live)")
+        end
         existing_tracked = if empty_repo
           []
         else
@@ -370,41 +439,50 @@ module Runewarp
         end
 
         render_pair = lambda do |pkgrel|
-          pkgbuild = render(
-            package: pkg,
-            version: version_str,
-            pkgrel: pkgrel,
-            contributor: account,
-            manifest_path: manifest_path,
-            url_base: url_base,
-            commit: commit,
-            git_url: git_url,
-            repo_root: repo_root,
-            template_path: template_path
-          )
-          srcinfo = generate_srcinfo!(pkgbuild)
-          { "PKGBUILD" => pkgbuild, ".SRCINFO" => srcinfo }
+          if is_static
+            if pkgrel == base_pkgrel
+              { "PKGBUILD" => static_recipe[:pkgbuild], ".SRCINFO" => static_recipe[:srcinfo] }
+            else
+              updated_pkgbuild = substitute_pkgrel(static_recipe[:pkgbuild], pkgrel)
+              { "PKGBUILD" => updated_pkgbuild, ".SRCINFO" => generate_srcinfo!(updated_pkgbuild) }
+            end
+          else
+            pkgbuild = render(
+              package: pkg,
+              version: version_str,
+              pkgrel: pkgrel,
+              contributor: account,
+              manifest_path: manifest_path,
+              url_base: url_base,
+              commit: commit,
+              git_url: git_url,
+              repo_root: repo_root,
+              template_path: template_path
+            )
+            srcinfo = generate_srcinfo!(pkgbuild)
+            { "PKGBUILD" => pkgbuild, ".SRCINFO" => srcinfo }
+          end
         end
 
-        target_pkgrel = 1
+        target_pkgrel = base_pkgrel
         desired_files = nil
 
         if !empty_repo && existing_files.key?("PKGBUILD")
           existing_pkgver, existing_pkgrel, existing_epoch = extract_existing_version(existing_files)
           existing_full_ver = existing_epoch > 0 ? "#{existing_epoch}:#{existing_pkgver}" : existing_pkgver
-          cmp = compare_versions(target_pkgver, existing_full_ver)
+          cmp = compare_versions(target_full_ver, existing_full_ver)
           if cmp < 0
-            Core.die("refusing to downgrade AUR package #{pkg} from #{existing_full_ver} to #{target_pkgver}")
+            Core.die("refusing to downgrade AUR package #{pkg} from #{existing_full_ver} to #{target_full_ver}")
           elsif cmp == 0
             candidate_files = render_pair.call(existing_pkgrel)
             if tracked_files_equal?(existing_files, candidate_files)
               Core.skipped("#{pkg} is already up to date at #{target_pkgver}-#{existing_pkgrel}")
               return { status: :unchanged, package: pkg, pkgver: target_pkgver, pkgrel: existing_pkgrel }
             end
-            target_pkgrel = existing_pkgrel + 1
+            target_pkgrel = [existing_pkgrel + 1, base_pkgrel].max
             desired_files = render_pair.call(target_pkgrel)
           else
-            target_pkgrel = 1
+            target_pkgrel = base_pkgrel
             desired_files = render_pair.call(target_pkgrel)
           end
         else

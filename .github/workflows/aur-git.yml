@@ -1,0 +1,161 @@
+name: AUR runewarp-git
+
+# Validates the static packaging/aur/runewarp-git recipe in archlinux:base-devel
+# on pull requests, main pushes, weekly schedule, and manual dispatch, and pushes
+# recipe updates to the AUR only from main once go-live has created the package.
+on:
+  pull_request:
+    paths:
+      - packaging/aur/runewarp-git/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - scripts/lib/runewarp/aur.rb
+      - scripts/publish-aur-package
+      - .github/workflows/aur-git.yml
+  push:
+    branches:
+      - main
+    paths:
+      - packaging/aur/runewarp-git/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - scripts/lib/runewarp/aur.rb
+      - scripts/publish-aur-package
+      - .github/workflows/aur-git.yml
+  schedule:
+    - cron: "37 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate AUR runewarp-git
+    runs-on: ubuntu-26.04
+    container:
+      image: archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Install Arch build and validation tools
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust
+
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate AUR runewarp-git package
+        shell: bash
+        run: |
+          set -euo pipefail
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          work_dir="$(mktemp -d)"
+          cleanup() {
+            pacman -Rns --noconfirm runewarp-git >/dev/null 2>&1 || true
+            rm -rf "$work_dir"
+          }
+          trap cleanup EXIT
+
+          run_namcap() {
+            local target="$1"
+            local output
+            output="$(runuser -u builder -- namcap "$target")"
+            printf '%s\n' "$output"
+            if printf '%s\n' "$output" | grep -Eq '^([^[:space:]]+|PKGBUILD \([^)]+\)) E:'; then
+              printf 'error: namcap reported errors for %s\n' "$target" >&2
+              exit 1
+            fi
+          }
+
+          drift_dir="$work_dir/srcinfo-check"
+          mkdir -p "$drift_dir"
+          cp packaging/aur/runewarp-git/PKGBUILD "$drift_dir/PKGBUILD"
+          chown -R builder:builder "$work_dir"
+          su -s /bin/bash builder -c "cd '$drift_dir' && makepkg --printsrcinfo > .SRCINFO"
+          diff -u packaging/aur/runewarp-git/.SRCINFO "$drift_dir/.SRCINFO"
+          run_namcap "$drift_dir/PKGBUILD"
+
+          git init --bare -q "$work_dir/source.git"
+          git -c safe.directory="$PWD" push -q "$work_dir/source.git" "HEAD:refs/heads/main"
+
+          pkg_dir="$work_dir/runewarp-git"
+          mkdir -p "$pkg_dir"
+          sed "s|https://github.com/runewarp/runewarp.git#branch=main|file://$work_dir/source.git#branch=main|g" \
+            packaging/aur/runewarp-git/PKGBUILD > "$pkg_dir/PKGBUILD"
+          if ! grep -Fq "file://$work_dir/source.git#branch=main" "$pkg_dir/PKGBUILD"; then
+            printf 'error: failed to rewrite runewarp-git source URL to local bare repo\n' >&2
+            exit 1
+          fi
+          chown -R builder:builder "$work_dir"
+
+          su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --noconfirm"
+          pkg_file="$(find "$pkg_dir" -maxdepth 1 -type f -name 'runewarp-git-[0-9]*.pkg.tar.*' ! -name 'runewarp-git-debug-*' | head -n 1)"
+          if [ -z "$pkg_file" ]; then
+            printf 'error: built package missing for runewarp-git\n' >&2
+            exit 1
+          fi
+          run_namcap "$pkg_file"
+
+          pacman -U --noconfirm "$pkg_file"
+          actual="$(/usr/bin/runewarp --version)"
+          printf 'runewarp-git version output: %s\n' "$actual"
+          if [[ "$actual" != "runewarp "* || "$actual" == *$'\n'* ]]; then
+            printf 'error: unexpected runewarp-git version output: %s\n' "$actual" >&2
+            exit 1
+          fi
+          # The Arch container image skips usr/share/doc on install (pacman NoExtract), so check the package contents.
+          pkg_files="$(bsdtar -tf "$pkg_file")"
+          grep -qx "usr/share/doc/runewarp/README.md" <<<"$pkg_files"
+          grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$pkg_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$pkg_files"
+
+          pacman -Rns --noconfirm runewarp-git
+          if command -v runewarp >/dev/null 2>&1; then
+            printf 'error: runewarp binary remained after uninstall\n' >&2
+            exit 1
+          fi
+
+  publish:
+    name: Publish AUR runewarp-git
+    needs:
+      - validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    container:
+      image: archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: publish-aur
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Install Arch publish tools
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib openssh
+
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Publish AUR runewarp-git package
+        shell: bash
+        env:
+          AUR_ACCOUNT: ${{ vars.AUR_ACCOUNT || 'dtcristo' }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          runuser -m -u builder -- env HOME=/home/builder \
+            ./scripts/publish-aur-package \
+              --package runewarp-git \
+              --aur-account "$AUR_ACCOUNT" \
+              --repo-root "$PWD" \
+              --skip-if-absent

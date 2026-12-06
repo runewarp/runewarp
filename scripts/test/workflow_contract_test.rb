@@ -58,6 +58,14 @@ class WorkflowContractTest < Minitest::Test
     @prune_docker_tags_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "prune-docker-tags.yml"), encoding: "utf-8")
   end
 
+  def aur_git_workflow
+    @aur_git_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "aur-git.yml"), encoding: "utf-8")
+  end
+
+  def aur_git_jobs
+    @aur_git_jobs ||= YAML.safe_load(aur_git_workflow).fetch("jobs")
+  end
+
   def prune_docker_tags_jobs
     @prune_docker_tags_jobs ||= YAML.safe_load(prune_docker_tags_workflow).fetch("jobs")
   end
@@ -1078,8 +1086,85 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT, Runewarp::Aur.host_key_fingerprint(Runewarp::Aur::AUR_SSH_HOST_KEY))
   end
 
+  def test_aur_git_workflow_triggers_validation_and_main_only_push_guard
+    workflow = YAML.safe_load(aur_git_workflow)
+    triggers = workflow.fetch(true)
+    expected_paths = %w[
+      packaging/aur/runewarp-git/**
+      Cargo.toml
+      Cargo.lock
+      build.rs
+      scripts/lib/runewarp/aur.rb
+      scripts/publish-aur-package
+      .github/workflows/aur-git.yml
+    ]
+
+    assert_equal("AUR runewarp-git", workflow["name"])
+    assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_nil(workflow["env"], "workflow-level env must not expose credentials to PR jobs")
+    assert_equal(expected_paths.sort, triggers.dig("pull_request", "paths").sort)
+    assert_equal(["main"], triggers.dig("push", "branches"))
+    assert_equal(expected_paths.sort, triggers.dig("push", "paths").sort)
+    assert_equal([{ "cron" => "37 4 * * 0" }], triggers["schedule"])
+    assert(triggers.key?("workflow_dispatch"), "aur-git workflow must allow workflow_dispatch")
+
+    validate = aur_git_jobs.fetch("validate")
+    assert_nil(validate["environment"], "PR validation must not attach to the release environment")
+    assert_equal("ubuntu-26.04", validate["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, validate.dig("container", "image"))
+    assert_equal({ "contents" => "read" }, validate["permissions"])
+    validate_yaml = YAML.dump(validate)
+    refute_includes(validate_yaml, "secrets.", "validate job must never receive secrets")
+    refute_includes(validate_yaml, "secrets[", "validate job must never receive secrets")
+
+    validate_steps = steps_named(validate)
+    assert_equal(false, validate_steps.fetch("Check out the repository").dig("with", "persist-credentials"))
+    assert_includes(validate_steps.fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
+    validate_run = validate_steps.fetch("Validate AUR runewarp-git package")["run"]
+    assert_includes(validate_run, "useradd -m builder")
+    assert_includes(validate_run, "chown -R builder:builder \"$work_dir\"")
+    assert_operator(
+      validate_run.index('chown -R builder:builder "$work_dir"'),
+      :<,
+      validate_run.index("makepkg --printsrcinfo"),
+      "work_dir must be chowned to builder before makepkg --printsrcinfo"
+    )
+    assert_includes(validate_run, "makepkg --printsrcinfo")
+    assert_includes(validate_run, "diff -u")
+    assert_includes(validate_run, "runuser -u builder -- namcap")
+    assert_includes(validate_run, "file://$work_dir/source.git#branch=main")
+    assert_includes(validate_run, "makepkg --noconfirm")
+    assert_includes(validate_run, "pacman -U --noconfirm")
+    assert_includes(validate_run, "/usr/bin/runewarp --version")
+    assert_includes(validate_run, '[[ "$actual" != "runewarp "* || "$actual" == *$\'\n\'* ]]')
+    assert_includes(validate_run, "pacman -Rns --noconfirm runewarp-git")
+
+    publish = aur_git_jobs.fetch("publish")
+    assert_equal(["validate"], publish["needs"])
+    assert_equal(
+      "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+      publish["if"]
+    )
+    assert_equal("release", publish["environment"])
+    assert_equal({ "group" => "publish-aur", "cancel-in-progress" => false }, publish["concurrency"])
+    assert_equal({ "contents" => "read" }, publish["permissions"])
+    assert_equal("ubuntu-26.04", publish["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, publish.dig("container", "image"))
+
+    publish_steps = steps_named(publish)
+    assert_includes(publish_steps.fetch("Install Arch publish tools")["run"], "openssh")
+    assert_includes(publish_steps.fetch("Install Arch publish tools")["run"], "ruby-stdlib")
+    publish_step = publish_steps.fetch("Publish AUR runewarp-git package")
+    assert_equal("${{ secrets.AUR_SSH_PRIVATE_KEY }}", publish_step.dig("env", "AUR_SSH_PRIVATE_KEY"))
+    assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
+    assert_includes(publish_step["run"], "./scripts/publish-aur-package")
+    assert_includes(publish_step["run"], "--package runewarp-git")
+    assert_includes(publish_step["run"], "--skip-if-absent")
+    refute_includes(publish_step["run"], "--allow-create", "automated workflow must never create the AUR package")
+  end
+
   def test_workflows_keep_pinned_actions_with_inline_version_comments
-    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "publish.yml" => publish_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow, "prune-docker-tags.yml" => prune_docker_tags_workflow }
+    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "publish.yml" => publish_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow, "prune-docker-tags.yml" => prune_docker_tags_workflow, "aur-git.yml" => aur_git_workflow }
     workflows.each do |name, workflow|
       workflow.lines.grep(/uses: [^.]/).each do |line|
         assert_match(/@\h{40} # v\d/, line, "#{name} must pin every action to a full SHA: #{line}")

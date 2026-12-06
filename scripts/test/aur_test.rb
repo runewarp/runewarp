@@ -627,4 +627,309 @@ class AurTest < Minitest::Test
       end
     end
   end
+
+  def test_runewarp_git_static_recipe_metadata_and_srcinfo
+    pkgbuild_path = File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", "PKGBUILD")
+    srcinfo_path = File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", ".SRCINFO")
+    assert(File.file?(pkgbuild_path), "missing packaging/aur/runewarp-git/PKGBUILD")
+    assert(File.file?(srcinfo_path), "missing packaging/aur/runewarp-git/.SRCINFO")
+
+    pkgbuild = File.read(pkgbuild_path, encoding: "utf-8")
+    srcinfo = File.read(srcinfo_path, encoding: "utf-8")
+
+    assert_includes(pkgbuild, "# Maintainer: Runewarp Maintainers <maintainers@runewarp.com>\n")
+    assert_includes(pkgbuild, "# Contributor: dtcristo\n")
+    assert_includes(pkgbuild, "pkgname=runewarp-git\n")
+    assert_includes(pkgbuild, "arch=('x86_64' 'aarch64')\n")
+    assert_includes(pkgbuild, "url='https://runewarp.com'\n")
+    assert_includes(pkgbuild, "license=('Apache-2.0')\n")
+    assert_includes(pkgbuild, "depends=('glibc' 'gcc-libs')\n")
+    assert_includes(pkgbuild, "makedepends=('cargo' 'git')\n")
+    assert_includes(pkgbuild, "provides=('runewarp')\n")
+    assert_includes(pkgbuild, "conflicts=('runewarp' 'runewarp-bin')\n")
+    assert_includes(pkgbuild, "options=('!lto')\n")
+    assert_includes(pkgbuild, 'source=("runewarp::git+https://github.com/runewarp/runewarp.git#branch=main")')
+    assert_includes(pkgbuild, "sha256sums=('SKIP')\n")
+    assert_includes(pkgbuild, 'RUNEWARP_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --frozen --release')
+    refute_includes(pkgbuild, "git describe", "runewarp-git pkgver() must not depend on git describe")
+
+    assert_includes(srcinfo, "pkgbase = runewarp-git\n")
+    assert_includes(srcinfo, "\tprovides = runewarp\n")
+    assert_includes(srcinfo, "\tconflicts = runewarp\n")
+    assert_includes(srcinfo, "\tconflicts = runewarp-bin\n")
+    assert_includes(srcinfo, "\tmakedepends = cargo\n")
+    assert_includes(srcinfo, "\tmakedepends = git\n")
+    assert_includes(srcinfo, "\tdepends = glibc\n")
+    assert_includes(srcinfo, "\tdepends = gcc-libs\n")
+    assert_includes(srcinfo, "\toptions = !lto\n")
+    assert_includes(srcinfo, "\tsource = runewarp::git+https://github.com/runewarp/runewarp.git#branch=main\n")
+    assert_includes(srcinfo, "\tsha256sums = SKIP\n")
+    assert_includes(srcinfo, "pkgname = runewarp-git\n")
+
+    assert_equal(
+      Runewarp::Aur.extract_pkgbuild_version(pkgbuild),
+      Runewarp::Aur.extract_srcinfo_version(srcinfo)
+    )
+  end
+
+  def test_runewarp_git_pkgver_stays_monotonic_across_tag_delete_and_recreate
+    pkgbuild_path = File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", "PKGBUILD")
+    assert(File.file?(pkgbuild_path), "missing packaging/aur/runewarp-git/PKGBUILD")
+
+    Dir.mktmpdir("aur-git-pkgver") do |dir|
+      repo = File.join(dir, "runewarp")
+      FileUtils.mkdir_p(repo)
+      system("git", "-C", repo, "init", "-q", "-b", "main", exception: true)
+      git_env = {
+        "GIT_AUTHOR_NAME" => "Test",
+        "GIT_AUTHOR_EMAIL" => "test@example.com",
+        "GIT_COMMITTER_NAME" => "Test",
+        "GIT_COMMITTER_EMAIL" => "test@example.com"
+      }
+
+      commit_version = lambda do |cargo_version, msg|
+        File.write(
+          File.join(repo, "Cargo.toml"),
+          "[package]\nname = \"runewarp\"\nversion = \"#{cargo_version}\"\n\n[dependencies]\nfoo = { version = \"9.9.9\" }\n",
+          encoding: "utf-8"
+        )
+        system(git_env, "git", "-C", repo, "add", "Cargo.toml", exception: true)
+        system(git_env, "git", "-C", repo, "commit", "-q", "--allow-empty", "-m", msg, exception: true)
+      end
+
+      eval_pkgver = lambda do
+        result = run_command(
+          "bash", "-euo", "pipefail", "-c",
+          'srcdir="$1"; source "$2"; pkgver',
+          "--", dir, pkgbuild_path
+        )
+        assert(result.success?, "pkgver() failed: #{result.stderr}")
+        result.stdout.strip
+      end
+
+      versions = []
+
+      # Commit 1: untagged 0.3.0
+      commit_version.call("0.3.0", "release 0.3.0")
+      v1 = eval_pkgver.call
+      assert_match(/\A0\.3\.0\.r1\.g[0-9a-f]{7}\z/, v1)
+      versions << v1
+
+      # Commit 2: rollover to 0.4.0-dev, no tags
+      commit_version.call("0.4.0-dev", "start 0.4.0-dev")
+      v2 = eval_pkgver.call
+      assert_match(/\A0\.4\.0dev\.r2\.g[0-9a-f]{7}\z/, v2)
+      versions << v2
+
+      # Commit 3: create candidate tag v0.4.0
+      commit_version.call("0.4.0-dev", "prep candidate")
+      system(git_env, "git", "-C", repo, "tag", "-a", "v0.4.0", "-m", "candidate 1", exception: true)
+      v3_tagged = eval_pkgver.call
+      assert_match(/\A0\.4\.0dev\.r3\.g[0-9a-f]{7}\z/, v3_tagged)
+      versions << v3_tagged
+
+      # Delete candidate tag on same commit: pkgver must be identical
+      system("git", "-C", repo, "tag", "-d", "v0.4.0", exception: true)
+      v3_untagged = eval_pkgver.call
+      assert_equal(v3_tagged, v3_untagged)
+
+      # Commit 4: fix after deleting candidate tag, recreate v0.4.0 on later commit
+      commit_version.call("0.4.0-dev", "fix candidate")
+      system(git_env, "git", "-C", repo, "tag", "-a", "v0.4.0", "-m", "candidate 2", exception: true)
+      v4 = eval_pkgver.call
+      assert_match(/\A0\.4\.0dev\.r4\.g[0-9a-f]{7}\z/, v4)
+      versions << v4
+
+      # Commit 5: stable 0.4.0
+      commit_version.call("0.4.0", "release 0.4.0")
+      v5 = eval_pkgver.call
+      assert_match(/\A0\.4\.0\.r5\.g[0-9a-f]{7}\z/, v5)
+      versions << v5
+
+      # Commit 6: next -dev rollover 0.5.0-dev
+      commit_version.call("0.5.0-dev", "start 0.5.0-dev")
+      v6 = eval_pkgver.call
+      assert_match(/\A0\.5\.0dev\.r6\.g[0-9a-f]{7}\z/, v6)
+      versions << v6
+
+      versions.each_cons(2) do |prev_ver, next_ver|
+        cmp = Runewarp::Aur.compare_versions(next_ver, prev_ver)
+        assert_operator(cmp, :>, 0, "expected #{next_ver} > #{prev_ver} under vercmp")
+      end
+    end
+  end
+
+  def test_publish_runewarp_git_skips_when_absent_and_handles_create_unchanged_pkgrel_bump_and_downgrade
+    with_fake_makepkg do
+      Dir.mktmpdir("aur-publish-git") do |dir|
+        bare = create_bare_aur_repo(dir, name: "runewarp-git")
+        absent_rpc = lambda do |_uri|
+          JSON.generate("version" => 5, "type" => "multiinfo", "resultcount" => 0, "results" => [])
+        end
+        owned_rpc = lambda do |_uri|
+          JSON.generate(
+            "version" => 5,
+            "type" => "multiinfo",
+            "resultcount" => 1,
+            "results" => [{ "Name" => "runewarp-git", "Maintainer" => "dtcristo", "Version" => "0.3.0.r0.g0000000-1" }]
+          )
+        end
+
+        # 1. With skip_if_absent: true, absent package skips cleanly without touching remote
+        skipped = Runewarp::Aur.publish!(
+          package: "runewarp-git",
+          remote_url: bare,
+          skip_if_absent: true,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: absent_rpc
+        )
+        assert_equal(:skipped_absent, skipped[:status])
+        refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+
+        # 2. Combining allow_create and skip_if_absent is rejected, and skip_if_absent is rejected for release packages
+        assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-git",
+            remote_url: bare,
+            allow_create: true,
+            skip_if_absent: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: absent_rpc
+          )
+        end
+
+        non_static_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-bin",
+            version: "0.3.0",
+            remote_url: bare,
+            skip_if_absent: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: absent_rpc
+          )
+        end
+        assert_includes(non_static_err.message, "static AUR packages")
+
+        # Owned RPC with an unexpectedly empty bare repo refuses initial create without allow_create
+        empty_err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-git",
+            remote_url: bare,
+            skip_if_absent: true,
+            repo_root: REPO_ROOT,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(empty_err.message, "empty")
+        refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+
+        # 3. Initial go-live with allow_create copies static PKGBUILD + .SRCINFO verbatim
+        created = Runewarp::Aur.publish!(
+          package: "runewarp-git",
+          remote_url: bare,
+          allow_create: true,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: absent_rpc
+        )
+        assert_equal(:created, created[:status])
+        assert_equal(1, created[:pkgrel])
+        sha_initial = git_out(bare, "rev-parse", "refs/heads/master")
+        static_pkgbuild = File.read(File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", "PKGBUILD"), encoding: "utf-8")
+        static_srcinfo = File.read(File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", ".SRCINFO"), encoding: "utf-8")
+        assert_equal(static_pkgbuild, git_out(bare, "show", "master:PKGBUILD") + "\n")
+        assert_equal(static_srcinfo, git_out(bare, "show", "master:.SRCINFO") + "\n")
+
+        # 4. Repeating publish with unchanged static recipe skips commit/push
+        unchanged = Runewarp::Aur.publish!(
+          package: "runewarp-git",
+          remote_url: bare,
+          skip_if_absent: true,
+          repo_root: REPO_ROOT,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:unchanged, unchanged[:status])
+        assert_equal(1, unchanged[:pkgrel])
+        assert_equal(sha_initial, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # 5. Recipe edit at same pkgver bumps pkgrel to 2 and does not re-bump on repeat
+        edited_repo = File.join(dir, "edited-repo")
+        edited_pkg_dir = File.join(edited_repo, "packaging", "aur", "runewarp-git")
+        FileUtils.mkdir_p(edited_pkg_dir)
+        edited_pkgbuild = static_pkgbuild.sub("options=('!lto')", "options=('!lto' '!debug')")
+        edited_srcinfo = static_srcinfo.sub("\toptions = !lto\n", "\toptions = !lto\n\toptions = !debug\n")
+        File.write(File.join(edited_pkg_dir, "PKGBUILD"), edited_pkgbuild, encoding: "utf-8")
+        File.write(File.join(edited_pkg_dir, ".SRCINFO"), edited_srcinfo, encoding: "utf-8")
+
+        bumped = Runewarp::Aur.publish!(
+          package: "runewarp-git",
+          remote_url: bare,
+          skip_if_absent: true,
+          repo_root: edited_repo,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:updated, bumped[:status])
+        assert_equal(2, bumped[:pkgrel])
+        sha_bumped = git_out(bare, "rev-parse", "refs/heads/master")
+        refute_equal(sha_initial, sha_bumped)
+        assert_includes(git_out(bare, "show", "master:PKGBUILD"), "pkgrel=2\n")
+        assert_includes(git_out(bare, "show", "master:.SRCINFO"), "\tpkgrel = 2\n")
+
+        # Repeating publish with the same edited repo (still pkgrel=1 in source) must be unchanged at pkgrel=2
+        still_unchanged = Runewarp::Aur.publish!(
+          package: "runewarp-git",
+          remote_url: bare,
+          skip_if_absent: true,
+          repo_root: edited_repo,
+          rpc_fetcher: owned_rpc
+        )
+        assert_equal(:unchanged, still_unchanged[:status])
+        assert_equal(2, still_unchanged[:pkgrel])
+        assert_equal(sha_bumped, git_out(bare, "rev-parse", "refs/heads/master"))
+
+        # 6. Lower static pkgver is refused
+        downgrade_repo = File.join(dir, "downgrade-repo")
+        downgrade_pkg_dir = File.join(downgrade_repo, "packaging", "aur", "runewarp-git")
+        FileUtils.mkdir_p(downgrade_pkg_dir)
+        downgrade_pkgbuild = static_pkgbuild.sub("pkgver=0.3.0.r0.g0000000", "pkgver=0.2.0.r0.g0000000")
+        downgrade_srcinfo = static_srcinfo.sub("\tpkgver = 0.3.0.r0.g0000000\n", "\tpkgver = 0.2.0.r0.g0000000\n")
+        File.write(File.join(downgrade_pkg_dir, "PKGBUILD"), downgrade_pkgbuild, encoding: "utf-8")
+        File.write(File.join(downgrade_pkg_dir, ".SRCINFO"), downgrade_srcinfo, encoding: "utf-8")
+
+        err = assert_raises(Runewarp::Error) do
+          Runewarp::Aur.publish!(
+            package: "runewarp-git",
+            remote_url: bare,
+            skip_if_absent: true,
+            repo_root: downgrade_repo,
+            rpc_fetcher: owned_rpc
+          )
+        end
+        assert_includes(err.message, "downgrade")
+        assert_equal(sha_bumped, git_out(bare, "rev-parse", "refs/heads/master"))
+      end
+    end
+  end
+
+  def test_publish_entrypoint_supports_runewarp_git_skip_if_absent
+    with_fake_makepkg do
+      Dir.mktmpdir("aur-git-cli") do |dir|
+        bare = create_bare_aur_repo(dir, name: "runewarp-git")
+        absent_rpc_body = JSON.generate("version" => 5, "type" => "multiinfo", "resultcount" => 0, "results" => [])
+
+        with_http_rpc_server(absent_rpc_body) do |rpc_url|
+          skipped = run_command(
+            ruby_script("scripts", "publish-aur-package"),
+            "--package", "runewarp-git",
+            "--remote-url", bare,
+            "--rpc-url", rpc_url,
+            "--skip-if-absent"
+          )
+          assert(skipped.success?, skipped.stderr)
+          assert_includes(skipped.stderr, "skipped:")
+          assert_includes(skipped.stderr, "runewarp-git")
+          refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/master").success?)
+        end
+      end
+    end
+  end
 end

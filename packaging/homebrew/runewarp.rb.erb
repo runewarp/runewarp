@@ -32,12 +32,8 @@ class Runewarp < Formula
 
   def install
     if build.head?
-      system "cargo", "install", "--locked", *std_cargo_args
+      system "cargo", "install", *std_cargo_args
     else
-      if OS.mac? && Hardware::CPU.intel?
-        odie "Prebuilt Runewarp binaries are not available for Intel macOS; " \
-             "use `brew install --HEAD runewarp/tap/runewarp` to build from source."
-      end
       bin.install "runewarp"
     end
   end

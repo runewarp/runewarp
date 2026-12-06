@@ -40,12 +40,8 @@ class HomebrewTest < Minitest::Test
 
       def install
         if build.head?
-          system "cargo", "install", "--locked", *std_cargo_args
+          system "cargo", "install", *std_cargo_args
         else
-          if OS.mac? && Hardware::CPU.intel?
-            odie "Prebuilt Runewarp binaries are not available for Intel macOS; " \
-                 "use `brew install --HEAD runewarp/tap/runewarp` to build from source."
-          end
           bin.install "runewarp"
         end
       end
@@ -377,7 +373,7 @@ class HomebrewTest < Minitest::Test
         Object.new.tap { |obj| obj.define_singleton_method(:head?) { head_flag } }
       end
 
-      def std_cargo_args = ["--root", "/prefix", "--path", "."]
+      def std_cargo_args = ["--locked", "--root", "/prefix", "--path", "."]
       def system(*args) = (@calls << [:system, args])
       def odie(msg) = raise("ODIE: #{msg}")
       def bin
@@ -405,12 +401,9 @@ class HomebrewTest < Minitest::Test
         repo_root: REPO_ROOT
       )
 
-      stable_meta, stable_instance = evaluate_formula(rendered, mac: true, arm: false, head: false)
-      assert_nil(stable_meta[:stable_url], "Intel macOS must not define a stable tarball URL")
+      stable_meta, _stable_instance = evaluate_formula(rendered, mac: true, arm: false, head: false)
+      assert_nil(stable_meta[:stable_url], "Intel macOS must not define a stable tarball URL so Homebrew reports it as HEAD-only")
       assert_empty(stable_meta[:stable_deps], "rust build dep must be scoped to head only")
-      err = assert_raises(RuntimeError) { stable_instance.install }
-      assert_includes(err.message, "Intel macOS")
-      assert_includes(err.message, "brew install --HEAD runewarp/tap/runewarp")
 
       head_meta, head_instance = evaluate_formula(rendered, mac: true, arm: false, head: true)
       assert_equal("https://github.com/runewarp/runewarp.git", head_meta[:head_url])
@@ -418,12 +411,117 @@ class HomebrewTest < Minitest::Test
       assert_equal([{ "rust" => :build }], head_meta[:head_deps])
       head_instance.install
       assert_equal([[:system, ["cargo", "install", "--locked", "--root", "/prefix", "--path", "."]]], head_instance.calls)
+      assert_equal(1, head_instance.calls.first[1].count("--locked"), "must not pass duplicate --locked alongside std_cargo_args")
 
       arm_meta, arm_instance = evaluate_formula(rendered, mac: true, arm: true, head: false)
       assert_includes(arm_meta[:stable_url], "runewarp-0.3.0-aarch64-apple-darwin.tar.gz")
       assert_equal(MACOS_ARM_SHA, arm_meta[:stable_sha256])
       arm_instance.install
       assert_equal([[:bin_install, "runewarp"]], arm_instance.calls)
+    end
+  end
+
+  def test_publish_rejects_dirty_tap_checkout_with_unrelated_staged_file
+    Dir.mktmpdir("homebrew-dirty") do |dir|
+      bare, clone = create_bare_tap_and_clone(dir)
+      manifest = write_manifest(dir, version: "0.3.0")
+
+      File.write(File.join(clone, "unrelated.txt"), "secret\n", encoding: "utf-8")
+      system("git", "-C", clone, "add", "unrelated.txt", exception: true)
+
+      result = run_command(
+        ruby_script("scripts", "publish-homebrew-tap"),
+        "--tap-dir", clone,
+        "--version", "0.3.0",
+        "--manifest", manifest,
+        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
+      )
+
+      refute(result.success?)
+      assert_includes(result.stderr, "uncommitted or staged changes")
+      refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/main").success?)
+    end
+  end
+
+  def test_publish_retry_pushes_local_commit_after_rejected_push
+    Dir.mktmpdir("homebrew-retry-push") do |dir|
+      bare, clone = create_bare_tap_and_clone(dir)
+      manifest = write_manifest(dir, version: "0.3.0")
+      flag_file = File.join(dir, "fail-once")
+      File.write(flag_file, "1", encoding: "utf-8")
+
+      hook_path = File.join(bare, "hooks", "pre-receive")
+      File.write(hook_path, <<~SH, encoding: "utf-8")
+        #!/bin/sh
+        if [ -f "#{flag_file}" ]; then
+          rm -f "#{flag_file}"
+          echo "simulated transient push rejection" >&2
+          exit 1
+        fi
+        exit 0
+      SH
+      File.chmod(0o755, hook_path)
+
+      first = run_command(
+        ruby_script("scripts", "publish-homebrew-tap"),
+        "--tap-dir", clone,
+        "--version", "0.3.0",
+        "--manifest", manifest,
+        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
+      )
+      refute(first.success?)
+      refute(run_command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/main").success?)
+
+      second = run_command(
+        ruby_script("scripts", "publish-homebrew-tap"),
+        "--tap-dir", clone,
+        "--version", "0.3.0",
+        "--manifest", manifest,
+        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
+      )
+      assert(second.success?, second.stderr)
+      assert_equal(git_out(clone, "rev-parse", "HEAD"), git_out(bare, "rev-parse", "refs/heads/main"))
+    end
+  end
+
+  def test_publish_fails_closed_on_unrecognized_existing_formula_version_and_handles_single_quotes
+    Dir.mktmpdir("homebrew-unrecognized-version") do |dir|
+      _bare, clone = create_bare_tap_and_clone(dir)
+      manifest = write_manifest(dir, version: "0.3.0")
+
+      FileUtils.mkdir_p(File.join(clone, "Formula"))
+      File.write(File.join(clone, "Formula", "runewarp.rb"), "class Runewarp < Formula\n  url 'https://example.invalid/custom.tar.gz'\nend\n", encoding: "utf-8")
+      system("git", "-C", clone, "checkout", "-B", "main", exception: true)
+      system("git", "-C", clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "add", "Formula/runewarp.rb", exception: true)
+      system("git", "-C", clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init", exception: true)
+
+      err = assert_raises(Runewarp::Error) do
+        Runewarp::Homebrew.publish!(
+          tap_dir: clone,
+          version: "0.3.0",
+          manifest_path: manifest,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          repo_root: REPO_ROOT,
+          dry_run: true
+        )
+      end
+      assert_includes(err.message, "could not determine existing version")
+
+      File.write(File.join(clone, "Formula", "runewarp.rb"), "class Runewarp < Formula\n  version '0.5.0'\nend\n", encoding: "utf-8")
+      system("git", "-C", clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "add", "Formula/runewarp.rb", exception: true)
+      system("git", "-C", clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "single-quoted", exception: true)
+
+      downgrade = assert_raises(Runewarp::Error) do
+        Runewarp::Homebrew.publish!(
+          tap_dir: clone,
+          version: "0.3.0",
+          manifest_path: manifest,
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
+          repo_root: REPO_ROOT,
+          dry_run: true
+        )
+      end
+      assert_includes(downgrade.message, "0.5.0")
     end
   end
 end

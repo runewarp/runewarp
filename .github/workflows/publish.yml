@@ -449,9 +449,6 @@ jobs:
       - docker-dry-run
       - crates
       - crates-dry-run
-      - homebrew
-      - homebrew-dry-run
-      - homebrew-verify
     if: ${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}
     strategy:
       fail-fast: false

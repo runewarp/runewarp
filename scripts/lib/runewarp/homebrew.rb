@@ -102,7 +102,7 @@ module Runewarp
     end
 
     def extract_formula_version(content)
-      explicit = content.match(/^\s*version\s+"([^"]+)"/)
+      explicit = content.match(/^\s*version\s+["']([^"']+)["']/)
       return explicit[1] if explicit
 
       from_url = content.match(%r{runewarp-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:aarch64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu)\.tar\.gz})
@@ -115,6 +115,9 @@ module Runewarp
       version_str = version.to_s.strip
       Core.die("tap_dir #{tap_dir} is not a directory") unless File.directory?(tap_dir.to_s)
       Core.die("tap_dir #{tap_dir} is not a git repository") unless git_succeeds?(tap_dir, "rev-parse", "--git-dir")
+
+      dirty = Shell.capture!("git", "-C", tap_dir, "status", "--porcelain").strip
+      Core.die("tap checkout #{tap_dir} has uncommitted or staged changes") unless dirty.empty?
 
       Core.section("Publishing Homebrew formula")
       Core.note("Version: #{version_str}")
@@ -134,12 +137,25 @@ module Runewarp
 
       if existing_content
         existing_version = extract_formula_version(existing_content)
-        if existing_version && Gem::Version.new(version_str) < Gem::Version.new(existing_version)
+        Core.die("could not determine existing version from #{FORMULA_REL_PATH}") if existing_version.nil?
+        if Gem::Version.new(version_str) < Gem::Version.new(existing_version)
           Core.die("refusing to downgrade Homebrew formula from #{existing_version} to #{version_str}")
         end
       end
 
       if !empty_tap && existing_content == rendered
+        if push && !head_pushed_to_origin_main?(tap_dir)
+          if dry_run
+            Core.note("Dry run: Formula/runewarp.rb matches #{version_str}, but local HEAD is not pushed to origin/main")
+            Core.success("dry run completed for #{version_str}")
+            return { status: :dry_run, formula_path: formula_path, version: version_str, empty_tap: false }
+          end
+
+          Shell.capture!("git", "-C", tap_dir, "push", "origin", "HEAD:refs/heads/main")
+          Core.success("pushed pending Homebrew tap commit for #{version_str}")
+          return { status: :pushed, formula_path: formula_path, version: version_str }
+        end
+
         Core.skipped("Formula/runewarp.rb is already up to date for #{version_str}")
         return { status: :unchanged, formula_path: formula_path, version: version_str }
       end
@@ -183,6 +199,14 @@ module Runewarp
     def git_succeeds?(repo_dir, *args)
       _out, _err, status = Open3.capture3("git", "-C", repo_dir, *args)
       status.success?
+    end
+
+    def head_pushed_to_origin_main?(repo_dir)
+      head_sha = Shell.capture!("git", "-C", repo_dir, "rev-parse", "HEAD").strip
+      remote_line = Shell.capture!("git", "-C", repo_dir, "ls-remote", "origin", "refs/heads/main").strip
+      return false if remote_line.empty?
+
+      remote_line.split(/\s+/, 2).first == head_sha
     end
 
     def report_diff(existing_content, rendered)

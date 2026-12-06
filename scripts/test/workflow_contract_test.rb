@@ -755,7 +755,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_crates == 'true' && needs.verify-release.outputs.dry_run == 'true'", crates_dry["if"])
     refute_includes(YAML.dump(crates_dry), "secrets.")
 
-    assert_equal(%w[verify-release docker docker-dry-run crates crates-dry-run homebrew homebrew-dry-run homebrew-verify], verify_pub["needs"])
+    assert_equal(%w[verify-release docker docker-dry-run crates crates-dry-run], verify_pub["needs"])
     assert_equal("${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}", verify_pub["if"])
     assert_nil(verify_pub["environment"])
     assert_equal({ "contents" => "read" }, verify_pub["permissions"])

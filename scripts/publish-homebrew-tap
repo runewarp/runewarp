@@ -3,7 +3,7 @@
 
 require_relative "lib/runewarp"
 
-USAGE = "publish-homebrew-tap --tap-dir PATH --version VERSION --manifest PATH --url-base URL_BASE [--repo-root PATH] [--dry-run] [--no-push]"
+USAGE = "publish-homebrew-tap --tap-dir PATH --version VERSION --manifest PATH --url-base URL_BASE [--repo-root PATH] [--dry-run]"
 
 Runewarp::Core.run_cli do
   tap_dir = nil
@@ -12,7 +12,6 @@ Runewarp::Core.run_cli do
   url_base = nil
   repo_root = File.expand_path("..", __dir__)
   dry_run = false
-  push = true
 
   args = ARGV.dup
   while (arg = args.shift)
@@ -29,8 +28,6 @@ Runewarp::Core.run_cli do
       repo_root = args.shift
     when "--dry-run"
       dry_run = true
-    when "--no-push"
-      push = false
     else
       Runewarp::Core.usage_error(USAGE)
     end
@@ -46,7 +43,6 @@ Runewarp::Core.run_cli do
     manifest_path: manifest,
     url_base: url_base,
     repo_root: repo_root,
-    dry_run: dry_run,
-    push: push
+    dry_run: dry_run
   )
 end

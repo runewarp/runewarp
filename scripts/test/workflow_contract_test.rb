@@ -1068,6 +1068,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
     assert_includes(publish_step["run"], "./scripts/publish-aur-package")
     assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", publish_step.dig("env", "AUR_ALLOW_CREATE"))
+    assert_includes(publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
     assert_includes(publish_step["run"], %q{"${create_args[@]}"})
 
     assert_equal(["verify-release"], aur_dry["needs"])
@@ -1083,6 +1084,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(dry_publish_step["run"], "./scripts/publish-aur-package")
     assert_includes(dry_publish_step["run"], "--dry-run")
     assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", dry_publish_step.dig("env", "AUR_ALLOW_CREATE"))
+    assert_includes(dry_publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
     assert_includes(dry_publish_step["run"], %q{"${create_args[@]}"})
 
     refute_includes(verify_pub["needs"], "aur")
@@ -1168,7 +1170,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
     assert_includes(publish_step["run"], "./scripts/publish-aur-package")
     assert_includes(publish_step["run"], "--package runewarp-git")
-    assert_includes(publish_step["run"], "--skip-if-absent")
+    assert_includes(publish_step["run"], "presence_arg=--skip-if-absent")
     assert_equal("${{ github.event_name == 'workflow_dispatch' && inputs.allow_create && 'true' || 'false' }}", publish_step.dig("env", "AUR_ALLOW_CREATE"), "only a manual go-live dispatch may create the AUR package")
     assert_includes(publish_step["run"], %q{if [ "$AUR_ALLOW_CREATE" = true ]; then})
     assert_includes(publish_step["run"], %q{"$presence_arg"})

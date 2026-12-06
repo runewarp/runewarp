@@ -95,12 +95,16 @@ module Runewarp
 
         payload = parse_json!(response.body, "OCI manifest #{digest}")
         manifests = payload["manifests"]
-        return [] unless manifests.is_a?(Array)
+        if manifests.is_a?(Array)
+          return manifests.map do |entry|
+            entry_digest = entry["digest"].to_s
+            entry_digest unless entry_digest.empty?
+          end.compact
+        end
 
-        manifests.map do |entry|
-          entry_digest = entry["digest"].to_s
-          entry_digest unless entry_digest.empty?
-        end.compact
+        return [digest] if payload["config"].is_a?(Hash) && payload["layers"].is_a?(Array)
+
+        []
       rescue SocketError, SystemCallError, IOError => error
         Core.die("failed to reach OCI manifest #{digest}: #{error.message}")
       end

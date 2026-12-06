@@ -129,4 +129,29 @@ class DockerHubTest < Minitest::Test
 
     assert_equal(["sha256:#{'1' * 64}", "sha256:#{'2' * 64}"], digests)
   end
+
+  def test_client_fetches_single_arch_manifest_digest_and_returns_empty_on_404
+    single_digest = "sha256:#{'d' * 64}"
+    missing_digest = "sha256:#{'e' * 64}"
+    requester = lambda do |uri, _request|
+      case uri.to_s
+      when "https://auth.docker.io/token?service=registry.docker.io&scope=repository:runewarp/runewarp:pull"
+        FakeResponse.new("200", "OK", JSON.generate("token" => "reg-token"))
+      when "https://registry-1.docker.io/v2/runewarp/runewarp/manifests/#{single_digest}"
+        FakeResponse.new("200", "OK", JSON.generate(
+          "schemaVersion" => 2,
+          "config" => { "digest" => "sha256:#{'9' * 64}" },
+          "layers" => [{ "digest" => "sha256:#{'8' * 64}" }]
+        ))
+      when "https://registry-1.docker.io/v2/runewarp/runewarp/manifests/#{missing_digest}"
+        FakeResponse.new("404", "Not Found", "")
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+    assert_equal([single_digest], client.manifest_digests(single_digest))
+    assert_equal([], client.manifest_digests(missing_digest))
+  end
 end

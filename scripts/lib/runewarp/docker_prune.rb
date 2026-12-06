@@ -148,7 +148,13 @@ module Runewarp
       candidates = []
 
       commit_tags(tags).each do |tag|
-        decision = evaluate_tag(tag: tag, cutoff: cutoff, retention_days: retention_days, protected_digests: protected_digests)
+        decision = evaluate_tag(
+          tag: tag,
+          cutoff: cutoff,
+          retention_days: retention_days,
+          protected_digests: protected_digests,
+          docker_hub: docker_hub
+        )
         if decision[:action] == :keep
           kept << decision
         else
@@ -221,7 +227,8 @@ module Runewarp
           tag: fresh_tag,
           cutoff: cutoff,
           retention_days: retention_days,
-          protected_digests: fresh_protected
+          protected_digests: fresh_protected,
+          docker_hub: docker_hub
         )
 
         if fresh_decision[:action] == :keep
@@ -230,11 +237,70 @@ module Runewarp
           next
         end
 
+        confirm_reason = confirm_snapshot_unchanged(
+          candidate_tag: fresh_tag,
+          fresh_releases: fresh_releases,
+          fresh_tags: fresh_tags,
+          docker_hub: docker_hub,
+          github_releases: github_releases
+        )
+        if confirm_reason
+          Core.note("Kept #{candidate[:tag]} on fresh recheck: #{confirm_reason}")
+          kept << { tag: candidate[:tag], action: :keep, reason: confirm_reason, pushed_at: fresh_decision[:pushed_at] }
+          next
+        end
+
         docker_hub.delete_tag(candidate[:tag], auth_token: auth_token)
         pruned << fresh_decision
       end
 
       pruned
+    end
+
+    def confirm_snapshot_unchanged(candidate_tag:, fresh_releases:, fresh_tags:, docker_hub:, github_releases:)
+      confirm_releases = github_releases.list_releases
+      if releases_fingerprint(confirm_releases) != releases_fingerprint(fresh_releases)
+        return "GitHub releases changed during recheck"
+      end
+
+      confirm_tags = docker_hub.list_tags
+      if protected_tag_digests(confirm_tags) != protected_tag_digests(fresh_tags)
+        return ":main or version tags changed during recheck"
+      end
+
+      confirm_candidate = confirm_tags.find { |tag| tag["name"] == candidate_tag["name"] }
+      return "already removed during recheck" if confirm_candidate.nil?
+
+      if confirm_candidate["digest"].to_s != candidate_tag["digest"].to_s ||
+         platform_digests_of(confirm_candidate).sort != platform_digests_of(candidate_tag).sort
+        return "candidate tag changed during recheck"
+      end
+
+      nil
+    end
+
+    def releases_fingerprint(releases)
+      releases.map do |release|
+        assets = Array(release["assets"]).map do |asset|
+          [asset["name"].to_s, asset["url"].to_s, asset["updated_at"].to_s, asset["digest"].to_s]
+        end.sort
+        [
+          release["id"].to_s,
+          release["tag_name"].to_s,
+          release["draft"] == true ? "draft" : "published",
+          release["body"].to_s,
+          assets
+        ]
+      end.sort
+    end
+
+    def protected_tag_digests(tags)
+      tags.each_with_object({}) do |tag, map|
+        name = tag["name"].to_s
+        next unless name == "main" || version_tag?(name)
+
+        map[name] = [tag["digest"].to_s, platform_digests_of(tag).sort]
+      end
     end
 
     def commit_tags(tags)
@@ -246,7 +312,7 @@ module Runewarp
       name.match?(VERSION_TAG_PATTERN) && !name.match?(COMMIT_TAG_PATTERN)
     end
 
-    def evaluate_tag(tag:, cutoff:, retention_days:, protected_digests:)
+    def evaluate_tag(tag:, cutoff:, retention_days:, protected_digests:, docker_hub:)
       name = tag.fetch("name")
       pushed_raw = tag["tag_last_pushed"].to_s
       pushed_at = parse_timestamp(pushed_raw)
@@ -254,13 +320,35 @@ module Runewarp
         return { tag: name, action: :keep, reason: "missing or invalid tag_last_pushed (#{pushed_raw.inspect})" }
       end
 
-      reasons = protection_reasons(tag, protected_digests)
+      reasons = protection_reasons(tag_digests(tag), protected_digests)
       unless reasons.empty?
         return { tag: name, action: :keep, reason: "protected by #{reasons.join(', ')}", pushed_at: pushed_raw }
       end
 
       if pushed_at >= cutoff
         return { tag: name, action: :keep, reason: "within #{retention_days}-day retention window (pushed #{pushed_raw})", pushed_at: pushed_raw }
+      end
+
+      if platform_digests_of(tag).empty?
+        index_digest = tag["digest"].to_s
+        if index_digest.empty?
+          return { tag: name, action: :keep, reason: "missing digest and platform metadata (inconclusive)", pushed_at: pushed_raw }
+        end
+
+        resolved_digests = begin
+          Array(docker_hub.manifest_digests(index_digest)).reject(&:empty?)
+        rescue Error => error
+          return { tag: name, action: :keep, reason: "failed to resolve platform digests from registry (#{error.message})", pushed_at: pushed_raw }
+        end
+
+        if resolved_digests.empty?
+          return { tag: name, action: :keep, reason: "inconclusive platform metadata (no manifest digests resolved from registry)", pushed_at: pushed_raw }
+        end
+
+        resolved_reasons = protection_reasons(([index_digest] + resolved_digests).uniq, protected_digests)
+        unless resolved_reasons.empty?
+          return { tag: name, action: :keep, reason: "protected by #{resolved_reasons.join(', ')}", pushed_at: pushed_raw }
+        end
       end
 
       { tag: name, action: :prune, reason: "older than #{retention_days} days (pushed #{pushed_raw})", pushed_at: pushed_raw }
@@ -347,34 +435,45 @@ module Runewarp
     end
 
     def protect_tag!(protected_map, tag, reason, docker_hub:)
-      index_digest = tag["digest"].to_s
-      add_reason!(protected_map, index_digest, reason) unless index_digest.empty?
-
-      platforms = platform_digests_of(tag)
-      if platforms.empty? && !index_digest.empty?
-        platforms = Array(docker_hub.manifest_digests(index_digest))
-      end
-
-      platforms.each do |platform_digest|
-        add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
-      end
+      protect_with_platforms!(
+        protected_map,
+        digest: tag["digest"].to_s,
+        platforms: platform_digests_of(tag),
+        reason: reason,
+        docker_hub: docker_hub
+      )
     end
 
     def protect_digest!(protected_map, digest, reason, tags_by_digest:, docker_hub:)
-      add_reason!(protected_map, digest, reason)
-
       platforms = Array(tags_by_digest[digest]).flat_map { |tag| platform_digests_of(tag) }.uniq
-      if platforms.empty?
-        platforms = Array(docker_hub.manifest_digests(digest))
+      protect_with_platforms!(
+        protected_map,
+        digest: digest,
+        platforms: platforms,
+        reason: reason,
+        docker_hub: docker_hub
+      )
+    end
+
+    def protect_with_platforms!(protected_map, digest:, platforms:, reason:, docker_hub:)
+      digest_str = digest.to_s
+      add_reason!(protected_map, digest_str, reason) unless digest_str.empty?
+
+      resolved_platforms = if platforms.empty? && !digest_str.empty?
+        Array(docker_hub.manifest_digests(digest_str)).reject(&:empty?)
+      else
+        platforms
       end
 
-      platforms.each do |platform_digest|
+      resolved_platforms.each do |platform_digest|
+        next if platform_digest == digest_str
+
         add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
       end
     end
 
-    def protection_reasons(tag, protected_digests)
-      reasons = tag_digests(tag).flat_map { |d| protected_digests.fetch(d, []) }.uniq
+    def protection_reasons(digests, protected_digests)
+      reasons = digests.flat_map { |d| protected_digests.fetch(d, []) }.uniq
       reasons.reject do |reason|
         reason.start_with?("platform manifest of ") && reasons.include?(reason.delete_prefix("platform manifest of "))
       end

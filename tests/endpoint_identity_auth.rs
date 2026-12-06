@@ -19,7 +19,7 @@ mod common;
 
 use common::{
     GeneratedEndpointIdentity, assert_generated_endpoint_identity_certificate_profile,
-    generate_endpoint_identity, legacy_p256_endpoint_identity_without_eku,
+    certificate_pem, generate_endpoint_identity, legacy_p256_endpoint_identity_without_eku,
 };
 
 #[tokio::test]
@@ -28,6 +28,34 @@ async fn in_memory_p256_endpoint_identity_completes_tunnel_handshake() -> io::Re
     let certificate = CertificateDer::from_pem_slice(endpoint_identity.certificate_pem.as_bytes())
         .map_err(io::Error::other)?;
     assert_generated_endpoint_identity_certificate_profile(certificate.as_ref());
+    complete_authorized_tunnel_handshake(&endpoint_identity).await
+}
+
+/// Written by `runewarp identity init` while Runewarp still used the ring crypto provider.
+const PRE_AWS_LC_RS_IDENTITY_KEY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/identity/pre-aws-lc-rs-p256.key"
+);
+
+#[tokio::test]
+async fn identity_key_written_before_the_provider_switch_keeps_its_identity_and_authenticates()
+-> io::Result<()> {
+    let key = runewarp::IdentityKey::read(std::path::Path::new(PRE_AWS_LC_RS_IDENTITY_KEY))
+        .map_err(io::Error::other)?;
+    assert_eq!(
+        key.endpoint_identity().to_string(),
+        "rwid_4acc8b8eb3099cb784dfa1494d20348d0727bc95dd405c7594cf4e1afe4f66ee"
+    );
+    let certificate = key
+        .tls_credentials(runewarp::IdentityRole::Endpoint)
+        .map_err(io::Error::other)?
+        .cert_chain
+        .remove(0);
+    let endpoint_identity = GeneratedEndpointIdentity {
+        private_key_pem: key.to_pem(),
+        certificate_pem: certificate_pem(certificate.as_ref()),
+        endpoint_identity: key.endpoint_identity(),
+    };
     complete_authorized_tunnel_handshake(&endpoint_identity).await
 }
 

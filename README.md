@@ -14,43 +14,17 @@
 
 Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, while preserving end-to-end TLS by default in passthrough mode.
 
-## Install
+## Why Runewarp
 
-Runewarp is one `runewarp` binary for macOS on Apple silicon (`aarch64-apple-darwin`) and Linux on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`). Pick one channel:
-
-| Channel | Command |
-| --- | --- |
-| Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), verify them, unpack, and put `runewarp` on your `PATH` |
-| Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo apt install ./runewarp_0.3.0_amd64.deb` (substituting `arm64` on ARM64) |
-| Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo dnf install ./runewarp-0.3.0-1.x86_64.rpm` (substituting `aarch64` on ARM64) |
-| Homebrew (macOS Apple silicon, Linux x86-64/ARM64) | `brew install runewarp/tap/runewarp` (or `brew install --HEAD runewarp/tap/runewarp` to build `main`) |
-| Arch Linux (AUR) | `yay -S runewarp-bin` for the prebuilt binary, `runewarp` to build the release from source, or `runewarp-git` to build `main` |
-| Nix (macOS Apple silicon, Linux x86-64/ARM64) | `nix run github:runewarp/runewarp/v0.3.0 -- --version` or `nix profile install github:runewarp/runewarp/v0.3.0` |
-| Docker | `docker pull runewarp/runewarp:0.3` (see [Run in Docker](docs/usage.md#run-in-docker)) |
-| From source | `cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked` |
-
-Each `runewarp-0.3.0-<target>.tar.gz` unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`. Check a downloaded archive or Linux package against the release's SHA-256 manifest and build provenance (substituting the filename you downloaded):
-
-```bash
-sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt
-gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp
-```
-
-Check the install:
-
-```bash
-runewarp --version
-```
-
-> [!NOTE]
-> The Linux binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
-
-> [!NOTE]
-> The macOS binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
-
-crates.io publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
+- **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
+- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default TLS runs end to end to your backend; a Service can opt into [Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint) to terminate TLS on the Endpoint instead.
+- **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp serve`) and the Relay (`runewarp relay`), on infrastructure you control.
+- **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
+- **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
 
 ## Quickstart
+
+[Install](#install) `runewarp` on each host first. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 
 Runewarp has two runtime roles:
 
@@ -63,7 +37,12 @@ The examples forward to a Local backend at `127.0.0.1:8443` that serves TLS for 
 
 ### Static: run your own Relay
 
-You need a Linux host with a public IP, TCP 443 and UDP 443 open, and DNS records for the Relay (`relay.example.com`, an A record to the host; Endpoints dial Relays over IPv4) and each Public hostname (`app.example.com`, CNAME to `relay.example.com`).
+You need:
+
+- a Linux host with a public IPv4 address for the Relay
+- TCP 443 and UDP 443 open on that host
+- an A record for the Relay (`relay.example.com`) pointing at the host; Endpoints dial Relays over IPv4
+- a CNAME for each Public hostname (`app.example.com`) pointing at `relay.example.com`
 
 1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`:
 
@@ -148,18 +127,73 @@ The Endpoint needs outbound TCP to Control (the port in `control`, 443 by defaul
 
 For multiple Services, Terminate mode, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 
-## Goals
+## Install
 
-- **TLS passthrough ingress tunneling:** the Relay routes traffic by SNI without terminating TLS
-- **Privacy-respecting by design:** the Relay never sees HTTP headers or application plaintext
-- **Traverse NAT and firewalls:** the Endpoint uses outbound QUIC, so no port forwarding or public IP is required
-- **Self-hostable and operator-controlled:** single Rust binary for both Endpoint (`runewarp serve`) and Relay (`runewarp relay`)
-- **Remain operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database
+Runewarp is a single `runewarp` binary for macOS on Apple silicon and Linux on x86-64 and ARM64. Pick one channel.
 
-## Non-goals
+**Homebrew** (macOS on Apple silicon, Linux x86-64/ARM64; add `--HEAD` to build `main` from source):
 
-- **Relay TLS termination:** the Relay never decrypts or re-encrypts Visitor traffic
-- **HTTP-layer routing:** no path-based routing, header inspection, or Layer 7 awareness of any kind
+```bash
+brew install runewarp/tap/runewarp
+```
+
+**Arch Linux** (AUR): `runewarp-bin` is the prebuilt binary, `runewarp` builds the release from source, and `runewarp-git` builds `main`.
+
+```bash
+yay -S runewarp-bin
+```
+
+**Debian and Ubuntu** (use `arm64` on ARM64):
+
+```bash
+curl -LO https://github.com/runewarp/runewarp/releases/download/v0.3.0/runewarp_0.3.0_amd64.deb
+sudo apt install ./runewarp_0.3.0_amd64.deb
+```
+
+**Fedora, RHEL, and Rocky Linux** (use `aarch64` on ARM64):
+
+```bash
+sudo dnf install https://github.com/runewarp/runewarp/releases/download/v0.3.0/runewarp-0.3.0-1.x86_64.rpm
+```
+
+**Nix** (macOS on Apple silicon, Linux x86-64/ARM64; `nix run github:runewarp/runewarp/v0.3.0 -- --version` tries it without installing):
+
+```bash
+nix profile install github:runewarp/runewarp/v0.3.0
+```
+
+**Docker** (see [Run in Docker](docs/usage.md#run-in-docker)):
+
+```bash
+docker pull runewarp/runewarp:0.3
+docker run --rm runewarp/runewarp:0.3 --version
+```
+
+**From source** (needs a Rust toolchain):
+
+```bash
+cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked
+```
+
+Then check the install with `runewarp --version` (the Docker block runs its own check).
+
+<details>
+<summary>Release archives, checksums, and platform requirements</summary>
+
+The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) also carries `runewarp-0.3.0-<target>.tar.gz` archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`; put `runewarp` on your `PATH`.
+
+Check a downloaded archive or Linux package against the release's SHA-256 manifest and build provenance (substituting the filename you downloaded):
+
+```bash
+sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt
+gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp
+```
+
+- **Linux:** the binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
+- **macOS:** the binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
+- **crates.io:** publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2.
+
+</details>
 
 ## Compatibility
 

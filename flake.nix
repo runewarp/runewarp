@@ -60,9 +60,11 @@
 
           RUNEWARP_BUILD_COMMIT = buildCommit;
 
-          # nixpkgs asks aws-lc-sys for a system AWS-LC. Build the bundled copy instead, as every
-          # other distribution path does.
-          AWS_LC_SYS_USE_SYSTEM = "0";
+          # nixpkgs' cargo setup hook exports AWS_LC_SYS_USE_SYSTEM=1, overriding derivation env. Reset it
+          # before the build so aws-lc-sys builds its bundled AWS-LC, as every other distribution path does.
+          preBuild = ''
+            export AWS_LC_SYS_USE_SYSTEM=0
+          '';
 
           # CI already runs the Rust test suite; flake checks cover the build and --version smoke.
           doCheck = false;

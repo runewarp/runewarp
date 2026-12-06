@@ -74,7 +74,7 @@ The `Release` workflow has two entry paths:
 
 ### Signed tag gate
 
-For tag pushes and manual `publish`, the workflow:
+For tag pushes and manual `publish`, the workflow (pinning all tag-push checkouts to the event commit `github.sha` rather than the mutable tag ref):
 
 1. validates release metadata against the selected release source tree
 2. verifies that the tagged commit is already reachable from `origin/main`, so release tags cannot publish branch-only commits
@@ -194,11 +194,12 @@ Tag pushes and dispatches share one concurrency group, `release-vX.Y.Z`, so two 
 GitHub Releases in this repository are immutable once published: assets lock at publication. `github-release` therefore only ever stages a draft. It runs after the crates.io job, the archives and package install smoke, the verified Docker signature and, for tag pushes, the attestations. It downloads the verified set, renders the notes with `--with-archives`, and runs `./scripts/stage-github-release --assets-dir`, which:
 
 1. requires all eight assets (three archives, four packages and the manifest), and runs `gh attestation verify` on each with `--signer-workflow runewarp/runewarp/.github/workflows/release.yml`, `--source-ref refs/tags/vX.Y.Z` and `--source-digest <release commit>`, before it changes anything
-2. lists releases to find the tag, because the tag lookup never returns drafts, and fails on any listing error instead of treating it as an absent release
-3. creates an absent release with `gh release create --draft --verify-tag` and empty notes
-4. uploads each missing asset, skips one whose GitHub `digest` matches the local SHA-256, and fails on a mismatch without touching it; versioned assets are never overwritten
-5. deletes an empty (0-byte) `starter` asset left by a failed upload and retries, up to three attempts per asset; any other asset that isn't fully uploaded fails staging and is left for the maintainer
-6. lists the draft again, requires every asset to be uploaded with the matching digest, and only then writes the title and notes, so the archive and package install block never sits on a draft that lacks any asset
+2. lists releases to find an existing release for `vX.Y.Z` or a matching `untagged-*` draft, because the tag lookup never returns drafts, and fails on any listing error instead of treating it as an absent release
+3. verifies that remote `refs/tags/vX.Y.Z` is a signed annotated tag object peeling to the run's release commit before creating a draft, before any `untagged-*` binding repair, and at final acceptance; a missing, lightweight, unsigned, or moved tag fails staging
+4. creates an absent draft through `POST repos/<repo>/releases` with `draft: true`, `tag_name` set to `vX.Y.Z`, `target_commitish` set to the release commit, and empty notes, keeps the returned release id, and re-reads it by `GET repos/<repo>/releases/{id}` with bounded retries; if the create call's response is lost, staging lists releases with bounded retries and adopts any matching draft before attempting a second create
+5. uploads each missing asset by draft id, skips one whose GitHub `digest` matches the local SHA-256, and fails on a mismatch without touching it; versioned assets are never overwritten
+6. deletes an empty (0-byte) `starter` asset left by a failed upload and retries by re-reading the draft by id, up to three attempts per asset; any other asset that isn't fully uploaded fails staging and is left for the maintainer
+7. at final acceptance, re-verifies remote tag binding, re-reads the draft by id, requires `draft == true` and `tag_name == vX.Y.Z` (PATCHing an `untagged-*` binding to `vX.Y.Z` once and re-checking, failing on any other binding), requires every asset to be uploaded with the matching digest, and only then writes the title and notes, so the archive and package install block never sits on a draft that lacks any asset
 
 A release that is already published gets only its title and notes refreshed when it holds every asset with the matching digest; otherwise staging fails, because the missing assets can never be added. `--notes-only` refreshes the title and notes of an existing release without assets or attestations, for releases that predate archives such as `v0.2.0`; it never creates a release.
 

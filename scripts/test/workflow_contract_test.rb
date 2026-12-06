@@ -204,6 +204,28 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(release_workflow, "--latest")
   end
 
+  def test_release_tag_push_checkouts_pin_to_the_event_commit
+    checkouts = release_jobs.flat_map do |job_id, job|
+      Array(job["steps"])
+        .select { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+        .map { |step| ["#{job_id}/#{step['name']}", step.dig("with", "ref")] }
+    end
+
+    expected = [
+      ["gate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["gate/Check out release source", "${{ github.event_name == 'workflow_dispatch' && steps.release-metadata.outputs.release_source_ref || github.sha }}"],
+      ["crate-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["crate-release/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
+      ["docker-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["github-release/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"]
+    ]
+
+    assert_equal(expected, checkouts)
+    checkouts.each do |name, ref|
+      refute_includes(ref.to_s, "github.ref", "#{name} must not check out the mutable tag ref")
+    end
+  end
+
   def test_release_tag_push_and_dispatch_share_one_concurrency_key
     concurrency = YAML.safe_load(release_workflow).fetch("concurrency")
 

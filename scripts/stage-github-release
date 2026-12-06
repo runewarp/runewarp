@@ -4,15 +4,17 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "stage-github-release (--assets-dir DIR | --notes-only)"
+USAGE = "stage-github-release (--assets-dir DIR | --notes-only) [--retry-delay-seconds SECONDS]"
 assets_dir = nil
 notes_only = false
+retry_delay_seconds = Runewarp::ReleaseAssets::LOOKUP_DELAY_SECONDS
 
 Runewarp::Core.run_cli do
   OptionParser.new do |parser|
     parser.banner = "usage: #{USAGE}"
     parser.on("--assets-dir DIR") { |value| assets_dir = value }
     parser.on("--notes-only") { notes_only = true }
+    parser.on("--retry-delay-seconds SECONDS", Integer) { |value| retry_delay_seconds = value }
   end.parse!
 
   Runewarp::Core.usage_error(USAGE) unless notes_only ^ !assets_dir.nil?
@@ -24,6 +26,7 @@ Runewarp::Core.run_cli do
     notes_path: ENV.fetch("RELEASE_NOTES_PATH"),
     assets_dir: assets_dir,
     notes_only: notes_only,
-    release_commit: ENV.fetch("RELEASE_COMMIT", nil)
+    release_commit: ENV.fetch("RELEASE_COMMIT", nil),
+    retry_delay_seconds: retry_delay_seconds
   )
 end

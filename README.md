@@ -14,6 +14,14 @@
 
 Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, while preserving end-to-end TLS by default in passthrough mode.
 
+## Why Runewarp
+
+- **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
+- **TLS stays end to end:** the Relay routes by SNI and never decrypts Visitor traffic, so it never sees HTTP headers or application plaintext.
+- **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp serve`) and the Relay (`runewarp relay`), on infrastructure you control.
+- **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
+- **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on the Relay.
+
 ## Quickstart
 
 [Install](#install) `runewarp` on each host first. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
@@ -29,7 +37,12 @@ The examples forward to a Local backend at `127.0.0.1:8443` that serves TLS for 
 
 ### Static: run your own Relay
 
-You need a Linux host with a public IP, TCP 443 and UDP 443 open, and DNS records for the Relay (`relay.example.com`, an A record to the host; Endpoints dial Relays over IPv4) and each Public hostname (`app.example.com`, CNAME to `relay.example.com`).
+You need:
+
+- a Linux host with a public IPv4 address for the Relay
+- TCP 443 and UDP 443 open on that host
+- an A record for the Relay (`relay.example.com`) pointing at the host; Endpoints dial Relays over IPv4
+- a CNAME for each Public hostname (`app.example.com`) pointing at `relay.example.com`
 
 1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`:
 
@@ -181,19 +194,6 @@ gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo rune
 - **crates.io:** publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2.
 
 </details>
-
-## Goals
-
-- **TLS passthrough ingress tunneling:** the Relay routes traffic by SNI without terminating TLS
-- **Privacy-respecting by design:** the Relay never sees HTTP headers or application plaintext
-- **Traverse NAT and firewalls:** the Endpoint uses outbound QUIC, so no port forwarding or public IP is required
-- **Self-hostable and operator-controlled:** single Rust binary for both Endpoint (`runewarp serve`) and Relay (`runewarp relay`)
-- **Remain operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database
-
-## Non-goals
-
-- **Relay TLS termination:** the Relay never decrypts or re-encrypts Visitor traffic
-- **HTTP-layer routing:** no path-based routing, header inspection, or Layer 7 awareness of any kind
 
 ## Compatibility
 

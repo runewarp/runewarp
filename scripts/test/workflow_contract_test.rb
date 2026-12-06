@@ -62,9 +62,10 @@ class WorkflowContractTest < Minitest::Test
     @prune_docker_tags_jobs ||= YAML.safe_load(prune_docker_tags_workflow).fetch("jobs")
   end
 
-  STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.homebrew-candidate.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
+  STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.homebrew-candidate.result == 'success' && needs.aur-candidate.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
   TAP_TOKEN_ACTION = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
+  ARCH_CONTAINER_IMAGE = "archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3"
 
   def steps_named(job)
     job.fetch("steps").to_h { |step| [step["name"], step] }
@@ -241,6 +242,7 @@ class WorkflowContractTest < Minitest::Test
       ["crate-release/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["docker-rehearsal/Check out the repository", "refs/heads/main"],
       ["homebrew-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["aur-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["docker-candidate/Check out the repository", "${{ github.sha }}"],
       ["github-release/Check out the repository", "${{ github.sha }}"]
     ]
@@ -468,9 +470,11 @@ class WorkflowContractTest < Minitest::Test
       lint-workflows
       merge-docker-manifest
       prune-docker-commit-tags
+      publish-aur-package
       publish-homebrew-tap
       release-archives
       release-docker-image
+      render-aur-package
       render-homebrew-formula
       render-release-notes
       resolve-images-lineage
@@ -500,7 +504,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(%w[gate crate-release archives], release_jobs.fetch("docker-candidate").fetch("needs"))
     assert_equal("github.event_name == 'push'", release_jobs.fetch("docker-candidate").fetch("if"))
     assert_equal(%w[gate archives docker-candidate], release_jobs.fetch("archive-attest").fetch("needs"))
-    assert_equal(%w[gate crate-release archives homebrew-candidate docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
+    assert_equal(%w[gate crate-release archives homebrew-candidate aur-candidate docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
   end
 
   def test_release_workflow_verifies_prebuilt_main_images_without_rebuilding
@@ -710,7 +714,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("string", inputs.dig("release_tag", "type"))
     assert_equal(true, inputs.dig("release_tag", "required"))
     assert_equal("string", inputs.dig("targets", "type"))
-    assert_equal("docker,crates,homebrew,verify", inputs.dig("targets", "default"))
+    assert_equal("docker,crates,homebrew,aur,verify", inputs.dig("targets", "default"))
     assert_equal("boolean", inputs.dig("dry_run", "type"))
     assert_equal(true, inputs.dig("dry_run", "default"))
 
@@ -950,6 +954,119 @@ class WorkflowContractTest < Minitest::Test
     verify_run = steps_named(homebrew_verify).fetch("Verify published Homebrew formula")["run"]
     assert_includes(verify_run, "brew install runewarp/tap/runewarp")
     assert_includes(verify_run, "brew uninstall runewarp/tap/runewarp")
+  end
+
+  def test_release_aur_candidate_and_staging_gate
+    candidate = release_jobs.fetch("aur-candidate")
+    stage = release_jobs.fetch("github-release")
+
+    assert_equal(%w[gate archives], candidate["needs"])
+    assert_nil(candidate["if"], "aur-candidate must run on both tag push and rehearsal")
+    assert_nil(candidate["environment"])
+    assert_equal("ubuntu-26.04", candidate["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, candidate.dig("container", "image"))
+    assert_equal({ "contents" => "read", "actions" => "read" }, candidate["permissions"])
+    refute_includes(YAML.dump(candidate), "secrets.")
+
+    steps = steps_named(candidate)
+    download = steps.fetch("Download verified release archives")
+    assert_equal("${{ needs.archives.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
+    assert_equal("${{ needs.archives.outputs.bundle_run_id }}", download.dig("with", "run-id"))
+    assert_equal("error", download.dig("with", "digest-mismatch"))
+
+    validate_run = steps.fetch("Validate AUR candidate packages")["run"]
+    assert_includes(validate_run, "useradd -m builder")
+    assert_includes(validate_run, "./scripts/render-aur-package")
+    assert_includes(validate_run, "file://$PWD/dist")
+    assert_includes(validate_run, "file://$PWD")
+    assert_includes(validate_run, "makepkg --printsrcinfo")
+    assert_includes(validate_run, "namcap")
+    assert_includes(validate_run, "sha256sums_aarch64")
+    assert_includes(validate_run, "pacman -U --noconfirm")
+    assert_includes(validate_run, "--ask=4")
+    assert_includes(validate_run, "pacman -Rns --noconfirm runewarp")
+
+    assert_includes(stage["needs"], "aur-candidate")
+    assert_includes(stage["if"], "needs.aur-candidate.result == 'success'")
+  end
+
+  def test_archive_check_runs_aur_candidate_on_packaging_prs
+    workflow = YAML.safe_load(archive_check_workflow)
+    paths = workflow.fetch(true).dig("pull_request", "paths")
+    jobs = workflow.fetch("jobs")
+
+    %w[
+      packaging/aur/runewarp-bin/PKGBUILD.erb
+      packaging/aur/runewarp/PKGBUILD.erb
+      scripts/render-aur-package
+      scripts/publish-aur-package
+      scripts/lib/runewarp/aur.rb
+    ].each do |path|
+      assert_includes(paths, path)
+    end
+
+    candidate = jobs.fetch("aur-candidate")
+    assert_equal("github.event_name == 'pull_request'", candidate["if"])
+    assert_equal(%w[source archives], candidate["needs"])
+    assert_equal("ubuntu-26.04", candidate["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, candidate.dig("container", "image"))
+    assert_nil(candidate["environment"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, candidate["permissions"])
+    refute_includes(YAML.dump(candidate), "secrets.")
+
+    validate_run = steps_named(candidate).fetch("Validate AUR candidate packages")["run"]
+    assert_includes(validate_run, "makepkg --printsrcinfo")
+    assert_includes(validate_run, "namcap")
+    assert_includes(validate_run, "--ask=4")
+    assert_includes(validate_run, "pacman -Rns --noconfirm runewarp")
+  end
+
+  def test_publish_workflow_aur_matrix_dry_run_concurrency_and_pinned_host_key
+    verify_release = publish_jobs.fetch("verify-release")
+    aur = publish_jobs.fetch("aur")
+    aur_dry = publish_jobs.fetch("aur-dry-run")
+    verify_pub = publish_jobs.fetch("verify-published")
+
+    assert_equal("${{ steps.verify.outputs.run_aur }}", verify_release.dig("outputs", "run_aur"))
+
+    assert_equal(["verify-release"], aur["needs"])
+    assert_equal("release", aur["environment"])
+    assert_equal({ "group" => "publish-aur", "cancel-in-progress" => false }, aur["concurrency"])
+    assert_equal({ "contents" => "read" }, aur["permissions"])
+    assert_equal("ubuntu-26.04", aur["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, aur.dig("container", "image"))
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_aur == 'true' && needs.verify-release.outputs.dry_run == 'false'", aur["if"])
+    assert_equal(%w[runewarp-bin runewarp], aur.dig("strategy", "matrix", "package"))
+    assert_equal(1, aur.dig("strategy", "max-parallel"))
+
+    aur_steps = steps_named(aur)
+    validate_step = aur_steps.fetch("Validate AUR package")
+    assert_includes(validate_step["run"], "makepkg --printsrcinfo")
+    assert_includes(validate_step["run"], "namcap")
+    assert_includes(validate_step["run"], "pacman -U --noconfirm")
+    assert_includes(validate_step["run"], "pacman -Rns --noconfirm")
+
+    publish_step = aur_steps.fetch("Publish AUR package")
+    assert_equal("${{ secrets.AUR_SSH_PRIVATE_KEY }}", publish_step.dig("env", "AUR_SSH_PRIVATE_KEY"))
+    assert_equal("${{ vars.AUR_ACCOUNT || 'dtcristo' }}", publish_step.dig("env", "AUR_ACCOUNT"))
+    assert_includes(publish_step["run"], "./scripts/publish-aur-package")
+
+    assert_equal(["verify-release"], aur_dry["needs"])
+    assert_nil(aur_dry["environment"], "dry run must not use release environment")
+    assert_equal("ubuntu-26.04", aur_dry["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, aur_dry.dig("container", "image"))
+    assert_equal("needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_aur == 'true' && needs.verify-release.outputs.dry_run == 'true'", aur_dry["if"])
+    assert_equal(%w[runewarp-bin runewarp], aur_dry.dig("strategy", "matrix", "package"))
+    refute_includes(YAML.dump(aur_dry), "secrets.")
+    dry_publish_step = steps_named(aur_dry).fetch("Dry-run AUR package publish")
+    assert_includes(dry_publish_step["run"], "./scripts/publish-aur-package")
+    assert_includes(dry_publish_step["run"], "--dry-run")
+
+    refute_includes(verify_pub["needs"], "aur")
+    refute_includes(verify_pub["needs"], "aur-dry-run")
+
+    assert_equal("SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4", Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT)
+    assert_equal(Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT, Runewarp::Aur.host_key_fingerprint(Runewarp::Aur::AUR_SSH_HOST_KEY))
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments

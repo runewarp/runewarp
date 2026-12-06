@@ -10,9 +10,9 @@ Runewarp treats a stable release as one sequence, with publishing the draft GitH
 2. Merge that PR to `main` and wait for the aggregate `CI` and `Nix` checks (and `Images`) to finish green on the release commit.
 3. Optionally run a **Release rehearsal** through `workflow_dispatch` (`mode=rehearsal`) to prove the candidate release metadata, planned Docker index comparison, crate dry-run, and archive pipeline without publishing.
 4. Create and push an SSH-signed `vX.Y.Z` **Candidate tag** on that green `main` commit.
-5. Let the `Release` workflow verify the candidate, build and install-test the native release archives and Linux `.deb`/`.rpm` packages, validate the candidate Homebrew formula on `macos-26`, `ubuntu-26.04`, and `ubuntu-26.04-arm`, run `cargo publish --dry-run` (unless [crates.io publishing is paused](#cratesio-publishing-pause)), verify and cosign-sign the candidate Docker image digest without creating any Docker tags, attest all nine assets (including `runewarp-X.Y.Z-image.txt`), stage them on a draft GitHub Release, and verify `nix run` against the tag.
+5. Let the `Release` workflow verify the candidate, build and install-test the native release archives and Linux `.deb`/`.rpm` packages, validate the candidate Homebrew formula on `macos-26`, `ubuntu-26.04`, and `ubuntu-26.04-arm`, validate the candidate AUR packages (`runewarp-bin` and `runewarp`) in `archlinux:base-devel`, run `cargo publish --dry-run` (unless [crates.io publishing is paused](#cratesio-publishing-pause)), verify and cosign-sign the candidate Docker image digest without creating any Docker tags, attest all nine assets (including `runewarp-X.Y.Z-image.txt`), stage them on a draft GitHub Release, and verify `nix run` against the tag.
 6. Run the exact-candidate Managed smoke against `runewarp/runewarp@sha256:…` from the run summary or draft notes, then complete the [pre-publish checklist](#draft-release-and-publication) matching draft id, tag commit, and image digest to the recorded smoke.
-7. Publish the draft GitHub Release. That triggers the `Publish` workflow (from the first tag whose commit contains `.github/workflows/publish.yml`), which re-verifies the published release, promotes the signed digest to `X.Y.Z`, `X.Y`, `X`, and `latest`, publishes the crate (unless paused), updates and verifies the Homebrew tap (`runewarp/tap/runewarp`), and verifies the published tarballs, `.deb`/`.rpm` packages, and Docker tags automatically.
+7. Publish the draft GitHub Release. That triggers the `Publish` workflow (from the first tag whose commit contains `.github/workflows/publish.yml`), which re-verifies the published release, promotes the signed digest to `X.Y.Z`, `X.Y`, `X`, and `latest`, publishes the crate (unless paused), updates and verifies the Homebrew tap (`runewarp/tap/runewarp`), publishes the AUR `runewarp-bin` and `runewarp` packages, and verifies the published tarballs, `.deb`/`.rpm` packages, and Docker tags automatically.
 8. If any post-publish channel fails or needs recovery, use [Post-publish recovery](#post-publish-recovery) by dispatching the `Publish` workflow from `main`.
 9. Move `main` forward in a follow-up change to the next minor `-dev` version and reopen `CHANGELOG.md` with `Unreleased`.
 
@@ -26,7 +26,7 @@ Before cutting a stable release, make sure all of these are already true:
 | --- | --- |
 | Signing | Your local Git setup can create an SSH-signed release tag that verifies against `.github/release-allowed-signers`. |
 | Release environment | The GitHub environment is named `release`. |
-| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, `DOCKER_TOKEN`, `DOCKER_PRUNE_TOKEN` (once commit-tag deletion is enabled), `TAP_APP_PRIVATE_KEY`, and variable `TAP_APP_ID`. Those credentials are consumed by the trusted `Images`, `Release`, `Publish`, and `Prune Docker tags` deletion jobs. |
+| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, `DOCKER_TOKEN`, `DOCKER_PRUNE_TOKEN` (once commit-tag deletion is enabled), `TAP_APP_PRIVATE_KEY`, `AUR_SSH_PRIVATE_KEY`, and variables `TAP_APP_ID` and `AUR_ACCOUNT` (default `dtcristo`). Those credentials are consumed by the trusted `Images`, `Release`, `Publish`, and `Prune Docker tags` deletion jobs. |
 | Registry ownership | The maintainer account can publish `runewarp` on crates.io and `runewarp/runewarp` on Docker Hub. |
 | Tag immutability | Docker Hub tag immutability is on for `X.Y.Z` version tags only; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
@@ -93,6 +93,7 @@ Before publishing the draft, complete this pre-publish checklist:
    - `Promote Docker Hub release tags` moves `X.Y.Z` and each owned floating alias (`X.Y`, `X`, `latest`), rechecking alias ownership right before each write.
    - `Publish crate to crates.io` publishes the crate from the verified commit unless paused or already published.
    - `Publish Homebrew formula` mints a short-lived App token for `runewarp/homebrew-tap`, updates `Formula/runewarp.rb`, and triggers `Verify Homebrew tap` to install `runewarp/tap/runewarp`, assert exact `runewarp X.Y.Z`, and uninstall on `ubuntu-26.04`, `ubuntu-26.04-arm`, and `macos-26`.
+   - `Publish AUR package` re-renders and re-validates `runewarp-bin` and `runewarp` in `archlinux:base-devel`, preflights package ownership against `AUR_ACCOUNT`, and pushes updates to `ssh://aur@aur.archlinux.org/<pkg>.git` (`master`).
    - `Verify published` checks all tarballs and `.deb`/`.rpm` packages against the manifest, runs native distro install smokes on `ubuntu-26.04` and `ubuntu-26.04-arm`, and confirms the Docker version tags resolve to the recorded digest.
 
 If draft creation loses its response and no matching draft appears in GitHub's release listing during staging's bounded retries, staging stops without issuing a second create; check GitHub Releases to confirm whether the draft exists before rerunning staging so no duplicate draft is created. For a release that predates archives, such as `v0.2.0`, refresh only its notes:
@@ -110,11 +111,11 @@ Once a release is published, dispatching `.github/workflows/publish.yml` (`Publi
 1. Land any required workflow or script fix on `main` first.
 2. Dispatch the `Publish` workflow from `main` with:
    - `release_tag`: the published stable tag (`vX.Y.Z`)
-   - `targets`: comma-separated subset of `docker,crates,homebrew,verify`
+   - `targets`: comma-separated subset of `docker,crates,homebrew,aur,verify`
    - `dry_run`: leave `true` first to rehearse without touching the `release` environment or credentials
 3. Confirm the dry run succeeds, then re-dispatch with `dry_run: false` for the needed targets.
 
-`Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips committing when `Formula/runewarp.rb` is unchanged (pushing only a verified pending publisher commit if a prior push failed in the same checkout, while workflow runs always start from a fresh clone; `--dry-run` checks local content without contacting the remote) and refuses to downgrade below the version the tap already holds. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
+`Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips committing when `Formula/runewarp.rb` is unchanged (pushing only a verified pending publisher commit if a prior push failed in the same checkout, while workflow runs always start from a fresh clone; `--dry-run` checks local content without contacting the remote) and refuses to downgrade below the version the tap already holds. `aur` preflights AUR RPC ownership against `AUR_ACCOUNT`, skips committing when every tracked file is unchanged, bumps `pkgrel` for same-version packaging-only changes, and refuses to downgrade below the version already published on the AUR. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
 
 ## Homebrew tap
 
@@ -123,6 +124,18 @@ Runewarp publishes `Formula/runewarp.rb` to `runewarp/homebrew-tap` (`brew insta
 - **Validation**: `Release` (tag runs and rehearsals) and `Archive check` (PRs touching release automation or packaging) validate the rendered formula against local `file://` archives with install, exact `--version`, `brew test`, `brew audit --strict`, and uninstall on `macos-26`, `ubuntu-26.04`, and `ubuntu-26.04-arm`. `Archive check` also runs `brew install --HEAD` on `macos-26` and `ubuntu-26.04` when `packaging/homebrew/runewarp.rb.erb` changes and weekly on Sunday (`23 4 * * 0` UTC).
 - **Recovery**: to update or backfill only Homebrew for an already-published release, dispatch `Publish` from `main` with `release_tag=vX.Y.Z`, `targets=homebrew`, and `dry_run=true` first to inspect the rendered diff, then re-dispatch with `dry_run=false`.
 - **One-time manual tap bootstrap**: `scripts/publish-homebrew-tap` bootstraps an empty tap by creating `main` with `Formula/runewarp.rb` and a short `README.md`. If GitHub prevents the installation token from creating the initial `main` branch on an empty repository, initialize `runewarp/homebrew-tap` once by hand with a `README.md` commit on `main`, then rerun the `Publish` dispatch with `targets=homebrew` and `dry_run=false`.
+
+## AUR packages
+
+Runewarp publishes two release-driven AUR packages: `runewarp-bin` (prebuilt `x86_64` and `aarch64` release binaries) and `runewarp` (built from source at the verified signed-tag commit).
+
+- **Validation**: `Release` (tag runs and rehearsals) and `Archive check` (PRs touching release automation or packaging) run `aur-candidate` on `ubuntu-26.04` inside digest-pinned `archlinux:base-devel` as a non-root `builder` user: rendering both PKGBUILDs, generating `.SRCINFO` with `makepkg --printsrcinfo`, checking PKGBUILDs and built packages with `namcap`, checking `aarch64` checksum and `.SRCINFO`, building both on `x86_64`, installing `runewarp-bin`, asserting exact `--version`, swapping to `runewarp` via conflict replacement, re-checking `--version`, and uninstalling.
+- **Recovery**: to update or backfill only the AUR packages for an already-published release, dispatch `Publish` from `main` with `release_tag=vX.Y.Z`, `targets=aur`, and `dry_run=true` first to inspect the rendered PKGBUILDs and diffs without using `AUR_SSH_PRIVATE_KEY`, then re-dispatch with `dry_run=false`. Initial package creation (when the package does not yet exist on the AUR) requires passing `--allow-create` to `./scripts/publish-aur-package` during go-live.
+- **Moving from `dtcristo` to a `runewarp` AUR account**: `AUR_ACCOUNT` (GitHub Actions repository variable, default `dtcristo`) controls both the AUR RPC ownership preflight and the `# Contributor:` comment while `# Maintainer:` stays `Runewarp Maintainers <maintainers@runewarp.com>`. When AUR account registration reopens and a dedicated `runewarp` account is created:
+  1. Register the `runewarp` AUR account and attach the CI SSH public key for `AUR_SSH_PRIVATE_KEY` (or rotate to a new keypair).
+  2. Transfer maintainership of `runewarp-bin` and `runewarp` from `dtcristo` to `runewarp` (or add `runewarp` as co-maintainer during the cutover, then transfer maintainership so the AUR RPC `Maintainer` field reports `runewarp`).
+  3. Set the repository Actions variable `AUR_ACCOUNT` to `runewarp` (and update `AUR_SSH_PRIVATE_KEY` in the `release` environment if rotated).
+  4. Verify with a `Publish` dispatch (`targets=aur`, `dry_run=true`, then `dry_run=false`) and remove the CI SSH key from the `dtcristo` AUR account.
 
 ## crates.io publishing pause
 

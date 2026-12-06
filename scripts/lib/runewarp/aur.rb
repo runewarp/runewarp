@@ -1,0 +1,441 @@
+# frozen_string_literal: true
+
+require "base64"
+require "digest"
+require "erb"
+require "fileutils"
+require "json"
+require "net/http"
+require "open3"
+require "shellwords"
+require "uri"
+
+module Runewarp
+  # Renders AUR PKGBUILDs from packaging/aur/<pkg>/PKGBUILD.erb, preflights AUR
+  # ownership through the AUR RPC info endpoint, and publishes updates over SSH.
+  module Aur
+    PACKAGES = %w[runewarp-bin runewarp].freeze
+    TEMPLATES = {
+      "runewarp-bin" => "packaging/aur/runewarp-bin/PKGBUILD.erb",
+      "runewarp" => "packaging/aur/runewarp/PKGBUILD.erb"
+    }.freeze
+    HOMEPAGE = "https://runewarp.com"
+    LICENSE = "Apache-2.0"
+    GIT_URL = "https://github.com/runewarp/runewarp.git"
+    COMMIT_AUTHOR_NAME = "Runewarp Maintainers"
+    COMMIT_AUTHOR_EMAIL = "maintainers@runewarp.com"
+    MAINTAINER = "#{COMMIT_AUTHOR_NAME} <#{COMMIT_AUTHOR_EMAIL}>"
+    DEFAULT_AUR_ACCOUNT = "dtcristo"
+    AUR_HOST = "aur.archlinux.org"
+    AUR_RPC_URL = "https://aur.archlinux.org/rpc/v5/info"
+    AUR_SSH_HOST_KEY_TYPE = "ssh-ed25519"
+    AUR_SSH_HOST_KEY_BASE64 = "AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN"
+    AUR_SSH_HOST_KEY = "#{AUR_HOST} #{AUR_SSH_HOST_KEY_TYPE} #{AUR_SSH_HOST_KEY_BASE64}"
+    AUR_SSH_HOST_KEY_FINGERPRINT = "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4"
+    LINUX_TARGETS = %w[x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu].freeze
+
+    module_function
+
+    def default_template(package)
+      rel = TEMPLATES.fetch(package) { Core.die("unsupported AUR package #{package.inspect} (expected: #{PACKAGES.join(', ')})") }
+      File.expand_path("../../../#{rel}", __dir__)
+    end
+
+    def aur_pkgver(version)
+      version_str = version.to_s.strip
+      Core.die("version is required") if version_str.empty?
+
+      sanitized = version_str.gsub("-", "")
+      unless sanitized.match?(/\A[0-9A-Za-z._+]+\z/)
+        Core.die("invalid AUR pkgver derived from version #{version_str.inspect}")
+      end
+
+      sanitized
+    end
+
+    def validate_pkgrel!(pkgrel)
+      rel_str = pkgrel.to_s.strip
+      Core.die("pkgrel must be a positive integer, got #{pkgrel.inspect}") unless rel_str.match?(/\A[1-9]\d*\z/)
+
+      rel_str.to_i
+    end
+
+    def validate_contributor!(contributor)
+      name = contributor.to_s.strip
+      Core.die("AUR contributor/account is required") if name.empty?
+      unless name.match?(/\A[A-Za-z0-9._-]+\z/)
+        Core.die("invalid AUR account #{name.inspect}")
+      end
+
+      name
+    end
+
+    def host_key_fingerprint(key_line = AUR_SSH_HOST_KEY)
+      parts = key_line.to_s.strip.split(/\s+/)
+      Core.die("invalid SSH host key entry") unless parts.length >= 3 && parts[1] == AUR_SSH_HOST_KEY_TYPE
+
+      raw = Base64.strict_decode64(parts[2])
+      digest = Base64.strict_encode64(Digest::SHA256.digest(raw)).sub(/=+\z/, "")
+      "SHA256:#{digest}"
+    rescue ArgumentError => error
+      Core.die("invalid base64 in SSH host key: #{error.message}")
+    end
+
+    def verify_host_key!(key_line = AUR_SSH_HOST_KEY)
+      actual = host_key_fingerprint(key_line)
+      return actual if actual == AUR_SSH_HOST_KEY_FINGERPRINT
+
+      Core.die("pinned AUR SSH host key fingerprint #{actual} does not match expected #{AUR_SSH_HOST_KEY_FINGERPRINT}")
+    end
+
+    def render(
+      package:,
+      version:,
+      pkgrel: 1,
+      contributor: DEFAULT_AUR_ACCOUNT,
+      manifest_path: nil,
+      url_base: nil,
+      commit: nil,
+      git_url: GIT_URL,
+      repo_root: File.expand_path("../../..", __dir__),
+      template_path: nil
+    )
+      pkg = package.to_s.strip
+      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PACKAGES.join(', ')})") unless PACKAGES.include?(pkg)
+
+      version = version.to_s.strip
+      pkgver = aur_pkgver(version)
+      pkgrel = validate_pkgrel!(pkgrel)
+      contributor = validate_contributor!(contributor)
+      maintainer = MAINTAINER
+      pkgdesc = Homebrew.normalize_description(ReleaseArchives.cargo_description(repo_root))
+      Core.die("pkgdesc cannot contain single quotes: #{pkgdesc.inspect}") if pkgdesc.include?("'")
+      homepage = HOMEPAGE
+      license = LICENSE
+
+      if pkg == "runewarp-bin"
+        base = url_base.to_s.strip.sub(%r{/+\z}, "")
+        Core.die("url_base is required for runewarp-bin") if base.empty?
+        checksums = parse_linux_manifest(manifest_path, version)
+        linux_x64_archive = ReleaseArchives.archive_name(version, "x86_64-unknown-linux-gnu")
+        linux_arm_archive = ReleaseArchives.archive_name(version, "aarch64-unknown-linux-gnu")
+        linux_x64_url = "#{base}/#{linux_x64_archive}"
+        linux_arm_url = "#{base}/#{linux_arm_archive}"
+        linux_x64_sha256 = checksums.fetch(linux_x64_archive)
+        linux_arm_sha256 = checksums.fetch(linux_arm_archive)
+      else
+        commit = commit.to_s.strip
+        Core.die("commit must be a full 40-character commit SHA, got #{commit.inspect}") unless commit.match?(/\A[0-9a-f]{40}\z/)
+        git_url = git_url.to_s.strip
+        Core.die("git_url is required for runewarp") if git_url.empty?
+      end
+
+      tpl_path = template_path || default_template(pkg)
+      template = File.read(tpl_path, encoding: "utf-8")
+      ERB.new(template, trim_mode: "-").result(binding)
+    end
+
+    def parse_linux_manifest(manifest_path, version)
+      Core.die("manifest #{manifest_path} is missing") unless File.file?(manifest_path.to_s)
+
+      entries = {}
+      File.readlines(manifest_path, chomp: true, encoding: "utf-8").each do |line|
+        next if line.strip.empty?
+
+        match = line.match(/\A(\h{64})  (\S+)\z/)
+        Core.die("invalid manifest line in #{manifest_path}: #{line.inspect}") unless match
+
+        digest, name = match.captures
+        Core.die("duplicate manifest entry for #{name}") if entries.key?(name)
+        entries[name] = digest
+      end
+
+      LINUX_TARGETS.each_with_object({}) do |target, result|
+        archive = ReleaseArchives.archive_name(version, target)
+        digest = entries[archive]
+        Core.die("manifest #{manifest_path} is missing #{archive}") if digest.nil?
+
+        result[archive] = digest
+      end
+    end
+
+    def preflight_ownership!(package:, aur_account: DEFAULT_AUR_ACCOUNT, allow_create: false, rpc_url: AUR_RPC_URL, rpc_fetcher: nil)
+      pkg = package.to_s.strip
+      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PACKAGES.join(', ')})") unless PACKAGES.include?(pkg)
+      account = validate_contributor!(aur_account)
+
+      query = "arg%5B%5D=#{URI.encode_www_form_component(pkg)}"
+      separator = rpc_url.include?("?") ? "&" : "?"
+      uri = URI.parse("#{rpc_url}#{separator}#{query}")
+
+      body = rpc_fetcher ? rpc_fetcher.call(uri) : fetch_http_body!(uri)
+      payload = JSON.parse(body)
+      Core.die("AUR RPC returned unexpected payload") unless payload.is_a?(Hash)
+      if payload["type"] == "error"
+        Core.die("AUR RPC error for #{pkg}: #{payload['error'] || 'unknown error'}")
+      end
+      unless payload["type"] == "multiinfo" && payload["results"].is_a?(Array)
+        Core.die("AUR RPC returned unexpected response type #{payload['type'].inspect}")
+      end
+
+      entry = payload["results"].find { |item| item.is_a?(Hash) && item["Name"] == pkg }
+      if entry.nil?
+        if allow_create
+          return { status: :absent, maintainer: nil, version: nil }
+        end
+
+        Core.die("AUR package #{pkg} does not exist (pass --allow-create for initial go-live)")
+      end
+
+      maintainer = entry["Maintainer"]
+      unless maintainer == account
+        Core.die("AUR package #{pkg} is maintained by #{maintainer.inspect}, expected #{account.inspect}")
+      end
+
+      { status: :owned, maintainer: maintainer, version: entry["Version"] }
+    rescue JSON::ParserError => error
+      Core.die("failed to parse AUR RPC response: #{error.message}")
+    end
+
+    def fetch_http_body!(uri)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == "https")
+      http.open_timeout = 15
+      http.read_timeout = 30
+      request = Net::HTTP::Get.new(uri.request_uri)
+      request["User-Agent"] = "runewarp-release-automation"
+      response = http.request(request)
+      unless response.is_a?(Net::HTTPSuccess)
+        Core.die("AUR RPC request failed with HTTP #{response.code} for #{uri}")
+      end
+
+      response.body
+    rescue StandardError => error
+      raise error if error.is_a?(Runewarp::Error)
+
+      Core.die("AUR RPC request failed for #{uri}: #{error.message}")
+    end
+
+    def extract_pkgbuild_version(content)
+      pkgver_matches = content.scan(/^pkgver=([^\s#]+)/).flatten
+      pkgrel_matches = content.scan(/^pkgrel=([^\s#]+)/).flatten
+      Core.die("could not determine existing pkgver from PKGBUILD") unless pkgver_matches.length == 1
+      Core.die("could not determine existing pkgrel from PKGBUILD") unless pkgrel_matches.length == 1
+
+      pkgver = pkgver_matches.first.gsub(/\A['"]|['"]\z/, "")
+      pkgrel = validate_pkgrel!(pkgrel_matches.first.gsub(/\A['"]|['"]\z/, ""))
+      [pkgver, pkgrel]
+    end
+
+    def generate_srcinfo!(pkgbuild_content)
+      Core.with_temp_dir("aur-srcinfo") do |dir|
+        File.write(File.join(dir, "PKGBUILD"), pkgbuild_content, encoding: "utf-8")
+        Shell.capture!("makepkg", "--printsrcinfo", chdir: dir)
+      end
+    end
+
+    def build_ssh_env(dir, private_key:)
+      verify_host_key!(AUR_SSH_HOST_KEY)
+      key_text = private_key.to_s
+      Core.die("AUR_SSH_PRIVATE_KEY is required for SSH operations") if key_text.strip.empty?
+      key_text = "#{key_text}\n" unless key_text.end_with?("\n")
+
+      known_hosts_path = File.join(dir, "known_hosts")
+      File.write(known_hosts_path, "#{AUR_SSH_HOST_KEY}\n", encoding: "utf-8")
+      File.chmod(0o600, known_hosts_path)
+
+      key_path = File.join(dir, "aur_id_key")
+      File.write(key_path, key_text, encoding: "utf-8")
+      File.chmod(0o600, key_path)
+
+      ssh_cmd = [
+        "ssh",
+        "-i", Shellwords.escape(key_path),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=#{Shellwords.escape(known_hosts_path)}",
+        "-o", "BatchMode=yes"
+      ].join(" ")
+
+      { "GIT_SSH_COMMAND" => ssh_cmd }
+    end
+
+    def publish!(
+      package:,
+      version:,
+      aur_account: DEFAULT_AUR_ACCOUNT,
+      manifest_path: nil,
+      url_base: nil,
+      commit: nil,
+      git_url: GIT_URL,
+      remote_url: nil,
+      ssh_private_key: nil,
+      allow_create: false,
+      dry_run: false,
+      rpc_url: AUR_RPC_URL,
+      rpc_fetcher: nil,
+      repo_root: File.expand_path("../../..", __dir__),
+      template_path: nil
+    )
+      pkg = package.to_s.strip
+      Core.die("unsupported AUR package #{pkg.inspect} (expected: #{PACKAGES.join(', ')})") unless PACKAGES.include?(pkg)
+      account = validate_contributor!(aur_account)
+      version_str = version.to_s.strip
+      target_pkgver = aur_pkgver(version_str)
+
+      Core.section("Publishing AUR package #{pkg}")
+      Core.note("Version: #{version_str} (pkgver=#{target_pkgver})")
+      Core.note("AUR account: #{account}")
+
+      preflight = preflight_ownership!(
+        package: pkg,
+        aur_account: account,
+        allow_create: allow_create,
+        rpc_url: rpc_url,
+        rpc_fetcher: rpc_fetcher
+      )
+      if preflight[:status] == :absent
+        Core.note("AUR RPC preflight: package absent (--allow-create enabled)")
+      else
+        Core.note("AUR RPC preflight: owned by #{preflight[:maintainer]} (current version: #{preflight[:version]})")
+      end
+
+      resolved_remote = if !remote_url.to_s.strip.empty?
+        remote_url.to_s.strip
+      elsif dry_run && ssh_private_key.to_s.strip.empty?
+        "https://#{AUR_HOST}/#{pkg}.git"
+      else
+        "ssh://aur@#{AUR_HOST}/#{pkg}.git"
+      end
+
+      Core.with_temp_dir("aur-publish-#{pkg}") do |work_dir|
+        git_env = if resolved_remote.start_with?("ssh://")
+          build_ssh_env(work_dir, private_key: ssh_private_key)
+        else
+          {}
+        end
+
+        repo_dir = File.join(work_dir, pkg)
+        if dry_run && preflight[:status] == :absent && resolved_remote.start_with?("https://")
+          Shell.capture!("git", "init", "-q", "-b", "master", repo_dir)
+        else
+          Shell.capture!("git", "clone", resolved_remote, repo_dir, env: git_env)
+        end
+
+        empty_repo = !git_succeeds?(repo_dir, "rev-parse", "--verify", "HEAD")
+        existing_tracked = empty_repo ? [] : Shell.capture!("git", "-C", repo_dir, "ls-files").lines.map(&:strip).reject(&:empty?).sort
+        existing_files = existing_tracked.each_with_object({}) do |rel_path, map|
+          full_path = File.join(repo_dir, rel_path)
+          map[rel_path] = File.file?(full_path) ? File.read(full_path, encoding: "utf-8") : nil
+        end
+
+        render_pair = lambda do |pkgrel|
+          pkgbuild = render(
+            package: pkg,
+            version: version_str,
+            pkgrel: pkgrel,
+            contributor: account,
+            manifest_path: manifest_path,
+            url_base: url_base,
+            commit: commit,
+            git_url: git_url,
+            repo_root: repo_root,
+            template_path: template_path
+          )
+          srcinfo = generate_srcinfo!(pkgbuild)
+          { "PKGBUILD" => pkgbuild, ".SRCINFO" => srcinfo }
+        end
+
+        target_pkgrel = 1
+        desired_files = nil
+
+        if !empty_repo && existing_files.key?("PKGBUILD")
+          existing_pkgver, existing_pkgrel = extract_pkgbuild_version(existing_files.fetch("PKGBUILD"))
+          cmp = compare_versions(target_pkgver, existing_pkgver)
+          if cmp < 0
+            Core.die("refusing to downgrade AUR package #{pkg} from #{existing_pkgver} to #{target_pkgver}")
+          elsif cmp == 0
+            candidate_files = render_pair.call(existing_pkgrel)
+            if tracked_files_equal?(existing_files, candidate_files)
+              Core.skipped("#{pkg} is already up to date at #{target_pkgver}-#{existing_pkgrel}")
+              return { status: :unchanged, package: pkg, pkgver: target_pkgver, pkgrel: existing_pkgrel }
+            end
+            target_pkgrel = existing_pkgrel + 1
+            desired_files = render_pair.call(target_pkgrel)
+          else
+            target_pkgrel = 1
+            desired_files = render_pair.call(target_pkgrel)
+          end
+        else
+          desired_files = render_pair.call(target_pkgrel)
+        end
+
+        if dry_run
+          Core.note("Dry run: would publish #{pkg} #{target_pkgver}-#{target_pkgrel} to #{resolved_remote}")
+          report_diffs(existing_files, desired_files)
+          Core.success("dry run completed for #{pkg} #{target_pkgver}-#{target_pkgrel}")
+          return { status: :dry_run, package: pkg, pkgver: target_pkgver, pkgrel: target_pkgrel }
+        end
+
+        Shell.capture!("git", "-C", repo_dir, "checkout", "-B", "master") if empty_repo
+
+        stale_files = existing_tracked - desired_files.keys
+        unless stale_files.empty?
+          Shell.capture!("git", "-C", repo_dir, "rm", "-f", "--", *stale_files)
+        end
+
+        desired_files.each do |rel_path, content|
+          File.write(File.join(repo_dir, rel_path), content, encoding: "utf-8")
+        end
+
+        Shell.capture!("git", "-C", repo_dir, "add", "--", *desired_files.keys.sort)
+        commit_message = empty_repo ? "Publish #{pkg} #{target_pkgver}-#{target_pkgrel}" : "Update #{pkg} to #{target_pkgver}-#{target_pkgrel}"
+        commit_env = {
+          "GIT_AUTHOR_NAME" => COMMIT_AUTHOR_NAME,
+          "GIT_AUTHOR_EMAIL" => COMMIT_AUTHOR_EMAIL,
+          "GIT_COMMITTER_NAME" => COMMIT_AUTHOR_NAME,
+          "GIT_COMMITTER_EMAIL" => COMMIT_AUTHOR_EMAIL
+        }
+        Shell.capture!("git", "-C", repo_dir, "commit", "-m", commit_message, env: commit_env)
+        Shell.capture!("git", "-C", repo_dir, "push", "origin", "HEAD:refs/heads/master", env: git_env)
+
+        status = empty_repo ? :created : :updated
+        Core.success("#{empty_repo ? 'published' : 'updated'} AUR package #{pkg} #{target_pkgver}-#{target_pkgrel}")
+        { status: status, package: pkg, pkgver: target_pkgver, pkgrel: target_pkgrel }
+      end
+    end
+
+    def compare_versions(left, right)
+      Gem::Version.new(left) <=> Gem::Version.new(right)
+    end
+
+    def tracked_files_equal?(existing_files, desired_files)
+      return false unless existing_files.keys.sort == desired_files.keys.sort
+
+      desired_files.all? { |path, content| existing_files[path] == content }
+    end
+
+    def git_succeeds?(repo_dir, *args)
+      _out, _err, status = Open3.capture3("git", "-C", repo_dir, *args)
+      status.success?
+    end
+
+    def report_diffs(existing_files, desired_files)
+      all_paths = (existing_files.keys + desired_files.keys).uniq.sort
+      Core.with_temp_dir("aur-diff") do |dir|
+        all_paths.each_with_index do |rel_path, idx|
+          old_content = existing_files[rel_path].to_s
+          new_content = desired_files[rel_path].to_s
+          next if existing_files.key?(rel_path) && desired_files.key?(rel_path) && old_content == new_content
+
+          old_path = File.join(dir, "old-#{idx}")
+          new_path = File.join(dir, "new-#{idx}")
+          File.write(old_path, old_content, encoding: "utf-8")
+          File.write(new_path, new_content, encoding: "utf-8")
+          diff_out, _err, _status = Open3.capture3("diff", "-u", "--label", "a/#{rel_path}", "--label", "b/#{rel_path}", old_path, new_path)
+          $stderr.write(diff_out) unless diff_out.empty?
+        end
+      end
+    end
+  end
+end

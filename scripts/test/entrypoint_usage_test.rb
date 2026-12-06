@@ -13,6 +13,8 @@ class EntrypointUsageTest < Minitest::Test
       [%w[scripts render-release-notes], [], "render-release-notes --version X.Y.Z"],
       [%w[scripts render-homebrew-formula], [], "usage: render-homebrew-formula"],
       [%w[scripts publish-homebrew-tap], [], "usage: publish-homebrew-tap"],
+      [%w[scripts render-aur-package], [], "usage: render-aur-package"],
+      [%w[scripts publish-aur-package], [], "usage: publish-aur-package"],
       [%w[scripts prune-docker-commit-tags], ["--unknown"], "usage: prune-docker-commit-tags"]
     ].each do |path_parts, arguments, expected_usage|
       result = run_command(ruby_script(*path_parts), *arguments)

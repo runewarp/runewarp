@@ -1,0 +1,41 @@
+# Maintainer: <%= maintainer %>
+# Contributor: <%= contributor %>
+pkgname=runewarp
+pkgver=<%= pkgver %>
+pkgrel=<%= pkgrel %>
+pkgdesc='<%= pkgdesc %>'
+arch=('x86_64' 'aarch64')
+url='<%= homepage %>'
+license=('<%= license %>')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo' 'git')
+conflicts=('runewarp-bin' 'runewarp-git')
+options=('!lto')
+source=("runewarp::git+<%= git_url %>#commit=<%= commit %>")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/runewarp"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/runewarp"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  RUNEWARP_BUILD_COMMIT='<%= commit %>' cargo build --frozen --release
+}
+
+check() {
+  cd "${srcdir}/runewarp"
+  ./target/release/runewarp --version
+}
+
+package() {
+  cd "${srcdir}/runewarp"
+  install -Dm755 target/release/runewarp "${pkgdir}/usr/bin/runewarp"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
+  install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+}

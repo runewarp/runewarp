@@ -184,8 +184,9 @@ class PublishReleaseTest < Minitest::Test
   end
 
   def test_parse_targets_accepts_valid_subset_and_rejects_unknown_or_empty
-    assert_equal(%w[docker crates homebrew verify], Runewarp::PublishRelease.parse_targets("docker, crates, homebrew, verify"))
+    assert_equal(%w[docker crates homebrew aur verify], Runewarp::PublishRelease.parse_targets("docker, crates, homebrew, aur, verify"))
     assert_equal(%w[homebrew], Runewarp::PublishRelease.parse_targets("homebrew"))
+    assert_equal(%w[aur], Runewarp::PublishRelease.parse_targets("aur"))
     assert_equal(%w[verify], Runewarp::PublishRelease.parse_targets("verify"))
 
     assert_raises(Runewarp::Error) { Runewarp::PublishRelease.parse_targets("") }
@@ -217,6 +218,7 @@ class PublishReleaseTest < Minitest::Test
     assert_equal("true", outputs["run_docker"])
     assert_equal("true", outputs["run_crates"])
     assert_equal("true", outputs["run_homebrew"])
+    assert_equal("true", outputs["run_aur"])
     assert_equal("true", outputs["run_verify"])
     assert(gh_calls.any? { |call| call == ["release", "verify", TAG, "--repo", REPOSITORY] })
     attestation_files = gh_calls.select { |call| call[0] == "attestation" }.map { |call| File.basename(call[2]) }.sort
@@ -240,6 +242,7 @@ class PublishReleaseTest < Minitest::Test
     assert_equal("false", outputs["run_docker"])
     assert_equal("false", outputs["run_crates"])
     assert_equal("false", outputs["run_homebrew"])
+    assert_equal("false", outputs["run_aur"])
     assert_equal("false", outputs["run_verify"])
   end
 
@@ -252,7 +255,7 @@ class PublishReleaseTest < Minitest::Test
       repository: REPOSITORY,
       image_repository: IMAGE_REPOSITORY,
       release_tag: TAG,
-      targets: "homebrew,verify",
+      targets: "homebrew,aur,verify",
       dry_run: true,
       signer: FakeCosign.new(present: false, verified: false),
       github_output: @output_path
@@ -263,6 +266,7 @@ class PublishReleaseTest < Minitest::Test
     assert_equal("false", outputs["run_docker"])
     assert_equal("false", outputs["run_crates"])
     assert_equal("true", outputs["run_homebrew"])
+    assert_equal("true", outputs["run_aur"])
     assert_equal("true", outputs["run_verify"])
     assert_equal("", outputs["image_ref"])
   end

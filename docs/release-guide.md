@@ -150,7 +150,7 @@ Turn on Docker Hub tag immutability for `runewarp/runewarp` `X.Y.Z` version tags
 
 ## Docker Hub commit-tag pruning
 
-The weekly `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) prunes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It runs report-only until enabled.
+The weekly `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) prunes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It runs report-only until enabled. Deletion runs only from the `Prune Docker tags` GitHub Actions workflow (which grants `contents: write` so draft releases are visible); `./scripts/prune-docker-commit-tags` without `--delete` remains usable locally for report-only checks.
 
 1. Review the report-only output first: dispatch `Prune Docker tags` manually with `delete` left `false` (or inspect a weekly scheduled report-only run) and verify the `Kept commit tags` and `Would prune commit tags` lists. Report-only runs need no Docker Hub write credentials.
 2. Create a Docker Hub personal access token with **Read, Write, Delete** permissions and store it as `DOCKER_PRUNE_TOKEN` in the GitHub `release` environment. Keep `DOCKER_TOKEN` scoped without delete permissions.

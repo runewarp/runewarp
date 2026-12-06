@@ -29,19 +29,24 @@ class DockerPruneTest < Minitest::Test
   class FakeDockerHub
     attr_reader :deleted_tags, :auth_calls, :list_calls
 
-    def initialize(tags:, manifest_digests: {}, on_list: nil, on_delete: nil)
+    def initialize(tags:, manifest_digests: {}, on_list: nil, on_delete: nil, on_manifest_digests: nil)
       @tags = tags
       @manifest_digests = manifest_digests
       @on_list = on_list
       @on_delete = on_delete
+      @on_manifest_digests = on_manifest_digests
       @deleted_tags = []
       @auth_calls = []
       @list_calls = 0
     end
 
+    def authenticated?
+      !@auth_calls.empty?
+    end
+
     def list_tags
       @list_calls += 1
-      @on_list.call(@list_calls) if @on_list
+      @on_list.call(self) if @on_list
       @tags.map { |tag| Marshal.load(Marshal.dump(tag)) }
     end
 
@@ -60,25 +65,25 @@ class DockerPruneTest < Minitest::Test
     end
 
     def manifest_digests(index_digest)
-      @manifest_digests.fetch(index_digest, [])
+      @on_manifest_digests.call(index_digest, self) if @on_manifest_digests
+      value = @manifest_digests.fetch(index_digest, [])
+      value.respond_to?(:call) ? value.call : value
     end
   end
 
   class FakeGitHubReleases
-    def initialize(releases: [], assets: {}, on_list: nil)
+    def initialize(releases: [], assets: {}, on_download_asset: nil)
       @releases = releases
       @assets = assets
-      @on_list = on_list
-      @list_calls = 0
+      @on_download_asset = on_download_asset
     end
 
     def list_releases
-      @list_calls += 1
-      @on_list.call(@list_calls) if @on_list
-      @releases
+      Marshal.load(Marshal.dump(@releases))
     end
 
     def download_asset(asset)
+      @on_download_asset.call(asset) if @on_download_asset
       @assets.fetch(asset.fetch("url"))
     end
   end
@@ -260,9 +265,9 @@ class DockerPruneTest < Minitest::Test
     third_digest = digest("c")
 
     tags = [
-      make_tag(name: "aaaaaaaaaaaa", index_digest: first_digest, pushed_at: OLD_PUSH),
-      make_tag(name: "bbbbbbbbbbbb", index_digest: second_digest, pushed_at: OLD_PUSH),
-      make_tag(name: "cccccccccccc", index_digest: third_digest, pushed_at: OLD_PUSH)
+      make_tag(name: "aaaaaaaaaaaa", index_digest: first_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'a' * 63}1"]]),
+      make_tag(name: "bbbbbbbbbbbb", index_digest: second_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'b' * 63}1"]]),
+      make_tag(name: "cccccccccccc", index_digest: third_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'c' * 63}1"]])
     ]
     releases = []
     assets = {}
@@ -311,21 +316,36 @@ class DockerPruneTest < Minitest::Test
 
   def test_delete_mode_sees_main_moving_during_release_refresh
     target_digest = digest("a")
+    recorded_idx = digest("2")
     tags = [
-      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH),
-      make_tag(name: "aaaaaaaaaaaa", index_digest: target_digest, pushed_at: OLD_PUSH)
+      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'1' * 63}1"]]),
+      make_tag(name: "aaaaaaaaaaaa", index_digest: target_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'a' * 63}1"]])
     ]
+    releases = [
+      {
+        "id" => 10,
+        "tag_name" => "v0.4.0",
+        "draft" => false,
+        "prerelease" => false,
+        "assets" => [{ "name" => "runewarp-0.4.0-image.txt", "url" => "https://api.github.com/assets/10" }]
+      }
+    ]
+    assets = {
+      "https://api.github.com/assets/10" => "docker.io/runewarp/runewarp@#{recorded_idx}\n"
+    }
 
-    # On the recheck pass's release listing, simulate :main moving to target_digest.
+    docker_hub = FakeDockerHub.new(tags: tags, manifest_digests: { recorded_idx => ["sha256:#{'2' * 63}1"] })
+    # During the delete-phase release asset download (after authentication),
+    # simulate :main moving to target_digest.
     github_releases = FakeGitHubReleases.new(
-      releases: [],
-      on_list: lambda do |call_count|
-        if call_count == 2
+      releases: releases,
+      assets: assets,
+      on_download_asset: lambda do |_asset|
+        if docker_hub.authenticated?
           tags.find { |tag| tag["name"] == "main" }["digest"] = target_digest
         end
       end
     )
-    docker_hub = FakeDockerHub.new(tags: tags)
 
     result = Runewarp::DockerPrune.run!(
       image_repository: "docker.io/runewarp/runewarp",
@@ -342,6 +362,101 @@ class DockerPruneTest < Minitest::Test
     assert_empty(result[:pruned])
     kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
     assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), ":main")
+  end
+
+  def test_delete_mode_skips_when_main_moves_during_registry_manifest_fallback
+    target_digest = digest("a")
+    recorded_idx = digest("2")
+    tags = [
+      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'1' * 63}1"]]),
+      make_tag(name: "aaaaaaaaaaaa", index_digest: target_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'a' * 63}1"]])
+    ]
+    releases = [
+      {
+        "id" => 11,
+        "tag_name" => "v0.4.0",
+        "draft" => false,
+        "prerelease" => false,
+        "assets" => [{ "name" => "runewarp-0.4.0-image.txt", "url" => "https://api.github.com/assets/11" }]
+      }
+    ]
+    assets = {
+      "https://api.github.com/assets/11" => "docker.io/runewarp/runewarp@#{recorded_idx}\n"
+    }
+
+    moved = false
+    docker_hub = FakeDockerHub.new(
+      tags: tags,
+      manifest_digests: { recorded_idx => ["sha256:#{'2' * 63}1"] },
+      on_manifest_digests: lambda do |digest_arg, hub|
+        if hub.authenticated? && !moved && digest_arg == recorded_idx
+          moved = true
+          tags.find { |tag| tag["name"] == "main" }["digest"] = target_digest
+        end
+      end
+    )
+    github_releases = FakeGitHubReleases.new(releases: releases, assets: assets)
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: github_releases,
+      now: NOW,
+      delete: true,
+      docker_username: "runewarpbot",
+      docker_prune_token: "dckr_pat_example",
+      output: StringIO.new
+    )
+
+    assert_empty(docker_hub.deleted_tags)
+    assert_empty(result[:pruned])
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), "changed during recheck")
+  end
+
+  def test_delete_mode_skips_when_draft_appears_during_hub_refresh
+    target_digest = digest("a")
+    tags = [
+      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'1' * 63}1"]]),
+      make_tag(name: "aaaaaaaaaaaa", index_digest: target_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", "sha256:#{'a' * 63}1"]])
+    ]
+    releases = []
+    assets = {}
+
+    draft_added = false
+    docker_hub = FakeDockerHub.new(
+      tags: tags,
+      on_list: lambda do |hub|
+        if hub.authenticated? && !draft_added
+          draft_added = true
+          releases << {
+            "id" => 77,
+            "tag_name" => "v0.5.0",
+            "draft" => true,
+            "prerelease" => false,
+            "assets" => [{ "name" => "runewarp-0.5.0-image.txt", "url" => "https://api.github.com/assets/77" }]
+          }
+          assets["https://api.github.com/assets/77"] = "docker.io/runewarp/runewarp@#{target_digest}\n"
+        end
+      end
+    )
+    github_releases = FakeGitHubReleases.new(releases: releases, assets: assets)
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: github_releases,
+      now: NOW,
+      delete: true,
+      docker_username: "runewarpbot",
+      docker_prune_token: "dckr_pat_example",
+      output: StringIO.new
+    )
+
+    assert_empty(docker_hub.deleted_tags)
+    assert_empty(result[:pruned])
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), "changed during recheck")
   end
 
   def test_protected_tag_with_null_images_resolves_platform_digests_from_registry
@@ -367,11 +482,72 @@ class DockerPruneTest < Minitest::Test
     assert_includes(kept_by_tag.fetch("111111111111-arm64"), ":main")
   end
 
-  def test_release_image_record_matches_exact_version_asset_ignoring_decoys
-    real_digest = digest("a")
-    decoy_digest = digest("b")
+  def test_candidate_with_null_images_resolves_platform_digests_from_registry
+    main_idx = digest("1")
+    main_amd64 = digest("2")
+    wrapper_idx = "sha256:#{'1' * 63}a"
     tags = [
-      make_tag(name: "aaaaaaaaaaaa", index_digest: real_digest, pushed_at: OLD_PUSH)
+      make_tag(name: "main", index_digest: main_idx, pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", main_amd64]]),
+      { "name" => "111111111111-amd64", "digest" => wrapper_idx, "tag_last_pushed" => OLD_PUSH, "images" => nil }
+    ]
+
+    docker_hub = FakeDockerHub.new(tags: tags, manifest_digests: { wrapper_idx => [main_amd64] })
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: FakeGitHubReleases.new(releases: []),
+      now: NOW,
+      delete: false,
+      output: StringIO.new
+    )
+
+    assert_empty(result[:pruned])
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("111111111111-amd64"), ":main")
+  end
+
+  def test_candidate_with_missing_images_is_kept_when_registry_resolution_fails_or_is_inconclusive
+    inconclusive_idx = digest("a")
+    failing_idx = digest("b")
+    resolved_unprotected_idx = digest("c")
+    resolved_unprotected_amd64 = "sha256:#{'c' * 63}1"
+    tags = [
+      { "name" => "aaaaaaaaaaaa-amd64", "digest" => inconclusive_idx, "tag_last_pushed" => OLD_PUSH, "images" => nil },
+      { "name" => "bbbbbbbbbbbb-amd64", "digest" => failing_idx, "tag_last_pushed" => OLD_PUSH, "images" => [] },
+      { "name" => "cccccccccccc-amd64", "digest" => resolved_unprotected_idx, "tag_last_pushed" => OLD_PUSH, "images" => nil }
+    ]
+
+    docker_hub = FakeDockerHub.new(
+      tags: tags,
+      manifest_digests: {
+        inconclusive_idx => [],
+        failing_idx => -> { raise Runewarp::Error, "HTTP 503 Service Unavailable" },
+        resolved_unprotected_idx => [resolved_unprotected_amd64]
+      }
+    )
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: FakeGitHubReleases.new(releases: []),
+      now: NOW,
+      delete: false,
+      output: StringIO.new
+    )
+
+    assert_equal(["cccccccccccc-amd64"], result[:pruned].map { |entry| entry[:tag] })
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa-amd64"), "inconclusive")
+    assert_includes(kept_by_tag.fetch("bbbbbbbbbbbb-amd64"), "503")
+  end
+
+  def test_release_image_record_matches_exact_version_asset_ignoring_wrong_version_assets
+    real_digest = digest("a")
+    real_amd64 = "sha256:#{'a' * 63}1"
+    wrong_version_digest = digest("b")
+    wrong_version_amd64 = "sha256:#{'b' * 63}1"
+    tags = [
+      make_tag(name: "aaaaaaaaaaaa", index_digest: real_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", real_amd64]]),
+      make_tag(name: "bbbbbbbbbbbb", index_digest: wrong_version_digest, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", wrong_version_amd64]])
     ]
     releases = [
       {
@@ -380,13 +556,13 @@ class DockerPruneTest < Minitest::Test
         "draft" => false,
         "prerelease" => false,
         "assets" => [
-          { "name" => "runewarp-other-image.txt", "url" => "https://api.github.com/assets/decoy" },
+          { "name" => "runewarp-0.3.0-image.txt", "url" => "https://api.github.com/assets/wrong-version" },
           { "name" => "runewarp-0.4.0-image.txt", "url" => "https://api.github.com/assets/real" }
         ]
       }
     ]
     assets = {
-      "https://api.github.com/assets/decoy" => "docker.io/runewarp/runewarp@#{decoy_digest}\n",
+      "https://api.github.com/assets/wrong-version" => "docker.io/runewarp/runewarp@#{wrong_version_digest}\n",
       "https://api.github.com/assets/real" => "docker.io/runewarp/runewarp@#{real_digest}\n"
     }
 
@@ -399,7 +575,7 @@ class DockerPruneTest < Minitest::Test
       output: StringIO.new
     )
 
-    assert_empty(result[:pruned])
+    assert_equal(["bbbbbbbbbbbb"], result[:pruned].map { |entry| entry[:tag] })
     kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
     assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), "runewarp-0.4.0-image.txt")
   end
@@ -481,11 +657,26 @@ class DockerPruneTest < Minitest::Test
     assert_nil(storage_req[2], "must not leak GitHub token to redirected storage host")
   end
 
-  def test_cli_delete_fails_clearly_without_github_token_or_docker_prune_token
+  def test_cli_delete_is_restricted_to_github_actions_and_requires_tokens
+    non_workflow = run_command(
+      ruby_script("scripts", "prune-docker-commit-tags"),
+      "--delete",
+      env: {
+        "GITHUB_ACTIONS" => "",
+        "GITHUB_TOKEN" => "ghs_example",
+        "DOCKER_USERNAME" => "runewarpbot",
+        "DOCKER_PRUNE_TOKEN" => "dckr_pat_example"
+      }
+    )
+
+    refute(non_workflow.success?)
+    assert_includes(non_workflow.stderr, "GITHUB_ACTIONS")
+
     missing_github = run_command(
       ruby_script("scripts", "prune-docker-commit-tags"),
       "--delete",
       env: {
+        "GITHUB_ACTIONS" => "true",
         "GITHUB_TOKEN" => "",
         "DOCKER_USERNAME" => "runewarpbot",
         "DOCKER_PRUNE_TOKEN" => "dckr_pat_example"
@@ -499,6 +690,7 @@ class DockerPruneTest < Minitest::Test
       ruby_script("scripts", "prune-docker-commit-tags"),
       "--delete",
       env: {
+        "GITHUB_ACTIONS" => "true",
         "GITHUB_TOKEN" => "ghs_example",
         "DOCKER_USERNAME" => "runewarpbot",
         "DOCKER_PRUNE_TOKEN" => ""

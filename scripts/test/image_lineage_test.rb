@@ -728,4 +728,59 @@ class ImageLineageTest < Minitest::Test
   ensure
     shell_singleton.define_method(:successful?, original_successful)
   end
+
+  def test_release_docker_image_sign_main_cli_signs_verifies_and_fails_when_unverified
+    Dir.mktmpdir do |temp_dir|
+      bin_dir = File.join(temp_dir, "bin")
+      FileUtils.mkdir_p(bin_dir)
+      log_path = File.join(temp_dir, "cosign.log")
+      state_path = File.join(temp_dir, "signed")
+      cosign_path = File.join(bin_dir, "cosign")
+      File.write(cosign_path, <<~SH)
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "#{log_path}"
+        case "$1" in
+          verify)
+            if [ "${FAKE_COSIGN_ALWAYS_FAIL_VERIFY:-}" = "1" ]; then
+              exit 1
+            fi
+            [ -f "#{state_path}" ]
+            ;;
+          sign)
+            touch "#{state_path}"
+            exit 0
+            ;;
+          *)
+            exit 2
+            ;;
+        esac
+      SH
+      FileUtils.chmod(0o755, cosign_path)
+
+      env = {
+        "PATH" => "#{bin_dir}:#{ENV.fetch('PATH')}",
+        "REPOSITORY" => "runewarp/runewarp",
+        "IMAGE_REPOSITORY" => REPOSITORY,
+        "IMAGE_DIGEST" => @source_digest
+      }
+
+      result = run_command(ruby_script("scripts", "release-docker-image"), "sign-main", env: env)
+      assert(result.success?, "expected sign-main CLI to succeed, stderr: #{result.stderr}")
+
+      expected_verify = "verify --certificate-identity-regexp ^https://github\\.com/runewarp/runewarp/\\.github/workflows/images\\.yml@refs/heads/main$ --certificate-oidc-issuer https://token.actions.githubusercontent.com #{release_digest_ref}"
+      expected_sign = "sign --yes #{release_digest_ref}"
+      assert_equal([expected_verify, expected_sign, expected_verify], File.readlines(log_path, chomp: true))
+
+      FileUtils.rm_f(state_path)
+      File.write(log_path, "")
+      failed = run_command(
+        ruby_script("scripts", "release-docker-image"),
+        "sign-main",
+        env: env.merge("FAKE_COSIGN_ALWAYS_FAIL_VERIFY" => "1")
+      )
+      refute(failed.success?)
+      assert_includes(failed.stderr, "did not verify after signing")
+      assert_equal([expected_verify, expected_sign, expected_verify], File.readlines(log_path, chomp: true))
+    end
+  end
 end

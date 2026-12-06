@@ -109,7 +109,7 @@ module Runewarp
       check_planned_index!(registry: registry, tags: tags, source_ref: source_ref, expected_digest: source_digest)
       Core.success("planned promotion index matches #{source_ref}")
 
-      ensure_release_signature!(source_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer)
+      ensure_signature!(source_ref, identity_pattern: signing_identity_pattern(repository, release_tag), signer: signer, label: "release")
 
       Core.write_github_output(github_output, "digest", source_digest)
       Core.write_github_output(github_output, "image_ref", source_ref)
@@ -345,13 +345,9 @@ module Runewarp
       "runewarp #{release_version} (#{ReleaseMetadata.main_commit_tag(release_commit)})"
     end
 
-    # Idempotent per identity: if the release identity does not yet verify (whether no
-    # .sig exists or another workflow such as Images signed the digest), sign and then
-    # require verification for the release identity.
-    def ensure_release_signature!(release_ref, identity_pattern:, signer:)
-      ensure_signature!(release_ref, identity_pattern: identity_pattern, signer: signer, label: "release")
-    end
-
+    # Idempotent per identity: if the expected workflow identity does not yet verify
+    # (whether no .sig exists or another workflow signed the digest), sign and then
+    # require verification for that identity.
     def ensure_signature!(image_ref, identity_pattern:, signer:, label:)
       Core.section("Verifying #{label} signature")
       Core.note("Expected identity: #{identity_pattern}")

@@ -57,10 +57,11 @@ The expected signer for `main` and commit-tag images is a keyless Sigstore certi
 Consumers such as `runewarp-cloud` must verify the digest before deployment and deploy only digests that verify, so an unsigned image left behind by a failed signing step is never deployed:
 
 ```sh
+IMAGE_DIGEST="sha256:..."
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/runewarp/runewarp/\.github/workflows/images\.yml@refs/heads/main$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  docker.io/runewarp/runewarp@sha256:<digest>
+  "docker.io/runewarp/runewarp@${IMAGE_DIGEST}"
 ```
 
 Each run is named `Images for <commit SHA>` after the commit it builds. GitHub attaches a `workflow_run` run, and its checks, to the default-branch tip when it starts rather than to that commit, so the run name is how `Release` finds it. Runs triggered by pull request or failed `CI` completions are skipped and also land on the tip.

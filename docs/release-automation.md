@@ -4,13 +4,14 @@ This is the canonical automation contract for CI, publication gates, trust and c
 
 ## CI coverage
 
-The repository now uses six top-level workflows and one shared workflow:
+The repository now uses seven top-level workflows and one shared workflow:
 
 - `CI` validates source changes on pull requests and `main` pushes without publishing trusted artifacts.
 - `Nix` builds and smoke-tests the first-party Nix flake on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on every push to `main` and on pull requests that touch the flake or Rust build inputs (see [Nix workflow](#nix-workflow)).
 - `Images` runs only after a successful `CI` workflow completion for a push to `main`, publishes the trusted `main` image lineage by digest, smoke tests that published lineage on both release architectures, cosign-signs and verifies the merged index by digest, and records the merged index digest on its aggregate `Images` job.
 - `Release` validates, verifies, signs, attests, and stages one release candidate for a signed stable `vX.Y.Z` tag without publishing public Docker tags or crates, and verifies the public Nix tag on all three supported systems.
 - `Publish` runs when the draft GitHub Release is published (or via manual `workflow_dispatch` from `main` for post-publish recovery), verifies the published release and its attestations, promotes the signed candidate digest to Docker version and floating tags, publishes the crate to crates.io (unless paused), and verifies the published archives, packages, and Docker tags (see [Publish workflow](#publish-workflow)).
+- `Prune Docker tags` runs weekly on a schedule (and via `workflow_dispatch`) to report or prune Docker Hub commit tags older than 90 days (see [Docker tag retention](#docker-tag-retention)).
 - `Archive check` runs the shared `Release archives` workflow read-only on pull requests that change release automation, packaging config, or build inputs (see [Archive check](#archive-check)).
 - `Release archives` (`.github/workflows/archives.yml`) is the shared `workflow_call` workflow that builds, smoke tests, packages, verifies and install-tests the archives and `.deb`/`.rpm` packages for one source commit. Only `Release` and `Archive check` call it.
 
@@ -238,12 +239,24 @@ While the switch holds a reason string:
 
 When the switch is `nil`, `check-crates-io-publishing` writes `paused=false`, package readiness runs only `cargo publish --dry-run`, and the release publish steps run as described above. The maintainer procedure for resuming is in [the release guide](release-guide.md#cratesio-publishing-pause).
 
+## Docker tag retention
+
+`.github/workflows/prune-docker-tags.yml` (`Prune Docker tags`) prunes old Docker Hub commit tags in `runewarp/runewarp` through `./scripts/prune-docker-commit-tags`.
+
+- Triggers: weekly `schedule` (`17 3 * * 0` UTC) and `workflow_dispatch` with boolean input `delete` (default `false`).
+- Candidate selection: only tags matching `^[0-9a-f]{12}(-amd64|-arm64)?$` whose `tag_last_pushed` is strictly older than 90 days are eligible; tags with a missing or invalid `tag_last_pushed` are kept. Listing paginates the Docker Hub tags API.
+- Protection rules: a tag is never deleted if its index digest or any of its platform manifest digests belongs to `:main`, any version tag (`X.Y.Z`, `X.Y`, `X`, `latest`), any digest recorded in a published release's `runewarp-X.Y.Z-image.txt`, any legacy published release's `X.Y.Z` tag (such as `v0.3.0`), any live draft release's candidate digest (`runewarp-X.Y.Z-image.txt`, with draft-body digest fallback), or any platform manifest inside those protected indices. When Docker Hub omits `images` platform metadata (or a recorded release digest is untagged on Docker Hub), the script resolves platform digests from the OCI registry for both protected tags/records and candidate tags; if candidate resolution fails or is inconclusive, the candidate tag is kept.
+- Fresh recheck (double-read): before each tag deletion, the script resolves all protection inputs (GitHub releases and image records, Docker Hub tags, and registry platform fallbacks) into a snapshot, then re-reads the moving inputs (GitHub releases/drafts and `:main` + version tag digests) after it; it deletes only if the candidate is unprotected in the snapshot and the re-read matches, otherwise it skips and keeps the tag with the reason.
+- Report-only by default and gating: `prune-report` runs on `workflow_dispatch` when `delete` is `false` and on `schedule` whenever repository variable `DOCKER_PRUNE_DELETE != 'true'`. It does not attach to the `release` environment and uses no Docker Hub credentials. `prune-delete` runs in `environment: release` under concurrency group `prune-docker-tags` (`cancel-in-progress: false`) only when `workflow_dispatch` sets `delete: true` or `schedule` sees `vars.DOCKER_PRUNE_DELETE == 'true'`. `./scripts/prune-docker-commit-tags --delete` is restricted to the trusted workflow (`GITHUB_ACTIONS == 'true'` with `contents: write`, `GITHUB_TOKEN`, `DOCKER_USERNAME`, and `DOCKER_PRUNE_TOKEN`) and fails clearly before listing or deleting otherwise; report-only mode remains usable locally.
+- Permissions: workflow-level permissions default to `contents: read`, and both jobs request `contents: write` specifically because `GITHUB_TOKEN` with `contents: read` silently omits draft releases from `GET /repos/{owner}/{repo}/releases`. No other permissions are granted.
+
 ## Workflow boundaries
 
 The workflow keeps GitHub-specific orchestration and publish-job boundaries in YAML. Repo-owned Ruby entry points keep the rules and reusable adapters:
 
 - `scripts/lib/runewarp/release_metadata.rb` owns stable release-tag parsing, main-image commit-tag derivation, and derived release metadata, and `scripts/resolve-release-metadata` is the GitHub Actions adapter that writes those results into the gate job environment and outputs
-- `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution plus HTTP status lookups; `scripts/check-docker-hub-tag` prints a tag's existence, `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks, and release promotion uses it to decide whether the version tag exists
+- `scripts/lib/runewarp/docker_hub.rb` owns Docker Hub tag URL resolution, HTTP status lookups, paginated tag listing, Docker Hub login/tag deletion, and OCI manifest digest lookup; `scripts/check-docker-hub-tag` prints a tag's existence, `scripts/check-distribution docker-registry-tag-absent` reuses the same lookup seam for local distribution checks, and release promotion uses it to decide whether the version tag exists
+- `scripts/lib/runewarp/docker_prune.rb` owns the 90-day commit-tag retention policy, protection-set construction (including draft releases and platform manifests), fresh per-delete rechecking, and plain-text reporting; `scripts/prune-docker-commit-tags` is its CLI adapter
 - `scripts/lib/runewarp/image_lineage.rb` owns digest-pinned image lineage: index platform digests, provenance verification, `main`-image signing (`sign-main`), candidate verification and signing, rehearsal dry-run comparison, post-publish tag promotion with floating-alias ownership checks, and post-publish Docker tag verification; `scripts/release-docker-image` is its CLI adapter
 - `scripts/lib/runewarp/publish_release.rb` owns published-release verification and dispatch target validation; `scripts/verify-published-release` is its CLI adapter
 - `scripts/lib/runewarp/release_docs.rb` owns changelog and version validation plus changelog-driven release-body rendering
@@ -268,13 +281,14 @@ The repository uses cache scope as part of the automation trust boundary:
 
 ## Release environment and secrets
 
-The trusted `Images` publish and merge jobs (including pushing the `main` cosign `.sig` tag with `id-token: write` on `merge`), `Release`'s `docker-candidate` job (for pushing the release cosign `.sig` tag), and `Publish`'s real `docker` and `crates` jobs run in the GitHub `release` environment. Dry runs (`Release` rehearsal and `Publish` with `dry_run=true`) never attach to the `release` environment and never receive publication credentials. The workflows expect:
+The trusted `Images` publish and merge jobs (including pushing the `main` cosign `.sig` tag with `id-token: write` on `merge`), `Release`'s `docker-candidate` job (for pushing the release cosign `.sig` tag), `Publish`'s real `docker` and `crates` jobs, and `Prune Docker tags`'s `prune-delete` job run in the GitHub `release` environment. Dry runs (`Release` rehearsal, `Publish` with `dry_run=true`, and `Prune Docker tags`'s `prune-report` job) never attach to the `release` environment and never receive publication credentials. The workflows expect:
 
 | Secret | Purpose |
 | --- | --- |
 | `CARGO_REGISTRY_TOKEN` | `cargo publish` authentication for crates.io |
-| `DOCKER_USERNAME` | Docker Hub login username for trusted main-image publication and stable-tag promotion |
+| `DOCKER_USERNAME` | Docker Hub login username for trusted main-image publication, stable-tag promotion, and commit-tag pruning |
 | `DOCKER_TOKEN` | Docker Hub access token for trusted main-image publication, stable-tag promotion, and pushing Sigstore signatures |
+| `DOCKER_PRUNE_TOKEN` | Docker Hub access token (Read, Write, Delete) for deleting expired commit tags in `Prune Docker tags` |
 
 For dress rehearsals, the workflow still rehearses the crate publish path unless crates.io publishing is paused, and builds and verifies archives, but it does not push to registries, promote Docker tags, sign images, attest archives, or mutate the GitHub Release.
 
@@ -294,4 +308,5 @@ Before the first real tag release, the `release` environment should allow rehear
 - stable public Docker tags are created by promoting the verified index digest recorded by the trusted `Images` run
 - `latest` only moves on stable releases
 - merged `main` indices are signed keylessly with Sigstore by `Images` (`images.yml@refs/heads/main`), and released indices are signed keylessly with Sigstore by `Release` (`release.yml@refs/tags/<tag>`) before the GitHub Release is staged
+- commit tags (`<12-char>` and `<12-char>-amd64`/`-arm64`) stay mutable and are pruned after 90 days by `Prune Docker tags` unless referenced by `:main`, a version tag, a published release, or a live draft release; tag immutability applies only to `X.Y.Z` version tags
 - base images stay pinned by digest in `Dockerfile`; refreshing those digests is an intentional release-prep review step

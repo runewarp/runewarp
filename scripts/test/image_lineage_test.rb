@@ -55,14 +55,21 @@ class ImageLineageTest < Minitest::Test
       @reserialize_on_create = true
     end
 
-    def planned_index(tags:, source:)
+    def created_index(source)
       raw = raw_manifest(source)
-      @reserialize_on_create ? "#{raw}\n" : raw
+      @reserialize_on_create ? JSON.pretty_generate(JSON.parse(raw)) : raw
+    end
+
+    attr_writer :planned_index_suffix
+
+    # Matches `docker buildx imagetools create --dry-run`, which prints a trailing newline.
+    def planned_index(tags:, source:)
+      "#{created_index(source)}#{@planned_index_suffix || "\n"}"
     end
 
     def create_index(tags:, source:)
       @created << [tags, source]
-      raw = planned_index(tags: tags, source: source)
+      raw = created_index(source)
       tags.each { |tag| @tags[tag] = raw }
     end
 
@@ -292,6 +299,29 @@ class ImageLineageTest < Minitest::Test
 
   def test_promotion_that_would_change_the_index_digest_stops_before_tagging
     @registry.reserialize_on_create!
+
+    with_output do |output_path|
+      error = assert_raises(Runewarp::Error) { release!(output_path) }
+
+      assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
+      assert_empty(@registry.created)
+      assert_empty(@signer.signed)
+    end
+  end
+
+  def test_promotion_tolerates_crlf_line_ending_from_dry_run
+    @registry.planned_index_suffix = "\r\n"
+
+    with_output do |output_path|
+      release!(output_path)
+
+      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
+      assert_equal([release_digest_ref], @signer.signed)
+    end
+  end
+
+  def test_promotion_rejects_extra_trailing_newline_from_dry_run
+    @registry.planned_index_suffix = "\n\n"
 
     with_output do |output_path|
       error = assert_raises(Runewarp::Error) { release!(output_path) }

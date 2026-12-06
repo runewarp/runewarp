@@ -55,18 +55,18 @@ module Runewarp
       end
 
       def authenticate(username:, token:)
-        uri = URI("#{HUB_BASE_URL}/v2/users/login/")
+        uri = URI("#{HUB_BASE_URL}/v2/auth/token")
         request = Net::HTTP::Post.new(uri)
         request["Content-Type"] = "application/json"
         request["Accept"] = "application/json"
-        request.body = JSON.generate("username" => username, "password" => token)
+        request.body = JSON.generate("identifier" => username, "secret" => token)
 
         response = request!(uri, request, "Docker Hub login")
         payload = parse_json!(response.body, "Docker Hub login")
-        jwt = payload["token"].to_s
-        Core.die("Docker Hub login response did not include a token") if jwt.empty?
+        access_token = payload["access_token"].to_s
+        Core.die("Docker Hub login response did not include an access_token") if access_token.empty?
 
-        jwt
+        access_token
       end
 
       def delete_tag(tag_name, auth_token:)
@@ -97,10 +97,10 @@ module Runewarp
         manifests = payload["manifests"]
         return [] unless manifests.is_a?(Array)
 
-        manifests.filter_map do |entry|
+        manifests.map do |entry|
           entry_digest = entry["digest"].to_s
           entry_digest unless entry_digest.empty?
-        end
+        end.compact
       rescue SocketError, SystemCallError, IOError => error
         Core.die("failed to reach OCI manifest #{digest}: #{error.message}")
       end

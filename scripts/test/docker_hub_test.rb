@@ -86,8 +86,8 @@ class DockerHubTest < Minitest::Test
     requester = lambda do |uri, request|
       requests << [request.method, uri.to_s, request["Authorization"], request.body]
       case uri.to_s
-      when "https://hub.docker.com/v2/users/login/"
-        FakeResponse.new("200", "OK", JSON.generate("token" => "jwt-secret-token"))
+      when "https://hub.docker.com/v2/auth/token"
+        FakeResponse.new("200", "OK", JSON.generate("access_token" => "jwt-secret-token"))
       when "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags/0123456789ab/"
         FakeResponse.new("204", "No Content", "")
       else
@@ -101,8 +101,8 @@ class DockerHubTest < Minitest::Test
 
     assert_equal("jwt-secret-token", token)
     assert_equal("POST", requests[0][0])
-    assert_equal("https://hub.docker.com/v2/users/login/", requests[0][1])
-    assert_equal({ "username" => "runewarpbot", "password" => "dckr_pat_example" }, JSON.parse(requests[0][3]))
+    assert_equal("https://hub.docker.com/v2/auth/token", requests[0][1])
+    assert_equal({ "identifier" => "runewarpbot", "secret" => "dckr_pat_example" }, JSON.parse(requests[0][3]))
     assert_equal(["DELETE", "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags/0123456789ab/", "Bearer jwt-secret-token", nil], requests[1])
   end
 

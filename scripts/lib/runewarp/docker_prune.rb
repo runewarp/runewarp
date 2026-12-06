@@ -12,7 +12,7 @@ module Runewarp
   module DockerPrune
     COMMIT_TAG_PATTERN = /\A[0-9a-f]{12}(?:-amd64|-arm64)?\z/
     VERSION_TAG_PATTERN = /\A(?:(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,2}|latest)\z/
-    IMAGE_RECORD_PATTERN = /\Arunewarp-.+-image\.txt\z/
+    IMAGE_RECORD_PATTERN = /\Arunewarp-\d+\.\d+\.\d+-image\.txt\z/
     DEFAULT_RETENTION_DAYS = 90
     SECONDS_PER_DAY = 86_400
 
@@ -134,8 +134,8 @@ module Runewarp
       Core.note("Repository: #{image_repository}")
       Core.note("Cutoff: #{cutoff.utc.iso8601} (#{retention_days} days before #{now.utc.iso8601})")
 
-      tags = docker_hub.list_tags
       releases = github_releases.list_releases
+      tags = docker_hub.list_tags
       protected_digests = build_protected_digests(
         tags: tags,
         releases: releases,
@@ -195,14 +195,20 @@ module Runewarp
       pruned = []
 
       candidates.each do |candidate|
-        fresh_tags = docker_hub.list_tags
         fresh_releases = github_releases.list_releases
+        fresh_release_records = fetch_release_records(
+          releases: fresh_releases,
+          image_repository: image_repository,
+          github_releases: github_releases
+        )
+        fresh_tags = docker_hub.list_tags
         fresh_protected = build_protected_digests(
           tags: fresh_tags,
           releases: fresh_releases,
           image_repository: image_repository,
           docker_hub: docker_hub,
-          github_releases: github_releases
+          github_releases: github_releases,
+          preloaded_release_records: fresh_release_records
         )
 
         fresh_tag = fresh_tags.find { |tag| tag["name"] == candidate[:tag] }
@@ -260,53 +266,41 @@ module Runewarp
       { tag: name, action: :prune, reason: "older than #{retention_days} days (pushed #{pushed_raw})", pushed_at: pushed_raw }
     end
 
-    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:)
+    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:, preloaded_release_records: nil)
       protected_map = Hash.new { |hash, key| hash[key] = [] }
       tags_by_name = tags.each_with_object({}) { |tag, map| map[tag["name"]] = tag }
       tags_by_digest = tags.group_by { |tag| tag["digest"] }
 
       if (main_tag = tags_by_name["main"])
-        protect_tag!(protected_map, main_tag, ":main tag")
+        protect_tag!(protected_map, main_tag, ":main tag", docker_hub: docker_hub)
       end
 
       tags.each do |tag|
         name = tag["name"].to_s
         next unless version_tag?(name)
 
-        protect_tag!(protected_map, tag, "version tag :#{name}")
+        protect_tag!(protected_map, tag, "version tag :#{name}", docker_hub: docker_hub)
       end
 
-      releases.each do |release|
-        tag_name = release["tag_name"].to_s
-        is_draft = release["draft"] == true
-        label = is_draft ? "draft release #{tag_name.empty? ? "id #{release['id']}" : tag_name}" : "published release #{tag_name}"
+      release_records = preloaded_release_records || fetch_release_records(
+        releases: releases,
+        image_repository: image_repository,
+        github_releases: github_releases
+      )
 
-        image_asset = Array(release["assets"]).find { |asset| asset["name"].to_s.match?(IMAGE_RECORD_PATTERN) }
-        if image_asset
-          content = github_releases.download_asset(image_asset).strip
-          digest = ImageLineage.parse_source_digest!(content, image_repository: image_repository)
+      release_records.each do |record|
+        case record[:kind]
+        when :digest
           protect_digest!(
             protected_map,
-            digest,
-            "#{label} (#{image_asset['name']})",
+            record[:digest],
+            record[:reason],
             tags_by_digest: tags_by_digest,
             docker_hub: docker_hub
           )
-        elsif is_draft
-          body_digest = extract_digest_from_body(release["body"].to_s, image_repository: image_repository)
-          if body_digest
-            protect_digest!(
-              protected_map,
-              body_digest,
-              "#{label} candidate",
-              tags_by_digest: tags_by_digest,
-              docker_hub: docker_hub
-            )
-          end
-        elsif ReleaseMetadata.stable_tag?(tag_name)
-          version = ReleaseMetadata.version_from_tag(tag_name)
-          if (legacy_tag = tags_by_name[version])
-            protect_tag!(protected_map, legacy_tag, "legacy release #{tag_name} (tag :#{version})")
+        when :legacy_tag
+          if (legacy_tag = tags_by_name[record[:version]])
+            protect_tag!(protected_map, legacy_tag, record[:reason], docker_hub: docker_hub)
           end
         end
       end
@@ -314,11 +308,54 @@ module Runewarp
       protected_map
     end
 
-    def protect_tag!(protected_map, tag, reason)
+    def fetch_release_records(releases:, image_repository:, github_releases:)
+      records = []
+
+      releases.each do |release|
+        tag_name = release["tag_name"].to_s
+        is_draft = release["draft"] == true
+        label = is_draft ? "draft release #{tag_name.empty? ? "id #{release['id']}" : tag_name}" : "published release #{tag_name}"
+
+        image_assets = matching_image_record_assets(release, tag_name: tag_name)
+        if !image_assets.empty?
+          image_assets.each do |image_asset|
+            content = github_releases.download_asset(image_asset).strip
+            digest = ImageLineage.parse_source_digest!(content, image_repository: image_repository)
+            records << { kind: :digest, digest: digest, reason: "#{label} (#{image_asset['name']})" }
+          end
+        elsif is_draft
+          body_digest = extract_digest_from_body(release["body"].to_s, image_repository: image_repository)
+          records << { kind: :digest, digest: body_digest, reason: "#{label} candidate" } if body_digest
+        elsif ReleaseMetadata.stable_tag?(tag_name)
+          version = ReleaseMetadata.version_from_tag(tag_name)
+          records << { kind: :legacy_tag, version: version, reason: "legacy release #{tag_name} (tag :#{version})" }
+        end
+      end
+
+      records
+    end
+
+    def matching_image_record_assets(release, tag_name:)
+      assets = Array(release["assets"])
+      if ReleaseMetadata.stable_tag?(tag_name)
+        expected_name = ReleaseArchives.image_record_name(ReleaseMetadata.version_from_tag(tag_name))
+        exact = assets.find { |asset| asset["name"].to_s == expected_name }
+        return exact ? [exact] : []
+      end
+
+      assets.select { |asset| asset["name"].to_s.match?(IMAGE_RECORD_PATTERN) }
+    end
+
+    def protect_tag!(protected_map, tag, reason, docker_hub:)
       index_digest = tag["digest"].to_s
       add_reason!(protected_map, index_digest, reason) unless index_digest.empty?
 
-      platform_digests_of(tag).each do |platform_digest|
+      platforms = platform_digests_of(tag)
+      if platforms.empty? && !index_digest.empty?
+        platforms = Array(docker_hub.manifest_digests(index_digest))
+      end
+
+      platforms.each do |platform_digest|
         add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
       end
     end
@@ -326,17 +363,13 @@ module Runewarp
     def protect_digest!(protected_map, digest, reason, tags_by_digest:, docker_hub:)
       add_reason!(protected_map, digest, reason)
 
-      matching_tags = Array(tags_by_digest[digest])
-      if !matching_tags.empty?
-        matching_tags.each do |tag|
-          platform_digests_of(tag).each do |platform_digest|
-            add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
-          end
-        end
-      else
-        Array(docker_hub.manifest_digests(digest)).each do |platform_digest|
-          add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
-        end
+      platforms = Array(tags_by_digest[digest]).flat_map { |tag| platform_digests_of(tag) }.uniq
+      if platforms.empty?
+        platforms = Array(docker_hub.manifest_digests(digest))
+      end
+
+      platforms.each do |platform_digest|
+        add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
       end
     end
 
@@ -356,10 +389,10 @@ module Runewarp
     end
 
     def platform_digests_of(tag)
-      Array(tag["images"]).filter_map do |image|
+      Array(tag["images"]).map do |image|
         d = image["digest"].to_s
         d unless d.empty?
-      end
+      end.compact
     end
 
     def add_reason!(protected_map, digest, reason)

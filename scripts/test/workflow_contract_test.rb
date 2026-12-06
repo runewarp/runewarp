@@ -806,6 +806,7 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(YAML.dump(report_job), "secrets.")
     report_step = steps_named(report_job).fetch("Report Docker Hub commit tags")
     assert_equal("./scripts/prune-docker-commit-tags", report_step["run"])
+    assert_equal("refs/heads/main", steps_named(report_job).fetch("Check out the repository").dig("with", "ref"))
 
     assert_equal("(github.event_name == 'workflow_dispatch' && inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE == 'true')", delete_job["if"])
     assert_equal("release", delete_job["environment"])
@@ -815,6 +816,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("./scripts/prune-docker-commit-tags --delete", delete_step["run"])
     assert_equal("${{ secrets.DOCKER_USERNAME }}", delete_step.dig("env", "DOCKER_USERNAME"))
     assert_equal("${{ secrets.DOCKER_PRUNE_TOKEN }}", delete_step.dig("env", "DOCKER_PRUNE_TOKEN"))
+    assert_equal("refs/heads/main", steps_named(delete_job).fetch("Check out the repository").dig("with", "ref"))
   end
 
   def test_workflows_keep_pinned_actions_with_inline_version_comments

@@ -4,20 +4,29 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "stage-github-release (--assets-dir DIR | --notes-only) [--retry-delay-seconds SECONDS]"
+USAGE = "stage-github-release (--assets-dir DIR | --notes-only)"
 assets_dir = nil
 notes_only = false
-retry_delay_seconds = Runewarp::ReleaseAssets::LOOKUP_DELAY_SECONDS
 
 Runewarp::Core.run_cli do
   OptionParser.new do |parser|
     parser.banner = "usage: #{USAGE}"
     parser.on("--assets-dir DIR") { |value| assets_dir = value }
     parser.on("--notes-only") { notes_only = true }
-    parser.on("--retry-delay-seconds SECONDS", Integer) { |value| retry_delay_seconds = value }
   end.parse!
 
   Runewarp::Core.usage_error(USAGE) unless notes_only ^ !assets_dir.nil?
+
+  retry_delay_env = ENV["RELEASE_ASSETS_RETRY_DELAY_SECONDS"]
+  retry_delay_seconds = if retry_delay_env.nil? || retry_delay_env.empty?
+    Runewarp::ReleaseAssets::LOOKUP_DELAY_SECONDS
+  else
+    begin
+      Integer(retry_delay_env, 10)
+    rescue ArgumentError
+      Runewarp::Core.die("RELEASE_ASSETS_RETRY_DELAY_SECONDS must be a non-negative integer")
+    end
+  end
 
   Runewarp::ReleaseAssets.stage!(
     tag: ENV.fetch("RELEASE_TAG"),

@@ -15,6 +15,8 @@ module Runewarp
     LOOKUP_DELAY_SECONDS = 2
 
     def stage!(tag:, version:, repository:, notes_path:, assets_dir: nil, notes_only: false, release_commit: nil, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
+      Core.validate_retry_options!(LOOKUP_ATTEMPTS, retry_delay_seconds)
+
       if notes_only
         refresh_notes_only!(tag: tag, version: version, repository: repository, notes_path: notes_path)
         return
@@ -60,7 +62,6 @@ module Runewarp
 
       assets.each { |name, asset| stage_asset!(repository, tag, release_id, name, asset, retry_delay_seconds: retry_delay_seconds) }
 
-      verify_remote_tag!(repository, tag, release_commit)
       release = fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)
       release, _repaired = ensure_draft_binding!(
         repository,
@@ -73,6 +74,7 @@ module Runewarp
       missing = missing_assets(release, assets)
       Core.die("draft release #{tag} is missing #{missing.join(', ')} after staging") unless missing.empty?
 
+      verify_remote_tag!(repository, tag, release_commit)
       update_notes!(repository, release, version, notes_path)
       Core.note("Wrote notes on draft release #{tag}")
       Core.success("draft release #{tag} holds every release asset")
@@ -150,14 +152,14 @@ module Runewarp
 
     def matching_untagged_draft?(release, version:, release_commit:)
       return false unless release["draft"] && untagged_tag_name?(release["tag_name"])
+      return false if version.to_s.empty? || release["name"] != version
 
       target = release["target_commitish"].to_s
       if !release_commit.to_s.empty? && target.match?(ReleaseMetadata::FULL_COMMIT_SHA) && target != release_commit
         return false
       end
 
-      (!version.to_s.empty? && release["name"] == version) ||
-        (!release_commit.to_s.empty? && target == release_commit)
+      true
     end
 
     def create_or_recover_draft_release!(repository, tag:, version:, release_commit:, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
@@ -175,8 +177,7 @@ module Runewarp
         )
         return [adopted.fetch("id"), false] if adopted
 
-        verify_remote_tag!(repository, tag, release_commit)
-        [create_draft_release!(repository, tag: tag, version: version, release_commit: release_commit), true]
+        Core.die("creating draft release #{tag} did not return a response and no matching draft appeared after #{LOOKUP_ATTEMPTS} listing attempts; rerun staging once GitHub settles to avoid creating a duplicate draft")
       end
     end
 
@@ -225,8 +226,9 @@ module Runewarp
       verification = tag_object["verification"].is_a?(Hash) ? tag_object["verification"] : {}
       signature = verification["signature"].to_s
       Core.die("remote tag refs/tags/#{tag} is not signed") if signature.empty?
-      if verification["verified"] == false && %w[unsigned bad_signature invalid].include?(verification["reason"])
-        Core.die("remote tag refs/tags/#{tag} signature is #{verification['reason']}")
+      unless verification["verified"] == true
+        reason = verification["reason"] || "unverified"
+        Core.die("remote tag refs/tags/#{tag} signature is not verified (#{reason})")
       end
 
       target_type = tag_object.dig("object", "type")

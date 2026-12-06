@@ -77,7 +77,7 @@ class ReleaseAssetsTest < Minitest::Test
         )
       in ["GET", %r{\Arepos/[^/]+/[^/]+/git/tags/([0-9a-f]+)\z}]
         tag_sha = Regexp.last_match(1)
-        tag_object = state.fetch("remote_tags", {}).values.find { |entry| entry["ref_sha"] == tag_sha }
+        tag_object = state.dig("git_tags", tag_sha) || state.fetch("remote_tags", {}).values.find { |entry| entry["ref_sha"] == tag_sha }
         fail_with.("HTTP 404: Not Found") unless tag_object && tag_object.fetch("ref_type", "tag") == "tag"
         puts JSON.generate(
           "sha" => tag_sha,
@@ -136,7 +136,19 @@ class ReleaseAssetsTest < Minitest::Test
           save.()
           fail_with.("HTTP 404: Not Found")
         end
-        puts JSON.generate(find_release.(release_id))
+        release = find_release.(release_id)
+        if state["move_tag_on_final_get"] && release["assets"].length == state.fetch("expected_asset_count", 8)
+          move = state.delete("move_tag_on_final_get")
+          state["git_tags"] ||= {}
+          state.fetch("remote_tags", {}).each do |name, tag_obj|
+            state["git_tags"][tag_obj["ref_sha"]] ||= tag_obj.dup
+            moved_obj = tag_obj.merge("ref_sha" => move.fetch("ref_sha"), "commit_sha" => move.fetch("commit_sha"))
+            state["git_tags"][moved_obj["ref_sha"]] = moved_obj
+            state["remote_tags"][name] = moved_obj
+          end
+          save.()
+        end
+        puts JSON.generate(release)
       in ["PATCH", %r{/releases/(\d+)\z}]
         release = find_release.(Regexp.last_match(1).to_i)
         params = fields.()
@@ -166,8 +178,14 @@ class ReleaseAssetsTest < Minitest::Test
         bytes = File.binread(option.("--input"))
         release["assets"] << { "id" => next_id.(), "name" => name, "state" => "uploaded", "size" => bytes.bytesize, "digest" => "sha256:#{Digest::SHA256.hexdigest(bytes)}" }
         if state["move_tag_on_upload"]
-          state.fetch("remote_tags", {}).each_value { |tag_obj| tag_obj["commit_sha"] = state["move_tag_on_upload"] }
-          state["move_tag_on_upload"] = nil
+          move = state.delete("move_tag_on_upload")
+          state["git_tags"] ||= {}
+          state.fetch("remote_tags", {}).each do |name, tag_obj|
+            state["git_tags"][tag_obj["ref_sha"]] ||= tag_obj.dup
+            moved_obj = tag_obj.merge("ref_sha" => move.fetch("ref_sha"), "commit_sha" => move.fetch("commit_sha"))
+            state["git_tags"][moved_obj["ref_sha"]] = moved_obj
+            state["remote_tags"][name] = moved_obj
+          end
         end
         if state["mutate_release_on_upload"]
           release.merge!(state["mutate_release_on_upload"])
@@ -203,6 +221,7 @@ class ReleaseAssetsTest < Minitest::Test
   end
 
   TAG_OBJECT_SHA = "abcdef1234567890abcdef1234567890abcdef12"
+  MOVED_TAG_OBJECT_SHA = "9876543210fedcba9876543210fedcba98765432"
   OTHER_COMMIT = "fedcba0987654321fedcba0987654321fedcba09"
 
   def default_remote_tags
@@ -244,9 +263,8 @@ class ReleaseAssetsTest < Minitest::Test
     { "id" => id, "tag_name" => tag_name, "target_commitish" => target_commitish, "draft" => draft, "name" => VERSION, "body" => body, "assets" => assets }
   end
 
-  def stage(*args)
+  def stage(*args, extra_env: {})
     cli_args = args.empty? ? ["--assets-dir", @assets_dir] : args
-    cli_args = [*cli_args, "--retry-delay-seconds", "0"] unless cli_args.include?("--retry-delay-seconds")
     run_command(
       ruby_script("scripts", "stage-github-release"),
       *cli_args,
@@ -258,8 +276,9 @@ class ReleaseAssetsTest < Minitest::Test
         "RELEASE_VERSION" => VERSION,
         "RELEASE_COMMIT" => COMMIT,
         "REPOSITORY" => REPOSITORY,
-        "RELEASE_NOTES_PATH" => @notes
-      }
+        "RELEASE_NOTES_PATH" => @notes,
+        "RELEASE_ASSETS_RETRY_DELAY_SECONDS" => "0"
+      }.merge(extra_env)
     )
   end
 
@@ -314,16 +333,19 @@ class ReleaseAssetsTest < Minitest::Test
     assert_equal(ASSET_NAMES, staged_release["assets"].map { |entry| entry["name"] }.sort)
   end
 
-  def test_a_failed_create_that_left_no_draft_retries_once_after_bounded_listing
-    write_state("releases" => [], "create_fail_without_creating" => 1)
+  def test_a_lost_create_response_that_never_appears_in_listing_fails_without_creating_a_duplicate
+    write_state(
+      "releases" => [],
+      "create_drop_response" => true,
+      "hide_created_from_list" => true
+    )
     result = stage
 
-    assert(result.success?, result.stderr)
+    refute(result.success?)
     creates = gh_calls.select { |call| call[0] == "api" && call.include?("POST") && call.include?("repos/#{REPOSITORY}/releases") }
-    assert_equal(2, creates.length)
+    assert_equal(1, creates.length, "must never issue a second create when the first create outcome is ambiguous")
     assert_equal(1, state.fetch("releases").length)
-    assert_equal("Release notes\n", staged_release["body"])
-    assert_equal(ASSET_NAMES, staged_release["assets"].map { |entry| entry["name"] }.sort)
+    assert_includes(result.stderr, "rerun")
   end
 
   # The notes advertise the archives, so they land only once the draft holds them all.
@@ -419,8 +441,11 @@ class ReleaseAssetsTest < Minitest::Test
     unsigned = default_remote_tags.merge(
       TAG => default_remote_tags[TAG].merge("verification" => { "verified" => false, "reason" => "unsigned", "signature" => nil })
     )
+    malformed = default_remote_tags.merge(
+      TAG => default_remote_tags[TAG].merge("verification" => { "verified" => false, "reason" => "malformed_signature", "signature" => "-----BEGIN SSH SIGNATURE-----\nbad\n-----END SSH SIGNATURE-----\n" })
+    )
 
-    [lightweight, unsigned].each do |tags|
+    [lightweight, unsigned, malformed].each do |tags|
       write_state("releases" => [], "remote_tags" => tags)
       File.write(@log_path, "")
       result = stage
@@ -433,7 +458,7 @@ class ReleaseAssetsTest < Minitest::Test
   end
 
   def test_a_tag_moved_mid_staging_fails_at_final_acceptance_before_writing_notes
-    write_state("releases" => [], "move_tag_on_upload" => OTHER_COMMIT)
+    write_state("releases" => [], "move_tag_on_upload" => { "ref_sha" => MOVED_TAG_OBJECT_SHA, "commit_sha" => OTHER_COMMIT })
     result = stage
 
     refute(result.success?)
@@ -441,6 +466,40 @@ class ReleaseAssetsTest < Minitest::Test
     assert_includes(result.stderr, OTHER_COMMIT)
     assert_equal("", staged_release["body"])
     refute(mutating_calls.any? { |call| call.include?("PATCH") })
+  end
+
+  def test_a_tag_moved_during_final_read_fails_before_writing_notes
+    write_state("releases" => [], "move_tag_on_final_get" => { "ref_sha" => MOVED_TAG_OBJECT_SHA, "commit_sha" => OTHER_COMMIT })
+    result = stage
+
+    refute(result.success?)
+    assert_includes(result.stderr, "refs/tags/#{TAG}")
+    assert_includes(result.stderr, OTHER_COMMIT)
+    assert_equal("", staged_release["body"])
+    refute(mutating_calls.any? { |call| call.include?("PATCH") })
+  end
+
+  def test_an_unrelated_untagged_draft_on_the_same_commit_is_never_adopted
+    unrelated = release(id: 29, tag_name: "untagged-deadbeef", body: "Keep these notes\n").merge("name" => "0.2.9")
+    write_state("releases" => [unrelated])
+    result = stage
+
+    assert(result.success?, result.stderr)
+    assert_equal(2, state.fetch("releases").length)
+    preserved = state.fetch("releases").find { |entry| entry["id"] == 29 }
+    assert_equal("untagged-deadbeef", preserved["tag_name"])
+    assert_equal("Keep these notes\n", preserved["body"])
+    assert_equal(TAG, staged_release["tag_name"])
+    assert_equal("Release notes\n", staged_release["body"])
+  end
+
+  def test_invalid_retry_delay_fails_before_any_remote_writes
+    result = stage(extra_env: { "RELEASE_ASSETS_RETRY_DELAY_SECONDS" => "-1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "retry")
+    assert_empty(gh_calls)
+    assert_empty(state.fetch("releases"))
   end
 
   def test_an_existing_untagged_draft_is_patched_to_the_release_tag_and_staged

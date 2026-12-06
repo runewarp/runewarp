@@ -4,6 +4,7 @@
 - Keep documentation up to date with implementation. If behavior or design changes, update the relevant docs in the same change.
 - When adding or changing a Managed `input` field, follow [Mirroring Static config](docs/managed.md#mirroring-static-config).
 - All documents (except for roadmap) should be evergreen and represent the current state of implementation, not planned state (unless otherwise mentioned).
+- Keep everything in this repository (code, docs, commits, issues, PRs) scoped to Core: the protocol, Control, Managed mode, and Static mode. Refer to hosted offerings built on Control only generically, as "a Control server" or "a managed service"; leave their names, products, and implementation details out entirely, including from this file.
 - Prioritize privacy, speed, security, ease of use, and simple designs.
 - Benchmark before adding complexity for performance. Prefer fewer allocations and proven wins.
 - Never use `unsafe` Rust here. Avoid `unwrap` unless failure is impossible by construction.

@@ -11,6 +11,8 @@ mod endpoint_runtime;
 mod fd_capacity;
 mod hostname;
 mod identity;
+#[doc(hidden)]
+pub mod latency_probes;
 pub mod managed_session;
 mod metrics;
 mod opaque_control_token;

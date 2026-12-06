@@ -356,6 +356,10 @@ impl VisitorIntake {
                 return None;
             }
         };
+        crate::latency_probes::record(
+            addresses.source.port(),
+            crate::latency_probes::Stage::IntakeDone,
+        );
 
         let serves_acme_tls_alpn_01 = parsed_client_hello.offers_alpn_protocol(ACME_TLS_ALPN);
         let (public_hostname, buffered_bytes) = parsed_client_hello.into_parts();
@@ -433,6 +437,10 @@ impl VisitorIntake {
         // Pre-routing capacity ends where Tunnel forwarding begins. Routed Visitor traffic
         // must remain independent from admission saturation.
         drop(admission_permit);
+        crate::latency_probes::record(
+            addresses.source.port(),
+            crate::latency_probes::Stage::Routed,
+        );
         Some(RoutedVisitor::Tunnel(Box::new(TunnelBoundVisitor {
             public_hostname,
             buffered_bytes,
@@ -562,6 +570,10 @@ impl VisitorIntake {
                 return None;
             }
         };
+        crate::latency_probes::record(
+            addresses.source.port(),
+            crate::latency_probes::Stage::StreamOpened,
+        );
 
         let active_stream_permit = match self.admission_policy.try_admit_active_routed_stream() {
             Ok(permit) => permit,

@@ -79,5 +79,18 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 name = "runewarp"
 path = "src/main.rs"
 
+[[bench]]
+name = "visitor_latency"
+harness = false
+
+[features]
+latency-probes = []
+
+[profile.bench-fast]
+inherits = "release"
+incremental = true
+codegen-units = 16
+debug = 0
+
 [target."cfg(unix)".dependencies]
 rlimit = "0.11.0"

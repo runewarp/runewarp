@@ -304,8 +304,8 @@ class ImageLineageTest < Minitest::Test
       error = assert_raises(Runewarp::Error) { release!(output_path) }
 
       assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
-      assert_empty(@registry.created)
-      assert_empty(@signer.signed)
+      DOCKER_TAGS.each { |tag| refute(@registry.tag_exists?(tag)) }
+      refute(@signer.signature_present?(release_digest_ref))
     end
   end
 
@@ -315,8 +315,12 @@ class ImageLineageTest < Minitest::Test
     with_output do |output_path|
       release!(output_path)
 
-      assert_equal([[DOCKER_TAGS, release_digest_ref]], @registry.created)
-      assert_equal([release_digest_ref], @signer.signed)
+      DOCKER_TAGS.each do |tag|
+        assert_equal(@source_digest, Runewarp::ImageLineage.index_digest(@registry.raw_manifest(tag)))
+      end
+      assert(@signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.signing_identity_pattern("runewarp/runewarp", "v0.3.0")))
+      assert_file_has_line(output_path, "digest=#{@source_digest}")
+      assert_file_has_line(output_path, "signature_verified=true")
     end
   end
 
@@ -327,8 +331,8 @@ class ImageLineageTest < Minitest::Test
       error = assert_raises(Runewarp::Error) { release!(output_path) }
 
       assert_includes(error.message, "promotion would publish another index than #{release_digest_ref}")
-      assert_empty(@registry.created)
-      assert_empty(@signer.signed)
+      DOCKER_TAGS.each { |tag| refute(@registry.tag_exists?(tag)) }
+      refute(@signer.signature_present?(release_digest_ref))
     end
   end
 

@@ -17,7 +17,7 @@
 - Always use TDD during implementation.
 - When release automation mechanics or contracts change, update `docs/release-automation.md`. When maintainer procedure, recovery, or changelog discipline changes, update `docs/release-guide.md`.
 - Keep Ruby automation simple with consistent plain-text section headers and polished manual-run output.
-- Any user facing changes should be added to the "Unreleased" section of `CHANGELOG.md` during implementation strictly following "Keep a Changelog" format. Each new changelog item must reference the PR that introduced it, and refactor-only or other internal-only changes should be omitted.
+- Any user facing changes should be added to the "Unreleased" section of `CHANGELOG.md` during implementation strictly following "Keep a Changelog" format. Each changelog item must reference the PR or PRs that introduced it; group closely related changes into one item rather than writing one item per PR. Refactor-only or other internal-only changes should be omitted.
 
 ## Agent skills
 

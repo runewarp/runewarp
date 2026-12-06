@@ -41,7 +41,7 @@ The automation revalidates signed-tag, trusted-commit, prior-CI, prior-Nix, publ
 The release-prep PR is where the release candidate becomes reviewable.
 
 1. Update `Cargo.toml` and `Cargo.lock` to the target stable version.
-2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and a PR reference on each retained bullet.
+2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and the PR references on each retained bullet.
 3. Review the release-facing docs and examples so they match the release claims.
 4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` digest and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
 5. Merge the PR to `main` only after the aggregate `CI` check is green.
@@ -206,7 +206,7 @@ After a stable release succeeds, move `main` forward explicitly:
 
 1. Open a follow-up PR that bumps the crate to the next minor `-dev` version.
 2. Reopen `CHANGELOG.md` with an `Unreleased` section at the top.
-3. Keep new `Unreleased` notes limited to user-facing changes, grouped under the appropriate "Keep a Changelog" headings, with one PR reference on each bullet.
+3. Keep new `Unreleased` notes limited to user-facing changes, grouped under the appropriate "Keep a Changelog" headings, with each bullet citing the PR or PRs that introduced it. Group closely related changes into one bullet rather than writing one bullet per PR.
 4. Merge that PR so future work lands against post-release development state instead of the already-published version.
 
 This keeps the release history clean and makes the next release-prep PR start from the same documented pattern.

@@ -1,0 +1,403 @@
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "time"
+require "uri"
+
+module Runewarp
+  # Prunes old Docker Hub commit tags while keeping every digest (and platform
+  # manifest) referenced by :main, version tags, published releases (including
+  # legacy releases without an image record), and live draft release candidates.
+  module DockerPrune
+    COMMIT_TAG_PATTERN = /\A[0-9a-f]{12}(?:-amd64|-arm64)?\z/
+    VERSION_TAG_PATTERN = /\A(?:(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,2}|latest)\z/
+    IMAGE_RECORD_PATTERN = /\Arunewarp-.+-image\.txt\z/
+    DEFAULT_RETENTION_DAYS = 90
+    SECONDS_PER_DAY = 86_400
+
+    class GitHubReleases
+      API_BASE = "https://api.github.com"
+
+      def initialize(repository:, token:, requester: nil)
+        @repository = repository
+        @token = token
+        @requester = requester || method(:perform_request)
+      end
+
+      def list_releases
+        releases = []
+        page = 1
+
+        loop do
+          uri = URI("#{API_BASE}/repos/#{@repository}/releases?per_page=100&page=#{page}")
+          request = build_request(uri, accept: "application/vnd.github+json")
+          response = request!(uri, request, "GitHub releases for #{@repository}")
+          batch = parse_json!(response.body, "GitHub releases for #{@repository}")
+          Core.die("GitHub releases response is not an array") unless batch.is_a?(Array)
+
+          releases.concat(batch)
+          break if batch.length < 100
+
+          page += 1
+        end
+
+        releases
+      end
+
+      def download_asset(asset)
+        url = asset.fetch("url")
+        uri = URI(url)
+        request = build_request(uri, accept: "application/octet-stream")
+        response = follow_redirects!(uri, request, "GitHub release asset #{asset['name']}")
+        response.body.to_s
+      end
+
+      private
+
+      def build_request(uri, accept:)
+        request = Net::HTTP::Get.new(uri)
+        request["Accept"] = accept
+        request["X-GitHub-Api-Version"] = "2022-11-28"
+        request["Authorization"] = "Bearer #{@token}" unless @token.nil? || @token.empty?
+        request
+      end
+
+      def follow_redirects!(uri, request, label, limit: 5)
+        current_uri = uri
+        current_request = request
+
+        limit.times do
+          response = @requester.call(current_uri, current_request)
+          return response if response.code.start_with?("2")
+
+          if %w[301 302 303 307 308].include?(response.code) && response["location"]
+            current_uri = URI(response["location"])
+            current_request = Net::HTTP::Get.new(current_uri)
+            # Only send GitHub auth to api.github.com; redirected storage URLs use signed query params.
+            if current_uri.host == "api.github.com" && !@token.nil? && !@token.empty?
+              current_request["Authorization"] = "Bearer #{@token}"
+            end
+            next
+          end
+
+          Core.die("failed to fetch #{label}: HTTP #{response.code} #{response.message}")
+        end
+
+        Core.die("too many redirects fetching #{label}")
+      rescue SocketError, SystemCallError, IOError => error
+        Core.die("failed to reach #{label}: #{error.message}")
+      end
+
+      def request!(uri, request, label)
+        response = @requester.call(uri, request)
+        return response if response.code.start_with?("2")
+
+        Core.die("failed to fetch #{label}: HTTP #{response.code} #{response.message}")
+      rescue SocketError, SystemCallError, IOError => error
+        Core.die("failed to reach #{label}: #{error.message}")
+      end
+
+      def parse_json!(body, label)
+        JSON.parse(body.to_s)
+      rescue JSON::ParserError
+        Core.die("#{label} returned invalid JSON")
+      end
+
+      def perform_request(uri, request)
+        Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https") do |http|
+          http.request(request)
+        end
+      end
+    end
+
+    module_function
+
+    def run!(
+      image_repository:,
+      docker_hub:,
+      github_releases:,
+      now: Time.now.utc,
+      retention_days: DEFAULT_RETENTION_DAYS,
+      delete: false,
+      docker_username: nil,
+      docker_prune_token: nil,
+      output: $stdout
+    )
+      if delete
+        require_delete_credentials!(docker_username: docker_username, docker_prune_token: docker_prune_token)
+      end
+
+      cutoff = now - (retention_days * SECONDS_PER_DAY)
+
+      Core.section(delete ? "Pruning Docker Hub commit tags" : "Reporting Docker Hub commit tags (report-only)")
+      Core.note("Repository: #{image_repository}")
+      Core.note("Cutoff: #{cutoff.utc.iso8601} (#{retention_days} days before #{now.utc.iso8601})")
+
+      tags = docker_hub.list_tags
+      releases = github_releases.list_releases
+      protected_digests = build_protected_digests(
+        tags: tags,
+        releases: releases,
+        image_repository: image_repository,
+        docker_hub: docker_hub,
+        github_releases: github_releases
+      )
+
+      kept = []
+      candidates = []
+
+      commit_tags(tags).each do |tag|
+        decision = evaluate_tag(tag: tag, cutoff: cutoff, retention_days: retention_days, protected_digests: protected_digests)
+        if decision[:action] == :keep
+          kept << decision
+        else
+          candidates << decision
+        end
+      end
+
+      pruned = if delete
+        prune_candidates!(
+          candidates: candidates,
+          kept: kept,
+          cutoff: cutoff,
+          retention_days: retention_days,
+          image_repository: image_repository,
+          docker_hub: docker_hub,
+          github_releases: github_releases,
+          docker_username: docker_username,
+          docker_prune_token: docker_prune_token
+        )
+      else
+        candidates
+      end
+
+      kept.sort_by! { |entry| entry[:tag] }
+      write_report(output: output, kept: kept, pruned: pruned, delete: delete)
+      Core.success("#{delete ? 'pruned' : 'reported'} #{pruned.length} commit tag(s); kept #{kept.length}")
+
+      { kept: kept, pruned: pruned }
+    end
+
+    def require_delete_credentials!(docker_username:, docker_prune_token:)
+      if docker_username.nil? || docker_username.strip.empty?
+        Core.die("DOCKER_USERNAME is required when deletion is enabled")
+      end
+      if docker_prune_token.nil? || docker_prune_token.strip.empty?
+        Core.die("DOCKER_PRUNE_TOKEN is required when deletion is enabled (create a Docker Hub access token with Read, Write, Delete in the release environment)")
+      end
+    end
+
+    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_prune_token:)
+      return [] if candidates.empty?
+
+      auth_token = docker_hub.authenticate(username: docker_username, token: docker_prune_token)
+      pruned = []
+
+      candidates.each do |candidate|
+        fresh_tags = docker_hub.list_tags
+        fresh_releases = github_releases.list_releases
+        fresh_protected = build_protected_digests(
+          tags: fresh_tags,
+          releases: fresh_releases,
+          image_repository: image_repository,
+          docker_hub: docker_hub,
+          github_releases: github_releases
+        )
+
+        fresh_tag = fresh_tags.find { |tag| tag["name"] == candidate[:tag] }
+        if fresh_tag.nil?
+          kept << { tag: candidate[:tag], action: :keep, reason: "already removed before recheck" }
+          next
+        end
+
+        fresh_decision = evaluate_tag(
+          tag: fresh_tag,
+          cutoff: cutoff,
+          retention_days: retention_days,
+          protected_digests: fresh_protected
+        )
+
+        if fresh_decision[:action] == :keep
+          Core.note("Kept #{candidate[:tag]} on fresh recheck: #{fresh_decision[:reason]}")
+          kept << fresh_decision
+          next
+        end
+
+        docker_hub.delete_tag(candidate[:tag], auth_token: auth_token)
+        pruned << fresh_decision
+      end
+
+      pruned
+    end
+
+    def commit_tags(tags)
+      tags.select { |tag| tag["name"].to_s.match?(COMMIT_TAG_PATTERN) }
+        .sort_by { |tag| tag["name"].to_s }
+    end
+
+    def version_tag?(name)
+      name.match?(VERSION_TAG_PATTERN) && !name.match?(COMMIT_TAG_PATTERN)
+    end
+
+    def evaluate_tag(tag:, cutoff:, retention_days:, protected_digests:)
+      name = tag.fetch("name")
+      pushed_raw = tag["tag_last_pushed"].to_s
+      pushed_at = parse_timestamp(pushed_raw)
+      if pushed_at.nil?
+        return { tag: name, action: :keep, reason: "missing or invalid tag_last_pushed (#{pushed_raw.inspect})" }
+      end
+
+      reasons = protection_reasons(tag, protected_digests)
+      unless reasons.empty?
+        return { tag: name, action: :keep, reason: "protected by #{reasons.join(', ')}", pushed_at: pushed_raw }
+      end
+
+      if pushed_at >= cutoff
+        return { tag: name, action: :keep, reason: "within #{retention_days}-day retention window (pushed #{pushed_raw})", pushed_at: pushed_raw }
+      end
+
+      { tag: name, action: :prune, reason: "older than #{retention_days} days (pushed #{pushed_raw})", pushed_at: pushed_raw }
+    end
+
+    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:)
+      protected_map = Hash.new { |hash, key| hash[key] = [] }
+      tags_by_name = tags.each_with_object({}) { |tag, map| map[tag["name"]] = tag }
+      tags_by_digest = tags.group_by { |tag| tag["digest"] }
+
+      if (main_tag = tags_by_name["main"])
+        protect_tag!(protected_map, main_tag, ":main tag")
+      end
+
+      tags.each do |tag|
+        name = tag["name"].to_s
+        next unless version_tag?(name)
+
+        protect_tag!(protected_map, tag, "version tag :#{name}")
+      end
+
+      releases.each do |release|
+        tag_name = release["tag_name"].to_s
+        is_draft = release["draft"] == true
+        label = is_draft ? "draft release #{tag_name.empty? ? "id #{release['id']}" : tag_name}" : "published release #{tag_name}"
+
+        image_asset = Array(release["assets"]).find { |asset| asset["name"].to_s.match?(IMAGE_RECORD_PATTERN) }
+        if image_asset
+          content = github_releases.download_asset(image_asset).strip
+          digest = ImageLineage.parse_source_digest!(content, image_repository: image_repository)
+          protect_digest!(
+            protected_map,
+            digest,
+            "#{label} (#{image_asset['name']})",
+            tags_by_digest: tags_by_digest,
+            docker_hub: docker_hub
+          )
+        elsif is_draft
+          body_digest = extract_digest_from_body(release["body"].to_s, image_repository: image_repository)
+          if body_digest
+            protect_digest!(
+              protected_map,
+              body_digest,
+              "#{label} candidate",
+              tags_by_digest: tags_by_digest,
+              docker_hub: docker_hub
+            )
+          end
+        elsif ReleaseMetadata.stable_tag?(tag_name)
+          version = ReleaseMetadata.version_from_tag(tag_name)
+          if (legacy_tag = tags_by_name[version])
+            protect_tag!(protected_map, legacy_tag, "legacy release #{tag_name} (tag :#{version})")
+          end
+        end
+      end
+
+      protected_map
+    end
+
+    def protect_tag!(protected_map, tag, reason)
+      index_digest = tag["digest"].to_s
+      add_reason!(protected_map, index_digest, reason) unless index_digest.empty?
+
+      platform_digests_of(tag).each do |platform_digest|
+        add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
+      end
+    end
+
+    def protect_digest!(protected_map, digest, reason, tags_by_digest:, docker_hub:)
+      add_reason!(protected_map, digest, reason)
+
+      matching_tags = Array(tags_by_digest[digest])
+      if !matching_tags.empty?
+        matching_tags.each do |tag|
+          platform_digests_of(tag).each do |platform_digest|
+            add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
+          end
+        end
+      else
+        Array(docker_hub.manifest_digests(digest)).each do |platform_digest|
+          add_reason!(protected_map, platform_digest, "platform manifest of #{reason}")
+        end
+      end
+    end
+
+    def protection_reasons(tag, protected_digests)
+      reasons = tag_digests(tag).flat_map { |d| protected_digests.fetch(d, []) }.uniq
+      reasons.reject do |reason|
+        reason.start_with?("platform manifest of ") && reasons.include?(reason.delete_prefix("platform manifest of "))
+      end
+    end
+
+    def tag_digests(tag)
+      digests = []
+      index_digest = tag["digest"].to_s
+      digests << index_digest unless index_digest.empty?
+      digests.concat(platform_digests_of(tag))
+      digests.uniq
+    end
+
+    def platform_digests_of(tag)
+      Array(tag["images"]).filter_map do |image|
+        d = image["digest"].to_s
+        d unless d.empty?
+      end
+    end
+
+    def add_reason!(protected_map, digest, reason)
+      reasons = protected_map[digest]
+      reasons << reason unless reasons.include?(reason)
+    end
+
+    def extract_digest_from_body(body, image_repository:)
+      short_repo = image_repository.delete_prefix("docker.io/")
+      pattern = /(?:docker\.io\/)?#{Regexp.escape(short_repo)}@(sha256:[0-9a-f]{64})/
+      match = body.match(pattern)
+      match && match[1]
+    end
+
+    def parse_timestamp(value)
+      return nil if value.nil? || value.empty?
+
+      Time.iso8601(value).utc
+    rescue ArgumentError
+      nil
+    end
+
+    def write_report(output:, kept:, pruned:, delete:)
+      output.puts("==> Kept commit tags (#{kept.length})")
+      if kept.empty?
+        output.puts("  - none")
+      else
+        kept.each { |entry| output.puts("  - #{entry[:tag]}: #{entry[:reason]}") }
+      end
+
+      header = delete ? "Pruned commit tags" : "Would prune commit tags"
+      output.puts("")
+      output.puts("==> #{header} (#{pruned.length})")
+      if pruned.empty?
+        output.puts("  - none")
+      else
+        pruned.each { |entry| output.puts("  - #{entry[:tag]}: #{entry[:reason]}") }
+      end
+    end
+  end
+end

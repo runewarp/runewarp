@@ -1,0 +1,400 @@
+# frozen_string_literal: true
+
+require "stringio"
+require "time"
+require_relative "support/test_helper"
+require_relative "../lib/runewarp"
+
+class DockerPruneTest < Minitest::Test
+  NOW = Time.utc(2026, 12, 6, 12, 0, 0)
+  OLD_PUSH = "2026-09-01T00:00:00Z"     # > 90 days before NOW
+  BOUNDARY_PUSH = "2026-09-07T12:00:00Z" # exactly 90 days before NOW (kept)
+  RECENT_PUSH = "2026-11-20T00:00:00Z"   # < 90 days before NOW (kept)
+
+  def digest(ch)
+    "sha256:#{ch * 64}"
+  end
+
+  def make_tag(name:, index_digest:, pushed_at:, platform_digests: [])
+    {
+      "name" => name,
+      "digest" => index_digest,
+      "tag_last_pushed" => pushed_at,
+      "images" => platform_digests.map do |os, arch, d|
+        { "os" => os, "architecture" => arch, "digest" => d }
+      end
+    }
+  end
+
+  class FakeDockerHub
+    attr_reader :deleted_tags, :auth_calls, :list_calls
+
+    def initialize(tags:, manifest_digests: {}, on_list: nil)
+      @tags = tags
+      @manifest_digests = manifest_digests
+      @on_list = on_list
+      @deleted_tags = []
+      @auth_calls = []
+      @list_calls = 0
+    end
+
+    def list_tags
+      @list_calls += 1
+      @on_list.call(@list_calls) if @on_list
+      @tags.map { |tag| Marshal.load(Marshal.dump(tag)) }
+    end
+
+    def authenticate(username:, token:)
+      @auth_calls << { username: username, token: token }
+      "fake-jwt"
+    end
+
+    def delete_tag(tag_name, auth_token:)
+      raise "missing auth token" if auth_token.nil? || auth_token.empty?
+
+      @deleted_tags << tag_name
+      @tags.reject! { |tag| tag["name"] == tag_name }
+      true
+    end
+
+    def manifest_digests(index_digest)
+      @manifest_digests.fetch(index_digest, [])
+    end
+  end
+
+  class FakeGitHubReleases
+    def initialize(releases: [], assets: {}, on_list: nil)
+      @releases = releases
+      @assets = assets
+      @on_list = on_list
+      @list_calls = 0
+    end
+
+    def list_releases
+      @list_calls += 1
+      @on_list.call(@list_calls) if @on_list
+      @releases
+    end
+
+    def download_asset(asset)
+      @assets.fetch(asset.fetch("url"))
+    end
+  end
+
+  def test_report_only_selects_only_old_unprotected_commit_tags_and_never_deletes
+    main_idx = digest("1")
+    main_amd64 = digest("2")
+    main_arm64 = digest("3")
+
+    v030_idx = digest("4")
+    v030_amd64 = digest("5")
+    v030_arm64 = digest("6")
+
+    recorded_idx = digest("7")
+    recorded_amd64 = digest("8")
+    recorded_arm64 = digest("9")
+
+    draft_idx = digest("a")
+    draft_amd64 = digest("b")
+
+    untagged_idx = digest("c")
+    untagged_arm64 = digest("d")
+
+    old_idx = digest("e")
+    old_amd64 = digest("f")
+    old_arm64 = digest("0")
+
+    tags = [
+      # Protected non-commit tags
+      make_tag(name: "main", index_digest: main_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", main_amd64], ["linux", "arm64", main_arm64]]),
+      make_tag(name: "0.3.0", index_digest: v030_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", v030_amd64], ["linux", "arm64", v030_arm64]]),
+      make_tag(name: "0.3", index_digest: v030_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", v030_amd64], ["linux", "arm64", v030_arm64]]),
+      make_tag(name: "0", index_digest: v030_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", v030_amd64], ["linux", "arm64", v030_arm64]]),
+      make_tag(name: "latest", index_digest: v030_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", v030_amd64], ["linux", "arm64", v030_arm64]]),
+      make_tag(name: "sha256-#{'e' * 64}.sig", index_digest: digest("1"), pushed_at: OLD_PUSH),
+
+      # Commit tags protected by :main (merged + per-arch wrapping platform manifest)
+      make_tag(name: "111111111111", index_digest: main_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", main_amd64], ["linux", "arm64", main_arm64]]),
+      make_tag(name: "111111111111-amd64", index_digest: "sha256:#{'1' * 63}a", pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", main_amd64]]),
+      make_tag(name: "111111111111-arm64", index_digest: main_arm64, pushed_at: OLD_PUSH),
+
+      # Commit tags protected by legacy release v0.3.0 / version tag 0.3.0
+      make_tag(name: "222222222222", index_digest: v030_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", v030_amd64], ["linux", "arm64", v030_arm64]]),
+      make_tag(name: "222222222222-arm64", index_digest: "sha256:#{'2' * 63}b", pushed_at: OLD_PUSH, platform_digests: [["linux", "arm64", v030_arm64]]),
+
+      # Commit tag protected by published release image record (no version tag on Hub)
+      make_tag(name: "333333333333", index_digest: recorded_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", recorded_amd64], ["linux", "arm64", recorded_arm64]]),
+      make_tag(name: "333333333333-amd64", index_digest: "sha256:#{'3' * 63}a", pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", recorded_amd64]]),
+
+      # Commit tag protected by live draft release candidate
+      make_tag(name: "444444444444", index_digest: draft_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", draft_amd64]]),
+      make_tag(name: "444444444444-amd64", index_digest: "sha256:#{'4' * 63}a", pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", draft_amd64]]),
+
+      # Per-arch commit tag whose parent index is untagged on Docker Hub (resolved via manifest_digests)
+      make_tag(name: "555555555555-arm64", index_digest: "sha256:#{'5' * 63}b", pushed_at: OLD_PUSH, platform_digests: [["linux", "arm64", untagged_arm64]]),
+
+      # Recent and exact-boundary commit tags (kept by age)
+      make_tag(name: "666666666666", index_digest: "sha256:#{'6' * 63}0", pushed_at: RECENT_PUSH),
+      make_tag(name: "777777777777", index_digest: "sha256:#{'7' * 63}0", pushed_at: BOUNDARY_PUSH),
+
+      # Old, unprotected commit tags (eligible to prune)
+      make_tag(name: "abcdef012345", index_digest: old_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", old_amd64], ["linux", "arm64", old_arm64]]),
+      make_tag(name: "abcdef012345-amd64", index_digest: "sha256:#{'e' * 63}a", pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", old_amd64]]),
+      make_tag(name: "abcdef012345-arm64", index_digest: "sha256:#{'e' * 63}b", pushed_at: OLD_PUSH, platform_digests: [["linux", "arm64", old_arm64]])
+    ]
+
+    releases = [
+      { "id" => 1, "tag_name" => "v0.3.0", "draft" => false, "prerelease" => false, "assets" => [] },
+      {
+        "id" => 2,
+        "tag_name" => "v0.4.0",
+        "draft" => false,
+        "prerelease" => false,
+        "assets" => [{ "name" => "runewarp-0.4.0-image.txt", "url" => "https://api.github.com/assets/2" }]
+      },
+      {
+        "id" => 3,
+        "tag_name" => "v0.5.0",
+        "draft" => true,
+        "prerelease" => false,
+        "assets" => [{ "name" => "runewarp-0.5.0-image.txt", "url" => "https://api.github.com/assets/3" }]
+      },
+      {
+        "id" => 4,
+        "tag_name" => "v0.4.1",
+        "draft" => false,
+        "prerelease" => false,
+        "assets" => [{ "name" => "runewarp-0.4.1-image.txt", "url" => "https://api.github.com/assets/4" }]
+      }
+    ]
+    assets = {
+      "https://api.github.com/assets/2" => "docker.io/runewarp/runewarp@#{recorded_idx}\n",
+      "https://api.github.com/assets/3" => "docker.io/runewarp/runewarp@#{draft_idx}\n",
+      "https://api.github.com/assets/4" => "docker.io/runewarp/runewarp@#{untagged_idx}\n"
+    }
+
+    docker_hub = FakeDockerHub.new(tags: tags, manifest_digests: { untagged_idx => [untagged_arm64] })
+    github_releases = FakeGitHubReleases.new(releases: releases, assets: assets)
+    out = StringIO.new
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: github_releases,
+      now: NOW,
+      delete: false,
+      output: out
+    )
+
+    assert_equal(%w[abcdef012345 abcdef012345-amd64 abcdef012345-arm64], result[:pruned].map { |entry| entry[:tag] }.sort)
+    assert_empty(docker_hub.deleted_tags)
+    assert_empty(docker_hub.auth_calls)
+
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("111111111111"), ":main")
+    assert_includes(kept_by_tag.fetch("111111111111-amd64"), ":main")
+    assert_includes(kept_by_tag.fetch("111111111111-arm64"), ":main")
+    assert_includes(kept_by_tag.fetch("222222222222"), "0.3.0")
+    assert_includes(kept_by_tag.fetch("222222222222-arm64"), "0.3.0")
+    assert_includes(kept_by_tag.fetch("333333333333"), "v0.4.0")
+    assert_includes(kept_by_tag.fetch("333333333333-amd64"), "v0.4.0")
+    assert_includes(kept_by_tag.fetch("444444444444"), "draft")
+    assert_includes(kept_by_tag.fetch("444444444444-amd64"), "draft")
+    assert_includes(kept_by_tag.fetch("555555555555-arm64"), "v0.4.1")
+    assert_includes(kept_by_tag.fetch("666666666666"), "90-day")
+    assert_includes(kept_by_tag.fetch("777777777777"), "90-day")
+
+    assert_includes(out.string, "Kept commit tags")
+    assert_includes(out.string, "Would prune commit tags")
+    assert_includes(out.string, "abcdef012345")
+  end
+
+  def test_delete_mode_fails_clearly_when_token_or_username_is_missing
+    docker_hub = FakeDockerHub.new(tags: [])
+    github_releases = FakeGitHubReleases.new(releases: [])
+
+    missing_token = assert_raises(Runewarp::Error) do
+      Runewarp::DockerPrune.run!(
+        image_repository: "docker.io/runewarp/runewarp",
+        docker_hub: docker_hub,
+        github_releases: github_releases,
+        now: NOW,
+        delete: true,
+        docker_username: "runewarpbot",
+        docker_prune_token: "",
+        output: StringIO.new
+      )
+    end
+    assert_includes(missing_token.message, "DOCKER_PRUNE_TOKEN")
+    assert_equal(0, docker_hub.list_calls)
+
+    missing_user = assert_raises(Runewarp::Error) do
+      Runewarp::DockerPrune.run!(
+        image_repository: "docker.io/runewarp/runewarp",
+        docker_hub: docker_hub,
+        github_releases: github_releases,
+        now: NOW,
+        delete: true,
+        docker_username: nil,
+        docker_prune_token: "dckr_pat_example",
+        output: StringIO.new
+      )
+    end
+    assert_includes(missing_user.message, "DOCKER_USERNAME")
+  end
+
+  def test_delete_mode_rechecks_protection_fresh_before_each_delete
+    first_digest = digest("a")
+    second_digest = digest("b")
+    third_digest = digest("c")
+
+    tags = [
+      make_tag(name: "aaaaaaaaaaaa", index_digest: first_digest, pushed_at: OLD_PUSH),
+      make_tag(name: "bbbbbbbbbbbb", index_digest: second_digest, pushed_at: OLD_PUSH),
+      make_tag(name: "cccccccccccc", index_digest: third_digest, pushed_at: OLD_PUSH)
+    ]
+    releases = []
+    assets = {}
+
+    # After the initial list (call 1) and first recheck (call 2), simulate a new
+    # draft release protecting bbbbbbbbbbbb before its delete recheck (call 3),
+    # and a new version tag protecting cccccccccccc before its delete recheck (call 4).
+    docker_hub = FakeDockerHub.new(
+      tags: tags,
+      on_list: lambda do |call_count|
+        if call_count == 4
+          tags << make_tag(name: "0.4.0", index_digest: third_digest, pushed_at: RECENT_PUSH)
+        end
+      end
+    )
+    github_releases = FakeGitHubReleases.new(
+      releases: releases,
+      assets: assets,
+      on_list: lambda do |call_count|
+        if call_count == 3
+          releases << {
+            "id" => 99,
+            "tag_name" => "v0.5.0",
+            "draft" => true,
+            "prerelease" => false,
+            "assets" => [{ "name" => "runewarp-0.5.0-image.txt", "url" => "https://api.github.com/assets/99" }]
+          }
+          assets["https://api.github.com/assets/99"] = "docker.io/runewarp/runewarp@#{second_digest}\n"
+        end
+      end
+    )
+    out = StringIO.new
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: github_releases,
+      now: NOW,
+      delete: true,
+      docker_username: "runewarpbot",
+      docker_prune_token: "dckr_pat_example",
+      output: out
+    )
+
+    assert_equal(["aaaaaaaaaaaa"], docker_hub.deleted_tags)
+    assert_equal(["aaaaaaaaaaaa"], result[:pruned].map { |entry| entry[:tag] })
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("bbbbbbbbbbbb"), "draft release v0.5.0")
+    assert_includes(kept_by_tag.fetch("cccccccccccc"), "version tag :0.4.0")
+    assert_equal(4, docker_hub.list_calls, "initial list plus one fresh recheck before each candidate")
+    assert_equal(1, docker_hub.auth_calls.length)
+    assert_includes(out.string, "==> Pruned commit tags (1)")
+    assert_includes(out.string, "aaaaaaaaaaaa")
+  end
+
+  def test_missing_timestamp_is_kept_and_draft_body_fallback_protects_candidate
+    body_digest = digest("9")
+    tags = [
+      make_tag(name: "dddddddddddd", index_digest: digest("8"), pushed_at: nil),
+      make_tag(name: "eeeeeeeeeeee", index_digest: body_digest, pushed_at: OLD_PUSH)
+    ]
+    releases = [
+      {
+        "id" => 10,
+        "tag_name" => "v0.6.0",
+        "draft" => true,
+        "prerelease" => false,
+        "assets" => [],
+        "body" => "Candidate image: `docker pull runewarp/runewarp@#{body_digest}`"
+      }
+    ]
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: FakeDockerHub.new(tags: tags),
+      github_releases: FakeGitHubReleases.new(releases: releases),
+      now: NOW,
+      delete: false,
+      output: StringIO.new
+    )
+
+    assert_empty(result[:pruned])
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("dddddddddddd"), "tag_last_pushed")
+    assert_includes(kept_by_tag.fetch("eeeeeeeeeeee"), "draft release v0.6.0")
+  end
+
+  FakeHttpResponse = Struct.new(:code, :message, :body, :headers) do
+    def [](key)
+      (headers || {})[key.downcase]
+    end
+  end
+
+  def test_github_releases_adapter_paginates_and_strips_auth_on_asset_redirect
+    requests = []
+    requester = lambda do |uri, request|
+      requests << [uri.to_s, request["Accept"], request["Authorization"]]
+      case uri.to_s
+      when "https://api.github.com/repos/runewarp/runewarp/releases?per_page=100&page=1"
+        batch = Array.new(100) { |i| { "id" => i + 1, "tag_name" => "v0.0.#{i + 1}", "draft" => false, "assets" => [] } }
+        FakeHttpResponse.new("200", "OK", JSON.generate(batch), {})
+      when "https://api.github.com/repos/runewarp/runewarp/releases?per_page=100&page=2"
+        FakeHttpResponse.new("200", "OK", JSON.generate([{ "id" => 101, "tag_name" => "v1.0.0", "draft" => true, "assets" => [] }]), {})
+      when "https://api.github.com/repos/runewarp/runewarp/releases/assets/55"
+        FakeHttpResponse.new("302", "Found", "", { "location" => "https://objects.githubusercontent.com/signed-asset" })
+      when "https://objects.githubusercontent.com/signed-asset"
+        FakeHttpResponse.new("200", "OK", "docker.io/runewarp/runewarp@sha256:#{'a' * 64}\n", {})
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    adapter = Runewarp::DockerPrune::GitHubReleases.new(
+      repository: "runewarp/runewarp",
+      token: "ghs_secret",
+      requester: requester
+    )
+
+    releases = adapter.list_releases
+    assert_equal(101, releases.length)
+    assert_equal(true, releases.last["draft"])
+
+    body = adapter.download_asset("name" => "runewarp-1.0.0-image.txt", "url" => "https://api.github.com/repos/runewarp/runewarp/releases/assets/55")
+    assert_equal("docker.io/runewarp/runewarp@sha256:#{'a' * 64}\n", body)
+
+    api_asset_req = requests.find { |r| r[0].include?("/releases/assets/55") }
+    storage_req = requests.find { |r| r[0].include?("objects.githubusercontent.com") }
+    assert_equal("application/octet-stream", api_asset_req[1])
+    assert_equal("Bearer ghs_secret", api_asset_req[2])
+    assert_nil(storage_req[2], "must not leak GitHub token to redirected storage host")
+  end
+
+  def test_cli_delete_fails_clearly_without_docker_prune_token
+    result = run_command(
+      ruby_script("scripts", "prune-docker-commit-tags"),
+      "--delete",
+      env: {
+        "DOCKER_USERNAME" => "runewarpbot",
+        "DOCKER_PRUNE_TOKEN" => ""
+      }
+    )
+
+    refute(result.success?)
+    assert_includes(result.stderr, "DOCKER_PRUNE_TOKEN")
+  end
+end

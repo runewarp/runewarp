@@ -26,9 +26,9 @@ Before cutting a stable release, make sure all of these are already true:
 | --- | --- |
 | Signing | Your local Git setup can create an SSH-signed release tag that verifies against `.github/release-allowed-signers`. |
 | Release environment | The GitHub environment is named `release`. |
-| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, and `DOCKER_TOKEN`, and those secrets are consumed by the trusted `Images` publish job plus the `Release` publish jobs. |
+| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, `DOCKER_TOKEN`, and `DOCKER_PRUNE_TOKEN` (once commit-tag deletion is enabled). Those secrets are consumed by the trusted `Images`, `Release`, `Publish`, and `Prune Docker tags` deletion jobs. |
 | Registry ownership | The maintainer account can publish `runewarp` on crates.io and `runewarp/runewarp` on Docker Hub. |
-| Tag immutability | Docker Hub tag immutability is on for version and commit tags; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
+| Tag immutability | Docker Hub tag immutability is on for `X.Y.Z` version tags only; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
 | CI | The aggregate `CI` check from the `CI` push run on `main` is green on the release commit before the release tag is pushed. |
 | Nix | The aggregate `Nix` check from the `Nix` push run on `main` is green on the release commit before the release tag is pushed. |
@@ -131,12 +131,21 @@ To resume publishing:
 
 ## Docker Hub tag immutability
 
-Turn on Docker Hub tag immutability for `runewarp/runewarp` version and commit tags as defence in depth. This is a manual maintainer step in the Docker Hub repository settings; automation never changes registry settings, and the workflows check digests and content without relying on it.
+Turn on Docker Hub tag immutability for `runewarp/runewarp` `X.Y.Z` version tags as defence in depth. This is a manual maintainer step in the Docker Hub repository settings; automation never changes registry settings, and the workflows check digests and content without relying on it.
 
 1. Open the `runewarp/runewarp` repository settings on Docker Hub as a maintainer.
-2. Turn on immutable tags with rules that cover the version tags (`X.Y.Z`) and the 12-character commit tags, including their `-amd64` and `-arm64` per-architecture tags.
-3. Leave the floating tags mutable: `main`, `X.Y`, `X`, and `latest` move on every publish or release.
-4. Check that the next `Images` run on `main` and the next release still publish their mutable tags.
+2. Turn on immutable tags with a rule that covers only `X.Y.Z` version tags.
+3. Leave commit tags mutable: the 12-character commit tags and their `-amd64` and `-arm64` per-architecture tags must stay mutable so [commit-tag pruning](#docker-hub-commit-tag-pruning) can delete them after 90 days.
+4. Leave the floating tags mutable: `main`, `X.Y`, `X`, and `latest` move on every publish or release.
+5. Check that the next `Images` run on `main` and the next release still publish their mutable tags.
+
+## Docker Hub commit-tag pruning
+
+The weekly `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) prunes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It runs report-only until enabled.
+
+1. Review the report-only output first: dispatch `Prune Docker tags` manually with `delete` left `false` (or inspect a weekly scheduled report-only run) and verify the `Kept commit tags` and `Would prune commit tags` lists. Report-only runs need no Docker Hub write credentials.
+2. Create a Docker Hub personal access token with **Read, Write, Delete** permissions and store it as `DOCKER_PRUNE_TOKEN` in the GitHub `release` environment. Keep `DOCKER_TOKEN` scoped without delete permissions.
+3. Run one manual `workflow_dispatch` with `delete: true` (or set the repository Actions variable `DOCKER_PRUNE_DELETE` to `true` to enable deletion on weekly scheduled runs). If deletion is enabled without `DOCKER_PRUNE_TOKEN` configured, the workflow fails before making any delete calls.
 
 ## Recovery playbooks
 

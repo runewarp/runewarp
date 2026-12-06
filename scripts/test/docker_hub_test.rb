@@ -45,4 +45,88 @@ class DockerHubTest < Minitest::Test
       assert_equal("exists=true\n", result.stdout)
     end
   end
+
+  FakeResponse = Struct.new(:code, :message, :body)
+
+  def test_client_paginates_tags_across_next_urls
+    requests = []
+    requester = lambda do |uri, request|
+      requests << [request.method, uri.to_s]
+      case uri.to_s
+      when "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags?page_size=100"
+        FakeResponse.new("200", "OK", JSON.generate(
+          "results" => [{ "name" => "main", "digest" => "sha256:#{'a' * 64}" }],
+          "next" => "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags?page=2&page_size=100"
+        ))
+      when "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags?page=2&page_size=100"
+        FakeResponse.new("200", "OK", JSON.generate(
+          "results" => [{ "name" => "0123456789ab", "digest" => "sha256:#{'b' * 64}" }],
+          "next" => nil
+        ))
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+    tags = client.list_tags
+
+    assert_equal(%w[main 0123456789ab], tags.map { |tag| tag["name"] })
+    assert_equal(
+      [
+        ["GET", "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags?page_size=100"],
+        ["GET", "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags?page=2&page_size=100"]
+      ],
+      requests
+    )
+  end
+
+  def test_client_authenticates_and_deletes_tag_by_name
+    requests = []
+    requester = lambda do |uri, request|
+      requests << [request.method, uri.to_s, request["Authorization"], request.body]
+      case uri.to_s
+      when "https://hub.docker.com/v2/users/login/"
+        FakeResponse.new("200", "OK", JSON.generate("token" => "jwt-secret-token"))
+      when "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags/0123456789ab/"
+        FakeResponse.new("204", "No Content", "")
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+    token = client.authenticate(username: "runewarpbot", token: "dckr_pat_example")
+    client.delete_tag("0123456789ab", auth_token: token)
+
+    assert_equal("jwt-secret-token", token)
+    assert_equal("POST", requests[0][0])
+    assert_equal("https://hub.docker.com/v2/users/login/", requests[0][1])
+    assert_equal({ "username" => "runewarpbot", "password" => "dckr_pat_example" }, JSON.parse(requests[0][3]))
+    assert_equal(["DELETE", "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags/0123456789ab/", "Bearer jwt-secret-token", nil], requests[1])
+  end
+
+  def test_client_fetches_manifest_digests_from_oci_registry
+    requester = lambda do |uri, request|
+      case uri.to_s
+      when "https://auth.docker.io/token?service=registry.docker.io&scope=repository:runewarp/runewarp:pull"
+        FakeResponse.new("200", "OK", JSON.generate("token" => "reg-token"))
+      when "https://registry-1.docker.io/v2/runewarp/runewarp/manifests/sha256:#{'c' * 64}"
+        assert_equal("Bearer reg-token", request["Authorization"])
+        FakeResponse.new("200", "OK", JSON.generate(
+          "manifests" => [
+            { "digest" => "sha256:#{'1' * 64}", "platform" => { "os" => "linux", "architecture" => "amd64" } },
+            { "digest" => "sha256:#{'2' * 64}", "platform" => { "os" => "linux", "architecture" => "arm64" } }
+          ]
+        ))
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+    digests = client.manifest_digests("sha256:#{'c' * 64}")
+
+    assert_equal(["sha256:#{'1' * 64}", "sha256:#{'2' * 64}"], digests)
+  end
 end

@@ -54,6 +54,14 @@ class WorkflowContractTest < Minitest::Test
     @nix_jobs ||= YAML.safe_load(nix_workflow).fetch("jobs")
   end
 
+  def prune_docker_tags_workflow
+    @prune_docker_tags_workflow ||= File.read(File.join(REPO_ROOT, ".github", "workflows", "prune-docker-tags.yml"), encoding: "utf-8")
+  end
+
+  def prune_docker_tags_jobs
+    @prune_docker_tags_jobs ||= YAML.safe_load(prune_docker_tags_workflow).fetch("jobs")
+  end
+
   STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
 
@@ -457,6 +465,7 @@ class WorkflowContractTest < Minitest::Test
       docker-image
       lint-workflows
       merge-docker-manifest
+      prune-docker-commit-tags
       release-archives
       release-docker-image
       render-release-notes
@@ -774,8 +783,42 @@ class WorkflowContractTest < Minitest::Test
     end
   end
 
+  def test_prune_docker_tags_workflow_schedule_dispatch_defaults_permissions_and_deletion_gating
+    workflow = YAML.safe_load(prune_docker_tags_workflow)
+    triggers = workflow.fetch(true)
+
+    assert_equal("Prune Docker tags", workflow["name"])
+    assert_equal([{ "cron" => "17 3 * * 0" }], triggers["schedule"])
+
+    inputs = triggers.dig("workflow_dispatch", "inputs")
+    assert_equal(["delete"], inputs.keys)
+    assert_equal("boolean", inputs.dig("delete", "type"))
+    assert_equal(true, inputs.dig("delete", "required"))
+    assert_equal(false, inputs.dig("delete", "default"))
+    assert_equal({ "contents" => "read" }, workflow["permissions"])
+
+    report_job = prune_docker_tags_jobs.fetch("prune-report")
+    delete_job = prune_docker_tags_jobs.fetch("prune-delete")
+
+    assert_equal("(github.event_name == 'workflow_dispatch' && !inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE != 'true')", report_job["if"])
+    assert_nil(report_job["environment"], "report-only job must not attach to the release environment")
+    assert_equal({ "contents" => "write" }, report_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
+    refute_includes(YAML.dump(report_job), "secrets.")
+    report_step = steps_named(report_job).fetch("Report Docker Hub commit tags")
+    assert_equal("./scripts/prune-docker-commit-tags", report_step["run"])
+
+    assert_equal("(github.event_name == 'workflow_dispatch' && inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE == 'true')", delete_job["if"])
+    assert_equal("release", delete_job["environment"])
+    assert_equal({ "group" => "prune-docker-tags", "cancel-in-progress" => false }, delete_job["concurrency"])
+    assert_equal({ "contents" => "write" }, delete_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
+    delete_step = steps_named(delete_job).fetch("Prune Docker Hub commit tags")
+    assert_equal("./scripts/prune-docker-commit-tags --delete", delete_step["run"])
+    assert_equal("${{ secrets.DOCKER_USERNAME }}", delete_step.dig("env", "DOCKER_USERNAME"))
+    assert_equal("${{ secrets.DOCKER_PRUNE_TOKEN }}", delete_step.dig("env", "DOCKER_PRUNE_TOKEN"))
+  end
+
   def test_workflows_keep_pinned_actions_with_inline_version_comments
-    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "publish.yml" => publish_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow }
+    workflows = { "ci.yml" => ci_workflow, "images.yml" => images_workflow, "release.yml" => release_workflow, "publish.yml" => publish_workflow, "archives.yml" => archives_workflow, "archive-check.yml" => archive_check_workflow, "nix.yml" => nix_workflow, "prune-docker-tags.yml" => prune_docker_tags_workflow }
     workflows.each do |name, workflow|
       workflow.lines.grep(/uses: [^.]/).each do |line|
         assert_match(/@\h{40} # v\d/, line, "#{name} must pin every action to a full SHA: #{line}")

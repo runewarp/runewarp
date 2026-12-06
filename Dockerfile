@@ -7,6 +7,7 @@ ENV RUNEWARP_BUILD_COMMIT=${RUNEWARP_BUILD_COMMIT}
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY benches ./benches
 
 RUN cargo build --release --locked --bin runewarp
 

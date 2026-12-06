@@ -42,6 +42,7 @@
               ./Cargo.lock
               ./build.rs
               ./src
+              ./benches
             ];
           };
 

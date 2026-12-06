@@ -139,6 +139,11 @@ impl TunnelConnectionStreamHandler {
             crate::burst_diagnostic::Step::EndpointHandoff,
             crate::burst_diagnostic::Outcome::Ok,
         );
+        #[cfg(feature = "latency-probes")]
+        crate::latency_probes::record(
+            addresses.source.port(),
+            crate::latency_probes::Stage::EndpointReadDone,
+        );
         let public_hostname = parsed_client_hello.public_hostname().clone();
         let Some(service) = self.service_selector.select(&public_hostname) else {
             runtime_log::endpoint_route(
@@ -175,7 +180,14 @@ impl TunnelConnectionStreamHandler {
             &connected,
         );
         let backend_stream = match connected {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                #[cfg(feature = "latency-probes")]
+                crate::latency_probes::record(
+                    addresses.source.port(),
+                    crate::latency_probes::Stage::BackendConnected,
+                );
+                stream
+            }
             Err(error) => {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),

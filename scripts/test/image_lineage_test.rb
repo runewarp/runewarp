@@ -621,4 +621,111 @@ class ImageLineageTest < Minitest::Test
   ensure
     shell_singleton.define_method(:successful?, original_successful)
   end
+
+  # Main image signing (Images workflow)
+
+  def test_sign_main_signs_and_verifies_merged_digest_for_images_identity
+    signer = FakeSigner.new(identity: IMAGES_IDENTITY)
+
+    Runewarp::ImageLineage.sign_main!(
+      image_repository: REPOSITORY,
+      digest: @source_digest,
+      repository: "runewarp/runewarp",
+      signer: signer
+    )
+
+    assert_equal([release_digest_ref], signer.signed)
+    assert(signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.images_signing_identity_pattern("runewarp/runewarp")))
+  end
+
+  def test_sign_main_rerun_skips_signing_when_images_identity_already_verifies
+    signer = FakeSigner.new(identity: IMAGES_IDENTITY)
+    signer.add_signature(release_digest_ref, IMAGES_IDENTITY)
+
+    Runewarp::ImageLineage.sign_main!(
+      image_repository: REPOSITORY,
+      digest: @source_digest,
+      repository: "runewarp/runewarp",
+      signer: signer
+    )
+
+    assert_empty(signer.signed)
+  end
+
+  def test_sign_main_fails_when_signature_does_not_verify_after_signing
+    signer = FakeSigner.new(identity: "https://github.com/someone/fork/.github/workflows/images.yml@refs/heads/main")
+
+    error = assert_raises(Runewarp::Error) do
+      Runewarp::ImageLineage.sign_main!(
+        image_repository: REPOSITORY,
+        digest: @source_digest,
+        repository: "runewarp/runewarp",
+        signer: signer
+      )
+    end
+
+    assert_includes(error.message, "did not verify after signing")
+    assert_equal([release_digest_ref], signer.signed)
+  end
+
+  def test_sign_main_rejects_unpinned_digest
+    signer = FakeSigner.new(identity: IMAGES_IDENTITY)
+
+    error = assert_raises(Runewarp::Error) do
+      Runewarp::ImageLineage.sign_main!(
+        image_repository: REPOSITORY,
+        digest: "main",
+        repository: "runewarp/runewarp",
+        signer: signer
+      )
+    end
+
+    assert_includes(error.message, "must be pinned by sha256 digest")
+    assert_empty(signer.signed)
+  end
+
+  def test_candidate_adds_release_signature_after_sign_main_signed_the_digest
+    @signer.sign_with_identity(IMAGES_IDENTITY)
+    Runewarp::ImageLineage.sign_main!(
+      image_repository: REPOSITORY,
+      digest: @source_digest,
+      repository: "runewarp/runewarp",
+      signer: @signer
+    )
+
+    @signer.sign_with_identity(TAG_IDENTITY)
+    with_output do |output_path|
+      candidate!(output_path)
+
+      assert_equal([release_digest_ref, release_digest_ref], @signer.signed)
+      assert(@signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.images_signing_identity_pattern("runewarp/runewarp")))
+      assert(@signer.verified?(release_digest_ref, identity_pattern: Runewarp::ImageLineage.signing_identity_pattern("runewarp/runewarp", "v0.3.0")))
+      assert_file_has_line(output_path, "signature_verified=true")
+    end
+  end
+
+  def test_cosign_verifies_only_against_the_images_workflow_main_identity_and_github_issuer
+    shell_singleton = Runewarp::Shell.singleton_class
+    original_successful = shell_singleton.instance_method(:successful?)
+    commands = []
+    shell_singleton.define_method(:successful?) do |*command, **_options|
+      commands << command
+      true
+    end
+
+    pattern = Runewarp::ImageLineage.images_signing_identity_pattern("runewarp/runewarp")
+    Runewarp::ImageLineage::Cosign.new.verified?(release_digest_ref, identity_pattern: pattern)
+
+    assert_equal(
+      ["cosign", "verify", "--certificate-identity-regexp", pattern, "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", release_digest_ref],
+      commands.first
+    )
+    assert_match(Regexp.new(pattern), IMAGES_IDENTITY)
+    refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/images.yml@refs/heads/feature")
+    refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/images.yml@refs/tags/v0.3.0")
+    refute_match(Regexp.new(pattern), "https://github.com/runewarp/runewarp/.github/workflows/release.yml@refs/heads/main")
+    refute_match(Regexp.new(pattern), "https://github.com/someone/fork/.github/workflows/images.yml@refs/heads/main")
+  ensure
+    shell_singleton.define_method(:successful?, original_successful)
+  end
 end

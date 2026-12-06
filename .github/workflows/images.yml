@@ -211,6 +211,9 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       digest: ${{ steps.merge.outputs.digest }}
     steps:
@@ -257,6 +260,16 @@ jobs:
           INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}
           SOURCE_IMAGE_REF: ${{ env.SOURCE_IMAGE_REF }}
         run: ./scripts/merge-docker-manifest
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Sign and verify merged main image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_REPOSITORY: ${{ env.IMAGE_REPOSITORY }}
+          IMAGE_DIGEST: ${{ steps.merge.outputs.digest }}
+        run: ./scripts/release-docker-image sign-main
 
   images:
     name: Images

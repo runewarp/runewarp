@@ -23,6 +23,8 @@ Runewarp is one `runewarp` binary for macOS on Apple silicon (`aarch64-apple-dar
 | Release archives | Download `runewarp-0.3.0-<target>.tar.gz` and `runewarp-0.3.0-sha256sums.txt` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), verify them, unpack, and put `runewarp` on your `PATH` |
 | Debian and Ubuntu (`.deb`) | Download `runewarp_0.3.0_amd64.deb` or `runewarp_0.3.0_arm64.deb` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo apt install ./runewarp_0.3.0_amd64.deb` (substituting `arm64` on ARM64) |
 | Fedora, RHEL, and Rocky Linux (`.rpm`) | Download `runewarp-0.3.0-1.x86_64.rpm` or `runewarp-0.3.0-1.aarch64.rpm` from the [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0), then run `sudo dnf install ./runewarp-0.3.0-1.x86_64.rpm` (substituting `aarch64` on ARM64) |
+| Homebrew (macOS Apple silicon, Linux x86-64/ARM64) | `brew install runewarp/tap/runewarp` (or `brew install --HEAD runewarp/tap/runewarp` to build `main`) |
+| Arch Linux (AUR) | `yay -S runewarp-bin` for the prebuilt binary, `runewarp` to build the release from source, or `runewarp-git` to build `main` |
 | Nix (macOS Apple silicon, Linux x86-64/ARM64) | `nix run github:runewarp/runewarp/v0.3.0 -- --version` or `nix profile install github:runewarp/runewarp/v0.3.0` |
 | Docker | `docker pull runewarp/runewarp:0.3` (see [Run in Docker](docs/usage.md#run-in-docker)) |
 | From source | `cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked` |

@@ -3,6 +3,7 @@
 module Runewarp
   module ReleaseDocs
     FIRST_NIX_FLAKE_VERSION = Gem::Version.new("0.3.0")
+    FIRST_PACKAGE_MANAGER_VERSION = Gem::Version.new("0.3.0")
 
     module_function
 
@@ -94,12 +95,28 @@ module Runewarp
 
     def install_commands(version, crates_io_paused:, image_digest: nil)
       commands = []
+      if package_managers_available?(version)
+        commands << "brew install runewarp/tap/runewarp"
+        commands << "yay -S runewarp-bin"
+      end
       commands << "nix run github:runewarp/runewarp/v#{version}" if nix_flake_available?(version)
       commands << "cargo install --version #{version} runewarp" unless crates_io_paused
       commands << "cargo install --git https://github.com/runewarp/runewarp --tag v#{version} --locked"
       commands << "docker pull runewarp/runewarp:#{version}"
       commands << "docker pull runewarp/runewarp@#{image_digest}" if image_digest
       commands
+    end
+
+    def package_managers_available?(version)
+      Gem::Version.correct?(version) && Gem::Version.new(version) >= FIRST_PACKAGE_MANAGER_VERSION
+    end
+
+    def install_channel_names(version)
+      names = []
+      names.push("Homebrew", "the AUR") if package_managers_available?(version)
+      names << "Nix" if nix_flake_available?(version)
+      names.push("Cargo", "Docker")
+      names.length == 2 ? names.join(" or ") : "#{names[0..-2].join(', ')}, or #{names[-1]}"
     end
 
     def nix_flake_available?(version)
@@ -126,7 +143,7 @@ module Runewarp
       notes << "```bash\nsudo apt install ./#{deb_amd64}\nsudo dnf install ./#{rpm_x86_64}\n```\n\n"
       notes << "Check a download against the manifest and its build provenance:\n\n"
       notes << "```bash\nsha256sum --ignore-missing -c #{manifest}\ngh attestation verify #{linux} --repo runewarp/runewarp\n```\n\n"
-      notes << (nix_flake_available?(version) ? "Or install with Nix, Cargo, or Docker:\n\n" : "Or install with Cargo or Docker:\n\n")
+      notes << "Or install with #{install_channel_names(version)}:\n\n"
     end
   end
 end

@@ -11,8 +11,12 @@ module Runewarp
     module_function
 
     UPLOAD_ATTEMPTS = 3
+    LOOKUP_ATTEMPTS = 5
+    LOOKUP_DELAY_SECONDS = 2
 
-    def stage!(tag:, version:, repository:, notes_path:, assets_dir: nil, notes_only: false, release_commit: nil)
+    def stage!(tag:, version:, repository:, notes_path:, assets_dir: nil, notes_only: false, release_commit: nil, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
+      Core.validate_retry_options!(LOOKUP_ATTEMPTS, retry_delay_seconds)
+
       if notes_only
         refresh_notes_only!(tag: tag, version: version, repository: repository, notes_path: notes_path)
         return
@@ -21,27 +25,56 @@ module Runewarp
       assets = local_assets(assets_dir, version)
       verify_attestations!(assets, repository: repository, tag: tag, release_commit: release_commit)
 
-      release = find_release(repository, tag)
+      release = find_release(repository, tag, version: version, release_commit: release_commit)
       if release && !release["draft"]
         finish_published!(release, assets, tag: tag, version: version, repository: repository, notes_path: notes_path)
         return
       end
 
       Core.section("Staging draft release #{tag}")
+      rebound = false
       # The notes advertise the archives, so a new draft starts without notes and
       # gets them only after every asset is verified on it.
       if release.nil?
-        Shell.run!("gh", "release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", version, "--notes", "", out: $stderr)
-        release = find_release(repository, tag) || Core.die("draft release #{tag} is missing after creation")
-        Core.note("Created draft release #{tag}")
+        release_id, created = create_or_recover_draft_release!(
+          repository,
+          tag: tag,
+          version: version,
+          release_commit: release_commit,
+          retry_delay_seconds: retry_delay_seconds
+        )
+        release = fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)
+        Core.note(created ? "Created draft release #{tag} (id #{release_id})" : "Adopted draft release #{tag} (id #{release_id}) after lost create response")
+      else
+        release_id = release.fetch("id")
+        release = fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)
       end
 
-      assets.each { |name, asset| stage_asset!(repository, tag, release["id"], name, asset) }
+      release, repaired = ensure_draft_binding!(
+        repository,
+        release,
+        tag: tag,
+        release_commit: release_commit,
+        retry_delay_seconds: retry_delay_seconds,
+        allow_repair: !rebound
+      )
+      rebound ||= repaired
 
-      release = find_release(repository, tag) || Core.die("draft release #{tag} disappeared while staging")
+      assets.each { |name, asset| stage_asset!(repository, tag, release_id, name, asset, retry_delay_seconds: retry_delay_seconds) }
+
+      release = fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)
+      release, _repaired = ensure_draft_binding!(
+        repository,
+        release,
+        tag: tag,
+        release_commit: release_commit,
+        retry_delay_seconds: retry_delay_seconds,
+        allow_repair: !rebound
+      )
       missing = missing_assets(release, assets)
       Core.die("draft release #{tag} is missing #{missing.join(', ')} after staging") unless missing.empty?
 
+      verify_remote_tag!(repository, tag, release_commit)
       update_notes!(repository, release, version, notes_path)
       Core.note("Wrote notes on draft release #{tag}")
       Core.success("draft release #{tag} holds every release asset")
@@ -96,14 +129,176 @@ module Runewarp
 
     # Lists releases rather than looking one up by tag, because the tag lookup never
     # returns drafts. A failed listing is an error, never an absent release.
-    def find_release(repository, tag)
+    def find_release(repository, tag, version: nil, release_commit: nil)
       output = Shell.capture!("gh", "api", "--paginate", "repos/#{repository}/releases?per_page=100", "--jq", ".[]")
-      matches = output.lines.map(&:strip).reject(&:empty?).map { |line| JSON.parse(line) }.select { |release| release["tag_name"] == tag }
+      releases = output.lines.map(&:strip).reject(&:empty?).map { |line| JSON.parse(line) }
+      matches = releases.select { |release| release["tag_name"] == tag }
       Core.die("found #{matches.length} releases for #{tag}; expected at most one") if matches.length > 1
+      return matches.first unless matches.empty?
 
-      matches.first
+      return nil if version.nil? && release_commit.nil?
+
+      untagged = releases.select { |release| matching_untagged_draft?(release, version: version, release_commit: release_commit) }
+      Core.die("found #{untagged.length} untagged draft releases for #{tag}; expected at most one") if untagged.length > 1
+
+      untagged.first
     rescue Error => error
       Core.die("failed to list releases for #{repository}: #{error.message.delete_prefix('error: ')}")
+    end
+
+    def untagged_tag_name?(tag_name)
+      tag_name.is_a?(String) && tag_name.start_with?("untagged-")
+    end
+
+    def matching_untagged_draft?(release, version:, release_commit:)
+      return false unless release["draft"] && untagged_tag_name?(release["tag_name"])
+      return false if version.to_s.empty? || release["name"] != version
+
+      target = release["target_commitish"].to_s
+      if !release_commit.to_s.empty? && target.match?(ReleaseMetadata::FULL_COMMIT_SHA) && target != release_commit
+        return false
+      end
+
+      true
+    end
+
+    def create_or_recover_draft_release!(repository, tag:, version:, release_commit:, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
+      verify_remote_tag!(repository, tag, release_commit)
+      begin
+        [create_draft_release!(repository, tag: tag, version: version, release_commit: release_commit), true]
+      rescue Error, JSON::ParserError => error
+        Core.warn("creating draft release #{tag} failed (#{error.message.delete_prefix('error: ')}); checking releases before retrying")
+        adopted = recover_draft_from_listing!(
+          repository,
+          tag: tag,
+          version: version,
+          release_commit: release_commit,
+          retry_delay_seconds: retry_delay_seconds
+        )
+        return [adopted.fetch("id"), false] if adopted
+
+        Core.die("creating draft release #{tag} did not return a response and no matching draft appeared after #{LOOKUP_ATTEMPTS} listing attempts; check GitHub Releases for an existing draft before rerunning staging to avoid creating a duplicate")
+      end
+    end
+
+    def ensure_draft_binding!(repository, release, tag:, release_commit:, retry_delay_seconds: LOOKUP_DELAY_SECONDS, allow_repair: true)
+      release_id = release.fetch("id")
+      Core.die("release #{tag} (id #{release_id}) is not a draft") unless release["draft"] == true
+
+      return [release, false] if release["tag_name"] == tag
+
+      if untagged_tag_name?(release["tag_name"]) && allow_repair
+        verify_remote_tag!(repository, tag, release_commit)
+        Core.warn("draft release #{release_id} has tag_name #{release['tag_name']}; rebinding to #{tag}")
+        Shell.capture!(
+          "gh", "api", "--method", "PATCH",
+          "repos/#{repository}/releases/#{release_id}",
+          "-f", "tag_name=#{tag}",
+          "-f", "target_commitish=#{release_commit}"
+        )
+        rechecked = fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)
+        unless rechecked["draft"] == true && rechecked["tag_name"] == tag
+          Core.die("draft release #{release_id} stayed bound to #{rechecked['tag_name'].inspect} (draft=#{rechecked['draft'].inspect}) after rebinding to #{tag}")
+        end
+
+        return [rechecked, true]
+      end
+
+      Core.die("draft release #{release_id} is bound to #{release['tag_name'].inspect}, expected #{tag}")
+    end
+
+    def verify_remote_tag!(repository, tag, release_commit)
+      ref_output = Shell.capture!("gh", "api", "repos/#{repository}/git/ref/tags/#{tag}")
+      ref_data = JSON.parse(ref_output)
+      ref_object = ref_data["object"]
+      unless ref_object.is_a?(Hash) && ref_object["type"] == "tag" && !ref_object["sha"].to_s.empty?
+        actual_type = ref_object.is_a?(Hash) ? ref_object["type"] : "unknown"
+        Core.die("remote tag refs/tags/#{tag} is #{actual_type.inspect}, expected an annotated signed tag")
+      end
+
+      tag_sha = ref_object["sha"]
+      tag_output = Shell.capture!("gh", "api", "repos/#{repository}/git/tags/#{tag_sha}")
+      tag_object = JSON.parse(tag_output)
+      if tag_object["tag"] != tag
+        Core.die("remote tag refs/tags/#{tag} points to tag object for #{tag_object['tag'].inspect}")
+      end
+
+      verification = tag_object["verification"].is_a?(Hash) ? tag_object["verification"] : {}
+      signature = verification["signature"].to_s
+      Core.die("remote tag refs/tags/#{tag} is not signed") if signature.empty?
+      unless verification["verified"] == true
+        reason = verification["reason"] || "unverified"
+        Core.die("remote tag refs/tags/#{tag} signature is not verified (#{reason})")
+      end
+
+      target_type = tag_object.dig("object", "type")
+      target_sha = tag_object.dig("object", "sha")
+      return if target_type == "commit" && target_sha == release_commit
+
+      Core.die("remote tag refs/tags/#{tag} peels to #{target_type}:#{target_sha}, expected commit:#{release_commit}")
+    rescue Error => error
+      raise error if error.message.include?("remote tag refs/tags/#{tag}")
+
+      Core.die("remote tag refs/tags/#{tag} could not be verified: #{error.message.delete_prefix('error: ')}")
+    end
+
+    def recover_draft_from_listing!(repository, tag:, version: nil, release_commit: nil, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
+      Core.validate_retry_options!(LOOKUP_ATTEMPTS, retry_delay_seconds)
+      last_error = nil
+
+      attempt = 1
+      while attempt <= LOOKUP_ATTEMPTS
+        begin
+          found = find_release(repository, tag, version: version, release_commit: release_commit)
+          if found
+            Core.die("release #{tag} is already published") unless found["draft"]
+
+            return found
+          end
+          last_error = nil
+        rescue Error => error
+          last_error = error
+        end
+
+        break if attempt == LOOKUP_ATTEMPTS
+
+        Core.warn("draft release #{tag} not found on recovery attempt #{attempt}; retrying after #{retry_delay_seconds}s")
+        sleep(retry_delay_seconds)
+        attempt += 1
+      end
+
+      raise last_error if last_error
+
+      nil
+    end
+
+    def create_draft_release!(repository, tag:, version:, release_commit:)
+      output = Shell.capture!(
+        "gh", "api", "--method", "POST",
+        "repos/#{repository}/releases",
+        "-f", "tag_name=#{tag}",
+        "-f", "target_commitish=#{release_commit}",
+        "-f", "name=#{version}",
+        "-f", "body=",
+        "-F", "draft=true"
+      )
+      parsed = JSON.parse(output)
+      release_id = parsed["id"]
+      Core.die("draft release #{tag} creation returned no release id") unless release_id.is_a?(Integer)
+
+      release_id
+    end
+
+    def fetch_release_by_id!(repository, release_id, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
+      Core.retry_command(
+        LOOKUP_ATTEMPTS,
+        retry_delay_seconds,
+        "draft release #{release_id} lookup",
+        "draft release #{release_id} could not be read after #{LOOKUP_ATTEMPTS} attempts"
+      ) do
+        output = Shell.capture!("gh", "api", "repos/#{repository}/releases/#{release_id}")
+        JSON.parse(output)
+      end
     end
 
     def update_notes!(repository, release, version, notes_path)
@@ -117,9 +312,9 @@ module Runewarp
       end
     end
 
-    def stage_asset!(repository, tag, release_id, name, asset)
+    def stage_asset!(repository, tag, release_id, name, asset, retry_delay_seconds: LOOKUP_DELAY_SECONDS)
       attempt = 1
-      remote_assets = Array(find_release(repository, tag)&.fetch("assets", nil))
+      remote_assets = Array(fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)["assets"])
       loop do
         existing = remote_assets.find { |candidate| candidate["name"] == name }
         if existing && existing["state"] == "uploaded"
@@ -155,7 +350,7 @@ module Runewarp
 
           Core.warn("uploading #{name} failed on attempt #{attempt}; retrying")
           attempt += 1
-          remote_assets = Array(find_release(repository, tag)&.fetch("assets", nil))
+          remote_assets = Array(fetch_release_by_id!(repository, release_id, retry_delay_seconds: retry_delay_seconds)["assets"])
         end
       end
     end

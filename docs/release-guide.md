@@ -104,7 +104,7 @@ GitHub Releases in this repository are immutable: once a release is published, i
 4. Publish the draft GitHub Release (`gh release edit vX.Y.Z --draft=false` or in the GitHub UI).
 5. Run `./scripts/verify-published-packages --tag vX.Y.Z` to download the public `.deb` and `.rpm` assets and confirm install, `--version`, `--help` and uninstall on both `linux/amd64` and `linux/arm64`.
 
-If a published release lacks archives, staging fails rather than pretend it can add them. For a release that predates archives, such as `v0.2.0`, refresh only its notes:
+If a published release lacks archives, staging fails rather than pretend it can add them. If draft creation loses its response and no matching draft appears in GitHub's release listing during staging's bounded retries, staging stops without issuing a second create; check GitHub Releases to confirm whether the draft exists before rerunning staging so no duplicate draft is created. For a release that predates archives, such as `v0.2.0`, refresh only its notes:
 
 ```bash
 ./scripts/render-release-notes --version 0.2.0 > /tmp/release-notes.md

@@ -3,7 +3,7 @@
 
 require_relative "lib/runewarp"
 
-USAGE = "publish-aur-package --package PACKAGE --version VERSION [--aur-account ACCOUNT] [--manifest PATH --url-base URL_BASE | --commit SHA [--git-url URL]] [--remote-url URL] [--rpc-url URL] [--repo-root PATH] [--allow-create] [--dry-run]"
+USAGE = "publish-aur-package --package PACKAGE [--version VERSION] [--aur-account ACCOUNT] [--manifest PATH --url-base URL_BASE | --commit SHA [--git-url URL]] [--remote-url URL] [--rpc-url URL] [--repo-root PATH] [--allow-create | --skip-if-absent] [--dry-run]"
 
 Runewarp::Core.run_cli do
   ssh_private_key = ENV.delete("AUR_SSH_PRIVATE_KEY")
@@ -19,6 +19,7 @@ Runewarp::Core.run_cli do
   rpc_url = Runewarp::Aur::AUR_RPC_URL
   repo_root = File.expand_path("..", __dir__)
   allow_create = false
+  skip_if_absent = false
   dry_run = false
 
   args = ARGV.dup
@@ -46,6 +47,8 @@ Runewarp::Core.run_cli do
       repo_root = args.shift
     when "--allow-create"
       allow_create = true
+    when "--skip-if-absent"
+      skip_if_absent = true
     when "--dry-run"
       dry_run = true
     else
@@ -53,7 +56,7 @@ Runewarp::Core.run_cli do
     end
   end
 
-  if package.to_s.empty? || version.to_s.empty?
+  if package.to_s.empty? || (!Runewarp::Aur::STATIC_PACKAGES.include?(package) && version.to_s.empty?)
     Runewarp::Core.usage_error(USAGE)
   end
 
@@ -68,6 +71,7 @@ Runewarp::Core.run_cli do
     remote_url: remote_url,
     ssh_private_key: ssh_private_key,
     allow_create: allow_create,
+    skip_if_absent: skip_if_absent,
     dry_run: dry_run,
     rpc_url: rpc_url,
     repo_root: repo_root

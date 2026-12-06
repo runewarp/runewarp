@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- TLS connections now prefer hybrid post-quantum key exchange (X25519MLKEM768) and fall back to classical groups. Runewarp switched its TLS crypto provider from ring to aws-lc-rs and no longer reads a process-wide default provider installed by an embedding host. Identity keys and their `rwid_` values are unchanged. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange). ([#PR](https://github.com/runewarp/runewarp/pull/PR))
+- TLS connections now prefer hybrid post-quantum key exchange (X25519MLKEM768) and fall back to classical groups. Runewarp switched its TLS crypto provider from ring to aws-lc-rs and no longer reads a process-wide default provider installed by an embedding host. Identity keys and their `rwid_` values are unchanged. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange). ([#425](https://github.com/runewarp/runewarp/pull/425))
 
 ## [0.3.0] - 2026-12-06
 

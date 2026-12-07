@@ -973,3 +973,42 @@ fn table_array_variables_are_known_to_their_role_only() -> Result<(), Box<dyn Er
     assert!(environment.unknown_variables(ConfigRole::Relay).is_empty());
     Ok(())
 }
+
+#[test]
+fn managed_relay_tunnel_errors_name_the_flag_or_variable() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let identity_key = tempdir.path().join("relay-identity.key");
+    write_identity_key(&identity_key)?;
+    let runtime = RelayRuntimeArgs::default()
+        .flag("hostname", "relay.example.test")
+        .flag("control", "control.example.test")
+        .flag("identity-key", identity_key.to_string_lossy());
+
+    let error = resolve_selected_relay_config(
+        SelectedRelayConfig::None,
+        runtime.clone().tunnel(format!("app.example.test={RWID}")),
+    )
+    .expect_err("Managed mode forbids Tunnels")
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "--tunnel \"app.example.test={RWID}\": Tunnels may not be configured in managed mode"
+        )),
+        "{error}"
+    );
+    assert!(!error.contains("[[tunnel]]"), "{error}");
+
+    let error = resolve_selected_relay_config(
+        SelectedRelayConfig::None,
+        runtime.env("RUNEWARP_RELAY_TUNNELS", format!("app.example.test={RWID}")),
+    )
+    .expect_err("Managed mode forbids Tunnels")
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "RUNEWARP_RELAY_TUNNELS item \"app.example.test={RWID}\": Tunnels may not be configured in managed mode"
+        )),
+        "{error}"
+    );
+    Ok(())
+}

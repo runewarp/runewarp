@@ -72,8 +72,9 @@ You need:
    Or skip the file and pass the same settings as flags:
 
    ```bash
+   ENDPOINT=rwid_4f7b...  # your Endpoint fingerprint
    runewarp relay --hostname relay.example.com --acme \
-     --tunnel app.example.com=rwid_<your Endpoint fingerprint>
+     --tunnel "app.example.com=$ENDPOINT"
    ```
 
 3. On the Endpoint host, start the Endpoint:

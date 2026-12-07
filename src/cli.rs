@@ -49,9 +49,9 @@ const RELAY_EXAMPLES: &str = "\
 Examples:
   runewarp relay
   runewarp relay --hostname tunnel.example.com --acme \\
-    --tunnel app.example.com,api.example.com=rwid_<64 hex>
-  runewarp relay --hostname tunnel.example.com --acme \\
-    --tunnel '*.preview.example.com=rwid_<64 hex>,rwid_<64 hex>,http-redirect=false'
+    --tunnel \"app.example.com,api.example.com=$ENDPOINT\"
+  runewarp relay --hostname tunnel.example.com --acme --http-redirect-listeners 0.0.0.0:80 \\
+    --tunnel \"*.preview.example.com=$ENDPOINT_A,$ENDPOINT_B,http-redirect=false\"
   runewarp relay cert --hostname tunnel.example.com
 
 --tunnel takes HOST[,HOST...]=RWID[,RWID...][,key=value...]: the Public hostnames, then the

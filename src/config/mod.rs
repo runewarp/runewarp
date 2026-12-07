@@ -695,7 +695,15 @@ fn validate_prepared_relay_config(
     }
 
     let validated_tunnels = if managed {
-        if !tunnels.is_empty() {
+        // Name each `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item, since no file holds it.
+        for tunnel in &tunnels {
+            if let Some(label) = &tunnel.item_label {
+                messages.push(format!(
+                    "{label}: Tunnels may not be configured in managed mode"
+                ));
+            }
+        }
+        if tunnels.iter().any(|tunnel| tunnel.item_label.is_none()) {
             messages.push("[[tunnel]] may not be configured in managed mode".to_owned());
         }
         Vec::new()

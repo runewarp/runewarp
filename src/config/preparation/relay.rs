@@ -361,10 +361,13 @@ fn select_relay_config_with_default(
         Some(path) => Ok(SelectedRelayConfig::Explicit(path)),
         None => {
             let path = default_config_path()?;
-            if path.is_file() {
-                Ok(SelectedRelayConfig::Discovered(path))
-            } else {
-                Ok(SelectedRelayConfig::None)
+            // Only a missing file means "no file". Anything else there, or an unreadable
+            // path, is selected so reading it reports the problem.
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(SelectedRelayConfig::None)
+                }
+                _ => Ok(SelectedRelayConfig::Discovered(path)),
             }
         }
     }
@@ -564,6 +567,13 @@ mod tests {
         fs::write(&default, "hostname = \"relay.example.test\"\n")?;
         let selected = super::select_relay_config_with_default(None, || Ok(default.clone()))?;
         assert_eq!(selected, SelectedRelayConfig::Discovered(default));
+
+        // Anything at the default path is selected, so reading it reports the problem
+        // instead of silently starting from flags alone.
+        let directory = tempdir.path().join("relay.toml.d");
+        fs::create_dir(&directory)?;
+        let selected = super::select_relay_config_with_default(None, || Ok(directory.clone()))?;
+        assert_eq!(selected, SelectedRelayConfig::Discovered(directory));
         Ok(())
     }
 

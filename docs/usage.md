@@ -131,7 +131,7 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
    authorized-identities = ["rwid_<your Endpoint fingerprint>"]
    ```
 
-   A Relay without `relay.toml` takes the same Tunnel as `--tunnel jellyfin.example.com=rwid_<your Endpoint fingerprint>` (see [Tunnels from flags](#tunnels-from-flags)).
+   A Relay without `relay.toml` takes the same Tunnel as `--tunnel "jellyfin.example.com=$ENDPOINT"`, with `ENDPOINT` set to the fingerprint (see [Tunnels from flags](#tunnels-from-flags)).
 
 3. **DNS and network.** Point `jellyfin.example.com` at the Relay hostname with a CNAME. Visitors and the ACME TLS-ALPN-01 challenge both reach the Endpoint through the Relay's TCP 443, so it must be open to the internet.
 4. **Start the Endpoint.** Add `--ca-file relay.crt` when the Relay uses a self-signed (`runewarp relay cert`) or private-CA certificate:
@@ -374,16 +374,21 @@ RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
 `--tunnel` authorizes a Tunnel from the command line, so a Static Relay needs no `relay.toml` when `hostname` and a certificate source come from flags or the environment too. Repeat it for more Tunnels:
 
 ```bash
+# Endpoint fingerprints from `runewarp identity show`
+HOME_LAB=rwid_4f7b...
+CI_A=rwid_9c01...
+CI_B=rwid_e25d...
 runewarp relay --hostname relay.example.com --acme \
-  --tunnel jellyfin.example.com,nas.example.com=rwid_<Endpoint A fingerprint> \
-  --tunnel '*.preview.example.com=rwid_<Endpoint B>,rwid_<Endpoint C>,http-redirect=false'
+  --http-redirect-listeners 0.0.0.0:80 \
+  --tunnel "jellyfin.example.com,nas.example.com=$HOME_LAB" \
+  --tunnel "*.preview.example.com=$CI_A,$CI_B,http-redirect=false"
 ```
 
 Each value is `HOST[,HOST...]=RWID[,RWID...][,key=value...]`, in the same comma-only grammar as `--service`:
 
 - Public hostnames come before `=`, and the authorized Endpoint identities (`runewarp identity show`) after it. A piece without `=` continues the list before it.
 - Options follow as `,key=value`, named after `[[tunnel]]` keys: `http-redirect=true` or `false`. A piece after `http-redirect` is an error.
-- Quote wildcard hostnames so the shell doesn't expand them. Values cannot contain `,`, `=`, whitespace, or shell metacharacters.
+- Quote wildcard hostnames so the shell doesn't expand them; double quotes also let the shell fill in fingerprints from variables, as above. Values cannot contain `,`, `=`, whitespace, or shell metacharacters.
 
 `RUNEWARP_RELAY_TUNNELS` holds the same items separated by spaces or newlines. `--tunnel` beats `RUNEWARP_RELAY_TUNNELS`, which beats the file. Either replaces every `[[tunnel]]` in the selected `relay.toml` and logs `relay config: --tunnel replaces the config file's tunnel list` (or names the variable). Without `relay.toml`, `runewarp relay` needs `hostname`, a certificate (`--acme`, or `cert-file` and `key-file` at their flags or default paths), and, in Static mode, at least one Tunnel.
 
@@ -422,6 +427,8 @@ services:
       - ~/.local/share/runewarp:/data/runewarp # identity key
       - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates
 ```
+
+`runewarp run` and the `RUNEWARP_*` variables need an image newer than `0.3`, whose CLI still has `runewarp serve` and reads only `RUNEWARP_RELAY_HOSTNAME` from the environment. Until the next release, use an image built from `main` (`runewarp/runewarp:<12-character commit>`).
 
 Create both host directories first (`mkdir -p ~/.local/share/runewarp ~/.local/state/runewarp`) so Docker doesn't create them owned by root. On first start `run` creates the identity key in the data volume and logs its fingerprint; to print it before the Relay authorizes it, run `docker compose run --rm endpoint identity init`. Follow logs with `docker compose logs -f endpoint`.
 

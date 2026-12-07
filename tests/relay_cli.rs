@@ -838,3 +838,61 @@ fn a_relay_without_relay_toml_names_the_missing_flags() {
     );
     assert!(stderr.contains("Hint: runewarp relay cert"), "{stderr}");
 }
+
+#[test]
+fn tunnel_items_replace_the_relay_toml_tunnels_and_log_the_source() {
+    let tempdir = tempdir().unwrap();
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+
+[[tunnel]]
+hostnames = ["file.example.test"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )
+    .unwrap();
+    let item =
+        "app.example.test=rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    for (flag, environment, source) in [
+        (true, None, "--tunnel"),
+        (false, Some(item), "RUNEWARP_RELAY_TUNNELS"),
+    ] {
+        let mut command = Command::cargo_bin("runewarp").unwrap();
+        command
+            .current_dir(tempdir.path())
+            .args(["relay", "--config", "relay.toml"]);
+        if flag {
+            command.args(["--tunnel", item]);
+        }
+        if let Some(value) = environment {
+            command.env("RUNEWARP_RELAY_TUNNELS", value);
+        }
+        // The Relay serves until stopped, so stop it once startup has logged.
+        let output = command
+            .timeout(std::time::Duration::from_secs(3))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("relay runtime started"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "relay config: {source} replaces the config file's tunnel list"
+            )),
+            "{stderr}"
+        );
+    }
+}

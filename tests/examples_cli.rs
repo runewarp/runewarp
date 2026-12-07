@@ -489,3 +489,47 @@ fn service_flags_replace_the_example_services_and_log_the_key() {
         &["endpoint config: --service replaces the config file's service list"],
     );
 }
+
+#[test]
+fn services_variable_replaces_the_example_services_and_logs_the_key() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config = tempdir.path().join("xdg-config");
+    let xdg_data = tempdir.path().join("xdg-data");
+    let xdg_state = tempdir.path().join("xdg-state");
+    fs::copy(
+        repo_example("static-endpoint.toml"),
+        tempdir.path().join("static-endpoint.toml"),
+    )
+    .unwrap();
+    Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args(["identity", "init"])
+        .assert()
+        .success();
+
+    let local_relay = format!("localhost:{}", unused_local_port());
+    let services =
+        Path::new("app.example.com=tls://127.0.0.1:8443\napi.example.com=tls://127.0.0.1:8444\n");
+    assert_cli_boots_offline(
+        tempdir.path(),
+        &[
+            ("XDG_CONFIG_HOME", &xdg_config),
+            ("XDG_DATA_HOME", &xdg_data),
+            ("XDG_STATE_HOME", &xdg_state),
+            ("RUNEWARP_SERVICES", services),
+        ],
+        &[
+            "run",
+            "-c",
+            "static-endpoint.toml",
+            "--relays",
+            &local_relay,
+            "--log-format",
+            "json",
+        ],
+        &["endpoint config: RUNEWARP_SERVICES replaces the config file's service list"],
+    );
+}

@@ -24,7 +24,7 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 
 ## Quickstart
 
-[Install](#install) `runewarp` on each host first. Upgrading from v0.2? Read the [upgrade guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
+[Install](#install) `runewarp` on each host first. Upgrading from v0.3? Follow the [v0.3 to v0.4 upgrade guide](docs/upgrading-v0.3-to-v0.4.md). From v0.2, start with the [v0.2 to v0.3 guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 
 Runewarp has two runtime roles:
 
@@ -200,9 +200,9 @@ gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo rune
 
 ## Compatibility
 
-Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes. If you are upgrading from v0.2, see [`docs/upgrading-v0.2-to-v0.3.md`](docs/upgrading-v0.2-to-v0.3.md).
+Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes, each with an upgrade guide: [v0.3 to v0.4](docs/upgrading-v0.3-to-v0.4.md) and [v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md).
 
-Relays and Endpoints built from `main` require hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) on Tunnel connections and Managed sessions, so they can't connect to 0.3 Relays, Endpoints or Control TLS terminators without it. Upgrade a Control server's TLS terminator first, then Relays and Endpoints together. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange).
+v0.4 Relays and Endpoints require hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) on Tunnel connections and Managed sessions, so they can't connect to v0.3 Relays and Endpoints, or to Control TLS terminators without it. Upgrade a Control server's TLS terminator first, then Relays and Endpoints together. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange).
 
 ## Architecture
 
@@ -270,6 +270,7 @@ A simple, open-source client/server tunneling tool whose config model and simple
 
 - [Operator guide](docs/usage.md): install, identity, Static and Managed setup, Docker, logs, and troubleshooting
 - [Configuration reference](docs/configuration.md): config shapes, keys, defaults, and validation
+- [Upgrading from v0.3 to v0.4](docs/upgrading-v0.3-to-v0.4.md): `run`, target URLs, flags and environment variables, ACME, hostname, and key exchange changes
 - [Upgrading from v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md): CLI, flat config, path, certificate, and telemetry migration
 - [Relay certificates](docs/relay-certificates.md): Relay certificate sources, Endpoint trust, Service certificates, and Relay ACME ownership
 - [Metrics](docs/metrics.md): opt-in Prometheus series, labels, and boundaries

@@ -28,7 +28,7 @@ The command refuses to overwrite either file. To rotate, delete both files, reru
 
 ### Operator files
 
-Set root `cert-file` and `key-file` in `relay.toml`. At startup the Relay checks two things: the key matches the leaf, and the leaf's SAN covers the Relay hostname. It verifies no chain or issuer and reads no CA file, so a private CA, a public CA and a v0.2 CA-signed certificate all work. Runewarp never renews or rewrites these files; renewal is the operator's job.
+Set root `cert-file` and `key-file` in `relay.toml`. At startup the Relay checks two things: the key matches the leaf, and the leaf's SAN covers the Relay hostname. It verifies no chain or issuer and reads no CA file, so a private CA and a public CA both work. Runewarp never renews or rewrites these files; renewal is the operator's job.
 
 ### Trust on the Endpoint
 
@@ -45,7 +45,7 @@ A Service in Terminate mode presents a **Service certificate** to Visitors. The 
 
 A Terminate-mode Service with neither fails validation. `[acme]` that no Service uses logs a startup warning.
 
-Core issues no Service certificates. For private ones, use a local CA tool such as `mkcert` or `step`; [the upgrade guide](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates) has a recipe. Hand that CA certificate to the Visitors that need to trust it.
+Core issues no Service certificates. For private ones, use a local CA tool such as `mkcert` or `step`; [Private Service certificates](usage.md#private-service-certificates) has a recipe. Hand that CA certificate to the Visitors that need to trust it.
 
 ## Relay ACME ownership
 

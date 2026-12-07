@@ -1,6 +1,6 @@
 # Usage
 
-This guide takes an operator from install to verified traffic. It starts with the Endpoint, the part you run next to your service, then covers your own Relay (Static mode) and a Control server (Managed mode). Use [`docs/configuration.md`](configuration.md) for the full key reference and validation rules, and [`docs/upgrading-v0.2-to-v0.3.md`](upgrading-v0.2-to-v0.3.md) if you are upgrading from v0.2.
+This guide takes an operator from install to verified traffic. It starts with the Endpoint, the part you run next to your service, then covers your own Relay (Static mode) and a Control server (Managed mode). Use [`docs/configuration.md`](configuration.md) for the full key reference and validation rules, and [`docs/upgrading-v0.3-to-v0.4.md`](upgrading-v0.3-to-v0.4.md) if you are upgrading from v0.3.
 
 ## Contents
 
@@ -59,7 +59,7 @@ Runewarp reads config from the XDG config directory by default, so most commands
 
 ## Create the Endpoint identity
 
-If you are upgrading from v0.2, follow [Migrate identity keys](upgrading-v0.2-to-v0.3.md#2-migrate-identity-keys) instead, so the Endpoint keeps the identity your Relay or Control already trusts.
+Upgrading from v0.3 keeps your existing key: its path and fingerprint are unchanged. From v0.2, follow [Migrate identity keys](upgrading-v0.2-to-v0.3.md#2-migrate-identity-keys) instead, so the Endpoint keeps the identity your Relay or Control already trusts.
 
 `runewarp run` creates the key at its default path on first start and logs its fingerprint (`endpoint identity key created at ...: rwid_...`). To get the fingerprint before the first start, for example to authorize it on a Relay first, create the key yourself:
 
@@ -329,13 +329,30 @@ runewarp run --relays relay.example.com \
   --service admin.example.com=tcp://127.0.0.1:8080,cert-file=admin.example.com.crt,key-file=admin.example.com.key
 ```
 
-Runewarp does not issue Service certificates. For private ones, use a local CA tool such as `mkcert` or `step` (see [Issuing new private Service certificates](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and give Visitors that CA certificate.
-
 A `tcp://` Service with neither its own files nor `[acme]` fails validation, and the error names both fixes. With `[acme]` set but every `tcp://` Service using its own files, the Endpoint logs a warning and runs no ACME.
 
 Endpoint ACME does not block startup. Until a hostname has a certificate, its TLS handshake fails, with no fallback to passthrough. Each such hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01.
 
 Endpoint ACME registers an account with the CA (Let's Encrypt by default), which accepts its terms of service, such as the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/). A publicly trusted CA publishes every issued hostname to public Certificate Transparency logs, so give hostnames you want to keep private their own files instead. `email` is optional: without it the account has no contact, and the CA can't email you about it. Changing `email` or `directory` later registers a new account. See [ACME](configuration.md#acme-acme) for every key.
+
+### Private Service certificates
+
+Runewarp does not issue Service certificates. For private ones, use a local CA tool and give Visitors that tool's CA certificate. With `mkcert`:
+
+```bash
+mkcert -cert-file app.crt -key-file app.key app.example.com
+# Visitors trust: "$(mkcert -CAROOT)/rootCA.pem"
+```
+
+With `step` (`step-cli`), whose leaves default to 24 hours unless `--not-after` is set:
+
+```bash
+step certificate create "Private CA" ca.crt ca.key --profile root-ca --no-password --insecure
+step certificate create app.example.com app.crt app.key --profile leaf --ca ca.crt --ca-key ca.key --no-password --insecure --not-after 2160h
+# Visitors trust ca.crt
+```
+
+Point the Service's `cert-file` and `key-file` at `app.crt` and `app.key`.
 
 ## Services from flags
 

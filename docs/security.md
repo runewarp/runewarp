@@ -199,7 +199,7 @@ Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state
 
 Warning instead of refusing is deliberate. Common deployments make these paths loose on purpose: Kubernetes Secret mounts default to `0644`, and `fsGroup` volumes are group-writable with the setgid bit. An operator-supplied key that others can read is the worst exposure in the table, and Runewarp has only ever warned about it, so refusing over a less sensitive ACME directory would be inconsistent.
 
-A loose Relay ACME state directory or cache file used to stop the Relay. It now logs a warning instead. Both roles still refuse a state directory they can't create.
+Both roles still refuse a state directory they can't create.
 
 A warning doesn't make a loose state directory safe. When group or others can write the ACME state directory, they can plant or replace ACME state in both roles, including the account key, for example by renaming `committed/` away and putting their own directory there. If that is a risk on your host, keep the directory `0700` and owned by the user Runewarp runs as.
 

@@ -1,0 +1,267 @@
+# Upgrading from v0.3 to v0.4
+
+Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
+
+This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, and keys are rejected, most with a hint naming the new spelling. Identity keys, fingerprints, default paths, `relay.toml` keys, and ACME state carry over unchanged.
+
+> [!IMPORTANT]
+> v0.4 Relays and Endpoints can't connect to v0.3 peers. Upgrade a Control server's TLS terminator first, then every Relay and Endpoint that talk to each other together. Keep the v0.3 binary and your v0.3 config files until v0.4 is verified, so you can roll back both peers.
+
+If you are still on v0.2, follow [Upgrading from v0.2 to v0.3](upgrading-v0.2-to-v0.3.md) first.
+
+## Summary of breaking changes
+
+### Post-quantum key exchange on controlled links
+
+Tunnel connections (Endpoint to Relay) and Managed sessions (Relay or Endpoint to Control) accept only TLS 1.3 with the X25519MLKEM768 key exchange group, with no classical fallback. A v0.3 peer, or a Control TLS terminator without X25519MLKEM768, fails the handshake, and the log names which peer must support it.
+
+- Upgrade order: Control's TLS terminator, then Relays and Endpoints together. Rolling back means downgrading both peers.
+- Visitor TLS termination, ACME, OTLP export, and Relay certificate checks prefer X25519MLKEM768 but still fall back to classical groups, so Visitors and ACME CAs need no change.
+- Identity keys and their `rwid_` fingerprints are unchanged.
+
+See [Crypto provider and key exchange](security.md#crypto-provider-and-key-exchange) and [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
+
+### CLI commands and flags
+
+| v0.3 | v0.4 | Notes |
+| --- | --- | --- |
+| `runewarp serve` | `runewarp run` | `serve` is an unknown subcommand |
+| `serve --relay a --relay b` | `run --relays a,b` | One comma-separated value, like the `relays` key; repeating `--relays` is rejected |
+| `serve --backend 127.0.0.1:8443` | `run --service tls://127.0.0.1:8443` | `--service` is repeatable and replaces every `[[service]]` in `config.toml`, where `--backend` applied only when the file had none |
+| `serve --control`, `--ca-file`, `--log-format` | `run --control`, `--ca-file`, `--log-format` | Unchanged apart from the subcommand |
+| `identity {init,show,rotate} --key <PATH>` | `identity {init,show,rotate} --identity-key <PATH>` | Matches the `identity-key` key; `RUNEWARP_IDENTITY_KEY` also works |
+| `relay --hostname`, `--control`, `--ca-file`, `--log-format` | Unchanged | |
+| `relay --hostname <HOST> cert` | `relay cert --hostname <HOST>` | Key flags before `cert` are rejected; `relay cert` takes its own `--hostname`, `--cert-file`, and `--key-file` |
+
+### Service backends (`config.toml`)
+
+`backend` is now `SCHEME://HOST:PORT`, and `tls-mode` is gone:
+
+| v0.3 `[[service]]` | v0.4 `[[service]]` | Mode |
+| --- | --- | --- |
+| `backend = "127.0.0.1:8443"` | `backend = "tls://127.0.0.1:8443"` | TLS passthrough |
+| `backend = "127.0.0.1:8443"` with `tls-mode = "passthrough"` | `backend = "tls://127.0.0.1:8443"` | TLS passthrough |
+| `backend = "127.0.0.1:8080"` with `tls-mode = "terminate"` | `backend = "tcp://127.0.0.1:8080"` | Terminate mode |
+
+A config that still sets `tls-mode`, or a `backend` without a scheme, fails with the new spelling. `http://` and `https://` are rejected with a hint to use `tcp://` or `tls://`. `quic://`, `udp://`, and `dtls://` are reserved and rejected. A Catch-all Service (no `hostnames`) must use `tls://`, as it had to use passthrough before.
+
+`relay.toml` keeps every v0.3 key.
+
+### Fully qualified Public hostnames
+
+Public hostnames need at least two labels in `[[service]]` and `[[tunnel]]` `hostnames`, in `--service` and `--tunnel` items, and in Managed `tunnels[].hostnames`. v0.3 accepted single-label names such as `app`, which could never be real Public hostnames. Replace each with a fully qualified name like `app.example.com`. The error names the value and where it came from.
+
+Relay addresses are not Public hostnames: Relay `hostname`, `relays`, and `control` still accept `localhost`.
+
+### ACME
+
+- `acme.email` is optional in both roles; without it the account has no contact. `email = ""` is rejected: omit the key instead.
+- Endpoint ACME now trusts the system root store for the ACME directory, like the Relay, instead of roots bundled into the binary. A minimal host or image without a system CA bundle needs one, or `acme.directory-ca-file`.
+- Changing `email` or `directory` registers a new ACME account. A v0.3 Relay refused to start when its ACME state held another contact; v0.4 registers a new account and keeps its certificate.
+- On the Endpoint, a `tcp://` Service with its own `cert-file` and `key-file` uses them even when `[acme]` is set, and the rest use ACME. v0.3 rejected that mix. `[acme]` with no Service that needs it now logs a warning instead of failing.
+
+Existing `[acme]` tables, including `email` and `state-dir`, keep working without edits, and ACME state carries over.
+
+### Environment variables
+
+v0.3 read one variable, `RUNEWARP_RELAY_HOSTNAME`. v0.4 reads one per key: `RUNEWARP_<KEY>` for `runewarp run` and `RUNEWARP_RELAY_<KEY>` for `runewarp relay`, plus `RUNEWARP_CONFIG` and `RUNEWARP_RELAY_CONFIG` for the config path. `runewarp identity` reads `RUNEWARP_IDENTITY_KEY` and `RUNEWARP_CONTROL`, and `runewarp relay cert` reads `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_CERT_FILE` and `RUNEWARP_RELAY_KEY_FILE`. Precedence is flag, environment, file, default.
+
+- A leftover `RUNEWARP_*` variable in a service unit, container, or shell profile now overrides the config file. Startup logs which keys came from the environment, by name, and which file keys they override.
+- A misspelt or unknown `RUNEWARP_*` variable logs a warning with a suggestion and is otherwise ignored.
+- `RUNEWARP_RELAY_HOSTNAME` keeps its meaning.
+
+See [Flags and environment variables](configuration.md#flags-and-environment-variables).
+
+### Identity keys
+
+Keys, fingerprints, and default paths are unchanged. What changed is first start:
+
+- `runewarp run`, and `runewarp relay` in Managed mode, create a missing key at its default path and log its fingerprint, where v0.3 exited with `identity-key file not found`. A key at an explicitly configured path is still never created.
+- `runewarp identity init` is now optional. Run it only to get the fingerprint before the first start, for example so a Relay can authorize it.
+
+> [!WARNING]
+> If a host or container loses its data directory, such as a Docker volume that is not mounted, v0.4 starts with a new identity that your Relay or Control doesn't know, where v0.3 refused to start. Check that `$XDG_DATA_HOME/runewarp/identity.key` (or `relay-identity.key`) is in place before you start v0.4, or set `identity-key` explicitly so a missing file stays an error.
+
+### Managed mode
+
+- Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
+- Relay input `tunnels[].hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
+- The `/v1` paths and every other field are unchanged. See [`managed.md`](managed.md).
+
+### Library embedders
+
+Runewarp switched its TLS crypto provider from ring to aws-lc-rs, passes it explicitly to every rustls and Quinn configuration, and no longer reads a process-wide default provider installed by the embedding host. The config resolution API changed with the CLI (for example, `EndpointRuntimeArgs` carries flags, environment, and Services). The [CHANGELOG](../CHANGELOG.md) lists each change.
+
+## Step-by-step upgrade procedure
+
+### 1. Back up
+
+Keep the v0.3 binary (or image tag `runewarp/runewarp:0.3`) and copy your config files:
+
+```bash
+cp -a "${XDG_CONFIG_HOME:-$HOME/.config}/runewarp" "${XDG_CONFIG_HOME:-$HOME/.config}/runewarp.v0.3.bak"
+```
+
+Data and state need no migration. Back up the state directory too, since v0.4 may register a new ACME account there that a v0.3 Relay would refuse on rollback:
+
+```bash
+cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp" "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp.v0.3.bak"
+```
+
+### 2. Rewrite `[[service]]` backends
+
+On each Endpoint host, rewrite every `[[service]]` in `config.toml`.
+
+**v0.3 `config.toml`:**
+
+```toml
+relays = ["relay.example.com"]
+
+[acme]
+email = "admin@example.com"
+
+[[service]]
+hostnames = ["app.example.com"]
+backend = "127.0.0.1:8443"
+
+[[service]]
+hostnames = ["grafana.example.com"]
+backend = "127.0.0.1:3000"
+tls-mode = "terminate"
+```
+
+**v0.4 `config.toml`:**
+
+```toml
+relays = ["relay.example.com"]
+
+[acme]
+email = "admin@example.com"  # optional in v0.4
+
+[[service]]
+hostnames = ["app.example.com"]
+backend = "tls://127.0.0.1:8443"
+
+[[service]]
+hostnames = ["grafana.example.com"]
+backend = "tcp://127.0.0.1:3000"
+```
+
+Check every `hostnames` entry in `config.toml` and `relay.toml` has at least two labels.
+
+### 3. Update commands, units, and containers
+
+Replace `serve` with `run`, `--relay` with `--relays`, `--backend` with `--service tls://...`, and `identity --key` with `identity --identity-key`.
+
+**v0.3 command line:**
+
+```bash
+runewarp serve --relay relay-a.example.com --relay relay-b.example.com --backend 127.0.0.1:8443
+runewarp identity show --key /etc/runewarp/identity.key
+```
+
+**v0.4 command line:**
+
+```bash
+runewarp run --relays relay-a.example.com,relay-b.example.com --service tls://127.0.0.1:8443
+runewarp identity show --identity-key /etc/runewarp/identity.key
+```
+
+**systemd unit, v0.3 then v0.4:**
+
+```ini
+ExecStart=/usr/bin/runewarp serve -c /etc/runewarp/config.toml
+```
+
+```ini
+ExecStart=/usr/bin/runewarp run -c /etc/runewarp/config.toml
+```
+
+Run `systemctl daemon-reload` after editing the unit. Remove any `RUNEWARP_*` `Environment=` lines you don't mean to apply.
+
+**Docker:** change the image tag and the command. A v0.3 container that mounts `config.toml` keeps working with `run`:
+
+```bash
+# v0.3
+docker run -d --user "$(id -u):$(id -g)" --network host \
+  -e XDG_CONFIG_HOME=/config -e XDG_DATA_HOME=/data -e XDG_STATE_HOME=/state \
+  -v ~/.config/runewarp:/config/runewarp \
+  -v ~/.local/share/runewarp:/data/runewarp \
+  -v ~/.local/state/runewarp:/state/runewarp \
+  runewarp/runewarp:0.3 serve
+
+# v0.4
+docker run -d --user "$(id -u):$(id -g)" --network host \
+  -e XDG_CONFIG_HOME=/config -e XDG_DATA_HOME=/data -e XDG_STATE_HOME=/state \
+  -v ~/.config/runewarp:/config/runewarp \
+  -v ~/.local/share/runewarp:/data/runewarp \
+  -v ~/.local/state/runewarp:/state/runewarp \
+  runewarp/runewarp:0.4 run
+```
+
+Optionally drop the config mount and configure the container from the environment alone. This Compose service matches the v0.4 `config.toml` above:
+
+```yaml
+services:
+  endpoint:
+    image: runewarp/runewarp:0.4
+    command: ["run"]
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000" # your `id -u`:`id -g`
+    environment:
+      XDG_DATA_HOME: /data
+      XDG_STATE_HOME: /state
+      RUNEWARP_RELAYS: relay.example.com
+      RUNEWARP_ACME_EMAIL: admin@example.com
+      RUNEWARP_SERVICES: |
+        app.example.com=tls://127.0.0.1:8443
+        grafana.example.com=tcp://127.0.0.1:3000
+    volumes:
+      - ~/.local/share/runewarp:/data/runewarp # identity key
+      - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates
+```
+
+`RUNEWARP_ACME_EMAIL` also enables `[acme]`; use `RUNEWARP_ACME: "true"` for an account without a contact. Keep the data volume mounted: without it, `run` creates a new identity (see [Identity keys](#identity-keys)). See [Run in Docker](usage.md#run-in-docker).
+
+### 4. Cut over and verify
+
+1. Upgrade Control's TLS terminator, if you use Managed mode.
+2. Stop the v0.3 Relays and Endpoints that connect to each other, install v0.4 on all of them, and start the Relays, then the Endpoints.
+3. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> <target>` line per Service (or `endpoint Service: Catch-all -> tls://<addr>`), and an `endpoint config: from environment: ...` line only if you meant to set variables.
+4. Wait for `endpoint ready: relay-address=<addr>` (Static) or `endpoint assignment convergence: status=converged` (Managed).
+5. Send a request to each Public hostname, such as `curl https://app.example.com/`.
+
+## Migration checklist
+
+- [ ] Control's TLS terminator supports TLS 1.3 with X25519MLKEM768 (Managed mode)
+- [ ] Relays and Endpoints that connect to each other are upgraded together
+- [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
+- [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service tls://X`
+- [ ] `identity ... --key` replaced with `--identity-key`
+- [ ] Every `[[service]]` `backend` has a `tcp://` or `tls://` scheme, and no `tls-mode` remains
+- [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels
+- [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME
+- [ ] No unintended `RUNEWARP_*` variables in the environment
+- [ ] Identity key files are present at their paths, or mounted into containers
+- [ ] Docker images moved from `runewarp/runewarp:0.3` to `runewarp/runewarp:0.4`
+
+## What's new and optional
+
+None of these need changes to a working v0.3 setup:
+
+- **`--service` and `--tunnel`:** create Services and Tunnels on the command line, with `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` as their variables. `runewarp run` and `runewarp relay` can start without a config file. See [Services from flags](usage.md#services-from-flags) and [Tunnels from flags](usage.md#tunnels-from-flags).
+- **A flag and variable for every key**, such as `--acme-state-dir` and `RUNEWARP_RELAY_VISITOR_LISTENERS`. See the [key reference](configuration.md#key-reference).
+- **`--acme` and `--no-acme`** switch `[acme]` without editing the file.
+- **Any ACME CA without External Account Binding:** `acme.directory` (Let's Encrypt staging, step-ca, Pebble) and `acme.directory-ca-file` for a private directory. See [ACME](configuration.md#acme-acme).
+- **Mixed Service certificates:** per-Service files beside Endpoint ACME.
+- **Startup logs** show each Service's shape and which keys came from the environment.
+- **Homebrew and AUR packages:** see [Install](../README.md#install).
+
+## Rollback
+
+1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
+2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
+3. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
+
+v0.3 reads the same identity keys. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

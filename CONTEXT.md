@@ -219,7 +219,7 @@ The certificate an **Endpoint instance** presents to a **Visitor** for a **Publi
 _Avoid_: Relay certificate, public certificate, Service CA
 
 **Endpoint ACME**:
-The automatic certificate path where an **Endpoint instance** provisions and renews **Service certificates** for **Services** in **Terminate mode**.
+The automatic certificate path where an **Endpoint instance** provisions and renews **Service certificates** for **Services** in **Terminate mode** that have no certificate files of their own.
 _Avoid_: Relay ACME, tunnel ACME
 
 ## Managed mode

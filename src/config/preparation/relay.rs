@@ -6,8 +6,8 @@ use crate::config::preparation::material::{
     candidate_config_path_with_default, resolve_material_path,
 };
 use crate::config::preparation::{
-    MaterialDirectoryError, PreparedDirectory, PreparedValue, resolve_default_path, resolve_path,
-    resolve_path_with_default,
+    MaterialDirectoryError, PreparedAcmeConfig, PreparedValue, prepare_acme_config,
+    resolve_default_path, resolve_path, resolve_path_with_default,
 };
 use crate::config::{
     ConfigFileError, LogFormat, LogLevel, RELAY_HOSTNAME_ENV_VAR, RawAcmeConfig, RawRelayConfig,
@@ -27,6 +27,8 @@ pub struct RelayRuntimeArgs {
     pub ca_file: Option<PathBuf>,
     /// Overrides root `log-format` in `relay.toml`.
     pub log_format: Option<LogFormat>,
+    /// `--acme`: enables `[acme]` with its defaults when `relay.toml` has none.
+    pub acme: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,19 +50,13 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) acme_present: bool,
     pub(crate) manual_cert_file: Option<PreparedValue<PathBuf>>,
     pub(crate) manual_key_file: Option<PreparedValue<PathBuf>>,
-    pub(crate) acme: Option<PreparedRelayAcmeConfig>,
+    pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) tunnels: Vec<PreparedRelayTunnelConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: Option<PreparedValue<PathBuf>>,
     pub(crate) extra_messages: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedRelayAcmeConfig {
-    pub(crate) email: Option<String>,
-    pub(crate) state_directory: PreparedDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +92,9 @@ pub(crate) fn prepare_relay_config_from_cli(
     }
     if let Some(format) = runtime.log_format {
         raw.log_format = Some(format);
+    }
+    if runtime.acme && raw.acme.is_none() {
+        raw.acme = Some(RawAcmeConfig::default());
     }
     Ok(prepare_raw_relay_config(
         path,
@@ -209,7 +208,7 @@ fn prepare_raw_relay_config_with_defaults(
         },
         acme: if acme_present && !manual_cert_present {
             raw.acme.map(|acme| {
-                prepare_relay_acme_config(acme, config_dir, defaults.default_relay_acme_state_dir)
+                prepare_acme_config(acme, config_dir, defaults.default_relay_acme_state_dir)
             })
         } else {
             None
@@ -239,24 +238,6 @@ fn prepare_relay_identity_key(
         Some(path) => Some(PreparedValue::Ready(resolve_path(config_dir, &path))),
         None if managed => Some(resolve_default_path(default_relay_identity_key)),
         None => None,
-    }
-}
-
-fn prepare_relay_acme_config(
-    raw: RawAcmeConfig,
-    config_dir: &Path,
-    default_relay_acme_state_dir: &dyn Fn() -> Result<PathBuf, XdgPathError>,
-) -> PreparedRelayAcmeConfig {
-    PreparedRelayAcmeConfig {
-        email: raw.email,
-        state_directory: match raw.state_dir {
-            Some(state_directory) => {
-                PreparedDirectory::Explicit(resolve_path(config_dir, &state_directory))
-            }
-            None => {
-                PreparedDirectory::Defaulted(resolve_default_path(default_relay_acme_state_dir))
-            }
-        },
     }
 }
 
@@ -421,13 +402,14 @@ impl std::error::Error for RelayCertHostnameError {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::preparation::PreparedDirectory;
     use std::fs;
     use std::path::PathBuf;
 
     use tempfile::tempdir;
 
     use super::{
-        PreparedDirectory, PreparedValue, RelayRuntimeArgs, prepare_relay_config_from_cli,
+        PreparedValue, RelayRuntimeArgs, prepare_relay_config_from_cli,
         prepare_relay_config_from_path,
     };
     use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawRelayConfig, RawRelayTunnelConfig};
@@ -524,6 +506,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                 control_address: None,
                 ca_file: Some(PathBuf::from("cli-ca.crt")),
                 log_format: None,
+                acme: false,
             },
         )?;
 
@@ -552,6 +535,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
             control_address: None,
             ca_file: None,
             log_format,
+            acme: false,
         };
 
         fs::write(&path, body)?;
@@ -725,6 +709,8 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                 identity_key: None,
                 acme: Some(RawAcmeConfig {
                     email: Some("admin@example.test".to_owned()),
+                    directory: None,
+                    directory_ca_file: None,
                     state_dir: None,
                 }),
                 visitor_listeners: None,
@@ -785,6 +771,8 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                 identity_key: None,
                 acme: Some(RawAcmeConfig {
                     email: Some("admin@example.test".to_owned()),
+                    directory: None,
+                    directory_ca_file: None,
                     state_dir: Some(PathBuf::from("acme-state")),
                 }),
                 visitor_listeners: Some(vec!["127.0.0.1:8443".to_owned()]),

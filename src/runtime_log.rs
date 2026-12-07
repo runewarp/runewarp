@@ -617,6 +617,14 @@ pub fn endpoint_trust_store_warning(errors: usize) {
     );
 }
 
+/// `[acme]` is set, but every Terminate-mode Service has its own certificate files.
+pub fn endpoint_unused_acme_warning() {
+    emit(
+        EventLevel::Warn,
+        "endpoint warning: [acme] is set but no Terminate-mode Service uses it; every such Service has its own cert-file and key-file",
+    );
+}
+
 pub fn relay_runtime_started(generation: crate::tunnel::RelayRuntimeGeneration) {
     emit(
         EventLevel::Info,

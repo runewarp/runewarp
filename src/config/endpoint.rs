@@ -20,6 +20,8 @@ pub struct EndpointRuntimeArgs {
     pub ca_file: Option<PathBuf>,
     /// Overrides the top-level `log-format` config key.
     pub log_format: Option<crate::LogFormat>,
+    /// `--acme`: enables `[acme]` with its defaults when the selected config has none.
+    pub acme: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

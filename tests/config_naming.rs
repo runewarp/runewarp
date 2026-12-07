@@ -41,6 +41,7 @@ backend = "localhost:8443"
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )?;

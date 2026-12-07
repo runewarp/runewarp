@@ -371,7 +371,9 @@ tls-mode = "terminate"
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        err.contains("service[].cert-file and service[].key-file are required when tls-mode = \"terminate\" without [acme]"),
+        err.contains(
+            "service[] with tls-mode = \"terminate\" needs a certificate: set its cert-file and key-file, or add [acme] to issue one"
+        ),
         "{err}"
     );
 
@@ -414,29 +416,6 @@ key-file = "only-app.key"
         err.contains("allowed only when tls-mode = \"terminate\""),
         "{err}"
     );
-
-    // Mutually exclusive with [acme].
-    fs::write(
-        &path,
-        r#"
-relays = ["tunnel.example.test"]
-identity-key = "endpoint-identity/identity.key"
-
-[acme]
-email = "admin@example.test"
-state-dir = "acme-state"
-
-[[service]]
-hostnames = ["app.example.test"]
-backend = "localhost:8080"
-tls-mode = "terminate"
-cert-file = "only-app.crt"
-key-file = "only-app.key"
-"#,
-    )
-    .unwrap();
-    let err = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(err.contains("mutually exclusive"), "{err}");
 
     // Leaf SAN does not cover every hostname in the block.
     fs::write(
@@ -528,11 +507,11 @@ tls-mode = "terminate"
     .unwrap();
     let settings = load_endpoint_config(&path).unwrap();
     assert_eq!(
-        settings.acme.as_ref().map(|a| a.email.as_str()),
+        settings.acme.as_ref().and_then(|a| a.email.as_deref()),
         Some("admin@example.test")
     );
 
-    // [acme] without any terminate block is rejected.
+    // [acme] without any Service needing it still loads; startup warns instead.
     fs::write(
         &path,
         r#"
@@ -549,12 +528,103 @@ backend = "localhost:8443"
 "#,
     )
     .unwrap();
-    let err = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(
-        err.contains(
-            "[acme] requires at least one [[service]] entry with tls-mode = \"terminate\""
+    assert!(load_endpoint_config(&path).unwrap().acme.is_some());
+}
+
+#[test]
+fn endpoint_config_mixes_per_service_files_and_acme() {
+    let tempdir = tempdir().unwrap();
+    write_base_endpoint_identity(tempdir.path());
+    let (cert_file, key_file) = write_service_cert(tempdir.path(), "own", &["own.example.test"]);
+    fs::create_dir(tempdir.path().join("acme-state")).unwrap();
+    let path = tempdir.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"
+relays = ["tunnel.example.test"]
+identity-key = "endpoint-identity/identity.key"
+
+[acme]
+state-dir = "acme-state"
+
+[[service]]
+hostnames = ["own.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+cert-file = "own.crt"
+key-file = "own.key"
+
+[[service]]
+hostnames = ["issued.example.test"]
+backend = "localhost:8081"
+tls-mode = "terminate"
+"#,
+    )
+    .unwrap();
+
+    let settings = load_endpoint_config(&path).unwrap();
+
+    assert!(settings.acme.is_some());
+    assert_eq!(
+        settings.services[0].certificate,
+        Some(ServiceCertificateFiles {
+            cert_file,
+            key_file
+        })
+    );
+    assert_eq!(settings.services[1].certificate, None);
+}
+
+fn write_endpoint_acme_config(directory: &Path, acme: &str) -> std::path::PathBuf {
+    write_base_endpoint_identity(directory);
+    fs::create_dir_all(directory.join("acme-state")).unwrap();
+    let path = directory.join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+relays = ["tunnel.example.test"]
+identity-key = "endpoint-identity/identity.key"
+
+[acme]
+{acme}
+state-dir = "acme-state"
+
+[[service]]
+hostnames = ["app.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+"#
         ),
-        "{err}"
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn endpoint_acme_without_email_registers_without_a_contact() {
+    let tempdir = tempdir().unwrap();
+    let path = write_endpoint_acme_config(tempdir.path(), "");
+
+    let settings = load_endpoint_config(&path).unwrap();
+
+    let acme = settings.acme.expect("[acme] is configured");
+    assert_eq!(acme.email, None);
+    assert_eq!(acme.state_directory, tempdir.path().join("acme-state"));
+}
+
+#[test]
+fn endpoint_acme_rejects_an_explicit_empty_email() {
+    let tempdir = tempdir().unwrap();
+    let path = write_endpoint_acme_config(tempdir.path(), r#"email = """#);
+
+    let error = load_endpoint_config(&path).unwrap_err().to_string();
+
+    assert!(
+        error.contains(
+            "acme.email must not be empty; omit it to register the ACME account without a contact"
+        ),
+        "{error}"
     );
 }
 
@@ -794,27 +864,40 @@ key-file = "service.key"
 }
 
 #[test]
-fn endpoint_config_rejects_endpoint_acme_with_a_terminating_wildcard_service() {
+fn endpoint_config_requires_certificate_files_for_a_terminating_wildcard_service() {
     let acme = r#"
 [acme]
 email = "admin@example.test"
 state-dir = "acme-state"
 "#;
-    let terminating = format!(
-        r#"{acme}
+    let wildcard_message = "service[] with tls-mode = \"terminate\" and a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only";
+    for prefix in [acme, ""] {
+        let terminating = format!(
+            r#"{prefix}
 [[service]]
 hostnames = ["app.example.test", "*.preview.example.test"]
 backend = "localhost:8080"
 tls-mode = "terminate"
 "#
-    );
+        );
+        let error = load_endpoint_services(&terminating, &["unused.example.test"]).unwrap_err();
+        assert!(error.contains(wildcard_message), "{error}");
+    }
 
-    let error = load_endpoint_services(&terminating, &["unused.example.test"]).unwrap_err();
-    assert!(
-        error.contains(
-            "[acme] cannot be combined with a wildcard in service[].hostnames when tls-mode = \"terminate\""
-        ),
-        "{error}"
+    // With its own files, a wildcard Service terminates beside [acme].
+    let with_files = format!(
+        r#"{acme}
+[[service]]
+hostnames = ["*.preview.example.test"]
+backend = "localhost:8080"
+tls-mode = "terminate"
+cert-file = "service.crt"
+key-file = "service.key"
+"#
+    );
+    assert_eq!(
+        load_endpoint_services(&with_files, &["*.preview.example.test"]),
+        Ok(vec!["*.preview.example.test".to_owned()])
     );
 
     let passthrough_wildcard = format!(
@@ -833,4 +916,89 @@ backend = "localhost:8443"
         load_endpoint_services(&passthrough_wildcard, &["unused.example.test"]).map(|_| ()),
         Ok(())
     );
+}
+
+fn endpoint_acme_directory(acme: &str) -> Result<(String, Option<std::path::PathBuf>), String> {
+    let tempdir = tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("acme-ca.pem"),
+        rcgen::generate_simple_self_signed(vec!["acme.example.test".to_owned()])
+            .unwrap()
+            .cert
+            .pem(),
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("not-pem.pem"), "not a certificate").unwrap();
+    let path = write_endpoint_acme_config(tempdir.path(), acme);
+    let settings = load_endpoint_config(&path).map_err(|error| error.to_string())?;
+    let acme = settings.acme.expect("[acme] is configured");
+    Ok((acme.directory, acme.directory_ca_file))
+}
+
+#[test]
+fn endpoint_acme_directory_defaults_to_lets_encrypt_production_with_system_roots() {
+    assert_eq!(
+        endpoint_acme_directory(""),
+        Ok((
+            "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            None
+        ))
+    );
+}
+
+#[test]
+fn endpoint_acme_accepts_a_custom_directory_and_resolves_its_ca_file() {
+    let (directory, directory_ca_file) = endpoint_acme_directory(
+        r#"
+directory = "https://acme.example.test:14000/dir"
+directory-ca-file = "acme-ca.pem"
+"#,
+    )
+    .unwrap();
+    assert_eq!(directory, "https://acme.example.test:14000/dir");
+    let directory_ca_file = directory_ca_file.expect("directory-ca-file is set");
+    assert!(directory_ca_file.is_absolute(), "{directory_ca_file:?}");
+    assert!(directory_ca_file.ends_with("acme-ca.pem"));
+}
+
+#[test]
+fn endpoint_acme_rejects_an_invalid_directory_or_ca_file() {
+    for (acme, expected) in [
+        (
+            r#"directory = "http://acme.example.test/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "not a url""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "https://acme.example.test:bogus/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "https://acme.example.test:65536/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "https://acme.example.test:0/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory-ca-file = "missing.pem""#,
+            "acme.directory-ca-file file not found",
+        ),
+        (
+            r#"directory-ca-file = "not-pem.pem""#,
+            "acme.directory-ca-file is invalid",
+        ),
+        (
+            r#"directory-ca-file = """#,
+            "acme.directory-ca-file must not be empty",
+        ),
+        (r#"eab-kid = "kid""#, "unknown field `eab-kid`"),
+    ] {
+        let error = endpoint_acme_directory(acme).unwrap_err();
+        assert!(error.contains(expected), "{acme}: {error}");
+    }
 }

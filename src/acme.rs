@@ -1,8 +1,10 @@
 use std::convert::Infallible;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use futures_util::StreamExt;
+use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY;
@@ -12,22 +14,102 @@ use x509_parser::parse_x509_certificate;
 
 use crate::acme_cache::EndpointAcmeCache;
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
+use crate::tls_material::validate_ca_bundle;
 
 pub(crate) const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
+/// The ACME directory both roles use unless `acme.directory` names another.
+pub(crate) const DEFAULT_ACME_DIRECTORY: &str = LETS_ENCRYPT_PRODUCTION_DIRECTORY;
+
 pub(crate) type ManagedAcmeState = AcmeState<io::Error>;
 
+/// Checks that an ACME directory URL is an `https` URL with a host. RFC 8555 requires HTTPS.
+pub(crate) fn validate_directory_url(url: &str) -> Result<(), &'static str> {
+    let uri: http::Uri = url.parse().map_err(|_| "must be a valid https URL")?;
+    let Some(authority) = uri.authority() else {
+        return Err("must be a valid https URL");
+    };
+    if uri.scheme_str() != Some("https") || authority.host().is_empty() {
+        return Err("must be a valid https URL");
+    }
+    // `http::Uri` accepts any text after the host's colon, so check an explicit port here.
+    let has_port = authority
+        .as_str()
+        .rsplit_once(']')
+        .map_or(authority.as_str(), |(_, rest)| rest)
+        .contains(':');
+    if has_port && authority.port_u16().is_none_or(|port| port == 0) {
+        return Err("must be a valid https URL");
+    }
+    Ok(())
+}
+
+/// The client config that dials an ACME directory: it trusts every certificate in
+/// `directory_ca_file`, which replaces system roots, or the system roots when it is unset.
+pub(crate) fn acme_directory_client_config(
+    directory_ca_file: Option<&Path>,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    let roots = match directory_ca_file {
+        Some(path) => validate_ca_bundle(path).map_err(io::Error::other)?,
+        None => system_roots()?,
+    };
+    Ok(Arc::new(
+        crate::crypto::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// The roots the Relay checks its issued certificate against: system roots plus every
+/// certificate in `directory_ca_file`, so a private CA's issuing root is trusted without
+/// dropping the public roots that the directory bundle replaces for directory TLS.
+pub(crate) fn acme_issued_certificate_roots(
+    directory_ca_file: Option<&Path>,
+) -> io::Result<RootCertStore> {
+    let mut roots = native_roots()?;
+    if let Some(path) = directory_ca_file {
+        roots
+            .roots
+            .extend(validate_ca_bundle(path).map_err(io::Error::other)?.roots);
+    }
+    if roots.is_empty() {
+        return Err(io::Error::other("no trust roots available for ACME"));
+    }
+    Ok(roots)
+}
+
+fn system_roots() -> io::Result<RootCertStore> {
+    let roots = native_roots()?;
+    if roots.is_empty() {
+        return Err(io::Error::other("no system trust roots available for ACME"));
+    }
+    Ok(roots)
+}
+
+fn native_roots() -> io::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in rustls_native_certs::load_native_certs().certs {
+        roots.add(certificate).map_err(io::Error::other)?;
+    }
+    Ok(roots)
+}
+
 /// Builds an ACME state for the given hostname set.
-/// Runewarp reuses the same state directory so the Let's Encrypt account cache can
-/// still be shared across independently managed hostnames.
+/// Runewarp reuses the same state directory so the ACME account cache can still be shared
+/// across independently managed hostnames.
+///
+/// Without an `email` the account is registered with an empty contact list. The account
+/// cache is keyed by contact list and directory, so changing either registers a new account.
 pub(crate) fn build_endpoint_acme_state(
     hostnames: &[String],
-    email: &str,
+    email: Option<&str>,
     state_directory: &Path,
+    directory_url: &str,
+    client_config: Arc<rustls::ClientConfig>,
 ) -> ManagedAcmeState {
-    AcmeConfig::new_with_provider(hostnames, crate::crypto::provider())
-        .contact_push(format!("mailto:{email}"))
-        .directory_lets_encrypt(true)
+    AcmeConfig::new_with_client_config(hostnames, client_config)
+        .contact(email.map(|email| format!("mailto:{email}")))
+        .directory(directory_url)
         .cache(EndpointAcmeCache::new(state_directory.to_path_buf()))
         .state()
 }
@@ -64,10 +146,15 @@ enum CachedCertificateInspection {
 }
 
 impl AcmeLifecycle {
-    pub(crate) async fn endpoint(public_hostname: &str, state_directory: &Path) -> Self {
+    pub(crate) async fn endpoint(
+        public_hostname: &str,
+        state_directory: &Path,
+        directory_url: &str,
+    ) -> Self {
         let inspection = inspect_cached_certificate(
             &[public_hostname.to_owned()],
             state_directory,
+            directory_url,
             OffsetDateTime::now_utc(),
         )
         .await;
@@ -166,13 +253,11 @@ pub(crate) async fn run_acme_state(
 async fn inspect_cached_certificate(
     domains: &[String],
     state_directory: &Path,
+    directory_url: &str,
     now: OffsetDateTime,
 ) -> CachedCertificateInspection {
     let cache = EndpointAcmeCache::new(state_directory.to_path_buf());
-    match cache
-        .load_cert(domains, LETS_ENCRYPT_PRODUCTION_DIRECTORY)
-        .await
-    {
+    match cache.load_cert(domains, directory_url).await {
         Ok(Some(pem)) => inspect_cached_certificate_pem(&pem, now),
         Ok(None) => CachedCertificateInspection::Missing,
         Err(error) => CachedCertificateInspection::Unavailable(format!("cert cache load: {error}")),
@@ -291,9 +376,46 @@ mod tests {
     };
 
     use super::{
-        AcmeLifecycle, CachedCertificateInspection, NextDeployment, inspect_cached_certificate_pem,
-        parse_cached_certificate_freshness,
+        AcmeLifecycle, CachedCertificateInspection, NextDeployment, build_endpoint_acme_state,
+        inspect_cached_certificate_pem, parse_cached_certificate_freshness,
     };
+
+    /// Manual check against Let's Encrypt staging. It registers a real contactless staging
+    /// account, then orders a `.invalid` hostname that staging must refuse. A refused order
+    /// proves the `newAccount` request succeeded, because rustls-acme orders only after it.
+    #[tokio::test]
+    #[ignore = "contacts Let's Encrypt staging; run by hand with --ignored"]
+    async fn lets_encrypt_staging_accepts_a_contactless_account()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::StreamExt;
+        use rustls_acme::EventError;
+        use rustls_acme::acme::LETS_ENCRYPT_STAGING_DIRECTORY;
+
+        let state_directory = tempfile::tempdir()?;
+        let client_config = super::acme_directory_client_config(None)?;
+        let mut state = build_endpoint_acme_state(
+            &["contactless-check.runewarp.invalid".to_owned()],
+            None,
+            state_directory.path(),
+            LETS_ENCRYPT_STAGING_DIRECTORY,
+            client_config,
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match state.next().await {
+                    Some(Err(EventError::Order(error))) => return Ok(error.to_string()),
+                    Some(Err(error)) => return Err(error.to_string()),
+                    Some(Ok(_)) => {}
+                    None => return Err("ACME state stopped".to_owned()),
+                }
+            }
+        })
+        .await??;
+
+        println!("staging order error: {error}");
+        assert!(error.contains("rejectedIdentifier"), "{error}");
+        Ok(())
+    }
 
     fn build_cached_certificate_pem(
         not_before: time::OffsetDateTime,

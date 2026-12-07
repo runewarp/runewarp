@@ -4,7 +4,7 @@ use crate::config::endpoint::{
     EndpointConfigResolutionError, EndpointRuntimeArgs, SelectedEndpointConfig,
 };
 use crate::config::preparation::{
-    PreparedDirectory, PreparedValue, resolve_default_path, resolve_path, resolve_path_with_default,
+    PreparedAcmeConfig, PreparedValue, prepare_acme_config, resolve_path, resolve_path_with_default,
 };
 use crate::config::{
     ConfigFileError, LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig,
@@ -30,16 +30,10 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) identity_key: PreparedValue<PathBuf>,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
     pub(crate) acme_present: bool,
-    pub(crate) acme: Option<PreparedEndpointAcmeConfig>,
+    pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
     pub(crate) extra_messages: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedEndpointAcmeConfig {
-    pub(crate) email: Option<String>,
-    pub(crate) state_directory: PreparedDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +118,9 @@ fn prepare_selected_config_endpoint_config(
 
     if let Some(format) = runtime.log_format {
         raw.log_format = Some(format);
+    }
+    if runtime.acme && raw.acme.is_none() {
+        raw.acme = Some(RawAcmeConfig::default());
     }
 
     let mut extra_messages = Vec::new();
@@ -217,7 +214,7 @@ fn prepare_cli_only_endpoint_config(
             max_visitor_streams: None,
             graceful_shutdown_duration: None,
             metrics_listeners: None,
-            acme: None,
+            acme: runtime.acme.then(RawAcmeConfig::default),
             service: vec![RawServiceConfig {
                 hostnames: None,
                 backend: runtime.backend_address.clone(),
@@ -318,33 +315,11 @@ fn prepare_raw_endpoint_config_with_defaults(
             .collect(),
         acme_present,
         acme: raw.acme.map(|acme| {
-            prepare_endpoint_acme_config(
-                acme,
-                &config_dir,
-                defaults.default_endpoint_acme_state_dir,
-            )
+            prepare_acme_config(acme, &config_dir, defaults.default_endpoint_acme_state_dir)
         }),
         unknown_field_messages,
         control: raw.control,
         extra_messages,
-    }
-}
-
-fn prepare_endpoint_acme_config(
-    raw: RawAcmeConfig,
-    config_dir: &Path,
-    default_endpoint_acme_state_dir: &dyn Fn() -> Result<PathBuf, XdgPathError>,
-) -> PreparedEndpointAcmeConfig {
-    PreparedEndpointAcmeConfig {
-        email: raw.email,
-        state_directory: match raw.state_dir {
-            Some(state_directory) => {
-                PreparedDirectory::Explicit(resolve_path(config_dir, &state_directory))
-            }
-            None => {
-                PreparedDirectory::Defaulted(resolve_default_path(default_endpoint_acme_state_dir))
-            }
-        },
     }
 }
 
@@ -461,12 +436,13 @@ pub(crate) fn is_managed_selected_endpoint_config(
 
 #[cfg(test)]
 mod tests {
+    use crate::config::preparation::PreparedDirectory;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
 
     use super::{
-        EndpointPreparationDefaults, PreparedDirectory, PreparedEndpointTlsMode, PreparedValue,
+        EndpointPreparationDefaults, PreparedEndpointTlsMode, PreparedValue,
         prepare_selected_endpoint_config,
     };
     use crate::config::endpoint::{EndpointRuntimeArgs, SelectedEndpointConfig};
@@ -503,6 +479,7 @@ mod tests {
                 control_address: None,
                 ca_file: Some(PathBuf::from("relay.crt")),
                 log_format: None,
+                acme: false,
             },
             &|| Ok(identity_key.clone()),
         )?;
@@ -549,6 +526,8 @@ mod tests {
                 metrics_listeners: None,
                 acme: Some(RawAcmeConfig {
                     email: Some("ops@example.test".to_owned()),
+                    directory: None,
+                    directory_ca_file: None,
                     state_dir: None,
                 }),
                 service: vec![RawServiceConfig {

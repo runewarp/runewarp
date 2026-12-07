@@ -15,6 +15,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
+#[allow(dead_code)]
 #[path = "certificate_support/ca.rs"]
 mod ca;
 
@@ -53,7 +54,7 @@ fn certificate_process() {
         let policy = validation(&path);
         if std::env::var_os("RUNEWARP_TEST_SEED_CERTIFICATE").is_some() {
             let owner = CertificateOwner::try_acquire(&path.join("state")).unwrap().unwrap();
-            let cache = CertificateStore::open(owner, policy, "mailto:admin@example.test", &directory).unwrap();
+            let cache = CertificateStore::open(owner, policy, Some("mailto:admin@example.test"), &directory).unwrap();
             cache.store_account(&["mailto:admin@example.test".to_owned()], &directory, &rustls_acme::acme::Account::generate_key_pair()).await.unwrap();
             cache.store_cert(&["edge.example.test".to_owned()], &directory, &fs::read(path.join("seed.pem")).unwrap()).await.unwrap();
             reply(json!({"seeded":true})); return;

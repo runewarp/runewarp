@@ -19,6 +19,6 @@ This narrows the "explicit Public hostnames" wording of [ADR 0001](0001-server-a
 
 - A wildcard grants every matching label, including names with no DNS record, so operators scope wildcards to subtrees they control.
 - Terminate-mode wildcard Services serve an operator-supplied wildcard certificate from their own `cert-file` and `key-file`. The startup SAN check treats a wildcard SAN as covering the identical wildcard entry. Core issues no certificates ([ADR 0011](0011-core-issues-no-ca-signed-certificates.md)).
-- Endpoint ACME stays exact-only because TLS-ALPN-01 cannot issue wildcard certificates. `[acme]` plus a terminating wildcard Service is a config and startup error.
+- Endpoint ACME stays exact-only because TLS-ALPN-01 cannot issue wildcard certificates. A terminating wildcard Service needs its own `cert-file` and `key-file`, and a config error names that fix if it lacks them; `[acme]` can still issue certificates for exact-hostname Services alongside it.
 - Logs keep the concrete Visitor hostname. An offline wildcard Tunnel logs per-Visitor warnings at the same rate as an offline exact Tunnel, with more distinct hostname values.
 - The Rust API changes the hostname fields of `RelayTunnelConfig` and `ServiceConfig` to `PublicHostnamePattern`. There is no compatibility shim.

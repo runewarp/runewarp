@@ -58,6 +58,7 @@ impl CertificateStoreIo for LocalCertificateStoreIo {
 #[serde(deny_unknown_fields)]
 struct Generation {
     hostname: String,
+    /// The account contact URI, or empty for an account registered without a contact.
     contact: String,
     directory_url: String,
     account: Option<Vec<u8>>,
@@ -81,7 +82,8 @@ pub struct CertificateStore {
 struct Store {
     owner: CertificateOwner,
     policy: CertificateValidation,
-    contact: String,
+    /// The account contact URI, such as `mailto:admin@example.com`; `None` for no contact.
+    contact: Option<String>,
     directory_url: String,
     io: Arc<dyn CertificateStoreIo>,
     writing: Arc<Mutex<()>>,
@@ -92,7 +94,7 @@ impl CertificateStore {
     pub fn open(
         owner: CertificateOwner,
         policy: CertificateValidation,
-        contact: &str,
+        contact: Option<&str>,
         directory_url: &str,
     ) -> io::Result<Self> {
         Self::open_with_io(
@@ -107,7 +109,7 @@ impl CertificateStore {
     pub fn open_with_io(
         owner: CertificateOwner,
         policy: CertificateValidation,
-        contact: &str,
+        contact: Option<&str>,
         directory_url: &str,
         io: Arc<dyn CertificateStoreIo>,
     ) -> io::Result<Self> {
@@ -120,7 +122,7 @@ impl CertificateStore {
             inner: Arc::new(Store {
                 owner,
                 policy,
-                contact: contact.to_owned(),
+                contact: contact.map(str::to_owned),
                 directory_url: directory_url.to_owned(),
                 io,
                 writing: writing.clone(),
@@ -269,18 +271,24 @@ impl Store {
         if manifest.generations.is_empty() {
             return Ok(Generation {
                 hostname: self.policy.hostname.as_str().to_owned(),
-                contact: self.contact.clone(),
+                contact: self.stored_contact().to_owned(),
                 directory_url: self.directory_url.clone(),
                 ..Generation::default()
             });
         }
         for id in manifest.generations {
-            if let Ok(generation) = read_generation_with_io(&directory, &id, self.io.as_ref()) {
-                if generation.hostname != self.policy.hostname.as_str()
-                    || generation.contact != self.contact
+            if let Ok(mut generation) = read_generation_with_io(&directory, &id, self.io.as_ref()) {
+                if generation.hostname != self.policy.hostname.as_str() {
+                    return Err(invalid_state());
+                }
+                // A changed contact or directory needs a new account. The certificate is
+                // still valid for the hostname, so it keeps serving until renewal.
+                if generation.contact != self.stored_contact()
                     || generation.directory_url != self.directory_url
                 {
-                    return Err(invalid_state());
+                    generation.contact = self.stored_contact().to_owned();
+                    generation.directory_url = self.directory_url.clone();
+                    generation.account = None;
                 }
                 if let Some(account) = &generation.account {
                     validate_account(account)?;
@@ -379,13 +387,35 @@ impl Store {
             .sync_directory(&directory, StoreOperation::GenerationDirectorySync)
     }
 
+    fn stored_contact(&self) -> &str {
+        self.contact.as_deref().unwrap_or_default()
+    }
+
+    fn check_account(&self, contacts: &[String], url: &str) -> io::Result<()> {
+        self.check_names(contacts, self.contact.as_slice(), url)
+    }
+
     fn check(&self, names: &[String], expected: &str, url: &str) -> io::Result<()> {
+        self.check_names(names, &[expected], url)
+    }
+
+    fn check_names(
+        &self,
+        names: &[String],
+        expected: &[impl AsRef<str>],
+        url: &str,
+    ) -> io::Result<()> {
         if self.failed.load(Ordering::SeqCst) {
             return Err(io::Error::other(
                 "certificate persistence requires recovery",
             ));
         }
-        if names != [expected] || url != self.directory_url {
+        let names_match = names.len() == expected.len()
+            && names
+                .iter()
+                .zip(expected)
+                .all(|(name, expected)| name == expected.as_ref());
+        if !names_match || url != self.directory_url {
             return Err(invalid_state());
         }
         Ok(())
@@ -485,7 +515,7 @@ impl AccountCache for CertificateStore {
         Self: 'f,
     {
         Box::pin(async move {
-            self.inner.check(contacts, &self.inner.contact, url)?;
+            self.inner.check_account(contacts, url)?;
             let this = self.clone();
             tokio::task::spawn_blocking(move || Ok(this.inner.load()?.account))
                 .await
@@ -506,7 +536,7 @@ impl AccountCache for CertificateStore {
         Self: 'f,
     {
         Box::pin(async move {
-            self.inner.check(contacts, &self.inner.contact, url)?;
+            self.inner.check_account(contacts, url)?;
             validate_account(account)?;
             let account = account.to_vec();
             let this = self.clone();
@@ -693,7 +723,8 @@ mod tests {
             .unwrap();
 
         let policy = test_policy(roots);
-        let relay = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
+        let relay =
+            CertificateStore::open(owner, policy.clone(), Some(CONTACT), DIRECTORY_URL).unwrap();
 
         // The Relay reads none of the Endpoint's files, its account included.
         assert_eq!(
@@ -814,7 +845,7 @@ mod tests {
 
         let owner = CertificateOwner::try_acquire(&shared).unwrap().unwrap();
         let policy = test_policy(roots);
-        let relay = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL).unwrap();
+        let relay = CertificateStore::open(owner, policy, Some(CONTACT), DIRECTORY_URL).unwrap();
         relay
             .store_account(&contacts, DIRECTORY_URL, &account)
             .await
@@ -862,7 +893,7 @@ mod tests {
         let (_, roots) = test_issuer();
         let policy = test_policy(roots);
 
-        let Err(error) = CertificateStore::open(owner, policy, CONTACT, DIRECTORY_URL) else {
+        let Err(error) = CertificateStore::open(owner, policy, Some(CONTACT), DIRECTORY_URL) else {
             panic!("a symlinked committed directory must be refused");
         };
         assert_eq!(
@@ -882,7 +913,8 @@ mod tests {
         let policy = test_policy(roots);
         let elsewhere = tempdir.path().join("elsewhere");
         let owner = CertificateOwner::try_acquire(&elsewhere).unwrap().unwrap();
-        let store = CertificateStore::open(owner, policy.clone(), CONTACT, DIRECTORY_URL).unwrap();
+        let store =
+            CertificateStore::open(owner, policy.clone(), Some(CONTACT), DIRECTORY_URL).unwrap();
         store
             .store_cert(
                 &[RELAY_HOSTNAME.to_owned()],

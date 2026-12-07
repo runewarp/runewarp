@@ -107,6 +107,9 @@ pub struct ServeArgs {
     /// Override the runtime stderr log format. Beats log-format from config.
     #[arg(long, value_enum, value_name = "FORMAT")]
     pub log_format: Option<LogFormatArg>,
+    /// Enable ACME as if config.toml had an empty [acme] table. A configured [acme] is kept.
+    #[arg(long)]
+    pub acme: bool,
 }
 
 #[derive(Debug, Args)]
@@ -162,6 +165,10 @@ pub struct RelayArgs {
     /// Override the runtime stderr log format. Beats log-format from relay.toml.
     #[arg(long, value_enum, value_name = "FORMAT")]
     pub log_format: Option<LogFormatArg>,
+    /// Enable ACME for `runewarp relay` as if relay.toml had an empty [acme] table. A
+    /// configured [acme] is kept.
+    #[arg(long)]
+    pub acme: bool,
     #[command(subcommand)]
     pub command: Option<RelaySubcommand>,
 }

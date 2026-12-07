@@ -120,13 +120,15 @@ For bursty Visitor traffic, check the kernel's listen-queue cap. Each Visitor li
 
 | Path | When to use it | What to do |
 | --- | --- | --- |
-| Relay ACME (Let's Encrypt) | Publicly routable Relay hostname | Add `[acme]` with `email` to `relay.toml` |
+| Relay ACME (Let's Encrypt by default) | Publicly routable Relay hostname | Add `[acme]` to `relay.toml`, or run `runewarp relay --acme` |
 | Self-signed | Private deployments with no CA | Run `runewarp relay cert --hostname relay.example.com`, then set each Endpoint's `ca-file` to the printed `relay.crt` |
 | Your own files | An existing public or private CA | Set `cert-file` and `key-file` in `relay.toml`; set Endpoint `ca-file` if the CA is not in system roots |
 
 `runewarp relay cert` writes an ECDSA P-256 key and a self-signed certificate with no expiry to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key` (override with `--cert-file` and `--key-file`). It refuses to overwrite either file; to rotate, delete both, rerun it, and give Endpoints the new `relay.crt`.
 
 On first boot with `[acme]`, the Relay stays unready until it holds a validated certificate, which needs TCP 443 on the Relay hostname reachable from the internet. Keep the ACME state directory mode `0700`. See [Relay certificates](relay-certificates.md#relay-acme-ownership).
+
+Every `[acme]` key is optional, so an empty table works, and both roles read the same keys. ACME accepts the CA's terms of service for you: the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/) by default. Publicly trusted CAs publish each issued hostname to public Certificate Transparency logs. `email` is optional; without it the account has no contact and the CA can't email you about it. `directory` points at another ACME CA, such as Let's Encrypt staging for testing, and `directory-ca-file` trusts a private CA's directory. Changing `email` or `directory` registers a new account. See [ACME](configuration.md#acme-acme).
 
 ### 3. Write the configs
 
@@ -139,6 +141,7 @@ hostname = "relay.example.com"
 
 # Omit [acme] when you use `runewarp relay cert` or your own cert-file and key-file.
 [acme]
+# Optional: without it the ACME account has no contact.
 email = "admin@example.com"
 
 [[tunnel]]
@@ -247,12 +250,12 @@ curl https://app.example.com/
 
 Skip this when every backend terminates its own TLS. If a backend speaks plain HTTP or TCP, set `tls-mode = "terminate"` on its Service. The Endpoint then terminates Visitor TLS and sends plaintext to the backend. Terminate-mode Services must list their `hostnames`.
 
-Choose one certificate source per Endpoint:
+Choose a certificate source per Service; one Endpoint can mix both:
 
 | Source | When to use it | What to do |
 | --- | --- | --- |
-| Endpoint ACME | Publicly routable Public hostnames | Add `[acme]` with `email` at the root of `config.toml` |
-| Per-Service files | Private deployments, your own certificates, or [wildcard hostnames](configuration.md#wildcard-public-hostnames) | Set `cert-file` and `key-file` on each Terminate-mode `[[service]]` |
+| Endpoint ACME | Publicly routable Public hostnames | Add `[acme]` at the root of `config.toml`, or run `runewarp serve --acme`. Services without their own files use it |
+| Per-Service files | Private deployments, your own certificates, or [wildcard hostnames](configuration.md#wildcard-public-hostnames) | Set `cert-file` and `key-file` on that Terminate-mode `[[service]]` |
 
 ```toml
 [[service]]
@@ -265,7 +268,11 @@ key-file = "admin.example.com.key"
 
 Runewarp does not issue Service certificates. For private ones, use a local CA tool such as `mkcert` or `step` (see [Issuing new private Service certificates](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and give Visitors that CA certificate.
 
+A Terminate-mode Service with neither its own files nor `[acme]` fails validation, and the error names both fixes. With `[acme]` set but every Terminate-mode Service using its own files, the Endpoint logs a warning and runs no ACME.
+
 Endpoint ACME does not block startup. Until a hostname has a certificate, its TLS handshake fails, with no fallback to passthrough. Each such hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01.
+
+Endpoint ACME registers an account with the CA (Let's Encrypt by default), which accepts its terms of service, such as the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/). A publicly trusted CA publishes every issued hostname to public Certificate Transparency logs, so give hostnames you want to keep private their own files instead. `email` is optional: without it the account has no contact, and the CA can't email you about it. Changing `email` or `directory` later registers a new account. See [ACME](configuration.md#acme-acme) for every key.
 
 ## Start an Endpoint without a config file
 
@@ -381,7 +388,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
-| `serve` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or switch the Service to `[acme]` |
+| `serve` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or remove the Service's `cert-file` and `key-file` and add `[acme]` |
 | `serve` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the configured path | Run `runewarp identity init` (add `-c <path>` for a non-default config, or `--key <path>` for a Managed config) |
 | `identity init` fails with "not supported for managed-mode configs without --key" | `config.toml` already sets `control` | Pass `--key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
 | Relay logs `unauthorized` with `endpoint-identity=rwid_...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |

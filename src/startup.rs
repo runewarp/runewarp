@@ -167,8 +167,9 @@ impl PreparedRelay {
                 }
                 let options = match acme_options {
                     Some(options) => options,
-                    None => RelayAcmeOptions::public(config.hostname.clone())
-                        .map_err(RelayStartupError::Bind)?,
+                    None => {
+                        RelayAcmeOptions::from_config(config).map_err(RelayStartupError::Bind)?
+                    }
                 };
                 if options.validation.hostname() != &config.hostname {
                     return Err(RelayStartupError::Bind(io::Error::other(
@@ -419,7 +420,7 @@ impl EndpointInstancePrep {
                 "endpoint config must include at least one Service".to_owned(),
             ));
         }
-        let services = validate_services(&config.services, config.acme.is_some())
+        let services = validate_services(&config.services)
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         prepare_endpoint_acme_state_dir(config)?;
 
@@ -935,6 +936,9 @@ fn prepare_endpoint_acme_state_dir(settings: &EndpointConfig) -> Result<(), Endp
     else {
         return Ok(());
     };
+    if acme_terminating_hostnames(&settings.services).is_empty() {
+        return Ok(());
+    }
 
     // Every missing component is created owner-only. An existing directory keeps its mode.
     crate::relay_certificate::owner_only_dir_builder()
@@ -1066,19 +1070,19 @@ fn should_emit_endpoint_trust_store_warning(errors: usize, emitted: &AtomicBool)
     errors > 0 && !emitted.swap(true, Ordering::AcqRel)
 }
 
-/// Returns the set of explicit public hostnames for all terminating services.
-/// Used to determine which hostnames should be managed by ACME.
+/// Returns the explicit Public hostnames of every Terminate-mode Service that uses Endpoint
+/// ACME: those without their own `cert-file` and `key-file`.
 pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<PublicHostname> {
     let mut seen = std::collections::HashSet::new();
     let mut hostnames = Vec::new();
     for service in services {
-        if service.tls_mode != EndpointTlsMode::Terminate {
+        if service.tls_mode != EndpointTlsMode::Terminate || service.certificate.is_some() {
             continue;
         }
         let Some(hs) = &service.public_hostnames else {
             continue;
         };
-        // TLS-ALPN-01 issues exact names only; validation rejects wildcards beside [acme].
+        // TLS-ALPN-01 issues exact names only; validation rejects wildcards that need ACME.
         for pattern in hs {
             if let PublicHostnamePattern::Exact(hostname) = pattern
                 && seen.insert(hostname.clone())
@@ -1090,31 +1094,71 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Publ
     hostnames
 }
 
-/// Loads and validates TLS server configs for every terminating hostname across all services.
-/// Returns a map from normalized hostname to the rustls::ServerConfig for that hostname,
-/// plus an optional ACME state that must be driven to keep certificates current.
+/// Builds the TLS server config for every terminating hostname across all Services: a
+/// Service's own `cert-file` and `key-file` when it has them, Endpoint ACME otherwise.
+/// Returns the per-hostname configs plus the ACME states that must be driven to keep
+/// certificates current.
 async fn load_termination_tls_configs(
     settings: &EndpointConfig,
 ) -> Result<LoadedTerminationTls, String> {
-    if let Some(acme) = &settings.acme {
-        return build_acme_termination_configs(settings, &acme.email, &acme.state_directory).await;
+    let mut configs = load_manual_termination_tls_configs(settings)?;
+    let acme_hostnames = acme_terminating_hostnames(&settings.services);
+    let Some(acme) = settings.acme.as_ref() else {
+        if !acme_hostnames.is_empty() {
+            return Err(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
+        }
+        return Ok((
+            TerminationTlsConfigs::new(configs, HashMap::new()),
+            Vec::new(),
+        ));
+    };
+    if acme_hostnames.is_empty() {
+        runtime_log::endpoint_unused_acme_warning();
+        return Ok((
+            TerminationTlsConfigs::new(configs, HashMap::new()),
+            Vec::new(),
+        ));
     }
 
-    if settings
-        .services
-        .iter()
-        .all(|service| service.tls_mode != EndpointTlsMode::Terminate)
-    {
-        return Ok((TerminationTlsConfigs::empty(), Vec::new()));
+    let client_config =
+        crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
+            .map_err(|error| format!("ACME directory trust: {error}"))?;
+    let mut challenge_configs = HashMap::new();
+    let mut acme_runtimes = Vec::new();
+    for hostname in acme_hostnames {
+        let hostname_set = vec![hostname.to_string()];
+        let acme_state = build_endpoint_acme_state(
+            &hostname_set,
+            acme.email.as_deref(),
+            &acme.state_directory,
+            &acme.directory,
+            client_config.clone(),
+        );
+        let tls_config: Arc<rustls::ServerConfig> =
+            acme_state.default_rustls_config_with_provider(crate::crypto::provider());
+        let challenge_tls_config: Arc<rustls::ServerConfig> =
+            acme_state.challenge_rustls_config_with_provider(crate::crypto::provider());
+        let acme_lifecycle =
+            AcmeLifecycle::endpoint(hostname.as_str(), &acme.state_directory, &acme.directory)
+                .await;
+        challenge_configs.insert(hostname.to_string(), challenge_tls_config);
+        configs
+            .insert(hostname.into(), tls_config)
+            .map_err(|hostname| {
+                format!("service[].hostnames must be unique after normalization: {hostname}")
+            })?;
+        acme_runtimes.push(ManagedAcmeRuntime {
+            state: acme_state,
+            lifecycle: acme_lifecycle,
+        });
     }
-
-    let configs = load_manual_termination_tls_configs(settings)?;
     Ok((
-        TerminationTlsConfigs::new(configs, HashMap::new()),
-        Vec::new(),
+        TerminationTlsConfigs::new(configs, challenge_configs),
+        acme_runtimes,
     ))
 }
 
+/// Loads the TLS server config of every Terminate-mode Service with its own certificate files.
 fn load_manual_termination_tls_configs(
     settings: &EndpointConfig,
 ) -> Result<PublicHostnameMap<Arc<rustls::ServerConfig>>, String> {
@@ -1123,14 +1167,10 @@ fn load_manual_termination_tls_configs(
         if service.tls_mode != EndpointTlsMode::Terminate {
             continue;
         }
-        let Some(hostnames) = &service.public_hostnames else {
+        let (Some(hostnames), Some(certificate)) =
+            (&service.public_hostnames, &service.certificate)
+        else {
             continue;
-        };
-        let Some(certificate) = &service.certificate else {
-            return Err(
-                "[[service]] with tls-mode = \"terminate\" requires cert-file and key-file unless [acme] is configured"
-                    .to_owned(),
-            );
         };
         let (cert_chain, private_key) =
             validate_leaf_tls_material(&certificate.cert_file, &certificate.key_file, hostnames)
@@ -1161,52 +1201,6 @@ fn load_manual_termination_tls_configs(
         }
     }
     Ok(configs)
-}
-
-/// Builds per-hostname TLS configs backed by independently managed ACME states.
-/// The shared state directory still allows the Let's Encrypt account cache to be reused,
-/// while each terminating hostname keeps its own certificate cache entry and lifecycle logs.
-async fn build_acme_termination_configs(
-    settings: &EndpointConfig,
-    email: &str,
-    state_directory: &std::path::Path,
-) -> Result<LoadedTerminationTls, String> {
-    let hostnames = acme_terminating_hostnames(&settings.services);
-    if hostnames.is_empty() {
-        // Settings validation should prevent this, but guard defensively.
-        return Err(
-            "[acme] requires at least one [[service]] block with tls-mode = \"terminate\" \
-             and explicit hostnames"
-                .to_owned(),
-        );
-    }
-
-    let mut configs = PublicHostnameMap::default();
-    let mut challenge_configs = HashMap::new();
-    let mut acme_runtimes = Vec::new();
-    for hostname in hostnames {
-        let hostname_set = vec![hostname.to_string()];
-        let acme_state = build_endpoint_acme_state(&hostname_set, email, state_directory);
-        let tls_config: Arc<rustls::ServerConfig> =
-            acme_state.default_rustls_config_with_provider(crate::crypto::provider());
-        let challenge_tls_config: Arc<rustls::ServerConfig> =
-            acme_state.challenge_rustls_config_with_provider(crate::crypto::provider());
-        let acme_lifecycle = AcmeLifecycle::endpoint(hostname.as_str(), state_directory).await;
-        challenge_configs.insert(hostname.to_string(), challenge_tls_config);
-        configs
-            .insert(hostname.into(), tls_config)
-            .map_err(|hostname| {
-                format!("service[].hostnames must be unique after normalization: {hostname}")
-            })?;
-        acme_runtimes.push(ManagedAcmeRuntime {
-            state: acme_state,
-            lifecycle: acme_lifecycle,
-        });
-    }
-    Ok((
-        TerminationTlsConfigs::new(configs, challenge_configs),
-        acme_runtimes,
-    ))
 }
 
 #[cfg(test)]
@@ -1542,7 +1536,9 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             certificate: RelayCertificateConfig::Acme {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: state_directory.clone(),
                 state_directory_was_defaulted: true,
             },
@@ -1575,7 +1571,9 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             certificate: RelayCertificateConfig::Acme {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: PathBuf::from("/tmp/relay-acme"),
                 state_directory_was_defaulted: false,
             },
@@ -1641,7 +1639,9 @@ mod tests {
                 certificate: None,
             }],
             acme: Some(EndpointAcmeConfig {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: tempdir.path().join("acme-state"),
                 state_directory_was_defaulted: false,
             }),
@@ -1855,7 +1855,9 @@ mod tests {
                 certificate: None,
             }],
             acme: Some(EndpointAcmeConfig {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: tempdir.path().join("acme-state"),
                 state_directory_was_defaulted: false,
             }),
@@ -1909,6 +1911,86 @@ mod tests {
         instance.stop_acme().await;
     }
 
+    /// Completes an in-memory TLS handshake for `server_name` and returns the leaf the
+    /// server presented, trusting only `trusted`.
+    fn presented_leaf(
+        server: &Arc<rustls::ServerConfig>,
+        server_name: &str,
+        trusted: &CertificateDer<'static>,
+    ) -> Result<CertificateDer<'static>, rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(trusted.clone()).unwrap();
+        let client_config = crate::crypto::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            server_name.to_owned().try_into().unwrap(),
+        )?;
+        let mut server = rustls::ServerConnection::new(Arc::clone(server))?;
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            let server_result = server.process_new_packets();
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            client.process_new_packets()?;
+            server_result?;
+        }
+        Ok(client.peer_certificates().unwrap()[0].clone().into_owned())
+    }
+
+    /// A Service with its own files serves them; another Service in the same config gets
+    /// Endpoint ACME, which has nothing to serve before issuance.
+    #[tokio::test]
+    async fn endpoint_serves_own_files_and_uses_acme_for_the_other_terminate_services() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let own = generate_simple_self_signed(vec!["own.example.test".to_owned()]).unwrap();
+        let cert_file = tempdir.path().join("own.crt");
+        let key_file = tempdir.path().join("own.key");
+        fs::write(&cert_file, own.cert.pem()).unwrap();
+        fs::write(&key_file, own.signing_key.serialize_pem()).unwrap();
+        let mut settings = acme_endpoint_settings(&tempdir, "issued.example.test");
+        settings.services.push(ServiceConfig {
+            public_hostnames: Some(vec![public_hostname("own.example.test").into()]),
+            backend_address: "127.0.0.1:8081".to_owned(),
+            tls_mode: EndpointTlsMode::Terminate,
+            proxy_protocol: None,
+            certificate: Some(ServiceCertificateFiles {
+                cert_file,
+                key_file,
+            }),
+        });
+
+        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+            .await
+            .unwrap();
+
+        assert_eq!(acme_runtimes.len(), 1);
+        let own_leaf = own.cert.der().clone();
+        let own_config = configs.default_server_config("own.example.test").unwrap();
+        assert_eq!(
+            presented_leaf(own_config, "own.example.test", &own_leaf).unwrap(),
+            own_leaf
+        );
+        assert!(
+            configs
+                .acme_challenge_server_config("own.example.test")
+                .is_none()
+        );
+        let issued_config = configs
+            .default_server_config("issued.example.test")
+            .unwrap();
+        assert!(presented_leaf(issued_config, "issued.example.test", &own_leaf).is_err());
+        assert!(
+            configs
+                .acme_challenge_server_config("issued.example.test")
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn endpoint_instance_prep_stop_acme_awaits_supervised_tasks() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1959,7 +2041,9 @@ mod tests {
                 certificate: None,
             }],
             acme: Some(EndpointAcmeConfig {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory,
                 state_directory_was_defaulted: true,
             }),
@@ -2080,7 +2164,9 @@ mod tests {
             log_format: crate::LogFormat::Text,
             trace_export: None,
             certificate: RelayCertificateConfig::Acme {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: state_directory.clone(),
                 state_directory_was_defaulted: true,
             },
@@ -2142,7 +2228,9 @@ mod tests {
                 certificate: None,
             }],
             acme: Some(EndpointAcmeConfig {
-                email: "admin@example.test".to_owned(),
+                email: Some("admin@example.test".to_owned()),
+                directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                directory_ca_file: None,
                 state_directory: state_directory.clone(),
                 state_directory_was_defaulted: true,
             }),

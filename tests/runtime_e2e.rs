@@ -500,6 +500,7 @@ identity-key = "endpoint-identity/endpoint.key"
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
@@ -2123,7 +2124,9 @@ authorized-identities = ["{}"]
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -2281,7 +2284,9 @@ authorized-identities = ["{}"]
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -2427,7 +2432,9 @@ authorized-identities = ["{}"]
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -2610,7 +2617,9 @@ authorized-identities = ["{}"]
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -2740,7 +2749,9 @@ authorized-identities = ["{}"]
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),

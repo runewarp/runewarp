@@ -102,6 +102,8 @@ struct State {
     requests: AtomicUsize,
     challenges: AtomicUsize,
     fail_orders: AtomicBool,
+    stall_first_order: AtomicBool,
+    accounts: Mutex<Vec<Value>>,
     target: SocketAddr,
 }
 pub struct FakeCa {
@@ -135,6 +137,8 @@ impl FakeCa {
             requests: AtomicUsize::new(0),
             challenges: AtomicUsize::new(0),
             fail_orders: AtomicBool::new(false),
+            stall_first_order: AtomicBool::new(true),
+            accounts: Mutex::new(Vec::new()),
             target,
         });
         let relay = state.clone();
@@ -172,6 +176,14 @@ impl FakeCa {
     pub fn fail_orders(&self, fail: bool) {
         self.state.fail_orders.store(fail, Ordering::SeqCst);
     }
+    /// Whether the first order stalls for 30 seconds (the default, for takeover tests).
+    pub fn stall_first_order(&self, stall: bool) {
+        self.state.stall_first_order.store(stall, Ordering::SeqCst);
+    }
+    /// Decoded `newAccount` request payloads, oldest first.
+    pub fn account_payloads(&self) -> Vec<Value> {
+        self.state.accounts.lock().unwrap().clone()
+    }
 }
 impl Drop for FakeCa {
     fn drop(&mut self) {
@@ -203,6 +215,7 @@ async fn handle(
     } else if path == "/nonce" {
         String::new()
     } else if path == "/account" {
+        state.accounts.lock().unwrap().push(payload.clone());
         location = Some(format!("{}/account/1", state.base));
         json!({"status":"valid"}).to_string()
     } else if path == "/orders" {
@@ -220,7 +233,7 @@ async fn handle(
         }
         // The first real newOrder remains pending until the old process is killed.
         // A finite fixture deadline bounds an abandoned remote request.
-        if id == 1 {
+        if id == 1 && state.stall_first_order.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
         location = Some(format!("{}/order/{id}", state.base));

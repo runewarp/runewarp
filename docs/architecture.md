@@ -118,7 +118,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 
 Steps 1–9 are the same. In step 8, when the matched Service has `tls-mode = "terminate"`:
 
-8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path). In Endpoint ACME mode the **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
+8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path); one Endpoint can mix both. With Endpoint ACME the **Endpoint instance** owns one live ACME manager per **Public hostname** on the ACME path for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
 8b. The Endpoint connects to the Local backend in plaintext TCP.
 8c. The Endpoint proxies decrypted data between the TLS stream and the plaintext backend connection.
 
@@ -158,7 +158,7 @@ Endpoint fork intake, pending-prefix and per-session delivery queues each admit 
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
 | **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
 | **Service certificate** (file-based) | Operator-supplied `service[].cert-file` and `service[].key-file` on a Terminate-mode `[[service]]` block |
-| **Service certificate via Endpoint ACME** | Automatically provisioned by Let's Encrypt via `[acme]` in `config.toml` for **Public hostnames** of terminating Services; `acme-tls/1` challenge traffic for those hostnames is routed through the Relay to the Endpoint like ordinary Visitor TLS |
+| **Service certificate via Endpoint ACME** | Automatically provisioned by the configured ACME CA (Let's Encrypt by default) via `[acme]` in `config.toml` for **Public hostnames** of terminating Services without their own files; `acme-tls/1` challenge traffic for those hostnames is routed through the Relay to the Endpoint like ordinary Visitor TLS |
 
 The Endpoint validates the Relay certificate through typed system trust or an exclusive CA bundle. Exclusive-CA attempts do not load or combine system roots. The Relay authenticates a pinned **Endpoint identity** from the Endpoint's ECDSA P-256 public key alone. The Endpoint builds its certificate in memory from its one key file on each attempt, and the Relay ignores every certificate field except the public key ([ADR 0009](adr/0009-identity-is-a-pinned-public-key.md)).
 

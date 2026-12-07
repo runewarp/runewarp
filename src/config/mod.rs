@@ -11,14 +11,11 @@ pub mod endpoint;
 mod preparation;
 pub mod relay;
 
-use self::preparation::PreparedDirectory;
 use self::preparation::endpoint::{
-    PreparedEndpointAcmeConfig, PreparedEndpointConfig, PreparedEndpointServiceConfig,
-    PreparedEndpointTlsMode,
+    PreparedEndpointConfig, PreparedEndpointServiceConfig, PreparedEndpointTlsMode,
 };
-use self::preparation::relay::{
-    PreparedRelayAcmeConfig, PreparedRelayConfig, PreparedRelayTunnelConfig,
-};
+use self::preparation::relay::{PreparedRelayConfig, PreparedRelayTunnelConfig};
+use self::preparation::{PreparedAcmeConfig, PreparedDirectory};
 use crate::control_address::ControlAddress;
 use crate::hostname::PublicHostnameMap;
 use crate::relay_address::{MAX_ENDPOINT_RELAY_ADDRESSES, RelayAddress};
@@ -126,7 +123,12 @@ pub enum RelayCertificateConfig {
         key_file: PathBuf,
     },
     Acme {
-        email: String,
+        /// ACME account contact. `None` registers the account without a contact.
+        email: Option<String>,
+        /// ACME directory URL; Let's Encrypt production unless configured.
+        directory: String,
+        /// PEM bundle trusted for the directory's TLS and the issued chain; system roots if unset.
+        directory_ca_file: Option<PathBuf>,
         state_directory: PathBuf,
         state_directory_was_defaulted: bool,
     },
@@ -160,7 +162,12 @@ pub struct EndpointConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointAcmeConfig {
-    pub email: String,
+    /// ACME account contact. `None` registers the account without a contact.
+    pub email: Option<String>,
+    /// ACME directory URL; Let's Encrypt production unless configured.
+    pub directory: String,
+    /// PEM bundle trusted for the directory's TLS; system roots if unset.
+    pub directory_ca_file: Option<PathBuf>,
     pub state_directory: PathBuf,
     pub state_directory_was_defaulted: bool,
 }
@@ -207,8 +214,6 @@ struct ValidatedRelayTunnel {
 struct ValidatedEndpointService {
     settings: Option<ServiceConfig>,
     public_hostnames: Vec<PublicHostnamePattern>,
-    parsed_tls_mode: Option<EndpointTlsMode>,
-    has_manual_cert_files: bool,
 }
 
 struct ValidatedAcmeStateDirectory {
@@ -504,7 +509,7 @@ fn validate_prepared_relay_config(
         None
     };
     let acme = if acme_present && !manual_cert_present {
-        acme.and_then(|acme| validate_prepared_relay_acme_settings(acme, &mut messages))
+        acme.and_then(|acme| validate_prepared_acme_settings(acme, &mut messages))
     } else {
         None
     };
@@ -513,10 +518,12 @@ fn validate_prepared_relay_config(
             cert_file,
             key_file,
         }),
-        true => acme.map(|(email, state_directory)| RelayCertificateConfig::Acme {
-            email,
-            state_directory: state_directory.path,
-            state_directory_was_defaulted: state_directory.was_defaulted,
+        true => acme.map(|acme| RelayCertificateConfig::Acme {
+            email: acme.email,
+            directory: acme.directory,
+            directory_ca_file: acme.directory_ca_file,
+            state_directory: acme.state_directory.path,
+            state_directory_was_defaulted: acme.state_directory.was_defaulted,
         }),
     };
 
@@ -800,29 +807,14 @@ pub(crate) fn validate_prepared_endpoint_config(
     validate_endpoint_service_shapes(service_count, omitted_service_hostnames, &mut messages);
     validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
 
-    let has_terminating_service = validated_services
-        .iter()
-        .any(|service| service.parsed_tls_mode == Some(EndpointTlsMode::Terminate));
-    let any_manual_cert_files = validated_services
-        .iter()
-        .any(|service| service.has_manual_cert_files);
-
-    if acme_present && any_manual_cert_files {
-        messages.push("[acme] and service[].cert-file/key-file are mutually exclusive".to_owned());
-    }
-    if acme_present && !has_terminating_service {
-        messages.push(
-            "[acme] requires at least one [[service]] entry with tls-mode = \"terminate\""
-                .to_owned(),
-        );
-    }
-
     let acme_config = if acme_present {
-        acme.and_then(|acme| validate_prepared_endpoint_acme_settings(acme, &mut messages))
-            .map(|(email, state_directory)| EndpointAcmeConfig {
-                email,
-                state_directory: state_directory.path,
-                state_directory_was_defaulted: state_directory.was_defaulted,
+        acme.and_then(|acme| validate_prepared_acme_settings(acme, &mut messages))
+            .map(|acme| EndpointAcmeConfig {
+                email: acme.email,
+                directory: acme.directory,
+                directory_ca_file: acme.directory_ca_file,
+                state_directory: acme.state_directory.path,
+                state_directory_was_defaulted: acme.state_directory.was_defaulted,
             })
     } else {
         None
@@ -891,24 +883,6 @@ pub(crate) fn validate_prepared_endpoint_config(
     }
 }
 
-fn validate_prepared_endpoint_acme_settings(
-    raw: PreparedEndpointAcmeConfig,
-    messages: &mut Vec<String>,
-) -> Option<(String, ValidatedAcmeStateDirectory)> {
-    let email = raw.email.unwrap_or_else(|| {
-        messages.push("acme.email is required".to_owned());
-        String::new()
-    });
-    let state_directory =
-        validate_prepared_acme_state_directory("acme.state-dir", raw.state_directory, messages);
-
-    if email.is_empty() || state_directory.is_none() {
-        return None;
-    }
-
-    Some((email, state_directory.expect("validated state directory")))
-}
-
 fn validate_prepared_relay_manual_cert_settings(
     cert_file: PathBuf,
     key_file: PathBuf,
@@ -930,22 +904,48 @@ fn validate_prepared_relay_manual_cert_settings(
     Some((cert_file, key_file))
 }
 
-fn validate_prepared_relay_acme_settings(
-    raw: PreparedRelayAcmeConfig,
-    messages: &mut Vec<String>,
-) -> Option<(String, ValidatedAcmeStateDirectory)> {
-    let email = raw.email.unwrap_or_else(|| {
-        messages.push("acme.email is required".to_owned());
-        String::new()
-    });
-    let state_directory =
-        validate_prepared_acme_state_directory("acme.state-dir", raw.state_directory, messages);
+/// Validated `[acme]` settings shared by the Endpoint and the Relay.
+struct ValidatedAcmeSettings {
+    email: Option<String>,
+    directory: String,
+    directory_ca_file: Option<PathBuf>,
+    state_directory: ValidatedAcmeStateDirectory,
+}
 
-    if email.is_empty() || state_directory.is_none() {
+/// Every `[acme]` key is optional for both roles. An absent email registers the ACME account
+/// without a contact; an explicit empty string is rejected so a blank template value is not
+/// mistaken for an intentional contactless account.
+fn validate_prepared_acme_settings(
+    acme: PreparedAcmeConfig,
+    messages: &mut Vec<String>,
+) -> Option<ValidatedAcmeSettings> {
+    let initial_message_count = messages.len();
+    if acme.email.as_deref() == Some("") {
+        messages.push(
+            "acme.email must not be empty; omit it to register the ACME account without a contact"
+                .to_owned(),
+        );
+    }
+    let directory = acme
+        .directory
+        .unwrap_or_else(|| crate::acme::DEFAULT_ACME_DIRECTORY.to_owned());
+    if let Err(error) = crate::acme::validate_directory_url(&directory) {
+        messages.push(format!("acme.directory {error}"));
+    }
+    let directory_ca_file = acme
+        .directory_ca_file
+        .map(|path| validate_ca_file_field("acme.directory-ca-file", path, messages));
+    let state_directory =
+        validate_prepared_acme_state_directory("acme.state-dir", acme.state_directory, messages);
+    if messages.len() != initial_message_count {
         return None;
     }
-
-    Some((email, state_directory.expect("validated state directory")))
+    Some(ValidatedAcmeSettings {
+        email: acme.email,
+        directory,
+        directory_ca_file: directory_ca_file.flatten(),
+        state_directory: state_directory?,
+    })
 }
 
 fn validate_prepared_acme_state_directory(
@@ -1147,17 +1147,6 @@ fn validate_prepared_endpoint_service(
     if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
         messages.push("service[].tls-mode = \"terminate\" requires explicit hostnames".to_owned());
     }
-    if acme_present
-        && parsed_tls_mode == Some(EndpointTlsMode::Terminate)
-        && public_hostnames
-            .valid_hostnames
-            .iter()
-            .any(PublicHostnamePattern::is_wildcard)
-    {
-        messages.push(crate::endpoint::WILDCARD_ACME_MESSAGE.to_owned());
-    }
-
-    let has_manual_cert_files = raw.cert_file.is_some() || raw.key_file.is_some();
     let mut cert_valid = true;
     let mut certificate = None;
 
@@ -1176,7 +1165,7 @@ fn validate_prepared_endpoint_service(
                         .to_owned(),
                 );
                 cert_valid = false;
-            } else if !acme_present {
+            } else {
                 let cert_file = validate_existing_file("service[].cert-file", cert_file, messages);
                 let key_file = validate_existing_file("service[].key-file", key_file, messages);
                 match (cert_file, key_file) {
@@ -1201,15 +1190,21 @@ fn validate_prepared_endpoint_service(
                 }
             }
         }
-        (None, None) => {
-            if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && !acme_present {
-                messages.push(
-                    "service[].cert-file and service[].key-file are required when tls-mode = \"terminate\" without [acme]"
-                        .to_owned(),
-                );
+        (None, None) if parsed_tls_mode == Some(EndpointTlsMode::Terminate) => {
+            // ACME issues exact hostnames only, so a wildcard always needs its own files.
+            if public_hostnames
+                .valid_hostnames
+                .iter()
+                .any(PublicHostnamePattern::is_wildcard)
+            {
+                messages.push(crate::endpoint::WILDCARD_ACME_MESSAGE.to_owned());
+                cert_valid = false;
+            } else if !acme_present {
+                messages.push(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
                 cert_valid = false;
             }
         }
+        (None, None) => {}
     }
 
     let settings = if public_hostnames.is_valid
@@ -1231,8 +1226,6 @@ fn validate_prepared_endpoint_service(
     ValidatedEndpointService {
         settings,
         public_hostnames: public_hostnames.valid_hostnames,
-        parsed_tls_mode,
-        has_manual_cert_files,
     }
 }
 
@@ -1599,7 +1592,7 @@ pub(crate) fn collect_relay_unknown_field_messages(document: &toml::Value) -> Ve
     );
 
     if let Some(acme) = relay.get("acme").and_then(toml::Value::as_table) {
-        push_unknown_table_fields(acme, &["email", "state-dir"], &mut messages);
+        push_unknown_table_fields(acme, ACME_FIELDS, &mut messages);
     }
 
     if let Some(tunnels) = relay.get("tunnel").and_then(toml::Value::as_array) {
@@ -1644,7 +1637,7 @@ pub(crate) fn collect_endpoint_unknown_field_messages(document: &toml::Value) ->
     );
 
     if let Some(acme) = endpoint.get("acme").and_then(toml::Value::as_table) {
-        push_unknown_table_fields(acme, &["email", "state-dir"], &mut messages);
+        push_unknown_table_fields(acme, ACME_FIELDS, &mut messages);
     }
 
     if let Some(services) = endpoint.get("service").and_then(toml::Value::as_array) {
@@ -1669,6 +1662,9 @@ pub(crate) fn collect_endpoint_unknown_field_messages(document: &toml::Value) ->
     messages
 }
 
+/// `[acme]` keys, shared by `relay.toml` and `config.toml`.
+const ACME_FIELDS: &[&str] = &["email", "directory", "directory-ca-file", "state-dir"];
+
 fn push_unknown_table_fields(
     table: &toml::Table,
     known_fields: &[&str],
@@ -1681,10 +1677,12 @@ fn push_unknown_table_fields(
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct RawAcmeConfig {
     pub(crate) email: Option<String>,
+    pub(crate) directory: Option<String>,
+    pub(crate) directory_ca_file: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
 }
 

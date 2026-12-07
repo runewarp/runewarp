@@ -17,6 +17,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::ServeArgs) -> Com
         control,
         ca_file,
         log_format,
+        acme,
     } = command;
 
     let runtime = EndpointRuntimeArgs {
@@ -25,6 +26,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::ServeArgs) -> Com
         control_address: control,
         ca_file,
         log_format: log_format.map(Into::into),
+        acme,
     };
     let config = resolve_endpoint_config_from_cli(config, runtime)
         .map_err(wrap_endpoint_config_resolution_error)?;

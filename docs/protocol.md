@@ -271,7 +271,7 @@ When a WebTransport Visitor stream arrives:
    a. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
 8. If the matched Service has `tls-mode = "terminate"`:
-   a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` (manual path) or from `[acme]` (ACME path, exact hostnames only). Certificate lookup follows the same order, so an exact Service's certificate wins over a wildcard Service's. If `[acme]` is in use and the certificate for that hostname is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
+   a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path, exact hostnames only). One Endpoint can mix both paths across Services. Certificate lookup follows the same order, so an exact Service's certificate wins over a wildcard Service's. If the ACME path serves that hostname and its certificate is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
    b. Open a TCP connection to the selected `service[].backend` with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
 
@@ -282,7 +282,7 @@ Notes:
 - the ClientHello may span multiple reads on both TCP and Tunnel streams
 - the parser must accumulate bytes until the TLS record is complete before attempting to extract SNI
 - `service[].backend` must point at a TLS-terminating backend when `tls-mode = "passthrough"`; it receives plaintext when `tls-mode = "terminate"`
-- when `[acme]` is configured in `config.toml`, `acme-tls/1` challenge connections for **Public hostnames** arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
+- when `[acme]` is configured in `config.toml` (or `serve --acme` supplies it), `acme-tls/1` challenge connections for the **Public hostnames** of Terminate-mode Services without their own files arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
 - Endpoint ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
 
 ## Stream lifecycle

@@ -88,7 +88,7 @@ fn validate_host_port(value: &str, address: &str) -> Result<(), String> {
         port
     };
     match port.parse::<u16>() {
-        Ok(port) if port != 0 => Ok(()),
+        Ok(number) if number != 0 && port.bytes().all(|byte| byte.is_ascii_digit()) => Ok(()),
         _ => Err(format!(
             "`{value}` has an invalid port `{port}`; use 1-65535"
         )),
@@ -107,56 +107,4 @@ fn is_hostname(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{EndpointTlsMode, parse_service_target};
-
-    #[test]
-    fn accepts_hostnames_and_ip_literals() {
-        for (value, mode, address) in [
-            (
-                "tcp://localhost:80",
-                EndpointTlsMode::Terminate,
-                "localhost:80",
-            ),
-            (
-                "TLS://10.0.0.1:443",
-                EndpointTlsMode::Passthrough,
-                "10.0.0.1:443",
-            ),
-            (
-                "tls://[fe80::1]:65535",
-                EndpointTlsMode::Passthrough,
-                "[fe80::1]:65535",
-            ),
-            (
-                "tcp://app_1.internal.:8080",
-                EndpointTlsMode::Terminate,
-                "app_1.internal.:8080",
-            ),
-        ] {
-            let target = parse_service_target(value).expect(value);
-            assert_eq!((target.mode, target.address.as_str()), (mode, address));
-        }
-    }
-
-    #[test]
-    fn rejects_malformed_addresses() {
-        for value in [
-            "tcp://",
-            "tcp://host",
-            "tcp://:80",
-            "tcp://host:",
-            "tcp://host:65536",
-            "tcp://host:80/path",
-            "tcp://user@host:80",
-            "tcp://[::1:80",
-            "tcp://[not-v6]:80",
-            "tcp://bad host:80",
-        ] {
-            assert!(parse_service_target(value).is_err(), "{value}");
-        }
-    }
 }

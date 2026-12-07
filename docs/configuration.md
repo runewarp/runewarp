@@ -73,9 +73,9 @@ Passing `--hostname`, `--control`, `--ca-file`, `--log-format`, or `--acme` befo
 
 Flags apply on top of a selected file, and the same way in CLI-only mode:
 
-- `--relays <HOSTNAME[:PORT][,...]>` takes one comma-separated list and replaces root `relays` before validation in Static mode (rejected when Managed mode is active). Repeating `--relays` is an error.
+- `--relays <HOSTNAME[:PORT][,...]>` takes one comma-separated list and replaces root `relays` before validation in Static mode (rejected when Managed mode is active), logging `endpoint config: --relays replaces the config file's relays list` when the file set it. Repeating `--relays` is an error.
 - `--control` replaces root `control` before validation and enables Managed mode (rejected when root `relays` or `--relays` is set)
-- `--service` is repeatable; each value is one Service in the [compact grammar](usage.md#services-from-flags). Any `--service` replaces every `[[service]]` in the selected file before validation, even a malformed one, and startup logs `endpoint config: --service replaces the config file's service list` when the file had any. Its `cert-file` and `key-file` paths resolve relative to the current working directory.
+- `--service` is repeatable; each value is one Service in the [compact grammar](usage.md#services-from-flags). Any `--service` removes every `[[service]]` from the selected file before any check, so the file's Services are never validated, and startup logs `endpoint config: --service replaces the config file's service list` when the file had any. Its `cert-file` and `key-file` paths resolve relative to the current working directory.
 - `--ca-file` replaces root `ca-file` before validation (resolved relative to the current working directory)
 - `--log-format` replaces root `log-format`
 - `--acme` adds an empty `[acme]` table (all [defaults](#acme-acme)) when the selected `config.toml` has none, and leaves a configured `[acme]` unchanged
@@ -380,7 +380,7 @@ A Terminate-mode Service with neither its own files nor `[acme]` fails validatio
 - `service[].proxy-protocol`, when present, must be `"v2"`.
 - `service[].backend` and the `--service` target must be `tcp://HOST:PORT` or `tls://HOST:PORT`. `quic://`, `udp://`, and `dtls://` are reserved and rejected; `http://` and `https://` are rejected with a hint to use `tcp://` or `tls://`; other schemes, a missing scheme, port `0`, an unbracketed IPv6 address, and a comma-separated target list (reserved) are rejected.
 - A `config.toml` that still sets `service[].tls-mode`, or a `backend` without a scheme, fails with the new spelling: `tls-mode = "terminate"` becomes `backend = "tcp://HOST:PORT"`, and a bare `backend = "HOST:PORT"` becomes `backend = "tls://HOST:PORT"`.
-- `--service` errors name the flag and the offending value. Its compact grammar rejects missing targets, empty hostnames or pieces, unknown or repeated options, a piece after an option that takes one value, values containing `=` or whitespace, and `?` or `&`. Duplicate normalized hostnames across `--service` values are rejected, and an invalid hostname error reminds you to quote wildcards.
+- `--service` errors name the flag and the offending value. Its compact grammar rejects missing targets, empty hostnames or pieces, unknown or repeated options, a piece after an option that takes one value, values containing `=` or whitespace, and `?`, `&`, braces, or other shell metacharacters. Duplicate normalized hostnames across `--service` values are rejected, and an invalid hostname error reminds you to quote wildcards.
 - All explicit files and directories must exist and be readable at startup, except an omitted `acme.state-dir`, which defaults to XDG state and is created after validation succeeds.
 
 ### Endpoint TLS termination validation

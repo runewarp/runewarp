@@ -19,13 +19,24 @@ pub(crate) struct ServiceItem {
 
 const OPTIONS: &str = "proxy-protocol, cert-file or key-file";
 
+/// `?`, `&`, braces and other shell metacharacters. `*` (wildcard hostnames) and `[]` (IPv6
+/// targets) stay allowed.
+const SHELL_METACHARACTERS: &[char] = &[
+    '?', '&', '{', '}', '(', ')', ';', '|', '<', '>', '$', '`', '\'', '"', '\\', '!',
+];
+
 /// Splits one item. The error is the reason alone; callers name the flag and value.
 pub(crate) fn parse_service_item(item: &str) -> Result<ServiceItem, String> {
     if item.chars().any(char::is_whitespace) {
         return Err("values cannot contain whitespace".to_owned());
     }
-    if item.contains(['?', '&']) {
-        return Err("`?` and `&` are not accepted; add options as ,key=value".to_owned());
+    if let Some(character) = item
+        .chars()
+        .find(|character| SHELL_METACHARACTERS.contains(character))
+    {
+        return Err(format!(
+            "`{character}` is not accepted; add options as ,key=value and keep shell metacharacters out of values"
+        ));
     }
     let pieces = item.split(',').collect::<Vec<_>>();
     if pieces.iter().any(|piece| piece.is_empty()) {
@@ -92,39 +103,4 @@ fn set_once<T>(slot: &mut Option<T>, key: &str, value: T) -> Result<(), String> 
         return Err(format!("option `{key}` is given twice"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::{ServiceItem, parse_service_item};
-
-    #[test]
-    fn splits_hostnames_target_and_options() {
-        assert_eq!(
-            parse_service_item(
-                "a.example.test,b.example.test=tcp://h:80,cert-file=c.pem,key-file=k.pem"
-            ),
-            Ok(ServiceItem {
-                hostnames: Some(vec![
-                    "a.example.test".to_owned(),
-                    "b.example.test".to_owned()
-                ]),
-                backend: "tcp://h:80".to_owned(),
-                proxy_protocol: None,
-                cert_file: Some(PathBuf::from("c.pem")),
-                key_file: Some(PathBuf::from("k.pem")),
-            })
-        );
-        assert_eq!(
-            parse_service_item("tls://h:443,proxy-protocol="),
-            Ok(ServiceItem {
-                hostnames: None,
-                backend: "tls://h:443".to_owned(),
-                proxy_protocol: Some(String::new()),
-                ..ServiceItem::default()
-            })
-        );
-    }
 }

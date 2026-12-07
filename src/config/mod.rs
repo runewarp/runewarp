@@ -798,10 +798,11 @@ pub(crate) fn validate_prepared_endpoint_config(
         .filter(|path| validate_identity_key_file("identity-key", path, &mut messages).is_some());
 
     let service_count = services.len();
-    let omitted_service_hostnames = services
+    let catch_all_services = services
         .iter()
         .filter(|service| service.hostnames.is_none())
-        .count();
+        .map(|service| service.flag_item.clone())
+        .collect::<Vec<_>>();
     // Malformed `--service` items already reported their own errors.
     if service_count == 0 && !services_from_flags {
         messages.push("at least one [[service]] entry is required".to_owned());
@@ -810,12 +811,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         .into_iter()
         .map(|service| validate_prepared_endpoint_service(service, acme_present, &mut messages))
         .collect::<Vec<_>>();
-    validate_endpoint_service_shapes(
-        service_count,
-        omitted_service_hostnames,
-        services_from_flags,
-        &mut messages,
-    );
+    validate_endpoint_service_shapes(service_count, &catch_all_services, &mut messages);
     validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
 
     let acme_config = if acme_present {
@@ -1538,19 +1534,23 @@ fn validate_unique_relay_hostnames(
     }
 }
 
+/// A Catch-all Service must be the only Service. `catch_all_services` holds the `--service`
+/// item of each Service without hostnames, or `None` for a `[[service]]` table.
 fn validate_endpoint_service_shapes(
     service_count: usize,
-    omitted_service_hostnames: usize,
-    services_from_flags: bool,
+    catch_all_services: &[Option<String>],
     messages: &mut Vec<String>,
 ) {
-    if service_count > 1 && omitted_service_hostnames > 0 {
-        messages.push(if services_from_flags {
-            "--service without a hostname makes the Catch-all Service, which must be the only Service"
-                .to_owned()
-        } else {
-            "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
-                .to_owned()
+    if service_count < 2 {
+        return;
+    }
+    for flag_item in catch_all_services {
+        messages.push(match flag_item {
+            Some(item) => format!(
+                "--service \"{item}\": without a hostname makes the Catch-all Service, which must be the only Service"
+            ),
+            None => "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
+                .to_owned(),
         });
     }
 }
@@ -1827,7 +1827,8 @@ pub(crate) struct RawEndpointConfig {
 pub(crate) struct RawServiceConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<String>,
-    pub(crate) tls_mode: Option<String>,
+    /// Removed; any value is kept only to report its migration hint.
+    pub(crate) tls_mode: Option<toml::Value>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,

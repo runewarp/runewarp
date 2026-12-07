@@ -322,6 +322,8 @@ backend = "tls://backend.internal:443"
 
 [[service]]
 hostnames = ["broken.example.test"]
+backend = 443
+tls-mode = false
 "#,
     )?;
 
@@ -341,6 +343,38 @@ hostnames = ["broken.example.test"]
         "override.internal:8443"
     );
     assert_eq!(settings.replaced_file_lists, vec!["service"]);
+    Ok(())
+}
+
+#[test]
+fn relays_flag_replacing_the_file_list_is_recorded_for_the_startup_log()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let identity_key = tempdir.path().join("endpoint-identity/identity.key");
+    write_identity_material(&identity_key)?;
+    fs::write(
+        tempdir.path().join("config.toml"),
+        "relays = [\"file.example.test\"]\n\n[[service]]\nbackend = \"tls://127.0.0.1:443\"\n",
+    )?;
+    let resolve = |services: Vec<String>| {
+        resolve_selected_endpoint_config(
+            SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
+            &EndpointRuntimeArgs {
+                relay_addresses: vec!["flag.example.test".to_owned()],
+                services,
+                ..EndpointRuntimeArgs::default()
+            },
+            &EndpointConfigResolutionDefaults {
+                identity_key: identity_key.clone(),
+            },
+        )
+    };
+
+    assert_eq!(resolve(Vec::new())?.replaced_file_lists, vec!["relays"]);
+    assert_eq!(
+        resolve(vec!["tls://127.0.0.1:8443".to_owned()])?.replaced_file_lists,
+        vec!["relays", "service"]
+    );
     Ok(())
 }
 
@@ -585,7 +619,7 @@ fn service_flag_without_hostnames_is_the_sole_tls_catch_all() -> Result<(), Box<
     )
     .unwrap_err();
     assert!(
-        error.contains("--service without a hostname makes the Catch-all Service, which must be the only Service"),
+        error.contains("--service \"tls://127.0.0.1:8443\": without a hostname makes the Catch-all Service, which must be the only Service"),
         "{error}"
     );
     Ok(())
@@ -678,11 +712,11 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tls://127.0.0.1:443?proxy-protocol=v2",
-            "`?` and `&` are not accepted; add options as ,key=value",
+            "`?` is not accepted; add options as ,key=value",
         ),
         (
             "app.example.test=tls://127.0.0.1:443,proxy-protocol=v2&x=y",
-            "`?` and `&` are not accepted",
+            "`&` is not accepted",
         ),
         (
             "app.example.test=tls://127.0.0.1:443,cert-file=a=b",
@@ -701,6 +735,14 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
             "whitespace",
         ),
         (
+            "app.example.test=tcp://127.0.0.1:80,cert-file={a}.crt,key-file=a.key",
+            "`{` is not accepted",
+        ),
+        (
+            "app.example.test=tls://127.0.0.1:+443",
+            "invalid port `+443`",
+        ),
+        (
             "app.example.test=http://127.0.0.1:8096",
             "use tcp://HOST:PORT",
         ),
@@ -708,12 +750,17 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
             "app.example.test=tls://127.0.0.1:443,proxy-protocol=v1",
             "proxy-protocol must be \"v2\"",
         ),
+        // An empty value is kept as given, so the key's own validation reports it.
+        (
+            "app.example.test=tls://127.0.0.1:443,proxy-protocol=",
+            "proxy-protocol must be \"v2\"",
+        ),
         (
             "app.example.test=tls://127.0.0.1:443,cert-file=app.crt",
             "cert-file and key-file must both be set or both omitted",
         ),
         (
-            "bad!host.example.test=tls://127.0.0.1:443",
+            "bad..host.example.test=tls://127.0.0.1:443",
             "quote wildcard hostnames in the shell, e.g. '*.example.com'",
         ),
     ] {

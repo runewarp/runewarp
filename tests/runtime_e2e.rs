@@ -4392,14 +4392,26 @@ backend = "tls://127.0.0.1:9"
         .with_no_client_auth();
     client_tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(client_tls_config));
-    let tcp_stream = TcpStream::connect(visitor_addr).await.unwrap();
-    let mut tls_stream = connector
-        .connect(
-            ServerName::try_from("app.example.test").unwrap(),
-            tcp_stream,
-        )
-        .await
-        .unwrap();
+    // The cached certificate is installed asynchronously, so retry the trusted handshake.
+    let mut tls_stream = timeout(Duration::from_secs(5), async {
+        loop {
+            let attempt = async {
+                let tcp_stream = TcpStream::connect(visitor_addr).await?;
+                connector
+                    .connect(
+                        ServerName::try_from("app.example.test").unwrap(),
+                        tcp_stream,
+                    )
+                    .await
+            };
+            match attempt.await {
+                Ok(tls_stream) => return tls_stream,
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a trusted handshake within the deadline");
     tls_stream
         .write_all(b"GET / HTTP/1.1\r\nHost: app.example.test\r\n\r\n")
         .await

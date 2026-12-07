@@ -110,9 +110,17 @@ fn prepare_selected_config_endpoint_config(
     runtime: &EndpointRuntimeArgs,
     default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    let document = load_config_document(&path, "endpoint")
+    let mut document = load_config_document(&path, "endpoint")
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
-    let service_block_count = selected_service_block_count(&document);
+    let mut replaced_file_lists = Vec::new();
+    // `--service` replaces the file's Services before any check, so the shadowed list is
+    // never validated, even when it would not deserialize.
+    if !runtime.services.is_empty()
+        && let Some(table) = document.as_table_mut()
+        && table.remove("service").is_some()
+    {
+        replaced_file_lists.push("service");
+    }
     let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
     let mut raw = deserialize_document::<RawEndpointConfig>(&path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
@@ -138,20 +146,14 @@ fn prepare_selected_config_endpoint_config(
         if !runtime.relay_addresses.is_empty() && runtime.control_address.is_none() {
             extra_messages.push("--relays may not be used in managed mode".to_owned());
         }
-    } else if !runtime.relay_addresses.is_empty() {
-        raw.relays = Some(runtime.relay_addresses.clone());
+    } else if !runtime.relay_addresses.is_empty()
+        && raw
+            .relays
+            .replace(runtime.relay_addresses.clone())
+            .is_some()
+    {
+        replaced_file_lists.insert(0, "relays");
     }
-
-    let replaced_file_lists = if runtime.services.is_empty() {
-        Vec::new()
-    } else {
-        raw.service = Vec::new();
-        if service_block_count > 0 {
-            vec!["service"]
-        } else {
-            Vec::new()
-        }
-    };
 
     let mut prepared = prepare_raw_endpoint_config(
         Some(path),
@@ -347,7 +349,10 @@ fn prepare_endpoint_service(
     PreparedEndpointServiceConfig {
         hostnames: raw.hostnames,
         backend: raw.backend,
-        removed_tls_mode: raw.tls_mode,
+        removed_tls_mode: raw.tls_mode.map(|value| match value {
+            toml::Value::String(value) => value,
+            value => value.to_string(),
+        }),
         flag_item: None,
         proxy_protocol: raw.proxy_protocol,
         cert_file: raw.cert_file.map(|path| {
@@ -365,14 +370,6 @@ fn prepare_endpoint_service(
             }
         }),
     }
-}
-
-fn selected_service_block_count(document: &toml::Value) -> usize {
-    document
-        .as_table()
-        .and_then(|table| table.get("service"))
-        .and_then(toml::Value::as_array)
-        .map_or(0, Vec::len)
 }
 
 fn select_endpoint_config_with_default(

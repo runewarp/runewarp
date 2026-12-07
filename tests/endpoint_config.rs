@@ -1081,6 +1081,13 @@ fn service_backend_without_scheme_or_with_tls_mode_fails_with_the_new_spelling()
         assert!(!error.contains("needs a scheme"), "{error}");
     }
 
+    let error =
+        load_backend_target("backend = \"tls://localhost:8443\"\ntls-mode = false").unwrap_err();
+    assert!(
+        error.contains("service[].tls-mode was removed; the backend scheme sets the mode"),
+        "{error}"
+    );
+
     let error = load_backend_target(
         "hostnames = [\"app.example.test\"]\nbackend = \"tcp://localhost:8080\"\ntls-mode = \"terminate\"",
     )
@@ -1098,4 +1105,53 @@ fn catch_all_service_must_use_tls() {
         error.contains("tcp:// (Terminate mode) requires explicit hostnames; a Catch-all Service must use tls://"),
         "{error}"
     );
+}
+
+#[test]
+fn service_backend_accepts_hostnames_and_ip_literals_case_insensitively() {
+    for (backend, mode, address) in [
+        (
+            "TLS://10.0.0.1:443",
+            EndpointTlsMode::Passthrough,
+            "10.0.0.1:443",
+        ),
+        (
+            "tls://[fe80::1]:65535",
+            EndpointTlsMode::Passthrough,
+            "[fe80::1]:65535",
+        ),
+        (
+            "tls://app_1.internal.:8443",
+            EndpointTlsMode::Passthrough,
+            "app_1.internal.:8443",
+        ),
+    ] {
+        assert_eq!(
+            load_backend_target(&format!("backend = \"{backend}\"")),
+            Ok((mode, address.to_owned())),
+            "{backend}"
+        );
+    }
+}
+
+#[test]
+fn service_backend_rejects_malformed_host_port() {
+    for backend in [
+        "tls://",
+        "tls://host",
+        "tls://:443",
+        "tls://host:",
+        "tls://host:65536",
+        "tls://host:443/path",
+        "tls://user@host:443",
+        "tls://[::1:443",
+        "tls://[not-v6]:443",
+        "tls://bad host:443",
+    ] {
+        let error = load_backend_target(&format!("backend = \"{backend}\"")).unwrap_err();
+        assert!(
+            error.contains(&format!("service[].backend `{backend}`")),
+            "{backend}: {error}"
+        );
+    }
 }

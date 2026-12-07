@@ -114,7 +114,7 @@ runewarp run --relays relay.example.com --acme \
 
 With `--acme`, the Endpoint registers an account with Let's Encrypt, which accepts the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/), and every issued hostname appears in public Certificate Transparency logs. Keep a hostname private by giving its Service its own `cert-file` and `key-file` instead (see [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)).
 
-Two kinds of readiness show in the Endpoint's log. Tunnel readiness comes first: `endpoint ready: relay-address=<addr>` in Static mode, or `endpoint assignment convergence: status=converged` in Managed mode. HTTPS readiness follows once each hostname has a certificate: `endpoint acme certificate issued: public-hostname=<hostname>`, or `endpoint acme cached certificate ready` after a restart. Until then that hostname's TLS handshakes fail.
+Two kinds of readiness show in the Endpoint's log, and they are independent. Tunnel readiness: `endpoint ready: relay-address=<addr>` in Static mode, or `endpoint assignment convergence: status=converged` in Managed mode. Certificate readiness per hostname: `endpoint acme certificate issued: public-hostname=<hostname>` after first issuance, which needs the Tunnel connection for its challenge, or `endpoint acme cached certificate ready` at startup when a cached certificate is reused. Until a hostname has a certificate, its TLS handshakes fail. Confirm HTTPS readiness with `curl https://<hostname>/`.
 
 ### Static: your own Relay
 
@@ -351,7 +351,7 @@ Each value is `[HOST[,HOST...]=]TARGET[,key=value...]`, with commas as the only 
 - Hostnames come before `=`, and the target after it: `tcp://HOST:PORT` or `tls://HOST:PORT`. Bracket IPv6 literals: `tls://[::1]:8443`.
 - Options follow the target as `,key=value`, named after `[[service]]` keys: `proxy-protocol`, `cert-file`, and `key-file`. Paths resolve against the working directory.
 - A piece without `=` continues the list before it, so `a.example.com,b.example.com=…` lists two hostnames. A piece after an option that takes one value is an error.
-- Values cannot contain `,`, `=`, or whitespace; put such paths in `config.toml`. `?` and `&` are not accepted.
+- Values cannot contain `,`, `=`, or whitespace; put such paths in `config.toml`. `?`, `&`, braces, quotes, and other shell metacharacters are not accepted, so values other than wildcards need no quoting.
 - Without hostnames, the item is the sole Catch-all Service, which must use `tls://`.
 - Quote wildcard hostnames so the shell doesn't expand them: `--service '*.preview.example.com=tls://127.0.0.1:8443'`.
 

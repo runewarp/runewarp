@@ -83,7 +83,7 @@ The order matters: the unit fails to start until the identity key exists.
    journalctl -u runewarp-endpoint -f
    ```
 
-   The Endpoint logs `endpoint ready: relay-address=...` once its first Tunnel connection is up.
+   In Static mode the Endpoint logs `endpoint ready: relay-address=...` once its first Tunnel connection is up. In Managed mode it logs `endpoint assignment convergence: status=converged` once it has a Tunnel connection to every assigned Relay.
 
 Without `identity-key`, the Endpoint creates its own key on first start at `/var/lib/runewarp-endpoint/runewarp/identity.key`. The unit still requires `/etc/runewarp/identity.key`, so set `identity-key` as above.
 

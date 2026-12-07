@@ -100,4 +100,26 @@ class PackageLintTest < Minitest::Test
     refute(result.success?)
     assert_includes(result.stderr, "rpmlint could not check")
   end
+  # Lintian exits 1 only for a runtime failure, so its partial output proves nothing.
+  def test_fails_when_lintian_errors_after_printing_accepted_tags
+    result = lint(env: { "FAKE_LINTIAN_STATUS" => "1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "runewarp_#{VERSION}_arm64.deb: lintian could not check it (exit 1)")
+  end
+
+  def test_fails_when_rpmlint_exits_with_an_unknown_status
+    result = lint(env: { "FAKE_RPMLINT_STATUS" => "1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "rpmlint could not check it (exit 1)")
+  end
+
+  # Lintian 2.129 also exits 2, with no tags, when it cannot read the package.
+  def test_fails_when_lintian_cannot_read_a_package
+    result = lint(lintian: "runewarp_#{VERSION}_arm64.deb is not a readable file\n")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "lintian could not check it (exit 2)")
+  end
 end

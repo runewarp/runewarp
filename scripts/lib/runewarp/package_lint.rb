@@ -32,15 +32,22 @@ module Runewarp
       "explicit-lib-dependency" => "the libgcc dependency comes from the binary's DT_NEEDED"
     }.freeze
 
+    # Exit statuses a finished check can return: lintian exits 2 when it reports tags at its
+    # fail-on level (and also, with no tags, when it can't read the package) and 1 on a runtime
+    # error; rpmlint exits 64 for errors and 66 when badness exceeds its threshold. Any other
+    # status, or a signal, means the check didn't finish, whatever it printed.
+    LINTIAN_CHECKED = [0, 2].freeze
+    RPMLINT_CHECKED = [0, 64, 66].freeze
+
     def lint!(dir:, version:)
       Core.section("Linting Linux packages")
       ReleaseArchives::PACKAGE_TARGETS.keys.sort.each do |target|
         deb = ReleaseArchives.deb_name(version, target)
-        check!(deb, "lintian", ["lintian", "--tag-display-limit", "0", File.join(dir, deb)], ACCEPTED_LINTIAN_TAGS) do |output|
+        check!(deb, "lintian", ["lintian", "--tag-display-limit", "0", File.join(dir, deb)], ACCEPTED_LINTIAN_TAGS, LINTIAN_CHECKED) do |output|
           output.scan(/^[EWIXP]: runewarp(?: [^:]+)?: (\S+)/).flatten
         end
         rpm = ReleaseArchives.rpm_name(version, target)
-        check!(rpm, "rpmlint", ["rpmlint", File.join(dir, rpm)], ACCEPTED_RPMLINT_TAGS) do |output|
+        check!(rpm, "rpmlint", ["rpmlint", File.join(dir, rpm)], ACCEPTED_RPMLINT_TAGS, RPMLINT_CHECKED) do |output|
           Core.die("#{rpm}: rpmlint could not check it:\n#{output.strip}") unless output.match?(/^\s*1 packages and \d+ specfiles checked/)
 
           output.scan(/^runewarp\.\w+: [EW]: (\S+)/).flatten
@@ -49,10 +56,14 @@ module Runewarp
       Core.success("Linux packages raise only accepted lintian and rpmlint tags")
     end
 
-    def check!(name, tool, command, accepted)
+    def check!(name, tool, command, accepted, checked_statuses)
       output, status = Open3.capture2e(*command)
-      tags = yield(output).uniq.sort
-      Core.die("#{name}: #{tool} could not check it (exit #{status.exitstatus}):\n#{output.strip}") if tags.empty? && !status.success?
+      tags = checked_statuses.include?(status.exitstatus) ? yield(output).uniq.sort : []
+      # A failing status with no tags is a check that never ran, such as an unreadable package.
+      if tags.empty? && !status.success?
+        reason = status.exitstatus ? "exit #{status.exitstatus}" : "signal #{status.termsig}"
+        Core.die("#{name}: #{tool} could not check it (#{reason}):\n#{output.strip}")
+      end
 
       unexpected = tags - accepted.keys
       Core.die("#{name}: #{tool} reported #{unexpected.join(', ')}, which is not accepted:\n#{output.strip}") unless unexpected.empty?

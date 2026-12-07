@@ -41,7 +41,7 @@ You need:
 
 - a Linux host with a public IPv4 address for the Relay
 - TCP 443 and UDP 443 open on that host
-- an A record for the Relay (`relay.example.com`) pointing at the host; Endpoints dial Relays over IPv4
+- an A record for the Relay (`relay.example.com`) pointing at the host
 - a CNAME for each Public hostname (`app.example.com`) pointing at `relay.example.com`
 
 1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`. (`runewarp run` also creates it on first start, but the Relay needs the fingerprint first.)
@@ -119,7 +119,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    curl https://app.example.com/
    ```
 
-The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
 Every flag also has an environment variable, which suits containers and service managers. This starts the same Static Endpoint:
 

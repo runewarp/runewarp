@@ -525,32 +525,70 @@ pub struct PreparedEndpoint {
 
 type LoadedTerminationTls = (TerminationTlsConfigs, Vec<ManagedAcmeRuntime>);
 
+fn load_endpoint_quic_client_config(
+    config: &EndpointConfig,
+) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
+    let loaded_roots = load_root_store(&config.relay_trust)?;
+    let (cert_chain, private_key) = load_endpoint_identity_material(&config.identity_key)?;
+    let quic_client_config =
+        make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
+            .map_err(EndpointStartupError::QuicConfig)?;
+    Ok((quic_client_config, loaded_roots.native_root_error_count))
+}
+
+fn classify_endpoint_connect_error(
+    error: &EndpointConnectError,
+) -> crate::endpoint::dial::FailureClass {
+    use crate::endpoint::dial::{DialFailurePrecedence, FailureClass};
+    if error.is_unauthorized_endpoint_identity() {
+        return FailureClass::Retryable(DialFailurePrecedence::Unauthorized);
+    }
+    if matches!(
+        error,
+        EndpointConnectError::Tunnel(tunnel_error) if tunnel_error.is_wrong_generation()
+    ) {
+        return FailureClass::Retryable(DialFailurePrecedence::WrongGeneration);
+    }
+    if matches!(
+        error,
+        EndpointConnectError::Connect(quinn::ConnectError::InvalidServerName(_))
+    ) {
+        return FailureClass::Fatal;
+    }
+    FailureClass::Retryable(DialFailurePrecedence::Transport)
+}
+
 impl PreparedEndpoint {
-    pub async fn connect(
-        config: &EndpointConfig,
-        local_bind_addr: SocketAddr,
-    ) -> Result<Self, EndpointStartupError> {
+    /// Resolve every address for the first configured Relay address and dial using the same
+    /// dual-stack candidate ordering, QUIC handshake racing, and family-specific sockets as the
+    /// CLI worker path.
+    pub async fn connect(config: &EndpointConfig) -> Result<Self, EndpointStartupError> {
         let Some(relay_address) = config.relay_addresses.first() else {
             return Err(EndpointStartupError::NoConfiguredRelayAddress);
         };
-        let mut relay_addrs =
+        let resolved: Vec<SocketAddr> =
             lookup_host((relay_address.hostname().as_str(), relay_address.port()))
                 .await
-                .map_err(EndpointStartupError::Resolve)?;
-        let Some(relay_addr) = relay_addrs.next() else {
+                .map_err(EndpointStartupError::Resolve)?
+                .collect();
+        if resolved.is_empty() {
             return Err(EndpointStartupError::MissingRelayAddress {
                 relay_hostname: relay_address.hostname().to_string(),
             });
-        };
+        }
         let instance = EndpointInstancePrep::prepare(config).await?;
-        Self::connect_to_relay_address(
+        let candidates = crate::endpoint::dial::order_candidates(resolved, 0);
+        Self::connect_candidates(
             config,
             &instance,
-            local_bind_addr,
             relay_address,
-            relay_addr,
+            candidates,
+            None,
+            crate::endpoint::dial::bind_endpoint_udp_socket,
         )
         .await
+        .map(|(endpoint, _)| endpoint)
+        .map_err(|(error, _)| error)
     }
 
     pub async fn connect_to(
@@ -594,27 +632,138 @@ impl PreparedEndpoint {
         .await
     }
 
-    /// Opens one candidate Tunnel connection that must reach `expected_generation`.
+    /// Opens one Tunnel connection across ordered dual-stack `candidates`, loading trust and
+    /// identity material once for the entire attempt.
     ///
-    /// Behaves like [`Self::connect_to_relay_address`], except that a first event-stream
-    /// snapshot naming another generation fails the attempt before any Visitor credit.
-    pub(crate) async fn connect_candidate_to_relay_address(
+    /// Primary attempts (`expected_generation == None`) race QUIC handshakes across candidates
+    /// and run HTTP/3, event-stream gate, and WebTransport setup on the winner only. Managed
+    /// replacement candidates (`expected_generation == Some(_)`) walk `candidates` in order
+    /// through the generation check without racing.
+    pub(crate) async fn connect_candidates<BindSocket>(
         config: &EndpointConfig,
         instance: &Arc<EndpointInstancePrep>,
-        local_bind_addr: SocketAddr,
         relay_address: &RelayAddress,
-        relay_addr: SocketAddr,
-        expected_generation: crate::tunnel::RelayRuntimeGeneration,
-    ) -> Result<Self, EndpointStartupError> {
-        Self::connect_with_generation(
-            config,
-            instance,
-            local_bind_addr,
-            relay_address,
-            relay_addr,
-            Some(expected_generation),
-        )
-        .await
+        candidates: Vec<SocketAddr>,
+        expected_generation: Option<crate::tunnel::RelayRuntimeGeneration>,
+        bind_socket: BindSocket,
+    ) -> Result<(Self, SocketAddr), (EndpointStartupError, Vec<SocketAddr>)>
+    where
+        BindSocket: Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
+    {
+        let (quic_client_config, native_root_error_count) =
+            load_endpoint_quic_client_config(config).map_err(|e| (e, Vec::new()))?;
+        let hostname = relay_address.hostname().clone();
+        let bind_socket = Arc::new(bind_socket);
+
+        let (endpoint, winning_addr) = match expected_generation {
+            None => {
+                let server_name = hostname.as_str().to_owned();
+                let race = crate::endpoint::dial::race_candidates(
+                    candidates,
+                    crate::HANDSHAKE_TIMEOUT,
+                    crate::endpoint::dial::STAGGER_DELAY,
+                    {
+                        let bind_socket = Arc::clone(&bind_socket);
+                        let quic_client_config = quic_client_config.clone();
+                        let server_name = server_name.clone();
+                        move |relay_addr| {
+                            let bind_socket = Arc::clone(&bind_socket);
+                            let quic_client_config = quic_client_config.clone();
+                            let server_name = server_name.clone();
+                            async move {
+                                let socket =
+                                    bind_socket(relay_addr).map_err(EndpointConnectError::Bind)?;
+                                Endpoint::handshake_quic_with_socket(
+                                    socket,
+                                    relay_addr,
+                                    &server_name,
+                                    quic_client_config,
+                                )
+                                .await
+                            }
+                        }
+                    },
+                    classify_endpoint_connect_error,
+                    || EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut),
+                )
+                .await
+                .map_err(|failure| (EndpointStartupError::Connect(failure.error), failure.tried))?;
+
+                let (quinn_endpoint, connection) = race.value;
+                let endpoint = Endpoint::establish_routed_tunnel(
+                    quinn_endpoint,
+                    connection,
+                    &hostname,
+                    instance.services().to_vec(),
+                    instance.termination_tls_configs(),
+                    instance.stream_budget(),
+                    None,
+                )
+                .await
+                .map_err(|error| (EndpointStartupError::Connect(error), race.tried))?;
+                (endpoint, race.addr)
+            }
+            Some(expected_gen) => {
+                let walk = crate::endpoint::dial::walk_candidates(
+                    candidates,
+                    {
+                        let bind_socket = Arc::clone(&bind_socket);
+                        let quic_client_config = quic_client_config.clone();
+                        let hostname = hostname.clone();
+                        let instance = Arc::clone(instance);
+                        move |relay_addr| {
+                            let bind_socket = Arc::clone(&bind_socket);
+                            let quic_client_config = quic_client_config.clone();
+                            let hostname = hostname.clone();
+                            let instance = Arc::clone(&instance);
+                            async move {
+                                let socket =
+                                    bind_socket(relay_addr).map_err(EndpointConnectError::Bind)?;
+                                let (quinn_endpoint, connection) =
+                                    crate::quic::with_handshake_timeout(
+                                        Endpoint::handshake_quic_with_socket(
+                                            socket,
+                                            relay_addr,
+                                            hostname.as_str(),
+                                            quic_client_config,
+                                        ),
+                                        crate::HANDSHAKE_TIMEOUT,
+                                        || {
+                                            EndpointConnectError::Handshake(
+                                                quinn::ConnectionError::TimedOut,
+                                            )
+                                        },
+                                    )
+                                    .await?;
+                                Endpoint::establish_routed_tunnel(
+                                    quinn_endpoint,
+                                    connection,
+                                    &hostname,
+                                    instance.services().to_vec(),
+                                    instance.termination_tls_configs(),
+                                    instance.stream_budget(),
+                                    Some(expected_gen),
+                                )
+                                .await
+                            }
+                        }
+                    },
+                    classify_endpoint_connect_error,
+                )
+                .await
+                .map_err(|failure| (EndpointStartupError::Connect(failure.error), failure.tried))?;
+                (walk.value, walk.addr)
+            }
+        };
+
+        Ok((
+            Self {
+                endpoint,
+                native_root_error_count,
+                instance: Arc::clone(instance),
+            },
+            winning_addr,
+        ))
     }
 
     async fn connect_with_generation(
@@ -625,11 +774,8 @@ impl PreparedEndpoint {
         relay_addr: SocketAddr,
         expected_generation: Option<crate::tunnel::RelayRuntimeGeneration>,
     ) -> Result<Self, EndpointStartupError> {
-        let loaded_roots = load_root_store(&config.relay_trust)?;
-        let (cert_chain, private_key) = load_endpoint_identity_material(&config.identity_key)?;
-        let quic_client_config =
-            make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
-                .map_err(EndpointStartupError::QuicConfig)?;
+        let (quic_client_config, native_root_error_count) =
+            load_endpoint_quic_client_config(config)?;
         let endpoint =
             Endpoint::connect_with_services(crate::endpoint::RoutedEndpointConnectConfig {
                 local_bind_addr,
@@ -646,7 +792,7 @@ impl PreparedEndpoint {
 
         Ok(Self {
             endpoint,
-            native_root_error_count: loaded_roots.native_root_error_count,
+            native_root_error_count,
             instance: Arc::clone(instance),
         })
     }
@@ -2375,11 +2521,10 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let connect_error =
-            match PreparedEndpoint::connect(&settings, "127.0.0.1:0".parse().unwrap()).await {
-                Ok(_) => panic!("empty relay_addresses must not succeed"),
-                Err(error) => error,
-            };
+        let connect_error = match PreparedEndpoint::connect(&settings).await {
+            Ok(_) => panic!("empty relay_addresses must not succeed"),
+            Err(error) => error,
+        };
         assert!(matches!(
             connect_error,
             EndpointStartupError::NoConfiguredRelayAddress

@@ -155,6 +155,7 @@ where
         let (configured_relay_addr, run, hints, generation) = match outcome {
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr,
+                resolved_relay_addr: _,
                 run,
                 hints,
                 generation,
@@ -489,6 +490,7 @@ where
         *candidate = Candidate::Idle;
         let message = match outcome {
             TunnelAttemptOutcome::Connected {
+                resolved_relay_addr,
                 run,
                 hints,
                 generation,
@@ -507,6 +509,7 @@ where
                 }
                 crate::runtime_log::endpoint_tunnel_candidate_joined(
                     self.configured_relay_addr,
+                    resolved_relay_addr,
                     &target.to_string(),
                 );
                 self.candidate_backoff.reset_after_connected();
@@ -524,6 +527,7 @@ where
                 match failure.unclassified_message() {
                     Some(message) => crate::runtime_log::endpoint_tunnel_candidate_failed(
                         self.configured_relay_addr,
+                        &[],
                         delay_secs,
                         message,
                     ),
@@ -540,6 +544,7 @@ where
         let delay = self.candidate_backoff.next_delay();
         crate::runtime_log::endpoint_tunnel_candidate_failed(
             self.configured_relay_addr,
+            &[],
             display_delay_secs(delay),
             &message,
         );
@@ -676,6 +681,7 @@ pub fn connected_session_until(
 ) -> TunnelAttemptOutcome {
     TunnelAttemptOutcome::Connected {
         configured_relay_addr,
+        resolved_relay_addr: None,
         hints: watch::channel(ReplacementHint::default()).1,
         generation: RelayRuntimeGeneration::generate(),
         run: Box::new(move |shutdown| {
@@ -728,6 +734,7 @@ mod tests {
                     }
                     TunnelAttemptOutcome::Connected {
                         configured_relay_addr: "a.example.test:443".to_owned(),
+                        resolved_relay_addr: None,
                         hints: no_hints(),
                         generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |_shutdown| {
@@ -1135,6 +1142,7 @@ mod tests {
                     connected.fetch_add(1, Ordering::SeqCst);
                     TunnelAttemptOutcome::Connected {
                         configured_relay_addr: address.hostname().to_string(),
+                        resolved_relay_addr: None,
                         hints: no_hints(),
                         generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |shutdown| {

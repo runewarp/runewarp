@@ -4427,3 +4427,163 @@ backend = "tls://127.0.0.1:9"
     let _ = relay_task.await;
     let _ = endpoint_task.await;
 }
+
+#[tokio::test]
+async fn ipv6_loopback_end_to_end_through_production_runtimes() {
+    use std::net::Ipv6Addr;
+
+    let dir = tempdir().unwrap();
+    let (backend_cert, backend_key) = make_self_signed_cert("app.example.test");
+    let endpoint_identity = generate_endpoint_identity().unwrap();
+
+    // Start an IPv6-only TLS backend on [::1]:0.
+    let ipv6_loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    let backend_listener = TcpListener::bind(ipv6_loopback).await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    assert!(backend_addr.is_ipv6());
+    let backend_acceptor = TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![backend_cert.clone()],
+                private_key_from_der(&backend_key),
+            )
+            .unwrap(),
+    ));
+    let backend_task = tokio::spawn(async move {
+        let (tcp_stream, _) = backend_listener.accept().await.unwrap();
+        let mut tls_stream = backend_acceptor.accept(tcp_stream).await.unwrap();
+        let mut request = [0_u8; 4];
+        tls_stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+        tls_stream.write_all(b"pong").await.unwrap();
+        tls_stream.shutdown().await.unwrap();
+    });
+
+    // Generate fixture Relay certificate for `localhost` and Endpoint identity key.
+    write_relay_cert(dir.path(), "localhost").unwrap();
+    std::fs::write(
+        dir.path().join("endpoint.key"),
+        &endpoint_identity.private_key_pem,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("relay.toml"),
+        format!(
+            r#"
+hostname = "localhost"
+visitor-listeners = ["[::1]:0"]
+tunnel-listeners = ["[::1]:0"]
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
+"#,
+            endpoint_identity.endpoint_identity
+        ),
+    )
+    .unwrap();
+    let relay_config = load_relay_config(&dir.path().join("relay.toml")).unwrap();
+    let relay_runtime = runewarp::RelayRuntime::prepare(
+        &relay_config,
+        ipv6_loopback,
+        ipv6_loopback,
+        runewarp::RelayRuntimeGeneration::generate(),
+    )
+    .await
+    .unwrap();
+    let visitor_addr = relay_runtime.visitor_addr().unwrap();
+    let tunnel_addr = relay_runtime.tunnel_addr().unwrap();
+    assert!(visitor_addr.is_ipv6());
+    assert!(tunnel_addr.is_ipv6());
+    let relay_shutdown = relay_runtime.shutdown();
+    let relay_task = tokio::spawn(async move {
+        relay_runtime.run().await.unwrap();
+    });
+
+    // Start Endpoint through the production EndpointRuntime entry point.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            r#"
+relays = ["localhost:{}"]
+ca-file = "relay.crt"
+identity-key = "endpoint.key"
+
+[[service]]
+hostnames = ["app.example.test"]
+backend = "tls://[::1]:{}"
+"#,
+            tunnel_addr.port(),
+            backend_addr.port()
+        ),
+    )
+    .unwrap();
+    let endpoint_config = load_endpoint_config(&dir.path().join("config.toml")).unwrap();
+    let endpoint_runtime = runewarp::EndpointRuntime::prepare(&endpoint_config, localhost(0))
+        .await
+        .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<ShutdownMode>();
+
+    let endpoint_fut = async move {
+        endpoint_runtime
+            .run(async move { Ok(shutdown_rx.await.unwrap_or(ShutdownMode::Fast)) })
+            .await
+            .unwrap();
+    };
+    let visitor_fut = async move {
+        // Visitor connects over IPv6 loopback to the named Public hostname.
+        let mut visitor_roots = RootCertStore::empty();
+        visitor_roots.add(backend_cert).unwrap();
+        let visitor_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(visitor_roots)
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(visitor_tls);
+        let mut tls_stream = timeout(Duration::from_secs(5), async {
+            loop {
+                let attempt = async {
+                    let tcp_stream = TcpStream::connect(visitor_addr).await?;
+                    connector
+                        .connect(
+                            ServerName::try_from("app.example.test").unwrap(),
+                            tcp_stream,
+                        )
+                        .await
+                };
+                match attempt.await {
+                    Ok(stream) => return stream,
+                    Err(_) => sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("Visitor connects over IPv6 loopback once Endpoint tunnel is up");
+
+        tls_stream.write_all(b"ping").await.unwrap();
+        let mut response = [0_u8; 4];
+        timeout(Duration::from_secs(5), tls_stream.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, b"pong");
+
+        backend_task.await.unwrap();
+        let _ = shutdown_tx.send(ShutdownMode::Fast);
+    };
+
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(endpoint_fut, visitor_fut);
+    })
+    .await
+    .expect("IPv6 loopback E2E finishes promptly");
+
+    relay_shutdown.begin_fast();
+    timeout(Duration::from_secs(5), relay_task)
+        .await
+        .unwrap()
+        .unwrap();
+}

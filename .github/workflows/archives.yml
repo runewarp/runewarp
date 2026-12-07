@@ -1,8 +1,9 @@
 name: Release archives
 
 # Builds, smoke tests, packages and verifies the native release archives for one
-# source commit. Release calls it for the gated release commit; Archive check calls
-# it read-only for pull requests that change release automation.
+# source commit, then install-tests and lints the Linux packages and runs their systemd
+# units live. Release calls it for the gated release commit; Archive check calls it
+# read-only for pull requests that change release automation.
 on:
   workflow_call:
     inputs:
@@ -295,6 +296,13 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
 
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ inputs.release_commit }}
+
       - name: Download verified release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -306,4 +314,84 @@ jobs:
           path: dist
 
       - name: Install-test packages on clean distros
-        run: ./scripts/release-archives smoke-packages --dir "$PWD/dist" --target "$TARGET" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+        run: ./scripts/release-archives smoke-packages --dir "$PWD/dist" --repo-root "$PWD/release-source" --target "$TARGET" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+
+  smoke-systemd:
+    name: Run ${{ matrix.target }} systemd units live
+    needs:
+      - verify
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-26.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ inputs.release_commit }}
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.bundle_artifact_id }}
+          run-id: ${{ needs.verify.outputs.bundle_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          path: dist
+
+      # Privileged containers boot a real systemd on debian:11 (the floor) and fedora:latest.
+      - name: Run the packaged units under systemd
+        run: ./scripts/release-archives smoke-systemd --dir "$PWD/dist" --repo-root "$PWD/release-source" --target "$TARGET" --version "$RELEASE_VERSION"
+
+  lint-packages:
+    name: Lint Linux packages
+    needs:
+      - verify
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.bundle_artifact_id }}
+          run-id: ${{ needs.verify.outputs.bundle_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          path: dist
+
+      - name: Install package linters
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lintian rpmlint rpm
+
+      - name: Lint Linux packages
+        run: ./scripts/release-archives lint-packages --dir "$PWD/dist" --version "$RELEASE_VERSION"

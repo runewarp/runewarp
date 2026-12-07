@@ -1,0 +1,48 @@
+# Runewarp Endpoint (runewarp run). Installed disabled. Write /etc/runewarp/config.toml and
+# provision /etc/runewarp/identity.key first, then: systemctl enable --now runewarp-endpoint
+# Customize with systemctl edit runewarp-endpoint; see docs/service-manager.md.
+[Unit]
+Description=Runewarp Endpoint
+Documentation=https://github.com/runewarp/runewarp/blob/main/docs/service-manager.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/runewarp run -c /etc/runewarp/config.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=90s
+LimitNOFILE=131072
+
+DynamicUser=yes
+ConfigurationDirectory=runewarp
+StateDirectory=runewarp-endpoint
+StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=%S/runewarp-endpoint XDG_STATE_HOME=%S/runewarp-endpoint
+LoadCredential=identity.key:/etc/runewarp/identity.key
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

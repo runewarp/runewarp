@@ -181,7 +181,35 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ needs.verify.outputs.bundle_run_id }}", download.dig("with", "run-id"))
     assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
     assert_equal("error", download.dig("with", "digest-mismatch"))
-    assert_includes(steps.fetch("Install-test packages on clean distros")["run"], "./scripts/release-archives smoke-packages --dir \"$PWD/dist\" --target \"$TARGET\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
+    assert_equal("${{ inputs.release_commit }}", steps.fetch("Check out release source").dig("with", "ref"))
+    assert_includes(steps.fetch("Install-test packages on clean distros")["run"], "./scripts/release-archives smoke-packages --dir \"$PWD/dist\" --repo-root \"$PWD/release-source\" --target \"$TARGET\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
+  end
+
+  # The live systemd test and the package linters gate the bundle in every caller, release
+  # included, because a failed job fails the reusable workflow.
+  def test_systemd_units_run_live_on_both_architectures_and_packages_are_linted
+    live = archives_jobs.fetch("smoke-systemd")
+    steps = steps_named(live)
+
+    assert_equal(["verify"], live["needs"])
+    assert_equal({ "contents" => "read", "actions" => "read" }, live["permissions"])
+    assert_equal(
+      [
+        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
+      ],
+      live.dig("strategy", "matrix", "include")
+    )
+    assert_operator(live["timeout-minutes"], :<=, 30)
+    assert_equal("${{ inputs.release_commit }}", steps.fetch("Check out release source").dig("with", "ref"))
+    assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", steps.fetch("Download verified release bundle").dig("with", "artifact-ids"))
+    assert_includes(steps.fetch("Run the packaged units under systemd")["run"], "./scripts/release-archives smoke-systemd --dir \"$PWD/dist\" --repo-root \"$PWD/release-source\" --target \"$TARGET\" --version \"$RELEASE_VERSION\"")
+
+    lint = archives_jobs.fetch("lint-packages")
+    lint_steps = steps_named(lint)
+    assert_equal(["verify"], lint["needs"])
+    assert_includes(lint_steps.fetch("Install package linters")["run"], "lintian rpmlint rpm")
+    assert_includes(lint_steps.fetch("Lint Linux packages")["run"], "./scripts/release-archives lint-packages --dir \"$PWD/dist\" --version \"$RELEASE_VERSION\"")
   end
 
   def test_release_builds_archives_from_the_gated_commit_through_the_shared_workflow
@@ -251,6 +279,7 @@ class WorkflowContractTest < Minitest::Test
       ["docker-rehearsal/Check out the repository", "refs/heads/main"],
       ["homebrew-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["aur-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["aur-candidate/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["docker-candidate/Check out the repository", "${{ github.sha }}"],
       ["github-release/Check out the repository", "${{ github.sha }}"]
     ]
@@ -272,7 +301,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -985,7 +1014,10 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ needs.archives.outputs.bundle_run_id }}", download.dig("with", "run-id"))
     assert_equal("error", download.dig("with", "digest-mismatch"))
 
+    assert_equal("${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}", steps.fetch("Check out release source").dig("with", "ref"))
     validate_run = steps.fetch("Validate AUR candidate packages")["run"]
+    assert_equal(2, validate_run.scan('--repo-root "$PWD/release-source"').length)
+    assert_unit_checks(validate_run, units_dir: '"$PWD/release-source/packaging/systemd"')
     assert_includes(validate_run, "useradd -m builder")
     assert_includes(validate_run, "./scripts/render-aur-package")
     assert_includes(validate_run, "file://$PWD/dist")
@@ -1001,6 +1033,15 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(stage["if"], "needs.aur-candidate.result == 'success'")
   end
 
+  # Both units install from the release source's bytes and are gone after removal.
+  def assert_unit_checks(run, units_dir:)
+    assert_includes(run, "units_dir=#{units_dir}")
+    assert_includes(run, 'cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit"')
+    assert_includes(run, 'test ! -e "/usr/lib/systemd/system/$unit"')
+    assert_operator(run.index('cmp "$units_dir/$unit"'), :<, run.rindex("pacman -Rns --noconfirm"))
+    assert_operator(run.rindex('test ! -e "/usr/lib/systemd/system/$unit"'), :>, run.rindex("pacman -Rns --noconfirm"))
+  end
+
   def test_archive_check_runs_aur_candidate_on_packaging_prs
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths")
@@ -1008,6 +1049,7 @@ class WorkflowContractTest < Minitest::Test
 
     %w[
       .github/workflows/publish.yml
+      packaging/systemd/**
       packaging/aur/runewarp-bin/PKGBUILD.erb
       packaging/aur/runewarp/PKGBUILD.erb
       scripts/render-aur-package
@@ -1030,6 +1072,7 @@ class WorkflowContractTest < Minitest::Test
 
     assert_includes(steps_named(candidate).fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
     validate_run = steps_named(candidate).fetch("Validate AUR candidate packages")["run"]
+    assert_unit_checks(validate_run, units_dir: '"$PWD/packaging/systemd"')
     assert_includes(validate_run, "file://$work_dir/source.git")
     assert_includes(validate_run, "makepkg --printsrcinfo")
     assert_includes(validate_run, "runuser -u builder -- namcap")
@@ -1062,6 +1105,17 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(validate_step["run"], "runuser -u builder -- namcap")
     assert_includes(validate_step["run"], "pacman -U --noconfirm")
     assert_includes(validate_step["run"], "pacman -Rns --noconfirm")
+    assert_unit_checks(validate_step["run"], units_dir: '"$PWD/release-source/packaging/systemd"')
+
+    # Recovery dispatches run main's automation; the verified release commit picks the contract.
+    [aur, aur_dry, verify_pub].each do |job|
+      assert_equal("${{ needs.verify-release.outputs.release_commit }}", steps_named(job).fetch("Check out release source").dig("with", "ref"))
+    end
+    [aur_steps.fetch("Validate AUR package"), aur_steps.fetch("Publish AUR package"), steps_named(aur_dry).fetch("Validate AUR package"), steps_named(aur_dry).fetch("Dry-run AUR package publish")].each do |step|
+      assert_equal(2, step["run"].scan('--repo-root "$PWD/release-source"').length, step["name"])
+      refute_includes(step["run"], '--repo-root "$PWD" ')
+    end
+    assert_includes(steps_named(verify_pub).fetch("Verify published archives and packages")["run"], '--repo-root "$PWD/release-source"')
 
     publish_step = aur_steps.fetch("Publish AUR package")
     assert_equal("${{ secrets.AUR_SSH_PRIVATE_KEY }}", publish_step.dig("env", "AUR_SSH_PRIVATE_KEY"))
@@ -1099,6 +1153,7 @@ class WorkflowContractTest < Minitest::Test
     triggers = workflow.fetch(true)
     expected_paths = %w[
       packaging/aur/runewarp-git/**
+      packaging/systemd/**
       Cargo.toml
       Cargo.lock
       build.rs
@@ -1149,6 +1204,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(validate_run, "/usr/bin/runewarp --version")
     assert_includes(validate_run, '[[ "$actual" != "runewarp "* || "$actual" == *$\'\n\'* ]]')
     assert_includes(validate_run, "pacman -Rns --noconfirm runewarp-git")
+    assert_unit_checks(validate_run, units_dir: '"$PWD/packaging/systemd"')
 
     publish = aur_git_jobs.fetch("publish")
     assert_equal(["validate"], publish["needs"])

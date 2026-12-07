@@ -114,6 +114,8 @@ module Runewarp
       Core.die("pkgdesc cannot contain single quotes: #{pkgdesc.inspect}") if pkgdesc.include?("'")
       homepage = HOMEPAGE
       license = LICENSE
+      # repo_root is the release source: an older release keeps its unit-less recipe.
+      systemd_units = ReleaseContract.for_source(repo_root).systemd_units.keys
 
       if pkg == "runewarp-bin"
         base = url_base.to_s.strip.sub(%r{/+\z}, "")

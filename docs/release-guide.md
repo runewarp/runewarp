@@ -58,7 +58,7 @@ Use the `Release` workflow's manual form when you want a non-publishing rehearsa
 4. Confirm the workflow summary shows rehearsal mode, the workflow ref, the release source ref, the release commit, the candidate image digest recorded by `Images`, the planned Docker tags, and the rendered release notes preview.
 5. Confirm `Rehearse Docker Hub index comparison` passed the planned-index dry-run check against the commit's recorded `Images` index.
 6. Confirm the crates.io existence probe completed before the dry-run publish step. While crates.io publishing is paused, confirm the dry-run step was skipped and the pause check printed its reason.
-7. Confirm the `Release archives` jobs passed: all three builds and native smoke tests, the clean-distro binary runs for both Linux architectures, `Verify release archives`, and per-architecture package install smoke (`smoke-packages`).
+7. Confirm the `Release archives` jobs passed: all three builds and native smoke tests, the clean-distro binary runs for both Linux architectures, `Verify release archives`, per-architecture package install smoke (`smoke-packages`), the live systemd run of the packaged units (`smoke-systemd`), and package linting (`lint-packages`).
 8. Treat any rehearsal failure as a release-prep problem. Fix the candidate on `main`, let `CI` and `Images` go green again, and rerun the rehearsal.
 
 Rehearsal runs outside the `release` environment with no secrets. It validates release metadata and rehearsal gates, runs `cargo publish --dry-run`, looks up the `main` commit's recorded `Images` index digest for the planned-index dry-run comparison, and builds and verifies fresh archives. It does not run signed-tag or prior-CI/Nix gates, does not verify full image lineage (provenance, both platforms, or `--version` probe), and does not sign images, create Docker tags, publish the crate, attest archives, or stage a GitHub Release. A real tag run rebuilds the archives; rehearsal bytes are never released.
@@ -116,6 +116,8 @@ Once a release is published, dispatching `.github/workflows/publish.yml` (`Publi
 3. Confirm the dry run succeeds, then re-dispatch with `dry_run: false` for the needed targets.
 
 `Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips committing when `Formula/runewarp.rb` is unchanged (pushing only a verified pending publisher commit if a prior push failed in the same checkout, while workflow runs always start from a fresh clone; `--dry-run` checks local content without contacting the remote) and refuses to downgrade below the version the tap already holds. `aur` preflights AUR RPC ownership against `AUR_ACCOUNT`, skips committing when every tracked file is unchanged, bumps `pkgrel` for same-version packaging-only changes, and refuses to downgrade below the version already published on the AUR. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
+
+Recovery works for releases cut before the systemd units existed. `aur`, `aur-dry-run` and `verify-published` check out the verified release commit and take the [release contract generation](release-automation.md#release-contract-generations) from it, so a pre-unit release renders, validates and verifies without units, while a newer one must carry them.
 
 ## Homebrew tap
 

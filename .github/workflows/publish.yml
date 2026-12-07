@@ -479,6 +479,13 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
       - name: Download release checksum manifest
         if: matrix.package == 'runewarp-bin'
         env:
@@ -509,6 +516,8 @@ jobs:
           }
           trap cleanup EXIT
 
+          # The verified release commit decides whether the package carries the systemd units.
+          units_dir="$PWD/release-source/packaging/systemd"
           pkg_dir="$work_dir/$PACKAGE"
           mkdir -p "$pkg_dir"
           if [ "$PACKAGE" = "runewarp-bin" ]; then
@@ -518,7 +527,7 @@ jobs:
               --aur-account "$AUR_ACCOUNT" \
               --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
               --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
-              --repo-root "$PWD" \
+              --repo-root "$PWD/release-source" \
               --out "$pkg_dir/PKGBUILD"
           else
             ./scripts/render-aur-package \
@@ -527,7 +536,7 @@ jobs:
               --aur-account "$AUR_ACCOUNT" \
               --commit "$RELEASE_COMMIT" \
               --git-url "https://github.com/${REPOSITORY}.git" \
-              --repo-root "$PWD" \
+              --repo-root "$PWD/release-source" \
               --out "$pkg_dir/PKGBUILD"
           fi
 
@@ -561,7 +570,17 @@ jobs:
             printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
             exit 1
           fi
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            if [ -d "$units_dir" ]; then
+              cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "$PACKAGE" "$unit" >&2; exit 1; }
+            else
+              test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s installed %s, but the release predates the units\n' "$PACKAGE" "$unit" >&2; exit 1; }
+            fi
+          done
           pacman -Rns --noconfirm "$PACKAGE"
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s remained after uninstall\n' "$unit" >&2; exit 1; }
+          done
 
       - name: Publish AUR package
         shell: bash
@@ -589,7 +608,7 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
                 --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
-                --repo-root "$PWD" \
+                --repo-root "$PWD/release-source" \
                 "${create_args[@]}"
           else
             runuser -m -u builder -- env HOME=/home/builder \
@@ -599,7 +618,7 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --commit "$RELEASE_COMMIT" \
                 --git-url "https://github.com/${REPOSITORY}.git" \
-                --repo-root "$PWD" \
+                --repo-root "$PWD/release-source" \
                 "${create_args[@]}"
           fi
 
@@ -630,6 +649,13 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
       - name: Download release checksum manifest
         if: matrix.package == 'runewarp-bin'
         env:
@@ -660,6 +686,8 @@ jobs:
           }
           trap cleanup EXIT
 
+          # The verified release commit decides whether the package carries the systemd units.
+          units_dir="$PWD/release-source/packaging/systemd"
           pkg_dir="$work_dir/$PACKAGE"
           mkdir -p "$pkg_dir"
           if [ "$PACKAGE" = "runewarp-bin" ]; then
@@ -669,7 +697,7 @@ jobs:
               --aur-account "$AUR_ACCOUNT" \
               --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
               --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
-              --repo-root "$PWD" \
+              --repo-root "$PWD/release-source" \
               --out "$pkg_dir/PKGBUILD"
           else
             ./scripts/render-aur-package \
@@ -678,7 +706,7 @@ jobs:
               --aur-account "$AUR_ACCOUNT" \
               --commit "$RELEASE_COMMIT" \
               --git-url "https://github.com/${REPOSITORY}.git" \
-              --repo-root "$PWD" \
+              --repo-root "$PWD/release-source" \
               --out "$pkg_dir/PKGBUILD"
           fi
 
@@ -712,7 +740,17 @@ jobs:
             printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
             exit 1
           fi
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            if [ -d "$units_dir" ]; then
+              cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "$PACKAGE" "$unit" >&2; exit 1; }
+            else
+              test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s installed %s, but the release predates the units\n' "$PACKAGE" "$unit" >&2; exit 1; }
+            fi
+          done
           pacman -Rns --noconfirm "$PACKAGE"
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s remained after uninstall\n' "$unit" >&2; exit 1; }
+          done
 
       - name: Dry-run AUR package publish
         shell: bash
@@ -739,7 +777,7 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --manifest "$PWD/dist/runewarp-${RELEASE_VERSION}-sha256sums.txt" \
                 --url-base "https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}" \
-                --repo-root "$PWD" \
+                --repo-root "$PWD/release-source" \
                 "${create_args[@]}" \
                 --dry-run
           else
@@ -750,7 +788,7 @@ jobs:
                 --aur-account "$AUR_ACCOUNT" \
                 --commit "$RELEASE_COMMIT" \
                 --git-url "https://github.com/${REPOSITORY}.git" \
-                --repo-root "$PWD" \
+                --repo-root "$PWD/release-source" \
                 "${create_args[@]}" \
                 --dry-run
           fi
@@ -783,13 +821,20 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
       - name: Verify published archives and packages
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
           TARGET: ${{ matrix.target }}
-        run: ./scripts/verify-published-packages --tag "$RELEASE_TAG" --repository "$REPOSITORY" --target "$TARGET"
+        run: ./scripts/verify-published-packages --tag "$RELEASE_TAG" --repo-root "$PWD/release-source" --repository "$REPOSITORY" --target "$TARGET"
 
       - name: Set up Docker Buildx
         if: matrix.target == 'x86_64-unknown-linux-gnu' && needs.verify-release.outputs.image_ref != '' && needs.verify-release.outputs.dry_run == 'false'

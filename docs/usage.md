@@ -16,6 +16,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Tunnels from flags](#tunnels-from-flags)
 - [Settings from flags and the environment](#settings-from-flags-and-the-environment)
 - [Run in Docker](#run-in-docker)
+- [Run under systemd](#run-under-systemd)
 - [Run a Managed Relay](#run-a-managed-relay)
 - [Evaluate with the Docker example](#evaluate-with-the-docker-example)
 - [Metrics and traces](#metrics-and-traces)
@@ -169,7 +170,7 @@ On a host with a public IP:
 - create an A record, an AAAA record, or both for the **Relay hostname** (`relay.example.com`) pointing to the host; see [IPv6 and no-domain deployments](#ipv6-and-no-domain-deployments) for IPv6-only hosts and setups without a purchased domain
 - point each **Public hostname** at the Relay hostname with a CNAME (or at the same IP)
 - allow inbound TCP 443 (Visitors and ACME) and UDP 443 (Endpoint Tunnel connections); `visitor-listeners` and `tunnel-listeners` change the bind addresses
-- let the Relay bind port 443: run it as root, in a container that maps the ports, or grant the binary `CAP_NET_BIND_SERVICE` with `sudo setcap cap_net_bind_service=+ep "$(command -v runewarp)"`
+- let the Relay bind port 443: use the [packaged systemd unit](service-manager.md#relay), run it as root, in a container that maps the ports, or grant the binary `CAP_NET_BIND_SERVICE` with `sudo setcap cap_net_bind_service=+ep "$(command -v runewarp)"`
 - behind NAT, a load balancer, or port mapping, forward both transports to the configured listeners
 
 For bursty Visitor traffic, check the kernel's listen-queue cap. Each Visitor listener requests a backlog of 4,096, which the kernel clamps to `net.core.somaxconn` on Linux (default 4,096) or `kern.ipc.somaxconn` on macOS (default 128). On macOS, a burst beyond the cap resets connections before the Relay accepts them.
@@ -243,7 +244,7 @@ runewarp relay
 runewarp run
 ```
 
-`runewarp relay` uses `relay.toml` and `runewarp run` uses `config.toml` when it exists; without one, each starts from [flags and the environment](#settings-from-flags-and-the-environment) alone. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
+To run either role as a system service, see [Run under systemd](#run-under-systemd). `runewarp relay` uses `relay.toml` and `runewarp run` uses `config.toml` when it exists; without one, each starts from [flags and the environment](#settings-from-flags-and-the-environment) alone. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
 
 The Endpoint logs `endpoint ready: relay-address=relay.example.com:443` once its first Tunnel connection is up.
 
@@ -567,6 +568,10 @@ Create both host directories first (`mkdir -p ~/.local/share/runewarp ~/.local/s
 On Linux, `network_mode: host` lets the container reach a backend on `127.0.0.1` unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `network_mode` and target a container on the same Compose network (`tls://<service>:8443`), or on Docker Desktop `tls://host.docker.internal:8443`.
 
 A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too.
+
+## Run under systemd
+
+The `.deb`, `.rpm` and AUR packages install `runewarp-endpoint.service` and `runewarp-relay.service`, disabled. They read `/etc/runewarp/config.toml` and `/etc/runewarp/relay.toml`, run as an unprivileged dynamic user, and take private keys as systemd credentials. The [service-manager guide](service-manager.md) covers setup per role, overrides, upgrades and removal.
 
 ## Run a Managed Relay
 

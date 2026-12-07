@@ -1120,8 +1120,9 @@ async fn load_termination_tls_configs(
         ));
     }
 
-    let trust = crate::acme::acme_directory_trust(acme.directory_ca_file.as_deref())
-        .map_err(|error| format!("ACME directory trust: {error}"))?;
+    let client_config =
+        crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
+            .map_err(|error| format!("ACME directory trust: {error}"))?;
     let mut challenge_configs = HashMap::new();
     let mut acme_runtimes = Vec::new();
     for hostname in acme_hostnames {
@@ -1131,7 +1132,7 @@ async fn load_termination_tls_configs(
             acme.email.as_deref(),
             &acme.state_directory,
             &acme.directory,
-            trust.client_config.clone(),
+            client_config.clone(),
         );
         let tls_config: Arc<rustls::ServerConfig> =
             acme_state.default_rustls_config_with_provider(crate::crypto::provider());

@@ -973,6 +973,18 @@ fn endpoint_acme_rejects_an_invalid_directory_or_ca_file() {
             "acme.directory must be a valid https URL",
         ),
         (
+            r#"directory = "https://acme.example.test:bogus/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "https://acme.example.test:65536/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
+            r#"directory = "https://acme.example.test:0/dir""#,
+            "acme.directory must be a valid https URL",
+        ),
+        (
             r#"directory-ca-file = "missing.pem""#,
             "acme.directory-ca-file file not found",
         ),

@@ -26,46 +26,72 @@ pub(crate) type ManagedAcmeState = AcmeState<io::Error>;
 /// Checks that an ACME directory URL is an `https` URL with a host. RFC 8555 requires HTTPS.
 pub(crate) fn validate_directory_url(url: &str) -> Result<(), &'static str> {
     let uri: http::Uri = url.parse().map_err(|_| "must be a valid https URL")?;
-    if uri.scheme_str() != Some("https") || uri.host().is_none_or(str::is_empty) {
+    let Some(authority) = uri.authority() else {
+        return Err("must be a valid https URL");
+    };
+    if uri.scheme_str() != Some("https") || authority.host().is_empty() {
+        return Err("must be a valid https URL");
+    }
+    // `http::Uri` accepts any text after the host's colon, so check an explicit port here.
+    let has_port = authority
+        .as_str()
+        .rsplit_once(']')
+        .map_or(authority.as_str(), |(_, rest)| rest)
+        .contains(':');
+    if has_port && authority.port_u16().is_none_or(|port| port == 0) {
         return Err("must be a valid https URL");
     }
     Ok(())
 }
 
-/// Trust for an ACME directory: the roots and the client config that dials it.
-pub(crate) struct AcmeDirectoryTrust {
-    pub(crate) roots: Arc<RootCertStore>,
-    pub(crate) client_config: Arc<rustls::ClientConfig>,
-}
-
-/// Loads the roots for an ACME directory's TLS: every certificate in `directory_ca_file`, which
-/// replaces system roots, or the system roots when it is unset.
-pub(crate) fn acme_directory_trust(
+/// The client config that dials an ACME directory: it trusts every certificate in
+/// `directory_ca_file`, which replaces system roots, or the system roots when it is unset.
+pub(crate) fn acme_directory_client_config(
     directory_ca_file: Option<&Path>,
-) -> io::Result<AcmeDirectoryTrust> {
+) -> io::Result<Arc<rustls::ClientConfig>> {
     let roots = match directory_ca_file {
         Some(path) => validate_ca_bundle(path).map_err(io::Error::other)?,
-        None => {
-            let mut roots = RootCertStore::empty();
-            for certificate in rustls_native_certs::load_native_certs().certs {
-                roots.add(certificate).map_err(io::Error::other)?;
-            }
-            if roots.is_empty() {
-                return Err(io::Error::other("no system trust roots available for ACME"));
-            }
-            roots
-        }
+        None => system_roots()?,
     };
-    let roots = Arc::new(roots);
-    let client_config = Arc::new(
+    Ok(Arc::new(
         crate::crypto::client_config_builder()
-            .with_root_certificates(roots.clone())
+            .with_root_certificates(roots)
             .with_no_client_auth(),
-    );
-    Ok(AcmeDirectoryTrust {
-        roots,
-        client_config,
-    })
+    ))
+}
+
+/// The roots the Relay checks its issued certificate against: system roots plus every
+/// certificate in `directory_ca_file`, so a private CA's issuing root is trusted without
+/// dropping the public roots that the directory bundle replaces for directory TLS.
+pub(crate) fn acme_issued_certificate_roots(
+    directory_ca_file: Option<&Path>,
+) -> io::Result<RootCertStore> {
+    let mut roots = native_roots()?;
+    if let Some(path) = directory_ca_file {
+        roots
+            .roots
+            .extend(validate_ca_bundle(path).map_err(io::Error::other)?.roots);
+    }
+    if roots.is_empty() {
+        return Err(io::Error::other("no trust roots available for ACME"));
+    }
+    Ok(roots)
+}
+
+fn system_roots() -> io::Result<RootCertStore> {
+    let roots = native_roots()?;
+    if roots.is_empty() {
+        return Err(io::Error::other("no system trust roots available for ACME"));
+    }
+    Ok(roots)
+}
+
+fn native_roots() -> io::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in rustls_native_certs::load_native_certs().certs {
+        roots.add(certificate).map_err(io::Error::other)?;
+    }
+    Ok(roots)
 }
 
 /// Builds an ACME state for the given hostname set.
@@ -366,13 +392,13 @@ mod tests {
         use rustls_acme::acme::LETS_ENCRYPT_STAGING_DIRECTORY;
 
         let state_directory = tempfile::tempdir()?;
-        let trust = super::acme_directory_trust(None)?;
+        let client_config = super::acme_directory_client_config(None)?;
         let mut state = build_endpoint_acme_state(
             &["contactless-check.runewarp.invalid".to_owned()],
             None,
             state_directory.path(),
             LETS_ENCRYPT_STAGING_DIRECTORY,
-            trust.client_config,
+            client_config,
         );
         let error = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {

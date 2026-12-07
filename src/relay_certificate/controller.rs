@@ -54,7 +54,8 @@ impl RelayAcmeOptions {
 
     /// The default CLI mode for a Relay's `[acme]` settings: the configured directory, trusted
     /// through `acme.directory-ca-file` or system roots, and the public Relay-hostname TCP 443
-    /// challenge route. Those roots also validate the issued chain. Requests ownership at start.
+    /// challenge route. The issued chain validates against system roots plus that bundle.
+    /// Requests ownership at start.
     pub fn from_config(config: &crate::RelayConfig) -> io::Result<Self> {
         let crate::RelayCertificateConfig::Acme {
             directory,
@@ -66,17 +67,20 @@ impl RelayAcmeOptions {
                 "ACME controller requires Relay ACME configuration",
             ));
         };
-        let trust = crate::acme::acme_directory_trust(directory_ca_file.as_deref())?;
+        let client_config =
+            crate::acme::acme_directory_client_config(directory_ca_file.as_deref())?;
+        let issued_roots =
+            crate::acme::acme_issued_certificate_roots(directory_ca_file.as_deref())?;
         let validation = CertificateValidation::new(
             config.hostname.clone(),
-            trust.roots,
+            Arc::new(issued_roots),
             Duration::from_secs(24 * 3600),
             Duration::from_secs(3600),
         )?;
         let mut options = Self::new(
             validation,
             directory,
-            trust.client_config,
+            client_config,
             Arc::new(TcpChallengeRoute::default()),
         )?;
         options.request_ownership_on_start = true;

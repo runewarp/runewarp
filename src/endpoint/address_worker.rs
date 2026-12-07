@@ -524,6 +524,7 @@ where
                 match failure.unclassified_message() {
                     Some(message) => crate::runtime_log::endpoint_tunnel_candidate_failed(
                         self.configured_relay_addr,
+                        &[],
                         delay_secs,
                         message,
                     ),
@@ -540,6 +541,7 @@ where
         let delay = self.candidate_backoff.next_delay();
         crate::runtime_log::endpoint_tunnel_candidate_failed(
             self.configured_relay_addr,
+            &[],
             display_delay_secs(delay),
             &message,
         );

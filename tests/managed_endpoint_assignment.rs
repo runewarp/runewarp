@@ -806,9 +806,13 @@ async fn managed_endpoint_candidates_pause_while_retiring_and_never_count_toward
     let backend = spawn_tls_backend(&backend_cert, &backend_key, *b"pong").await;
     let mut harness = ManagedEndpointHarness::start(backend.0, backend_cert.clone()).await;
     let relay = harness.spawn_managed_relay_instance().await;
-    let forwarder =
-        udp_forwarder::UdpForwarder::start(first_localhost_address(0).await, relay.tunnel_addr)
-            .await;
+    // Bind a dual-stack wildcard socket so every address `localhost` resolves to reaches the
+    // forwarder immediately instead of waiting out the handshake timeout on an unbound family.
+    let forwarder = udp_forwarder::UdpForwarder::start(
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        relay.tunnel_addr,
+    )
+    .await;
     let address = format!("localhost:{}", forwarder.local_addr().port());
 
     harness.push_assignment("rev-1", &[&address]);

@@ -258,7 +258,9 @@ async fn tunnel_failures_set_error_status_and_unauthorized_attempts_do_not()
                 span.name == name && attribute(span, OUTCOME).as_deref() == Some(outcome)
             })
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Dual-stack dialing tries every address `localhost` resolves to; an unbound sibling
+        // family runs until the overall handshake budget expires.
+        let deadline = Instant::now() + crate::HANDSHAKE_TIMEOUT + Duration::from_secs(5);
         let spans = async {
             loop {
                 if let (Some(handshake_span), Some(attempt_span)) = (

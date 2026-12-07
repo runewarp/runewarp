@@ -180,10 +180,7 @@ backend = "tls://localhost:443"
     .unwrap();
 
     let settings = load_endpoint_config(&tempdir.path().join("config.toml")).unwrap();
-    let endpoint =
-        PreparedEndpoint::connect(&settings, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
-            .await
-            .unwrap();
+    let endpoint = PreparedEndpoint::connect(&settings).await.unwrap();
 
     assert_ne!(endpoint.local_addr().unwrap().port(), 0);
 

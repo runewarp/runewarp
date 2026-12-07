@@ -177,7 +177,7 @@ Relay ACME installs ordinary-serving and TCP challenge resolver wrappers at init
 - Visitor intake, QUIC handshakes, Relay ACME challenge handshakes, stream opening, active streams, and Endpoint stream handlers are bounded; overload rejects the newest work
 - the Relay serves its Visitor and Tunnel listeners fairly, and its finished intake and handshake tasks are removed while it runs
 - each effective **Relay address** has an independent connection and retry lifecycle, so one failure does not tear down healthy connections to other addresses
-- an Endpoint binds its QUIC socket to IPv4 and dials the first address DNS returns for each Relay hostname, so a Relay hostname whose first address is IPv6 does not connect
+- an Endpoint resolves every address for each **Relay hostname**, deduplicates and interleaves address families starting with the first answer's family, rotates the start position within each family on retries, and races at most two QUIC handshakes at a time (250 ms stagger, 10 s overall budget) over family-specific UDP sockets (`IPV6_V6ONLY` on IPv6) with no cached family preference; Managed replacement candidates walk the candidate list in order through the generation check without racing
 - a **Tunnel** remains available while one authenticated **Tunnel connection** is live; pooled connections use least-active placement with round-robin tie-breaking
 - a placed stream stays on its selected **Tunnel connection** and is never migrated
 - Static and Managed modes are mutually exclusive startup shapes; switching requires configuration replacement and process restart

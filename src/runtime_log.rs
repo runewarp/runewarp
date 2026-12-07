@@ -539,7 +539,7 @@ pub fn endpoint_tunnel_connecting(
     phase: EndpointTunnelPhase,
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
-    resolved_relay_addr: SocketAddr,
+    resolved_relay_addrs: &[SocketAddr],
 ) {
     emit(
         EventLevel::Info,
@@ -547,7 +547,7 @@ pub fn endpoint_tunnel_connecting(
             phase,
             attempt_kind,
             configured_relay_addr,
-            resolved_relay_addr,
+            resolved_relay_addrs,
         ),
     );
 }
@@ -556,7 +556,7 @@ pub fn endpoint_tunnel_connect_failed(
     phase: EndpointTunnelPhase,
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
-    resolved_relay_addr: SocketAddr,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
     error: &str,
 ) {
@@ -566,7 +566,7 @@ pub fn endpoint_tunnel_connect_failed(
             phase,
             attempt_kind,
             configured_relay_addr,
-            resolved_relay_addr,
+            tried_relay_addrs,
             next_retry_delay_secs,
             error,
         ),
@@ -574,7 +574,7 @@ pub fn endpoint_tunnel_connect_failed(
             phase,
             attempt_kind,
             configured_relay_addr,
-            resolved_relay_addr,
+            tried_relay_addrs,
             error,
         ),
         error,
@@ -684,6 +684,7 @@ pub fn endpoint_tunnel_retiring_closed(configured_relay_addr: &str) {
 pub fn endpoint_tunnel_unauthorized(
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
     error: &str,
 ) {
@@ -692,11 +693,13 @@ pub fn endpoint_tunnel_unauthorized(
         &endpoint_tunnel_unauthorized_line(
             attempt_kind,
             configured_relay_addr,
+            tried_relay_addrs,
             next_retry_delay_secs,
         ),
         endpoint_tunnel_unauthorized_detail_line(
             attempt_kind,
             configured_relay_addr,
+            tried_relay_addrs,
             next_retry_delay_secs,
             error,
         ),
@@ -973,29 +976,34 @@ pub fn endpoint_tunnel_candidate_starting(
 }
 
 /// A candidate reached another Relay runtime generation and was closed.
-pub fn endpoint_tunnel_candidate_rejected(configured_relay_addr: &str, next_retry_delay_secs: u64) {
+pub fn endpoint_tunnel_candidate_rejected(
+    configured_relay_addr: &str,
+    tried_relay_addrs: &[SocketAddr],
+    next_retry_delay_secs: u64,
+) {
     emit(
         EventLevel::Warn,
         &event_line(
             "endpoint tunnel candidate rejected",
-            [
-                ("relay-address", Cow::Borrowed(configured_relay_addr)),
-                ("reason", Cow::Borrowed("wrong-generation")),
-            ]
-            .into_iter()
-            .chain(next_retry_delay_field(next_retry_delay_secs)),
+            [("relay-address", Cow::Borrowed(configured_relay_addr))]
+                .into_iter()
+                .chain(tried_addresses_field(tried_relay_addrs))
+                .chain([("reason", Cow::Borrowed("wrong-generation"))])
+                .chain(next_retry_delay_field(next_retry_delay_secs)),
         ),
     );
 }
 
 pub fn endpoint_tunnel_candidate_failed(
     configured_relay_addr: &str,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
     error: &str,
 ) {
     let fields = || {
         [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
+            .chain(tried_addresses_field(tried_relay_addrs))
             .chain(next_retry_delay_field(next_retry_delay_secs))
     };
     emit_runtime_failure_with_debug_detail(
@@ -1664,11 +1672,23 @@ fn relay_tunnel_connection_dropped_detail_line(
     )
 }
 
+fn format_socket_addrs(addrs: &[SocketAddr]) -> String {
+    addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn tried_addresses_field(addrs: &[SocketAddr]) -> Option<(&'static str, Cow<'static, str>)> {
+    (!addrs.is_empty()).then(|| ("tried-addresses", Cow::Owned(format_socket_addrs(addrs))))
+}
+
 fn endpoint_tunnel_connecting_line(
     phase: EndpointTunnelPhase,
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
-    resolved_relay_addr: SocketAddr,
+    resolved_relay_addrs: &[SocketAddr],
 ) -> String {
     let event = match (phase, attempt_kind) {
         (EndpointTunnelPhase::Establishing, EndpointTunnelAttemptKind::Initial) => {
@@ -1686,7 +1706,7 @@ fn endpoint_tunnel_connecting_line(
             ("relay-address", Cow::Borrowed(configured_relay_addr)),
             (
                 "resolved-address",
-                Cow::Owned(resolved_relay_addr.to_string()),
+                Cow::Owned(format_socket_addrs(resolved_relay_addrs)),
             ),
         ]
         .into_iter()
@@ -1698,22 +1718,17 @@ fn endpoint_tunnel_connect_failed_line(
     _phase: EndpointTunnelPhase,
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
-    resolved_relay_addr: SocketAddr,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
     event_line_with_summary(
         "endpoint tunnel connection failed",
-        [
-            ("relay-address", Cow::Borrowed(configured_relay_addr)),
-            (
-                "resolved-address",
-                Cow::Owned(resolved_relay_addr.to_string()),
-            ),
-        ]
-        .into_iter()
-        .chain(endpoint_tunnel_attempt_field(attempt_kind))
-        .chain(next_retry_delay_field(next_retry_delay_secs)),
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
+            .into_iter()
+            .chain(tried_addresses_field(tried_relay_addrs))
+            .chain(endpoint_tunnel_attempt_field(attempt_kind))
+            .chain(next_retry_delay_field(next_retry_delay_secs)),
         summarize_error(error),
     )
 }
@@ -1741,10 +1756,15 @@ fn endpoint_tunnel_connected_line(
     resolved_relay_addr: SocketAddr,
 ) -> String {
     let _ = phase;
-    let _ = resolved_relay_addr;
     event_line(
         "endpoint tunnel connection connected",
-        [("relay-address", Cow::Borrowed(configured_relay_addr))],
+        [
+            ("relay-address", Cow::Borrowed(configured_relay_addr)),
+            (
+                "resolved-address",
+                Cow::Owned(resolved_relay_addr.to_string()),
+            ),
+        ],
     )
 }
 
@@ -1830,12 +1850,14 @@ fn endpoint_tunnel_disconnected_detail_line(
 fn endpoint_tunnel_unauthorized_line(
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
 ) -> String {
     event_line(
         "endpoint tunnel connection unauthorized",
         [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
+            .chain(tried_addresses_field(tried_relay_addrs))
             .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
     )
@@ -1844,6 +1866,7 @@ fn endpoint_tunnel_unauthorized_line(
 fn endpoint_tunnel_unauthorized_detail_line(
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
+    tried_relay_addrs: &[SocketAddr],
     next_retry_delay_secs: u64,
     error: &str,
 ) -> String {
@@ -1851,6 +1874,7 @@ fn endpoint_tunnel_unauthorized_detail_line(
         "endpoint tunnel connection unauthorized detail",
         [("relay-address", Cow::Borrowed(configured_relay_addr))]
             .into_iter()
+            .chain(tried_addresses_field(tried_relay_addrs))
             .chain(endpoint_tunnel_attempt_field(attempt_kind))
             .chain(next_retry_delay_field(next_retry_delay_secs)),
         error,
@@ -1873,20 +1897,15 @@ fn endpoint_tunnel_connect_failed_detail_line(
     _phase: EndpointTunnelPhase,
     attempt_kind: EndpointTunnelAttemptKind,
     configured_relay_addr: &str,
-    resolved_relay_addr: SocketAddr,
+    tried_relay_addrs: &[SocketAddr],
     error: &str,
 ) -> String {
     event_line_with_summary(
         "endpoint tunnel connection failed detail",
-        [
-            ("relay-address", Cow::Borrowed(configured_relay_addr)),
-            (
-                "resolved-address",
-                Cow::Owned(resolved_relay_addr.to_string()),
-            ),
-        ]
-        .into_iter()
-        .chain(endpoint_tunnel_attempt_field(attempt_kind)),
+        [("relay-address", Cow::Borrowed(configured_relay_addr))]
+            .into_iter()
+            .chain(tried_addresses_field(tried_relay_addrs))
+            .chain(endpoint_tunnel_attempt_field(attempt_kind)),
         error,
     )
 }
@@ -2549,9 +2568,10 @@ mod tests {
         let generation = crate::tunnel::RelayRuntimeGeneration::generate().to_string();
         let output = capture(LogLevel::Info, || {
             endpoint_tunnel_candidate_starting("a.example.test:443", &generation);
-            endpoint_tunnel_candidate_rejected("a.example.test:443", 2);
+            endpoint_tunnel_candidate_rejected("a.example.test:443", &[], 2);
             endpoint_tunnel_candidate_failed(
                 "a.example.test:443",
+                &[],
                 3,
                 "failed to connect: connection refused",
             );
@@ -2801,21 +2821,23 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_tunnel_lifecycle_logs_use_shared_field_style_and_trim_resolved_addresses() {
+    fn endpoint_tunnel_lifecycle_logs_use_shared_field_style_and_report_tried_and_winning_addresses()
+     {
         let configured_relay_addr = "tunnel.example.test:443";
+        let ipv6_relay_addr: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let output = capture(LogLevel::Info, || {
             endpoint_tunnel_connecting(
                 EndpointTunnelPhase::Establishing,
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
-                resolved_relay_addr,
+                &[resolved_relay_addr],
             );
             endpoint_tunnel_connect_failed(
                 EndpointTunnelPhase::Establishing,
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
-                resolved_relay_addr,
+                &[ipv6_relay_addr, resolved_relay_addr],
                 5,
                 "DNS timeout",
             );
@@ -2823,7 +2845,7 @@ mod tests {
                 EndpointTunnelPhase::Reconnecting,
                 EndpointTunnelAttemptKind::Retry,
                 configured_relay_addr,
-                resolved_relay_addr,
+                &[resolved_relay_addr],
             );
             endpoint_tunnel_connected(
                 EndpointTunnelPhase::Reconnecting,
@@ -2847,13 +2869,13 @@ mod tests {
             "INFO endpoint tunnel connection connecting: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
         ));
         assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: DNS timeout"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 tried-addresses=[2001:db8::1]:443,203.0.113.10:443 retry=initial next-retry-delay=5s: DNS timeout"
         ));
         assert!(output.contains(
             "INFO endpoint tunnel connection retrying: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=retry"
         ));
         assert!(output.contains(
-            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443"
+            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
         ));
         assert!(output.contains(
             "INFO endpoint tunnel connection retiring: relay-address=tunnel.example.test:443"
@@ -2867,9 +2889,6 @@ mod tests {
         ));
         assert!(output.contains(
             "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 next-retry-delay=5s: connection reset by peer"
-        ));
-        assert!(!output.contains(
-            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443 resolved-address="
         ));
         assert!(!output.contains(
             "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 resolved-address="
@@ -3027,7 +3046,7 @@ mod tests {
                 EndpointTunnelPhase::Establishing,
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
-                resolved_relay_addr,
+                &[resolved_relay_addr],
                 5,
                 "QUIC handshake failed: timed out",
             );
@@ -3044,7 +3063,7 @@ mod tests {
             "ERROR endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=initial next-retry-delay=5s: failed to resolve the Relay hostname"
         ));
         assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 tried-addresses=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
         ));
         assert!(output.contains(
             "WARN endpoint tunnel resolution failed: relay-address=tunnel.example.test:443 retry=retry next-retry-delay=5s: failed to resolve the Relay hostname"
@@ -3070,7 +3089,7 @@ mod tests {
                 EndpointTunnelPhase::Establishing,
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
-                resolved_relay_addr,
+                &[resolved_relay_addr],
                 5,
                 "QUIC handshake failed: timed out",
             );
@@ -3083,10 +3102,10 @@ mod tests {
             "DEBUG endpoint tunnel resolution failed detail: relay-address=tunnel.example.test:443 retry=initial: failed to resolve the Relay hostname: failed to lookup address information: nodename nor servname provided, or not known"
         ));
         assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
+            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 tried-addresses=203.0.113.10:443 retry=initial next-retry-delay=5s: QUIC handshake failed"
         ));
         assert!(output.contains(
-            "DEBUG endpoint tunnel connection failed detail: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=initial: QUIC handshake failed: timed out"
+            "DEBUG endpoint tunnel connection failed detail: relay-address=tunnel.example.test:443 tried-addresses=203.0.113.10:443 retry=initial: QUIC handshake failed: timed out"
         ));
     }
 
@@ -3186,6 +3205,7 @@ mod tests {
             endpoint_tunnel_unauthorized(
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
+                &[],
                 1,
                 "QUIC handshake failed: peer doesn't support any known protocol",
             );
@@ -3209,6 +3229,7 @@ mod tests {
             endpoint_tunnel_unauthorized(
                 EndpointTunnelAttemptKind::Initial,
                 configured_relay_addr,
+                &[],
                 1,
                 "QUIC handshake failed: invalid peer certificate: ApplicationVerificationFailure",
             );

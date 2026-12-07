@@ -27,6 +27,7 @@ rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs
 rustls-native-certs = "0.8.4"
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.11.0"
+socket2 = "0.6.5"
 time = "0.3.47"
 tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1.1.2"

@@ -1,6 +1,7 @@
 mod address_controller;
 mod address_worker;
 mod assignment_convergence;
+pub(crate) mod dial;
 mod managed_adapter;
 mod service;
 mod stream_limits;
@@ -145,6 +146,29 @@ impl EndpointConnectError {
 
 pub(crate) use crate::quic::is_tls_access_denied;
 
+/// Closes an owned `quinn::Endpoint` when dropped unless explicitly disarmed on success.
+///
+/// Used so losing raced handshakes and failed setup attempts close their QUIC socket promptly.
+struct ClosingEndpointGuard(Option<quinn::Endpoint>);
+
+impl ClosingEndpointGuard {
+    fn new(endpoint: quinn::Endpoint) -> Self {
+        Self(Some(endpoint))
+    }
+
+    fn disarm(mut self) -> Option<quinn::Endpoint> {
+        self.0.take()
+    }
+}
+
+impl Drop for ClosingEndpointGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.0.take() {
+            endpoint.close(quinn::VarInt::from_u32(0), b"");
+        }
+    }
+}
+
 impl Endpoint {
     pub async fn connect(config: EndpointConnectConfig) -> Result<Self, EndpointConnectError> {
         Self::connect_internal(
@@ -178,40 +202,59 @@ impl Endpoint {
         .await
     }
 
-    async fn connect_internal(
-        local_bind_addr: SocketAddr,
+    /// Perform only the QUIC/TLS handshake on an already-bound family-specific UDP socket.
+    ///
+    /// Dropping the returned future before completion closes and drops the underlying
+    /// `quinn::Endpoint`. Callers apply the handshake timeout or overall race budget.
+    pub(crate) async fn handshake_quic_with_socket(
+        socket: std::net::UdpSocket,
         relay_addr: SocketAddr,
-        server_name: String,
+        server_name: &str,
         quic_client_config: quinn::ClientConfig,
-        route_mode: EndpointRouteMode,
-        expected_generation: Option<RelayRuntimeGeneration>,
-    ) -> Result<Self, EndpointConnectError> {
-        let hostname = crate::RelayHostname::try_from(server_name.as_str()).map_err(|_| {
-            EndpointConnectError::Connect(quinn::ConnectError::InvalidServerName(
-                server_name.clone(),
-            ))
-        })?;
+    ) -> Result<(quinn::Endpoint, quinn::Connection), EndpointConnectError> {
         // The drivers outlive the `endpoint.tunnel_connect` span, so they must not adopt it.
-        let (endpoint, connecting) = crate::trace_export::outside_spans(|| {
+        let (endpoint_guard, connecting) = crate::trace_export::outside_spans(|| {
+            let runtime = quinn::default_runtime().ok_or_else(|| {
+                EndpointConnectError::Bind(io::Error::other("no async runtime found"))
+            })?;
             let mut endpoint =
-                quinn::Endpoint::client(local_bind_addr).map_err(EndpointConnectError::Bind)?;
+                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+                    .map_err(EndpointConnectError::Bind)?;
             endpoint.set_default_client_config(quic_client_config);
             let connecting = endpoint
-                .connect(relay_addr, &server_name)
-                .map_err(EndpointConnectError::Connect)?;
-            Ok::<_, EndpointConnectError>((endpoint, connecting))
+                .connect(relay_addr, server_name)
+                .map_err(EndpointConnectError::Connect);
+            match connecting {
+                Ok(connecting) => Ok((ClosingEndpointGuard::new(endpoint), connecting)),
+                Err(error) => {
+                    endpoint.close(quinn::VarInt::from_u32(0), b"");
+                    Err(error)
+                }
+            }
         })?;
 
-        let connection = with_handshake_timeout(connecting, HANDSHAKE_TIMEOUT, || {
-            quinn::ConnectionError::TimedOut
-        })
-        .await
-        .map_err(EndpointConnectError::Handshake)?;
-        let (services, termination_tls_configs, stream_budget) =
-            services_and_configs_for_route_mode(route_mode);
+        let connection = connecting.await.map_err(EndpointConnectError::Handshake)?;
+        let endpoint = endpoint_guard
+            .disarm()
+            .expect("endpoint guard is armed until handshake completes");
+        Ok((endpoint, connection))
+    }
+
+    /// Run HTTP/3 setup, the Tunnel event-stream gate, and WebTransport session on an
+    /// already-handshaked QUIC connection.
+    pub(crate) async fn establish_routed_tunnel(
+        endpoint: quinn::Endpoint,
+        connection: quinn::Connection,
+        hostname: &crate::RelayHostname,
+        services: Vec<ServiceConfig>,
+        termination_tls_configs: TerminationTlsConfigs,
+        stream_budget: Arc<EndpointStreamBudget>,
+        expected_generation: Option<RelayRuntimeGeneration>,
+    ) -> Result<Self, EndpointConnectError> {
+        let endpoint_guard = ClosingEndpointGuard::new(endpoint);
         let connection = EndpointTunnel::establish_with_budget_observer(
             connection,
-            &hostname,
+            hostname,
             stream_budget.semaphore(),
             {
                 let stream_budget = stream_budget.clone();
@@ -235,11 +278,66 @@ impl Endpoint {
         )
         .with_metrics(stream_budget.metrics().clone());
 
+        let endpoint = endpoint_guard
+            .disarm()
+            .expect("endpoint guard is armed until tunnel establishment completes");
         Ok(Self {
             endpoint,
             connection,
             tunnel_stream_handler,
         })
+    }
+
+    async fn connect_internal(
+        local_bind_addr: SocketAddr,
+        relay_addr: SocketAddr,
+        server_name: String,
+        quic_client_config: quinn::ClientConfig,
+        route_mode: EndpointRouteMode,
+        expected_generation: Option<RelayRuntimeGeneration>,
+    ) -> Result<Self, EndpointConnectError> {
+        let hostname = crate::RelayHostname::try_from(server_name.as_str()).map_err(|_| {
+            EndpointConnectError::Connect(quinn::ConnectError::InvalidServerName(
+                server_name.clone(),
+            ))
+        })?;
+        // The drivers outlive the `endpoint.tunnel_connect` span, so they must not adopt it.
+        let (endpoint_guard, connecting) = crate::trace_export::outside_spans(|| {
+            let mut endpoint =
+                quinn::Endpoint::client(local_bind_addr).map_err(EndpointConnectError::Bind)?;
+            endpoint.set_default_client_config(quic_client_config);
+            let connecting = endpoint
+                .connect(relay_addr, &server_name)
+                .map_err(EndpointConnectError::Connect);
+            match connecting {
+                Ok(connecting) => Ok((ClosingEndpointGuard::new(endpoint), connecting)),
+                Err(error) => {
+                    endpoint.close(quinn::VarInt::from_u32(0), b"");
+                    Err(error)
+                }
+            }
+        })?;
+
+        let connection = with_handshake_timeout(connecting, HANDSHAKE_TIMEOUT, || {
+            quinn::ConnectionError::TimedOut
+        })
+        .await
+        .map_err(EndpointConnectError::Handshake)?;
+        let endpoint = endpoint_guard
+            .disarm()
+            .expect("endpoint guard is armed until handshake completes");
+        let (services, termination_tls_configs, stream_budget) =
+            services_and_configs_for_route_mode(route_mode);
+        Self::establish_routed_tunnel(
+            endpoint,
+            connection,
+            &hostname,
+            services,
+            termination_tls_configs,
+            stream_budget,
+            expected_generation,
+        )
+        .await
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

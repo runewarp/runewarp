@@ -11,6 +11,10 @@ pub(crate) enum Decision {
     Redirect(String),
     /// `421 Misdirected Request`: a valid hostname absent from the current snapshot.
     Misdirected,
+    /// `421 Misdirected Request`: the Visitor source IP is outside the winning Tunnel's
+    /// `visitor-networks` allowlist. Byte-identical to [`Decision::Misdirected`]; only the metric
+    /// differs.
+    SourceNotAllowed,
     /// `421 Misdirected Request` for a hostname whose Tunnel opted out of redirects. On the
     /// wire it is the same answer as [`Decision::Misdirected`]; only the metric differs.
     Disabled,
@@ -24,7 +28,9 @@ impl Decision {
     pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::Redirect(_) => StatusCode::PERMANENT_REDIRECT,
-            Self::Misdirected | Self::Disabled => StatusCode::MISDIRECTED_REQUEST,
+            Self::Misdirected | Self::SourceNotAllowed | Self::Disabled => {
+                StatusCode::MISDIRECTED_REQUEST
+            }
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::NotReady => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -39,26 +45,18 @@ pub(crate) struct RedirectRequest {
     pub(crate) path_and_query: String,
 }
 
-/// What the current Authorization snapshot says about one Public hostname.
+/// What the current Authorization snapshot says about one Public hostname for one canonical
+/// Visitor source IP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HostnameRedirect {
     /// No Tunnel authorizes the hostname.
     Unknown,
-    /// The authorizing Tunnel has `http-redirect` on.
+    /// The authorizing Tunnel's `visitor-networks` list refuses the Visitor source IP.
+    SourceNotAllowed,
+    /// The authorizing Tunnel allows the source and has `http-redirect` on.
     Enabled,
-    /// The authorizing Tunnel has `http-redirect` off.
+    /// The authorizing Tunnel allows the source and has `http-redirect` off.
     Disabled,
-}
-
-impl From<Option<bool>> for HostnameRedirect {
-    /// `None` for no authorizing Tunnel, else that Tunnel's `http-redirect` flag.
-    fn from(http_redirect: Option<bool>) -> Self {
-        match http_redirect {
-            None => Self::Unknown,
-            Some(true) => Self::Enabled,
-            Some(false) => Self::Disabled,
-        }
-    }
 }
 
 /// Decide one request. `lookup` is consulted at most once, and only for a request that parsed,
@@ -81,6 +79,7 @@ pub(crate) fn decide<B>(
     }
     match lookup(&request.hostname) {
         HostnameRedirect::Unknown => Decision::Misdirected,
+        HostnameRedirect::SourceNotAllowed => Decision::SourceNotAllowed,
         HostnameRedirect::Disabled => Decision::Disabled,
         HostnameRedirect::Enabled => Decision::Redirect(location(&request, https_port)),
     }

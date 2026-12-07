@@ -67,6 +67,7 @@ pub enum RelayRouteOutcome {
     Forwarded,
     RejectedRelayHostname,
     RejectedUnauthorized,
+    RejectedSourceNotAllowed,
     NoActiveTunnelConnection,
     AcmeChallenge,
     MissingAcmeTlsConfig,
@@ -291,6 +292,7 @@ fn relay_route_level(outcome: RelayRouteOutcome) -> EventLevel {
         RelayRouteOutcome::Forwarded
         | RelayRouteOutcome::RejectedRelayHostname
         | RelayRouteOutcome::RejectedUnauthorized
+        | RelayRouteOutcome::RejectedSourceNotAllowed
         | RelayRouteOutcome::AcmeChallenge => EventLevel::Debug,
     }
 }
@@ -1411,6 +1413,16 @@ fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (Even
                 [
                     ("public-hostname", Cow::Borrowed(public_hostname)),
                     ("reason", Cow::Borrowed("unauthorized-public-hostname")),
+                ],
+            ),
+        ),
+        RelayRouteOutcome::RejectedSourceNotAllowed => (
+            EventLevel::Debug,
+            event_line(
+                "relay route rejected",
+                [
+                    ("public-hostname", Cow::Borrowed(public_hostname)),
+                    ("reason", Cow::Borrowed("source-not-allowed")),
                 ],
             ),
         ),

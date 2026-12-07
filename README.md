@@ -240,7 +240,7 @@ How Runewarp compares to other tunnel tools:
 
 A managed gateway focused on developer workflows, edge routing, and traffic policy.
 
-- **Runewarp Relay only operates on TLS:** no edge traffic policy, header inspection, or request transformation on the public Relay.
+- **Runewarp Relay only operates on TLS:** layer 4 source scoping only, with no layer 7 edge traffic policy, header inspection, or request transformation on the public Relay.
 - **ngrok edge-side workflows:** managed policy, routing, and developer ergonomics are part of the platform.
 
 ### vs [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/)

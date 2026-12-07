@@ -104,6 +104,20 @@ fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redire
             .collect::<Vec<_>>(),
         [true, false]
     );
+    assert_eq!(
+        input
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.visitor_networks.clone())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some(vec![
+                "203.0.113.0/24".parse().unwrap(),
+                "2001:db8::/32".parse().unwrap(),
+            ]),
+        ]
+    );
     assert!(!input.drain);
 }
 

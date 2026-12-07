@@ -22,7 +22,11 @@
         "authorized_identities": [
           "rwid_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         ],
-        "http_redirect": false
+        "http_redirect": false,
+        "visitor_networks": [
+          "203.0.113.0/24",
+          "2001:db8::/32"
+        ]
       }
     ],
     "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"

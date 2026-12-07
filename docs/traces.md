@@ -55,7 +55,7 @@ Every span has the `service.name` resource attribute `runewarp-relay` or `runewa
 Genuine Relay and Endpoint failures set span status ERROR, with no description, so error ratios and status filters count them without matching `runewarp.outcome`. Expected rejections, such as an unauthorized Endpoint or an unroutable Visitor, leave the status unset, as do success and `cancelled`. ERROR is set on:
 
 - `tunnel_connection.handshake`: `handshake_failed`, including a handshake refused at the concurrent-handshake admission limit.
-- `visitor` and its `stream_open` child: when the Tunnel stream open fails or times out (`stream_open_failed` on `runewarp_relay_visitors_rejected_total`). The `visitor` span records `runewarp.outcome` `rejected`; `stream_open` has no attributes. Every other Visitor rejection, such as a parse failure, intake timeout, unknown or unauthorized Public hostname, missing Tunnel connection or admission limit, leaves it unset.
+- `visitor` and its `stream_open` child: when the Tunnel stream open fails or times out (`stream_open_failed` on `runewarp_relay_visitors_rejected_total`). The `visitor` span records `runewarp.outcome` `rejected`; `stream_open` has no attributes. Every other Visitor rejection, such as a parse failure, intake timeout, unknown or unauthorized Public hostname, refused Visitor source (`source_not_allowed`), missing Tunnel connection or admission limit, leaves it unset.
 - `endpoint.tunnel_connect`: `failed` and `resolution_failed`.
 - `endpoint.visitor`: `rejected` because the Local backend connect failed, in passthrough and terminate modes. Every other rejection, such as no matching Service, intake timeout, parse failure or TLS termination failure, leaves it unset.
 - `managed.apply`: `rejected`.

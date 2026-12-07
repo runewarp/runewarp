@@ -138,3 +138,6 @@ mod burst_diagnostic;
 mod trace_runtime_tests;
 
 mod visitor_capacity;
+mod visitor_network;
+
+pub use visitor_network::{ParseVisitorNetworkError, VisitorNetwork};

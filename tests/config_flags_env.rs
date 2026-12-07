@@ -1127,3 +1127,107 @@ fn relay_addresses_still_accept_single_label_hostnames() -> Result<(), Box<dyn E
     assert_eq!(relay.hostname.as_str(), "localhost");
     Ok(())
 }
+
+#[test]
+fn tunnel_visitor_networks_from_flags_and_env_supports_omitted_empty_list_ordering_and_precedence()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = relay_config(
+        tempdir.path(),
+        "http-redirect-listeners = [\"127.0.0.1:8080\"]\n",
+    )?;
+
+    // Omitted -> None, empty -> Some([]), list followed by another option -> both parsed.
+    let from_flag = resolve_relay_config_from_cli(
+        Some(path.clone()),
+        RelayRuntimeArgs::default()
+            .tunnel(format!("open.example.test={RWID}"))
+            .tunnel(format!("closed.example.test={RWID_B},visitor-networks="))
+            .tunnel(format!(
+                "scoped.example.test={RWID_C},visitor-networks=203.0.113.0/24,2001:db8::/32,http-redirect=false"
+            )),
+    )?;
+    assert_eq!(from_flag.tunnels.len(), 3);
+    assert_eq!(from_flag.tunnels[0].visitor_networks, None);
+    assert_eq!(from_flag.tunnels[1].visitor_networks, Some(Vec::new()));
+    assert_eq!(
+        from_flag.tunnels[2].visitor_networks,
+        Some(vec!["203.0.113.0/24".parse()?, "2001:db8::/32".parse()?,])
+    );
+    assert!(!from_flag.tunnels[2].http_redirect);
+
+    // RUNEWARP_RELAY_TUNNELS works the same way and replaces the file list.
+    let from_env = resolve_relay_config_from_cli(
+        Some(path.clone()),
+        RelayRuntimeArgs::default().env(
+            "RUNEWARP_RELAY_TUNNELS",
+            format!(
+                "env.example.test={RWID},visitor-networks=198.51.100.0/24,http-redirect=false\nclosed.example.test={RWID_B},visitor-networks="
+            ),
+        ),
+    )?;
+    assert_eq!(from_env.tunnels.len(), 2);
+    assert_eq!(
+        from_env.tunnels[0].visitor_networks,
+        Some(vec!["198.51.100.0/24".parse()?])
+    );
+    assert!(!from_env.tunnels[0].http_redirect);
+    assert_eq!(from_env.tunnels[1].visitor_networks, Some(Vec::new()));
+
+    // Flag beats env, which beats file.
+    let flag_beats_env = resolve_relay_config_from_cli(
+        Some(path),
+        RelayRuntimeArgs::default()
+            .env(
+                "RUNEWARP_RELAY_TUNNELS",
+                format!("env.example.test={RWID},visitor-networks=198.51.100.0/24"),
+            )
+            .tunnel(format!(
+                "flag.example.test={RWID_B},visitor-networks=203.0.113.0/24"
+            )),
+    )?;
+    assert_eq!(flag_beats_env.tunnels.len(), 1);
+    assert_eq!(
+        flag_beats_env.tunnels[0].visitor_networks,
+        Some(vec!["203.0.113.0/24".parse()?])
+    );
+    Ok(())
+}
+
+#[test]
+fn tunnel_visitor_networks_validation_errors_name_flag_or_variable_and_item()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = relay_config(tempdir.path(), "")?;
+
+    let bare_v4 = format!("app.example.test={RWID},visitor-networks=203.0.113.42");
+    let mapped = format!("app.example.test={RWID},visitor-networks=::ffff:203.0.113.0/120");
+    for (item, expected) in [
+        (&bare_v4, &["203.0.113.42", "/32"][..]),
+        (&mapped, &["::ffff:203.0.113.0/120", "IPv4-mapped"][..]),
+    ] {
+        for (runtime, label) in [
+            (
+                RelayRuntimeArgs::default().tunnel(item),
+                format!("--tunnel \"{item}\""),
+            ),
+            (
+                RelayRuntimeArgs::default().env("RUNEWARP_RELAY_TUNNELS", item),
+                format!("RUNEWARP_RELAY_TUNNELS item \"{item}\""),
+            ),
+        ] {
+            let error = resolve_relay_config_from_cli(Some(path.clone()), runtime)
+                .expect_err(&label)
+                .to_string();
+            assert!(error.contains(&label), "missing `{label}` in `{error}`");
+            assert!(
+                error.contains("visitor-networks"),
+                "missing field name in `{error}`"
+            );
+            for needle in expected {
+                assert!(error.contains(needle), "missing `{needle}` in `{error}`");
+            }
+        }
+    }
+    Ok(())
+}

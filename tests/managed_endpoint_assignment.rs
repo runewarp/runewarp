@@ -349,6 +349,7 @@ impl ManagedEndpointHarness {
             public_hostnames: vec![PublicHostname::try_from(APP_HOSTNAME).unwrap().into()],
             authorized_endpoint_identities: vec![self.endpoint_identity.clone()],
             http_redirect: true,
+            visitor_networks: None,
         }];
         let authorization = if managed {
             RelayAuthorization::empty_managed()

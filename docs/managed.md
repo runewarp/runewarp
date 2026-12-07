@@ -148,7 +148,8 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
       "id": "<opaque Tunnel ID>",
       "hostnames": ["app.example.com"],
       "authorized_identities": ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
-      "http_redirect": true
+      "http_redirect": true,
+      "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"]
     }
   ],
   "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
@@ -162,12 +163,13 @@ Rules (as implemented):
 - each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
 - `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected`; its rejection log shows the `rwid_<the same 64 hex characters>` spelling but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
+- `visitor_networks` is optional and mirrors Static `tunnel[].visitor-networks`: omitting it allows every Visitor source, `[]` refuses every Visitor, and a non-empty array restricts the Tunnel to canonical Visitor sources matching those IPv4 or IPv6 CIDRs (bare IPs and IPv4-mapped IPv6 CIDR literals are rejected). `null`, another JSON type, or an invalid CIDR makes the input `Rejected` and keeps the prior authorization. Narrowing a Tunnel's list resets placed Visitor streams whose canonical source no longer matches; widening or unrelated changes leave existing streams and Tunnel connections alone. An older Relay ignores `visitor_networks` and serves every Visitor, so publish restrictions only after every serving Relay understands the field and never roll a Relay back past it while any Tunnel uses it.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
 - `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
 - `hostnames` entries must be fully qualified, with at least two labels, like [static config](configuration.md#hostname-rules); a single-label entry such as `app` makes the input `Rejected` and keeps the prior authorization
 - normalized Public hostname entries and Endpoint identities must be unique across the whole set; an exact entry under a wildcard is not a duplicate
 - hostname limits count each wildcard entry once
-- cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, and 4,096 Endpoint identities total / 64 per Tunnel
+- cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, 4,096 Endpoint identities total / 64 per Tunnel, and 16,384 Visitor networks total / 64 per Tunnel
 - unknown per-tunnel JSON fields are ignored
 - `replacement_generation` is optional. It is a **Replacement hint** naming another **Relay runtime generation** behind the same Relay address, in the same canonical UUIDv7 form as the Tunnel event stream (see [`protocol.md`](protocol.md#tunnel-events)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.
 - `drain` is optional and must be a boolean. `true` starts a [Managed drain](#managed-drain). Drain is one-way: a later input with `false` or without `drain` is applied as usual but does not resume serving. Any other JSON type makes the input `Rejected`.
@@ -198,6 +200,7 @@ Managed `input` mirrors the Static config it replaces. A field that has a Static
 | `tunnel[].hostnames` | `tunnels[].hostnames` | yes, non-empty | — |
 | `tunnel[].authorized-identities` | `tunnels[].authorized_identities` | yes, non-empty | — |
 | `tunnel[].http-redirect` | `tunnels[].http_redirect` | no | `true` |
+| `tunnel[].visitor-networks` | `tunnels[].visitor_networks` | no | unset (every source) |
 | `config.toml` `relays` | `relays` | Static: at least one entry; Managed: key required, may be `[]`; both at most 256 | port `443` per entry |
 
 Deliberate differences:
@@ -206,7 +209,7 @@ Deliberate differences:
 - **Unknown fields:** Static config rejects them; Managed `input` ignores them, so Control can add fields an older Core can safely ignore.
 - **Empty lists:** `tunnels` and `relays` may be `[]`, an empty assignment from Control. Static mode has nothing to serve without them.
 - **Cross-checks against local config:** Static rejects an explicit `tunnel[].http-redirect` unless `http-redirect-listeners` is set. Managed accepts `http_redirect` on any Relay, where it has no effect without the listener, because Control cannot see a Relay's local listeners.
-- **Cardinality limits:** both modes cap Relay addresses at 256. Only Managed `input` caps Tunnels, Public hostnames and Endpoint identities, per [Input and reporting limits](#input-and-reporting-limits), to protect the Relay from Control; Static config is trusted local input.
+- **Cardinality limits:** both modes cap Relay addresses at 256. Only Managed `input` caps Tunnels, Public hostnames, Endpoint identities, and Visitor networks, per [Input and reporting limits](#input-and-reporting-limits), to protect the Relay from Control; Static config is trusted local input.
 - **Managed-only fields:** `tunnels[].id`, `replacement_generation` and `drain` carry continuity, replacement and drain, which Static mode lacks.
 - **Local-only config:** Endpoint `[[service]]` blocks, listeners and certificates stay in local config in both modes, because they name local backends, sockets and key material that Control should neither see nor control.
 
@@ -286,6 +289,7 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 | Tunnels | **4,096** |
 | Public hostnames (total / per Tunnel) | **4,096 / 256** |
 | Endpoint identities (total / per Tunnel) | **4,096 / 64** |
+| Visitor networks (total / per Tunnel) | **16,384 / 64** |
 | Relay addresses | **256** |
 | State request deadline (through response headers) | **5 s** |
 | State response deadline (ended body) | **5 s** |
@@ -296,7 +300,7 @@ The snapshot byte limit is checked before any parsing. Core then decodes `input`
 
 Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
 
-Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event-type-bytes`, `sse-event-data-bytes`, `snapshot-bytes`, `revision-chars`, `tunnels`, `hostnames-total`, `hostnames-per-tunnel`, `authorized-identities-total`, `authorized-identities-per-tunnel`, and `relay-addresses`.
+Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event-type-bytes`, `sse-event-data-bytes`, `snapshot-bytes`, `revision-chars`, `tunnels`, `hostnames-total`, `hostnames-per-tunnel`, `authorized-identities-total`, `authorized-identities-per-tunnel`, `visitor-networks-total`, `visitor-networks-per-tunnel`, and `relay-addresses`.
 
 ## Timing and reconnect
 
@@ -322,6 +326,7 @@ Any downlink or state-document failure closes the whole connection. That connect
    - an Endpoint identity that moves to another Tunnel ID is rehomed without closing the live Tunnel connection
    - removing an Endpoint identity denies new handshakes and closes that identity's live Tunnel connections and streams
    - removing only a Public hostname resets matching Visitor streams
+   - narrowing a Tunnel's `visitor_networks` resets placed Visitor streams whose canonical source no longer matches; widening or unrelated changes leave existing streams alone
    - unrelated authorized work survives
 5. After the first successful apply, Control loss retains the last authorization and readiness while the session reconnects, subject to the independent Relay ACME certificate safety gate.
 6. The Relay role runtime owns Relay and Managed-session completion together. **Graceful shutdown** drops readiness immediately but keeps the Managed session, snapshot application, and state documents active through bounded drain so Authorization changes still apply; the session ends when the HTTP/2 connection closes at final process exit. **Fast shutdown** may close the session immediately.
@@ -447,7 +452,7 @@ Canonical JSON for each role and direction lives in [`tests/fixtures/v0.3-manage
 
 | Fixture | Direction | Covers |
 | --- | --- | --- |
-| `relay-snapshot.json` | `GET /v1/relay/events` snapshot | Several Tunnels, `http_redirect` both ways, and `replacement_generation` |
+| `relay-snapshot.json` | `GET /v1/relay/events` snapshot | Several Tunnels, `http_redirect` both ways, `visitor_networks` omitted and populated, and `replacement_generation` |
 | `relay-snapshot-drain.json` | `GET /v1/relay/events` snapshot | Empty `tunnels` with `drain: true` |
 | `relay-state.json` | `PUT /v1/relay/state` body | Connected and unconnected Tunnels with in-flight Visitors |
 | `relay-state-quiescent.json` | `PUT /v1/relay/state` body | Reported quiescence after a drain |
@@ -480,10 +485,11 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
 - [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again
 - [ ] Send `http_redirect` only as a boolean, or omit it for `true`. A Relay older than the field ignores it and redirects every authorized hostname, so publish the first `false` only once every serving Relay understands it, and set every Tunnel back to `true` before rolling a Relay back past it
+- [ ] Send `visitor_networks` only as an array of valid IPv4/IPv6 CIDRs, or omit it to allow every source (`[]` refuses every Visitor). An older Relay ignores the field and serves every Visitor, so publish restrictions only after every serving Relay understands it and never roll a Relay back past it while any Tunnel uses it
 - [ ] Emit SSE comment keepalives often enough that silence stays under 60 s (20 s cadence recommended)
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body
-- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 4 MiB snapshot / event data, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 256 Relay addresses)
+- [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 4 MiB snapshot / event data, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 16,384/64 Visitor networks, 256 Relay addresses)
 - [ ] Accept the Relay and Endpoint state documents shown above, and ignore unknown fields
 - [ ] Do not rely on Core following redirects or honoring `Retry-After`
 - [ ] Do not rely on SSE `id` / `retry` / Last-Event-ID replay

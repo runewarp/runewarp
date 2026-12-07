@@ -78,6 +78,10 @@ _Avoid_: Relay address, URL
 The Relay-owned rule that allows a **Tunnel** to admit traffic only for the **Public hostnames** its operator granted, each exact or a **Wildcard Public hostname**. An exact grant always wins over a wildcard, even on another Tunnel, and every hostname still routes through exactly one Tunnel. The **Relay hostname** never routes.
 _Avoid_: Endpoint registration, suffix routing
 
+**Visitor networks**:
+The optional per-**Tunnel** allowlist of source IP networks that restricts which **Visitors** may reach that Tunnel's **Public hostnames**. Leaving it unset allows every source; an empty list refuses every Visitor. It is layer 4 network scoping, not Visitor authentication.
+_Avoid_: IP filter, firewall rule, Visitor authentication, trusted networks
+
 **Wildcard Public hostname**:
 A configured `*.parent.domain` grant that covers exactly one leftmost label under a parent of at least two labels, never the parent itself or deeper names. It is an explicit operator grant, so it covers every matching name, including names with no DNS record.
 _Avoid_: Catch-all, suffix match, multi-label wildcard

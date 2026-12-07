@@ -75,6 +75,7 @@ label_enum!(VisitorRejectReason, "reason", {
     ParseFailed => "parse_failed",
     UnknownRelayHostname => "unknown_relay_hostname",
     UnauthorizedHostname => "unauthorized_hostname",
+    SourceNotAllowed => "source_not_allowed",
     NoTunnelConnection => "no_tunnel_connection",
     StreamOpenFailed => "stream_open_failed",
     CertificateNotServing => "certificate_not_serving",
@@ -84,6 +85,7 @@ label_enum!(VisitorRejectReason, "reason", {
 label_enum!(HttpRedirectOutcome, "outcome", {
     Redirected => "redirected",
     UnauthorizedHostname => "unauthorized_hostname",
+    SourceNotAllowed => "source_not_allowed",
     Disabled => "disabled",
     BadRequest => "bad_request",
     NotReady => "not_ready",
@@ -680,6 +682,7 @@ mod tests {
             [
                 "redirected",
                 "unauthorized_hostname",
+                "source_not_allowed",
                 "disabled",
                 "bad_request",
                 "not_ready",
@@ -751,6 +754,7 @@ mod tests {
                 "parse_failed",
                 "unknown_relay_hostname",
                 "unauthorized_hostname",
+                "source_not_allowed",
                 "no_tunnel_connection",
                 "stream_open_failed",
                 "certificate_not_serving",

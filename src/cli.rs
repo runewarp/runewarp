@@ -56,8 +56,8 @@ Examples:
 
 --tunnel takes HOST[,HOST...]=RWID[,RWID...][,key=value...]: the Public hostnames, then the
 authorized Endpoint identities (runewarp identity show). Options are [[tunnel]] keys:
-http-redirect. Quote wildcard hostnames, e.g. '*.example.com'. RUNEWARP_RELAY_TUNNELS takes the
-same items separated by spaces or newlines.
+http-redirect, visitor-networks. Quote wildcard hostnames, e.g. '*.example.com'.
+RUNEWARP_RELAY_TUNNELS takes the same items separated by spaces or newlines.
 
 Every other flag is a relay.toml key: nested keys join with -, lists take one comma-separated
 value, and --x/--no-x set a switch. Each also reads RUNEWARP_RELAY_<KEY> (upper snake case);

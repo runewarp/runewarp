@@ -12,13 +12,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 use crate::hostname::PublicHostnameMap;
 use crate::quic::EndpointIdentityAdmission;
 use crate::{
     EndpointIdentity, PublicHostname, PublicHostnamePattern, RelayHostname, RelayTunnelConfig,
-    TunnelId,
+    TunnelId, VisitorNetwork,
 };
 
 /// Shared Relay authorization handle used by routing and QUIC handshake admission.
@@ -102,6 +103,8 @@ pub struct AuthorizationSnapshot {
     public_hostname_to_tunnel: PublicHostnameMap<usize>,
     /// Each Tunnel's `http-redirect` flag, by Tunnel index.
     http_redirects: Vec<bool>,
+    /// Each Tunnel's optional `visitor-networks` allowlist, by Tunnel index.
+    visitor_networks: Vec<Option<Vec<VisitorNetwork>>>,
     /// Never routed, even under a covering wildcard; `None` only when no Tunnels exist.
     relay_hostname: Option<RelayHostname>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
@@ -126,6 +129,10 @@ impl AuthorizationSnapshot {
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
             http_redirects: tunnels.iter().map(|tunnel| tunnel.http_redirect).collect(),
+            visitor_networks: tunnels
+                .iter()
+                .map(|tunnel| tunnel.visitor_networks.clone())
+                .collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Static,
             tunnel_count: tunnels.len(),
@@ -159,6 +166,10 @@ impl AuthorizationSnapshot {
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
             http_redirects: tunnels.iter().map(|tunnel| tunnel.http_redirect).collect(),
+            visitor_networks: tunnels
+                .iter()
+                .map(|tunnel| tunnel.visitor_networks.clone())
+                .collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Managed(tunnel_ids),
             tunnel_count: tunnels.len(),
@@ -170,6 +181,7 @@ impl AuthorizationSnapshot {
             endpoint_identity_to_tunnel: HashMap::new(),
             public_hostname_to_tunnel: PublicHostnameMap::default(),
             http_redirects: Vec::new(),
+            visitor_networks: Vec::new(),
             relay_hostname: None,
             trusted_endpoint_identities: HashSet::new(),
             continuity: AuthorizationContinuity::Managed(Vec::new()),
@@ -210,14 +222,33 @@ impl AuthorizationSnapshot {
             .copied()
     }
 
-    /// The `http-redirect` flag of the Tunnel [`Self::tunnel_index_for_public_hostname`]
-    /// returns, or `None` when no Tunnel authorizes the hostname.
+    /// Whether `source` is allowed by the Tunnel at `tunnel_index`'s `visitor-networks` list.
+    pub(crate) fn allows_visitor_source(&self, tunnel_index: usize, source: IpAddr) -> bool {
+        let Some(networks) = self.visitor_networks.get(tunnel_index) else {
+            return false;
+        };
+        VisitorNetwork::list_allows(networks.as_deref(), source)
+    }
+
+    /// The redirect decision for `public_hostname` and canonical `source` from this single
+    /// snapshot: checks `visitor-networks` on the winning exact-or-wildcard route before
+    /// `http-redirect`.
     pub(crate) fn http_redirect_for_public_hostname(
         &self,
         public_hostname: &PublicHostname,
-    ) -> Option<bool> {
-        self.tunnel_index_for_public_hostname(public_hostname)
-            .and_then(|index| self.http_redirects.get(index).copied())
+        source: IpAddr,
+    ) -> super::http_redirect::HostnameRedirect {
+        let Some(index) = self.tunnel_index_for_public_hostname(public_hostname) else {
+            return super::http_redirect::HostnameRedirect::Unknown;
+        };
+        if !self.allows_visitor_source(index, source) {
+            return super::http_redirect::HostnameRedirect::SourceNotAllowed;
+        }
+        match self.http_redirects.get(index).copied() {
+            Some(true) => super::http_redirect::HostnameRedirect::Enabled,
+            Some(false) => super::http_redirect::HostnameRedirect::Disabled,
+            None => super::http_redirect::HostnameRedirect::Unknown,
+        }
     }
 
     pub fn tunnel_index_for_endpoint_identity(
@@ -252,6 +283,7 @@ impl AuthorizationSnapshot {
         Self {
             endpoint_identity_to_tunnel,
             http_redirects: vec![true; tunnel_count],
+            visitor_networks: vec![None; tunnel_count],
             public_hostname_to_tunnel,
             relay_hostname: None,
             trusted_endpoint_identities,
@@ -453,12 +485,14 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
                 RelayTunnelConfig {
                     id: None,
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
             ],
         )?;
@@ -488,6 +522,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )
         .expect_err("static construction must reject Tunnel IDs");
@@ -519,6 +554,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         assert_eq!(
@@ -538,6 +574,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )
         .expect_err("managed construction must require Tunnel IDs");
@@ -561,12 +598,14 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
                 RelayTunnelConfig {
                     id: None,
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![endpoint_identity()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
             ],
         )
@@ -604,6 +643,7 @@ mod wildcard_tests {
                 generate_endpoint_identity().unwrap().endpoint_identity,
             ],
             http_redirect: true,
+            visitor_networks: None,
         }
     }
 
@@ -626,7 +666,15 @@ mod wildcard_tests {
     }
 
     fn http_redirect(snapshot: &AuthorizationSnapshot, hostname: &str) -> Option<bool> {
-        snapshot.http_redirect_for_public_hostname(&PublicHostname::try_from(hostname).unwrap())
+        match snapshot.http_redirect_for_public_hostname(
+            &PublicHostname::try_from(hostname).unwrap(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ) {
+            super::super::http_redirect::HostnameRedirect::Enabled => Some(true),
+            super::super::http_redirect::HostnameRedirect::Disabled => Some(false),
+            super::super::http_redirect::HostnameRedirect::Unknown
+            | super::super::http_redirect::HostnameRedirect::SourceNotAllowed => None,
+        }
     }
 
     #[test]

@@ -69,6 +69,7 @@ async fn tunnel_key_exchange_group() -> io::Result<NamedGroup> {
             ],
             authorized_endpoint_identities: vec![identity_key.endpoint_identity()],
             http_redirect: true,
+            visitor_networks: None,
         }],
     )
     .map_err(io::Error::other)?;

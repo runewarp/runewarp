@@ -54,6 +54,7 @@ fn tunnel(id: Option<&str>, hostnames: &[&str]) -> RelayTunnelConfig {
             .collect(),
         authorized_endpoint_identities: vec![IDENTITY.parse().expect("literal identity")],
         http_redirect: true,
+        visitor_networks: None,
     }
 }
 
@@ -785,4 +786,122 @@ async fn redirect_bind_failure_names_the_config_key() -> Result<(), Box<dyn std:
         "{error}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn visitor_networks_refused_source_gets_byte_identical_421_and_source_not_allowed_outcome()
+-> Result<(), Box<dyn std::error::Error>> {
+    let denied = RelayTunnelConfig {
+        visitor_networks: Some(vec!["203.0.113.0/24".parse()?]),
+        ..tunnel(Some("t-denied"), &["denied.example.test"])
+    };
+    let allowed = RelayTunnelConfig {
+        authorized_endpoint_identities: vec![
+            "rwid_11112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".parse()?,
+        ],
+        visitor_networks: Some(vec!["127.0.0.0/8".parse()?]),
+        ..tunnel(Some("t-allowed"), &["allowed.example.test"])
+    };
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        ..Options::default()
+    })
+    .await?;
+
+    // Before first Managed apply: readiness precedence (503) still wins.
+    assert_eq!(
+        status_of(relay.redirect, &get("denied.example.test", "/"))
+            .await?
+            .status,
+        503
+    );
+
+    relay.apply(&[denied, allowed]).await?;
+
+    let unknown_bytes = exchange(relay.redirect, &get("unknown.example.test", "/")).await?;
+    let refused_bytes = exchange(relay.redirect, &get("denied.example.test", "/")).await?;
+    assert_eq!(refused_bytes, unknown_bytes);
+    assert_eq!(
+        status_of(relay.redirect, &get("allowed.example.test", "/"))
+            .await?
+            .status,
+        308
+    );
+    // Malformed request still gets 400.
+    assert_eq!(
+        status_of(relay.redirect, b"GET / HTTP/1.1\r\n\r\n")
+            .await?
+            .status,
+        400
+    );
+
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"not_ready\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"source_not_allowed\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"unauthorized_hostname\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"redirected\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"bad_request\"}"),
+        "1"
+    );
+    relay.stop().await
+}
+
+#[tokio::test]
+async fn visitor_networks_uses_strict_proxy_v2_source_on_redirect_listener()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scoped = RelayTunnelConfig {
+        visitor_networks: Some(vec!["203.0.113.0/24".parse()?]),
+        ..tunnel(Some("t-scoped"), &["app.example.test"])
+    };
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        proxy: Some(vec!["127.0.0.1/32".parse()?]),
+        ..Options::default()
+    })
+    .await?;
+    relay.apply(&[scoped]).await?;
+
+    let send_with_proxy = |source: &str| {
+        let mut payload = VisitorTcpAddresses {
+            source: format!("{source}:54321").parse().unwrap(),
+            destination: "198.51.100.10:80".parse().unwrap(),
+        }
+        .encode_proxy_v2();
+        payload.extend_from_slice(&get("app.example.test", "/"));
+        payload
+    };
+
+    assert_eq!(
+        status_of(relay.redirect, &send_with_proxy("203.0.113.9"))
+            .await?
+            .status,
+        308
+    );
+    assert_eq!(
+        status_of(relay.redirect, &send_with_proxy("198.51.100.9"))
+            .await?
+            .status,
+        421
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"redirected\"}"),
+        "1"
+    );
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"source_not_allowed\"}"),
+        "1"
+    );
+    relay.stop().await
 }

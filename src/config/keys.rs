@@ -137,11 +137,22 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
 
 const TUNNEL_ITEMS: ItemTable = ItemTable {
     key: "tunnel",
-    fields: &["hostnames", "authorized-identities", "http-redirect"],
-    options: &[ItemOption {
-        key: "http-redirect",
-        kind: ItemOptionKind::Bool,
-    }],
+    fields: &[
+        "hostnames",
+        "authorized-identities",
+        "http-redirect",
+        "visitor-networks",
+    ],
+    options: &[
+        ItemOption {
+            key: "http-redirect",
+            kind: ItemOptionKind::Bool,
+        },
+        ItemOption {
+            key: "visitor-networks",
+            kind: ItemOptionKind::List,
+        },
+    ],
     group: KeyGroup::Routing,
     value_name: "HOST[,HOST...]=RWID[,RWID...][,key=value...]",
     help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",

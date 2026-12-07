@@ -12,6 +12,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Managed mode: connect to a Control](#managed-mode-connect-to-a-control)
 - [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)
 - [Services from flags](#services-from-flags)
+- [Settings from flags and the environment](#settings-from-flags-and-the-environment)
 - [Run in Docker](#run-in-docker)
 - [Run a Managed Relay](#run-a-managed-relay)
 - [Evaluate with the Docker example](#evaluate-with-the-docker-example)
@@ -59,13 +60,13 @@ Runewarp reads config from the XDG config directory by default, so most commands
 
 If you are upgrading from v0.2, follow [Migrate identity keys](upgrading-v0.2-to-v0.3.md#2-migrate-identity-keys) instead, so the Endpoint keeps the identity your Relay or Control already trusts.
 
-Create the key once, before you write a Managed `config.toml`:
+`runewarp run` creates the key at its default path on first start and logs its fingerprint (`endpoint identity key created at ...: rwid_...`). To get the fingerprint before the first start, for example to authorize it on a Relay first, create the key yourself:
 
 ```bash
 runewarp identity init
 ```
 
-This writes `identity.key` with mode `0600` under the XDG data directory and prints the fingerprint. Rerunning `init` leaves an existing valid key alone. Print the fingerprint again at any time:
+This writes `identity.key` with mode `0600` under the XDG data directory and prints the fingerprint. Rerunning `init` leaves an existing valid key alone. An `identity-key` set in `config.toml`, by `--identity-key` or by `RUNEWARP_IDENTITY_KEY` is never created by `run`: a missing explicit path is an error, so a typo never mints a new identity. Print the fingerprint again at any time:
 
 ```bash
 runewarp identity show
@@ -73,13 +74,13 @@ runewarp identity show
 
 The fingerprint is a public value; share it with whoever runs your Relay or Control. To compute it without Runewarp, see [Identity fingerprints](configuration.md#identity-fingerprints).
 
-Once `config.toml` sets `control`, `identity init` and `identity rotate` refuse to run without `--key`, so a Managed key is never replaced by accident. Pass the key path explicitly in that case:
+In Managed mode (`control` in `config.toml`, or `RUNEWARP_CONTROL`), `identity init` and `identity rotate` refuse to run without `--identity-key` or `RUNEWARP_IDENTITY_KEY`, so a Managed key is never replaced by accident. Pass the key path explicitly in that case:
 
 ```bash
-runewarp identity rotate --key ~/.local/share/runewarp/identity.key
+runewarp identity rotate --identity-key ~/.local/share/runewarp/identity.key
 ```
 
-To use a key outside the default path, set `identity-key` in `config.toml` and pass the same path to `--key`.
+`runewarp identity` finds the key like `run` does: `--identity-key`, then `RUNEWARP_IDENTITY_KEY`, then `identity-key` in `config.toml`, then the default path.
 
 ### Rotate the identity
 
@@ -87,7 +88,7 @@ A running Endpoint reads its key on every Tunnel connection and Managed session 
 
 ```bash
 key=~/.local/share/runewarp/identity.key
-runewarp identity init --key "$key.new"   # prints the new fingerprint
+runewarp identity init --identity-key "$key.new"   # prints the new fingerprint
 ```
 
 - Static: add the new fingerprint to the Relay's `authorized-identities` beside the old one and restart the Relay.
@@ -120,7 +121,7 @@ Two kinds of readiness show in the Endpoint's log, and they are independent. Tun
 
 You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), then:
 
-1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rwid_` fingerprint.
+1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rwid_` fingerprint. The Relay must authorize it before the Endpoint connects, so create it now rather than on first start.
 2. **Authorization.** In the Relay's `relay.toml`, authorize the hostname for that fingerprint, then restart the Relay:
 
    ```toml
@@ -141,7 +142,7 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
 
 ### Managed: a Control assigns your Relays
 
-1. **Identity.** Run `runewarp identity init` and send the printed `rwid_` fingerprint to your Control operator.
+1. **Identity.** Run `runewarp identity init` and send the printed `rwid_` fingerprint to your Control operator. (`runewarp run` would also create it on first start and log the fingerprint.)
 2. **Authorization.** Your Control operator enrolls the fingerprint, assigns `jellyfin.example.com` to you, and points it at their Relays. Ask for the Control address and, only if Control uses a private CA, its CA certificate.
 3. **DNS and network.** The Control operator handles public DNS and the Relays' TCP 443. Your Endpoint needs only outbound TCP to Control and outbound UDP to the assigned Relays.
 4. **Start the Endpoint.** Add `--ca-file control-ca.crt` when Control uses a private CA, after reading [Trust for Control and Relays](#trust-for-control-and-relays):
@@ -355,7 +356,18 @@ Each value is `[HOST[,HOST...]=]TARGET[,key=value...]`, with commas as the only 
 - Without hostnames, the item is the sole Catch-all Service, which must use `tls://`.
 - Quote wildcard hostnames so the shell doesn't expand them: `--service '*.preview.example.com=tls://127.0.0.1:8443'`.
 
-`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `--relays` or `--control` and at least one `--service`, uses the default identity key path, and trusts system roots unless `--ca-file` is given. Flags also override other config file keys; see [`runewarp run` precedence](configuration.md#runewarp-run-precedence).
+`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` and at least one `--service`, uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
+
+## Settings from flags and the environment
+
+Every other `config.toml` and `relay.toml` key has a flag named after it and an environment variable: `--log-level` and `RUNEWARP_LOG_LEVEL` for the Endpoint, `--hostname` and `RUNEWARP_RELAY_HOSTNAME` for the Relay. A flag beats its variable, which beats the file. This suits containers and service managers that pass settings as environment:
+
+```bash
+RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true RUNEWARP_ACME_EMAIL=admin@example.com \
+  runewarp run --service app.example.com=tcp://127.0.0.1:8080
+```
+
+Startup logs which keys came from the environment, by name only, and which config file keys they override. A misspelt `RUNEWARP_*` variable logs a warning with a suggestion instead of silently doing nothing. Paths in flags and variables resolve against the working directory, which is `/` under systemd unless `WorkingDirectory=` is set. See [Flags and environment variables](configuration.md#flags-and-environment-variables) for the full rules and the [key reference](configuration.md#key-reference) for every name.
 
 ## Run in Docker
 
@@ -373,7 +385,7 @@ runewarp_docker() {
     "$@"
 }
 
-# Create the identity once
+# Create the identity once to print its fingerprint (`run` would also create it)
 runewarp_docker --rm runewarp/runewarp:0.3 identity init
 
 # Run the Endpoint
@@ -390,16 +402,16 @@ A Relay container needs TCP 443 and UDP 443 published (`-p 443:443/tcp -p 443:44
 
 Most operators of a Managed Endpoint never run a Relay. This section is for running Relays under your own Control.
 
-A Managed Relay sets root `control` in `relay.toml` instead of `[[tunnel]]` (starter: [`examples/managed-relay.toml`](../examples/managed-relay.toml)) and authenticates to Control with its own identity key, separate from any Endpoint key on the same host. It reads `identity-key` from `relay.toml`, or `$XDG_DATA_HOME/runewarp/relay-identity.key` when that key is omitted.
+A Managed Relay sets root `control` in `relay.toml` instead of `[[tunnel]]` (starter: [`examples/managed-relay.toml`](../examples/managed-relay.toml)) and authenticates to Control with its own identity key, separate from any Endpoint key on the same host. It reads `identity-key` from `relay.toml` (or `--identity-key`, or `RUNEWARP_RELAY_IDENTITY_KEY`), or `$XDG_DATA_HOME/runewarp/relay-identity.key` when none sets it. A missing default key is created on first start, and its fingerprint logged as `relay identity key created at ...: rwid_...`; a missing explicit path is an error.
 
-There is no `relay identity` command. `runewarp identity` without `--key` manages the Endpoint key, so pass the Relay key path explicitly:
+There is no `relay identity` command. `runewarp identity` without `--identity-key` manages the Endpoint key, so pass the Relay key path explicitly to print or create it before the first start:
 
 ```bash
-runewarp identity init --key ~/.local/share/runewarp/relay-identity.key
-runewarp identity show --key ~/.local/share/runewarp/relay-identity.key
+runewarp identity init --identity-key ~/.local/share/runewarp/relay-identity.key
+runewarp identity show --identity-key ~/.local/share/runewarp/relay-identity.key
 ```
 
-Register that fingerprint with Control. To rotate without an outage, follow [Rotate the identity](#rotate-the-identity) with the Relay key path: create the new key at `relay-identity.key.new`, have Control accept its fingerprint, then move it into place. `runewarp identity rotate --key <path>` replaces the key in one step, and the Relay fails to reconnect until Control accepts the new fingerprint. The Relay still needs its own certificate, as in [Static mode](#2-choose-the-relay-certificate). Control implementers should read [`managed.md`](managed.md).
+Register that fingerprint with Control. To rotate without an outage, follow [Rotate the identity](#rotate-the-identity) with the Relay key path: create the new key at `relay-identity.key.new`, have Control accept its fingerprint, then move it into place. `runewarp identity rotate --identity-key <path>` replaces the key in one step, and the Relay fails to reconnect until Control accepts the new fingerprint. The Relay still needs its own certificate, as in [Static mode](#2-choose-the-relay-certificate). Control implementers should read [`managed.md`](managed.md).
 
 ## Evaluate with the Docker example
 
@@ -458,8 +470,10 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
 | `run` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or remove the Service's `cert-file` and `key-file` and add `[acme]` |
-| `run` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the configured path | Run `runewarp identity init` (add `-c <path>` for a non-default config, or `--key <path>` for a Managed config) |
-| `identity init` fails with "not supported for managed-mode configs without --key" | `config.toml` already sets `control` | Pass `--key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
+| `run` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the explicitly configured path (only a default path is created on first start) | Fix the path, or run `runewarp identity init` (add `-c <path>` for a non-default config, or `--identity-key <path>` for a Managed config) |
+| `identity init` fails with "not supported in managed mode without --identity-key or RUNEWARP_IDENTITY_KEY" | `config.toml` sets `control`, or `RUNEWARP_CONTROL` is set | Pass `--identity-key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
+| A setting in `config.toml` or `relay.toml` seems ignored | A flag or `RUNEWARP_*` variable overrides it | Check the startup line `config: from environment: ...; overriding config file keys: ...` and unset the variable |
+| Startup warns `ignoring unknown environment variable` | A misspelt `RUNEWARP_*` variable, or one for the other role | Use the suggested name; Relay variables start with `RUNEWARP_RELAY_` |
 | Relay logs `unauthorized` with `endpoint-identity=rwid_...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
 | No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |

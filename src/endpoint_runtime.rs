@@ -518,7 +518,7 @@ mod tests {
             acme: None,
             control: None,
             admission: EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

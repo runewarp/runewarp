@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 pub mod endpoint;
+pub mod environment;
+pub mod keys;
+mod overrides;
 mod preparation;
 pub mod relay;
 mod service_item;
@@ -28,10 +31,13 @@ use crate::{
     PublicHostnamePattern, RelayHostname, TrustedNetwork, XdgPathError,
 };
 
+pub use self::environment::{ConfigEnvironment, UnknownVariable};
+pub use self::keys::{ConfigKey, ConfigRole, ENDPOINT_KEYS, KeyGroup, KeyKind, RELAY_KEYS};
+pub use self::overrides::{
+    ConfigFlags, ConfigOverrideReport, CreatedIdentityKey, EnvironmentKey, ReplacedList,
+};
 pub use self::preparation::material::MaterialDirectoryError;
 pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs};
-
-pub const RELAY_HOSTNAME_ENV_VAR: &str = "RUNEWARP_RELAY_HOSTNAME";
 
 pub use crate::trust::ControlTrust;
 
@@ -103,6 +109,8 @@ pub struct RelayConfig {
     /// Startup and Authorization construction consume this instead of
     /// re-deriving Managed vs static from `control`.
     pub admission: crate::RelayAdmission,
+    /// What flags and the environment changed, and any identity key created; logged at startup.
+    pub overrides: ConfigOverrideReport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,8 +166,8 @@ pub struct EndpointConfig {
     pub control: Option<ControlConfig>,
     /// Prepared static-vs-managed outcome for Address-controller wiring.
     pub admission: crate::EndpointAdmission,
-    /// Config file list keys that a flag replaced, such as `service`; logged at startup.
-    pub replaced_file_lists: Vec<&'static str>,
+    /// What flags and the environment changed, and any identity key created; logged at startup.
+    pub overrides: ConfigOverrideReport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,10 +337,23 @@ pub fn resolve_relay_config_from_cli(
     config: Option<PathBuf>,
     runtime: RelayRuntimeArgs,
 ) -> Result<RelayConfig, RelayConfigResolutionError> {
+    let config_from_environment =
+        config.is_none() && runtime.environment.config_path(ConfigRole::Relay).is_some();
+    let config = config.or_else(|| runtime.environment.config_path(ConfigRole::Relay));
     let config_path = preparation::relay::select_relay_config_path(config)
         .map_err(RelayConfigResolutionError::XdgPath)?;
-    let prepared = preparation::relay::prepare_relay_config_from_cli(&config_path, runtime)
+    let mut prepared = preparation::relay::prepare_relay_config_from_cli(&config_path, runtime)
         .map_err(RelayConfigResolutionError::ConfigFile)?;
+    if config_from_environment {
+        prepared.overrides.environment_keys.insert(
+            0,
+            EnvironmentKey {
+                key: "config",
+                variable: ConfigRole::Relay.config_env_var().to_owned(),
+                shadows_file: false,
+            },
+        );
+    }
     validate_prepared_relay_config(&config_path, prepared)
         .map_err(RelayConfigResolutionError::ConfigFile)
 }
@@ -358,29 +379,28 @@ pub fn resolve_relay_hostname_from_config(
     preparation::relay::project_relay_hostname(path)
 }
 
-pub fn resolve_relay_hostname_runtime_override(hostname: Option<String>) -> Option<String> {
-    preparation::relay::resolve_relay_hostname_runtime_override(hostname)
-}
-
 pub fn resolve_relay_cert_file(
     config: Option<PathBuf>,
     cert_file: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::relay::resolve_relay_cert_file(config, cert_file)
+    preparation::relay::resolve_relay_cert_file(config, cert_file, environment)
 }
 
 pub fn resolve_relay_key_file(
     config: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::relay::resolve_relay_key_file(config, key_file)
+    preparation::relay::resolve_relay_key_file(config, key_file, environment)
 }
 
 pub fn resolve_relay_cert_hostname(
     config: Option<PathBuf>,
     hostname: Option<String>,
+    environment: &ConfigEnvironment,
 ) -> Result<RelayHostname, RelayCertHostnameError> {
-    preparation::relay::resolve_relay_cert_hostname(config, hostname)
+    preparation::relay::resolve_relay_cert_hostname(config, hostname, environment)
 }
 
 pub fn resolve_endpoint_identity_key_path_from_config(
@@ -392,8 +412,14 @@ pub fn resolve_endpoint_identity_key_path_from_config(
 pub fn resolve_endpoint_identity_key_path(
     config: Option<PathBuf>,
     key: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, MaterialDirectoryError> {
-    preparation::endpoint::resolve_endpoint_identity_key_path(config, key)
+    preparation::endpoint::resolve_endpoint_identity_key_path(config, key, environment)
+}
+
+/// `RUNEWARP_IDENTITY_KEY`, resolved against the working directory.
+pub fn endpoint_identity_key_from_environment(environment: &ConfigEnvironment) -> Option<PathBuf> {
+    preparation::endpoint::environment_identity_key(environment)
 }
 
 pub fn is_managed_endpoint_config(path: &Path) -> Result<bool, ConfigFileError> {
@@ -402,8 +428,9 @@ pub fn is_managed_endpoint_config(path: &Path) -> Result<bool, ConfigFileError> 
 
 pub fn is_managed_selected_endpoint_config(
     config: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<bool, crate::config::endpoint::EndpointConfigResolutionError> {
-    preparation::endpoint::is_managed_selected_endpoint_config(config)
+    preparation::endpoint::is_managed_selected_endpoint_config(config, environment)
 }
 
 pub(crate) fn parse_trace_export_config(
@@ -420,12 +447,12 @@ pub(crate) fn parse_trace_export_config(
 pub(crate) fn load_config_document(
     path: &Path,
     section: &'static str,
-) -> Result<toml::Value, ConfigFileError> {
+) -> Result<toml::Table, ConfigFileError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigFileError::Read {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str::<toml::Value>(&contents).map_err(|source| ConfigFileError::Parse {
+    toml::from_str::<toml::Table>(&contents).map_err(|source| ConfigFileError::Parse {
         path: path.to_path_buf(),
         section,
         source: Box::new(source),
@@ -435,13 +462,12 @@ pub(crate) fn load_config_document(
 pub(crate) fn deserialize_document<T>(
     path: &Path,
     section: &'static str,
-    document: &toml::Value,
+    document: &toml::Table,
 ) -> Result<T, ConfigFileError>
 where
     T: DeserializeOwned,
 {
-    document
-        .clone()
+    toml::Value::Table(document.clone())
         .try_into::<T>()
         .map_err(|source| ConfigFileError::Parse {
             path: path.to_path_buf(),
@@ -478,7 +504,11 @@ fn validate_prepared_relay_config(
         control,
         ca_file,
         identity_key,
+        identity_key_defaulted,
+        create_missing_identity_key,
         extra_messages,
+        mut overrides,
+        override_sources,
     } = prepared;
     let mut messages = unknown_field_messages;
     messages.extend(extra_messages);
@@ -634,10 +664,15 @@ fn validate_prepared_relay_config(
             .collect::<Vec<_>>()
     };
 
+    let mut identity_key_to_create = None;
     let identity = if managed {
         identity_key
             .and_then(|path| path.into_option(&mut messages))
             .and_then(|path| {
+                if identity_key_defaulted && create_missing_identity_key && is_missing(&path) {
+                    identity_key_to_create = Some(path);
+                    return None;
+                }
                 let key = validate_identity_key_file("identity-key", &path, &mut messages)?;
                 Some(RelayIdentityConfig {
                     identity: key.relay_identity(),
@@ -670,6 +705,34 @@ fn validate_prepared_relay_config(
         None
     };
 
+    let mut identity = identity;
+    if messages.is_empty()
+        && let Some(path) = identity_key_to_create
+    {
+        let created = crate::init_identity_key(&path)
+            .map(|init| matches!(init, crate::IdentityKeyInit::Created(_)));
+        match created.and_then(|created| Ok((created, IdentityKey::read(&path)?))) {
+            Ok((created, key)) => {
+                let relay_identity = key.relay_identity();
+                // Another process may have created the key after the missing-path check.
+                if created {
+                    overrides.created_identity_key = Some(CreatedIdentityKey {
+                        path: path.clone(),
+                        identity: relay_identity.to_string(),
+                    });
+                }
+                identity = Some(RelayIdentityConfig {
+                    identity: relay_identity,
+                    key_path: path,
+                });
+            }
+            Err(error) => messages.push(format!(
+                "identity-key could not be created at {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
     if messages.is_empty() {
         let admission = if managed {
             crate::RelayAdmission::Managed
@@ -696,8 +759,10 @@ fn validate_prepared_relay_config(
             control,
             identity,
             admission,
+            overrides,
         })
     } else {
+        overrides::annotate_messages(&mut messages, &override_sources);
         Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
             section: "relay",
@@ -722,7 +787,10 @@ pub(crate) fn validate_prepared_endpoint_config(
         identity_key,
         services,
         services_from_flags,
-        replaced_file_lists,
+        mut overrides,
+        override_sources,
+        identity_key_defaulted,
+        create_missing_identity_key,
         acme_present,
         acme,
         unknown_field_messages,
@@ -793,9 +861,14 @@ pub(crate) fn validate_prepared_endpoint_config(
             .map(crate::trust::RelayTrust::CaFile),
         None => Some(crate::trust::RelayTrust::System),
     };
-    let identity_key = identity_key
-        .into_option(&mut messages)
-        .filter(|path| validate_identity_key_file("identity-key", path, &mut messages).is_some());
+    let mut identity_key_to_create = None;
+    let identity_key = identity_key.into_option(&mut messages).filter(|path| {
+        if identity_key_defaulted && create_missing_identity_key && is_missing(path) {
+            identity_key_to_create = Some(path.clone());
+            return true;
+        }
+        validate_identity_key_file("identity-key", path, &mut messages).is_some()
+    });
 
     let service_count = services.len();
     let catch_all_services = services
@@ -846,6 +919,24 @@ pub(crate) fn validate_prepared_endpoint_config(
         None
     };
 
+    if messages.is_empty()
+        && let Some(path) = identity_key_to_create
+    {
+        match crate::init_identity_key(&path) {
+            Ok(crate::IdentityKeyInit::Created(identity)) => {
+                overrides.created_identity_key = Some(CreatedIdentityKey {
+                    path,
+                    identity: identity.to_string(),
+                });
+            }
+            Ok(crate::IdentityKeyInit::Existing(_)) => {}
+            Err(error) => messages.push(format!(
+                "identity-key could not be created at {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
     if messages.is_empty() {
         let (relay_hostname, relay_port) = match validated_relay_addresses.first() {
             Some(first) => (first.hostname().clone(), first.port()),
@@ -880,9 +971,10 @@ pub(crate) fn validate_prepared_endpoint_config(
             } else {
                 crate::EndpointAdmission::Static
             },
-            replaced_file_lists,
+            overrides,
         })
     } else {
+        overrides::annotate_messages(&mut messages, &override_sources);
         Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
             section: "endpoint",
@@ -1300,6 +1392,13 @@ fn validate_control_address_field(
     }
 }
 
+/// Whether nothing, not even a dangling symlink, exists at `path`.
+fn is_missing(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Validate that `path` holds a readable identity key that satisfies the key contract.
 fn validate_identity_key_file(
     field_name: &str,
@@ -1638,11 +1737,8 @@ fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
     }
 }
 
-pub(crate) fn collect_relay_unknown_field_messages(document: &toml::Value) -> Vec<String> {
+pub(crate) fn collect_relay_unknown_field_messages(relay: &toml::Table) -> Vec<String> {
     let mut messages = Vec::new();
-    let Some(relay) = document.as_table() else {
-        return messages;
-    };
 
     push_unknown_table_fields(
         relay,
@@ -1691,11 +1787,8 @@ pub(crate) fn collect_relay_unknown_field_messages(document: &toml::Value) -> Ve
     messages
 }
 
-pub(crate) fn collect_endpoint_unknown_field_messages(document: &toml::Value) -> Vec<String> {
+pub(crate) fn collect_endpoint_unknown_field_messages(endpoint: &toml::Table) -> Vec<String> {
     let mut messages = Vec::new();
-    let Some(endpoint) = document.as_table() else {
-        return messages;
-    };
 
     push_unknown_table_fields(
         endpoint,

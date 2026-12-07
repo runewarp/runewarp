@@ -8,7 +8,7 @@ use std::error::Error;
 use std::fs;
 
 use runewarp::{
-    is_managed_endpoint_config, resolve_endpoint_identity_key_path,
+    ConfigEnvironment, is_managed_endpoint_config, resolve_endpoint_identity_key_path,
     resolve_endpoint_identity_key_path_from_config, resolve_relay_cert_file,
     resolve_relay_cert_file_from_config, resolve_relay_cert_hostname,
     resolve_relay_hostname_from_config, resolve_relay_key_file, resolve_relay_key_file_from_config,
@@ -37,11 +37,15 @@ key-file = "configured/relay.key"
         Some(tempdir.path().join("configured/relay.key"))
     );
     assert_eq!(
-        resolve_relay_cert_file(Some(config_path.clone()), None)?,
+        resolve_relay_cert_file(
+            Some(config_path.clone()),
+            None,
+            &ConfigEnvironment::default()
+        )?,
         tempdir.path().join("configured/relay.crt")
     );
     assert_eq!(
-        resolve_relay_key_file(Some(config_path), None)?,
+        resolve_relay_key_file(Some(config_path), None, &ConfigEnvironment::default())?,
         tempdir.path().join("configured/relay.key")
     );
     Ok(())
@@ -63,11 +67,19 @@ key-file = "configured/relay.key"
     let cli_key = tempdir.path().join("cli/relay.key");
 
     assert_eq!(
-        resolve_relay_cert_file(Some(config_path.clone()), Some(cli_cert.clone()))?,
+        resolve_relay_cert_file(
+            Some(config_path.clone()),
+            Some(cli_cert.clone()),
+            &ConfigEnvironment::default()
+        )?,
         cli_cert
     );
     assert_eq!(
-        resolve_relay_key_file(Some(config_path), Some(cli_key.clone()))?,
+        resolve_relay_key_file(
+            Some(config_path),
+            Some(cli_key.clone()),
+            &ConfigEnvironment::default()
+        )?,
         cli_key
     );
     Ok(())
@@ -87,7 +99,8 @@ hostname = "Tunnel.Example.Test."
     let hostname = resolve_relay_hostname_from_config(&config_path)?.expect("hostname");
     assert_eq!(hostname.as_str(), "tunnel.example.test");
 
-    let resolved = resolve_relay_cert_hostname(Some(config_path), None)?;
+    let resolved =
+        resolve_relay_cert_hostname(Some(config_path), None, &ConfigEnvironment::default())?;
     assert_eq!(resolved.as_str(), "tunnel.example.test");
     Ok(())
 }
@@ -104,8 +117,11 @@ hostname = "configured.example.test"
 "#,
     )?;
 
-    let resolved =
-        resolve_relay_cert_hostname(Some(config_path), Some("Other.Example.Test.".to_owned()))?;
+    let resolved = resolve_relay_cert_hostname(
+        Some(config_path),
+        Some("Other.Example.Test.".to_owned()),
+        &ConfigEnvironment::default(),
+    )?;
     assert_eq!(resolved.as_str(), "other.example.test");
     Ok(())
 }
@@ -131,7 +147,7 @@ backend = "tls://localhost:8443"
         Some(tempdir.path().join("configured/identity/endpoint.key"))
     );
     assert_eq!(
-        resolve_endpoint_identity_key_path(Some(config_path), None)?,
+        resolve_endpoint_identity_key_path(Some(config_path), None, &ConfigEnvironment::default())?,
         tempdir.path().join("configured/identity/endpoint.key")
     );
     Ok(())

@@ -22,7 +22,7 @@ Every `[acme]` key is optional, so an empty `[acme]` table works. `email` is opt
 runewarp relay cert --hostname relay.example.com
 ```
 
-This writes an ECDSA P-256 key (unencrypted PKCS#8 PEM, mode `0600`) and a self-signed certificate (PEM, mode `0644`) to the default paths, or to `--cert-file` and `--key-file`. The certificate's only SAN is the normalized Relay hostname. It has no CA `basicConstraints` and its `notAfter` is `99991231235959Z`, the RFC 5280 value for "no well-defined expiration date". `--hostname` may be omitted when `hostname` is set in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set.
+This writes an ECDSA P-256 key (unencrypted PKCS#8 PEM, mode `0600`) and a self-signed certificate (PEM, mode `0644`) to the default paths, or to `--cert-file` and `--key-file` (or `RUNEWARP_RELAY_CERT_FILE` and `RUNEWARP_RELAY_KEY_FILE`, or `cert-file` and `key-file` in `relay.toml`). The certificate's only SAN is the normalized Relay hostname. It has no CA `basicConstraints` and its `notAfter` is `99991231235959Z`, the RFC 5280 value for "no well-defined expiration date". `--hostname` may be omitted when `hostname` is set in `relay.toml` or `RUNEWARP_RELAY_HOSTNAME` is set.
 
 The command refuses to overwrite either file. To rotate, delete both files, rerun it, and hand the new `relay.crt` to every Endpoint.
 
@@ -34,7 +34,7 @@ Set root `cert-file` and `key-file` in `relay.toml`. At startup the Relay checks
 
 The Endpoint's root `ca-file` (or `--ca-file`) selects **Exclusive CA trust** for every Relay and for Control. Every certificate in that bundle becomes a trust anchor, so a self-signed `relay.crt` works directly. A certificate with CA `basicConstraints` presented as the Relay's end-entity certificate fails with `CaUsedAsEndEntity`, and a hostname outside its SANs fails too. `tests/self_signed_relay_trust.rs` pins this behavior. Omit `ca-file` to use system roots, which is what Relay ACME needs. See [Trust (`ca-file`)](configuration.md#trust-ca-file).
 
-The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints check the certificate; Control checks the identity key (`identity-key`). Neither is derived from the other. There is no `relay identity` command; create the Relay identity key with `runewarp identity init --key ~/.local/share/runewarp/relay-identity.key`, as shown in [Run a Managed Relay](usage.md#run-a-managed-relay).
+The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints check the certificate; Control checks the identity key (`identity-key`). Neither is derived from the other. There is no `relay identity` command; create the Relay identity key with `runewarp identity init --identity-key ~/.local/share/runewarp/relay-identity.key`, as shown in [Run a Managed Relay](usage.md#run-a-managed-relay).
 
 ## Service certificates
 

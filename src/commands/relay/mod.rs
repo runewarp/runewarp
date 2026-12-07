@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use runewarp::{RelayRuntime, RelayRuntimeArgs, ShutdownMode, resolve_relay_config_from_cli};
+use runewarp::{
+    ConfigEnvironment, ConfigRole, RelayRuntime, RelayRuntimeArgs, ShutdownMode,
+    resolve_relay_config_from_cli,
+};
 
 use crate::cli;
 use crate::commands::CommandResult;
@@ -10,49 +13,21 @@ use crate::error_handling::logged_runtime_failure;
 mod cert;
 
 pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> CommandResult {
-    let runtime = RelayRuntimeArgs {
-        hostname: command.hostname,
-        control_address: command.control,
-        ca_file: command.ca_file,
-        log_format: command.log_format.map(Into::into),
-        acme: command.acme,
-    };
-    if let Some(cli::RelaySubcommand::Cert(command)) = command.command {
-        if let Some(hostname) = runtime.hostname {
+    let environment = ConfigEnvironment::from_process(ConfigRole::Relay)?;
+    if let Some(cli::RelaySubcommand::Cert(cert_command)) = command.command {
+        if let Some(flag) = command.keys.given().first() {
             return Err(format!(
-                "--hostname before `cert` is only supported for `runewarp relay`, not `runewarp relay cert` \
-                 (got `{hostname}`). Pass it after `cert`: `runewarp relay cert --hostname ...`."
+                "{flag} is only supported for `runewarp relay`, not `runewarp relay cert`; \
+                 `runewarp relay cert` takes its own --hostname, --cert-file and --key-file after `cert`"
             )
             .into());
         }
-        if let Some(control_address) = runtime.control_address {
-            return Err(format!(
-                "--control is only supported for `runewarp relay`, not `runewarp relay cert` \
-                 (got `{control_address}`)."
-            )
-            .into());
-        }
-        if let Some(ca_file) = runtime.ca_file {
-            return Err(format!(
-                "--ca-file is only supported for `runewarp relay`, not `runewarp relay cert` \
-                 (got `{}`).",
-                ca_file.display()
-            )
-            .into());
-        }
-        if runtime.log_format.is_some() {
-            return Err(
-                "--log-format is only supported for `runewarp relay`, not `runewarp relay cert`"
-                    .into(),
-            );
-        }
-        if runtime.acme {
-            return Err(
-                "--acme is only supported for `runewarp relay`, not `runewarp relay cert`".into(),
-            );
-        }
-        return cert::run(config, command);
+        return cert::run(config, cert_command, &environment);
     }
+    let runtime = RelayRuntimeArgs {
+        flags: command.keys.values,
+        environment,
+    };
 
     let config = resolve_relay_config_from_cli(config, runtime)
         .map_err(wrap_relay_config_resolution_error)?;
@@ -64,6 +39,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
         config.trace_export.as_ref(),
         runewarp::TraceRole::Relay(generation),
     )?;
+    runewarp::runtime_log::config_overrides(ConfigRole::Relay, &config.overrides);
     let result = serve(config, generation).await;
     runewarp::runtime_log::shutdown_trace_export().await;
     result

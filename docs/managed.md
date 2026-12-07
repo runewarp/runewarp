@@ -64,12 +64,12 @@ Managed mode is enabled when an effective Control address is present after confi
 | Address shape | DNS hostname with optional port; default port `443`; schemes, paths, and IP literals rejected |
 | Trust | System roots by default, or exclusive PEM bundle via root `ca-file` / `--ca-file` (no implicit default CA path; on `run`, `ca-file` governs both Control and Relays) |
 | Static exclusivity | Managed Relay forbids `[[tunnel]]`; Managed Endpoint forbids `relays` and `--relays` |
-| Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key`); create it with `runewarp identity init --key <path>` |
-| Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (defaults to `$XDG_DATA_HOME/runewarp/identity.key`) for Tunnel and Control mTLS |
+| Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (or `--identity-key` / `RUNEWARP_RELAY_IDENTITY_KEY`). The default `$XDG_DATA_HOME/runewarp/relay-identity.key` is created on first start when missing; an explicit path must exist. Create it ahead with `runewarp identity init --identity-key <path>` to register its fingerprint first |
+| Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (or `--identity-key` / `RUNEWARP_IDENTITY_KEY`; defaults to `$XDG_DATA_HOME/runewarp/identity.key`, created on first start when missing) for Tunnel and Control mTLS |
 | Mode switch | Static↔managed requires config replacement plus process restart; no in-process switch or static fallback |
 | Restart | Applied input and revision are memory-only; a fresh process waits for a new first snapshot |
 
-Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; `--ca-file` resolves from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md). The two roles keep separate key files, so a Relay and an Endpoint on one host never share an identity fingerprint. See [Run a Managed Relay](usage.md#run-a-managed-relay) for creating the Relay key.
+Relative `ca-file` and `identity-key` paths in TOML resolve from the selected config file; paths from flags and environment variables resolve from the current working directory. Omitted identity paths use the XDG defaults in [`configuration.md`](configuration.md). The two roles keep separate key files, so a Relay and an Endpoint on one host never share an identity fingerprint. See [Run a Managed Relay](usage.md#run-a-managed-relay) for creating the Relay key.
 
 ## Trust and identities
 
@@ -80,7 +80,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 | Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the certificate Control presents |
 | Tunnel listener | Relay certificate (`[acme]` or `cert-file`/`key-file`) / Endpoint identity | Unchanged data-path trust; separate from Relay identity |
 
-**Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key but does not initialize, rotate, or watch it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
+**Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key, and creates it only when the defaulted path is missing on first start; it never rotates or watches it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
 
 ## Transport contract
 

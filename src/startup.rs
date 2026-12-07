@@ -1555,6 +1555,7 @@ mod tests {
             control: None,
             identity: None,
             admission: RelayAdmission::Static,
+            overrides: Default::default(),
         };
 
         super::prepare_default_relay_acme_state_dir(&settings)?;
@@ -1590,6 +1591,7 @@ mod tests {
             control: None,
             identity: None,
             admission: RelayAdmission::Static,
+            overrides: Default::default(),
         };
         let manual_settings = RelayConfig {
             certificate: RelayCertificateConfig::Manual {
@@ -1647,7 +1649,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
@@ -1713,7 +1715,7 @@ mod tests {
             acme: None,
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
@@ -1824,7 +1826,7 @@ mod tests {
             acme: None,
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let error = match super::load_termination_tls_configs(&settings).await {
@@ -1866,7 +1868,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         }
     }
 
@@ -2053,7 +2055,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         }
     }
 
@@ -2188,6 +2190,7 @@ mod tests {
             control: None,
             identity: None,
             admission: RelayAdmission::Static,
+            overrides: Default::default(),
         };
 
         let error = match super::prepare_default_relay_acme_state_dir(&settings) {
@@ -2241,7 +2244,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let error = match super::prepare_endpoint_acme_state_dir(&settings) {
@@ -2369,7 +2372,7 @@ mod tests {
                 trust: ControlTrust::System,
             }),
             admission: crate::EndpointAdmission::Managed,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
 
         let connect_error =
@@ -2435,6 +2438,7 @@ mod tests {
             control: None,
             identity: None,
             admission: RelayAdmission::Static,
+            overrides: Default::default(),
         }
     }
 

@@ -229,7 +229,7 @@ fn endpoint_config_with_backend(
         acme: None,
         control: None,
         admission: EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     })
 }
 

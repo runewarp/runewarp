@@ -1,22 +1,10 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::marker::PhantomData;
 
-/// CLI spelling of [`runewarp::LogFormat`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub enum LogFormatArg {
-    Text,
-    Json,
-}
-
-impl From<LogFormatArg> for runewarp::LogFormat {
-    fn from(format: LogFormatArg) -> Self {
-        match format {
-            LogFormatArg::Text => Self::Text,
-            LogFormatArg::Json => Self::Json,
-        }
-    }
-}
+use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Subcommand};
+use runewarp::config::KeyKind;
+use runewarp::{ConfigFlags, ConfigRole};
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
@@ -33,11 +21,16 @@ Examples:
     --service nas.example.com=tls://127.0.0.1:5001 \\
     --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,cert-file=wiki.crt,key-file=wiki.key'
   runewarp run --relays relay.example.com --service tls://127.0.0.1:443
+  RUNEWARP_RELAYS=relay.example.com runewarp run --service tls://127.0.0.1:443
 
 --service takes [HOST[,HOST...]=]TARGET[,key=value...]. TARGET is tcp://HOST:PORT (Runewarp
 terminates TLS and forwards plaintext TCP) or tls://HOST:PORT (TLS passthrough). Options are
 [[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the sole
-Catch-all Service, which must use tls://. Quote wildcard hostnames, e.g. '*.example.com'.";
+Catch-all Service, which must use tls://. Quote wildcard hostnames, e.g. '*.example.com'.
+
+Every flag except --service is a config.toml key: nested keys join with -, lists take one
+comma-separated value, and --x/--no-x set a switch. Each also reads RUNEWARP_<KEY> (upper snake
+case); RUNEWARP_CONFIG mirrors --config. Precedence: flag, environment, config file, default.";
 
 const IDENTITY_EXAMPLES: &str = "\
 Examples:
@@ -46,18 +39,27 @@ Examples:
 
 const IDENTITY_LEAF_EXAMPLES: &str = "\
 Examples:
-  runewarp identity init --key ./identity.key
-  runewarp identity show";
+  runewarp identity init --identity-key ./identity.key
+  runewarp identity show
+
+--identity-key beats RUNEWARP_IDENTITY_KEY, which beats identity-key in config.toml.";
 
 const RELAY_EXAMPLES: &str = "\
 Examples:
   runewarp relay
-  runewarp relay cert --hostname tunnel.example.com";
+  runewarp relay --hostname tunnel.example.com --acme
+  runewarp relay cert --hostname tunnel.example.com
+
+Every flag is a relay.toml key: nested keys join with -, lists take one comma-separated value,
+and --x/--no-x set a switch. Each also reads RUNEWARP_RELAY_<KEY> (upper snake case);
+RUNEWARP_RELAY_CONFIG mirrors --config. Precedence: flag, environment, relay.toml, default.";
 
 const RELAY_CERT_EXAMPLES: &str = "\
 Examples:
   runewarp relay cert --hostname tunnel.example.com
-  runewarp relay cert --hostname tunnel.example.com --cert-file ./relay.crt --key-file ./relay.key";
+  runewarp relay cert --hostname tunnel.example.com --cert-file ./relay.crt --key-file ./relay.key
+
+Each flag beats its RUNEWARP_RELAY_* variable, which beats the key in relay.toml.";
 
 const RUN_HEADER: &str = "Runewarp Endpoint";
 const IDENTITY_HEADER: &str = "Runewarp Endpoint Identity";
@@ -74,8 +76,8 @@ const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
     after_help = TOP_LEVEL_EXAMPLES
 )]
 pub struct Cli {
-    /// Use an explicit config file instead of the default config path
-    /// (config.toml for run/identity, relay.toml for relay).
+    /// Use an explicit config file instead of the default config path (config.toml for
+    /// run/identity, relay.toml for relay). Beats RUNEWARP_CONFIG / RUNEWARP_RELAY_CONFIG.
     #[arg(short = 'c', long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
     #[command(subcommand)]
@@ -100,40 +102,125 @@ pub enum TopLevelCommand {
     after_help = RUN_EXAMPLES
 )]
 pub struct RunArgs {
-    /// Override the configured Relay addresses with one comma-separated list. Mutually
-    /// exclusive with --control.
-    #[arg(long, value_name = "HOSTNAME[:PORT][,...]", value_parser = parse_comma_list)]
-    pub relays: Option<CommaList>,
     /// Add a Service; repeat for more. Replaces every [[service]] in config.toml.
     #[arg(
         long = "service",
-        value_name = "[HOST[,HOST...]=]TARGET[,key=value...]"
+        value_name = "[HOST[,HOST...]=]TARGET[,key=value...]",
+        help_heading = "Routing"
     )]
     pub services: Vec<String>,
-    /// Override the Control address and enable Managed mode. Mutually exclusive with --relays.
-    #[arg(long = "control", value_name = "HOSTNAME[:PORT]")]
-    pub control: Option<String>,
-    /// Override ca-file to select Exclusive CA trust for Relays and Control.
-    #[arg(long = "ca-file", value_name = "PATH")]
-    pub ca_file: Option<PathBuf>,
-    /// Override the runtime stderr log format. Beats log-format from config.
-    #[arg(long, value_enum, value_name = "FORMAT")]
-    pub log_format: Option<LogFormatArg>,
-    /// Enable ACME as if config.toml had an empty [acme] table. A configured [acme] is kept.
-    #[arg(long)]
-    pub acme: bool,
+    #[command(flatten)]
+    pub keys: KeyFlags<EndpointKeys>,
 }
 
-/// A list flag's one comma-separated value, such as `--relays a,b`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommaList(pub Vec<String>);
+/// A role whose key table becomes flags.
+pub trait KeyTable {
+    const ROLE: ConfigRole;
+}
 
-fn parse_comma_list(value: &str) -> Result<CommaList, String> {
-    let items = value.split(',').map(str::to_owned).collect::<Vec<_>>();
-    if items.iter().any(String::is_empty) {
-        return Err("empty item between commas".to_owned());
+#[derive(Clone, Debug)]
+pub struct EndpointKeys;
+
+impl KeyTable for EndpointKeys {
+    const ROLE: ConfigRole = ConfigRole::Endpoint;
+}
+
+#[derive(Clone, Debug)]
+pub struct RelayKeys;
+
+impl KeyTable for RelayKeys {
+    const ROLE: ConfigRole = ConfigRole::Relay;
+}
+
+/// One flag per key in a role's table, grouped under `--help` headings. Values stay raw;
+/// preparation checks them and names the flag and value in any error.
+#[derive(Clone, Debug)]
+pub struct KeyFlags<T> {
+    pub values: ConfigFlags,
+    table: PhantomData<T>,
+}
+
+impl<T: KeyTable> KeyFlags<T> {
+    /// The flags that were given, as `--name`.
+    pub fn given(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .filter_map(|(key, value)| T::ROLE.key(key).map(|key| (key, value)))
+            .map(|(key, value)| match (key.kind, value.as_str()) {
+                (KeyKind::Switch, "false") => format!("--{}", key.negated_flag()),
+                _ => format!("--{}", key.flag()),
+            })
+            .collect()
     }
-    Ok(CommaList(items))
+}
+
+impl<T: KeyTable> Args for KeyFlags<T> {
+    fn augment_args(mut command: Command) -> Command {
+        for key in T::ROLE.keys() {
+            let heading = key.group.heading();
+            if key.kind == KeyKind::Switch {
+                command = command
+                    .arg(
+                        Arg::new(key.flag())
+                            .long(key.flag())
+                            .action(ArgAction::SetTrue)
+                            .help(key.help)
+                            .help_heading(heading),
+                    )
+                    .arg(
+                        Arg::new(key.negated_flag())
+                            .long(key.negated_flag())
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with(key.flag())
+                            .help(format!(
+                                "Remove [{}] even if the config file has it",
+                                key.key
+                            ))
+                            .help_heading(heading),
+                    );
+            } else {
+                command = command.arg(
+                    Arg::new(key.flag())
+                        .long(key.flag())
+                        .value_name(key.value_name)
+                        .action(ArgAction::Set)
+                        .help(key.help)
+                        .help_heading(heading),
+                );
+            }
+        }
+        command
+    }
+
+    fn augment_args_for_update(command: Command) -> Command {
+        Self::augment_args(command)
+    }
+}
+
+impl<T: KeyTable> FromArgMatches for KeyFlags<T> {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let mut flags = Self {
+            values: ConfigFlags::new(),
+            table: PhantomData,
+        };
+        flags.update_from_arg_matches(matches)?;
+        Ok(flags)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        for key in T::ROLE.keys() {
+            if key.kind == KeyKind::Switch {
+                if matches.get_flag(&key.flag()) {
+                    self.values.insert(key.key, "true".to_owned());
+                } else if matches.get_flag(&key.negated_flag()) {
+                    self.values.insert(key.key, "false".to_owned());
+                }
+            } else if let Some(value) = matches.get_one::<String>(&key.flag()) {
+                self.values.insert(key.key, value.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -163,9 +250,10 @@ pub enum EndpointIdentitySubcommand {
 #[derive(Debug, Args)]
 #[command(before_help = IDENTITY_HEADER, after_help = IDENTITY_LEAF_EXAMPLES)]
 pub struct EndpointIdentityKeyArgs {
-    /// Read and write the Endpoint identity key at this path.
-    #[arg(long = "key", value_name = "PATH")]
-    pub key: Option<PathBuf>,
+    /// Read and write the Endpoint identity key at this path. Beats RUNEWARP_IDENTITY_KEY and
+    /// identity-key in config.toml.
+    #[arg(long = "identity-key", value_name = "PATH")]
+    pub identity_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -176,23 +264,8 @@ pub struct EndpointIdentityKeyArgs {
     after_help = RELAY_EXAMPLES
 )]
 pub struct RelayArgs {
-    /// Override the Relay hostname for `runewarp relay`. Beats
-    /// RUNEWARP_RELAY_HOSTNAME and hostname from relay.toml.
-    #[arg(long, value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
-    /// Override the Control address for `runewarp relay`. Enables Managed mode.
-    #[arg(long = "control", value_name = "HOSTNAME[:PORT]")]
-    pub control: Option<String>,
-    /// Override ca-file for `runewarp relay` to select Exclusive CA trust for Control.
-    #[arg(long = "ca-file", value_name = "PATH")]
-    pub ca_file: Option<PathBuf>,
-    /// Override the runtime stderr log format. Beats log-format from relay.toml.
-    #[arg(long, value_enum, value_name = "FORMAT")]
-    pub log_format: Option<LogFormatArg>,
-    /// Enable ACME for `runewarp relay` as if relay.toml had an empty [acme] table. A
-    /// configured [acme] is kept.
-    #[arg(long)]
-    pub acme: bool,
+    #[command(flatten)]
+    pub keys: KeyFlags<RelayKeys>,
     #[command(subcommand)]
     pub command: Option<RelaySubcommand>,
 }
@@ -215,10 +288,12 @@ pub struct RelayCertArgs {
     /// RUNEWARP_RELAY_HOSTNAME and hostname from relay.toml.
     #[arg(long, value_name = "HOSTNAME")]
     pub hostname: Option<String>,
-    /// Write the self-signed certificate PEM to this path.
+    /// Write the self-signed certificate PEM to this path. Beats RUNEWARP_RELAY_CERT_FILE and
+    /// cert-file from relay.toml.
     #[arg(long = "cert-file", value_name = "PATH")]
     pub cert_file: Option<PathBuf>,
-    /// Write the private key PEM to this path.
+    /// Write the private key PEM to this path. Beats RUNEWARP_RELAY_KEY_FILE and key-file
+    /// from relay.toml.
     #[arg(long = "key-file", value_name = "PATH")]
     pub key_file: Option<PathBuf>,
 }

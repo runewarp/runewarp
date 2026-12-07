@@ -1,7 +1,9 @@
-use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::config::keys::ConfigRole;
+use crate::config::overrides::{ConfigOverrideReport, OverrideSource, apply_overrides};
+use crate::config::preparation::material::environment_path;
 use crate::config::preparation::material::{
     candidate_config_path_with_default, resolve_material_path,
 };
@@ -10,7 +12,7 @@ use crate::config::preparation::{
     resolve_default_path, resolve_path, resolve_path_with_default,
 };
 use crate::config::{
-    ConfigFileError, LogFormat, LogLevel, RELAY_HOSTNAME_ENV_VAR, RawAcmeConfig, RawRelayConfig,
+    ConfigEnvironment, ConfigFileError, ConfigFlags, LogFormat, LogLevel, RawRelayConfig,
     RawRelayTunnelConfig, collect_relay_unknown_field_messages, deserialize_document,
     load_config_document, parse_trace_export_config,
 };
@@ -19,16 +21,28 @@ use crate::{
     default_relay_config_path, default_relay_identity_key_path, default_relay_key_path,
 };
 
+/// What `runewarp relay` adds on top of `relay.toml`: key flags and the environment.
+/// Precedence per key is flag > environment > file > default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayRuntimeArgs {
-    pub hostname: Option<String>,
-    pub control_address: Option<String>,
-    /// Overrides root `ca-file` in `relay.toml`; resolved relative to CWD.
-    pub ca_file: Option<PathBuf>,
-    /// Overrides root `log-format` in `relay.toml`.
-    pub log_format: Option<LogFormat>,
-    /// `--acme`: enables `[acme]` with its defaults when `relay.toml` has none.
-    pub acme: bool,
+    /// Key flags by TOML key; see [`crate::config::RELAY_KEYS`].
+    pub flags: ConfigFlags,
+    /// The `RUNEWARP_*` environment. Only `RUNEWARP_RELAY_*` variables are read.
+    pub environment: ConfigEnvironment,
+}
+
+impl RelayRuntimeArgs {
+    /// Sets the flag for `key` (a TOML key such as `hostname` or `acme.email`).
+    pub fn flag(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        self.flags.insert(key, value.into());
+        self
+    }
+
+    /// Sets one environment variable.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.environment = self.environment.with(name, value);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +70,15 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) control: Option<String>,
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: Option<PreparedValue<PathBuf>>,
+    /// Whether `identity_key` is the default path rather than one set by any source.
+    pub(crate) identity_key_defaulted: bool,
+    /// Whether validation may create a missing identity key at the default path.
+    pub(crate) create_missing_identity_key: bool,
     pub(crate) extra_messages: Vec<String>,
+    /// What flags and the environment changed, for startup logs.
+    pub(crate) overrides: ConfigOverrideReport,
+    /// Overridden keys and how to name their source in validation errors.
+    pub(crate) override_sources: Vec<OverrideSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,34 +96,32 @@ pub(crate) fn select_relay_config_path(config: Option<PathBuf>) -> Result<PathBu
 pub(crate) fn prepare_relay_config_from_path(
     path: &Path,
 ) -> Result<PreparedRelayConfig, ConfigFileError> {
-    prepare_relay_config_from_cli(path, RelayRuntimeArgs::default())
+    let document = load_config_document(path, "relay")?;
+    let unknown_field_messages = collect_relay_unknown_field_messages(&document);
+    let raw = deserialize_document::<RawRelayConfig>(path, "relay", &document)?;
+    Ok(prepare_raw_relay_config(path, raw, unknown_field_messages))
 }
 
+/// Layers `runtime` onto `relay.toml` at `path`.
 pub(crate) fn prepare_relay_config_from_cli(
     path: &Path,
     runtime: RelayRuntimeArgs,
 ) -> Result<PreparedRelayConfig, ConfigFileError> {
-    let document = load_config_document(path, "relay")?;
+    let mut document = load_config_document(path, "relay")?;
     let unknown_field_messages = collect_relay_unknown_field_messages(&document);
-    let mut raw = deserialize_document::<RawRelayConfig>(path, "relay", &document)?;
-    if let Some(hostname) = resolve_relay_hostname_runtime_override(runtime.hostname) {
-        raw.hostname = Some(hostname);
-    }
-    if let Some(control) = runtime.control_address {
-        raw.control = Some(control);
-    }
-    if let Some(format) = runtime.log_format {
-        raw.log_format = Some(format);
-    }
-    if runtime.acme && raw.acme.is_none() {
-        raw.acme = Some(RawAcmeConfig::default());
-    }
-    Ok(prepare_raw_relay_config(
-        path,
-        raw,
-        runtime.ca_file,
-        unknown_field_messages,
-    ))
+    let applied = apply_overrides(
+        ConfigRole::Relay,
+        &mut document,
+        &runtime.flags,
+        &runtime.environment,
+    );
+    let raw = deserialize_document::<RawRelayConfig>(path, "relay", &document)?;
+    let mut prepared = prepare_raw_relay_config(path, raw, unknown_field_messages);
+    prepared.extra_messages.extend(applied.messages);
+    prepared.overrides = applied.report;
+    prepared.override_sources = applied.sources;
+    prepared.create_missing_identity_key = true;
+    Ok(prepared)
 }
 
 struct RelayPreparationDefaults<'a> {
@@ -114,13 +134,11 @@ struct RelayPreparationDefaults<'a> {
 fn prepare_raw_relay_config(
     path: &Path,
     raw: RawRelayConfig,
-    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
 ) -> PreparedRelayConfig {
     prepare_raw_relay_config_with_defaults(
         path,
         raw,
-        cli_ca_file,
         unknown_field_messages,
         &RelayPreparationDefaults {
             default_relay_cert_file: &default_relay_cert_path,
@@ -134,7 +152,6 @@ fn prepare_raw_relay_config(
 fn prepare_raw_relay_config_with_defaults(
     path: &Path,
     raw: RawRelayConfig,
-    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
     defaults: &RelayPreparationDefaults<'_>,
 ) -> PreparedRelayConfig {
@@ -155,16 +172,14 @@ fn prepare_raw_relay_config_with_defaults(
         }
     };
 
-    let ca_file = match cli_ca_file {
-        Some(path) => Some(path),
-        None => raw.ca_file.map(|path| {
-            if path.as_os_str().is_empty() {
-                path
-            } else {
-                resolve_path(config_dir, &path)
-            }
-        }),
-    };
+    let ca_file = raw.ca_file.map(|path| {
+        if path.as_os_str().is_empty() {
+            path
+        } else {
+            resolve_path(config_dir, &path)
+        }
+    });
+    let identity_key_defaulted = raw.identity_key.is_none();
 
     PreparedRelayConfig {
         hostname: raw.hostname,
@@ -223,7 +238,11 @@ fn prepare_raw_relay_config_with_defaults(
             managed,
             defaults.default_relay_identity_key,
         ),
+        identity_key_defaulted,
+        create_missing_identity_key: false,
         extra_messages,
+        overrides: ConfigOverrideReport::default(),
+        override_sources: Vec::new(),
     }
 }
 
@@ -257,10 +276,6 @@ fn select_relay_config_path_with_default(
         Some(path) => Ok(path),
         None => default_config_path(),
     }
-}
-
-pub(crate) fn resolve_relay_hostname_runtime_override(hostname: Option<String>) -> Option<String> {
-    hostname.or_else(|| env::var(RELAY_HOSTNAME_ENV_VAR).ok())
 }
 
 /// Projects an explicit root `cert-file` from `relay.toml` without applying XDG defaults.
@@ -304,28 +319,32 @@ pub(crate) fn project_relay_hostname(
     }
 }
 
-/// Resolves the Relay certificate output path for `runewarp relay cert`.
+/// Resolves the Relay certificate output path for `runewarp relay cert`: `--cert-file`, then
+/// `RUNEWARP_RELAY_CERT_FILE`, then `cert-file` in `relay.toml`, then the default.
 pub(crate) fn resolve_relay_cert_file(
     config: Option<PathBuf>,
     cert_file: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, MaterialDirectoryError> {
     resolve_material_path(
-        config,
-        cert_file,
+        config.or_else(|| environment.config_path(ConfigRole::Relay)),
+        cert_file.or_else(|| environment_path(ConfigRole::Relay, "cert-file", environment)),
         default_relay_config_path,
         project_relay_cert_file,
         default_relay_cert_path,
     )
 }
 
-/// Resolves the Relay private key output path for `runewarp relay cert`.
+/// Resolves the Relay private key output path for `runewarp relay cert`: `--key-file`, then
+/// `RUNEWARP_RELAY_KEY_FILE`, then `key-file` in `relay.toml`, then the default.
 pub(crate) fn resolve_relay_key_file(
     config: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, MaterialDirectoryError> {
     resolve_material_path(
-        config,
-        key_file,
+        config.or_else(|| environment.config_path(ConfigRole::Relay)),
+        key_file.or_else(|| environment_path(ConfigRole::Relay, "key-file", environment)),
         default_relay_config_path,
         project_relay_key_file,
         default_relay_key_path,
@@ -339,15 +358,29 @@ pub(crate) fn resolve_relay_key_file(
 pub(crate) fn resolve_relay_cert_hostname(
     config: Option<PathBuf>,
     hostname: Option<String>,
+    environment: &ConfigEnvironment,
 ) -> Result<RelayHostname, RelayCertHostnameError> {
-    if let Some(hostname) = resolve_relay_hostname_runtime_override(hostname) {
+    let variable = || {
+        ConfigRole::Relay
+            .key("hostname")
+            .map(|key| key.env_var(ConfigRole::Relay))
+            .unwrap_or_default()
+    };
+    let given = match hostname {
+        Some(hostname) => Some((format!("--hostname {hostname:?}"), hostname)),
+        None => environment
+            .get(&variable())
+            .map(|hostname| (format!("{}={hostname:?}", variable()), hostname.to_owned())),
+    };
+    if let Some((label, hostname)) = given {
         return RelayHostname::try_from(hostname.as_str()).map_err(|error| {
             RelayCertHostnameError::Invalid {
-                message: format!("hostname is invalid: {error}"),
+                message: format!("hostname is invalid: {error} (from {label})"),
             }
         });
     }
 
+    let config = config.or_else(|| environment.config_path(ConfigRole::Relay));
     let configured_hostname = if let Some(config_path) =
         candidate_config_path_with_default(config, default_relay_config_path)
     {
@@ -501,20 +534,17 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 
         let prepared = prepare_relay_config_from_cli(
             &tempdir.path().join("relay.toml"),
-            RelayRuntimeArgs {
-                hostname: Some("overridden.example.test".to_owned()),
-                control_address: None,
-                ca_file: Some(PathBuf::from("cli-ca.crt")),
-                log_format: None,
-                acme: false,
-            },
+            RelayRuntimeArgs::default()
+                .flag("ca-file", "cli-ca.crt")
+                .env("RUNEWARP_RELAY_HOSTNAME", "env.example.test")
+                .flag("hostname", "overridden.example.test"),
         )?;
 
         assert_eq!(
             prepared.hostname,
             Some("overridden.example.test".to_owned())
         );
-        assert_eq!(prepared.ca_file, Some(PathBuf::from("cli-ca.crt")));
+        assert_eq!(prepared.ca_file, Some(std::path::absolute("cli-ca.crt")?));
         Ok(())
     }
 
@@ -530,12 +560,10 @@ hostname = "relay.example.test"
 hostnames = ["app.example.test"]
 authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
 "#;
-        let runtime = |log_format| RelayRuntimeArgs {
-            hostname: None,
-            control_address: None,
-            ca_file: None,
-            log_format,
-            acme: false,
+        let runtime = |log_format: Option<LogFormat>| match log_format {
+            None => RelayRuntimeArgs::default(),
+            Some(LogFormat::Text) => RelayRuntimeArgs::default().flag("log-format", "text"),
+            Some(LogFormat::Json) => RelayRuntimeArgs::default().flag("log-format", "json"),
         };
 
         fs::write(&path, body)?;
@@ -671,7 +699,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                     http_redirect: None,
                 }],
             },
-            None,
             Vec::new(),
             &super::RelayPreparationDefaults {
                 default_relay_cert_file: &|| Ok(default_cert_file.clone()),
@@ -731,7 +758,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                     http_redirect: None,
                 }],
             },
-            None,
             Vec::new(),
             &super::RelayPreparationDefaults {
                 default_relay_cert_file: &|| Ok(tempdir.path().join("unused.crt")),
@@ -793,7 +819,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                     http_redirect: None,
                 }],
             },
-            None,
             Vec::new(),
             &super::RelayPreparationDefaults {
                 default_relay_cert_file: &|| Ok(tempdir.path().join("unused.crt")),

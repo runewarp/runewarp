@@ -988,9 +988,13 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
     )
     .unwrap();
     let configured = write_relay_acme_config(tempdir.path(), r#"email = "ops@example.test""#);
-    let switch = |acme| runewarp::RelayRuntimeArgs {
-        acme,
-        ..runewarp::RelayRuntimeArgs::default()
+    let switch = |acme| {
+        let runtime = runewarp::RelayRuntimeArgs::default();
+        if acme {
+            runtime.flag("acme", "true")
+        } else {
+            runtime
+        }
     };
 
     let settings =

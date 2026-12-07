@@ -435,13 +435,74 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     );
 }
 
-/// A flag replaced the config file's list for `key`, such as `service` by `--service`.
-pub fn endpoint_config_list_replaced(key: &str) {
-    emit(EventLevel::Info, &endpoint_config_list_replaced_line(key));
+/// Logs what flags and the environment changed at startup: a created identity key, keys
+/// from the environment and the file keys they shadow, replaced file lists, and unknown
+/// variables. Names only, never values.
+pub fn config_overrides(role: crate::ConfigRole, report: &crate::ConfigOverrideReport) {
+    for (level, line) in config_override_lines(role, report) {
+        emit(level, &line);
+    }
 }
 
-fn endpoint_config_list_replaced_line(key: &str) -> String {
-    format!("endpoint config: --{key} replaces the config file's {key} list")
+fn config_override_lines(
+    role: crate::ConfigRole,
+    report: &crate::ConfigOverrideReport,
+) -> Vec<(EventLevel, String)> {
+    let label = role.log_label();
+    let mut lines = Vec::new();
+    if let Some(created) = &report.created_identity_key {
+        let subject = match role {
+            crate::ConfigRole::Endpoint => "endpoint",
+            crate::ConfigRole::Relay => "relay",
+        };
+        lines.push((
+            EventLevel::Info,
+            format!(
+                "{subject} identity key created at {}: {}",
+                created.path.display(),
+                created.identity
+            ),
+        ));
+    }
+    if !report.environment_keys.is_empty() {
+        let keys = report
+            .environment_keys
+            .iter()
+            .map(|key| format!("{} ({})", key.key, key.variable))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let shadowed = report
+            .environment_keys
+            .iter()
+            .filter(|key| key.shadows_file)
+            .map(|key| key.key)
+            .collect::<Vec<_>>();
+        let mut line = format!("{label}: from environment: {keys}");
+        if !shadowed.is_empty() {
+            line.push_str(&format!(
+                "; overriding config file keys: {}",
+                shadowed.join(", ")
+            ));
+        }
+        lines.push((EventLevel::Info, line));
+    }
+    for list in &report.replaced_file_lists {
+        lines.push((
+            EventLevel::Info,
+            format!(
+                "{label}: {} replaces the config file's {} list",
+                list.source, list.key
+            ),
+        ));
+    }
+    for variable in &report.unknown_environment {
+        let mut message = format!("ignoring unknown environment variable {}", variable.name);
+        if let Some(suggestion) = &variable.suggestion {
+            message.push_str(&format!("; did you mean {suggestion}?"));
+        }
+        lines.push((EventLevel::Warn, warning_line(label, &message)));
+    }
+    lines
 }
 
 pub fn warning(role: &str, message: &str) {
@@ -3217,5 +3278,50 @@ mod tests {
         assert_eq!(lines.len(), 2, "captured lines: {lines:?}");
         assert!(lines[0].contains("relay route forwarded"));
         assert!(lines[1].contains("endpoint route passthrough"));
+    }
+
+    #[test]
+    fn config_override_lines_name_keys_and_variables_but_never_values() {
+        let report = crate::ConfigOverrideReport {
+            replaced_file_lists: vec![crate::config::ReplacedList {
+                key: "relays",
+                source: "RUNEWARP_RELAYS".to_owned(),
+            }],
+            environment_keys: vec![
+                crate::config::EnvironmentKey {
+                    key: "relays",
+                    variable: "RUNEWARP_RELAYS".to_owned(),
+                    shadows_file: true,
+                },
+                crate::config::EnvironmentKey {
+                    key: "log-level",
+                    variable: "RUNEWARP_LOG_LEVEL".to_owned(),
+                    shadows_file: false,
+                },
+            ],
+            unknown_environment: vec![crate::config::UnknownVariable {
+                name: "RUNEWARP_RELAY".to_owned(),
+                suggestion: Some("RUNEWARP_RELAYS".to_owned()),
+            }],
+            created_identity_key: Some(crate::config::CreatedIdentityKey {
+                path: std::path::PathBuf::from("/data/identity.key"),
+                identity: "rwid_00".to_owned(),
+            }),
+        };
+
+        let lines = super::config_override_lines(crate::ConfigRole::Endpoint, &report)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            lines,
+            vec![
+                "endpoint identity key created at /data/identity.key: rwid_00",
+                "endpoint config: from environment: relays (RUNEWARP_RELAYS), log-level (RUNEWARP_LOG_LEVEL); overriding config file keys: relays",
+                "endpoint config: RUNEWARP_RELAYS replaces the config file's relays list",
+                "endpoint config warning: ignoring unknown environment variable RUNEWARP_RELAY; did you mean RUNEWARP_RELAYS?",
+            ]
+        );
     }
 }

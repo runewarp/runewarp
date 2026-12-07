@@ -1,15 +1,21 @@
+# Every Runewarp setting comes from environment variables; there is no config file.
+# `./scripts/docker-example prepare` stages the Relay certificate and the Endpoint identity
+# key under generated/*/data and writes ENDPOINT_IDENTITY to .env.
 services:
   relay:
     image: ${RUNEWARP_IMAGE:-runewarp/runewarp:local}
     command: ["relay"]
     environment:
-      XDG_CONFIG_HOME: /runewarp/config
       XDG_DATA_HOME: /runewarp/data
       XDG_STATE_HOME: /runewarp/state
+      RUNEWARP_RELAY_HOSTNAME: tunnel.example.test
+      RUNEWARP_RELAY_TUNNELS: |
+        app.example.test,api.example.test=${ENDPOINT_IDENTITY:?run ./scripts/docker-example prepare first}
     ports:
       - "8443:443/tcp"
     volumes:
-      - ./generated/relay:/runewarp:ro
+      - ./generated/relay/data:/runewarp/data:ro
+      - ./generated/relay/state:/runewarp/state
     networks:
       default:
         aliases:
@@ -19,14 +25,18 @@ services:
     image: ${RUNEWARP_IMAGE:-runewarp/runewarp:local}
     command: ["run"]
     environment:
-      XDG_CONFIG_HOME: /runewarp/config
       XDG_DATA_HOME: /runewarp/data
       XDG_STATE_HOME: /runewarp/state
+      RUNEWARP_RELAYS: tunnel.example.test
+      RUNEWARP_CA_FILE: /runewarp/data/runewarp/relay.crt
+      RUNEWARP_SERVICES: |
+        tls://caddy:443
     depends_on:
       - relay
       - caddy
     volumes:
-      - ./generated/endpoint:/runewarp:ro
+      - ./generated/endpoint/data:/runewarp/data:ro
+      - ./generated/endpoint/state:/runewarp/state
 
   caddy:
     image: caddy:2

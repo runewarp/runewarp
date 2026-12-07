@@ -69,6 +69,13 @@ You need:
    runewarp relay
    ```
 
+   Or skip the file and pass the same settings as flags:
+
+   ```bash
+   runewarp relay --hostname relay.example.com --acme \
+     --tunnel app.example.com=rwid_<your Endpoint fingerprint>
+   ```
+
 3. On the Endpoint host, start the Endpoint:
 
    ```bash
@@ -113,7 +120,14 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
 
 The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
-Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
+Every flag also has an environment variable, which suits containers and service managers. This starts the same Static Endpoint:
+
+```bash
+RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
+  RUNEWARP_SERVICES=app.example.com=tcp://127.0.0.1:8080 runewarp run
+```
+
+Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps, or list them in `RUNEWARP_SERVICES` separated by spaces or newlines. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 
 ## Install
 

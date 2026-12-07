@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use super::compact_item::split_items;
 use super::environment::{ConfigEnvironment, UnknownVariable};
 use super::keys::{ConfigKey, ConfigRole, KeyKind};
 
@@ -212,6 +213,86 @@ pub(crate) fn apply_overrides(
         sources,
         messages,
     }
+}
+
+/// One compact item and how to name it in an error, such as `--tunnel "ITEM"` or
+/// `RUNEWARP_RELAY_TUNNELS item "ITEM"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LabeledItem {
+    pub(crate) item: String,
+    pub(crate) label: String,
+}
+
+/// The table-array items that replace the file's `[[service]]` or `[[tunnel]]` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ItemsOverride {
+    pub(crate) items: Vec<LabeledItem>,
+    replaced: Option<ReplacedList>,
+    environment_key: Option<EnvironmentKey>,
+}
+
+impl ItemsOverride {
+    /// Adds this override's replace-with-log and environment entries to `report`.
+    pub(crate) fn record(&self, report: &mut ConfigOverrideReport) {
+        report.replaced_file_lists.extend(self.replaced.clone());
+        report.environment_keys.extend(self.environment_key.clone());
+    }
+}
+
+/// Picks `role`'s table-array items: repeated flags, else the plural variable's
+/// whitespace-separated items, else none (the file's list stands). An override removes the
+/// file's list from `document` before any check, so a shadowed list is never validated.
+pub(crate) fn take_items_override(
+    role: ConfigRole,
+    document: &mut toml::Table,
+    flags: &[String],
+    environment: &ConfigEnvironment,
+) -> Option<ItemsOverride> {
+    let table = role.items();
+    let variable = table.env_var(role);
+    let (items, source) = if !flags.is_empty() {
+        let items = flags
+            .iter()
+            .map(|item| LabeledItem {
+                item: item.clone(),
+                label: format!("--{} {item:?}", table.flag()),
+            })
+            .collect();
+        (items, Source::Flag)
+    } else {
+        let items = split_items(environment.get(&variable)?);
+        if items.is_empty() {
+            return None;
+        }
+        let items = items
+            .into_iter()
+            .map(|item| LabeledItem {
+                label: format!("{variable} item {item:?}"),
+                item,
+            })
+            .collect();
+        (items, Source::Environment(variable))
+    };
+    let in_file = document.remove(table.key).is_some();
+    let source_name = match &source {
+        Source::Environment(variable) => variable.clone(),
+        Source::Flag => format!("--{}", table.flag()),
+    };
+    Some(ItemsOverride {
+        items,
+        replaced: in_file.then_some(ReplacedList {
+            key: table.key,
+            source: source_name,
+        }),
+        environment_key: match source {
+            Source::Environment(variable) => Some(EnvironmentKey {
+                key: table.key,
+                variable,
+                shadows_file: in_file,
+            }),
+            Source::Flag => None,
+        },
+    })
 }
 
 fn flag_label(key: &ConfigKey, raw: &str) -> String {

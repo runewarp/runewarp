@@ -42,19 +42,8 @@ class DockerExampleTest < Minitest::Test
   end
 
   def write_example_fixture(example_dir)
-    FileUtils.mkdir_p(File.join(example_dir, "relay"))
-    FileUtils.mkdir_p(File.join(example_dir, "endpoint"))
+    FileUtils.mkdir_p(example_dir)
     File.write(File.join(example_dir, "docker-compose.yml"), "services: {}\n", encoding: "utf-8")
-    File.write(
-      File.join(example_dir, "relay", "relay.toml.template"),
-      "authorized-identities = [\"__ENDPOINT_IDENTITY__\"]\n",
-      encoding: "utf-8"
-    )
-    File.write(
-      File.join(example_dir, "endpoint", "config.toml.template"),
-      "relays = [\"tunnel.example.test\"]\n",
-      encoding: "utf-8"
-    )
   end
 
   def write_docker_stub(bin_dir, example_dir, commands_file: nil)
@@ -198,8 +187,18 @@ class DockerExampleTest < Minitest::Test
       assert_path_exists(File.join(example_dir, "generated", "relay", "data", "runewarp", "relay.key"))
       endpoint_data_dir = File.join(example_dir, "generated", "endpoint", "data", "runewarp")
       assert_equal(["identity.key", "relay.crt"], Dir.children(endpoint_data_dir).sort)
-      relay_config = File.read(File.join(example_dir, "generated", "relay", "config", "runewarp", "relay.toml"), encoding: "utf-8")
-      assert_equal("authorized-identities = [\"#{ENDPOINT_IDENTITY}\"]\n", relay_config)
+      # Both services are configured through environment variables alone.
+      refute_path_exists(File.join(example_dir, "generated", "relay", "config"))
+      refute_path_exists(File.join(example_dir, "generated", "endpoint", "config"))
+      assert_equal(
+        "RUNEWARP_IMAGE=runewarp/runewarp:local\nENDPOINT_IDENTITY=#{ENDPOINT_IDENTITY}\n",
+        File.read(File.join(example_dir, ".env"), encoding: "utf-8")
+      )
+      %w[relay endpoint].each do |role|
+        state_dir = File.join(example_dir, "generated", role, "state")
+        assert(File.directory?(state_dir), state_dir)
+        assert_equal(0o777, File.stat(state_dir).mode & 0o777)
+      end
       refute_path_exists(File.join(example_dir, "generated", "relay", "source-data"))
       refute_path_exists(File.join(example_dir, "generated", "endpoint", "source-data"))
     end
@@ -255,7 +254,10 @@ class DockerExampleTest < Minitest::Test
       refute_includes(commands, "buildx build")
       assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab relay cert --hostname tunnel.example.test\n")
       assert_includes(commands, "create --env XDG_DATA_HOME=/tmp/runewarp-data docker.io/runewarp/runewarp:1234567890ab identity init\n")
-      assert_equal("RUNEWARP_IMAGE=docker.io/runewarp/runewarp:1234567890ab\n", File.read(File.join(example_dir, ".env"), encoding: "utf-8"))
+      assert_equal(
+        "RUNEWARP_IMAGE=docker.io/runewarp/runewarp:1234567890ab\nENDPOINT_IDENTITY=#{ENDPOINT_IDENTITY}\n",
+        File.read(File.join(example_dir, ".env"), encoding: "utf-8")
+      )
     end
   end
 end

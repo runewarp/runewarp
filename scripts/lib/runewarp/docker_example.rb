@@ -24,12 +24,13 @@ module Runewarp
       build_image(repo_root, IMAGE_TAG) if image_ref.nil?
       prepare_relay_certificate_material(example_dir, paths, effective_image_ref)
       prepare_endpoint_identity_material(example_dir, paths, effective_image_ref)
-      render_runtime_configuration(paths, example_dir)
-      write_compose_env(example_dir, effective_image_ref)
+      stage_endpoint_trust(paths)
+      write_compose_env(example_dir, effective_image_ref, paths)
 
       Core.success("Docker example is ready")
       Core.note("Generated state: #{generated_dir}")
       Core.note("Runtime material: generated/relay/data and generated/endpoint/data")
+      Core.note("State: generated/relay/state and generated/endpoint/state")
     end
 
     def smoke(example_dir:, repo_root:, image_ref: nil)
@@ -84,10 +85,10 @@ module Runewarp
       {
         generated_dir: generated_dir,
         relay_runtime_dir: File.join(relay_service_dir, "data", "runewarp"),
-        relay_config_path: File.join(relay_service_dir, "config", "runewarp", "relay.toml"),
+        relay_state_dir: File.join(relay_service_dir, "state"),
         endpoint_runtime_dir: File.join(endpoint_service_dir, "data", "runewarp"),
         endpoint_trust_path: File.join(endpoint_service_dir, "data", "runewarp", "relay.crt"),
-        endpoint_config_path: File.join(endpoint_service_dir, "config", "runewarp", "config.toml"),
+        endpoint_state_dir: File.join(endpoint_service_dir, "state"),
         caddy_data_dir: File.join(caddy_service_dir, "data"),
         caddy_config_dir: File.join(caddy_service_dir, "config")
       }
@@ -101,13 +102,17 @@ module Runewarp
     def prepare_directories(paths)
       [
         paths[:relay_runtime_dir],
-        File.dirname(paths[:relay_config_path]),
         paths[:endpoint_runtime_dir],
-        File.dirname(paths[:endpoint_config_path]),
         File.dirname(paths[:endpoint_trust_path]),
         paths[:caddy_data_dir],
         paths[:caddy_config_dir]
       ].each { |path| FileUtils.mkdir_p(path) }
+      # The distroless `nonroot` user owns no host directory, so the persistent state mounts
+      # must be writable by any user.
+      [paths[:relay_state_dir], paths[:endpoint_state_dir]].each do |path|
+        FileUtils.mkdir_p(path)
+        File.chmod(0o777, path)
+      end
     end
 
     def reset_generated_state(example_dir, generated_dir)
@@ -187,14 +192,9 @@ module Runewarp
       end
     end
 
-    def render_runtime_configuration(paths, example_dir)
-      Core.section("Rendering Docker example configuration")
+    def stage_endpoint_trust(paths)
+      Core.section("Staging Endpoint trust")
       Core.install_readonly_copy(File.join(paths[:relay_runtime_dir], "relay.crt"), paths[:endpoint_trust_path])
-
-      endpoint_identity = endpoint_identity_fingerprint(File.join(paths[:endpoint_runtime_dir], ENDPOINT_IDENTITY_KEY_FILE))
-      relay_template = File.read(File.join(example_dir, "relay", "relay.toml.template"), encoding: "utf-8")
-      File.write(paths[:relay_config_path], relay_template.gsub("__ENDPOINT_IDENTITY__", endpoint_identity), encoding: "utf-8")
-      FileUtils.cp(File.join(example_dir, "endpoint", "config.toml.template"), paths[:endpoint_config_path])
     end
 
     # `rwid_` and the SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp identity show` prints.
@@ -202,8 +202,14 @@ module Runewarp
       "rwid_#{Digest::SHA256.hexdigest(OpenSSL::PKey.read(File.read(key_path)).public_to_der)}"
     end
 
-    def write_compose_env(example_dir, image_ref)
-      File.write(File.join(example_dir, ".env"), "RUNEWARP_IMAGE=#{image_ref}\n", encoding: "utf-8")
+    # Compose reads `.env` to interpolate the image and the Relay's RUNEWARP_RELAY_TUNNELS item.
+    def write_compose_env(example_dir, image_ref, paths)
+      endpoint_identity = endpoint_identity_fingerprint(File.join(paths[:endpoint_runtime_dir], ENDPOINT_IDENTITY_KEY_FILE))
+      File.write(
+        File.join(example_dir, ".env"),
+        "RUNEWARP_IMAGE=#{image_ref}\nENDPOINT_IDENTITY=#{endpoint_identity}\n",
+        encoding: "utf-8"
+      )
     end
 
     def require_compose!(compose_file)

@@ -128,13 +128,14 @@ impl ConfigEnvironment {
     }
 }
 
-/// Every variable `role` reads: its keys plus its config-path variable.
+/// Every variable `role` reads: its keys, its table-array items and its config-path variable.
 pub fn known_variables(role: ConfigRole) -> Vec<String> {
     let mut known = role
         .keys()
         .iter()
         .map(|key| key.env_var(role))
         .collect::<Vec<_>>();
+    known.push(role.items().env_var(role));
     known.push(role.config_env_var().to_owned());
     known
 }

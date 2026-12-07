@@ -3,15 +3,15 @@ use std::io;
 use std::path::Path;
 
 use runewarp::{
-    ConfigFileError, EndpointConfigResolutionError, RelayConfigResolutionError,
-    default_config_path, default_relay_config_path,
+    EndpointConfigResolutionError, RelayConfigResolutionError, default_config_path,
+    default_relay_config_path,
 };
 
 pub(crate) fn wrap_relay_config_resolution_error(
     error: RelayConfigResolutionError,
 ) -> Box<dyn Error> {
     if error
-        .config_file_error()
+        .validation_messages()
         .is_some_and(relay_material_missing)
     {
         return Box::new(io::Error::other(format!(
@@ -39,18 +39,11 @@ pub(crate) fn wrap_endpoint_config_resolution_error(
     Box::new(error)
 }
 
-fn relay_material_missing(error: &ConfigFileError) -> bool {
+fn relay_material_missing(messages: &[String]) -> bool {
     any_message_starts_with(
-        config_messages(error),
+        messages,
         &["cert-file file not found:", "key-file file not found:"],
     )
-}
-
-fn config_messages(error: &ConfigFileError) -> &[String] {
-    match error {
-        ConfigFileError::Validation { messages, .. } => messages,
-        ConfigFileError::Read { .. } | ConfigFileError::Parse { .. } => &[],
-    }
 }
 
 fn relay_cert_hint(config_path: &Path) -> String {

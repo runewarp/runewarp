@@ -15,7 +15,11 @@ mod cert;
 pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Relay)?;
     if let Some(cli::RelaySubcommand::Cert(cert_command)) = command.command {
-        if let Some(flag) = command.keys.given().first() {
+        let mut given = command.keys.given();
+        if !command.tunnels.is_empty() {
+            given.insert(0, "--tunnel".to_owned());
+        }
+        if let Some(flag) = given.first() {
             return Err(format!(
                 "{flag} is only supported for `runewarp relay`, not `runewarp relay cert`; \
                  `runewarp relay cert` takes its own --hostname, --cert-file and --key-file after `cert`"
@@ -26,6 +30,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
     }
     let runtime = RelayRuntimeArgs {
         flags: command.keys.values,
+        tunnels: command.tunnels,
         environment,
     };
 

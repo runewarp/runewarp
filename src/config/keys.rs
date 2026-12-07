@@ -3,7 +3,8 @@
 //! Each entry is a TOML key (`relays`, `acme.email`). Its flag, environment variable and
 //! `--help` group are derived from it, and the docs key reference is checked against it, so
 //! the file, CLI and environment spellings cannot drift. Arrays of tables (`[[service]]`,
-//! `[[tunnel]]`) use the compact item grammar instead and are not in this table.
+//! `[[tunnel]]`) use the compact item grammar instead; each role has one [`ItemTable`] that
+//! names its repeatable flag, its plural variable and its option keys.
 
 /// Which role reads a key: `runewarp run` (Endpoint) or `runewarp relay` (Relay).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,7 +50,102 @@ impl ConfigRole {
     pub fn key(self, name: &str) -> Option<&'static ConfigKey> {
         self.keys().iter().find(|key| key.key == name)
     }
+
+    /// This role's array of tables: `[[service]]` or `[[tunnel]]`.
+    pub const fn items(self) -> &'static ItemTable {
+        match self {
+            Self::Endpoint => &SERVICE_ITEMS,
+            Self::Relay => &TUNNEL_ITEMS,
+        }
+    }
 }
+
+/// How a compact item option's value is read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemOptionKind {
+    /// A string kept as given; paths stay relative to the working directory.
+    Text,
+    /// `true` or `false`.
+    Bool,
+    /// A list continued by following pieces without `=`. An empty value is an empty list.
+    List,
+}
+
+/// One `,key=value` option of a compact item, named after its table key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemOption {
+    pub key: &'static str,
+    pub kind: ItemOptionKind,
+}
+
+/// An array of tables mirrored by a repeatable flag and one plural variable whose items are
+/// separated by whitespace or newlines. Each item uses the compact grammar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemTable {
+    /// The TOML table name and flag, such as `service`.
+    pub key: &'static str,
+    /// Every key of one table, in docs order: the item's leading lists, then its options.
+    pub fields: &'static [&'static str],
+    /// The keys written as `,key=value` options.
+    pub options: &'static [ItemOption],
+    pub group: KeyGroup,
+    /// The flag's value placeholder in `--help`.
+    pub value_name: &'static str,
+    /// One line of `--help` text.
+    pub help: &'static str,
+}
+
+impl ItemTable {
+    /// The repeatable flag without its leading dashes, such as `service`.
+    pub fn flag(&self) -> &'static str {
+        self.key
+    }
+
+    /// The plural variable for `role`, such as `RUNEWARP_SERVICES`.
+    pub fn env_var(&self, role: ConfigRole) -> String {
+        format!("{}{}S", role.env_prefix(), self.key.to_ascii_uppercase())
+    }
+}
+
+const SERVICE_ITEMS: ItemTable = ItemTable {
+    key: "service",
+    fields: &[
+        "hostnames",
+        "backend",
+        "proxy-protocol",
+        "cert-file",
+        "key-file",
+    ],
+    options: &[
+        ItemOption {
+            key: "proxy-protocol",
+            kind: ItemOptionKind::Text,
+        },
+        ItemOption {
+            key: "cert-file",
+            kind: ItemOptionKind::Text,
+        },
+        ItemOption {
+            key: "key-file",
+            kind: ItemOptionKind::Text,
+        },
+    ],
+    group: KeyGroup::Routing,
+    value_name: "[HOST[,HOST...]=]TARGET[,key=value...]",
+    help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
+};
+
+const TUNNEL_ITEMS: ItemTable = ItemTable {
+    key: "tunnel",
+    fields: &["hostnames", "authorized-identities", "http-redirect"],
+    options: &[ItemOption {
+        key: "http-redirect",
+        kind: ItemOptionKind::Bool,
+    }],
+    group: KeyGroup::Routing,
+    value_name: "HOST[,HOST...]=RWID[,RWID...][,key=value...]",
+    help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
+};
 
 /// How a flag or environment value is read before it joins the config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,6 +499,29 @@ mod tests {
         let acme = endpoint.key("acme").expect("acme");
         assert_eq!(acme.negated_flag(), "no-acme");
         assert_eq!(acme.env_var(relay), "RUNEWARP_RELAY_ACME");
+    }
+
+    #[test]
+    fn table_arrays_take_a_repeatable_flag_and_one_plural_variable() {
+        let services = ConfigRole::Endpoint.items();
+        assert_eq!(services.flag(), "service");
+        assert_eq!(services.env_var(ConfigRole::Endpoint), "RUNEWARP_SERVICES");
+        let tunnels = ConfigRole::Relay.items();
+        assert_eq!(tunnels.flag(), "tunnel");
+        assert_eq!(tunnels.env_var(ConfigRole::Relay), "RUNEWARP_RELAY_TUNNELS");
+        for role in ROLES {
+            let items = role.items();
+            for option in items.options {
+                assert!(items.fields.contains(&option.key), "{}", option.key);
+            }
+            assert!(
+                role.keys()
+                    .iter()
+                    .all(|key| key.flag() != items.flag()
+                        && key.env_var(role) != items.env_var(role)),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]

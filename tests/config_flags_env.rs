@@ -9,13 +9,16 @@ use runewarp::config::{ENDPOINT_KEYS, KeyKind, RELAY_KEYS};
 use runewarp::{
     ConfigEnvironment, ConfigRole, EndpointConfigResolutionDefaults, EndpointConfigResolutionError,
     EndpointRuntimeArgs, LogFormat, LogLevel, RelayRuntimeArgs, SelectedEndpointConfig,
-    generate_self_signed_relay_certificate, is_managed_selected_endpoint_config,
-    resolve_endpoint_identity_key_path, resolve_relay_cert_file, resolve_relay_cert_hostname,
-    resolve_relay_config_from_cli, resolve_relay_key_file, resolve_selected_endpoint_config,
+    SelectedRelayConfig, generate_self_signed_relay_certificate,
+    is_managed_selected_endpoint_config, resolve_endpoint_identity_key_path,
+    resolve_relay_cert_file, resolve_relay_cert_hostname, resolve_relay_config_from_cli,
+    resolve_relay_key_file, resolve_selected_endpoint_config, resolve_selected_relay_config,
 };
 use tempfile::tempdir;
 
 const RWID: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const RWID_B: &str = "rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const RWID_C: &str = "rwid_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn write_identity_key(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
@@ -112,7 +115,27 @@ fn every_key_has_a_flag_and_variable_in_the_docs_key_reference() -> Result<(), B
             expected.push((key_cell, flag_cell, env_cell));
         }
     }
-    // The reverse: every documented flag row names a key, flag and variable from the table.
+    // Each table-array field is set by its role's item flag and variable.
+    for role in [ConfigRole::Endpoint, ConfigRole::Relay] {
+        let items = role.items();
+        for field in items.fields {
+            let key_cell = format!("`{}[].{field}`", items.key);
+            let flag_cell = format!("`--{}` item", items.flag());
+            let env_cell = format!("`{}` item", items.env_var(role));
+            assert!(
+                docs.lines().any(|line| {
+                    let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
+                    cells.len() > 4
+                        && cells[1] == key_cell
+                        && cells[2] == flag_cell
+                        && cells[3] == env_cell
+                }),
+                "docs/configuration.md lacks a row | {key_cell} | {flag_cell} | {env_cell} |"
+            );
+            expected.push((key_cell, flag_cell, env_cell));
+        }
+    }
+    // The reverse: every documented flag row names a key, flag and variable from the tables.
     for line in docs.lines() {
         let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
         if cells.len() <= 4 || !cells[2].starts_with("`--") || !cells[3].starts_with("`RUNEWARP_") {
@@ -634,5 +657,319 @@ fn relay_cert_resolves_hostname_and_paths_through_flag_environment_file()
             .ends_with("(from RUNEWARP_RELAY_HOSTNAME=\"bad host\")"),
         "{error}"
     );
+    Ok(())
+}
+
+fn replaced(overrides: &runewarp::ConfigOverrideReport) -> Vec<(&'static str, String)> {
+    overrides
+        .replaced_file_lists
+        .iter()
+        .map(|list| (list.key, list.source.clone()))
+        .collect()
+}
+
+fn environment_keys(
+    overrides: &runewarp::ConfigOverrideReport,
+) -> Vec<(&'static str, String, bool)> {
+    overrides
+        .environment_keys
+        .iter()
+        .map(|key| (key.key, key.variable.clone(), key.shadows_file))
+        .collect()
+}
+
+fn tunnel_hostnames(relay: &runewarp::RelayConfig) -> Vec<Vec<String>> {
+    relay
+        .tunnels
+        .iter()
+        .map(|tunnel| {
+            tunnel
+                .public_hostnames
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+fn service_hostnames(endpoint: &runewarp::EndpointConfig) -> Vec<Vec<String>> {
+    endpoint
+        .services
+        .iter()
+        .map(|service| {
+            service
+                .public_hostnames
+                .iter()
+                .flatten()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn relay_tunnels_from_environment_replace_the_file_and_flags_beat_the_environment()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = relay_config(tempdir.path(), "")?;
+    let environment = format!(
+        "\n  env.example.test={RWID_B}\n  www.example.test,api.example.test={RWID_C},http-redirect=false\n"
+    );
+
+    let relay = resolve_relay_config_from_cli(
+        Some(path.clone()),
+        RelayRuntimeArgs::default()
+            .env("RUNEWARP_RELAY_TUNNELS", environment.clone())
+            .env("RUNEWARP_RELAY_HTTP_REDIRECT_LISTENERS", "127.0.0.1:8080"),
+    )?;
+    assert_eq!(
+        tunnel_hostnames(&relay),
+        vec![
+            vec!["env.example.test".to_owned()],
+            vec!["www.example.test".to_owned(), "api.example.test".to_owned()],
+        ]
+    );
+    assert!(relay.tunnels[0].http_redirect);
+    assert!(!relay.tunnels[1].http_redirect);
+    assert_eq!(
+        replaced(&relay.overrides),
+        vec![("tunnel", "RUNEWARP_RELAY_TUNNELS".to_owned())]
+    );
+    assert!(environment_keys(&relay.overrides).contains(&(
+        "tunnel",
+        "RUNEWARP_RELAY_TUNNELS".to_owned(),
+        true
+    )));
+
+    let relay = resolve_relay_config_from_cli(
+        Some(path),
+        RelayRuntimeArgs::default()
+            .env("RUNEWARP_RELAY_TUNNELS", environment)
+            .tunnel(format!("flag.example.test={RWID_B},{RWID_C}")),
+    )?;
+    assert_eq!(
+        tunnel_hostnames(&relay),
+        vec![vec!["flag.example.test".to_owned()]]
+    );
+    assert_eq!(relay.tunnels[0].authorized_endpoint_identities.len(), 2);
+    assert_eq!(
+        replaced(&relay.overrides),
+        vec![("tunnel", "--tunnel".to_owned())]
+    );
+    assert!(
+        environment_keys(&relay.overrides)
+            .iter()
+            .all(|(key, _, _)| *key != "tunnel")
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_table_array_variables_are_unset() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let relay = resolve_relay_config_from_cli(
+        Some(relay_config(tempdir.path(), "")?),
+        RelayRuntimeArgs::default().env("RUNEWARP_RELAY_TUNNELS", ""),
+    )?;
+    assert_eq!(
+        tunnel_hostnames(&relay),
+        vec![vec!["app.example.test".to_owned()]]
+    );
+    assert!(relay.overrides.replaced_file_lists.is_empty());
+
+    let endpoint = resolve_endpoint(
+        &endpoint_config(tempdir.path(), "")?,
+        EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", ""),
+    )?;
+    assert_eq!(endpoint.services.len(), 1);
+    assert!(endpoint.overrides.replaced_file_lists.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_static_relay_starts_from_flags_alone_without_relay_toml() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let hostname = runewarp::RelayHostname::try_from("relay.example.test")
+        .map_err(|error| format!("{error:?}"))?;
+    let cert_file = tempdir.path().join("relay.crt");
+    let key_file = tempdir.path().join("relay.key");
+    generate_self_signed_relay_certificate(&cert_file, &key_file, &hostname)?;
+    let runtime = RelayRuntimeArgs::default()
+        .flag("hostname", "relay.example.test")
+        .flag("cert-file", cert_file.to_string_lossy())
+        .env("RUNEWARP_RELAY_KEY_FILE", key_file.to_string_lossy());
+
+    let relay = resolve_selected_relay_config(
+        SelectedRelayConfig::None,
+        runtime.clone().tunnel(format!("*.example.test={RWID}")),
+    )?;
+    assert_eq!(relay.hostname.as_str(), "relay.example.test");
+    assert_eq!(
+        tunnel_hostnames(&relay),
+        vec![vec!["*.example.test".to_owned()]]
+    );
+
+    let error = resolve_selected_relay_config(SelectedRelayConfig::None, runtime)
+        .expect_err("a Static Relay needs Tunnels");
+    assert_eq!(
+        error.to_string(),
+        "invalid relay config:\n- --tunnel or RUNEWARP_RELAY_TUNNELS is required when no relay config is selected"
+    );
+    Ok(())
+}
+
+#[test]
+fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = relay_config(tempdir.path(), "")?;
+    for (item, expected) in [
+        ("app.example.test", "expected HOST[,HOST...]=RWID[,RWID...]"),
+        ("=rwid_x", "empty hostname before `=`"),
+        ("app.example.test=", "missing identity after `=`"),
+        (
+            "app.example.test=rwid_bad",
+            "authorized-identities contains invalid identity `rwid_bad`",
+        ),
+        (
+            &format!("app.example.test={RWID},http-redirect=maybe"),
+            "option `http-redirect` expects true or false",
+        ),
+        (
+            &format!("app.example.test={RWID},http-redirect=true"),
+            "http-redirect requires http-redirect-listeners",
+        ),
+        (
+            &format!("app.example.test={RWID},colour=red"),
+            "unknown option `colour`; expected one of http-redirect",
+        ),
+        (
+            &format!("bad..host.example.test={RWID}"),
+            "quote wildcard hostnames in the shell",
+        ),
+    ] {
+        let error = resolve_relay_config_from_cli(
+            Some(path.clone()),
+            RelayRuntimeArgs::default().tunnel(item),
+        )
+        .expect_err(item)
+        .to_string();
+        assert!(
+            error.contains(&format!("--tunnel \"{item}\": ")) && error.contains(expected),
+            "{item}: {error}"
+        );
+    }
+
+    let error = resolve_relay_config_from_cli(
+        Some(path),
+        RelayRuntimeArgs::default().env(
+            "RUNEWARP_RELAY_TUNNELS",
+            format!("a.example.test={RWID} b.example.test={RWID}"),
+        ),
+    )
+    .expect_err("duplicate identity")
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "RUNEWARP_RELAY_TUNNELS item \"b.example.test={RWID}\": identity {RWID} is already authorized by another Tunnel"
+        )),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn endpoint_services_from_environment_parse_multi_line_values_and_flags_win()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = endpoint_config(tempdir.path(), "")?;
+    let environment = "app.example.test=tls://127.0.0.1:8443\n\n  api.example.test,www.example.test=tls://127.0.0.1:9443,proxy-protocol=v2 ";
+
+    let endpoint = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", environment),
+    )?;
+    assert_eq!(
+        service_hostnames(&endpoint),
+        vec![
+            vec!["app.example.test".to_owned()],
+            vec!["api.example.test".to_owned(), "www.example.test".to_owned()],
+        ]
+    );
+    assert_eq!(
+        replaced(&endpoint.overrides),
+        vec![("service", "RUNEWARP_SERVICES".to_owned())]
+    );
+    assert!(environment_keys(&endpoint.overrides).contains(&(
+        "service",
+        "RUNEWARP_SERVICES".to_owned(),
+        true
+    )));
+
+    let endpoint = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default()
+            .env("RUNEWARP_SERVICES", environment)
+            .service("flag.example.test=tls://127.0.0.1:7443"),
+    )?;
+    assert_eq!(
+        service_hostnames(&endpoint),
+        vec![vec!["flag.example.test".to_owned()]]
+    );
+    assert_eq!(
+        replaced(&endpoint.overrides),
+        vec![("service", "--service".to_owned())]
+    );
+
+    let error = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default()
+            .env("RUNEWARP_SERVICES", "app.example.test=http://127.0.0.1:80"),
+    )
+    .expect_err("http:// is rejected");
+    assert!(
+        messages(&error).iter().any(|message| message
+            .starts_with("RUNEWARP_SERVICES item \"app.example.test=http://127.0.0.1:80\": ")
+            && message.contains("use tcp://HOST:PORT")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_endpoint_starts_from_the_environment_alone() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let identity_key = tempdir.path().join("identity.key");
+    write_identity_key(&identity_key)?;
+    let endpoint = resolve_selected_endpoint_config(
+        SelectedEndpointConfig::None,
+        &EndpointRuntimeArgs::default()
+            .env("RUNEWARP_RELAYS", "relay.example.test")
+            .env("RUNEWARP_SERVICES", "tls://127.0.0.1:8443"),
+        &EndpointConfigResolutionDefaults { identity_key },
+    )?;
+    assert_eq!(endpoint.services.len(), 1);
+    assert!(endpoint.overrides.replaced_file_lists.is_empty());
+    assert!(environment_keys(&endpoint.overrides).contains(&(
+        "service",
+        "RUNEWARP_SERVICES".to_owned(),
+        false
+    )));
+    Ok(())
+}
+
+#[test]
+fn table_array_variables_are_known_to_their_role_only() -> Result<(), Box<dyn Error>> {
+    let environment = ConfigEnvironment::from_pairs([
+        ("RUNEWARP_SERVICES", "tls://127.0.0.1:8443"),
+        ("RUNEWARP_RELAY_TUNNELS", "a=b"),
+        ("RUNEWARP_TUNNELS", "a=b"),
+    ]);
+    let endpoint_unknown = environment
+        .unknown_variables(ConfigRole::Endpoint)
+        .into_iter()
+        .map(|variable| variable.name)
+        .collect::<Vec<_>>();
+    assert_eq!(endpoint_unknown, vec!["RUNEWARP_TUNNELS"]);
+    assert!(environment.unknown_variables(ConfigRole::Relay).is_empty());
     Ok(())
 }

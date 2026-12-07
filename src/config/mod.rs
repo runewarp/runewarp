@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+mod compact_item;
 pub mod endpoint;
 pub mod environment;
 pub mod keys;
@@ -15,6 +16,7 @@ mod preparation;
 pub mod relay;
 mod service_item;
 mod service_target;
+mod tunnel_item;
 
 use self::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServiceConfig};
 use self::preparation::relay::{PreparedRelayConfig, PreparedRelayTunnelConfig};
@@ -32,12 +34,15 @@ use crate::{
 };
 
 pub use self::environment::{ConfigEnvironment, UnknownVariable};
-pub use self::keys::{ConfigKey, ConfigRole, ENDPOINT_KEYS, KeyGroup, KeyKind, RELAY_KEYS};
+pub use self::keys::{
+    ConfigKey, ConfigRole, ENDPOINT_KEYS, ItemOption, ItemOptionKind, ItemTable, KeyGroup, KeyKind,
+    RELAY_KEYS,
+};
 pub use self::overrides::{
     ConfigFlags, ConfigOverrideReport, CreatedIdentityKey, EnvironmentKey, ReplacedList,
 };
 pub use self::preparation::material::MaterialDirectoryError;
-pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs};
+pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs, SelectedRelayConfig};
 
 pub use crate::trust::ControlTrust;
 
@@ -219,12 +224,13 @@ struct ValidatedRelayTunnel {
     settings: Option<RelayTunnelConfig>,
     public_hostnames: Vec<PublicHostnamePattern>,
     authorized_endpoint_identities: Vec<EndpointIdentity>,
+    item_label: Option<String>,
 }
 
 struct ValidatedEndpointService {
     settings: Option<ServiceConfig>,
     public_hostnames: Vec<PublicHostnamePattern>,
-    flag_item: Option<String>,
+    item_label: Option<String>,
 }
 
 struct ValidatedAcmeStateDirectory {
@@ -290,6 +296,10 @@ impl std::error::Error for ConfigFileError {
 pub enum RelayConfigResolutionError {
     XdgPath(XdgPathError),
     ConfigFile(ConfigFileError),
+    /// Invalid flags and environment with no `relay.toml` selected.
+    Validation {
+        messages: Vec<String>,
+    },
 }
 
 impl RelayConfigResolutionError {
@@ -298,14 +308,26 @@ impl RelayConfigResolutionError {
             Self::ConfigFile(ConfigFileError::Read { path, .. })
             | Self::ConfigFile(ConfigFileError::Parse { path, .. })
             | Self::ConfigFile(ConfigFileError::Validation { path, .. }) => Some(path.as_path()),
-            Self::XdgPath(_) => None,
+            Self::XdgPath(_) | Self::Validation { .. } => None,
         }
     }
 
     pub fn config_file_error(&self) -> Option<&ConfigFileError> {
         match self {
             Self::ConfigFile(error) => Some(error),
-            Self::XdgPath(_) => None,
+            Self::XdgPath(_) | Self::Validation { .. } => None,
+        }
+    }
+
+    /// Validation messages, with or without a selected file.
+    pub fn validation_messages(&self) -> Option<&[String]> {
+        match self {
+            Self::ConfigFile(ConfigFileError::Validation { messages, .. })
+            | Self::Validation { messages } => Some(messages),
+            Self::XdgPath(_)
+            | Self::ConfigFile(ConfigFileError::Read { .. } | ConfigFileError::Parse { .. }) => {
+                None
+            }
         }
     }
 }
@@ -315,6 +337,13 @@ impl fmt::Display for RelayConfigResolutionError {
         match self {
             Self::XdgPath(error) => write!(formatter, "{error}"),
             Self::ConfigFile(error) => write!(formatter, "{error}"),
+            Self::Validation { messages } => {
+                formatter.write_str("invalid relay config:")?;
+                for message in messages {
+                    write!(formatter, "\n- {message}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -324,6 +353,7 @@ impl std::error::Error for RelayConfigResolutionError {
         match self {
             Self::XdgPath(error) => Some(error),
             Self::ConfigFile(error) => Some(error),
+            Self::Validation { .. } => None,
         }
     }
 }
@@ -340,12 +370,11 @@ pub fn resolve_relay_config_from_cli(
     let config_from_environment =
         config.is_none() && runtime.environment.config_path(ConfigRole::Relay).is_some();
     let config = config.or_else(|| runtime.environment.config_path(ConfigRole::Relay));
-    let config_path = preparation::relay::select_relay_config_path(config)
+    let selected = preparation::relay::select_relay_config(config)
         .map_err(RelayConfigResolutionError::XdgPath)?;
-    let mut prepared = preparation::relay::prepare_relay_config_from_cli(&config_path, runtime)
-        .map_err(RelayConfigResolutionError::ConfigFile)?;
+    let mut config = resolve_selected_relay_config(selected, runtime)?;
     if config_from_environment {
-        prepared.overrides.environment_keys.insert(
+        config.overrides.environment_keys.insert(
             0,
             EnvironmentKey {
                 key: "config",
@@ -354,8 +383,25 @@ pub fn resolve_relay_config_from_cli(
             },
         );
     }
-    validate_prepared_relay_config(&config_path, prepared)
-        .map_err(RelayConfigResolutionError::ConfigFile)
+    Ok(config)
+}
+
+/// Resolves `runtime` over the selected `relay.toml`, or over nothing when none is selected.
+pub fn resolve_selected_relay_config(
+    selected: SelectedRelayConfig,
+    runtime: RelayRuntimeArgs,
+) -> Result<RelayConfig, RelayConfigResolutionError> {
+    let path = selected.path();
+    let prepared = preparation::relay::prepare_relay_config_from_cli(path, runtime)
+        .map_err(RelayConfigResolutionError::ConfigFile)?;
+    validate_prepared_relay_config(path.unwrap_or_else(|| Path::new(".")), prepared).map_err(
+        |error| match (path, error) {
+            (None, ConfigFileError::Validation { messages, .. }) => {
+                RelayConfigResolutionError::Validation { messages }
+            }
+            (_, error) => RelayConfigResolutionError::ConfigFile(error),
+        },
+    )
 }
 
 pub fn load_endpoint_config(path: &Path) -> Result<EndpointConfig, ConfigFileError> {
@@ -500,6 +546,8 @@ fn validate_prepared_relay_config(
         manual_key_file,
         acme,
         tunnels,
+        tunnels_from_items,
+        without_file,
         unknown_field_messages,
         control,
         ca_file,
@@ -517,6 +565,13 @@ fn validate_prepared_relay_config(
 
     let hostname = match hostname {
         Some(hostname) => validate_relay_hostname_field("hostname", hostname, &mut messages),
+        None if without_file => {
+            messages.push(
+                "--hostname or RUNEWARP_RELAY_HOSTNAME is required when no relay config is selected"
+                    .to_owned(),
+            );
+            None
+        }
         None => {
             messages.push("hostname is required".to_owned());
             None
@@ -645,8 +700,14 @@ fn validate_prepared_relay_config(
         }
         Vec::new()
     } else {
-        if tunnels.is_empty() {
-            messages.push("at least one [[tunnel]] entry is required".to_owned());
+        // Malformed `--tunnel` or `RUNEWARP_RELAY_TUNNELS` items already reported their errors.
+        if tunnels.is_empty() && !tunnels_from_items {
+            messages.push(if without_file {
+                "--tunnel or RUNEWARP_RELAY_TUNNELS is required when no relay config is selected"
+                    .to_owned()
+            } else {
+                "at least one [[tunnel]] entry is required".to_owned()
+            });
         }
         let validated = tunnels
             .into_iter()
@@ -786,7 +847,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         ca_file,
         identity_key,
         services,
-        services_from_flags,
+        services_from_items,
         mut overrides,
         override_sources,
         identity_key_defaulted,
@@ -874,10 +935,10 @@ pub(crate) fn validate_prepared_endpoint_config(
     let catch_all_services = services
         .iter()
         .filter(|service| service.hostnames.is_none())
-        .map(|service| service.flag_item.clone())
+        .map(|service| service.item_label.clone())
         .collect::<Vec<_>>();
-    // Malformed `--service` items already reported their own errors.
-    if service_count == 0 && !services_from_flags {
+    // Malformed `--service` or `RUNEWARP_SERVICES` items already reported their own errors.
+    if service_count == 0 && !services_from_items {
         messages.push("at least one [[service]] entry is required".to_owned());
     }
     let validated_services = services
@@ -1136,19 +1197,30 @@ fn validate_prepared_relay_tunnel(
         hostnames,
         authorized_identities,
         http_redirect,
+        item_label,
     } = raw;
+    let fields = ItemFields {
+        table: "tunnel",
+        item_label: item_label.as_deref(),
+    };
     if http_redirect.is_some() && !http_redirect_enabled {
-        messages.push("tunnel[].http-redirect requires http-redirect-listeners".to_owned());
+        messages.push(format!(
+            "{} requires http-redirect-listeners",
+            fields.field("http-redirect")
+        ));
     }
+    let hostname_messages_start = messages.len();
     let public_hostnames =
-        validate_required_public_hostnames("tunnel[].hostnames", hostnames, messages);
+        validate_required_public_hostnames(&fields.field("hostnames"), hostnames, messages);
+    fields.hint_quoting(&mut messages[hostname_messages_start..]);
 
+    let identities_field = fields.field("authorized-identities");
     let authorized_endpoint_identities = match authorized_identities {
         Some(identities) => {
-            validate_endpoint_identity_list("tunnel[].authorized-identities", identities, messages)
+            validate_endpoint_identity_list(&identities_field, identities, messages)
         }
         None => {
-            messages.push("tunnel[].authorized-identities is required".to_owned());
+            messages.push(format!("{identities_field} is required"));
             Vec::new()
         }
     };
@@ -1168,6 +1240,7 @@ fn validate_prepared_relay_tunnel(
         settings,
         public_hostnames: public_hostnames.values,
         authorized_endpoint_identities,
+        item_label,
     }
 }
 
@@ -1203,33 +1276,45 @@ fn validate_endpoint_identity_list(
     }
 }
 
-/// How messages name one Service's fields: `service[].key` for a `[[service]]` table, or
-/// `--service "ITEM": key` for a `--service` item.
-struct ServiceFields<'a> {
-    flag_item: Option<&'a str>,
+/// How messages name one table-array item's fields: `service[].key` for a TOML table, or
+/// `LABEL: key` for a compact item, where the label names the flag or variable and the item,
+/// such as `--service "ITEM"` or `RUNEWARP_RELAY_TUNNELS item "ITEM"`.
+struct ItemFields<'a> {
+    table: &'static str,
+    item_label: Option<&'a str>,
 }
 
-impl ServiceFields<'_> {
+impl ItemFields<'_> {
     fn field(&self, key: &str) -> String {
-        match self.flag_item {
-            Some(item) => format!("--service \"{item}\": {key}"),
-            None => format!("service[].{key}"),
+        match self.item_label {
+            Some(label) => format!("{label}: {key}"),
+            None => format!("{}[].{key}", self.table),
         }
     }
 
     /// A field named after another in the same message: `service[].key` or `key`.
     fn sibling(&self, key: &str) -> String {
-        match self.flag_item {
+        match self.item_label {
             Some(_) => key.to_owned(),
-            None => format!("service[].{key}"),
+            None => format!("{}[].{key}", self.table),
         }
     }
 
-    /// A message about the whole Service, from a reason that reads after it.
-    fn service_message(&self, file_message: &str, reason: &str) -> String {
-        match self.flag_item {
-            Some(item) => format!("--service \"{item}\": {reason}"),
+    /// A message about the whole item, from a reason that reads after it.
+    fn item_message(&self, file_message: &str, reason: &str) -> String {
+        match self.item_label {
+            Some(label) => format!("{label}: {reason}"),
             None => file_message.to_owned(),
+        }
+    }
+
+    /// Appends the shell-quoting hint to hostname messages from a compact item, since an
+    /// unquoted wildcard can reach the shell's globbing before Runewarp sees it.
+    fn hint_quoting(&self, messages: &mut [String]) {
+        if self.item_label.is_some() {
+            for message in messages {
+                message.push_str("; quote wildcard hostnames in the shell, e.g. '*.example.com'");
+            }
         }
     }
 }
@@ -1239,18 +1324,14 @@ fn validate_prepared_endpoint_service(
     acme_present: bool,
     messages: &mut Vec<String>,
 ) -> ValidatedEndpointService {
-    let fields = ServiceFields {
-        flag_item: raw.flag_item.as_deref(),
+    let fields = ItemFields {
+        table: "service",
+        item_label: raw.item_label.as_deref(),
     };
     let hostname_messages_start = messages.len();
     let public_hostnames =
         validate_optional_public_hostnames(&fields.field("hostnames"), raw.hostnames, messages);
-    if fields.flag_item.is_some() {
-        // An unquoted wildcard can reach the shell's globbing before Runewarp sees it.
-        for message in &mut messages[hostname_messages_start..] {
-            message.push_str("; quote wildcard hostnames in the shell, e.g. '*.example.com'");
-        }
-    }
+    fields.hint_quoting(&mut messages[hostname_messages_start..]);
 
     let target = match (raw.backend, raw.removed_tls_mode) {
         (backend, Some(tls_mode)) => {
@@ -1317,7 +1398,7 @@ fn validate_prepared_endpoint_service(
                             &key_file,
                             &public_hostnames.valid_hostnames,
                         ) {
-                            messages.push(fields.service_message(
+                            messages.push(fields.item_message(
                                 &format!("Service TLS material is invalid: {error}"),
                                 &format!("Service TLS material is invalid: {error}"),
                             ));
@@ -1342,13 +1423,13 @@ fn validate_prepared_endpoint_service(
                 .iter()
                 .any(PublicHostnamePattern::is_wildcard)
             {
-                messages.push(fields.service_message(
+                messages.push(fields.item_message(
                     crate::endpoint::WILDCARD_ACME_MESSAGE,
                     crate::endpoint::WILDCARD_ACME_REASON,
                 ));
                 cert_valid = false;
             } else if !acme_present {
-                messages.push(fields.service_message(
+                messages.push(fields.item_message(
                     crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE,
                     crate::endpoint::MISSING_SERVICE_CERTIFICATE_REASON,
                 ));
@@ -1374,7 +1455,7 @@ fn validate_prepared_endpoint_service(
     ValidatedEndpointService {
         settings,
         public_hostnames: public_hostnames.valid_hostnames,
-        flag_item: raw.flag_item,
+        item_label: raw.item_label,
     }
 }
 
@@ -1603,9 +1684,14 @@ fn validate_unique_endpoint_identities(
         for identity in &tunnel.authorized_endpoint_identities {
             let identity = identity.to_string();
             if !seen.insert(identity.clone()) {
-                messages.push(format!(
-                    "authorized Endpoint identities must be unique across all Relay Tunnels: {identity}"
-                ));
+                messages.push(match &tunnel.item_label {
+                    Some(label) => format!(
+                        "{label}: identity {identity} is already authorized by another Tunnel"
+                    ),
+                    None => format!(
+                        "authorized Endpoint identities must be unique across all Relay Tunnels: {identity}"
+                    ),
+                });
             }
         }
     }
@@ -1619,22 +1705,32 @@ fn validate_unique_relay_hostnames(
     let mut seen = PublicHostnameMap::default();
     for tunnel in tunnels {
         for hostname in &tunnel.public_hostnames {
+            let fields = ItemFields {
+                table: "tunnel",
+                item_label: tunnel.item_label.as_deref(),
+            };
             if hostname.is_exactly(relay_hostname.as_str()) {
                 messages.push(format!(
-                    "tunnel[].hostnames must not include hostname `{relay_hostname}`"
+                    "{} must not include hostname `{relay_hostname}`",
+                    fields.field("hostnames")
                 ));
             }
             if seen.insert(hostname.clone(), ()).is_err() {
-                messages.push(format!(
-                    "tunnel[].hostnames must be unique after normalization: {hostname}"
-                ));
+                messages.push(match &tunnel.item_label {
+                    Some(label) => {
+                        format!("{label}: hostname {hostname} is already used by another Tunnel")
+                    }
+                    None => {
+                        format!("tunnel[].hostnames must be unique after normalization: {hostname}")
+                    }
+                });
             }
         }
     }
 }
 
-/// A Catch-all Service must be the only Service. `catch_all_services` holds the `--service`
-/// item of each Service without hostnames, or `None` for a `[[service]]` table.
+/// A Catch-all Service must be the only Service. `catch_all_services` holds the item label of
+/// each Service without hostnames, or `None` for a `[[service]]` table.
 fn validate_endpoint_service_shapes(
     service_count: usize,
     catch_all_services: &[Option<String>],
@@ -1643,10 +1739,10 @@ fn validate_endpoint_service_shapes(
     if service_count < 2 {
         return;
     }
-    for flag_item in catch_all_services {
-        messages.push(match flag_item {
-            Some(item) => format!(
-                "--service \"{item}\": without a hostname makes the Catch-all Service, which must be the only Service"
+    for item_label in catch_all_services {
+        messages.push(match item_label {
+            Some(label) => format!(
+                "{label}: without a hostname makes the Catch-all Service, which must be the only Service"
             ),
             None => "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
                 .to_owned(),
@@ -1662,10 +1758,10 @@ fn validate_unique_endpoint_service_hostnames(
     for service in services {
         for hostname in &service.public_hostnames {
             if seen.insert(hostname.clone(), ()).is_err() {
-                messages.push(match &service.flag_item {
-                    Some(item) => format!(
-                        "--service \"{item}\": hostname {hostname} is already used by another --service"
-                    ),
+                messages.push(match &service.item_label {
+                    Some(label) => {
+                        format!("{label}: hostname {hostname} is already used by another Service")
+                    }
                     None => format!(
                         "service[].hostnames must be unique after normalization: {hostname}"
                     ),

@@ -1,5 +1,0 @@
-relays = ["tunnel.example.test"]
-ca-file = "/runewarp/data/runewarp/relay.crt"
-
-[[service]]
-backend = "tls://caddy:443"

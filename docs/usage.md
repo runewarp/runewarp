@@ -12,6 +12,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Managed mode: connect to a Control](#managed-mode-connect-to-a-control)
 - [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)
 - [Services from flags](#services-from-flags)
+- [Tunnels from flags](#tunnels-from-flags)
 - [Settings from flags and the environment](#settings-from-flags-and-the-environment)
 - [Run in Docker](#run-in-docker)
 - [Run a Managed Relay](#run-a-managed-relay)
@@ -130,6 +131,8 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
    authorized-identities = ["rwid_<your Endpoint fingerprint>"]
    ```
 
+   A Relay without `relay.toml` takes the same Tunnel as `--tunnel jellyfin.example.com=rwid_<your Endpoint fingerprint>` (see [Tunnels from flags](#tunnels-from-flags)).
+
 3. **DNS and network.** Point `jellyfin.example.com` at the Relay hostname with a CNAME. Visitors and the ACME TLS-ALPN-01 challenge both reach the Endpoint through the Relay's TCP 443, so it must be open to the internet.
 4. **Start the Endpoint.** Add `--ca-file relay.crt` when the Relay uses a self-signed (`runewarp relay cert`) or private-CA certificate:
 
@@ -239,7 +242,7 @@ runewarp relay
 runewarp run
 ```
 
-`runewarp relay` requires `relay.toml`. `runewarp run` uses `config.toml` when it exists. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
+`runewarp relay` uses `relay.toml` and `runewarp run` uses `config.toml` when it exists; without one, each starts from [flags and the environment](#settings-from-flags-and-the-environment) alone. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
 
 The Endpoint logs `endpoint ready: relay-address=relay.example.com:443` once its first Tunnel connection is up.
 
@@ -356,7 +359,33 @@ Each value is `[HOST[,HOST...]=]TARGET[,key=value...]`, with commas as the only 
 - Without hostnames, the item is the sole Catch-all Service, which must use `tls://`.
 - Quote wildcard hostnames so the shell doesn't expand them: `--service '*.preview.example.com=tls://127.0.0.1:8443'`.
 
-`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` and at least one `--service`, uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
+`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` and at least one Service, uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
+
+`RUNEWARP_SERVICES` holds the same items separated by spaces or newlines, so a Compose block scalar lists one Service per line. It replaces the file's Services the same way, and any `--service` flag replaces it:
+
+```bash
+RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
+  RUNEWARP_SERVICES='jellyfin.example.com=tcp://127.0.0.1:8096 nas.example.com=tls://127.0.0.1:5001' \
+  runewarp run
+```
+
+## Tunnels from flags
+
+`--tunnel` authorizes a Tunnel from the command line, so a Static Relay needs no `relay.toml` when `hostname` and a certificate source come from flags or the environment too. Repeat it for more Tunnels:
+
+```bash
+runewarp relay --hostname relay.example.com --acme \
+  --tunnel jellyfin.example.com,nas.example.com=rwid_<Endpoint A fingerprint> \
+  --tunnel '*.preview.example.com=rwid_<Endpoint B>,rwid_<Endpoint C>,http-redirect=false'
+```
+
+Each value is `HOST[,HOST...]=RWID[,RWID...][,key=value...]`, in the same comma-only grammar as `--service`:
+
+- Public hostnames come before `=`, and the authorized Endpoint identities (`runewarp identity show`) after it. A piece without `=` continues the list before it.
+- Options follow as `,key=value`, named after `[[tunnel]]` keys: `http-redirect=true` or `false`. A piece after `http-redirect` is an error.
+- Quote wildcard hostnames so the shell doesn't expand them. Values cannot contain `,`, `=`, whitespace, or shell metacharacters.
+
+`RUNEWARP_RELAY_TUNNELS` holds the same items separated by spaces or newlines. `--tunnel` beats `RUNEWARP_RELAY_TUNNELS`, which beats the file. Either replaces every `[[tunnel]]` in the selected `relay.toml` and logs `relay config: --tunnel replaces the config file's tunnel list` (or names the variable). Without `relay.toml`, `runewarp relay` needs `hostname`, a certificate (`--acme`, or `cert-file` and `key-file` at their flags or default paths), and, in Static mode, at least one Tunnel.
 
 ## Settings from flags and the environment
 
@@ -371,32 +400,34 @@ Startup logs which keys came from the environment, by name only, and which confi
 
 ## Run in Docker
 
-The `runewarp/runewarp` image runs `runewarp` as its entrypoint under a non-root user, with no shell. Mount your config and key directories, set the XDG variables to match, and run as your own user so the container can read the `0600` key:
+The `runewarp/runewarp` image runs `runewarp` as its entrypoint under a non-root user, with no shell. Configure it entirely through environment variables, and mount persistent data and state directories so restarts keep the identity key and ACME account and certificates. Run as your own user so the container can read the `0600` key. A Compose file for an Endpoint:
 
-```bash
-mkdir -p ~/.config/runewarp ~/.local/share/runewarp ~/.local/state/runewarp
-
-runewarp_docker() {
-  docker run --user "$(id -u):$(id -g)" \
-    -e XDG_CONFIG_HOME=/config -e XDG_DATA_HOME=/data -e XDG_STATE_HOME=/state \
-    -v ~/.config/runewarp:/config/runewarp \
-    -v ~/.local/share/runewarp:/data/runewarp \
-    -v ~/.local/state/runewarp:/state/runewarp \
-    "$@"
-}
-
-# Create the identity once to print its fingerprint (`run` would also create it)
-runewarp_docker --rm runewarp/runewarp:0.3 identity init
-
-# Run the Endpoint
-runewarp_docker -d --name runewarp-endpoint --restart unless-stopped \
-  --network host \
-  runewarp/runewarp:0.3 run
+```yaml
+services:
+  endpoint:
+    image: runewarp/runewarp:0.3
+    command: ["run"]
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000" # your `id -u`:`id -g`
+    environment:
+      XDG_DATA_HOME: /data
+      XDG_STATE_HOME: /state
+      RUNEWARP_RELAYS: relay.example.com
+      RUNEWARP_ACME: "true"
+      RUNEWARP_SERVICES: |
+        jellyfin.example.com=tcp://127.0.0.1:8096
+        nas.example.com=tls://127.0.0.1:5001
+    volumes:
+      - ~/.local/share/runewarp:/data/runewarp # identity key
+      - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates
 ```
 
-On Linux, `--network host` lets the container reach a backend on `127.0.0.1` with the config unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `--network host` and point `backend` at a container on the same Docker network (`--network <name>`, then `backend = "tls://<container>:8443"`), or on Docker Desktop at `tls://host.docker.internal:8443`. Follow logs with `docker logs -f runewarp-endpoint`.
+Create both host directories first (`mkdir -p ~/.local/share/runewarp ~/.local/state/runewarp`) so Docker doesn't create them owned by root. On first start `run` creates the identity key in the data volume and logs its fingerprint; to print it before the Relay authorizes it, run `docker compose run --rm endpoint identity init`. Follow logs with `docker compose logs -f endpoint`.
 
-A Relay container needs TCP 443 and UDP 443 published (`-p 443:443/tcp -p 443:443/udp`) and the `relay` command.
+On Linux, `network_mode: host` lets the container reach a backend on `127.0.0.1` unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `network_mode` and target a container on the same Compose network (`tls://<service>:8443`), or on Docker Desktop `tls://host.docker.internal:8443`.
+
+A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too.
 
 ## Run a Managed Relay
 

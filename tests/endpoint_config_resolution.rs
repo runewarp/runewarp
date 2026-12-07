@@ -31,6 +31,7 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
                 control_address: None,
                 ca_file: None,
                 log_format: None,
+                acme: false,
             };
             match resolve_selected_endpoint_config(selected.clone(), &runtime, &defaults) {
                 Ok(config) if count == 256 => {
@@ -92,6 +93,7 @@ fn runtime_relay_overrides_replace_invalid_file_lists_before_validation()
                     control_address: None,
                     ca_file: None,
                     log_format: None,
+                    acme: false,
                 },
                 &defaults,
             )?;
@@ -125,6 +127,7 @@ fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dy
             control_address: None,
             ca_file: Some(ca_path.clone()),
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults {
             identity_key: identity_key.clone(),
@@ -156,6 +159,7 @@ fn cli_only_resolution_requires_backend_without_a_selected_config() -> Result<()
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -196,6 +200,7 @@ fn cli_only_resolution_accepts_repeated_relay_flags_without_a_selected_config()
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -232,6 +237,7 @@ fn selected_config_rejects_relay_only_keys_under_hard_break() -> Result<(), Box<
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -259,6 +265,7 @@ fn relay_runtime_flag_overrides_a_selected_config_before_validation() -> Result<
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -290,6 +297,7 @@ fn relay_runtime_flag_rescues_an_invalid_selected_config_value() -> Result<(), B
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -324,6 +332,7 @@ backend = "backend.internal:443"
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -364,6 +373,7 @@ hostnames = ["app.example.test"]
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -396,6 +406,7 @@ fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dy
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -440,6 +451,7 @@ backend = "backend.internal:443"
             control_address: None,
             ca_file: Some(good_ca.clone()),
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -453,5 +465,65 @@ fn write_identity_material(path: &std::path::Path) -> Result<(), Box<dyn Error>>
         fs::create_dir_all(parent)?;
     }
     fs::write(path, runewarp::IdentityKey::generate()?.to_pem())?;
+    Ok(())
+}
+
+#[test]
+fn acme_switch_enables_default_acme_and_keeps_a_configured_acme_table() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempdir()?;
+    let identity_key = directory.path().join("endpoint-identity/identity.key");
+    write_identity_material(&identity_key)?;
+    fs::create_dir(directory.path().join("acme-state"))?;
+    let defaults = EndpointConfigResolutionDefaults { identity_key };
+    let runtime = |acme| EndpointRuntimeArgs {
+        relay_addresses: vec!["tunnel.example.test".to_owned()],
+        backend_address: Some("localhost:8443".to_owned()),
+        acme,
+        ..EndpointRuntimeArgs::default()
+    };
+    let plain = directory.path().join("plain.toml");
+    fs::write(&plain, "")?;
+    let configured = directory.path().join("configured.toml");
+    fs::write(
+        &configured,
+        r#"
+[acme]
+email = "ops@example.test"
+directory = "https://acme.example.test/dir"
+state-dir = "acme-state"
+"#,
+    )?;
+
+    // Without a file or with a file lacking [acme], --acme enables it with defaults.
+    for selected in [
+        SelectedEndpointConfig::None,
+        SelectedEndpointConfig::Explicit(plain.clone()),
+    ] {
+        let config = resolve_selected_endpoint_config(selected.clone(), &runtime(true), &defaults)?;
+        let acme = config.acme.expect("--acme enables [acme]");
+        assert_eq!(acme.email, None, "{selected:?}");
+        assert_eq!(
+            acme.directory, "https://acme-v02.api.letsencrypt.org/directory",
+            "{selected:?}"
+        );
+        assert_eq!(acme.directory_ca_file, None, "{selected:?}");
+        assert!(acme.state_directory_was_defaulted, "{selected:?}");
+
+        // ACME is never implied.
+        let config = resolve_selected_endpoint_config(selected, &runtime(false), &defaults)?;
+        assert_eq!(config.acme, None);
+    }
+
+    // A configured [acme] is kept as written.
+    let config = resolve_selected_endpoint_config(
+        SelectedEndpointConfig::Explicit(configured),
+        &runtime(true),
+        &defaults,
+    )?;
+    let acme = config.acme.expect("[acme] is configured");
+    assert_eq!(acme.email.as_deref(), Some("ops@example.test"));
+    assert_eq!(acme.directory, "https://acme.example.test/dir");
+    assert_eq!(acme.state_directory, directory.path().join("acme-state"));
     Ok(())
 }

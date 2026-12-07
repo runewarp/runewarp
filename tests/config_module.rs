@@ -24,6 +24,7 @@ fn endpoint_config_can_be_resolved_through_the_deep_config_module() -> Result<()
             control_address: None,
             ca_file: None,
             log_format: None,
+            acme: false,
         },
         &EndpointConfigResolutionDefaults {
             identity_key: identity_key.clone(),

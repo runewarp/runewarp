@@ -21,7 +21,7 @@ async fn committed_state_preserves_valid_material_when_a_candidate_is_rejected()
     let cache = CertificateStore::open(
         owner,
         policy.clone(),
-        "mailto:admin@example.test",
+        Some("mailto:admin@example.test"),
         "https://ca.example.test/directory",
     )
     .unwrap();
@@ -157,7 +157,7 @@ async fn every_failed_publication_recovers_a_complete_old_or_new_pair() {
         let cache = CertificateStore::open_with_io(
             owner.clone(),
             policy.clone(),
-            "mailto:admin@example.test",
+            Some("mailto:admin@example.test"),
             "https://ca.example.test/directory",
             faults.clone(),
         )
@@ -186,7 +186,7 @@ async fn every_failed_publication_recovers_a_complete_old_or_new_pair() {
         let cache = CertificateStore::open(
             owner,
             policy,
-            "mailto:admin@example.test",
+            Some("mailto:admin@example.test"),
             "https://ca.example.test/directory",
         )
         .unwrap();
@@ -244,7 +244,7 @@ fn store_process() {
     let cache = CertificateStore::open_with_io(
         owner,
         policy,
-        "mailto:admin@example.test",
+        Some("mailto:admin@example.test"),
         "https://ca.example.test/directory",
         crash.clone(),
     )
@@ -460,7 +460,7 @@ async fn missing_current_generation_recovers_the_prior_complete_generation() {
     let cache = CertificateStore::open(
         owner.clone(),
         policy.clone(),
-        "mailto:admin@example.test",
+        Some("mailto:admin@example.test"),
         "https://ca.example.test/directory",
     )
     .unwrap();
@@ -492,7 +492,7 @@ async fn missing_current_generation_recovers_the_prior_complete_generation() {
         .join(manifest["generations"][0].as_str().unwrap());
     std::fs::remove_file(current).unwrap();
     let recovered =
-        CertificateStore::open(owner, policy, "mailto:admin@example.test", url).unwrap();
+        CertificateStore::open(owner, policy, Some("mailto:admin@example.test"), url).unwrap();
     assert_eq!(
         recovered.load_account(&contacts, url).await.unwrap(),
         Some(old)
@@ -526,7 +526,7 @@ async fn readable_malformed_account_material_blocks_the_owner_without_exposing_i
     let cache = CertificateStore::open(
         owner.clone(),
         policy.clone(),
-        "mailto:admin@example.test",
+        Some("mailto:admin@example.test"),
         url,
     )
     .unwrap();
@@ -578,7 +578,13 @@ async fn readable_malformed_account_material_blocks_the_owner_without_exposing_i
     manifest["generations"][0] = id.into();
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert!(
-        CertificateStore::open(owner, policy.clone(), "mailto:admin@example.test", url).is_err()
+        CertificateStore::open(
+            owner,
+            policy.clone(),
+            Some("mailto:admin@example.test"),
+            url
+        )
+        .is_err()
     );
     assert_eq!(
         CertificateStore::read_snapshot(&path, &policy, SystemTime::now())
@@ -587,4 +593,60 @@ async fn readable_malformed_account_material_blocks_the_owner_without_exposing_i
             .fingerprint(),
         fingerprint
     );
+}
+
+#[tokio::test]
+async fn changing_the_contact_or_directory_registers_a_new_account_and_keeps_the_certificate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private");
+    let owner = CertificateOwner::try_acquire(&path).unwrap().unwrap();
+    let (pem, roots) =
+        certificate_support::material("edge.example.test", 1_789_900_000, 1_990_100_000);
+    let policy = CertificateValidation::new(
+        "edge.example.test".try_into().unwrap(),
+        Arc::new(roots),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let domains = vec!["edge.example.test".to_owned()];
+    let email = vec!["mailto:admin@example.test".to_owned()];
+    let url = "https://ca.example.test/directory";
+    let cache = CertificateStore::open(
+        owner.clone(),
+        policy.clone(),
+        Some("mailto:admin@example.test"),
+        url,
+    )
+    .unwrap();
+    cache
+        .store_account(
+            &email,
+            url,
+            &rustls_acme::acme::Account::generate_key_pair(),
+        )
+        .await
+        .unwrap();
+    cache.store_cert(&domains, url, &pem).await.unwrap();
+
+    // Removing the email: no cached account, so rustls-acme registers a contactless one.
+    let contactless = CertificateStore::open(owner.clone(), policy.clone(), None, url).unwrap();
+    assert_eq!(contactless.load_account(&[], url).await.unwrap(), None);
+    assert_eq!(
+        contactless.load_cert(&domains, url).await.unwrap(),
+        Some(pem.clone())
+    );
+    let account = rustls_acme::acme::Account::generate_key_pair();
+    contactless.store_account(&[], url, &account).await.unwrap();
+    let reopened = CertificateStore::open(owner.clone(), policy.clone(), None, url).unwrap();
+    assert_eq!(
+        reopened.load_account(&[], url).await.unwrap(),
+        Some(account)
+    );
+
+    // Changing the directory likewise starts a new account.
+    let other = "https://other-ca.example.test/directory";
+    let moved = CertificateStore::open(owner, policy, None, other).unwrap();
+    assert_eq!(moved.load_account(&[], other).await.unwrap(), None);
+    assert_eq!(moved.load_cert(&domains, other).await.unwrap(), Some(pem));
 }

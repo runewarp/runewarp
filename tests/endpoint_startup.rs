@@ -741,7 +741,9 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: None,
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -1081,7 +1083,9 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
             },
         ],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir,
             state_directory_was_defaulted: false,
         }),
@@ -1264,7 +1268,7 @@ backend = "127.0.0.1:443"
 }
 
 #[tokio::test]
-async fn prepared_endpoint_rejects_endpoint_acme_with_a_terminating_wildcard_service() {
+async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certificate_files() {
     let tempdir = tempdir().unwrap();
     let endpoint_identity = generate_endpoint_identity().unwrap();
     fs::write(
@@ -1295,7 +1299,9 @@ async fn prepared_endpoint_rejects_endpoint_acme_with_a_terminating_wildcard_ser
             certificate: None,
         }],
         acme: Some(EndpointAcmeConfig {
-            email: "test@example.test".to_owned(),
+            email: Some("test@example.test".to_owned()),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            directory_ca_file: None,
             state_directory: acme_state_dir.clone(),
             state_directory_was_defaulted: false,
         }),
@@ -1306,7 +1312,7 @@ async fn prepared_endpoint_rejects_endpoint_acme_with_a_terminating_wildcard_ser
     match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
         Err(runewarp::EndpointStartupError::InvalidSettings(message)) => assert!(
             message.contains(
-                "[acme] cannot be combined with a wildcard in service[].hostnames when tls-mode = \"terminate\""
+                "service[] with tls-mode = \"terminate\" and a wildcard in hostnames needs its own cert-file and key-file"
             ),
             "{message}"
         ),

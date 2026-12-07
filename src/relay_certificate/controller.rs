@@ -38,10 +38,8 @@ impl RelayAcmeOptions {
         client_config: Arc<rustls::ClientConfig>,
         route_observer: Arc<dyn ChallengeRouteObserver>,
     ) -> io::Result<Self> {
-        let uri: http::Uri = directory_url.parse().map_err(io::Error::other)?;
-        if uri.scheme_str() != Some("https") || uri.host().is_none() {
-            return Err(io::Error::other("ACME directory requires HTTPS"));
-        }
+        crate::acme::validate_directory_url(directory_url)
+            .map_err(|_| io::Error::other("ACME directory requires HTTPS"))?;
         Ok(Self {
             validation,
             directory_url: directory_url.to_owned(),
@@ -54,32 +52,31 @@ impl RelayAcmeOptions {
         })
     }
 
-    pub(crate) fn public(hostname: crate::RelayHostname) -> io::Result<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        for certificate in rustls_native_certs::load_native_certs().certs {
-            roots.add(certificate).map_err(io::Error::other)?;
-        }
-        if roots.is_empty() {
+    /// The default CLI mode for a Relay's `[acme]` settings: the configured directory, trusted
+    /// through `acme.directory-ca-file` or system roots, and the public Relay-hostname TCP 443
+    /// challenge route. Those roots also validate the issued chain. Requests ownership at start.
+    pub fn from_config(config: &crate::RelayConfig) -> io::Result<Self> {
+        let crate::RelayCertificateConfig::Acme {
+            directory,
+            directory_ca_file,
+            ..
+        } = &config.certificate
+        else {
             return Err(io::Error::other(
-                "no Relay certificate trust roots available",
+                "ACME controller requires Relay ACME configuration",
             ));
-        }
-        let roots = Arc::new(roots);
+        };
+        let trust = crate::acme::acme_directory_trust(directory_ca_file.as_deref())?;
         let validation = CertificateValidation::new(
-            hostname,
-            roots.clone(),
+            config.hostname.clone(),
+            trust.roots,
             Duration::from_secs(24 * 3600),
             Duration::from_secs(3600),
         )?;
-        let endpoint = Arc::new(
-            crate::crypto::client_config_builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
         let mut options = Self::new(
             validation,
-            rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY,
-            endpoint,
+            directory,
+            trust.client_config,
             Arc::new(TcpChallengeRoute::default()),
         )?;
         options.request_ownership_on_start = true;
@@ -115,7 +112,8 @@ struct State {
 
 struct Controller {
     directory: PathBuf,
-    email: String,
+    /// ACME account contact email; `None` registers the account without a contact.
+    email: Option<String>,
     options: RelayAcmeOptions,
     state: Mutex<State>,
     requested: AtomicBool,
@@ -137,7 +135,7 @@ pub struct RelayCertificateController {
 impl RelayCertificateController {
     pub(crate) fn new(
         directory: PathBuf,
-        email: String,
+        email: Option<String>,
         options: RelayAcmeOptions,
     ) -> io::Result<Self> {
         if options.recovery_timeout.is_zero() || options.retry_interval.is_zero() {
@@ -438,11 +436,22 @@ impl RelayCertificateController {
         }
         let owner = owner.as_ref().expect("owner was acquired").clone();
         let policy = self.inner.options.validation.clone();
-        let contact = format!("mailto:{}", self.inner.email);
+        let contact = self
+            .inner
+            .email
+            .as_ref()
+            .map(|email| format!("mailto:{email}"));
         let url = self.inner.options.directory_url.clone();
         let storage_io = self.inner.options.storage_io.clone();
+        let store_contact = contact.clone();
         let store = tokio::task::spawn_blocking(move || {
-            CertificateStore::open_with_io(owner, policy, &contact, &url, storage_io)
+            CertificateStore::open_with_io(
+                owner,
+                policy,
+                store_contact.as_deref(),
+                &url,
+                storage_io,
+            )
         })
         .await
         .map_err(io::Error::other)?
@@ -479,7 +488,7 @@ impl RelayCertificateController {
             [self.inner.options.validation.hostname.as_str()],
             self.inner.options.client_config.clone(),
         )
-        .contact_push(format!("mailto:{}", self.inner.email))
+        .contact(contact)
         .directory(&self.inner.options.directory_url)
         .cache(store.clone())
         .state();

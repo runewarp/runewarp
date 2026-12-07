@@ -2985,7 +2985,7 @@ mod tests {
         let store = tempfile::tempdir()?;
         let certificate = crate::relay_certificate::RelayCertificateController::new(
             store.path().to_path_buf(),
-            "ops@example.test".to_owned(),
+            Some("ops@example.test".to_owned()),
             options,
         )?;
         Ok((certificate, store))

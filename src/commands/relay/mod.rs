@@ -15,6 +15,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
         control_address: command.control,
         ca_file: command.ca_file,
         log_format: command.log_format.map(Into::into),
+        acme: command.acme,
     };
     if let Some(cli::RelaySubcommand::Cert(command)) = command.command {
         if let Some(hostname) = runtime.hostname {
@@ -43,6 +44,11 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
             return Err(
                 "--log-format is only supported for `runewarp relay`, not `runewarp relay cert`"
                     .into(),
+            );
+        }
+        if runtime.acme {
+            return Err(
+                "--acme is only supported for `runewarp relay`, not `runewarp relay cert`".into(),
             );
         }
         return cert::run(config, command);

@@ -4,9 +4,12 @@ use std::sync::Arc;
 use crate::hostname::PublicHostnameMap;
 use crate::{EndpointTlsMode, PublicHostname, PublicHostnamePattern, ServiceConfig};
 
-/// Rejection for a Terminate-mode Service that lists a wildcard while Endpoint ACME is on.
-/// TLS-ALPN-01 cannot issue wildcard certificates, so such a Service could never serve.
-pub(crate) const WILDCARD_ACME_MESSAGE: &str = "[acme] cannot be combined with a wildcard in service[].hostnames when tls-mode = \"terminate\"; Endpoint ACME issues exact hostnames only, so give that Service its own cert-file and key-file without [acme]";
+/// Rejection for a Terminate-mode Service that lists a wildcard but has no certificate files.
+/// TLS-ALPN-01 cannot issue wildcard certificates, so ACME can never serve such a Service.
+pub(crate) const WILDCARD_ACME_MESSAGE: &str = "service[] with tls-mode = \"terminate\" and a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only";
+
+/// Rejection for a Terminate-mode Service with neither its own certificate files nor `[acme]`.
+pub(crate) const MISSING_SERVICE_CERTIFICATE_MESSAGE: &str = "service[] with tls-mode = \"terminate\" needs a certificate: set its cert-file and key-file, or add [acme] to issue one";
 
 #[derive(Clone)]
 pub(crate) struct ServiceSelector {
@@ -49,7 +52,7 @@ pub(crate) enum EndpointServiceValidationError {
     CatchAllRequiresSingleService,
     EmptyPublicHostnameList,
     DuplicatePublicHostname(PublicHostnamePattern),
-    TerminatingWildcardWithAcme,
+    TerminatingWildcardWithoutCertificate,
 }
 
 impl fmt::Display for EndpointServiceValidationError {
@@ -65,16 +68,20 @@ impl fmt::Display for EndpointServiceValidationError {
                 formatter,
                 "service[].hostnames must be unique after normalization: {hostname}"
             ),
-            Self::TerminatingWildcardWithAcme => formatter.write_str(WILDCARD_ACME_MESSAGE),
+            Self::TerminatingWildcardWithoutCertificate => {
+                formatter.write_str(WILDCARD_ACME_MESSAGE)
+            }
         }
     }
 }
 
 impl std::error::Error for EndpointServiceValidationError {}
 
-/// Whether Endpoint ACME would have to issue a wildcard certificate for `service`.
+/// Whether `service` terminates a wildcard without its own certificate files, which Endpoint
+/// ACME could never issue.
 fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
     service.tls_mode == EndpointTlsMode::Terminate
+        && service.certificate.is_none()
         && service
             .public_hostnames
             .iter()
@@ -85,15 +92,14 @@ fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
 /// Startup validation for Service settings, including programmatically built ones.
 pub(crate) fn validate_services(
     services: &[ServiceConfig],
-    acme_enabled: bool,
 ) -> Result<Vec<ServiceConfig>, EndpointServiceValidationError> {
     let multiple_services = services.len() > 1;
     let mut seen_hostnames = PublicHostnameMap::default();
     let mut validated_services = Vec::with_capacity(services.len());
 
     for service in services {
-        if acme_enabled && needs_wildcard_acme_certificate(service) {
-            return Err(EndpointServiceValidationError::TerminatingWildcardWithAcme);
+        if needs_wildcard_acme_certificate(service) {
+            return Err(EndpointServiceValidationError::TerminatingWildcardWithoutCertificate);
         }
         let public_hostnames = match &service.public_hostnames {
             Some(public_hostnames) => {
@@ -205,7 +211,7 @@ mod tests {
         ];
 
         assert_eq!(
-            validate_services(&services, false).unwrap_err().to_string(),
+            validate_services(&services).unwrap_err().to_string(),
             "service[].hostnames must be unique after normalization: *.example.test"
         );
     }
@@ -225,29 +231,33 @@ mod tests {
             ),
         ];
 
-        assert!(validate_services(&services, false).is_ok());
+        assert!(validate_services(&services).is_ok());
     }
 
     #[test]
-    fn rejects_terminating_wildcard_services_with_endpoint_acme() {
-        let services = vec![service(
+    fn terminating_wildcard_services_need_their_own_certificate_files() {
+        let mut services = vec![service(
             &["app.example.test", "*.example.test"],
             "127.0.0.1:1",
             EndpointTlsMode::Terminate,
         )];
 
         assert_eq!(
-            validate_services(&services, true).unwrap_err().to_string(),
+            validate_services(&services).unwrap_err().to_string(),
             WILDCARD_ACME_MESSAGE
         );
-        assert!(validate_services(&services, false).is_ok());
+        services[0].certificate = Some(crate::ServiceCertificateFiles {
+            cert_file: "service.crt".into(),
+            key_file: "service.key".into(),
+        });
+        assert!(validate_services(&services).is_ok());
 
         let passthrough = vec![service(
             &["*.example.test"],
             "127.0.0.1:1",
             EndpointTlsMode::Passthrough,
         )];
-        assert!(validate_services(&passthrough, true).is_ok());
+        assert!(validate_services(&passthrough).is_ok());
     }
 
     #[test]
@@ -270,7 +280,7 @@ mod tests {
         ];
 
         assert_eq!(
-            validate_services(&services, false).unwrap_err(),
+            validate_services(&services).unwrap_err(),
             EndpointServiceValidationError::CatchAllRequiresSingleService
         );
     }
@@ -295,7 +305,7 @@ mod tests {
         ];
 
         assert_eq!(
-            validate_services(&services, false).unwrap_err(),
+            validate_services(&services).unwrap_err(),
             EndpointServiceValidationError::DuplicatePublicHostname(pattern("app.example.test",))
         );
     }
@@ -329,7 +339,7 @@ mod tests {
         };
 
         assert_eq!(
-            validate_services(&[service], false).unwrap()[0].proxy_protocol,
+            validate_services(&[service]).unwrap()[0].proxy_protocol,
             Some(crate::ProxyProtocolVersion::V2)
         );
     }

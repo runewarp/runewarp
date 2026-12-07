@@ -25,6 +25,22 @@ fn relay_help_prints_usage_and_subcommands() {
     assert!(stdout.contains("--control"));
     assert!(stdout.contains("--ca-file"));
     assert!(stdout.contains("--log-format"));
+    assert!(stdout.contains("--acme"));
+}
+
+#[test]
+fn relay_acme_switch_is_rejected_for_relay_cert() {
+    let assert = Command::cargo_bin("runewarp")
+        .unwrap()
+        .args(["relay", "--acme", "cert"])
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("--acme is only supported for `runewarp relay`"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -370,6 +386,34 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         .assert()
         .failure();
 
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("[acme] and cert-file/key-file are mutually exclusive"),
+        "{stderr}"
+    );
+    assert!(!default_state_dir.exists());
+
+    // `--acme` counts as `[acme]`, so it is just as exclusive with the files.
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )
+    .unwrap();
+    let assert = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_STATE_HOME", &xdg_state_home)
+        .args(["relay", "--config", "relay.toml", "--acme"])
+        .assert()
+        .failure();
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
         stderr.contains("[acme] and cert-file/key-file are mutually exclusive"),

@@ -21,6 +21,7 @@ fn serve_help_prints_usage_and_runtime_flags() {
     assert!(stdout.contains("--control <HOSTNAME[:PORT]>"));
     assert!(stdout.contains("--ca-file <PATH>"));
     assert!(stdout.contains("--log-format <FORMAT>"));
+    assert!(stdout.contains("--acme"));
     assert!(stdout.contains("Examples:"));
     assert!(!stdout.contains("Config defaults:"));
     assert!(!stdout.contains("--server-address"));

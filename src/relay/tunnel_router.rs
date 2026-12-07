@@ -2636,7 +2636,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("b.example.test").into()],
                     authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                     http_redirect: true,
-                    visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
                 },
             ],
         )?;
@@ -2675,12 +2675,12 @@ mod tests {
                 .run(std::future::pending::<()>()),
         );
         let b_unrelated = tokio::spawn(
-            register_from("b.example.test", "203.0.113.20")
+            register_from("b.example.test", "192.0.2.20")
                 .await
                 .run(std::future::pending::<()>()),
         );
 
-        // Narrow tunnel-a to 203.0.113.0/24 and reorder tunnel-b before tunnel-a.
+        // Narrow tunnel-a to 203.0.113.0/24 and reorder tunnel-b (192.0.2.0/24) before tunnel-a.
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
@@ -2690,7 +2690,7 @@ mod tests {
                         public_hostnames: vec![public_hostname("b.example.test").into()],
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),
@@ -2718,7 +2718,7 @@ mod tests {
                         public_hostnames: vec![public_hostname("b.example.test").into()],
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),
@@ -2748,7 +2748,7 @@ mod tests {
                         public_hostnames: vec![public_hostname("b.example.test").into()],
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),

@@ -649,7 +649,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 | No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |
 | Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |
-| Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | No matching `[[service]]` on the Endpoint | Check `hostnames` on each `[[service]]`, or use a sole Catch-all Service |
+| Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | The canonical Visitor source IP is outside the Tunnel's `visitor-networks`, or no `[[service]]` matches on the Endpoint | Check the Tunnel's `visitor-networks` (and `visitor-proxy-protocol` if behind a load balancer, since the Relay checks the canonical source), or check `hostnames` on each `[[service]]` / use a sole Catch-all Service |
 | Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or change that Service's backend to `tcp://` |
 | Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Change that Service's backend to `tls://`, or point it at a plaintext backend |
 | An app behind a `tcp://` Service redirects to `http://` or a wrong host | Terminate mode adds no HTTP forwarding headers | Set the app's public URL to its `https://` Public hostname |

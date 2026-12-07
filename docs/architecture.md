@@ -107,7 +107,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 2. One Relay Visitor-intake module owns global admission, trusted direct-or-strict-PROXY tuple resolution, canonical-source admission, the shared intake deadline, ClientHello parsing, routing, permit release, the unauthorized-hostname alert, shutdown cancellation, and rejection/recovery reporting.
 3. The Relay buffers enough of the ClientHello to extract SNI.
 4. The Relay rejects non-TLS traffic, missing-SNI traffic, and non-ACME application traffic addressed to the **Relay hostname**.
-5. The Relay selects a **Tunnel** by **Public hostname**, exact entry before wildcard. If no Tunnel owns it, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection.
+5. The Relay selects a **Tunnel** by **Public hostname**, exact entry before wildcard. If no Tunnel owns it, or if the winning Tunnel sets **Visitor networks** and the canonical Visitor source IP does not match, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection, before checking for an active Tunnel connection.
 6. If that Tunnel has no active **Tunnel connection**, the Relay drops the connection.
 7. Otherwise, one Tunnel-framing module writes the canonical Visitor tuple followed by the original encrypted bytes over the selected Tunnel connection.
 8. The receiving **Endpoint instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.

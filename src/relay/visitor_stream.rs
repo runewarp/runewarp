@@ -401,27 +401,22 @@ impl VisitorIntake {
             .instrument(tracing::info_span!(target: TARGET, parent: trace.span(), "route"))
             .await;
         let selected_tunnel_connection = match route {
-            TunnelRouteOutcome::Unauthorized => {
+            outcome @ (TunnelRouteOutcome::Unauthorized | TunnelRouteOutcome::SourceNotAllowed) => {
                 // Count the rejection and end the span before the best-effort alert, so a
                 // slow, failed or cancelled write cannot reclassify it.
-                runtime_log::relay_route(
-                    public_hostname.as_str(),
-                    RelayRouteOutcome::RejectedUnauthorized,
-                );
-                visitor.reject(VisitorRejectReason::UnauthorizedHostname);
-                trace.finish("rejected");
-                return Some(RoutedVisitor::Unauthorized(UnauthorizedVisitor {
-                    _admission_permit: admission_permit,
-                    alert_deadline: intake_deadline
-                        .min(tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT),
-                }));
-            }
-            TunnelRouteOutcome::SourceNotAllowed => {
-                runtime_log::relay_route(
-                    public_hostname.as_str(),
-                    RelayRouteOutcome::RejectedSourceNotAllowed,
-                );
-                visitor.reject(VisitorRejectReason::SourceNotAllowed);
+                let (log_outcome, reject_reason) = match outcome {
+                    TunnelRouteOutcome::Unauthorized => (
+                        RelayRouteOutcome::RejectedUnauthorized,
+                        VisitorRejectReason::UnauthorizedHostname,
+                    ),
+                    TunnelRouteOutcome::SourceNotAllowed => (
+                        RelayRouteOutcome::RejectedSourceNotAllowed,
+                        VisitorRejectReason::SourceNotAllowed,
+                    ),
+                    _ => unreachable!(),
+                };
+                runtime_log::relay_route(public_hostname.as_str(), log_outcome);
+                visitor.reject(reject_reason);
                 trace.finish("rejected");
                 return Some(RoutedVisitor::Unauthorized(UnauthorizedVisitor {
                     _admission_permit: admission_permit,
@@ -4031,105 +4026,74 @@ mod tests {
         let endpoint_identity = generate_test_endpoint_identity()?;
         let router = TunnelRouter::configured(
             &relay_hostname("tunnel.example.test"),
-            &[
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("denied.example.test").into()],
-                    authorized_endpoint_identities: vec![
-                        endpoint_identity.endpoint_identity.clone(),
-                    ],
-                    http_redirect: true,
-                    visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
-                },
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("allowed.example.test").into()],
-                    authorized_endpoint_identities: vec![
-                        generate_test_endpoint_identity()?.endpoint_identity,
-                    ],
-                    http_redirect: true,
-                    visitor_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
-                },
-            ],
-        )?;
-        // 1-credit budget on the denied Tunnel's Endpoint proves refusal spends zero credit.
-        let denied_fixture =
-            TunnelConnectionFixture::connect_with_stream_budget(&endpoint_identity, 1).await?;
-        router
-            .register(denied_fixture.relay_connection.clone())
-            .await;
-
-        let allowed_identity = generate_test_endpoint_identity()?;
-        let router_single = TunnelRouter::configured(
-            &relay_hostname("tunnel.example.test"),
             &[RelayTunnelConfig {
                 id: None,
                 public_hostnames: vec![public_hostname("app.example.test").into()],
-                authorized_endpoint_identities: vec![allowed_identity.endpoint_identity.clone()],
+                authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
-                visitor_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
+                visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
             }],
         )?;
-        let allowed_fixture =
-            TunnelConnectionFixture::connect_with_stream_budget(&allowed_identity, 1).await?;
-        router_single
-            .register(allowed_fixture.relay_connection.clone())
-            .await;
+        // One 1-credit Tunnel shared by both Visitors proves refusal spends zero credit.
+        let fixture =
+            TunnelConnectionFixture::connect_with_stream_budget(&endpoint_identity, 1).await?;
+        router.register(fixture.relay_connection.clone()).await;
 
-        // 1. Refused source gets alert + EOF, opens no Tunnel stream, records source_not_allowed.
-        let denied_metrics = router.metrics();
-        let denied_intake = VisitorIntake::new(
+        let metrics = router.metrics();
+        let intake = VisitorIntake::new_with_proxy(
             relay_hostname("tunnel.example.test"),
             router,
             None,
             test_admission_policy(),
+            Some(ProxyProtocolVersion::V2),
+            vec!["127.0.0.1/32".parse().unwrap()],
         )?;
         let listener = TcpListener::bind(localhost(0)).await?;
         let visitor_addr = listener.local_addr()?;
-        let intake_task = spawn_intake_task(listener, denied_intake);
+        let intake_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await?;
+                intake.accept(stream, None);
+            }
+            Ok::<_, io::Error>(())
+        });
 
-        let refused_bytes =
-            send_visitor_and_read_all(visitor_addr, &build_client_hello("denied.example.test")?)
-                .await?;
-        assert_eq!(refused_bytes, UNRECOGNIZED_NAME_ALERT);
-        assert!(
-            timeout(
-                Duration::from_millis(100),
-                denied_fixture.endpoint_connection.accept_stream()
-            )
-            .await
-            .is_err(),
-            "refused Visitor must not open a Tunnel stream or spend credit"
-        );
-        intake_task
-            .await
-            .map_err(|error| join_error("intake task failed", error))??;
-        assert_only_rejection(&denied_metrics, VisitorRejectReason::SourceNotAllowed).await?;
-        assert_no_visitor_bytes(&denied_metrics);
-
-        // 2. Allowed source is placed cleanly.
-        let allowed_intake = VisitorIntake::new(
-            relay_hostname("tunnel.example.test"),
-            router_single,
-            None,
-            test_admission_policy(),
-        )?;
-        let listener = TcpListener::bind(localhost(0)).await?;
-        let visitor_addr = listener.local_addr()?;
-        let intake_task = spawn_intake_task(listener, allowed_intake);
-
+        let with_proxy = |source: &str, hello: &[u8]| {
+            let mut payload = VisitorTcpAddresses {
+                source: format!("{source}:54321").parse().unwrap(),
+                destination: "198.51.100.10:443".parse().unwrap(),
+            }
+            .encode_proxy_v2();
+            payload.extend_from_slice(hello);
+            payload
+        };
         let hello = build_client_hello("app.example.test")?;
-        let mut visitor = TcpStream::connect(visitor_addr).await?;
-        visitor.write_all(&hello).await?;
+
+        // 1. Refused source gets alert + EOF and opens no Tunnel stream.
+        let refused_bytes =
+            send_visitor_and_read_all(visitor_addr, &with_proxy("198.51.100.7", &hello)).await?;
+        assert_eq!(refused_bytes, UNRECOGNIZED_NAME_ALERT);
+        assert_only_rejection(&metrics, VisitorRejectReason::SourceNotAllowed).await?;
+        assert_no_visitor_bytes(&metrics);
+
+        // 2. Allowed source immediately afterwards takes the same Tunnel's sole credit.
+        let mut allowed_visitor = TcpStream::connect(visitor_addr).await?;
+        allowed_visitor
+            .write_all(&with_proxy("203.0.113.9", &hello))
+            .await?;
         let (mut send, mut recv) = timeout(
             Duration::from_secs(1),
-            allowed_fixture.endpoint_connection.accept_stream(),
+            fixture.endpoint_connection.accept_stream(),
         )
         .await
-        .map_err(|_| timeout_error("allowed Visitor should open a Tunnel stream"))??;
-        let _ = crate::tunnel_framing::read_tunnel_stream(&mut recv).await?;
+        .map_err(|_| timeout_error("allowed Visitor should receive the sole credit"))??;
+        let framing = crate::tunnel_framing::read_tunnel_stream(&mut recv).await?;
+        assert_eq!(
+            framing.addresses.source.ip(),
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+        );
         send.shutdown().await?;
-        drop(visitor);
+        drop(allowed_visitor);
         intake_task
             .await
             .map_err(|error| join_error("intake task failed", error))??;
@@ -4510,6 +4474,155 @@ mod tests {
             !line.contains("tun-secret-id"),
             "must not log Tunnel ID: {line}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn visitor_networks_live_narrowing_resets_only_removed_streams_on_the_wire()
+    -> io::Result<()> {
+        let id_a = generate_test_endpoint_identity()?;
+        let id_b = generate_test_endpoint_identity()?;
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("tunnel.example.test"),
+            &[
+                RelayTunnelConfig {
+                    id: Some(crate::TunnelId::parse("tunnel-a").unwrap()),
+                    public_hostnames: vec![public_hostname("a.example.test").into()],
+                    authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                RelayTunnelConfig {
+                    id: Some(crate::TunnelId::parse("tunnel-b").unwrap()),
+                    public_hostnames: vec![public_hostname("b.example.test").into()],
+                    authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                },
+            ],
+        )?;
+        let fixture_a = TunnelConnectionFixture::connect(&id_a).await?;
+        let fixture_b = TunnelConnectionFixture::connect(&id_b).await?;
+        router.register(fixture_a.relay_connection.clone()).await;
+        router.register(fixture_b.relay_connection.clone()).await;
+
+        let intake = VisitorIntake::new_with_proxy(
+            relay_hostname("tunnel.example.test"),
+            router.clone(),
+            None,
+            test_admission_policy(),
+            Some(ProxyProtocolVersion::V2),
+            vec!["127.0.0.1/32".parse().unwrap()],
+        )?;
+        let listener = TcpListener::bind(localhost(0)).await?;
+        let addr = listener.local_addr()?;
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await?;
+                intake.accept(stream, None);
+            }
+            Ok::<_, io::Error>(())
+        });
+
+        let connect_placed = |hostname: &'static str, source: &'static str| async move {
+            let mut payload = VisitorTcpAddresses {
+                source: format!("{source}:54321").parse().unwrap(),
+                destination: "198.51.100.10:443".parse().unwrap(),
+            }
+            .encode_proxy_v2();
+            payload.extend_from_slice(&build_client_hello(hostname)?);
+            let mut visitor = TcpStream::connect(addr).await?;
+            visitor.write_all(&payload).await?;
+            Ok::<_, io::Error>(visitor)
+        };
+
+        // Open 3 live placed Visitor streams across two Tunnels.
+        let mut a_kept_visitor = connect_placed("a.example.test", "203.0.113.10").await?;
+        let (mut a_kept_send, mut a_kept_recv) = timeout(
+            Duration::from_secs(1),
+            fixture_a.endpoint_connection.accept_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("a_kept stream"))??;
+        let _ = crate::tunnel_framing::read_tunnel_stream(&mut a_kept_recv).await?;
+
+        let mut a_removed_visitor = connect_placed("a.example.test", "198.51.100.10").await?;
+        let (_a_removed_send, mut a_removed_recv) = timeout(
+            Duration::from_secs(1),
+            fixture_a.endpoint_connection.accept_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("a_removed stream"))??;
+        let _ = crate::tunnel_framing::read_tunnel_stream(&mut a_removed_recv).await?;
+
+        let mut b_kept_visitor = connect_placed("b.example.test", "192.0.2.20").await?;
+        let (mut b_kept_send, mut b_kept_recv) = timeout(
+            Duration::from_secs(1),
+            fixture_b.endpoint_connection.accept_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("b_kept stream"))??;
+        let _ = crate::tunnel_framing::read_tunnel_stream(&mut b_kept_recv).await?;
+
+        accept_task
+            .await
+            .map_err(|error| join_error("accept task failed", error))??;
+
+        // Publish a reordered narrowing snapshot with distinct CIDRs per Tunnel.
+        let dispatch = router
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[
+                    RelayTunnelConfig {
+                        id: Some(crate::TunnelId::parse("tunnel-b").unwrap()),
+                        public_hostnames: vec![public_hostname("b.example.test").into()],
+                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                    },
+                    RelayTunnelConfig {
+                        id: Some(crate::TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("a.example.test").into()],
+                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                ],
+            )
+            .await?;
+        assert_eq!(dispatch.connections_closed, 0);
+        assert_eq!(dispatch.streams_reset, 1);
+
+        // The removed Visitor's TCP connection closes on the wire.
+        let mut buf = [0_u8; 8];
+        let closed = timeout(Duration::from_secs(1), a_removed_visitor.read(&mut buf))
+            .await
+            .map_err(|_| timeout_error("removed stream should close on wire"))?;
+        assert!(
+            matches!(closed, Ok(0)) || closed.is_err(),
+            "expected removed stream to close, got {closed:?}"
+        );
+
+        // Both surviving streams still exchange bytes end-to-end.
+        a_kept_send.write_all(b"still-a").await?;
+        let mut reply_a = [0_u8; 7];
+        timeout(
+            Duration::from_secs(1),
+            a_kept_visitor.read_exact(&mut reply_a),
+        )
+        .await
+        .map_err(|_| timeout_error("a_kept should still receive bytes"))??;
+        assert_eq!(&reply_a, b"still-a");
+
+        b_kept_send.write_all(b"still-b").await?;
+        let mut reply_b = [0_u8; 7];
+        timeout(
+            Duration::from_secs(1),
+            b_kept_visitor.read_exact(&mut reply_b),
+        )
+        .await
+        .map_err(|_| timeout_error("b_kept should still receive bytes"))??;
+        assert_eq!(&reply_b, b"still-b");
         Ok(())
     }
 }

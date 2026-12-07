@@ -26,6 +26,8 @@ fn relay_help_prints_usage_and_subcommands() {
     assert!(stdout.contains("--ca-file"));
     assert!(stdout.contains("--log-format"));
     assert!(stdout.contains("--acme"));
+    assert!(stdout.contains("--tunnel <HOST[,HOST...]=RWID[,RWID...][,key=value...]>"));
+    assert!(stdout.contains("RUNEWARP_RELAY_TUNNELS"));
 }
 
 #[test]
@@ -245,6 +247,7 @@ fn relay_runtime_flags_before_cert_subcommand_are_rejected() {
         ("--log-format", "json"),
         ("--visitor-listeners", "127.0.0.1:443"),
         ("--acme-email", "ops@example.test"),
+        ("--tunnel", "app.example.test=rwid_00"),
     ] {
         let assert = Command::cargo_bin("runewarp")
             .unwrap()
@@ -729,4 +732,167 @@ fn managed_relay_creates_a_missing_default_identity_key_and_reads_flags_and_envi
         !stderr.contains("tunnel.example.test"),
         "values are never logged: {stderr}"
     );
+}
+
+#[test]
+fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    fs::create_dir_all(xdg_config_home.join("runewarp")).unwrap();
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
+    )
+    .unwrap();
+
+    // The Relay serves until stopped, so stop it once startup has logged.
+    let output = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env(
+            "RUNEWARP_RELAY_TUNNELS",
+            "api.example.test=rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n",
+        )
+        .args([
+            "relay",
+            "--hostname",
+            "tunnel.example.test",
+            "--cert-file",
+            "relay.crt",
+            "--key-file",
+            "relay.key",
+            "--visitor-listeners",
+            "127.0.0.1:0",
+            "--tunnel-listeners",
+            "127.0.0.1:0",
+            "--tunnel",
+            "app.example.test,www.example.test=rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ])
+        .timeout(std::time::Duration::from_secs(3))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("relay runtime started"), "{stderr}");
+    assert!(
+        !stderr.contains("relay config: from environment"),
+        "{stderr}"
+    );
+
+    // Without --tunnel, the process environment supplies the Tunnels.
+    let output = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("RUNEWARP_RELAY_HOSTNAME", "tunnel.example.test")
+        .env("RUNEWARP_RELAY_CERT_FILE", "relay.crt")
+        .env("RUNEWARP_RELAY_KEY_FILE", "relay.key")
+        .env("RUNEWARP_RELAY_VISITOR_LISTENERS", "127.0.0.1:0")
+        .env("RUNEWARP_RELAY_TUNNEL_LISTENERS", "127.0.0.1:0")
+        .env(
+            "RUNEWARP_RELAY_TUNNELS",
+            "api.example.test=rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        )
+        .arg("relay")
+        .timeout(std::time::Duration::from_secs(3))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("relay runtime started"), "{stderr}");
+    assert!(
+        stderr.contains("tunnel (RUNEWARP_RELAY_TUNNELS)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_relay_without_relay_toml_names_the_missing_flags() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    fs::create_dir_all(xdg_config_home.join("runewarp")).unwrap();
+
+    let assert = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+        .arg("relay")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("invalid relay config:"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "--hostname or RUNEWARP_RELAY_HOSTNAME is required when no relay config is selected"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "--tunnel or RUNEWARP_RELAY_TUNNELS is required when no relay config is selected"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Hint: runewarp relay cert"), "{stderr}");
+}
+
+#[test]
+fn tunnel_items_replace_the_relay_toml_tunnels_and_log_the_source() {
+    let tempdir = tempdir().unwrap();
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+
+[[tunnel]]
+hostnames = ["file.example.test"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+"#,
+    )
+    .unwrap();
+    let item =
+        "app.example.test=rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    for (flag, environment, source) in [
+        (true, None, "--tunnel"),
+        (false, Some(item), "RUNEWARP_RELAY_TUNNELS"),
+    ] {
+        let mut command = Command::cargo_bin("runewarp").unwrap();
+        command
+            .current_dir(tempdir.path())
+            .args(["relay", "--config", "relay.toml"]);
+        if flag {
+            command.args(["--tunnel", item]);
+        }
+        if let Some(value) = environment {
+            command.env("RUNEWARP_RELAY_TUNNELS", value);
+        }
+        // The Relay serves until stopped, so stop it once startup has logged.
+        let output = command
+            .timeout(std::time::Duration::from_secs(3))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("relay runtime started"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "relay config: {source} replaces the config file's tunnel list"
+            )),
+            "{stderr}"
+        );
+    }
 }

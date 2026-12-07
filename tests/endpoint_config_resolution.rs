@@ -157,7 +157,7 @@ fn cli_only_resolution_requires_a_service_without_a_selected_config() -> Result<
         } => {
             assert_eq!(
                 messages,
-                vec!["--service is required when no endpoint config is selected".to_owned()]
+                vec!["--service or RUNEWARP_SERVICES is required when no endpoint config is selected".to_owned()]
             );
         }
         other => panic!("expected a CLI-only validation error, got {other}"),
@@ -681,7 +681,7 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tls://127.0.0.1:443,colour=red",
-            "unknown option `colour`; expected proxy-protocol, cert-file or key-file",
+            "unknown option `colour`; expected one of proxy-protocol, cert-file, key-file",
         ),
         (
             "app.example.test=tls://127.0.0.1:443,proxy-protocol=v2,proxy-protocol=v2",
@@ -741,7 +741,7 @@ fn service_flags_reject_duplicate_normalized_hostnames() {
     .unwrap_err();
     assert!(
         error.contains(
-            "--service \"app.example.test.=tls://127.0.0.1:444\": hostname app.example.test is already used by another --service"
+            "--service \"app.example.test.=tls://127.0.0.1:444\": hostname app.example.test is already used by another Service"
         ),
         "{error}"
     );

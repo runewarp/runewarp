@@ -5,7 +5,8 @@ use crate::config::endpoint::{
 };
 use crate::config::keys::ConfigRole;
 use crate::config::overrides::{
-    ConfigOverrideReport, EnvironmentKey, OverrideSource, ReplacedList, apply_overrides,
+    ConfigOverrideReport, EnvironmentKey, LabeledItem, OverrideSource, apply_overrides,
+    take_items_override,
 };
 use crate::config::preparation::{
     PreparedAcmeConfig, PreparedValue, prepare_acme_config, resolve_path, resolve_path_with_default,
@@ -38,8 +39,9 @@ pub(crate) struct PreparedEndpointConfig {
     /// Whether validation may create a missing identity key at the default path.
     pub(crate) create_missing_identity_key: bool,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
-    /// Whether `services` came from `--service` flags rather than the config file.
-    pub(crate) services_from_flags: bool,
+    /// Whether `services` came from `--service` or `RUNEWARP_SERVICES` items rather than the
+    /// config file.
+    pub(crate) services_from_items: bool,
     /// What flags and the environment changed, for startup logs.
     pub(crate) overrides: ConfigOverrideReport,
     /// Overridden keys and how to name their source in validation errors.
@@ -60,8 +62,9 @@ pub(crate) struct PreparedEndpointServiceConfig {
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
-    /// The `--service` item this Service came from; `None` for a `[[service]]` table.
-    pub(crate) flag_item: Option<String>,
+    /// How to name the `--service` or `RUNEWARP_SERVICES` item this Service came from, such as
+    /// `--service "ITEM"`; `None` for a `[[service]]` table.
+    pub(crate) item_label: Option<String>,
 }
 
 struct EndpointPreparationDefaults<'a> {
@@ -131,9 +134,14 @@ pub(crate) fn prepare_selected_endpoint_config(
             (Some(path), document)
         }
     };
-    // `--service` replaces the file's Services before any check, so the shadowed list is
-    // never validated, even when it would not deserialize.
-    let service_replaced = !runtime.services.is_empty() && document.remove("service").is_some();
+    // `--service` or `RUNEWARP_SERVICES` replaces the file's Services before any check, so the
+    // shadowed list is never validated, even when it would not deserialize.
+    let services = take_items_override(
+        ConfigRole::Endpoint,
+        &mut document,
+        &runtime.services,
+        &runtime.environment,
+    );
     let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
     let applied = apply_overrides(
         ConfigRole::Endpoint,
@@ -147,7 +155,7 @@ pub(crate) fn prepare_selected_endpoint_config(
 
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
-    if path.is_none() && (missing_dialing || runtime.services.is_empty()) {
+    if path.is_none() && (missing_dialing || services.is_none()) {
         let mut messages = applied.messages;
         if missing_dialing {
             messages.push(
@@ -155,8 +163,11 @@ pub(crate) fn prepare_selected_endpoint_config(
                     .to_owned(),
             );
         }
-        if runtime.services.is_empty() {
-            messages.push("--service is required when no endpoint config is selected".to_owned());
+        if services.is_none() {
+            messages.push(
+                "--service or RUNEWARP_SERVICES is required when no endpoint config is selected"
+                    .to_owned(),
+            );
         }
         return Err(EndpointConfigResolutionError::Validation {
             path: None,
@@ -171,45 +182,40 @@ pub(crate) fn prepare_selected_endpoint_config(
         applied.messages,
         default_identity_key,
     );
-    apply_service_flags(&mut prepared, &runtime.services);
     prepared.overrides = applied.report;
-    if service_replaced {
-        prepared.overrides.replaced_file_lists.push(ReplacedList {
-            key: "service",
-            source: "--service".to_owned(),
-        });
-    }
     prepared.override_sources = applied.sources;
+    if let Some(services) = services {
+        services.record(&mut prepared.overrides);
+        apply_service_items(&mut prepared, services.items);
+    }
     prepared.create_missing_identity_key = true;
     Ok(prepared)
 }
 
-/// Replaces the prepared Services with `--service` items. A malformed item reports its error
-/// and contributes no Service. Paths stay relative to the working directory.
-fn apply_service_flags(prepared: &mut PreparedEndpointConfig, items: &[String]) {
-    if items.is_empty() {
-        return;
-    }
-    prepared.services_from_flags = true;
+/// Replaces the prepared Services with `--service` or `RUNEWARP_SERVICES` items. A malformed
+/// item reports its error and contributes no Service. Paths stay relative to the working
+/// directory.
+fn apply_service_items(prepared: &mut PreparedEndpointConfig, items: Vec<LabeledItem>) {
+    prepared.services_from_items = true;
     prepared.services = items
-        .iter()
-        .filter_map(|item| match parse_service_item(item) {
-            Ok(service) => Some(PreparedEndpointServiceConfig {
-                hostnames: service.hostnames,
-                backend: Some(service.backend),
-                removed_tls_mode: None,
-                proxy_protocol: service.proxy_protocol,
-                cert_file: service.cert_file,
-                key_file: service.key_file,
-                flag_item: Some(item.clone()),
-            }),
-            Err(error) => {
-                prepared
-                    .extra_messages
-                    .push(format!("--service \"{item}\": {error}"));
-                None
-            }
-        })
+        .into_iter()
+        .filter_map(
+            |LabeledItem { item, label }| match parse_service_item(&item) {
+                Ok(service) => Some(PreparedEndpointServiceConfig {
+                    hostnames: service.hostnames,
+                    backend: Some(service.backend),
+                    removed_tls_mode: None,
+                    proxy_protocol: service.proxy_protocol,
+                    cert_file: service.cert_file,
+                    key_file: service.key_file,
+                    item_label: Some(label),
+                }),
+                Err(error) => {
+                    prepared.extra_messages.push(format!("{label}: {error}"));
+                    None
+                }
+            },
+        )
         .collect();
 }
 
@@ -292,7 +298,7 @@ fn prepare_raw_endpoint_config_with_defaults(
             .into_iter()
             .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
-        services_from_flags: false,
+        services_from_items: false,
         overrides: ConfigOverrideReport::default(),
         override_sources: Vec::new(),
         acme_present,
@@ -316,7 +322,7 @@ fn prepare_endpoint_service(
             toml::Value::String(value) => value,
             value => value.to_string(),
         }),
-        flag_item: None,
+        item_label: None,
         proxy_protocol: raw.proxy_protocol,
         cert_file: raw.cert_file.map(|path| {
             if path.as_os_str().is_empty() {

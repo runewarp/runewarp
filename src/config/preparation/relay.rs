@@ -2,7 +2,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::config::keys::ConfigRole;
-use crate::config::overrides::{ConfigOverrideReport, OverrideSource, apply_overrides};
+use crate::config::overrides::{
+    ConfigOverrideReport, LabeledItem, OverrideSource, apply_overrides, take_items_override,
+};
 use crate::config::preparation::material::environment_path;
 use crate::config::preparation::material::{
     candidate_config_path_with_default, resolve_material_path,
@@ -11,6 +13,7 @@ use crate::config::preparation::{
     MaterialDirectoryError, PreparedAcmeConfig, PreparedValue, prepare_acme_config,
     resolve_default_path, resolve_path, resolve_path_with_default,
 };
+use crate::config::tunnel_item::parse_tunnel_item;
 use crate::config::{
     ConfigEnvironment, ConfigFileError, ConfigFlags, LogFormat, LogLevel, RawRelayConfig,
     RawRelayTunnelConfig, collect_relay_unknown_field_messages, deserialize_document,
@@ -21,20 +24,49 @@ use crate::{
     default_relay_config_path, default_relay_identity_key_path, default_relay_key_path,
 };
 
-/// What `runewarp relay` adds on top of `relay.toml`: key flags and the environment.
-/// Precedence per key is flag > environment > file > default.
+/// What `runewarp relay` adds on top of `relay.toml`: key flags, `--tunnel` items and the
+/// environment. Precedence per key is flag > environment > file > default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayRuntimeArgs {
     /// Key flags by TOML key; see [`crate::config::RELAY_KEYS`].
     pub flags: ConfigFlags,
+    /// `--tunnel` items in the compact grammar. When any are given they replace
+    /// `RUNEWARP_RELAY_TUNNELS` and the selected config's `[[tunnel]]` list.
+    pub tunnels: Vec<String>,
     /// The `RUNEWARP_*` environment. Only `RUNEWARP_RELAY_*` variables are read.
     pub environment: ConfigEnvironment,
+}
+
+/// Which `relay.toml` `runewarp relay` reads, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectedRelayConfig {
+    /// From `--config` or `RUNEWARP_RELAY_CONFIG`; it must exist.
+    Explicit(PathBuf),
+    /// The default path, which exists.
+    Discovered(PathBuf),
+    /// No file: flags and the environment alone.
+    None,
+}
+
+impl SelectedRelayConfig {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Explicit(path) | Self::Discovered(path) => Some(path),
+            Self::None => None,
+        }
+    }
 }
 
 impl RelayRuntimeArgs {
     /// Sets the flag for `key` (a TOML key such as `hostname` or `acme.email`).
     pub fn flag(mut self, key: &'static str, value: impl Into<String>) -> Self {
         self.flags.insert(key, value.into());
+        self
+    }
+
+    /// Adds one `--tunnel` item.
+    pub fn tunnel(mut self, item: impl Into<String>) -> Self {
+        self.tunnels.push(item.into());
         self
     }
 
@@ -66,6 +98,11 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) manual_key_file: Option<PreparedValue<PathBuf>>,
     pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) tunnels: Vec<PreparedRelayTunnelConfig>,
+    /// Whether `tunnels` came from `--tunnel` or `RUNEWARP_RELAY_TUNNELS` items rather than the
+    /// config file.
+    pub(crate) tunnels_from_items: bool,
+    /// Whether no `relay.toml` was selected, so missing keys are reported as flags.
+    pub(crate) without_file: bool,
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
     pub(crate) ca_file: Option<PathBuf>,
@@ -87,10 +124,15 @@ pub(crate) struct PreparedRelayTunnelConfig {
     pub(crate) authorized_identities: Option<Vec<String>>,
     /// `None` defaults to `true` during validation.
     pub(crate) http_redirect: Option<bool>,
+    /// How to name the `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item this Tunnel came from, such
+    /// as `--tunnel "ITEM"`; `None` for a `[[tunnel]]` table.
+    pub(crate) item_label: Option<String>,
 }
 
-pub(crate) fn select_relay_config_path(config: Option<PathBuf>) -> Result<PathBuf, XdgPathError> {
-    select_relay_config_path_with_default(config, default_relay_config_path)
+pub(crate) fn select_relay_config(
+    config: Option<PathBuf>,
+) -> Result<SelectedRelayConfig, XdgPathError> {
+    select_relay_config_with_default(config, default_relay_config_path)
 }
 
 pub(crate) fn prepare_relay_config_from_path(
@@ -102,12 +144,23 @@ pub(crate) fn prepare_relay_config_from_path(
     Ok(prepare_raw_relay_config(path, raw, unknown_field_messages))
 }
 
-/// Layers `runtime` onto `relay.toml` at `path`.
+/// Layers `runtime` onto `relay.toml` at `path`, or onto an empty document without one.
 pub(crate) fn prepare_relay_config_from_cli(
-    path: &Path,
+    path: Option<&Path>,
     runtime: RelayRuntimeArgs,
 ) -> Result<PreparedRelayConfig, ConfigFileError> {
-    let mut document = load_config_document(path, "relay")?;
+    let mut document = match path {
+        Some(path) => load_config_document(path, "relay")?,
+        None => toml::Table::new(),
+    };
+    // `--tunnel` or `RUNEWARP_RELAY_TUNNELS` replaces the file's Tunnels before any check, so
+    // the shadowed list is never validated, even when it would not deserialize.
+    let tunnels = take_items_override(
+        ConfigRole::Relay,
+        &mut document,
+        &runtime.tunnels,
+        &runtime.environment,
+    );
     let unknown_field_messages = collect_relay_unknown_field_messages(&document);
     let applied = apply_overrides(
         ConfigRole::Relay,
@@ -115,13 +168,42 @@ pub(crate) fn prepare_relay_config_from_cli(
         &runtime.flags,
         &runtime.environment,
     );
-    let raw = deserialize_document::<RawRelayConfig>(path, "relay", &document)?;
-    let mut prepared = prepare_raw_relay_config(path, raw, unknown_field_messages);
+    let parse_path = path.unwrap_or_else(|| Path::new("."));
+    let raw = deserialize_document::<RawRelayConfig>(parse_path, "relay", &document)?;
+    let mut prepared = prepare_raw_relay_config(parse_path, raw, unknown_field_messages);
     prepared.extra_messages.extend(applied.messages);
     prepared.overrides = applied.report;
     prepared.override_sources = applied.sources;
+    if let Some(tunnels) = tunnels {
+        tunnels.record(&mut prepared.overrides);
+        apply_tunnel_items(&mut prepared, tunnels.items);
+    }
+    prepared.without_file = path.is_none();
     prepared.create_missing_identity_key = true;
     Ok(prepared)
+}
+
+/// Replaces the prepared Tunnels with `--tunnel` or `RUNEWARP_RELAY_TUNNELS` items. A malformed
+/// item reports its error and contributes no Tunnel.
+fn apply_tunnel_items(prepared: &mut PreparedRelayConfig, items: Vec<LabeledItem>) {
+    prepared.tunnels_from_items = true;
+    prepared.tunnels = items
+        .into_iter()
+        .filter_map(
+            |LabeledItem { item, label }| match parse_tunnel_item(&item) {
+                Ok(tunnel) => Some(PreparedRelayTunnelConfig {
+                    hostnames: Some(tunnel.hostnames),
+                    authorized_identities: Some(tunnel.authorized_identities),
+                    http_redirect: tunnel.http_redirect,
+                    item_label: Some(label),
+                }),
+                Err(error) => {
+                    prepared.extra_messages.push(format!("{label}: {error}"));
+                    None
+                }
+            },
+        )
+        .collect();
 }
 
 struct RelayPreparationDefaults<'a> {
@@ -229,6 +311,8 @@ fn prepare_raw_relay_config_with_defaults(
             None
         },
         tunnels: raw.tunnel.into_iter().map(prepare_relay_tunnel).collect(),
+        tunnels_from_items: false,
+        without_file: false,
         unknown_field_messages,
         control: raw.control,
         ca_file,
@@ -265,16 +349,27 @@ fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig 
         hostnames: raw.hostnames,
         authorized_identities: raw.authorized_identities,
         http_redirect: raw.http_redirect,
+        item_label: None,
     }
 }
 
-fn select_relay_config_path_with_default(
+fn select_relay_config_with_default(
     config: Option<PathBuf>,
     default_config_path: impl FnOnce() -> Result<PathBuf, XdgPathError>,
-) -> Result<PathBuf, XdgPathError> {
+) -> Result<SelectedRelayConfig, XdgPathError> {
     match config {
-        Some(path) => Ok(path),
-        None => default_config_path(),
+        Some(path) => Ok(SelectedRelayConfig::Explicit(path)),
+        None => {
+            let path = default_config_path()?;
+            // Only a missing file means "no file". Anything else there, or an unreadable
+            // path, is selected so reading it reports the problem.
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(SelectedRelayConfig::None)
+                }
+                _ => Ok(SelectedRelayConfig::Discovered(path)),
+            }
+        }
     }
 }
 
@@ -442,7 +537,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        PreparedValue, RelayRuntimeArgs, prepare_relay_config_from_cli,
+        PreparedValue, RelayRuntimeArgs, SelectedRelayConfig, prepare_relay_config_from_cli,
         prepare_relay_config_from_path,
     };
     use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawRelayConfig, RawRelayTunnelConfig};
@@ -453,23 +548,32 @@ mod tests {
     {
         let explicit = PathBuf::from("/tmp/explicit-relay.toml");
 
-        let selected =
-            super::select_relay_config_path_with_default(Some(explicit.clone()), || {
-                Ok(PathBuf::from("/tmp/default-relay.toml"))
-            })?;
+        let selected = super::select_relay_config_with_default(Some(explicit.clone()), || {
+            Ok(PathBuf::from("/tmp/default-relay.toml"))
+        })?;
 
-        assert_eq!(selected, explicit);
+        assert_eq!(selected, SelectedRelayConfig::Explicit(explicit));
         Ok(())
     }
 
     #[test]
-    fn relay_config_selection_uses_the_default_path_when_omitted()
+    fn relay_config_selection_uses_the_default_path_only_when_it_exists()
     -> Result<(), Box<dyn std::error::Error>> {
-        let selected = super::select_relay_config_path_with_default(None, || {
-            Ok(PathBuf::from("/tmp/default-relay.toml"))
-        })?;
+        let tempdir = tempdir()?;
+        let default = tempdir.path().join("relay.toml");
+        let selected = super::select_relay_config_with_default(None, || Ok(default.clone()))?;
+        assert_eq!(selected, SelectedRelayConfig::None);
 
-        assert_eq!(selected, PathBuf::from("/tmp/default-relay.toml"));
+        fs::write(&default, "hostname = \"relay.example.test\"\n")?;
+        let selected = super::select_relay_config_with_default(None, || Ok(default.clone()))?;
+        assert_eq!(selected, SelectedRelayConfig::Discovered(default));
+
+        // Anything at the default path is selected, so reading it reports the problem
+        // instead of silently starting from flags alone.
+        let directory = tempdir.path().join("relay.toml.d");
+        fs::create_dir(&directory)?;
+        let selected = super::select_relay_config_with_default(None, || Ok(directory.clone()))?;
+        assert_eq!(selected, SelectedRelayConfig::Discovered(directory));
         Ok(())
     }
 
@@ -533,7 +637,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         )?;
 
         let prepared = prepare_relay_config_from_cli(
-            &tempdir.path().join("relay.toml"),
+            Some(&tempdir.path().join("relay.toml")),
             RelayRuntimeArgs::default()
                 .flag("ca-file", "cli-ca.crt")
                 .env("RUNEWARP_RELAY_HOSTNAME", "env.example.test")
@@ -568,17 +672,17 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 
         fs::write(&path, body)?;
         assert_eq!(
-            prepare_relay_config_from_cli(&path, runtime(None))?.log_format,
+            prepare_relay_config_from_cli(Some(&path), runtime(None))?.log_format,
             LogFormat::Text
         );
 
         fs::write(&path, format!("log-format = \"json\"\n{body}"))?;
         assert_eq!(
-            prepare_relay_config_from_cli(&path, runtime(None))?.log_format,
+            prepare_relay_config_from_cli(Some(&path), runtime(None))?.log_format,
             LogFormat::Json
         );
         assert_eq!(
-            prepare_relay_config_from_cli(&path, runtime(Some(LogFormat::Text)))?.log_format,
+            prepare_relay_config_from_cli(Some(&path), runtime(Some(LogFormat::Text)))?.log_format,
             LogFormat::Text
         );
         Ok(())

@@ -600,3 +600,32 @@ fn run_reads_the_process_environment_for_keys_and_the_config_path() {
         "the Relay namespace is ignored: {stderr}"
     );
 }
+
+#[test]
+fn run_reads_services_from_the_process_environment() -> Result<(), Box<dyn std::error::Error>> {
+    let tempdir = tempdir()?;
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    fs::create_dir_all(xdg_config_home.join("runewarp"))?;
+
+    // The runtime keeps dialing the unresolvable Relay, so stop it once startup has logged.
+    let output = Command::cargo_bin("runewarp")?
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+        .env("RUNEWARP_RELAYS", "tunnel.invalid")
+        .env(
+            "RUNEWARP_SERVICES",
+            "app.example.test=tls://127.0.0.1:443\n  api.example.test=tls://127.0.0.1:444\n",
+        )
+        .arg("run")
+        .timeout(std::time::Duration::from_secs(3))
+        .output()?;
+
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("endpoint config: from environment: relays (RUNEWARP_RELAYS), service (RUNEWARP_SERVICES)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("invalid endpoint config"), "{stderr}");
+    Ok(())
+}

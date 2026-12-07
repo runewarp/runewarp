@@ -1,9 +1,0 @@
-# Each listener key takes an array of 1 to 8 distinct literal socket addresses.
-# Defaults are ["0.0.0.0:443"] for Visitor TCP and Tunnel UDP.
-# visitor-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
-# tunnel-listeners = ["192.0.2.10:443", "[2001:db8::10]:443"]
-hostname = "tunnel.example.test"
-
-[[tunnel]]
-hostnames = ["app.example.test", "api.example.test"]
-authorized-identities = ["__ENDPOINT_IDENTITY__"]

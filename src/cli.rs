@@ -21,12 +21,13 @@ Examples:
     --service nas.example.com=tls://127.0.0.1:5001 \\
     --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,cert-file=wiki.crt,key-file=wiki.key'
   runewarp run --relays relay.example.com --service tls://127.0.0.1:443
-  RUNEWARP_RELAYS=relay.example.com runewarp run --service tls://127.0.0.1:443
+  RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES=tls://127.0.0.1:443 runewarp run
 
 --service takes [HOST[,HOST...]=]TARGET[,key=value...]. TARGET is tcp://HOST:PORT (Runewarp
 terminates TLS and forwards plaintext TCP) or tls://HOST:PORT (TLS passthrough). Options are
 [[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the sole
 Catch-all Service, which must use tls://. Quote wildcard hostnames, e.g. '*.example.com'.
+RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 
 Every flag except --service is a config.toml key: nested keys join with -, lists take one
 comma-separated value, and --x/--no-x set a switch. Each also reads RUNEWARP_<KEY> (upper snake
@@ -47,11 +48,19 @@ Examples:
 const RELAY_EXAMPLES: &str = "\
 Examples:
   runewarp relay
-  runewarp relay --hostname tunnel.example.com --acme
+  runewarp relay --hostname tunnel.example.com --acme \\
+    --tunnel \"app.example.com,api.example.com=$ENDPOINT\"
+  runewarp relay --hostname tunnel.example.com --acme --http-redirect-listeners 0.0.0.0:80 \\
+    --tunnel \"*.preview.example.com=$ENDPOINT_A,$ENDPOINT_B,http-redirect=false\"
   runewarp relay cert --hostname tunnel.example.com
 
-Every flag is a relay.toml key: nested keys join with -, lists take one comma-separated value,
-and --x/--no-x set a switch. Each also reads RUNEWARP_RELAY_<KEY> (upper snake case);
+--tunnel takes HOST[,HOST...]=RWID[,RWID...][,key=value...]: the Public hostnames, then the
+authorized Endpoint identities (runewarp identity show). Options are [[tunnel]] keys:
+http-redirect. Quote wildcard hostnames, e.g. '*.example.com'. RUNEWARP_RELAY_TUNNELS takes the
+same items separated by spaces or newlines.
+
+Every other flag is a relay.toml key: nested keys join with -, lists take one comma-separated
+value, and --x/--no-x set a switch. Each also reads RUNEWARP_RELAY_<KEY> (upper snake case);
 RUNEWARP_RELAY_CONFIG mirrors --config. Precedence: flag, environment, relay.toml, default.";
 
 const RELAY_CERT_EXAMPLES: &str = "\
@@ -102,11 +111,11 @@ pub enum TopLevelCommand {
     after_help = RUN_EXAMPLES
 )]
 pub struct RunArgs {
-    /// Add a Service; repeat for more. Replaces every [[service]] in config.toml.
     #[arg(
-        long = "service",
-        value_name = "[HOST[,HOST...]=]TARGET[,key=value...]",
-        help_heading = "Routing"
+        long = ConfigRole::Endpoint.items().flag(),
+        value_name = ConfigRole::Endpoint.items().value_name,
+        help = ConfigRole::Endpoint.items().help,
+        help_heading = ConfigRole::Endpoint.items().group.heading()
     )]
     pub services: Vec<String>,
     #[command(flatten)]
@@ -264,6 +273,13 @@ pub struct EndpointIdentityKeyArgs {
     after_help = RELAY_EXAMPLES
 )]
 pub struct RelayArgs {
+    #[arg(
+        long = ConfigRole::Relay.items().flag(),
+        value_name = ConfigRole::Relay.items().value_name,
+        help = ConfigRole::Relay.items().help,
+        help_heading = ConfigRole::Relay.items().group.heading()
+    )]
+    pub tunnels: Vec<String>,
     #[command(flatten)]
     pub keys: KeyFlags<RelayKeys>,
     #[command(subcommand)]

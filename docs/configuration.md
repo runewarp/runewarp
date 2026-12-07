@@ -1,6 +1,6 @@
 # Configuration
 
-Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow, [`docs/upgrading-v0.2-to-v0.3.md`](upgrading-v0.2-to-v0.3.md) when migrating from v0.2, and [`docs/managed.md`](managed.md) for the Managed-session Control protocol.
+Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow, [`docs/upgrading-v0.3-to-v0.4.md`](upgrading-v0.3-to-v0.4.md) when migrating from v0.3, and [`docs/managed.md`](managed.md) for the Managed-session Control protocol.
 
 Runewarp is pre-1.0. Minor releases may include breaking CLI or configuration changes, so use the config reference that matches the version you deploy.
 
@@ -316,7 +316,7 @@ Runewarp writes private keys and ACME state private, and warns at startup when g
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
 | TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
 
-A loose Relay ACME state directory or cache file used to stop the Relay; it now logs a warning. A group- or other-writable state directory still lets those users plant or replace ACME state, including the account key, in both roles, so keep it `0700` if that is a risk. Runewarp writes ACME state privately, warns when it's loose, and refuses symlinks inside the state directory. The configured `state-dir` itself may be a symlink. See [Security](security.md#private-file-permissions) for the reasoning.
+A group- or other-writable state directory still lets those users plant or replace ACME state, including the account key, in both roles, so keep it `0700` if that is a risk. Runewarp writes ACME state privately, warns when it's loose, and refuses symlinks inside the state directory. The configured `state-dir` itself may be a symlink. See [Security](security.md#private-file-permissions) for the reasoning.
 
 To check existing deployments and decide whether to rotate keys, see [Security](security.md#private-file-permissions).
 

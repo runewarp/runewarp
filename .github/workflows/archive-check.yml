@@ -406,6 +406,13 @@ jobs:
             cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp-bin" "$unit" >&2; exit 1; }
           done
 
+          # Remove runewarp-bin on its own first, so its units are proven to go with it, then reinstall it for the swap.
+          pacman -Rns --noconfirm runewarp-bin
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s remained after removing runewarp-bin\n' "$unit" >&2; exit 1; }
+          done
+          pacman -U --noconfirm "$bin_pkg"
+
           pacman -U --noconfirm --ask=4 "$src_pkg"
           pacman -Q runewarp
           if pacman -Q runewarp-bin >/dev/null 2>&1; then

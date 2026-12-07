@@ -85,10 +85,11 @@ class AurTest < Minitest::Test
     }
   SH
 
-  # A release source from before the units existed: Cargo.toml for the description only.
+  # A release source from before the units existed: a 0.3.0 Cargo.toml and no packaging/systemd.
   def unit_less_release_source(dir)
     FileUtils.mkdir_p(dir)
-    FileUtils.cp(File.join(REPO_ROOT, "Cargo.toml"), File.join(dir, "Cargo.toml"))
+    cargo_toml = File.read(File.join(REPO_ROOT, "Cargo.toml")).sub(/^version = "[^"]+"/, 'version = "0.3.0"')
+    File.write(File.join(dir, "Cargo.toml"), cargo_toml)
     dir
   end
 

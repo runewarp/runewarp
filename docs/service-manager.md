@@ -22,7 +22,7 @@ Linux release tarballs carry the same files under `systemd/`. Both units run `/u
 
 ## What the units do
 
-- **Disabled on install.** The packages run no install scripts, so neither unit starts or is enabled until you enable it. Distro presets don't apply, because nothing runs `systemctl preset`.
+- **Disabled on install.** The packages run no install scripts, so neither unit starts or is enabled until you enable it. The packages never run `systemctl preset`, but host tooling that applies presets (such as `systemctl preset-all` or a first-boot setup) can enable the units if a preset file allows it, so check with `systemctl is-enabled`.
 - **Unprivileged.** `DynamicUser=yes` runs each role as a transient user with no login and no files outside its own directories. The Endpoint keeps no capabilities. The Relay keeps only `CAP_NET_BIND_SERVICE`, so it can bind port 443.
 - **Fixed config.** The config path is explicit, so a missing file fails startup with `failed to read ...`. The process never falls back to flags-only mode. `ConfigurationDirectory=runewarp` creates `/etc/runewarp` if it is missing. Relative paths in a config file resolve against `/etc/runewarp`.
 - **Private state.** `StateDirectory=` gives each role a mode `0700` directory under `/var/lib`, and the units point `XDG_DATA_HOME` and `XDG_STATE_HOME` at it. ACME state (`/var/lib/runewarp-<role>/runewarp/acme/`) and any key created at a default path live there and survive restarts and upgrades.

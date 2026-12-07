@@ -809,6 +809,7 @@ module Runewarp
       deb_script = package_smoke_shell_script(
         install: "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /opt/runewarp/#{deb_file}",
         remove: "DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq #{BINARY_NAME}",
+        list: "dpkg-query -L #{BINARY_NAME}",
         expected_version: expected, units: units
       )
       deb_images.each do |image|
@@ -819,6 +820,7 @@ module Runewarp
       rpm_script = package_smoke_shell_script(
         install: "dnf install -y --disablerepo='*' /opt/runewarp/#{rpm_file}",
         remove: "dnf remove -y #{BINARY_NAME}",
+        list: "rpm -ql #{BINARY_NAME}",
         expected_version: expected, units: units
       )
       rpm_images.each do |image|
@@ -829,7 +831,7 @@ module Runewarp
       Core.success("#{target} packages pass install smoke in #{deb_images.length + rpm_images.length} clean distro images")
     end
 
-    def package_smoke_shell_script(install:, remove:, expected_version:, units: {})
+    def package_smoke_shell_script(install:, remove:, list:, expected_version:, units: {})
       escaped = expected_version.gsub("'", "'\\\\''")
       unit_paths = ReleaseContract::SYSTEMD_UNITS.map { |unit| "#{ReleaseContract::SYSTEMD_UNIT_DIR}/#{unit}" }
       installed_units = if units.empty?
@@ -843,10 +845,14 @@ module Runewarp
           ]
         end.flatten
       end
+      # The package's own file list catches a unit shipped at any other path.
+      listed = units.keys.map { |unit| "#{ReleaseContract::SYSTEMD_UNIT_DIR}/#{unit}" }.sort.join(" ")
+      listed_units = "test \"$(#{list} | grep '\\.service$' | sort | paste -sd ' ' -)\" = '#{listed}' || { printf 'package lists systemd units other than: %s\\n' '#{listed}' >&2; exit 1; }"
       removed_units = unit_paths.map { |path| "{ test ! -e #{path} || { printf '%s still exists after uninstall\\n' '#{path}' >&2; exit 1; }; }" }
       [
         install,
         *installed_units,
+        listed_units,
         "actual=\"$(#{BINARY_NAME} --version)\"",
         "test \"$actual\" = '#{escaped}' || { printf 'expected version %s, got %s\\n' '#{escaped}' \"$actual\" >&2; exit 1; }",
         "help_out=\"$(#{BINARY_NAME} --help)\"",
@@ -952,8 +958,9 @@ module Runewarp
         name = archive_name(version, target)
         root = archive_root(version, target)
         entries = read_tar(Zlib::GzipReader.open(File.join(dir, name)) { |gzip| gzip.read.b }, name)
-        units = entries.select { |entry| entry[:name].start_with?("#{root}/systemd/") && !entry[:name].end_with?("/") }
-        names = units.map { |entry| File.basename(entry[:name]) }.sort
+        # Every entry below systemd/ by its path there, so a nested or extra entry fails.
+        units = entries.select { |entry| entry[:name].start_with?("#{root}/systemd/") && entry[:name] != "#{root}/systemd/" }
+        names = units.map { |entry| entry[:name].delete_prefix("#{root}/systemd/") }.sort
         expected = contract.systemd_units.keys.sort
         unless names == expected
           Core.die("#{name}: systemd units #{names.empty? ? 'none' : names.join(', ')}, expected #{expected.empty? ? 'none' : expected.join(', ')}")
@@ -962,7 +969,7 @@ module Runewarp
         units.each do |entry|
           Core.die("#{name}: #{entry[:name]} has mode #{format('%04o', entry[:mode])}, expected 0644") unless entry[:mode] == 0o644
           Core.die("#{name}: #{entry[:name]} is not owned by uid and gid 0") unless entry[:uid].zero? && entry[:gid].zero?
-          Core.die("#{name}: #{entry[:name].delete_prefix("#{root}/")} differs from the release source") unless entry[:data] == contract.systemd_units.fetch(File.basename(entry[:name]))
+          Core.die("#{name}: #{entry[:name].delete_prefix("#{root}/")} differs from the release source") unless entry[:data] == contract.systemd_units.fetch(entry[:name].delete_prefix("#{root}/systemd/"))
         end
         Core.note("#{name}: #{expected.empty? ? 'no systemd units, as the contract requires' : 'systemd units match the release source'}")
       end

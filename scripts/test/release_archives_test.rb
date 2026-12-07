@@ -1013,6 +1013,10 @@ class ReleaseArchivesTest < Minitest::Test
       assert_includes(run, Digest::SHA256.hexdigest(unit_text(unit)))
       assert_includes(run, "test ! -e #{path}")
     end
+    # The package's own file list, so a unit at any other path fails too.
+    expected = UNITS.map { |unit| "/usr/lib/systemd/system/#{unit}" }.join(" ")
+    assert_match(/(dpkg-query -L|rpm -ql) runewarp \| grep '/, run)
+    assert_includes(run, "= '#{expected}'")
     install, removal = run.split(/apt-get remove|dnf remove/, 2)
     assert_includes(install, "sha256sum")
     assert_includes(removal, "test ! -e /usr/lib/systemd/system/runewarp-endpoint.service")
@@ -1242,6 +1246,18 @@ class ReleaseArchivesTest < Minitest::Test
     result = verify_published(out, repo_root: unit_less_source)
     refute(result.success?)
     assert_includes(result.stderr, "systemd units runewarp-endpoint.service, runewarp-relay.service, expected none")
+  end
+
+  def test_verify_published_packages_rejects_a_unit_at_another_path_in_a_tarball
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    units = source_units
+    units["nested/runewarp-relay.service"] = units.delete("runewarp-relay.service")
+    rewrite_archive_units(out, "x86_64-unknown-linux-gnu", units)
+
+    result = verify_published(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd units nested/runewarp-relay.service, runewarp-endpoint.service, expected")
   end
 
   def test_verify_published_packages_rejects_a_changed_unit_in_a_tarball

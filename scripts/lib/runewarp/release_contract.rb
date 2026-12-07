@@ -12,6 +12,8 @@ module Runewarp
     SYSTEMD_SOURCE_DIR = "packaging/systemd"
     SYSTEMD_UNITS = %w[runewarp-endpoint.service runewarp-relay.service].freeze
     SYSTEMD_UNIT_DIR = "/usr/lib/systemd/system"
+    # The first version that ships the units. A source at or after it must hold them.
+    SYSTEMD_UNITS_SINCE = "0.4.0"
 
     # generation: :base or :systemd_units. systemd_units: unit name => bytes, sorted by name,
     # empty for :base.
@@ -23,11 +25,18 @@ module Runewarp
 
     module_function
 
-    # A source without packaging/systemd predates the units. One that has the directory must
-    # hold exactly both units, so a partial or renamed set fails instead of shipping.
+    # A source without packaging/systemd predates the units, but only if its Cargo version is
+    # older than SYSTEMD_UNITS_SINCE, so losing the directory can't pass as an older release.
+    # A source with the directory must hold exactly both units.
     def for_source(repo_root)
       dir = File.join(repo_root, SYSTEMD_SOURCE_DIR)
-      return Contract.new(generation: :base, systemd_units: {}) unless File.directory?(dir)
+      unless File.directory?(dir)
+        version = Core.runewarp_version(repo_root) || Core.die("#{repo_root}/Cargo.toml has no package version")
+        if (release_number(version) <=> release_number(SYSTEMD_UNITS_SINCE)) >= 0
+          Core.die("#{SYSTEMD_SOURCE_DIR} is required from #{SYSTEMD_UNITS_SINCE} on, but #{version} has none")
+        end
+        return Contract.new(generation: :base, systemd_units: {})
+      end
 
       present = Dir.children(dir).sort
       missing = SYSTEMD_UNITS - present
@@ -37,6 +46,13 @@ module Runewarp
 
       units = SYSTEMD_UNITS.to_h { |unit| [unit, File.binread(File.join(dir, unit))] }
       Contract.new(generation: :systemd_units, systemd_units: units)
+    end
+
+    # MAJOR.MINOR.PATCH as integers, ignoring any pre-release, so 0.4.0-dev counts as 0.4.0.
+    def release_number(version)
+      version.split(/[-+]/, 2).first.split(".").map { |part| Integer(part, 10) }
+    rescue ArgumentError
+      Core.die("unsupported version #{version.inspect}")
     end
   end
 end

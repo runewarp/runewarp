@@ -1018,6 +1018,7 @@ class WorkflowContractTest < Minitest::Test
     validate_run = steps.fetch("Validate AUR candidate packages")["run"]
     assert_equal(2, validate_run.scan('--repo-root "$PWD/release-source"').length)
     assert_unit_checks(validate_run, units_dir: '"$PWD/release-source/packaging/systemd"')
+    assert_standalone_bin_removal(validate_run)
     assert_includes(validate_run, "useradd -m builder")
     assert_includes(validate_run, "./scripts/render-aur-package")
     assert_includes(validate_run, "file://$PWD/dist")
@@ -1031,6 +1032,14 @@ class WorkflowContractTest < Minitest::Test
 
     assert_includes(stage["needs"], "aur-candidate")
     assert_includes(stage["if"], "needs.aur-candidate.result == 'success'")
+  end
+
+  # runewarp-bin removes its own units before the conflict-replacement swap reinstalls it.
+  def assert_standalone_bin_removal(run)
+    removal = run.index("pacman -Rns --noconfirm runewarp-bin\n")
+    refute_nil(removal, "runewarp-bin must be removed on its own")
+    assert_operator(run.index('test ! -e "/usr/lib/systemd/system/$unit"', removal), :<, run.index("--ask=4"))
+    assert_operator(run.index("pacman -U --noconfirm \"$bin_pkg\"", removal), :<, run.index("--ask=4"))
   end
 
   # Both units install from the release source's bytes and are gone after removal.
@@ -1073,6 +1082,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(steps_named(candidate).fetch("Install Arch build and validation tools")["run"], "ruby-stdlib")
     validate_run = steps_named(candidate).fetch("Validate AUR candidate packages")["run"]
     assert_unit_checks(validate_run, units_dir: '"$PWD/packaging/systemd"')
+    assert_standalone_bin_removal(validate_run)
     assert_includes(validate_run, "file://$work_dir/source.git")
     assert_includes(validate_run, "makepkg --printsrcinfo")
     assert_includes(validate_run, "runuser -u builder -- namcap")

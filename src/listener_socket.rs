@@ -111,9 +111,14 @@ where
 
 /// Bind a non-blocking TCP socket without calling `listen` yet.
 ///
-/// IPv6 sockets enable `IPV6_V6ONLY`. Non-Windows sockets enable `SO_REUSEADDR` (matching Mio;
-/// Windows `SO_REUSEADDR` allows binding a port another socket is using).
-pub(crate) fn bind_tcp_socket(address: SocketAddr) -> io::Result<socket2::Socket> {
+/// IPv6 sockets enable `IPV6_V6ONLY`. When `reuse_address` is true, non-Windows sockets enable
+/// `SO_REUSEADDR` (matching Mio; Windows `SO_REUSEADDR` allows binding a port another socket is
+/// using). Callers that reserve a port before calling `listen` (such as Managed readiness) pass
+/// `reuse_address = false` so another reuse-enabled socket cannot bind the reserved port first.
+pub(crate) fn bind_tcp_socket(
+    address: SocketAddr,
+    reuse_address: bool,
+) -> io::Result<socket2::Socket> {
     let domain = match address {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
         SocketAddr::V6(_) => socket2::Domain::IPV6,
@@ -124,7 +129,11 @@ pub(crate) fn bind_tcp_socket(address: SocketAddr) -> io::Result<socket2::Socket
     }
     // Matches Mio: Windows SO_REUSEADDR allows binding a port another socket is using.
     #[cfg(not(windows))]
-    socket.set_reuse_address(true)?;
+    if reuse_address {
+        socket.set_reuse_address(true)?;
+    }
+    #[cfg(windows)]
+    let _ = reuse_address;
     socket.set_nonblocking(true)?;
     socket.bind(&socket2::SockAddr::from(address))?;
     Ok(socket)
@@ -139,7 +148,7 @@ pub(crate) fn listen_tcp_socket(socket: socket2::Socket, backlog: i32) -> io::Re
 
 /// Bind and listen on a TCP address with `IPV6_V6ONLY` on IPv6 and `SO_REUSEADDR` on non-Windows.
 pub(crate) fn bind_tcp_listener(address: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
-    let socket = bind_tcp_socket(address)?;
+    let socket = bind_tcp_socket(address, true)?;
     listen_tcp_socket(socket, backlog)
 }
 

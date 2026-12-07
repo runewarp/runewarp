@@ -46,17 +46,25 @@ impl RelayRuntime {
         .await
     }
 
+    /// Prepare all listeners from `config`, preserving implicit-default listener provenance.
+    pub async fn prepare_configured(
+        config: &RelayConfig,
+        generation: RelayRuntimeGeneration,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::prepare_internal(config, None, None, generation).await
+    }
+
     /// Prepare all listeners as one Relay runtime with shared admission and shutdown.
+    /// Caller-supplied bind addresses are always treated as explicit.
     pub async fn prepare_listeners(
         config: &RelayConfig,
         visitor_bind_addrs: Vec<SocketAddr>,
         tunnel_bind_addrs: Vec<SocketAddr>,
         generation: RelayRuntimeGeneration,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::prepare_with_certificate_options(
+        Self::prepare_internal(
             config,
-            visitor_bind_addrs,
-            tunnel_bind_addrs,
+            Some((visitor_bind_addrs, tunnel_bind_addrs)),
             None,
             generation,
         )
@@ -72,20 +80,18 @@ impl RelayRuntime {
         options: crate::relay_certificate::RelayAcmeOptions,
         generation: RelayRuntimeGeneration,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::prepare_with_certificate_options(
+        Self::prepare_internal(
             config,
-            visitor_bind_addrs,
-            tunnel_bind_addrs,
+            Some((visitor_bind_addrs, tunnel_bind_addrs)),
             Some(options),
             generation,
         )
         .await
     }
 
-    async fn prepare_with_certificate_options(
+    async fn prepare_internal(
         config: &RelayConfig,
-        visitor_bind_addrs: Vec<SocketAddr>,
-        tunnel_bind_addrs: Vec<SocketAddr>,
+        explicit_listeners: Option<(Vec<SocketAddr>, Vec<SocketAddr>)>,
         options: Option<crate::relay_certificate::RelayAcmeOptions>,
         generation: RelayRuntimeGeneration,
     ) -> Result<Self, Box<dyn Error>> {
@@ -112,14 +118,22 @@ impl RelayRuntime {
             None
         };
 
-        let relay = PreparedRelay::bind_with_acme_options(
-            config,
-            visitor_bind_addrs,
-            tunnel_bind_addrs,
-            options,
-            generation,
-        )
-        .await?;
+        let relay = match explicit_listeners {
+            Some((visitor_bind_addrs, tunnel_bind_addrs)) => {
+                PreparedRelay::bind_with_acme_options(
+                    config,
+                    visitor_bind_addrs,
+                    tunnel_bind_addrs,
+                    options,
+                    generation,
+                )
+                .await?
+            }
+            None => {
+                PreparedRelay::bind_configured_with_acme_options(config, options, generation)
+                    .await?
+            }
+        };
         for address in relay.visitor_addrs()? {
             crate::runtime_log::relay_visitor_listener_ready(address);
         }

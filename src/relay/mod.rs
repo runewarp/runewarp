@@ -215,12 +215,13 @@ impl ReadinessProbe {
         // Reserve the readiness port at startup. For managed admission, keep the
         // socket bound without listen() so probes stay Unready and no other
         // process can claim the port, then listen only after the first apply.
-        let socket = crate::listener_socket::bind_tcp_socket(bind_addr).map_err(|source| {
-            io::Error::new(
-                source.kind(),
-                format!("failed to bind readiness-listeners {bind_addr}: {source}"),
-            )
-        })?;
+        let socket =
+            crate::listener_socket::bind_tcp_socket(bind_addr, false).map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    format!("failed to bind readiness-listeners {bind_addr}: {source}"),
+                )
+            })?;
         let bind_address = socket
             .local_addr()?
             .as_socket()
@@ -298,6 +299,62 @@ async fn track_readiness(gate: ReadinessGate, metrics: RelayMetrics) {
 async fn accept_readiness_connections(listener: TcpListener) {
     while let Ok((stream, _)) = listener.accept().await {
         drop(stream);
+    }
+}
+
+#[cfg(not(test))]
+fn bind_visitor_socket(address: SocketAddr) -> io::Result<TcpListener> {
+    visitor_listener::bind_visitor_listener(address)
+}
+
+#[cfg(not(test))]
+fn bind_tunnel_socket(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    crate::listener_socket::bind_udp_socket(address)
+}
+
+#[cfg(test)]
+type VisitorBindOverride = Arc<dyn Fn(SocketAddr) -> io::Result<TcpListener> + Send + Sync>;
+#[cfg(test)]
+type TunnelBindOverride = Arc<dyn Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static LISTENER_BIND_OVERRIDES: (VisitorBindOverride, TunnelBindOverride);
+}
+
+#[cfg(test)]
+pub(crate) async fn with_listener_bind_overrides<F>(
+    visitor_bind: impl Fn(SocketAddr) -> io::Result<TcpListener> + Send + Sync + 'static,
+    tunnel_bind: impl Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    LISTENER_BIND_OVERRIDES
+        .scope((Arc::new(visitor_bind), Arc::new(tunnel_bind)), future)
+        .await
+}
+
+#[cfg(test)]
+fn bind_visitor_socket(address: SocketAddr) -> io::Result<TcpListener> {
+    let custom = LISTENER_BIND_OVERRIDES
+        .try_with(|(visitor, _)| visitor.clone())
+        .ok();
+    match custom {
+        Some(bind) => bind(address),
+        None => visitor_listener::bind_visitor_listener(address),
+    }
+}
+
+#[cfg(test)]
+fn bind_tunnel_socket(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let custom = LISTENER_BIND_OVERRIDES
+        .try_with(|(_, tunnel)| tunnel.clone())
+        .ok();
+    match custom {
+        Some(bind) => bind(address),
+        None => crate::listener_socket::bind_udp_socket(address),
     }
 }
 
@@ -488,12 +545,12 @@ impl Relay {
         let visitor_listeners = crate::listener_socket::bind_listeners_with(
             "visitor-listeners",
             &visitor_targets,
-            visitor_listener::bind_visitor_listener,
+            bind_visitor_socket,
         )?;
         let tunnel_sockets = crate::listener_socket::bind_listeners_with(
             "tunnel-listeners",
             &tunnel_targets,
-            crate::listener_socket::bind_udp_socket,
+            bind_tunnel_socket,
         )?;
         let http_redirect = match http_redirect {
             Some((settings, limits)) => Some(
@@ -574,9 +631,13 @@ impl Relay {
         // each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for bind_addr in config.metrics_bind_addrs {
-            if let Some(listener) =
-                MetricsListener::bind("relay", "metrics-listeners", bind_addr, metrics.collector())
-                    .await
+            if let Some(listener) = MetricsListener::bind_ipv6_only(
+                "relay",
+                "metrics-listeners",
+                bind_addr,
+                metrics.collector(),
+            )
+            .await
             {
                 metrics_listeners.push(listener);
             }

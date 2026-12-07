@@ -444,3 +444,73 @@ async fn lone_ipv6_listeners_refuse_ipv4_connections() -> Result<(), Box<dyn std
     timeout(Duration::from_secs(2), relay_task).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_when_ready()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::managed_session::{RelayManagedInput, RoleAdapter as _};
+
+    let (relay, _) = fixture_with_listeners(
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        Vec::new(),
+        Vec::new(),
+        RelayAdmission::Managed,
+    )
+    .await?;
+
+    let readiness_addr = relay.readiness_addr().expect("readiness bound");
+    let readiness_port = readiness_addr.port();
+
+    // Before first Managed apply, readiness holds an unlistened reservation without SO_REUSEADDR,
+    // so a competing reuse-enabled bind on the same address must fail.
+    let competing_wildcard = crate::listener_socket::bind_tcp_listener(
+        SocketAddr::from(([0u16; 8], readiness_port)),
+        crate::listener_socket::DEFAULT_TCP_BACKLOG,
+    );
+    assert!(
+        competing_wildcard.is_err(),
+        "managed readiness reservation must block a competing reuse-enabled bind on the same address"
+    );
+
+    let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], readiness_port));
+    let v4_addr = SocketAddr::from(([127, 0, 0, 1], readiness_port));
+    assert!(
+        !matches!(
+            timeout(Duration::from_millis(200), TcpStream::connect(v6_addr)).await,
+            Ok(Ok(_))
+        ),
+        "managed readiness must stay Unready before first apply"
+    );
+
+    let mut adapter = relay.authorization_adapter();
+    adapter
+        .apply(RelayManagedInput {
+            tunnels: Vec::new(),
+            replacement_generation: None,
+            drain: false,
+        })
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(stream) = TcpStream::connect(v6_addr).await {
+            drop(stream);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for managed readiness listener on {v6_addr}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        timeout(Duration::from_secs(1), TcpStream::connect(v4_addr))
+            .await?
+            .is_err(),
+        "lone IPv6 managed readiness listener must refuse IPv4 on {v4_addr}"
+    );
+    Ok(())
+}

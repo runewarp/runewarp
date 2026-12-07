@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "open3"
 
 module Runewarp
   # Live test of the packaged systemd units under a real systemd manager in a privileged
@@ -104,10 +105,25 @@ module Runewarp
     end
 
     # `is-system-running --wait` exits nonzero for "degraded", which containers often are
-    # (no getty), so only the reported state matters.
+    # (no getty), so only the reported state matters. Right after `docker run` systemd may not
+    # have its bus yet and answers nothing, so ask again until the deadline. A container that
+    # never boots fails with its status and the end of its console log.
+    # RUNEWARP_SYSTEMD_BOOT_TIMEOUT shortens the deadline in tests.
     def wait_for_boot!(image, name)
-      state = Shell.capture!("docker", "exec", name, "timeout", BOOT_TIMEOUT_SECONDS.to_s, "systemctl", "is-system-running", "--wait", allow_failure: true).strip
-      Core.die("#{image}: systemd did not finish booting (state #{state.inspect})") unless %w[running degraded].include?(state)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Integer(ENV.fetch("RUNEWARP_SYSTEMD_BOOT_TIMEOUT", BOOT_TIMEOUT_SECONDS.to_s), 10)
+      state = ""
+      loop do
+        state = Shell.capture!("docker", "exec", name, "timeout", "10", "systemctl", "is-system-running", "--wait", allow_failure: true).strip
+        return if %w[running degraded].include?(state)
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep 1
+      end
+
+      status = Shell.capture!("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name, allow_failure: true).strip
+      log, = Open3.capture2e("docker", "logs", "--tail", "50", name)
+      $stderr.write(log.gsub(/^/, "    "))
+      Core.die("#{image}: systemd did not finish booting (state #{state.inspect}, container #{status})")
     end
 
     # The in-container test. It writes "passed" to /opt/runewarp/result only at the very end,

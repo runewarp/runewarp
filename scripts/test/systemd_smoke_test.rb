@@ -16,6 +16,7 @@ class SystemdSmokeTest < Minitest::Test
     @source = File.join(@temp_dir, "source")
     @log = File.join(@temp_dir, "docker.log")
     FileUtils.mkdir_p([@bin_dir, @dist, File.join(@source, "packaging", "systemd")])
+    File.write(File.join(@source, "Cargo.toml"), "[package]\nname = \"runewarp\"\nversion = \"#{VERSION}\"\n")
     %w[runewarp-endpoint.service runewarp-relay.service].each do |unit|
       FileUtils.cp(File.join(REPO_ROOT, "packaging", "systemd", unit), File.join(@source, "packaging", "systemd", unit))
     end
@@ -29,7 +30,15 @@ class SystemdSmokeTest < Minitest::Test
       if ARGV[0] == "cp" && ARGV[1].end_with?(".sh")
         File.write("#{log}.script", File.read(ARGV[1]))
       elsif ARGV[0] == "exec" && ARGV.include?("is-system-running")
-        puts ENV.fetch("FAKE_SYSTEMD_STATE", "degraded")
+        # One state per call from FAKE_SYSTEMD_STATES, repeating the last.
+        states = ENV.fetch("FAKE_SYSTEMD_STATES", "degraded").split(",", -1)
+        calls = File.exist?("#{log}.boot") ? File.read("#{log}.boot").to_i : 0
+        File.write("#{log}.boot", calls + 1)
+        puts states.fetch(calls, states.last)
+      elsif ARGV[0] == "logs"
+        puts "Failed to mount cgroup at /sys/fs/cgroup/systemd"
+      elsif ARGV[0] == "inspect"
+        puts "exited 255"
       elsif ARGV[0] == "exec" && ARGV.include?("/opt/runewarp/result")
         puts ENV.fetch("FAKE_RESULT", "passed")
       elsif ARGV[0] == "exec" && ARGV.include?("sh")
@@ -48,7 +57,7 @@ class SystemdSmokeTest < Minitest::Test
     run_command(
       ruby_script("scripts", "release-archives"), "smoke-systemd",
       "--dir", @dist, "--repo-root", @source, "--target", TARGET, "--version", VERSION, *image_args,
-      env: { "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}", "FAKE_DOCKER_LOG" => @log }.merge(env)
+      env: { "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}", "FAKE_DOCKER_LOG" => @log, "RUNEWARP_SYSTEMD_BOOT_TIMEOUT" => "2" }.merge(env)
     )
   end
 
@@ -110,11 +119,20 @@ class SystemdSmokeTest < Minitest::Test
     assert(calls.any? { |call| call.start_with?("rm --force runewarp-systemd-smoke-") })
   end
 
-  def test_a_container_that_never_boots_fails
-    result = smoke(env: { "FAKE_SYSTEMD_STATE" => "starting" }, images: ["debian:11"])
+  # systemd's bus may not exist yet right after `docker run`, so an empty answer is retried.
+  def test_boot_is_retried_until_systemd_answers
+    result = smoke(env: { "FAKE_SYSTEMD_STATES" => ",,running" }, images: ["fedora:latest"])
+
+    assert(result.success?, result.stderr)
+    assert_equal(3, calls.count { |call| call.include?("is-system-running") })
+  end
+
+  def test_a_container_that_never_boots_fails_with_its_state_and_log
+    result = smoke(env: { "FAKE_SYSTEMD_STATES" => "starting" }, images: ["debian:11"])
 
     refute(result.success?)
-    assert_includes(result.stderr, "systemd did not finish booting")
+    assert_includes(result.stderr, "systemd did not finish booting (state \"starting\", container exited 255)")
+    assert_includes(result.stderr, "    Failed to mount cgroup at /sys/fs/cgroup/systemd")
     assert(calls.any? { |call| call.start_with?("rm --force runewarp-systemd-smoke-") })
   end
 

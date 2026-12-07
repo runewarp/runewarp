@@ -10,6 +10,7 @@ pub(crate) struct TunnelItem {
     pub(crate) hostnames: Vec<String>,
     pub(crate) authorized_identities: Vec<String>,
     pub(crate) http_redirect: Option<bool>,
+    pub(crate) visitor_networks: Option<Vec<String>>,
 }
 
 const SHAPE: ItemShape = ItemShape {
@@ -29,6 +30,10 @@ pub(crate) fn parse_tunnel_item(item: &str) -> Result<TunnelItem, String> {
     Ok(TunnelItem {
         http_redirect: match parsed.option("http-redirect") {
             Some(OptionValue::Bool(value)) => Some(*value),
+            _ => None,
+        },
+        visitor_networks: match parsed.option("visitor-networks") {
+            Some(OptionValue::List(values)) => Some(values.clone()),
             _ => None,
         },
         hostnames: parsed.names.unwrap_or_default(),

@@ -28,6 +28,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 | Boundary | What it protects |
 | --- | --- |
 | Relay-side **Public hostname** authorization | Prevents traffic for unauthorized hostnames from entering a Tunnel just because some Endpoint is connected |
+| Per-Tunnel **Visitor networks** | Limits which canonical Visitor source IP ranges may reach a Tunnel's Public hostnames on both Visitor TLS and HTTP redirect listeners; layer 4 network scoping only, not Visitor authentication or DoS protection |
 | Relay certificate validation | Confirms the Endpoint is connected to the intended **Relay hostname** |
 | **Exclusive CA trust** | Limits trust for the Tunnel connection to the configured CA bundle |
 | **Control trust** | Limits trust for the Control endpoint to system roots or an exclusive CA bundle |
@@ -35,7 +36,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 | Backend TLS termination (passthrough) | Keeps customer TLS termination off the public edge in the default mode |
 | **Service certificate** (terminate) | Certificate presented to Visitors when the Endpoint terminates TLS, from `[acme]` or per-Service `cert-file`/`key-file` |
 
-**Public hostname authorization** is a routing boundary, not Visitor authentication or application access control. The Local backend or application remains responsible for authenticating Visitors and authorizing their actions.
+**Public hostname authorization** and **Visitor networks** are routing and network-scoping boundaries, not Visitor authentication or application access control. The Local backend or application remains responsible for authenticating Visitors and authorizing their actions.
 
 ## Diagnostics visibility
 
@@ -82,9 +83,10 @@ The hook is process-wide, so only the binary installs it. The library installs n
 - the **Relay hostname** never routes to a Tunnel, even when a wildcard covers it
 - traffic forwarded through a Tunnel must be TLS
 - the opt-in HTTP redirect listener answers plaintext HTTP locally with an empty redirect, `421`, `400` or `503` and forwards nothing; it never reads a request body, never logs request headers, paths or queries, and never counts as a Visitor ([protocol](protocol.md#http-redirect-listener))
-- unknown, revoked and opted-out hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata, so a Tunnel with `http-redirect` off is indistinguishable on the wire from one that does not exist (response timing is not covered); authorized hostnames whose Tunnel redirects do so even when their Endpoint is offline, so the redirect listener reveals which of those are authorized
+- unknown, revoked, source-refused, and opted-out hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata, so a Tunnel with `http-redirect` off or a source outside `visitor-networks` is indistinguishable on the wire from one that does not exist (response timing is not covered); authorized hostnames whose Tunnel redirects do so even when their Endpoint is offline, so the redirect listener reveals which of those are authorized to allowed sources
 - non-TLS traffic and TLS without SNI are dropped
-- a Visitor naming an unauthorized **Public hostname** receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
+- a Visitor naming an unauthorized **Public hostname**, or whose canonical source IP is outside the winning Tunnel's **Visitor networks**, receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream, whether or not an Endpoint is connected; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
+- **Visitor networks** checks the canonical Visitor source IP after SNI parsing, so refused Visitors still use pre-routing intake slots until SNI is parsed; it is not DoS protection. Behind a load balancer without `visitor-proxy-protocol = "v2"`, the Relay sees the balancer's IP rather than the Visitor's, so a list can unintentionally allow everyone or refuse everyone. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA's validation source is outside the list; use certificate files issued outside Runewarp (for example via DNS-01) for restricted Terminate-mode hostnames
 - a hostname a Tunnel admits but no Endpoint **Service** matches receives the same best-effort alert, written by the Endpoint into the Tunnel stream within one second and forwarded unchanged, so in a ClientHello-only exchange it gets the same bytes and EOF as an unauthorized hostname (response timing, and how each side handles bytes sent after the ClientHello, are not covered); the Relay still terminates no customer TLS and the Endpoint sends no certificate
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity
 - **Local backends** must terminate TLS behind a `tls://` backend (TLS passthrough)

@@ -84,6 +84,9 @@ struct RawRelayTunnel {
     /// Absent keeps the behaviour from before the field existed, like the Static default.
     #[serde(default = "http_redirect_default")]
     http_redirect: bool,
+    /// Absent allows every Visitor source; explicit `null` is rejected by `present`.
+    #[serde(default, deserialize_with = "present")]
+    visitor_networks: Option<Vec<String>>,
 }
 
 fn http_redirect_default() -> bool {
@@ -155,6 +158,7 @@ pub fn parse_relay_input(
     let mut tunnels = Vec::with_capacity(raw_tunnels.len());
     let mut total_public_hostnames = 0usize;
     let mut total_endpoint_identities = 0usize;
+    let mut total_visitor_networks = 0usize;
     for (index, tunnel) in raw_tunnels.into_iter().enumerate() {
         tunnels.push(parse_relay_tunnel(
             index,
@@ -162,6 +166,7 @@ pub fn parse_relay_input(
             limits,
             &mut total_public_hostnames,
             &mut total_endpoint_identities,
+            &mut total_visitor_networks,
         )?);
     }
 
@@ -217,6 +222,7 @@ fn parse_relay_tunnel(
     limits: &ManagedSessionLimits,
     total_public_hostnames: &mut usize,
     total_endpoint_identities: &mut usize,
+    total_visitor_networks: &mut usize,
 ) -> Result<RelayTunnelConfig, InputError> {
     let Some(raw_id) = tunnel.id else {
         return Err(InputError::InvalidShape(format!(
@@ -310,14 +316,54 @@ fn parse_relay_tunnel(
         authorized_endpoint_identities.push(parsed);
     }
 
+    let new_visitor_networks_total = match &tunnel.visitor_networks {
+        Some(raw_networks) => {
+            if raw_networks.len() > limits.max_visitor_networks_per_tunnel {
+                return Err(limit_exceeded(
+                    ManagedSessionLimitKind::VisitorNetworksPerTunnel,
+                    raw_networks.len(),
+                    limits.max_visitor_networks_per_tunnel,
+                ));
+            }
+            let total = total_visitor_networks.saturating_add(raw_networks.len());
+            if total > limits.max_visitor_networks_total {
+                return Err(limit_exceeded(
+                    ManagedSessionLimitKind::VisitorNetworksTotal,
+                    total,
+                    limits.max_visitor_networks_total,
+                ));
+            }
+            total
+        }
+        None => *total_visitor_networks,
+    };
+
+    let visitor_networks = match tunnel.visitor_networks {
+        Some(raw_networks) => {
+            let mut parsed = Vec::with_capacity(raw_networks.len());
+            for (position, network) in raw_networks.iter().enumerate() {
+                let network = network.parse::<crate::VisitorNetwork>().map_err(|error| {
+                    InputError::InvalidShape(format!(
+                        "tunnels[{index}].visitor_networks[{position}] is invalid: {error}"
+                    ))
+                })?;
+                parsed.push(network);
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
     *total_public_hostnames = new_public_hostnames_total;
     *total_endpoint_identities = new_endpoint_identities_total;
+    *total_visitor_networks = new_visitor_networks_total;
 
     Ok(RelayTunnelConfig {
         id: Some(id),
         public_hostnames,
         authorized_endpoint_identities,
         http_redirect: tunnel.http_redirect,
+        visitor_networks,
     })
 }
 
@@ -520,6 +566,130 @@ mod tests {
     }
 
     #[test]
+    fn relay_input_visitor_networks_omitted_empty_valid_and_rejects_null_wrong_type_and_bad_cidrs()
+    {
+        let omitted = parse_relay_input(one_tunnel_with(None), &default_limits()).unwrap();
+        assert_eq!(omitted.tunnels[0].visitor_networks, None);
+
+        let with_networks = |value: serde_json::Value| {
+            json!({"tunnels": [{
+                "id": "t1",
+                "hostnames": ["app.example.test"],
+                "authorized_identities": [IDENTITY_A],
+                "visitor_networks": value,
+            }]})
+        };
+
+        let empty = parse_relay_input(with_networks(json!([])), &default_limits()).unwrap();
+        assert_eq!(empty.tunnels[0].visitor_networks, Some(Vec::new()));
+
+        let populated = parse_relay_input(
+            with_networks(json!(["203.0.113.0/24", "2001:db8::/32"])),
+            &default_limits(),
+        )
+        .unwrap();
+        assert_eq!(
+            populated.tunnels[0].visitor_networks,
+            Some(vec![
+                "203.0.113.0/24".parse().unwrap(),
+                "2001:db8::/32".parse().unwrap(),
+            ])
+        );
+
+        for bad_type in [
+            json!(null),
+            json!("203.0.113.0/24"),
+            json!(1),
+            json!(true),
+            json!([123]),
+            json!({}),
+        ] {
+            assert_eq!(
+                parse_relay_input(with_networks(bad_type.clone()), &default_limits()).unwrap_err(),
+                InputError::InvalidShape(
+                    "relay input was not a JSON object with tunnel entries".into()
+                ),
+                "{bad_type}"
+            );
+        }
+
+        for bad_cidr in [
+            "203.0.113.42",
+            "2001:db8::1",
+            "::ffff:203.0.113.0/120",
+            "bad",
+        ] {
+            let error = parse_relay_input(
+                with_networks(json!(["198.51.100.0/24", bad_cidr])),
+                &default_limits(),
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.starts_with("tunnels[0].visitor_networks[1] is invalid: "),
+                "{bad_cidr}: {message}"
+            );
+            assert!(
+                !message.contains(bad_cidr),
+                "rejection must not echo raw value `{bad_cidr}`: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_input_enforces_visitor_networks_per_tunnel_and_total_caps() {
+        let mut limits = default_limits();
+        limits.max_visitor_networks_per_tunnel = 2;
+        limits.max_visitor_networks_total = 3;
+
+        let over_per_tunnel = parse_relay_input(
+            json!({"tunnels": [{
+                "id": "t1",
+                "hostnames": ["app.example.test"],
+                "authorized_identities": [IDENTITY_A],
+                "visitor_networks": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
+            }]}),
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(
+            over_per_tunnel,
+            InputError::LimitExceeded {
+                limit: ManagedSessionLimitKind::VisitorNetworksPerTunnel,
+                value: 3,
+                max: 2,
+            }
+        );
+
+        let over_total = parse_relay_input(
+            json!({"tunnels": [
+                {
+                    "id": "t1",
+                    "hostnames": ["a.example.test"],
+                    "authorized_identities": [IDENTITY_A],
+                    "visitor_networks": ["192.0.2.0/24", "198.51.100.0/24"],
+                },
+                {
+                    "id": "t2",
+                    "hostnames": ["b.example.test"],
+                    "authorized_identities": [IDENTITY_B],
+                    "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"],
+                }
+            ]}),
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(
+            over_total,
+            InputError::LimitExceeded {
+                limit: ManagedSessionLimitKind::VisitorNetworksTotal,
+                value: 4,
+                max: 3,
+            }
+        );
+    }
+
+    #[test]
     fn relay_input_rejects_an_invalid_replacement_generation() {
         for value in [
             json!(null),
@@ -566,6 +736,7 @@ mod tests {
                         IDENTITY_A.parse::<EndpointIdentity>().unwrap()
                     ],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
                 replacement_generation: None,
                 drain: false,

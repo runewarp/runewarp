@@ -2830,6 +2830,7 @@ fn configured_tunnel(
             .collect(),
         authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         http_redirect: true,
+        visitor_networks: None,
     }
 }
 
@@ -4122,6 +4123,7 @@ async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard
             ],
             authorized_endpoint_identities: vec![trusted_endpoint.endpoint_identity.clone()],
             http_redirect: true,
+            visitor_networks: None,
         }],
     )
     .unwrap();

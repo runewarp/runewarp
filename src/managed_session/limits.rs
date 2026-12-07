@@ -33,6 +33,10 @@ pub struct ManagedSessionLimits {
     pub max_endpoint_identities_total: usize,
     /// Maximum Endpoint identities on one tunnel.
     pub max_endpoint_identities_per_tunnel: usize,
+    /// Maximum Visitor networks across all tunnels.
+    pub max_visitor_networks_total: usize,
+    /// Maximum Visitor networks on one tunnel.
+    pub max_visitor_networks_per_tunnel: usize,
     /// Maximum Relay addresses in one Endpoint snapshot.
     pub max_relay_addresses: usize,
     /// Deadline for an applied-state request through response headers.
@@ -54,6 +58,8 @@ impl Default for ManagedSessionLimits {
             max_public_hostnames_per_tunnel: 256,
             max_endpoint_identities_total: 4_096,
             max_endpoint_identities_per_tunnel: 64,
+            max_visitor_networks_total: 16_384,
+            max_visitor_networks_per_tunnel: 64,
             max_relay_addresses: MAX_ENDPOINT_RELAY_ADDRESSES,
             state_request_deadline: Duration::from_secs(5),
             state_response_deadline: Duration::from_secs(5),
@@ -96,6 +102,8 @@ pub enum ManagedSessionLimitKind {
     PublicHostnamesPerTunnel,
     EndpointIdentitiesTotal,
     EndpointIdentitiesPerTunnel,
+    VisitorNetworksTotal,
+    VisitorNetworksPerTunnel,
     RelayAddresses,
 }
 
@@ -122,6 +130,8 @@ impl ManagedSessionLimitKind {
             Self::PublicHostnamesPerTunnel => "hostnames-per-tunnel",
             Self::EndpointIdentitiesTotal => "authorized-identities-total",
             Self::EndpointIdentitiesPerTunnel => "authorized-identities-per-tunnel",
+            Self::VisitorNetworksTotal => "visitor-networks-total",
+            Self::VisitorNetworksPerTunnel => "visitor-networks-per-tunnel",
             Self::RelayAddresses => "relay-addresses",
         }
     }
@@ -172,6 +182,14 @@ mod tests {
             "authorized-identities-per-tunnel"
         );
         assert_eq!(
+            ManagedSessionLimitKind::VisitorNetworksTotal.as_str(),
+            "visitor-networks-total"
+        );
+        assert_eq!(
+            ManagedSessionLimitKind::VisitorNetworksPerTunnel.as_str(),
+            "visitor-networks-per-tunnel"
+        );
+        assert_eq!(
             ManagedSessionLimitKind::RelayAddresses.as_str(),
             "relay-addresses"
         );
@@ -190,6 +208,8 @@ mod tests {
         assert_eq!(limits.max_public_hostnames_per_tunnel, 256);
         assert_eq!(limits.max_endpoint_identities_total, 4_096);
         assert_eq!(limits.max_endpoint_identities_per_tunnel, 64);
+        assert_eq!(limits.max_visitor_networks_total, 16_384);
+        assert_eq!(limits.max_visitor_networks_per_tunnel, 64);
         assert_eq!(limits.max_relay_addresses, 256);
         assert_eq!(limits.state_request_deadline.as_secs(), 5);
         assert_eq!(limits.state_response_deadline.as_secs(), 5);

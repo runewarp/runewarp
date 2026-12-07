@@ -160,6 +160,8 @@ pub(crate) struct PreparedRelayTunnelConfig {
     pub(crate) authorized_identities: Option<Vec<String>>,
     /// `None` defaults to `true` during validation.
     pub(crate) http_redirect: Option<bool>,
+    /// `None` allows every Visitor source; `Some(vec![])` refuses every Visitor.
+    pub(crate) visitor_networks: Option<Vec<String>>,
     /// How to name the `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item this Tunnel came from, such
     /// as `--tunnel "ITEM"`; `None` for a `[[tunnel]]` table.
     pub(crate) item_label: Option<String>,
@@ -231,6 +233,7 @@ fn apply_tunnel_items(prepared: &mut PreparedRelayConfig, items: Vec<LabeledItem
                     hostnames: Some(tunnel.hostnames),
                     authorized_identities: Some(tunnel.authorized_identities),
                     http_redirect: tunnel.http_redirect,
+                    visitor_networks: tunnel.visitor_networks,
                     item_label: Some(label),
                 }),
                 Err(error) => {
@@ -381,6 +384,7 @@ fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig 
         hostnames: raw.hostnames,
         authorized_identities: raw.authorized_identities,
         http_redirect: raw.http_redirect,
+        visitor_networks: raw.visitor_networks,
         item_label: None,
     }
 }
@@ -845,6 +849,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                             .to_owned(),
                     ]),
                     http_redirect: None,
+                    visitor_networks: None,
                 }],
             },
             Vec::new(),
@@ -916,6 +921,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                             .to_owned(),
                     ]),
                     http_redirect: None,
+                    visitor_networks: None,
                 }],
             },
             Vec::new(),
@@ -977,6 +983,7 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                             .to_owned(),
                     ]),
                     http_redirect: None,
+                    visitor_networks: None,
                 }],
             },
             Vec::new(),

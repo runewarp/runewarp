@@ -23,6 +23,7 @@ async fn fixture(
             ],
             authorized_endpoint_identities: vec![identity.endpoint_identity],
             http_redirect: true,
+            visitor_networks: None,
         }],
     )?;
     let mut roots = rustls::RootCertStore::empty();
@@ -268,6 +269,7 @@ async fn fixture_with_listeners(
                 ],
                 authorized_endpoint_identities: vec![identity.endpoint_identity],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?,
         RelayAdmission::Managed => RelayAuthorization::empty_managed(),

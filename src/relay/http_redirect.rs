@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use self::decision::Decision;
+pub(crate) use self::decision::HostnameRedirect;
 use super::admission::{AcceptBackoff, VisitorAdmissionPermit};
 use super::tunnel_router::TunnelRouter;
 use crate::metrics::{HttpRedirectOutcome, RelayMetrics};
@@ -255,7 +256,7 @@ async fn serve_connection(
     let service =
         hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
             // The body is never polled, so hyper never sends `100 Continue` and never reads it.
-            let response = respond(&service_context, &request);
+            let response = respond(&service_context, &request, source);
             *service_decided
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(response.0);
@@ -310,6 +311,7 @@ async fn source_address(
 fn respond<B>(
     context: &RedirectContext,
     request: &http::Request<B>,
+    source: IpAddr,
 ) -> (HttpRedirectOutcome, http::Response<Empty<Bytes>>) {
     let ready = !context.managed || context.tunnel_router.first_apply_completed();
     let decision = decision::decide(
@@ -320,13 +322,13 @@ fn respond<B>(
         |hostname| {
             context
                 .tunnel_router
-                .http_redirect_for_public_hostname(hostname)
-                .into()
+                .http_redirect_for_public_hostname(hostname, source)
         },
     );
     let outcome = match &decision {
         Decision::Redirect(_) => HttpRedirectOutcome::Redirected,
         Decision::Misdirected => HttpRedirectOutcome::UnauthorizedHostname,
+        Decision::SourceNotAllowed => HttpRedirectOutcome::SourceNotAllowed,
         Decision::Disabled => HttpRedirectOutcome::Disabled,
         Decision::BadRequest => HttpRedirectOutcome::BadRequest,
         Decision::NotReady => HttpRedirectOutcome::NotReady,

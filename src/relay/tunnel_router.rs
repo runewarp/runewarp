@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
@@ -25,6 +26,9 @@ use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool
 
 pub(crate) enum TunnelRouteOutcome {
     Unauthorized,
+    /// The Public hostname is authorized, but the canonical Visitor source IP is outside the
+    /// winning Tunnel's `visitor-networks` allowlist.
+    SourceNotAllowed,
     NoActiveTunnelConnection,
     /// Shutdown or drain sealed new Visitor placement.
     ShuttingDown,
@@ -58,6 +62,7 @@ pub(crate) struct LiveWorkDispatch {
 
 struct ActiveVisitorWorkRecord {
     public_hostname: PublicHostname,
+    visitor_source: IpAddr,
     member_id: u64,
     endpoint_identity: EndpointIdentity,
     abort_handle: AbortHandle,
@@ -339,15 +344,16 @@ impl TunnelRouter {
         self.first_apply_completed.load(Ordering::SeqCst)
     }
 
-    /// The `http-redirect` flag of the Tunnel the current snapshot routes `public_hostname` to,
-    /// regardless of connected Tunnel connections; `None` when no Tunnel authorizes it.
+    /// The redirect decision for `public_hostname` and canonical `source` from the current
+    /// snapshot, regardless of connected Tunnel connections.
     pub(crate) fn http_redirect_for_public_hostname(
         &self,
         public_hostname: &PublicHostname,
-    ) -> Option<bool> {
+        source: IpAddr,
+    ) -> super::http_redirect::HostnameRedirect {
         self.authorization
             .current()
-            .http_redirect_for_public_hostname(public_hostname)
+            .http_redirect_for_public_hostname(public_hostname, source)
     }
 
     #[cfg(test)]
@@ -479,6 +485,7 @@ impl TunnelRouter {
     pub(crate) async fn route_tunnel_connection(
         &self,
         public_hostname: &PublicHostname,
+        visitor_source: IpAddr,
     ) -> TunnelRouteOutcome {
         let Some(admission) = self.begin_active_visitor_admission() else {
             return TunnelRouteOutcome::ShuttingDown;
@@ -490,6 +497,9 @@ impl TunnelRouter {
         let Some(tunnel_index) = snapshot.tunnel_index_for_public_hostname(public_hostname) else {
             return TunnelRouteOutcome::Unauthorized;
         };
+        if !snapshot.allows_visitor_source(tunnel_index, visitor_source) {
+            return TunnelRouteOutcome::SourceNotAllowed;
+        }
         let Some(pool) = pools.get(tunnel_index).cloned() else {
             return TunnelRouteOutcome::NoActiveTunnelConnection;
         };
@@ -566,6 +576,7 @@ impl TunnelRouter {
     pub(crate) fn register_active_visitor_work(
         &self,
         public_hostname: &PublicHostname,
+        visitor_source: IpAddr,
         route: VisitorRoute,
         active_stream_permit: OwnedSemaphorePermit,
     ) -> Result<ActiveVisitorWork, VisitorWorkRejection> {
@@ -589,6 +600,7 @@ impl TunnelRouter {
             ) {
                 (Some(hostname_tunnel), Some(identity_tunnel)) => {
                     hostname_tunnel == identity_tunnel
+                        && snapshot.allows_visitor_source(hostname_tunnel, visitor_source)
                 }
                 _ => false,
             };
@@ -605,6 +617,7 @@ impl TunnelRouter {
         Ok(self.register_active_visitor_work_locked(
             &mut inner,
             public_hostname.clone(),
+            visitor_source,
             connection.member_id(),
             connection.endpoint_identity().clone(),
             active_stream_permit,
@@ -612,10 +625,12 @@ impl TunnelRouter {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_active_visitor_work_locked(
         &self,
         inner: &mut ActiveVisitorWorkSet,
         public_hostname: PublicHostname,
+        visitor_source: IpAddr,
         member_id: u64,
         endpoint_identity: EndpointIdentity,
         active_stream_permit: OwnedSemaphorePermit,
@@ -627,6 +642,7 @@ impl TunnelRouter {
             stream_id,
             ActiveVisitorWorkRecord {
                 public_hostname,
+                visitor_source,
                 member_id,
                 endpoint_identity,
                 abort_handle,
@@ -666,6 +682,7 @@ impl TunnelRouter {
         let work = self.register_active_visitor_work_locked(
             &mut inner,
             public_hostname,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             member_id,
             endpoint_identity,
             permit,
@@ -855,7 +872,10 @@ fn stream_remains_authorized(
         snapshot.tunnel_index_for_public_hostname(&stream.public_hostname),
         snapshot.tunnel_index_for_endpoint_identity(&stream.endpoint_identity),
     ) {
-        (Some(hostname_tunnel), Some(identity_tunnel)) => hostname_tunnel == identity_tunnel,
+        (Some(hostname_tunnel), Some(identity_tunnel)) => {
+            hostname_tunnel == identity_tunnel
+                && snapshot.allows_visitor_source(hostname_tunnel, stream.visitor_source)
+        }
         _ => false,
     }
 }
@@ -904,7 +924,9 @@ mod tests {
         policy: &super::super::admission::RelayAdmissionPolicy,
         hostname: &PublicHostname,
     ) -> (super::ActiveVisitorWork, super::SelectedTunnelConnection) {
-        let TunnelRouteOutcome::Connected(route) = router.route_tunnel_connection(hostname).await
+        let TunnelRouteOutcome::Connected(route) = router
+            .route_tunnel_connection(hostname, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
         else {
             panic!("test route should select its registered connection");
         };
@@ -913,7 +935,12 @@ mod tests {
             .try_admit_active_routed_stream()
             .expect("test active work should be admitted");
         let work = router
-            .register_active_visitor_work(hostname, route, permit)
+            .register_active_visitor_work(
+                hostname,
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                route,
+                permit,
+            )
             .expect("current test route should register");
         (work, selected_connection)
     }
@@ -940,7 +967,10 @@ mod tests {
 
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("other.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("other.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Unauthorized
         ));
@@ -954,7 +984,10 @@ mod tests {
 
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::NoActiveTunnelConnection
         ));
@@ -973,13 +1006,17 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         router.register(fixture.relay_connection).await;
 
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
@@ -995,6 +1032,7 @@ mod tests {
             public_hostnames: vec![hostname.clone().into()],
             authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
             http_redirect,
+            visitor_networks: None,
         };
         let router = TunnelRouter::configured_managed(
             &relay_hostname("tunnel.example.test"),
@@ -1002,7 +1040,9 @@ mod tests {
         )?;
         let fixture = TunnelConnectionFixture::connect(&identity).await?;
         router.register(fixture.relay_connection).await;
-        let TunnelRouteOutcome::Connected(route) = router.route_tunnel_connection(&hostname).await
+        let TunnelRouteOutcome::Connected(route) = router
+            .route_tunnel_connection(&hostname, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
         else {
             panic!("registered Tunnel connection must be routable");
         };
@@ -1012,7 +1052,12 @@ mod tests {
             .try_admit_active_routed_stream()
             .expect("test active work should be admitted");
         let work = router
-            .register_active_visitor_work(&hostname, route, permit)
+            .register_active_visitor_work(
+                &hostname,
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                route,
+                permit,
+            )
             .expect("current route should register");
 
         let dispatch = router
@@ -1023,11 +1068,16 @@ mod tests {
         assert_eq!(dispatch.streams_reset, 0);
         assert_eq!(router.active_stream_count(), 1);
         assert_eq!(
-            router.http_redirect_for_public_hostname(&hostname),
-            Some(false)
+            router.http_redirect_for_public_hostname(
+                &hostname,
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+            ),
+            super::super::http_redirect::HostnameRedirect::Disabled
         );
         assert!(matches!(
-            router.route_tunnel_connection(&hostname).await,
+            router
+                .route_tunnel_connection(&hostname, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await,
             TunnelRouteOutcome::Connected(_)
         ));
         drop(work);
@@ -1047,11 +1097,15 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         router.register(fixture.relay_connection).await;
         let TunnelRouteOutcome::Connected(connection) = router
-            .route_tunnel_connection(&public_hostname("app.example.test"))
+            .route_tunnel_connection(
+                &public_hostname("app.example.test"),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
             .await
         else {
             panic!("registered Tunnel connection must be routable");
@@ -1066,7 +1120,12 @@ mod tests {
 
         let selected_connection = connection.selected_connection();
         let work = router
-            .register_active_visitor_work(&public_hostname("app.example.test"), connection, permit)
+            .register_active_visitor_work(
+                &public_hostname("app.example.test"),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                connection,
+                permit,
+            )
             .expect("current route should register");
 
         assert_eq!(router.active_stream_count(), 1);
@@ -1096,12 +1155,14 @@ mod tests {
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&old_identity).await?;
         router.register(fixture.relay_connection).await;
-        let TunnelRouteOutcome::Connected(old_route) =
-            router.route_tunnel_connection(&hostname).await
+        let TunnelRouteOutcome::Connected(old_route) = router
+            .route_tunnel_connection(&hostname, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
         else {
             panic!("old Authorization route should select its connection");
         };
@@ -1115,6 +1176,7 @@ mod tests {
                     public_hostnames: vec![hostname.clone().into()],
                     authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -1127,7 +1189,12 @@ mod tests {
             .expect("test active work should be admitted");
         assert!(
             router
-                .register_active_visitor_work(&hostname, old_route, permit)
+                .register_active_visitor_work(
+                    &hostname,
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    old_route,
+                    permit
+                )
                 .err()
                 == Some(super::VisitorWorkRejection::Unauthorized),
             "registration after commit must reject a route from the prior snapshot"
@@ -1154,10 +1221,13 @@ mod tests {
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         router.register(fixture.relay_connection).await;
-        let TunnelRouteOutcome::Connected(route) = router.route_tunnel_connection(&hostname).await
+        let TunnelRouteOutcome::Connected(route) = router
+            .route_tunnel_connection(&hostname, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
         else {
             panic!("authorized route should select its connection");
         };
@@ -1180,7 +1250,12 @@ mod tests {
             .expect("test active work should be admitted");
         assert!(
             router
-                .register_active_visitor_work(&hostname, route, permit)
+                .register_active_visitor_work(
+                    &hostname,
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    route,
+                    permit
+                )
                 .err()
                 == Some(super::VisitorWorkRejection::ShuttingDown),
             "registration after shutdown seals admission must fail"
@@ -1207,6 +1282,7 @@ mod tests {
                 public_hostnames: vec![hostname.clone().into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1294,6 +1370,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
 
@@ -1302,7 +1379,10 @@ mod tests {
 
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::ShuttingDown
         ));
@@ -1322,12 +1402,14 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
                 RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
             ],
         )?;
@@ -1340,7 +1422,10 @@ mod tests {
             .await;
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("api.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("api.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
@@ -1353,6 +1438,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -1367,7 +1453,10 @@ mod tests {
         );
 
         let routed = router
-            .route_tunnel_connection(&public_hostname("api.example.test"))
+            .route_tunnel_connection(
+                &public_hostname("api.example.test"),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
             .await;
         assert!(
             matches!(routed, TunnelRouteOutcome::Connected(_)),
@@ -1375,7 +1464,10 @@ mod tests {
         );
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Unauthorized
         ));
@@ -1393,12 +1485,14 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             },
             RelayTunnelConfig {
                 id: Some(TunnelId::parse("tunnel-2").unwrap()),
                 public_hostnames: vec![public_hostname("api.example.test").into()],
                 authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             },
         ];
         let authorization = RelayAuthorization::from_managed_tunnels(
@@ -1446,6 +1540,7 @@ mod tests {
                         second_identity.endpoint_identity.clone(),
                     ],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -1454,7 +1549,10 @@ mod tests {
         let mut retained_identities = HashSet::new();
         for _ in 0..2 {
             let TunnelRouteOutcome::Connected(connection) = router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
                 .await
             else {
                 panic!("grandfathered connection should remain routable");
@@ -1496,12 +1594,14 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
             ],
         )?;
@@ -1525,6 +1625,7 @@ mod tests {
                             second_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                     RelayTunnelConfig {
                         id: Some(id_a.clone()),
@@ -1533,6 +1634,7 @@ mod tests {
                             first_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                 ],
             )
@@ -1541,13 +1643,19 @@ mod tests {
         assert_eq!(router.pool_count().await, 2);
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("api.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("api.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
@@ -1568,12 +1676,14 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 },
             ],
         )?;
@@ -1582,7 +1692,10 @@ mod tests {
         router.register(fixture.relay_connection.clone()).await;
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
@@ -1597,12 +1710,14 @@ mod tests {
                         public_hostnames: vec![public_hostname("app.example.test").into()],
                         authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                     RelayTunnelConfig {
                         id: Some(id_b.clone()),
                         public_hostnames: vec![public_hostname("api.example.test").into()],
                         authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                 ],
             )
@@ -1613,13 +1728,19 @@ mod tests {
         );
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("api.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("api.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::Connected(_)
         ));
         assert!(matches!(
             router
-                .route_tunnel_connection(&public_hostname("app.example.test"))
+                .route_tunnel_connection(
+                    &public_hostname("app.example.test"),
+                    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+                )
                 .await,
             TunnelRouteOutcome::NoActiveTunnelConnection
         ));
@@ -1637,6 +1758,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         assert_eq!(router.pool_count().await, 1);
@@ -1657,6 +1779,7 @@ mod tests {
                             first_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -1665,6 +1788,7 @@ mod tests {
                             second_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                 ],
             )
@@ -1687,6 +1811,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -1727,6 +1852,7 @@ mod tests {
                 public_hostnames: vec![public_hostname(hostname).into()],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             };
         let router = TunnelRouter::configured_managed(
             &relay_hostname("tunnel.example.test"),
@@ -1866,6 +1992,7 @@ mod tests {
                 ],
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
 
@@ -1905,6 +2032,7 @@ mod tests {
                             first_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -1913,6 +2041,7 @@ mod tests {
                             second_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                 ],
             )
@@ -1951,6 +2080,7 @@ mod tests {
                             generate_test_endpoint_identity()?.endpoint_identity,
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-5").unwrap()),
@@ -1959,6 +2089,7 @@ mod tests {
                             second_identity.endpoint_identity.clone(),
                         ],
                         http_redirect: true,
+                        visitor_networks: None,
                     },
                 ],
             )
@@ -1995,6 +2126,7 @@ mod tests {
                 ],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
 
@@ -2030,6 +2162,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -2064,6 +2197,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
 
@@ -2075,6 +2209,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![second.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -2093,6 +2228,7 @@ mod tests {
                     public_hostnames: vec![],
                     authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await;
@@ -2126,6 +2262,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
 
@@ -2137,6 +2274,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await
@@ -2173,6 +2311,7 @@ mod tests {
                     public_hostnames: vec![],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await;
@@ -2190,6 +2329,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("app.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -2207,6 +2347,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -2251,6 +2392,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2299,6 +2441,7 @@ mod tests {
                     public_hostnames: vec![public_hostname("api.example.test").into()],
                     authorized_endpoint_identities: vec![new_identity.endpoint_identity.clone()],
                     http_redirect: true,
+                    visitor_networks: None,
                 }],
             )
             .await?;
@@ -2471,5 +2614,207 @@ mod tests {
                 relay_connection,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn replace_authorization_live_narrows_visitor_networks_and_handles_reordering_and_widening()
+    -> io::Result<()> {
+        let id_a = generate_test_endpoint_identity()?;
+        let id_b = generate_test_endpoint_identity()?;
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("tunnel.example.test"),
+            &[
+                RelayTunnelConfig {
+                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                    public_hostnames: vec![public_hostname("a.example.test").into()],
+                    authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                RelayTunnelConfig {
+                    id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                    public_hostnames: vec![public_hostname("b.example.test").into()],
+                    authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                },
+            ],
+        )?;
+        let fixture_a = TunnelConnectionFixture::connect(&id_a).await?;
+        let fixture_b = TunnelConnectionFixture::connect(&id_b).await?;
+        router.register(fixture_a.relay_connection).await;
+        router.register(fixture_b.relay_connection).await;
+
+        let register_from = |hostname: &str, source: &str| {
+            let router = router.clone();
+            let hostname = public_hostname(hostname);
+            let source: std::net::IpAddr = source.parse().unwrap();
+            async move {
+                let TunnelRouteOutcome::Connected(route) =
+                    router.route_tunnel_connection(&hostname, source).await
+                else {
+                    panic!("expected route for {hostname} from {source}");
+                };
+                let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap();
+                router
+                    .register_active_visitor_work(&hostname, source, route, permit)
+                    .expect("register active work")
+            }
+        };
+
+        let a_kept = tokio::spawn(
+            register_from("a.example.test", "203.0.113.10")
+                .await
+                .run(std::future::pending::<()>()),
+        );
+        let a_removed = tokio::spawn(
+            register_from("a.example.test", "198.51.100.10")
+                .await
+                .run(std::future::pending::<()>()),
+        );
+        let b_unrelated = tokio::spawn(
+            register_from("b.example.test", "203.0.113.20")
+                .await
+                .run(std::future::pending::<()>()),
+        );
+
+        // Narrow tunnel-a to 203.0.113.0/24 and reorder tunnel-b before tunnel-a.
+        let dispatch = router
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                        public_hostnames: vec![public_hostname("b.example.test").into()],
+                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("a.example.test").into()],
+                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                ],
+            )
+            .await?;
+        assert_eq!(dispatch.connections_closed, 0);
+        assert_eq!(dispatch.streams_reset, 1);
+        assert!(a_removed.await.unwrap().is_err());
+        assert!(!a_kept.is_finished());
+        assert!(!b_unrelated.is_finished());
+
+        // Widen tunnel-a: leaves surviving streams alone.
+        let dispatch = router
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                        public_hostnames: vec![public_hostname("b.example.test").into()],
+                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("a.example.test").into()],
+                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec![
+                            "203.0.113.0/24".parse().unwrap(),
+                            "198.51.100.0/24".parse().unwrap(),
+                        ]),
+                    },
+                ],
+            )
+            .await?;
+        assert_eq!(dispatch.connections_closed, 0);
+        assert_eq!(dispatch.streams_reset, 0);
+        assert!(!a_kept.is_finished());
+        assert!(!b_unrelated.is_finished());
+
+        // Narrow tunnel-a to empty []: resets a_kept, leaves b_unrelated alone.
+        let dispatch = router
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                        public_hostnames: vec![public_hostname("b.example.test").into()],
+                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("a.example.test").into()],
+                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec![]),
+                    },
+                ],
+            )
+            .await?;
+        assert_eq!(dispatch.connections_closed, 0);
+        assert_eq!(dispatch.streams_reset, 1);
+        assert!(a_kept.await.unwrap().is_err());
+        assert!(!b_unrelated.is_finished());
+
+        b_unrelated.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replace_authorization_narrowing_rejects_stale_route_registration() -> io::Result<()> {
+        let id = generate_test_endpoint_identity()?;
+        let hostname = public_hostname("app.example.test");
+        let source: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("tunnel.example.test"),
+            &[RelayTunnelConfig {
+                id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                public_hostnames: vec![hostname.clone().into()],
+                authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
+                http_redirect: true,
+                visitor_networks: None,
+            }],
+        )?;
+        let fixture = TunnelConnectionFixture::connect(&id).await?;
+        router.register(fixture.relay_connection).await;
+        let TunnelRouteOutcome::Connected(old_route) =
+            router.route_tunnel_connection(&hostname, source).await
+        else {
+            panic!("route should succeed before narrowing");
+        };
+
+        let dispatch = router
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[RelayTunnelConfig {
+                    id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                    public_hostnames: vec![hostname.clone().into()],
+                    authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                }],
+            )
+            .await?;
+        assert_eq!(dispatch.streams_reset, 0);
+
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(
+            router
+                .register_active_visitor_work(&hostname, source, old_route, permit)
+                .err(),
+            Some(super::VisitorWorkRejection::Unauthorized)
+        );
+        Ok(())
     }
 }

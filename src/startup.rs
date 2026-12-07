@@ -2678,6 +2678,7 @@ mod tests {
                     .unwrap(),
                 ],
                 http_redirect: true,
+                visitor_networks: None,
             }],
             control: None,
             identity: None,

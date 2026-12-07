@@ -1026,3 +1026,113 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         .to_string();
     assert!(error.contains("cert-file"), "{error}");
 }
+
+#[test]
+fn tunnel_visitor_networks_omitted_empty_and_valid_lists() {
+    let tempdir = tempdir().unwrap();
+    let hostname = runewarp::RelayHostname::try_from("tunnel.example.test").unwrap();
+    let cert_file = tempdir.path().join("relay.crt");
+    let key_file = tempdir.path().join("relay.key");
+    runewarp::generate_self_signed_relay_certificate(&cert_file, &key_file, &hostname).unwrap();
+    let path = tempdir.path().join("relay.toml");
+    fs::write(
+        &path,
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["open.example.test"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+
+[[tunnel]]
+hostnames = ["closed.example.test"]
+authorized-identities = ["rwid_11112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+visitor-networks = []
+
+[[tunnel]]
+hostnames = ["scoped.example.test"]
+authorized-identities = ["rwid_22112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+visitor-networks = ["203.0.113.0/24", "2001:db8::/32"]
+"#,
+    )
+    .unwrap();
+
+    let config = load_relay_config(&path).unwrap();
+    assert_eq!(config.tunnels.len(), 3);
+    assert_eq!(config.tunnels[0].visitor_networks, None);
+    assert_eq!(config.tunnels[1].visitor_networks, Some(Vec::new()));
+    assert_eq!(
+        config.tunnels[2].visitor_networks,
+        Some(vec![
+            "203.0.113.0/24".parse().unwrap(),
+            "2001:db8::/32".parse().unwrap(),
+        ])
+    );
+}
+
+#[test]
+fn tunnel_visitor_networks_rejects_invalid_cidr_bare_ip_mapped_literal_and_unknown_key() {
+    let tempdir = tempdir().unwrap();
+    let hostname = runewarp::RelayHostname::try_from("tunnel.example.test").unwrap();
+    let cert_file = tempdir.path().join("relay.crt");
+    let key_file = tempdir.path().join("relay.key");
+    runewarp::generate_self_signed_relay_certificate(&cert_file, &key_file, &hostname).unwrap();
+
+    for (extra, expected) in [
+        (
+            r#"visitor-networks = ["203.0.113.42"]"#,
+            &["tunnel[].visitor-networks", "203.0.113.42", "/32"][..],
+        ),
+        (
+            r#"visitor-networks = ["2001:db8::1"]"#,
+            &["tunnel[].visitor-networks", "2001:db8::1", "/128"][..],
+        ),
+        (
+            r#"visitor-networks = ["::ffff:203.0.113.0/120"]"#,
+            &[
+                "tunnel[].visitor-networks",
+                "::ffff:203.0.113.0/120",
+                "IPv4-mapped",
+            ][..],
+        ),
+        (
+            r#"visitor-networks = ["not-a-cidr"]"#,
+            &["tunnel[].visitor-networks", "not-a-cidr", "CIDR"][..],
+        ),
+        (
+            r#"visitor-networks = ["203.0.113.0/33"]"#,
+            &["tunnel[].visitor-networks", "203.0.113.0/33", "prefix"][..],
+        ),
+        (
+            r#"visitor-network = ["203.0.113.0/24"]"#,
+            &["unknown field `visitor-network`"][..],
+        ),
+    ] {
+        let path = tempdir.path().join("relay.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+{extra}
+"#
+            ),
+        )
+        .unwrap();
+        let error = load_relay_config(&path).unwrap_err().to_string();
+        for needle in expected {
+            assert!(
+                error.contains(needle),
+                "{extra}: expected `{needle}` in `{error}`"
+            );
+        }
+    }
+}

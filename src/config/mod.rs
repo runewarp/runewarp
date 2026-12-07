@@ -131,6 +131,9 @@ pub struct RelayTunnelConfig {
     /// Whether this Tunnel's Public hostnames get `308` redirects on the HTTP redirect listener.
     /// `false` answers them with the same empty `421` as an unknown hostname.
     pub http_redirect: bool,
+    /// Optional Visitor source CIDR allowlist. `None` allows every source; `Some(vec![])` refuses
+    /// every Visitor.
+    pub visitor_networks: Option<Vec<crate::VisitorNetwork>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1219,6 +1222,7 @@ fn validate_prepared_relay_tunnel(
         hostnames,
         authorized_identities,
         http_redirect,
+        visitor_networks,
         item_label,
     } = raw;
     let fields = ItemFields {
@@ -1247,12 +1251,34 @@ fn validate_prepared_relay_tunnel(
         }
     };
 
-    let settings = if public_hostnames.is_valid && !authorized_endpoint_identities.is_empty() {
+    let visitor_networks_field = fields.field("visitor-networks");
+    let mut visitor_networks_valid = true;
+    let visitor_networks = visitor_networks.map(|networks| {
+        let mut parsed = Vec::with_capacity(networks.len());
+        for network in networks {
+            match network.parse::<crate::VisitorNetwork>() {
+                Ok(network) => parsed.push(network),
+                Err(error) => {
+                    visitor_networks_valid = false;
+                    messages.push(format!(
+                        "{visitor_networks_field} contains invalid CIDR `{network}`: {error}"
+                    ));
+                }
+            }
+        }
+        parsed
+    });
+
+    let settings = if public_hostnames.is_valid
+        && !authorized_endpoint_identities.is_empty()
+        && visitor_networks_valid
+    {
         Some(RelayTunnelConfig {
             id: None,
             public_hostnames: public_hostnames.values.clone(),
             authorized_endpoint_identities: authorized_endpoint_identities.clone(),
             http_redirect: http_redirect.unwrap_or(true),
+            visitor_networks,
         })
     } else {
         None
@@ -1927,11 +1953,7 @@ pub(crate) fn collect_relay_unknown_field_messages(relay: &toml::Table) -> Vec<S
     if let Some(tunnels) = relay.get("tunnel").and_then(toml::Value::as_array) {
         for tunnel in tunnels {
             if let Some(tunnel) = tunnel.as_table() {
-                push_unknown_table_fields(
-                    tunnel,
-                    &["hostnames", "authorized-identities", "http-redirect"],
-                    &mut messages,
-                );
+                push_unknown_table_fields(tunnel, ConfigRole::Relay.items().fields, &mut messages);
             }
         }
     }
@@ -2046,6 +2068,7 @@ pub(crate) struct RawRelayTunnelConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) authorized_identities: Option<Vec<String>>,
     pub(crate) http_redirect: Option<bool>,
+    pub(crate) visitor_networks: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize)]

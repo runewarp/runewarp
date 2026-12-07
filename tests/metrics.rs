@@ -108,6 +108,7 @@ impl Fixture {
                 public_hostnames: vec!["app.example.test".try_into().expect("literal hostname")],
                 authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
                 http_redirect: true,
+                visitor_networks: None,
             }],
         )?;
         Ok(Self {

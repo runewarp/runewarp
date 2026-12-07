@@ -2474,3 +2474,89 @@ fn a_tunnel_claiming_the_relay_hostname_logs_its_position_not_the_hostname() {
         "{stderr}"
     );
 }
+
+#[tokio::test]
+async fn rejected_visitor_networks_snapshot_keeps_prior_policy() {
+    let mut harness = ManagedRelayHarness::start().await;
+    let (backend_addr, _backend_task) = spawn_tls_backend(
+        &harness.app_backend_cert,
+        &harness.app_backend_key,
+        *b"ok!!",
+    )
+    .await;
+    let identity = harness.trusted_endpoint.endpoint_identity.to_string();
+
+    // Apply initial policy restricting app.example.test to 203.0.113.0/24 (refusing 127.0.0.1).
+    harness.push_authorization(
+        "rev-scoped",
+        &format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"visitor_networks":["203.0.113.0/24"]}}]}}"#
+        ),
+    );
+    wait_for_applied(&mut harness.event_rx, "rev-scoped").await;
+    wait_for_readiness_open(harness.readiness_addr).await;
+    harness
+        .spawn_endpoint("endpoint-one", backend_addr)
+        .await
+        .expect("authorized Endpoint must connect");
+
+    // Push rejected snapshots (`null` and invalid CIDR); both must be rejected and keep prior policy.
+    harness.push_authorization(
+        "rev-null",
+        &format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"visitor_networks":null}}]}}"#
+        ),
+    );
+    wait_for_rejected(&mut harness.event_rx, "rev-null").await;
+
+    harness.push_authorization(
+        "rev-bad-cidr",
+        &format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"visitor_networks":["127.0.0.1"]}}]}}"#
+        ),
+    );
+    wait_for_rejected(&mut harness.event_rx, "rev-bad-cidr").await;
+
+    // 127.0.0.1 is still refused under the retained policy.
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(root_store_with(&harness.app_backend_cert))
+            .with_no_client_auth(),
+    ));
+    let tcp_stream = TcpStream::connect(harness.visitor_addr).await.unwrap();
+    let error = connector
+        .connect(
+            ServerName::try_from(APP_HOSTNAME.to_owned()).unwrap(),
+            tcp_stream,
+        )
+        .await
+        .expect_err("127.0.0.1 must still be refused after rejected updates");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "expected unrecognized_name alert, got {error:?}"
+    );
+
+    // Now widen to 127.0.0.0/8 and confirm 127.0.0.1 reaches the backend.
+    harness.push_authorization(
+        "rev-allow-loopback",
+        &format!(
+            r#"{{"tunnels":[{{"id":"t1","hostnames":["{APP_HOSTNAME}"],"authorized_identities":["{identity}"],"visitor_networks":["127.0.0.0/8"]}}]}}"#
+        ),
+    );
+    wait_for_applied(&mut harness.event_rx, "rev-allow-loopback").await;
+
+    let tcp_stream = TcpStream::connect(harness.visitor_addr).await.unwrap();
+    let mut tls_stream = connector
+        .connect(
+            ServerName::try_from(APP_HOSTNAME.to_owned()).unwrap(),
+            tcp_stream,
+        )
+        .await
+        .expect("127.0.0.1 must succeed after widening");
+    tls_stream.write_all(b"ping").await.unwrap();
+    let mut reply = [0_u8; 4];
+    tls_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ok!!");
+    harness.shutdown().await;
+}

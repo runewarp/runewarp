@@ -137,7 +137,7 @@ where
                     .server_name()
                     .ok_or(ClientHelloError::MissingSni)?
                     .to_owned();
-                let public_hostname = PublicHostname::try_from(server_name)
+                let public_hostname = PublicHostname::from_visitor(&server_name)
                     .map_err(|_| ClientHelloError::InvalidSni)?;
                 let alpn_protocols = accepted
                     .client_hello()
@@ -221,6 +221,14 @@ mod tests {
             &PublicHostname::try_from(server_name).unwrap()
         );
         assert_eq!(parsed.buffered_bytes(), client_hello.as_slice());
+    }
+
+    #[tokio::test]
+    async fn parses_single_label_sni_so_the_relay_can_still_answer_it() {
+        let client_hello = build_client_hello(ServerName::try_from("LocalHost").unwrap());
+        let parsed = parse_from_chunks(vec![client_hello]).await.unwrap();
+
+        assert_eq!(parsed.public_hostname().as_str(), "localhost");
     }
 
     #[tokio::test]

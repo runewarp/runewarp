@@ -29,6 +29,14 @@ impl PublicHostname {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A concrete name a Visitor sent (SNI or HTTP `Host`), checked for syntax only. It may be
+    /// a single label, so the Relay can still recognize a single-label Relay hostname and
+    /// answer any other single-label name as unknown: no configured grant has fewer than two
+    /// labels, so such a name never routes.
+    pub(crate) fn from_visitor(value: &str) -> Result<Self, PublicHostnameError> {
+        validate_public_hostname(value).map(Self)
+    }
 }
 
 impl AsRef<str> for PublicHostname {

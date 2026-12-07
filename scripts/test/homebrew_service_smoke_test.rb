@@ -26,14 +26,16 @@ class HomebrewServiceSmokeTest < Minitest::Test
       require "fileutils"
       abort "unexpected runewarp #{ARGV.join(' ')}" unless ARGV == %w[identity init]
       data = ENV["XDG_DATA_HOME"] || File.join(ENV.fetch("HOME"), ".local", "share")
-      key = File.join(data, "runewarp", "identity.key")
+      key = ENV["RUNEWARP_IDENTITY_KEY"] || File.join(data, "runewarp", "identity.key")
       FileUtils.mkdir_p(File.dirname(key))
       File.write(key, "key-#{Process.pid}")
       puts "Endpoint identity initialized: rwid_test"
     RUBY
 
     # One fake launchd service. FAKE_BREW_MODE picks how the Endpoint behaves:
-    # `ok` logs and stops, `silent` never logs, `stuck` ignores stop.
+    # `ok` logs and stops, `silent` never logs, `stuck` ignores stop, `lingering` stops the
+    # process but leaves the KeepAlive job loaded and registered between launches, `newkey`
+    # creates its own identity key elsewhere, and `hang` never answers `services info`.
     write_executable(File.join(@bin_dir, "brew"), <<~'RUBY')
       #!/usr/bin/env ruby
       require "json"
@@ -49,15 +51,21 @@ class HomebrewServiceSmokeTest < Minitest::Test
       in ["services", "start", _]
         File.open(ENV.fetch("FAKE_BREW_LOG"), "a") { |file| file.puts("config at start: #{File.read(config).lines.first.strip}") }
         File.write(state, "1")
-        File.open(log, "a") { |file| file.puts("endpoint Service: Catch-all -> tls://127.0.0.1:9") } unless mode == "silent"
+        File.open(log, "a") do |file|
+          file.puts("endpoint identity key created at /elsewhere/identity.key: rwid_other") if mode == "newkey"
+          file.puts("endpoint Service: Catch-all -> tls://127.0.0.1:9")
+        end unless mode == "silent"
       in ["services", "stop", _]
         unless mode == "stuck"
           File.delete(state) if File.exist?(state)
+          File.write("#{state}.loaded", "1") if mode == "lingering"
           File.open(log, "a") { |file| file.puts("endpoint instance graceful shutdown started") }
         end
       in ["services", "info", _, "--json"]
+        sleep(60) if mode == "hang"
         running = File.exist?(state)
-        puts JSON.generate([{ "name" => "runewarp", "running" => running, "loaded" => running, "pid" => running ? 4242 : nil,
+        loaded = running || File.exist?("#{state}.loaded")
+        puts JSON.generate([{ "name" => "runewarp", "running" => running, "loaded" => loaded, "registered" => loaded, "pid" => running ? 4242 : nil,
                               "log_path" => log, "error_log_path" => log }])
       end
     RUBY
@@ -113,10 +121,12 @@ class HomebrewServiceSmokeTest < Minitest::Test
 
   def test_provisions_with_the_paths_launchd_sees_even_when_the_shell_sets_xdg_variables
     shell_data = File.join(@temp_dir, "shell-data")
-    result = smoke(env: { "XDG_DATA_HOME" => shell_data, "XDG_CONFIG_HOME" => File.join(@temp_dir, "shell-config") })
+    shell_key = File.join(@temp_dir, "shell-identity.key")
+    result = smoke(env: { "XDG_DATA_HOME" => shell_data, "XDG_CONFIG_HOME" => File.join(@temp_dir, "shell-config"), "RUNEWARP_IDENTITY_KEY" => shell_key })
 
     assert(result.success?, result.stderr)
     refute_path_exists(File.join(shell_data, "runewarp", "identity.key"))
+    refute_path_exists(shell_key)
     assert_includes(result.stderr, "Identity key: #{default_identity}")
   end
 
@@ -143,6 +153,44 @@ class HomebrewServiceSmokeTest < Minitest::Test
     assert_includes(brew_calls, "services stop #{FORMULA}")
     refute_path_exists(default_config)
     refute_path_exists(default_identity)
+  end
+
+  def test_fails_when_the_service_creates_its_own_identity_instead_of_the_provisioned_one
+    result = smoke(mode: "newkey")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "the Endpoint created its own identity key instead of using #{default_identity}")
+    assert_includes(brew_calls, "services stop #{FORMULA}")
+  end
+
+  def test_gives_up_on_a_brew_command_that_hangs
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    result = smoke(mode: "hang")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "brew services info #{FORMULA} --json timed out after 2s")
+    assert_operator(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 30)
+    refute_path_exists(default_config)
+  end
+
+  def test_fails_when_the_job_stays_loaded_after_stop
+    result = smoke(mode: "lingering")
+
+    refute(result.success?)
+    assert_includes(result.stderr, "the Homebrew service is still running after brew services stop")
+  end
+
+  def test_refuses_a_dangling_config_symlink_and_leaves_it_alone
+    target = File.join(@temp_dir, "operator-config.toml")
+    FileUtils.mkdir_p(File.dirname(default_config))
+    File.symlink(target, default_config)
+
+    result = smoke
+
+    refute(result.success?)
+    assert_includes(result.stderr, "#{default_config} already exists")
+    assert(File.symlink?(default_config))
+    refute_path_exists(target)
   end
 
   def test_fails_when_the_service_keeps_running_after_stop

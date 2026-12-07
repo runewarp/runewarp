@@ -97,27 +97,11 @@ pub(crate) fn apply_overrides(
     flags: &ConfigFlags,
     environment: &ConfigEnvironment,
 ) -> AppliedOverrides {
-    let mut messages = Vec::new();
-    let mut environment_layer = Vec::new();
-    for key in role.keys() {
-        let variable = key.env_var(role);
-        if let Some(raw) = environment.get(&variable) {
-            let label = format!("{variable}={raw:?}");
-            match convert(key, raw) {
-                Ok(value) => environment_layer.push(Entry {
-                    key,
-                    source: Source::Environment(variable),
-                    label,
-                    value,
-                }),
-                Err(reason) => messages.push(format!("{label}: {reason}")),
-            }
-        }
-    }
+    let mut flag_messages = Vec::new();
     let mut flag_layer = Vec::new();
     for (name, raw) in flags {
         let Some(key) = role.key(name) else {
-            messages.push(format!(
+            flag_messages.push(format!(
                 "--{} is not a {} key",
                 name.replace('.', "-"),
                 role.log_label()
@@ -137,10 +121,34 @@ pub(crate) fn apply_overrides(
                 label,
                 value,
             }),
-            Err(reason) => messages.push(format!("{label}: {reason}")),
+            Err(reason) => flag_messages.push(format!("{label}: {reason}")),
         }
     }
 
+    let mut messages = Vec::new();
+    let mut environment_layer = Vec::new();
+    // A flag wins outright, so its key's variable is neither checked nor reported.
+    for key in role
+        .keys()
+        .iter()
+        .filter(|key| !flag_layer.iter().any(|entry| entry.key.key == key.key))
+    {
+        let variable = key.env_var(role);
+        if let Some(raw) = environment.get(&variable) {
+            let label = format!("{variable}={raw:?}");
+            match convert(key, raw) {
+                Ok(value) => environment_layer.push(Entry {
+                    key,
+                    source: Source::Environment(variable),
+                    label,
+                    value,
+                }),
+                Err(reason) => messages.push(format!("{label}: {reason}")),
+            }
+        }
+    }
+
+    messages.append(&mut flag_messages);
     let layers = [environment_layer, flag_layer];
     report_switch_conflicts(&layers, &mut messages);
 
@@ -165,6 +173,17 @@ pub(crate) fn apply_overrides(
         let Some(entry) = winners.get(key.key) else {
             continue;
         };
+        // A higher source switched this key's table off, or a higher source's table key turned
+        // this switch back on, so the entry has no effect.
+        let removed_by_switch = key
+            .table()
+            .is_some_and(|table| !document.contains_key(table));
+        let switch_overridden = key.kind == KeyKind::Switch
+            && entry.value == toml::Value::Boolean(false)
+            && document.contains_key(key.key);
+        if removed_by_switch || switch_overridden {
+            continue;
+        }
         let in_file = file_keys.contains(&key.key);
         if key.kind == KeyKind::List && in_file {
             report.replaced_file_lists.push(ReplacedList {
@@ -203,16 +222,16 @@ fn flag_label(key: &ConfigKey, raw: &str) -> String {
     }
 }
 
-/// A switch turned off conflicts with its table's keys given in the same or a higher source,
-/// since those would otherwise silently do nothing.
+/// A switch turned off conflicts with its table's keys given in the same source, since those
+/// would otherwise silently do nothing. A higher source's key re-creates the table, and a lower
+/// source's key is overridden.
 fn report_switch_conflicts(layers: &[Vec<Entry>; 2], messages: &mut Vec<String>) {
-    for (index, layer) in layers.iter().enumerate() {
+    for layer in layers {
         for switch in layer.iter().filter(|entry| {
             entry.key.kind == KeyKind::Switch && entry.value == toml::Value::Boolean(false)
         }) {
-            for entry in layers[index..]
+            for entry in layer
                 .iter()
-                .flatten()
                 .filter(|entry| entry.key.table() == Some(switch.key.key))
             {
                 messages.push(format!(
@@ -526,12 +545,12 @@ mod tests {
     }
 
     #[test]
-    fn switching_acme_off_conflicts_with_acme_keys_in_the_same_or_a_higher_source() {
+    fn switching_acme_off_conflicts_with_acme_keys_in_the_same_source() {
         let mut document = toml::Table::new();
         let applied = apply_overrides(
             ConfigRole::Endpoint,
             &mut document,
-            &flags(&[("acme.state-dir", "/var/lib/acme")]),
+            &ConfigFlags::new(),
             &ConfigEnvironment::from_pairs([
                 ("RUNEWARP_ACME", "false"),
                 ("RUNEWARP_ACME_EMAIL", "ops@example.test"),
@@ -540,8 +559,7 @@ mod tests {
         assert_eq!(
             applied.messages,
             vec![
-                "RUNEWARP_ACME=\"false\" conflicts with RUNEWARP_ACME_EMAIL=\"ops@example.test\": it removes [acme]",
-                "RUNEWARP_ACME=\"false\" conflicts with --acme-state-dir \"/var/lib/acme\": it removes [acme]",
+                "RUNEWARP_ACME=\"false\" conflicts with RUNEWARP_ACME_EMAIL=\"ops@example.test\": it removes [acme]"
             ]
         );
 
@@ -555,6 +573,70 @@ mod tests {
             applied.messages,
             vec!["--no-acme conflicts with --acme-email \"ops@example.test\": it removes [acme]"]
         );
+    }
+
+    #[test]
+    fn higher_sources_beat_a_lower_acme_switch() {
+        // A flag-level acme key makes [acme] present over RUNEWARP_ACME=false.
+        let mut keys_over_switch = toml::Table::new();
+        let applied = apply_overrides(
+            ConfigRole::Endpoint,
+            &mut keys_over_switch,
+            &flags(&[("acme.state-dir", "/var/lib/acme")]),
+            &ConfigEnvironment::from_pairs([("RUNEWARP_ACME", "false")]),
+        );
+        assert!(applied.messages.is_empty(), "{:?}", applied.messages);
+        assert_eq!(
+            keys_over_switch["acme"]["state-dir"].as_str(),
+            Some("/var/lib/acme")
+        );
+
+        // --acme overrides RUNEWARP_ACME=false, so its own acme keys do not conflict.
+        let mut switch_over_switch = toml::Table::new();
+        let applied = apply_overrides(
+            ConfigRole::Endpoint,
+            &mut switch_over_switch,
+            &flags(&[("acme", "true"), ("acme.email", "ops@example.test")]),
+            &ConfigEnvironment::from_pairs([("RUNEWARP_ACME", "false")]),
+        );
+        assert!(applied.messages.is_empty(), "{:?}", applied.messages);
+        assert_eq!(
+            switch_over_switch["acme"]["email"].as_str(),
+            Some("ops@example.test")
+        );
+    }
+
+    #[test]
+    fn keys_removed_by_a_higher_switch_are_not_reported() {
+        let mut document = document("[acme]\nemail = \"file@example.test\"\n");
+        let applied = apply_overrides(
+            ConfigRole::Endpoint,
+            &mut document,
+            &flags(&[("acme", "false")]),
+            &ConfigEnvironment::from_pairs([("RUNEWARP_ACME_EMAIL", "ops@example.test")]),
+        );
+        assert!(applied.messages.is_empty(), "{:?}", applied.messages);
+        assert!(!document.contains_key("acme"));
+        assert!(applied.report.environment_keys.is_empty());
+        assert!(
+            applied
+                .sources
+                .iter()
+                .all(|source| source.key != "acme.email")
+        );
+    }
+
+    #[test]
+    fn a_flag_hides_an_invalid_variable_for_the_same_key() {
+        let mut document = toml::Table::new();
+        let applied = apply_overrides(
+            ConfigRole::Endpoint,
+            &mut document,
+            &flags(&[("log-format", "json")]),
+            &ConfigEnvironment::from_pairs([("RUNEWARP_LOG_FORMAT", "yaml")]),
+        );
+        assert!(applied.messages.is_empty(), "{:?}", applied.messages);
+        assert_eq!(document["log-format"].as_str(), Some("json"));
     }
 
     #[test]

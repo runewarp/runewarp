@@ -709,13 +709,18 @@ fn validate_prepared_relay_config(
     if messages.is_empty()
         && let Some(path) = identity_key_to_create
     {
-        match crate::init_identity_key(&path).and_then(|_| IdentityKey::read(&path)) {
-            Ok(key) => {
+        let created = crate::init_identity_key(&path)
+            .map(|init| matches!(init, crate::IdentityKeyInit::Created(_)));
+        match created.and_then(|created| Ok((created, IdentityKey::read(&path)?))) {
+            Ok((created, key)) => {
                 let relay_identity = key.relay_identity();
-                overrides.created_identity_key = Some(CreatedIdentityKey {
-                    path: path.clone(),
-                    identity: relay_identity.to_string(),
-                });
+                // Another process may have created the key after the missing-path check.
+                if created {
+                    overrides.created_identity_key = Some(CreatedIdentityKey {
+                        path: path.clone(),
+                        identity: relay_identity.to_string(),
+                    });
+                }
                 identity = Some(RelayIdentityConfig {
                     identity: relay_identity,
                     key_path: path,

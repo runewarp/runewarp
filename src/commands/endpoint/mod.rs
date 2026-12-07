@@ -17,7 +17,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RunArgs) -> Comma
     let runtime = EndpointRuntimeArgs {
         flags: command.keys.values,
         services: command.services,
-        environment: ConfigEnvironment::from_process()?,
+        environment: ConfigEnvironment::from_process(ConfigRole::Endpoint)?,
     };
     let config = resolve_endpoint_config_from_cli(config, runtime)
         .map_err(wrap_endpoint_config_resolution_error)?;

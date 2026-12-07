@@ -5,6 +5,7 @@
 //! of an unset variable never overrides the file.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::keys::ConfigRole;
@@ -43,29 +44,36 @@ const RESERVED_NAMES: &[&str] = &[
 const RESERVED_SUFFIX: &str = "_CHILD";
 
 impl ConfigEnvironment {
-    /// Reads every `RUNEWARP_*` variable of the current process. A variable in that namespace
-    /// whose name or value is not UTF-8 is an error naming it.
-    pub fn from_process() -> Result<Self, String> {
-        let mut variables = BTreeMap::new();
-        for (name, value) in std::env::vars_os() {
-            let Some(name_text) = name.to_str() else {
-                if name.to_string_lossy().starts_with(ALL_PREFIX) {
-                    return Err(format!(
-                        "environment variable {} has a name that is not valid UTF-8",
-                        name.to_string_lossy()
-                    ));
-                }
-                continue;
-            };
-            if !name_text.starts_with(ALL_PREFIX) {
+    /// Reads the current process's variables in `role`'s namespace, skipping reserved build,
+    /// bench and test variables. A variable there whose name or value is not UTF-8 is an error
+    /// naming it; variables outside the namespace are never decoded.
+    pub fn from_process(role: ConfigRole) -> Result<Self, String> {
+        Self::from_os_variables(role, std::env::vars_os())
+    }
+
+    fn from_os_variables(
+        role: ConfigRole,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<Self, String> {
+        let mut selected = BTreeMap::new();
+        for (name, value) in variables {
+            let lossy_name = name.to_string_lossy();
+            if !in_namespace(role, &lossy_name) || is_reserved(&lossy_name) {
                 continue;
             }
+            let Some(name) = name.to_str() else {
+                return Err(format!(
+                    "environment variable {lossy_name} has a name that is not valid UTF-8"
+                ));
+            };
             let value = value
                 .into_string()
-                .map_err(|_| format!("environment variable {name_text} is not valid UTF-8"))?;
-            variables.insert(name_text.to_owned(), value);
+                .map_err(|_| format!("environment variable {name} is not valid UTF-8"))?;
+            selected.insert(name.to_owned(), value);
         }
-        Ok(Self { variables })
+        Ok(Self {
+            variables: selected,
+        })
     }
 
     /// Builds a snapshot from explicit pairs, for tests and embedders.
@@ -180,6 +188,35 @@ fn edit_distance(left: &str, right: &str) -> usize {
 mod tests {
     use super::{ConfigEnvironment, UnknownVariable, edit_distance};
     use crate::config::keys::ConfigRole;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_process_read_decodes_only_the_role_namespace() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = || OsString::from_vec(vec![0xff]);
+        let variables = [
+            (
+                OsString::from("RUNEWARP_LOG_LEVEL"),
+                OsString::from("debug"),
+            ),
+            (OsString::from("RUNEWARP_RELAY_HOSTNAME"), invalid()),
+            (OsString::from("RUNEWARP_BENCH_RUN"), invalid()),
+            (OsString::from("PATH"), invalid()),
+        ];
+
+        let endpoint =
+            ConfigEnvironment::from_os_variables(ConfigRole::Endpoint, variables.clone())
+                .expect("other namespaces are skipped");
+        assert_eq!(endpoint.get("RUNEWARP_LOG_LEVEL"), Some("debug"));
+        assert_eq!(endpoint.get("RUNEWARP_RELAY_HOSTNAME"), None);
+
+        assert_eq!(
+            ConfigEnvironment::from_os_variables(ConfigRole::Relay, variables),
+            Err("environment variable RUNEWARP_RELAY_HOSTNAME is not valid UTF-8".to_owned())
+        );
+    }
 
     #[test]
     fn empty_variables_count_as_unset() {

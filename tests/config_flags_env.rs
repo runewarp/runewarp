@@ -81,6 +81,7 @@ fn relay_config(directory: &Path, extra: &str) -> Result<PathBuf, Box<dyn Error>
 fn every_key_has_a_flag_and_variable_in_the_docs_key_reference() -> Result<(), Box<dyn Error>> {
     let docs =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/configuration.md"))?;
+    let mut expected = Vec::new();
     for (role, keys) in [
         (ConfigRole::Endpoint, ENDPOINT_KEYS),
         (ConfigRole::Relay, RELAY_KEYS),
@@ -107,6 +108,22 @@ fn every_key_has_a_flag_and_variable_in_the_docs_key_reference() -> Result<(), B
             assert!(
                 documented,
                 "docs/configuration.md lacks a row | {key_cell} | {flag_cell} | {env_cell} |"
+            );
+            expected.push((key_cell, flag_cell, env_cell));
+        }
+    }
+    // The reverse: every documented flag row names a key, flag and variable from the table.
+    for line in docs.lines() {
+        let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
+        if cells.len() <= 4 || !cells[2].starts_with("`--") || !cells[3].starts_with("`RUNEWARP_") {
+            continue;
+        }
+        for env_cell in cells[3].split(" / ") {
+            assert!(
+                expected
+                    .iter()
+                    .any(|(key, flag, env)| key == cells[1] && flag == cells[2] && env == env_cell),
+                "docs/configuration.md row names no key in the table: {line}"
             );
         }
     }
@@ -237,20 +254,16 @@ fn endpoint_table_keys_imply_acme_and_the_switch_removes_it() -> Result<(), Box<
         "{error}"
     );
 
-    let error = resolve_endpoint(
+    // A higher source's acme key makes [acme] present again over RUNEWARP_ACME=false.
+    let reenabled = resolve_endpoint(
         &path,
         EndpointRuntimeArgs::default()
             .env("RUNEWARP_ACME", "false")
             .flag("acme.email", "ops@example.test"),
-    )
-    .expect_err("a higher-source acme key conflicts with RUNEWARP_ACME=false");
-    assert!(
-        messages(&error).contains(
-            &"RUNEWARP_ACME=\"false\" conflicts with --acme-email \"ops@example.test\": it removes [acme]"
-                .to_owned()
-        ),
-        "{error}"
-    );
+    )?;
+    let acme = reenabled.acme.expect("--acme-email enables acme");
+    assert_eq!(acme.email.as_deref(), Some("ops@example.test"));
+    assert!(reenabled.overrides.environment_keys.is_empty());
     Ok(())
 }
 

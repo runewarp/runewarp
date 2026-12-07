@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
 use runewarp::{
-    ConfigEnvironment, IdentityKey, IdentityKeyInit, endpoint_identity_key_from_environment,
-    init_identity_key, is_managed_selected_endpoint_config, resolve_endpoint_identity_key_path,
-    rotate_identity_key,
+    ConfigEnvironment, ConfigRole, IdentityKey, IdentityKeyInit,
+    endpoint_identity_key_from_environment, init_identity_key, is_managed_selected_endpoint_config,
+    resolve_endpoint_identity_key_path, rotate_identity_key,
 };
 
 use crate::cli;
 use crate::commands::CommandResult;
 
 pub(crate) fn run(config: Option<PathBuf>, command: cli::EndpointIdentityArgs) -> CommandResult {
-    let environment = ConfigEnvironment::from_process()?;
+    let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
     match command.command {
         cli::EndpointIdentitySubcommand::Init(args) => {
             reject_managed_config_derived_identity_command(

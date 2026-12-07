@@ -13,7 +13,7 @@ use crate::error_handling::logged_runtime_failure;
 mod cert;
 
 pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> CommandResult {
-    let environment = ConfigEnvironment::from_process()?;
+    let environment = ConfigEnvironment::from_process(ConfigRole::Relay)?;
     if let Some(cli::RelaySubcommand::Cert(cert_command)) = command.command {
         if let Some(flag) = command.keys.given().first() {
             return Err(format!(

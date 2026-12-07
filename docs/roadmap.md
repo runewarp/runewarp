@@ -47,8 +47,8 @@ Visitor HTTP/3 QUIC passthrough needs its own UDP listener configuration key. A 
 - `config show`, `config init`, and `config edit` workflows
 - documented service-manager operation before any background-process CLI surface
 - shorter Endpoint startup forms, such as positional `HOST=TARGET` arguments
-- IP-literal Relay addresses
-- clearer external/NAT port mapping, later per-hostname public ports, and IPv6 deployment guidance; Relay listeners already support multiple IPv4/IPv6 addresses and configurable ports through `visitor-listeners` and `tunnel-listeners`
+- IP-literal Relay addresses; deferred because Visitors need DNS names for SNI anyway, and `sslip.io` with a self-signed Relay certificate covers an IP-only Relay link today
+- clearer external/NAT port mapping and later per-hostname public ports; Relay listeners already support multiple IPv4/IPv6 addresses and configurable ports through `visitor-listeners` and `tunnel-listeners`
 
 ## Performance and timeouts — Exploring
 

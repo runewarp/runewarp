@@ -176,32 +176,77 @@ fn run_uses_the_default_identity_key_path_when_config_omits_it() {
 }
 
 #[test]
-fn run_can_use_runtime_flags_without_a_discovered_config() -> Result<(), Box<dyn std::error::Error>>
-{
+fn run_creates_a_missing_identity_key_at_the_default_path_and_logs_its_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
     let tempdir = tempdir()?;
     let xdg_config_home = tempdir.path().join("xdg-config");
     let xdg_data_home = tempdir.path().join("xdg-data");
     fs::create_dir_all(xdg_config_home.join("runewarp"))?;
 
-    let assert = Command::cargo_bin("runewarp")?
+    // The runtime keeps dialing the unresolvable Relay, so stop it once startup has logged.
+    let output = Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("XDG_DATA_HOME", &xdg_data_home)
         .args([
             "run",
             "--relays",
-            "tunnel.example.test",
+            "tunnel.invalid",
             "--service",
             "tls://127.0.0.1:443",
         ])
-        .assert()
-        .failure();
+        .timeout(std::time::Duration::from_secs(3))
+        .output()?;
 
-    let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
+    let stderr = String::from_utf8(output.stderr)?;
+    let key_path = xdg_data_home.join("runewarp/identity.key");
+    let identity = runewarp::IdentityKey::read(&key_path)?.endpoint_identity();
+    assert!(
+        stderr.contains(&format!(
+            "endpoint identity key created at {}: {identity}",
+            key_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("identity-key file not found"), "{stderr}");
+    Ok(())
+}
 
-    assert!(stderr.contains("identity-key file not found"), "{stderr}");
-    assert!(stderr.contains("Hint: runewarp identity init"), "{stderr}");
-    assert!(!stderr.contains("failed to read"));
+#[test]
+fn run_keeps_an_explicit_missing_identity_key_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    let tempdir = tempdir()?;
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    let xdg_data_home = tempdir.path().join("xdg-data");
+    fs::create_dir_all(xdg_config_home.join("runewarp"))?;
+
+    for (flag_or_env, args) in [
+        (None, vec!["--identity-key", "typo.key"]),
+        (Some("typo.key"), Vec::new()),
+    ] {
+        let mut command = Command::cargo_bin("runewarp")?;
+        command
+            .current_dir(tempdir.path())
+            .env("XDG_CONFIG_HOME", &xdg_config_home)
+            .env("XDG_DATA_HOME", &xdg_data_home)
+            .args([
+                "run",
+                "--relays",
+                "tunnel.invalid",
+                "--service",
+                "tls://127.0.0.1:443",
+            ])
+            .args(&args);
+        if let Some(path) = flag_or_env {
+            command.env("RUNEWARP_IDENTITY_KEY", path);
+        }
+        let assert = command.assert().failure();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
+        assert!(stderr.contains("identity-key file not found"), "{stderr}");
+        assert!(stderr.contains("typo.key"), "{stderr}");
+        assert!(stderr.contains("Hint: runewarp identity init"), "{stderr}");
+    }
+    assert!(!tempdir.path().join("typo.key").exists());
+    assert!(!xdg_data_home.join("runewarp/identity.key").exists());
     Ok(())
 }
 
@@ -275,7 +320,7 @@ fn run_terminate_mode_missing_cert_files_fails_with_path_and_no_hint()
     let tempdir = tempdir()?;
     Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
-        .args(["identity", "init", "--key", "identity.key"])
+        .args(["identity", "init", "--identity-key", "identity.key"])
         .assert()
         .success();
 
@@ -312,7 +357,7 @@ fn run_ca_file_flag_fails_closed_on_missing_or_invalid_bundle()
     let tempdir = tempdir()?;
     Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
-        .args(["identity", "init", "--key", "identity.key"])
+        .args(["identity", "init", "--identity-key", "identity.key"])
         .assert()
         .success();
     fs::write(tempdir.path().join("bad-ca.pem"), "not a certificate")?;
@@ -374,13 +419,15 @@ fn run_cli_only_managed_shape_accepts_control_and_backend_without_relay()
             "control.example.test",
             "--service",
             "tls://127.0.0.1:443",
+            "--identity-key",
+            "missing.key",
         ])
         .assert()
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
-    assert!(!stderr.contains("--relays or --control is required"));
-    assert!(!stderr.contains("--relays may not be used with --control"));
+    assert!(!stderr.contains("--relays or --control"));
+    assert!(!stderr.contains("mutually exclusive"));
     assert!(
         stderr.contains("identity-key file not found"),
         "expected managed CLI-only startup to reach identity material validation, got: {stderr}"
@@ -414,7 +461,9 @@ fn run_managed_runtime_rejects_relay_flags() -> Result<(), Box<dyn std::error::E
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
     assert!(
-        stderr.contains("--relays may not be used with --control"),
+        stderr.contains(
+            "relays and control are mutually exclusive (from --relays \"tunnel.example.test\", --control \"control.example.test\")"
+        ),
         "{stderr}"
     );
     Ok(())
@@ -468,7 +517,12 @@ fn relays_takes_one_comma_separated_value_and_rejects_repeats() {
         String::from_utf8(assert.get_output().stderr.clone()).unwrap()
     };
 
-    let stderr = run(&["--relays", "tunnel.example.test,backup.example.test:9443"]);
+    let stderr = run(&[
+        "--relays",
+        "tunnel.example.test,backup.example.test:9443",
+        "--identity-key",
+        "missing.key",
+    ]);
     assert!(stderr.contains("identity-key file not found"), "{stderr}");
 
     let stderr = run(&["--relays", "a.example.test", "--relays", "b.example.test"]);
@@ -479,8 +533,7 @@ fn relays_takes_one_comma_separated_value_and_rejects_repeats() {
 
     let stderr = run(&["--relays", "a.example.test,,b.example.test"]);
     assert!(
-        stderr.contains("invalid value 'a.example.test,,b.example.test' for '--relays")
-            && stderr.contains("empty item between commas"),
+        stderr.contains("--relays \"a.example.test,,b.example.test\": empty item between commas"),
         "{stderr}"
     );
 }
@@ -513,5 +566,37 @@ fn run_reports_service_errors_with_the_flag_and_value() {
     assert!(
         stderr.contains("--service \"api.example.test=https://127.0.0.1:8443\": backend `https://127.0.0.1:8443`"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn run_reads_the_process_environment_for_keys_and_the_config_path() {
+    let tempdir = tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("env-config.toml"),
+        "relays = [\"tunnel.example.test\"]\nidentity-key = \"missing.key\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:443\"\n",
+    )
+    .unwrap();
+
+    let assert = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+        .env("RUNEWARP_CONFIG", "env-config.toml")
+        .env("RUNEWARP_MAX_VISITOR_STREAMS", "many")
+        .env("RUNEWARP_RELAY_LOG_LEVEL", "loud")
+        .arg("run")
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("env-config.toml"), "{stderr}");
+    assert!(
+        stderr.contains("RUNEWARP_MAX_VISITOR_STREAMS=\"many\": expected a non-negative integer"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("loud"),
+        "the Relay namespace is ignored: {stderr}"
     );
 }

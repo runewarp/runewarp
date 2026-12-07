@@ -35,14 +35,7 @@ backend = "tls://localhost:8443"
 
     let resolved = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &runewarp::EndpointRuntimeArgs {
-            relay_addresses: Vec::new(),
-            services: Vec::new(),
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &runewarp::EndpointRuntimeArgs::default(),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
     assert_eq!(resolved.relay_port, 443);

@@ -38,7 +38,7 @@ fn relay_acme_switch_is_rejected_for_relay_cert() {
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("--acme is only supported for `runewarp relay`"),
+        stderr.contains("--acme is only supported for `runewarp relay`, not `runewarp relay cert`"),
         "{stderr}"
     );
 }
@@ -243,6 +243,8 @@ fn relay_runtime_flags_before_cert_subcommand_are_rejected() {
         ("--control", "control.example.test"),
         ("--ca-file", "ca.pem"),
         ("--log-format", "json"),
+        ("--visitor-listeners", "127.0.0.1:443"),
+        ("--acme-email", "ops@example.test"),
     ] {
         let assert = Command::cargo_bin("runewarp")
             .unwrap()
@@ -634,22 +636,97 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         String::from_utf8(assert.get_output().stderr.clone()).unwrap()
     };
 
-    // Legacy v0.2 path runewarp/server/identity.key is not read.
+    // Legacy v0.2 path runewarp/server/identity.key is not read, and an invalid config never
+    // creates the default key.
     common::write_relay_identity_key(&xdg_data_home.join("runewarp/server/identity.key"));
     let legacy = run();
+    assert!(!legacy.contains("identity-key"), "{legacy}");
+    assert!(
+        !xdg_data_home.join("runewarp/relay-identity.key").exists(),
+        "{legacy}"
+    );
     common::write_relay_identity_key(&xdg_data_home.join("runewarp/relay-identity.key"));
     let current = run();
 
-    assert!(
-        legacy.contains(&format!(
-            "identity-key file not found: {}",
-            xdg_data_home.join("runewarp/relay-identity.key").display()
-        )),
-        "{legacy}"
-    );
     assert!(!current.contains("identity-key"), "{current}");
     assert!(
         current.contains("may not be configured in managed mode"),
         "{current}"
+    );
+}
+
+#[test]
+fn managed_relay_creates_a_missing_default_identity_key_and_reads_flags_and_environment() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    let xdg_data_home = tempdir.path().join("xdg-data");
+    fs::create_dir_all(xdg_config_home.join("runewarp")).unwrap();
+    let hostname = RelayHostname::try_from("tunnel.example.test").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay.crt"),
+        &tempdir.path().join("relay.key"),
+        &hostname,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        "control = \"control.invalid\"\ncert-file = \"relay.crt\"\nkey-file = \"relay.key\"\nvisitor-listeners = [\"0.0.0.0:443\"]\n",
+    )
+    .unwrap();
+
+    // The Relay keeps trying to reach Control, so stop it once startup has logged.
+    let output = Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .env("RUNEWARP_RELAY_CONFIG", "relay.toml")
+        .env("RUNEWARP_RELAY_HOSTNAME", "tunnel.example.test")
+        .env("RUNEWARP_RELAY_LOG_LEVLE", "debug")
+        .env("RUNEWARP_LOG_LEVEL", "off")
+        .args([
+            "relay",
+            "--visitor-listeners",
+            "127.0.0.1:0",
+            "--tunnel-listeners",
+            "127.0.0.1:0",
+        ])
+        .timeout(std::time::Duration::from_secs(3))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let key_path = xdg_data_home.join("runewarp/relay-identity.key");
+    let identity = runewarp::IdentityKey::read(&key_path)
+        .unwrap()
+        .relay_identity();
+    assert!(
+        stderr.contains(&format!(
+            "relay identity key created at {}: {identity}",
+            key_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "relay config: from environment: config (RUNEWARP_RELAY_CONFIG), hostname (RUNEWARP_RELAY_HOSTNAME)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "relay config: --visitor-listeners replaces the config file's visitor-listeners list"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "relay config warning: ignoring unknown environment variable RUNEWARP_RELAY_LOG_LEVLE; did you mean RUNEWARP_RELAY_LOG_LEVEL?"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("tunnel.example.test"),
+        "values are never logged: {stderr}"
     );
 }

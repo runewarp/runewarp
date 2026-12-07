@@ -46,16 +46,16 @@ pub use client_hello::{
     CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, read_client_hello,
 };
 pub use config::{
-    ConfigFileError, ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig,
-    EndpointTlsMode, LogFormat, LogLevel, MaterialDirectoryError, RelayCertHostnameError,
-    RelayCertificateConfig, RelayConfig, RelayConfigResolutionError, RelayIdentityConfig,
-    RelayRuntimeArgs, RelayTunnelConfig, ServiceCertificateFiles, ServiceConfig,
+    ConfigEnvironment, ConfigFileError, ConfigFlags, ConfigOverrideReport, ConfigRole,
+    ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig, EndpointTlsMode, LogFormat,
+    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
+    RelayConfigResolutionError, RelayIdentityConfig, RelayRuntimeArgs, RelayTunnelConfig,
+    ServiceCertificateFiles, ServiceConfig, endpoint_identity_key_from_environment,
     is_managed_endpoint_config, is_managed_selected_endpoint_config, load_endpoint_config,
     load_relay_config, resolve_endpoint_identity_key_path,
     resolve_endpoint_identity_key_path_from_config, resolve_relay_cert_file,
     resolve_relay_cert_file_from_config, resolve_relay_cert_hostname,
-    resolve_relay_config_from_cli, resolve_relay_hostname_from_config,
-    resolve_relay_hostname_runtime_override, resolve_relay_key_file,
+    resolve_relay_config_from_cli, resolve_relay_hostname_from_config, resolve_relay_key_file,
     resolve_relay_key_file_from_config,
 };
 pub use control_address::{ControlAddress, ControlAddressError};

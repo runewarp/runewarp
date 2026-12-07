@@ -345,11 +345,9 @@ identity-key = "relay-identity/identity.key"
 
     let settings = resolve_relay_config_from_cli(
         Some(tempdir.path().join("relay.toml")),
-        RelayRuntimeArgs {
-            control_address: Some("control.example.test".to_owned()),
-            ca_file: Some(cli_ca.clone()),
-            ..RelayRuntimeArgs::default()
-        },
+        RelayRuntimeArgs::default()
+            .flag("control", "control.example.test")
+            .flag("ca-file", cli_ca.clone().display().to_string()),
     )
     .expect("CLI control and ca-file should enable managed config");
     let control = settings.control.expect("control config");

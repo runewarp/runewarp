@@ -17,7 +17,7 @@ fn write_failing_endpoint_config(dir: &Path, log_format: Option<&str>) {
         .args([
             "identity",
             "init",
-            "--key",
+            "--identity-key",
             "endpoint-identity/identity.key",
         ])
         .assert()
@@ -162,7 +162,10 @@ fn invalid_log_format_flag_is_rejected() {
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("invalid value 'yaml' for '--log-format"));
+    assert!(
+        stderr.contains("--log-format \"yaml\": expected one of text, json"),
+        "{stderr}"
+    );
 }
 
 #[test]

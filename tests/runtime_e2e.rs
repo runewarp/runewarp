@@ -494,14 +494,9 @@ identity-key = "endpoint-identity/endpoint.key"
 
     let endpoint_settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("endpoint.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["tunnel.example.test".to_owned()],
-            services: vec![format!("tls://{}", backend.0)],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service(format!("tls://{}", backend.0))
+            .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
         },
@@ -2128,7 +2123,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2289,7 +2284,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2438,7 +2433,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     };
 
     let instance = EndpointInstancePrep::prepare(&endpoint_settings)
@@ -2624,7 +2619,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2757,7 +2752,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
-        replaced_file_lists: Vec::new(),
+        overrides: Default::default(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -4366,17 +4361,15 @@ backend = "tls://127.0.0.1:9"
     .unwrap();
     let endpoint_settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["tunnel.example.test".to_owned()],
-            services: vec![format!("app.example.test=tcp://{backend_address}")],
-            ..EndpointRuntimeArgs::default()
-        },
+        &EndpointRuntimeArgs::default()
+            .service(format!("app.example.test=tcp://{backend_address}"))
+            .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
         },
     )
     .unwrap();
-    assert_eq!(endpoint_settings.replaced_file_lists, vec!["service"]);
+    assert_eq!(endpoint_settings.overrides.replaced_keys(), vec!["service"]);
     assert_eq!(endpoint_settings.services.len(), 1);
     assert_eq!(
         endpoint_settings.services[0].tls_mode,

@@ -3,12 +3,16 @@ use std::path::{Path, PathBuf};
 use crate::config::endpoint::{
     EndpointConfigResolutionError, EndpointRuntimeArgs, SelectedEndpointConfig,
 };
+use crate::config::keys::ConfigRole;
+use crate::config::overrides::{
+    ConfigOverrideReport, EnvironmentKey, OverrideSource, ReplacedList, apply_overrides,
+};
 use crate::config::preparation::{
     PreparedAcmeConfig, PreparedValue, prepare_acme_config, resolve_path, resolve_path_with_default,
 };
 use crate::config::service_item::parse_service_item;
 use crate::config::{
-    ConfigFileError, LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig,
+    ConfigEnvironment, ConfigFileError, LogFormat, LogLevel, RawEndpointConfig, RawServiceConfig,
     collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
     parse_trace_export_config,
 };
@@ -29,11 +33,17 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) trace_export: Option<crate::TraceExportConfig>,
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: PreparedValue<PathBuf>,
+    /// Whether `identity_key` is the default path rather than one set by any source.
+    pub(crate) identity_key_defaulted: bool,
+    /// Whether validation may create a missing identity key at the default path.
+    pub(crate) create_missing_identity_key: bool,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
     /// Whether `services` came from `--service` flags rather than the config file.
     pub(crate) services_from_flags: bool,
-    /// File list keys that a flag replaced, such as `service`.
-    pub(crate) replaced_file_lists: Vec<&'static str>,
+    /// What flags and the environment changed, for startup logs.
+    pub(crate) overrides: ConfigOverrideReport,
+    /// Overridden keys and how to name their source in validation errors.
+    pub(crate) override_sources: Vec<OverrideSource>,
     pub(crate) acme_present: bool,
     pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
@@ -63,9 +73,27 @@ pub(crate) fn prepare_endpoint_config_from_cli(
     config: Option<PathBuf>,
     runtime: EndpointRuntimeArgs,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
+    let config_from_environment = config.is_none()
+        && runtime
+            .environment
+            .config_path(ConfigRole::Endpoint)
+            .is_some();
+    let config = config.or_else(|| runtime.environment.config_path(ConfigRole::Endpoint));
     let selected_config = select_endpoint_config_with_default(config, default_config_path)
         .map_err(EndpointConfigResolutionError::XdgPath)?;
-    prepare_selected_endpoint_config(selected_config, &runtime, &default_identity_key_path)
+    let mut prepared =
+        prepare_selected_endpoint_config(selected_config, &runtime, &default_identity_key_path)?;
+    if config_from_environment {
+        prepared.overrides.environment_keys.insert(
+            0,
+            EnvironmentKey {
+                key: "config",
+                variable: ConfigRole::Endpoint.config_env_var().to_owned(),
+                shadows_file: false,
+            },
+        );
+    }
+    Ok(prepared)
 }
 
 pub(crate) fn select_endpoint_config(
@@ -83,88 +111,76 @@ pub(crate) fn prepare_endpoint_config_from_path(
     Ok(prepare_raw_endpoint_config(
         Some(path.to_path_buf()),
         raw,
-        None,
         unknown_field_messages,
         Vec::new(),
         &default_identity_key_path,
     ))
 }
 
+/// Layers `runtime` onto the selected file, or onto an empty document when none is selected.
 pub(crate) fn prepare_selected_endpoint_config(
     selected_config: SelectedEndpointConfig,
     runtime: &EndpointRuntimeArgs,
     default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    match selected_config {
-        SelectedEndpointConfig::None => {
-            prepare_cli_only_endpoint_config(runtime, default_identity_key)
-        }
+    let (path, mut document) = match selected_config {
+        SelectedEndpointConfig::None => (None, toml::Table::new()),
         SelectedEndpointConfig::Explicit(path) | SelectedEndpointConfig::Discovered(path) => {
-            prepare_selected_config_endpoint_config(path, runtime, default_identity_key)
+            let document = load_config_document(&path, "endpoint")
+                .map_err(EndpointConfigResolutionError::ConfigFile)?;
+            (Some(path), document)
         }
-    }
-}
-
-fn prepare_selected_config_endpoint_config(
-    path: PathBuf,
-    runtime: &EndpointRuntimeArgs,
-    default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
-) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    let mut document = load_config_document(&path, "endpoint")
-        .map_err(EndpointConfigResolutionError::ConfigFile)?;
-    let mut replaced_file_lists = Vec::new();
+    };
     // `--service` replaces the file's Services before any check, so the shadowed list is
     // never validated, even when it would not deserialize.
-    if !runtime.services.is_empty()
-        && let Some(table) = document.as_table_mut()
-        && table.remove("service").is_some()
-    {
-        replaced_file_lists.push("service");
-    }
+    let service_replaced = !runtime.services.is_empty() && document.remove("service").is_some();
     let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
-    let mut raw = deserialize_document::<RawEndpointConfig>(&path, "endpoint", &document)
+    let applied = apply_overrides(
+        ConfigRole::Endpoint,
+        &mut document,
+        &runtime.flags,
+        &runtime.environment,
+    );
+    let parse_path = path.clone().unwrap_or_else(|| PathBuf::from("."));
+    let raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
 
-    if let Some(format) = runtime.log_format {
-        raw.log_format = Some(format);
-    }
-    if runtime.acme && raw.acme.is_none() {
-        raw.acme = Some(RawAcmeConfig::default());
-    }
-
-    let mut extra_messages = Vec::new();
-    if !runtime.relay_addresses.is_empty() && runtime.control_address.is_some() {
-        extra_messages.push("--relays may not be used with --control".to_owned());
-    }
-
-    if let Some(control) = runtime.control_address.clone() {
-        raw.control = Some(control);
-    }
-    let managed = raw.control.is_some();
-
-    if managed {
-        if !runtime.relay_addresses.is_empty() && runtime.control_address.is_none() {
-            extra_messages.push("--relays may not be used in managed mode".to_owned());
+    // Without a file, report what is missing before anything else, with any bad values.
+    let missing_dialing = raw.relays.is_none() && raw.control.is_none();
+    if path.is_none() && (missing_dialing || runtime.services.is_empty()) {
+        let mut messages = applied.messages;
+        if missing_dialing {
+            messages.push(
+                "--relays or --control (or RUNEWARP_RELAYS or RUNEWARP_CONTROL) is required when no endpoint config is selected"
+                    .to_owned(),
+            );
         }
-    } else if !runtime.relay_addresses.is_empty()
-        && raw
-            .relays
-            .replace(runtime.relay_addresses.clone())
-            .is_some()
-    {
-        replaced_file_lists.insert(0, "relays");
+        if runtime.services.is_empty() {
+            messages.push("--service is required when no endpoint config is selected".to_owned());
+        }
+        return Err(EndpointConfigResolutionError::Validation {
+            path: None,
+            messages,
+        });
     }
 
     let mut prepared = prepare_raw_endpoint_config(
-        Some(path),
+        path,
         raw,
-        runtime.ca_file.clone(),
         unknown_field_messages,
-        extra_messages,
+        applied.messages,
         default_identity_key,
     );
     apply_service_flags(&mut prepared, &runtime.services);
-    prepared.replaced_file_lists = replaced_file_lists;
+    prepared.overrides = applied.report;
+    if service_replaced {
+        prepared.overrides.replaced_file_lists.push(ReplacedList {
+            key: "service",
+            source: "--service".to_owned(),
+        });
+    }
+    prepared.override_sources = applied.sources;
+    prepared.create_missing_identity_key = true;
     Ok(prepared)
 }
 
@@ -197,61 +213,9 @@ fn apply_service_flags(prepared: &mut PreparedEndpointConfig, items: &[String]) 
         .collect();
 }
 
-fn prepare_cli_only_endpoint_config(
-    runtime: &EndpointRuntimeArgs,
-    default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
-) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    let mut messages = Vec::new();
-    let managed = runtime.control_address.is_some();
-    if managed {
-        if !runtime.relay_addresses.is_empty() {
-            messages.push("--relays may not be used with --control".to_owned());
-        }
-    } else if runtime.relay_addresses.is_empty() {
-        messages.push(
-            "--relays or --control is required when no endpoint config is selected".to_owned(),
-        );
-    }
-    if runtime.services.is_empty() {
-        messages.push("--service is required when no endpoint config is selected".to_owned());
-    }
-    if !messages.is_empty() {
-        return Err(EndpointConfigResolutionError::Validation {
-            path: None,
-            messages,
-        });
-    }
-
-    let mut prepared = prepare_raw_endpoint_config(
-        None,
-        RawEndpointConfig {
-            log_level: None,
-            log_format: runtime.log_format,
-            otlp_traces_endpoint: None,
-            trace_sample_ratio: None,
-            control: runtime.control_address.clone(),
-            relays: (!managed).then(|| runtime.relay_addresses.clone()),
-            ca_file: None,
-            identity_key: None,
-            max_visitor_streams: None,
-            graceful_shutdown_duration: None,
-            metrics_listeners: None,
-            acme: runtime.acme.then(RawAcmeConfig::default),
-            service: Vec::new(),
-        },
-        runtime.ca_file.clone(),
-        Vec::new(),
-        Vec::new(),
-        default_identity_key,
-    );
-    apply_service_flags(&mut prepared, &runtime.services);
-    Ok(prepared)
-}
-
 pub(crate) fn prepare_raw_endpoint_config(
     selected_path: Option<PathBuf>,
     raw: RawEndpointConfig,
-    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
     extra_messages: Vec<String>,
     default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
@@ -259,7 +223,6 @@ pub(crate) fn prepare_raw_endpoint_config(
     prepare_raw_endpoint_config_with_defaults(
         selected_path,
         raw,
-        cli_ca_file,
         unknown_field_messages,
         extra_messages,
         &EndpointPreparationDefaults {
@@ -272,7 +235,6 @@ pub(crate) fn prepare_raw_endpoint_config(
 fn prepare_raw_endpoint_config_with_defaults(
     selected_path: Option<PathBuf>,
     raw: RawEndpointConfig,
-    cli_ca_file: Option<PathBuf>,
     unknown_field_messages: Vec<String>,
     mut extra_messages: Vec<String>,
     defaults: &EndpointPreparationDefaults<'_>,
@@ -295,16 +257,14 @@ fn prepare_raw_endpoint_config_with_defaults(
         }
     };
 
-    let ca_file = match cli_ca_file {
-        Some(path) => Some(path),
-        None => raw.ca_file.map(|path| {
-            if path.as_os_str().is_empty() {
-                path
-            } else {
-                resolve_path(&config_dir, &path)
-            }
-        }),
-    };
+    let ca_file = raw.ca_file.map(|path| {
+        if path.as_os_str().is_empty() {
+            path
+        } else {
+            resolve_path(&config_dir, &path)
+        }
+    });
+    let identity_key_defaulted = raw.identity_key.is_none();
 
     PreparedEndpointConfig {
         max_visitor_streams: raw
@@ -325,13 +285,16 @@ fn prepare_raw_endpoint_config_with_defaults(
             &config_dir,
             defaults.default_identity_key,
         ),
+        identity_key_defaulted,
+        create_missing_identity_key: false,
         services: raw
             .service
             .into_iter()
             .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
         services_from_flags: false,
-        replaced_file_lists: Vec::new(),
+        overrides: ConfigOverrideReport::default(),
+        override_sources: Vec::new(),
         acme_present,
         acme: raw.acme.map(|acme| {
             prepare_acme_config(acme, &config_dir, defaults.default_endpoint_acme_state_dir)
@@ -415,16 +378,28 @@ pub(crate) fn project_endpoint_identity_key_path(
     Ok(raw.identity_key.map(|path| resolve_path(config_dir, &path)))
 }
 
+/// Resolves the Endpoint identity key for `runewarp identity`: `--identity-key`, then
+/// `RUNEWARP_IDENTITY_KEY`, then `identity-key` in `config.toml`, then the default.
 pub(crate) fn resolve_endpoint_identity_key_path(
     config: Option<PathBuf>,
     key: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<PathBuf, crate::config::preparation::MaterialDirectoryError> {
     crate::config::preparation::resolve_material_path(
-        config,
-        key,
+        config.or_else(|| environment.config_path(ConfigRole::Endpoint)),
+        key.or_else(|| environment_identity_key(environment)),
         default_config_path,
         project_endpoint_identity_key_path,
         default_identity_key_path,
+    )
+}
+
+/// `RUNEWARP_IDENTITY_KEY`, resolved against the working directory.
+pub(crate) fn environment_identity_key(environment: &ConfigEnvironment) -> Option<PathBuf> {
+    crate::config::preparation::material::environment_path(
+        ConfigRole::Endpoint,
+        "identity-key",
+        environment,
     )
 }
 
@@ -433,10 +408,19 @@ pub(crate) fn is_managed_endpoint_config(path: &Path) -> Result<bool, ConfigFile
     Ok(raw.control.is_some())
 }
 
-/// Returns whether a selected material config is managed. Missing selection is not managed.
+/// Returns whether Managed mode is selected: `RUNEWARP_CONTROL`, then `control` in the
+/// selected config. Missing selection is not managed.
 pub(crate) fn is_managed_selected_endpoint_config(
     config: Option<PathBuf>,
+    environment: &ConfigEnvironment,
 ) -> Result<bool, EndpointConfigResolutionError> {
+    let control = ConfigRole::Endpoint
+        .key("control")
+        .map(|key| key.env_var(ConfigRole::Endpoint));
+    if control.is_some_and(|variable| environment.get(&variable).is_some()) {
+        return Ok(true);
+    }
+    let config = config.or_else(|| environment.config_path(ConfigRole::Endpoint));
     match select_endpoint_config(config).map_err(EndpointConfigResolutionError::XdgPath)? {
         SelectedEndpointConfig::Explicit(path) | SelectedEndpointConfig::Discovered(path) => {
             is_managed_endpoint_config(&path).map_err(EndpointConfigResolutionError::ConfigFile)
@@ -481,21 +465,17 @@ mod tests {
 
         let prepared = prepare_selected_endpoint_config(
             SelectedEndpointConfig::None,
-            &EndpointRuntimeArgs {
-                relay_addresses: vec!["relay.example.test".to_owned()],
-                services: vec!["tls://backend.internal:443".to_owned()],
-                control_address: None,
-                ca_file: Some(PathBuf::from("relay.crt")),
-                log_format: None,
-                acme: false,
-            },
+            &EndpointRuntimeArgs::default()
+                .flag("relays", "relay.example.test")
+                .flag("ca-file", "relay.crt")
+                .service("tls://backend.internal:443"),
             &|| Ok(identity_key.clone()),
         )?;
 
         assert_eq!(prepared.selected_path, None);
         assert_eq!(prepared.relays, Some(vec!["relay.example.test".to_owned()]));
         assert_eq!(prepared.log_level, LogLevel::Info);
-        assert_eq!(prepared.ca_file, Some(PathBuf::from("relay.crt")));
+        assert_eq!(prepared.ca_file, Some(std::path::absolute("relay.crt")?));
         assert_eq!(prepared.identity_key, PreparedValue::Ready(identity_key));
         assert_eq!(prepared.services.len(), 1);
         assert_eq!(prepared.services[0].hostnames, None);
@@ -543,7 +523,6 @@ mod tests {
                     key_file: None,
                 }],
             },
-            None,
             Vec::new(),
             Vec::new(),
             &EndpointPreparationDefaults {

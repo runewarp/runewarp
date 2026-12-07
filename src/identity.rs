@@ -325,7 +325,7 @@ impl fmt::Display for IdentityKeyError {
             Self::InvalidPkcs8 => formatter.write_str("identity key is not a valid PKCS#8 key"),
             Self::Ed25519 => formatter.write_str(
                 "identity key is Ed25519, which is no longer supported; replace it with an ECDSA \
-                 P-256 key (for an Endpoint, run `runewarp identity rotate --key <path>`)",
+                 P-256 key (for an Endpoint, run `runewarp identity rotate --identity-key <path>`)",
             ),
             Self::UnsupportedAlgorithm => {
                 formatter.write_str("identity key must be ECDSA P-256 (prime256v1)")

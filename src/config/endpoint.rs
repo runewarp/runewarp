@@ -5,25 +5,43 @@ use super::preparation::endpoint::{
     PreparedEndpointConfig, prepare_endpoint_config_from_cli, prepare_selected_endpoint_config,
 };
 pub use super::{
-    ConfigFileError, EndpointAcmeConfig, EndpointConfig, EndpointTlsMode, ServiceCertificateFiles,
-    ServiceConfig, load_endpoint_config, resolve_endpoint_identity_key_path,
-    resolve_endpoint_identity_key_path_from_config,
+    ConfigEnvironment, ConfigFileError, ConfigFlags, EndpointAcmeConfig, EndpointConfig,
+    EndpointTlsMode, ServiceCertificateFiles, ServiceConfig, load_endpoint_config,
+    resolve_endpoint_identity_key_path, resolve_endpoint_identity_key_path_from_config,
 };
 use crate::{XdgPathError, default_endpoint_identity_key_path};
 
+/// What `runewarp run` adds on top of `config.toml`: key flags, `--service` items and the
+/// environment. Precedence per key is flag > environment > file > default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointRuntimeArgs {
-    pub relay_addresses: Vec<String>,
+    /// Key flags by TOML key; see [`super::ENDPOINT_KEYS`].
+    pub flags: ConfigFlags,
     /// `--service` items in the compact grammar. When any are given they replace the
     /// selected config's `[[service]]` list.
     pub services: Vec<String>,
-    pub control_address: Option<String>,
-    /// Overrides root `ca-file` in `config.toml`; resolved relative to CWD.
-    pub ca_file: Option<PathBuf>,
-    /// Overrides the top-level `log-format` config key.
-    pub log_format: Option<crate::LogFormat>,
-    /// `--acme`: enables `[acme]` with its defaults when the selected config has none.
-    pub acme: bool,
+    /// The `RUNEWARP_*` environment. Only Endpoint variables are read.
+    pub environment: ConfigEnvironment,
+}
+
+impl EndpointRuntimeArgs {
+    /// Sets the flag for `key` (a TOML key such as `relays` or `acme.email`).
+    pub fn flag(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        self.flags.insert(key, value.into());
+        self
+    }
+
+    /// Adds one `--service` item.
+    pub fn service(mut self, item: impl Into<String>) -> Self {
+        self.services.push(item.into());
+        self
+    }
+
+    /// Sets one environment variable.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.environment = self.environment.with(name, value);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -235,7 +235,7 @@ impl ManagedEndpointHarness {
                 trust: ControlTrust::CaFile(control_paths.ca_cert.clone()),
             }),
             admission: runewarp::EndpointAdmission::Managed,
-            replaced_file_lists: Vec::new(),
+            overrides: Default::default(),
         };
         let settings = Arc::new(settings);
         let (event_tx, event_rx) = mpsc::unbounded_channel();

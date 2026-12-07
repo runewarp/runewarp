@@ -24,16 +24,15 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
         SelectedEndpointConfig::Discovered(config_path),
     ] {
         for count in [256, 257] {
-            let runtime = EndpointRuntimeArgs {
-                relay_addresses: (0..count)
-                    .map(|index| format!("Edge-{index}.Example.Test."))
-                    .collect(),
-                services: vec!["tls://localhost:8443".to_owned()],
-                control_address: None,
-                ca_file: None,
-                log_format: None,
-                acme: false,
-            };
+            let runtime = EndpointRuntimeArgs::default()
+                .service("tls://localhost:8443".to_owned())
+                .flag(
+                    "relays",
+                    (0..count)
+                        .map(|index| format!("Edge-{index}.Example.Test."))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
             match resolve_selected_endpoint_config(selected.clone(), &runtime, &defaults) {
                 Ok(config) if count == 256 => {
                     assert_eq!(config.relay_addresses.len(), 256);
@@ -88,14 +87,9 @@ fn runtime_relay_overrides_replace_invalid_file_lists_before_validation()
         ] {
             let config = resolve_selected_endpoint_config(
                 SelectedEndpointConfig::Explicit(path.clone()),
-                &EndpointRuntimeArgs {
-                    relay_addresses: addresses.clone(),
-                    services: vec!["tls://localhost:8443".to_owned()],
-                    control_address: None,
-                    ca_file: None,
-                    log_format: None,
-                    acme: false,
-                },
+                &EndpointRuntimeArgs::default()
+                    .service("tls://localhost:8443".to_owned())
+                    .flag("relays", addresses.clone().join(",")),
                 &defaults,
             )?;
             assert_eq!(config.relay_addresses.len(), addresses.len());
@@ -122,14 +116,10 @@ fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dy
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
-            services: vec!["tls://localhost:8443".to_owned()],
-            control_address: None,
-            ca_file: Some(ca_path.clone()),
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://localhost:8443".to_owned())
+            .flag("relays", "Tunnel.Example.Test.")
+            .flag("ca-file", ca_path.clone().display().to_string()),
         &EndpointConfigResolutionDefaults {
             identity_key: identity_key.clone(),
         },
@@ -155,10 +145,7 @@ fn cli_only_resolution_requires_a_service_without_a_selected_config() -> Result<
 
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["tunnel.example.test".to_owned()],
-            ..EndpointRuntimeArgs::default()
-        },
+        &EndpointRuntimeArgs::default().flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("expected a missing --service validation error");
@@ -188,17 +175,9 @@ fn cli_only_resolution_accepts_repeated_relay_flags_without_a_selected_config()
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
-        &EndpointRuntimeArgs {
-            relay_addresses: vec![
-                "Tunnel.Example.Test.".to_owned(),
-                "backup.example.test:9443".to_owned(),
-            ],
-            services: vec!["tls://localhost:8443".to_owned()],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://localhost:8443".to_owned())
+            .flag("relays", "Tunnel.Example.Test.,backup.example.test:9443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -228,14 +207,9 @@ fn selected_config_rejects_relay_only_keys_under_hard_break() -> Result<(), Box<
 
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["tunnel.example.test:9443".to_owned()],
-            services: vec!["tls://backend.internal:443".to_owned()],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://backend.internal:443".to_owned())
+            .flag("relays", "tunnel.example.test:9443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("Relay-only key in config.toml must be rejected");
@@ -256,14 +230,9 @@ fn relay_runtime_flag_overrides_a_selected_config_before_validation() -> Result<
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
-            services: vec!["tls://backend.internal:443".to_owned()],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://backend.internal:443".to_owned())
+            .flag("relays", "Tunnel.Example.Test."),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -288,14 +257,9 @@ fn relay_runtime_flag_rescues_an_invalid_selected_config_value() -> Result<(), B
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
-            services: vec!["tls://backend.internal:443".to_owned()],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://backend.internal:443".to_owned())
+            .flag("relays", "Tunnel.Example.Test."),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -329,10 +293,7 @@ tls-mode = false
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            services: vec!["tls://override.internal:8443".to_owned()],
-            ..EndpointRuntimeArgs::default()
-        },
+        &EndpointRuntimeArgs::default().service("tls://override.internal:8443".to_owned()),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -342,7 +303,7 @@ tls-mode = false
         settings.services[0].backend_address,
         "override.internal:8443"
     );
-    assert_eq!(settings.replaced_file_lists, vec!["service"]);
+    assert_eq!(settings.overrides.replaced_keys(), vec!["service"]);
     Ok(())
 }
 
@@ -360,19 +321,24 @@ fn relays_flag_replacing_the_file_list_is_recorded_for_the_startup_log()
         resolve_selected_endpoint_config(
             SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
             &EndpointRuntimeArgs {
-                relay_addresses: vec!["flag.example.test".to_owned()],
                 services,
                 ..EndpointRuntimeArgs::default()
-            },
+            }
+            .flag("relays", "flag.example.test"),
             &EndpointConfigResolutionDefaults {
                 identity_key: identity_key.clone(),
             },
         )
     };
 
-    assert_eq!(resolve(Vec::new())?.replaced_file_lists, vec!["relays"]);
     assert_eq!(
-        resolve(vec!["tls://127.0.0.1:8443".to_owned()])?.replaced_file_lists,
+        resolve(Vec::new())?.overrides.replaced_keys(),
+        vec!["relays"]
+    );
+    assert_eq!(
+        resolve(vec!["tls://127.0.0.1:8443".to_owned()])?
+            .overrides
+            .replaced_keys(),
         vec!["relays", "service"]
     );
     Ok(())
@@ -390,15 +356,12 @@ fn service_flags_without_file_services_replace_nothing() -> Result<(), Box<dyn E
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            services: vec!["tls://override.internal:8443".to_owned()],
-            ..EndpointRuntimeArgs::default()
-        },
+        &EndpointRuntimeArgs::default().service("tls://override.internal:8443".to_owned()),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
     assert_eq!(settings.services.len(), 1);
-    assert!(settings.replaced_file_lists.is_empty());
+    assert!(settings.overrides.replaced_file_lists.is_empty());
     Ok(())
 }
 
@@ -410,14 +373,9 @@ fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dy
 
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["127.0.0.1:443".to_owned()],
-            services: vec!["tls://backend.internal:443".to_owned()],
-            control_address: None,
-            ca_file: None,
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default()
+            .service("tls://backend.internal:443".to_owned())
+            .flag("relays", "127.0.0.1:443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("expected IP literal validation");
@@ -455,14 +413,7 @@ backend = "tls://backend.internal:443"
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs {
-            relay_addresses: Vec::new(),
-            services: Vec::new(),
-            control_address: None,
-            ca_file: Some(good_ca.clone()),
-            log_format: None,
-            acme: false,
-        },
+        &EndpointRuntimeArgs::default().flag("ca-file", good_ca.clone().display().to_string()),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -486,11 +437,15 @@ fn acme_switch_enables_default_acme_and_keeps_a_configured_acme_table() -> Resul
     write_identity_material(&identity_key)?;
     fs::create_dir(directory.path().join("acme-state"))?;
     let defaults = EndpointConfigResolutionDefaults { identity_key };
-    let runtime = |acme| EndpointRuntimeArgs {
-        relay_addresses: vec!["tunnel.example.test".to_owned()],
-        services: vec!["tls://localhost:8443".to_owned()],
-        acme,
-        ..EndpointRuntimeArgs::default()
+    let runtime = |acme| {
+        let runtime = EndpointRuntimeArgs::default()
+            .service("tls://localhost:8443".to_owned())
+            .flag("relays", "tunnel.example.test");
+        if acme {
+            runtime.flag("acme", "true")
+        } else {
+            runtime
+        }
     };
     let plain = directory.path().join("plain.toml");
     fs::write(&plain, "")?;
@@ -548,11 +503,17 @@ fn resolve_service_flags(
     write_identity_material(&identity_key).map_err(|error| error.to_string())?;
     resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
-        &EndpointRuntimeArgs {
-            relay_addresses: vec!["tunnel.example.test".to_owned()],
-            services: services.iter().map(|&item| item.to_owned()).collect(),
-            acme,
-            ..EndpointRuntimeArgs::default()
+        &{
+            let runtime = EndpointRuntimeArgs {
+                services: services.iter().map(|&item| item.to_owned()).collect(),
+                ..EndpointRuntimeArgs::default()
+            }
+            .flag("relays", "tunnel.example.test");
+            if acme {
+                runtime.flag("acme", "true")
+            } else {
+                runtime
+            }
         },
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -673,13 +634,9 @@ fn service_flag_certificate_paths_resolve_against_the_working_directory()
     fs::write(&config_path, "relays = [\"tunnel.example.test\"]\n")?;
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(config_path),
-        &EndpointRuntimeArgs {
-            services: vec![
-                "app.example.test=tcp://127.0.0.1:8096,cert-file=app.crt,key-file=app.key"
-                    .to_owned(),
-            ],
-            ..EndpointRuntimeArgs::default()
-        },
+        &EndpointRuntimeArgs::default().service(
+            "app.example.test=tcp://127.0.0.1:8096,cert-file=app.crt,key-file=app.key".to_owned(),
+        ),
         &EndpointConfigResolutionDefaults { identity_key },
     )
     .expect_err("app.crt is not in the working directory");
@@ -795,11 +752,15 @@ fn service_flags_and_acme_work_in_managed_mode() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
-    let runtime = |acme| EndpointRuntimeArgs {
-        control_address: Some("control.example.test".to_owned()),
-        services: vec!["app.example.test=tcp://127.0.0.1:8096".to_owned()],
-        acme,
-        ..EndpointRuntimeArgs::default()
+    let runtime = |acme| {
+        let runtime = EndpointRuntimeArgs::default()
+            .service("app.example.test=tcp://127.0.0.1:8096".to_owned())
+            .flag("control", "control.example.test");
+        if acme {
+            runtime.flag("acme", "true")
+        } else {
+            runtime
+        }
     };
     let defaults = EndpointConfigResolutionDefaults { identity_key };
 

@@ -44,6 +44,17 @@ pub(crate) fn resolve_material_path_with_candidate(
     default_path().map_err(MaterialDirectoryError::XdgPath)
 }
 
+/// A path key's environment value for `role`, resolved against the working directory.
+pub(crate) fn environment_path(
+    role: crate::config::keys::ConfigRole,
+    key: &str,
+    environment: &crate::config::ConfigEnvironment,
+) -> Option<PathBuf> {
+    let key = role.key(key)?;
+    let value = environment.get(&key.env_var(role))?;
+    Some(std::path::absolute(value).unwrap_or_else(|_| PathBuf::from(value)))
+}
+
 /// Selects an optional role config path for material commands: explicit `--config`,
 /// otherwise the role's default config path when that file already exists.
 pub(crate) fn candidate_config_path_with_default(

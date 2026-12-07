@@ -4,7 +4,7 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|package|verify|resolve-reuse|current-bundle> " \
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|smoke-systemd|lint-packages|package|verify|resolve-reuse|current-bundle> " \
         "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
         "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE] [--platform PLATFORM]"
 
@@ -47,7 +47,12 @@ Runewarp::Core.run_cli do
     images = options[:images].empty? ? archives::SMOKE_IMAGES : options[:images]
     archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images)
   when "smoke-packages"
-    archives.smoke_packages!(dir: fetch.(:dir), target: fetch.(:target), version: fetch.(:version), commit: fetch.(:commit), platform: options[:platform])
+    archives.smoke_packages!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), target: fetch.(:target), version: fetch.(:version), commit: fetch.(:commit), platform: options[:platform])
+  when "smoke-systemd"
+    images = options[:images].empty? ? Runewarp::SystemdSmoke::IMAGES : options[:images]
+    Runewarp::SystemdSmoke.run!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), target: fetch.(:target), version: fetch.(:version), images: images, platform: options[:platform])
+  when "lint-packages"
+    Runewarp::PackageLint.lint!(dir: fetch.(:dir), version: fetch.(:version))
   when "package"
     archives.package!(repo_root: fetch.(:repo_root), binaries_dir: fetch.(:binaries), version: fetch.(:version), out_dir: fetch.(:out))
   when "verify"

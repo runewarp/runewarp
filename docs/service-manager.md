@@ -1,0 +1,170 @@
+# Run under a service manager
+
+The `.deb`, `.rpm` and AUR packages install two systemd units. Each unit runs one role as a hardened system service:
+
+| Unit | Runs | Reads | State directory |
+| --- | --- | --- | --- |
+| `runewarp-endpoint.service` | `runewarp run -c /etc/runewarp/config.toml` | `/etc/runewarp/config.toml` and the identity key credential | `/var/lib/runewarp-endpoint` |
+| `runewarp-relay.service` | `runewarp relay -c /etc/runewarp/relay.toml` | `/etc/runewarp/relay.toml` | `/var/lib/runewarp-relay` |
+
+Linux release tarballs carry the same files under `systemd/`. Both units run `/usr/bin/runewarp`, so if you install from a tarball, put the binary there or change `ExecStart=` in an override. Homebrew installs no service.
+
+## Contents
+
+- [What the units do](#what-the-units-do)
+- [Keys and credentials](#keys-and-credentials)
+- [Endpoint](#endpoint)
+- [Relay](#relay)
+- [Lab setup with a self-signed Relay](#lab-setup-with-a-self-signed-relay)
+- [Network](#network)
+- [Lifecycle](#lifecycle)
+- [Overrides and logs](#overrides-and-logs)
+
+## What the units do
+
+- **Disabled on install.** The packages run no install scripts, so neither unit starts or is enabled until you enable it. The packages never run `systemctl preset`, but host tooling that applies presets (such as `systemctl preset-all` or a first-boot setup) can enable the units if a preset file allows it, so check with `systemctl is-enabled`.
+- **Unprivileged.** `DynamicUser=yes` runs each role as a transient user with no login and no files outside its own directories. The Endpoint keeps no capabilities. The Relay keeps only `CAP_NET_BIND_SERVICE`, so it can bind port 443.
+- **Fixed config.** The config path is explicit, so a missing file fails startup with `failed to read ...`. The process never falls back to flags-only mode. `ConfigurationDirectory=runewarp` creates `/etc/runewarp` if it is missing. Relative paths in a config file resolve against `/etc/runewarp`.
+- **Private state.** `StateDirectory=` gives each role a mode `0700` directory under `/var/lib`, and the units point `XDG_DATA_HOME` and `XDG_STATE_HOME` at it. ACME state (`/var/lib/runewarp-<role>/runewarp/acme/`) and any key created at a default path live there and survive restarts and upgrades.
+- **Restarts and limits.** `Restart=on-failure` with `RestartSec=5s`, `LimitNOFILE=131072` (see [File descriptor capacity](configuration.md#file-descriptor-capacity)), and `TimeoutStopSec=90s`.
+- **Hardening.** Read-only system (`ProtectSystem=strict`), no home directories, private `/tmp` and `/dev`, kernel and cgroup protection, `MemoryDenyWriteExecute`, native system calls in `@system-service` only, address families limited to `AF_INET`, `AF_INET6`, `AF_UNIX` and `AF_NETLINK`, and `UMask=0077`. Run `systemd-analyze security runewarp-endpoint` to see the full list.
+
+## Keys and credentials
+
+The dynamic user can read files that are readable by everyone, such as the config and a Relay CA certificate, but it can't read a key that only root can read. Keep private keys owned by root with mode `0600` and hand them to the service with `LoadCredential=`: systemd copies each one into `/run/credentials/<unit>/<name>`, readable only by the service. Point the config at that path.
+
+The Endpoint unit already loads `/etc/runewarp/identity.key` as the `identity.key` credential. Every other key needs one line in an override. Overrides survive package upgrades.
+
+| Key | Role | Credential line | Config key |
+| --- | --- | --- | --- |
+| Endpoint identity | Endpoint | built in | `identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"` |
+| Self-signed or own-CA Relay certificate key | Relay | `LoadCredential=relay.key:/etc/runewarp/relay.key` | `key-file = "/run/credentials/runewarp-relay.service/relay.key"` |
+| Managed Relay identity | Relay | `LoadCredential=relay-identity.key:/etc/runewarp/relay-identity.key` | `identity-key = "/run/credentials/runewarp-relay.service/relay-identity.key"` |
+| Terminate-mode Service key | Endpoint | `LoadCredential=app.key:/etc/runewarp/app.key` | the Service's `key-file = "/run/credentials/runewarp-endpoint.service/app.key"` |
+
+Add credential lines with `sudo systemctl edit <unit>`:
+
+```ini
+[Service]
+LoadCredential=relay.key:/etc/runewarp/relay.key
+```
+
+A unit fails to start if a credential's source file is missing. Certificates are public, so leave them as readable files in `/etc/runewarp` and refer to them directly (`cert-file = "relay.crt"`).
+
+## Endpoint
+
+The order matters: the unit fails to start until the identity key exists.
+
+1. Create the identity key and print its fingerprint:
+
+   ```bash
+   sudo runewarp identity init --identity-key /etc/runewarp/identity.key
+   sudo runewarp identity show --identity-key /etc/runewarp/identity.key
+   ```
+
+2. Register the fingerprint. In Static mode, add it to the Relay's `authorized-identities`. In Managed mode, register it with your Control operator.
+
+3. Write `/etc/runewarp/config.toml`. Static:
+
+   ```toml
+   relays = ["relay.example.com"]
+   identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
+
+   [[service]]
+   backend = "tls://127.0.0.1:8443"
+   ```
+
+   Managed: set `control` instead of `relays`, with the same `identity-key`. See [Managed mode](usage.md#managed-mode-connect-to-a-control).
+
+4. Start it and enable it at boot:
+
+   ```bash
+   sudo systemctl enable --now runewarp-endpoint
+   journalctl -u runewarp-endpoint -f
+   ```
+
+   In Static mode the Endpoint logs `endpoint ready: relay-address=...` once its first Tunnel connection is up. In Managed mode it logs `endpoint assignment convergence: status=converged` once it has a Tunnel connection to every assigned Relay.
+
+Without `identity-key`, the Endpoint creates its own key on first start at `/var/lib/runewarp-endpoint/runewarp/identity.key`. The unit still requires `/etc/runewarp/identity.key`, so set `identity-key` as above.
+
+## Relay
+
+1. Choose the certificate ([Relay certificates](relay-certificates.md)). With `[acme]`, the certificate and ACME account live in the state directory and no key needs a credential. With `runewarp relay cert` or your own files, keep the key in `/etc/runewarp` and load it as a credential.
+
+2. Write `/etc/runewarp/relay.toml`:
+
+   ```toml
+   hostname = "relay.example.com"
+
+   [acme]
+
+   [[tunnel]]
+   hostnames = ["app.example.com"]
+   authorized-identities = ["rwid_..."]
+   ```
+
+   For a Managed Relay, set `control` instead of `[[tunnel]]`, create its identity key, and load it as a credential:
+
+   ```bash
+   sudo runewarp identity init --identity-key /etc/runewarp/relay-identity.key
+   sudo runewarp identity show --identity-key /etc/runewarp/relay-identity.key
+   ```
+
+   Then add `identity-key = "/run/credentials/runewarp-relay.service/relay-identity.key"` and the override line from [Keys and credentials](#keys-and-credentials). See [Run a Managed Relay](usage.md#run-a-managed-relay).
+
+3. Start it:
+
+   ```bash
+   sudo systemctl enable --now runewarp-relay
+   journalctl -u runewarp-relay -f
+   ```
+
+The unit grants the bind capability, so don't use `setcap` on the binary.
+
+## Lab setup with a self-signed Relay
+
+For a private network or a test host with no public CA:
+
+```bash
+sudo runewarp relay cert --hostname relay.example.com \
+  --cert-file /etc/runewarp/relay.crt --key-file /etc/runewarp/relay.key
+```
+
+On the Relay, add `cert-file = "relay.crt"` and `key-file = "/run/credentials/runewarp-relay.service/relay.key"` to `relay.toml` (no `[acme]`) and load `relay.key` as a credential. Copy `relay.crt` to each Endpoint's `/etc/runewarp/` and add `ca-file = "relay.crt"` to `config.toml`. A Terminate-mode Service signed by a private CA works the same way: the certificate stays a file and its key becomes a credential. See [Private Service certificates](usage.md#private-service-certificates).
+
+## Network
+
+- **Relay:** allow inbound TCP 443 (Visitors) and UDP 443 (Tunnel connections). With `[acme]`, TCP 443 on the Relay hostname must be reachable from the public internet. Behind NAT, forward both transports.
+- **Endpoint:** needs outbound UDP 443 to each Relay and, in Managed mode, outbound TCP to Control. It opens no inbound ports unless you set `metrics-listeners`.
+
+## Lifecycle
+
+- **Upgrade.** The package replaces the binary and the units but doesn't restart anything. Restart to run the new version:
+
+  ```bash
+  sudo systemctl daemon-reload
+  sudo systemctl try-restart runewarp-endpoint runewarp-relay
+  ```
+
+- **Stop.** `systemctl stop` sends `SIGTERM`, which starts a graceful drain ([Shutdown](usage.md#shutdown)). systemd waits `TimeoutStopSec=90s`, longer than the default `graceful-shutdown-duration` of `60s`, then kills the process. If you raise `graceful-shutdown-duration`, raise `TimeoutStopSec=` in an override to match.
+- **Remove.** Stop and disable the units before you remove the package, which runs no scripts and won't stop them:
+
+  ```bash
+  sudo systemctl disable --now runewarp-endpoint runewarp-relay
+  ```
+
+  Removal leaves `/etc/runewarp` and the state directories in place. systemd stores `DynamicUser` state under `/var/lib/private/runewarp-<role>`, with `/var/lib/runewarp-<role>` as a link to it.
+
+## Overrides and logs
+
+`sudo systemctl edit runewarp-endpoint` opens a drop-in at `/etc/systemd/system/runewarp-endpoint.service.d/override.conf`. Use it for credentials, a different `ExecStart=`, environment variables (`Environment=RUNEWARP_LOG_LEVEL=debug`) or limits. To replace `ExecStart=`, clear it first:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/runewarp run -c /etc/runewarp/config.toml
+```
+
+`systemctl edit` reloads systemd for you. Restart the unit to apply the change. `systemctl cat runewarp-endpoint` shows the unit with its drop-ins.
+
+Logs go to the journal: `journalctl -u runewarp-relay` for one unit, `-f` to follow, and `-b` for the current boot. Set `log-format = "json"` for one JSON object per line. See [Runtime logs](usage.md#runtime-logs).

@@ -468,6 +468,6 @@ The Relay accounts for three distinct Visitor socket owners: pending ClientHello
 
 The reserve is capacity planning headroom, not a hard bound on every descriptor in the process. Arbitrary files opened by library callers, large ACME fanout, and Managed address workers retained while assignments retire can consume additional descriptors. Monitor actual usage and leave headroom for those workloads.
 
-For systemd services, set `LimitNOFILE=131072` in a service override, run `systemctl daemon-reload`, and restart the service. For containers, set both soft and hard nofile limits, for example `docker run --ulimit nofile=131072:131072 ...` or Compose `ulimits: { nofile: { soft: 131072, hard: 131072 } }`. Set limits independently for Endpoint and Relay processes. `ulimit -n` shows the shell soft limit; `ulimit -Hn` shows hard.
+The packaged systemd units ([service-manager guide](service-manager.md)) already set `LimitNOFILE=131072`. For your own systemd units, set it in the unit or a `systemctl edit` override and restart the service. For containers, set both soft and hard nofile limits, for example `docker run --ulimit nofile=131072:131072 ...` or Compose `ulimits: { nofile: { soft: 131072, hard: 131072 } }`. Set limits independently for Endpoint and Relay processes. `ulimit -n` shows the shell soft limit; `ulimit -Hn` shows hard.
 
 The lower-level Rust constructors `Relay::bind` and `Relay::bind_with_proxy` deliberately perform the same Unix fd-limit preparation as Relay role-runtime startup.

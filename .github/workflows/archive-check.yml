@@ -12,6 +12,7 @@ on:
       - .github/workflows/release.yml
       - .github/workflows/publish.yml
       - packaging/nfpm.yaml
+      - packaging/systemd/**
       - packaging/homebrew/runewarp.rb.erb
       - packaging/aur/runewarp-bin/PKGBUILD.erb
       - packaging/aur/runewarp/PKGBUILD.erb
@@ -26,6 +27,9 @@ on:
       - scripts/lib/runewarp.rb
       - scripts/lib/runewarp/publish_release.rb
       - scripts/lib/runewarp/release_archives.rb
+      - scripts/lib/runewarp/release_contract.rb
+      - scripts/lib/runewarp/systemd_smoke.rb
+      - scripts/lib/runewarp/package_lint.rb
       - scripts/lib/runewarp/release_assets.rb
       - scripts/lib/runewarp/release_docs.rb
       - scripts/lib/runewarp/image_lineage.rb
@@ -331,6 +335,7 @@ jobs:
           }
           trap cleanup EXIT
 
+          units_dir="$PWD/packaging/systemd"
           mkdir -p "$work_dir/runewarp-bin" "$work_dir/runewarp"
           git init --bare -q "$work_dir/source.git"
           git -c safe.directory="$PWD" push -q "$work_dir/source.git" "${RELEASE_COMMIT}:refs/heads/release-candidate"
@@ -397,6 +402,16 @@ jobs:
           grep -qx "usr/share/doc/runewarp/README.md" <<<"$bin_files"
           grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$bin_files"
           grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$bin_files"
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp-bin" "$unit" >&2; exit 1; }
+          done
+
+          # Remove runewarp-bin on its own first, so its units are proven to go with it, then reinstall it for the swap.
+          pacman -Rns --noconfirm runewarp-bin
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s remained after removing runewarp-bin\n' "$unit" >&2; exit 1; }
+          done
+          pacman -U --noconfirm "$bin_pkg"
 
           pacman -U --noconfirm --ask=4 "$src_pkg"
           pacman -Q runewarp
@@ -410,9 +425,15 @@ jobs:
             printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
             exit 1
           fi
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp" "$unit" >&2; exit 1; }
+          done
 
           pacman -Rns --noconfirm runewarp
           if command -v runewarp >/dev/null 2>&1; then
             printf 'error: runewarp binary remained after uninstall\n' >&2
             exit 1
           fi
+          for unit in runewarp-endpoint.service runewarp-relay.service; do
+            test ! -e "/usr/lib/systemd/system/$unit" || { printf 'error: %s remained after uninstall\n' "$unit" >&2; exit 1; }
+          done

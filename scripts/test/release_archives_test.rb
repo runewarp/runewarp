@@ -10,6 +10,7 @@ class ReleaseArchivesTest < Minitest::Test
   VERSION = "0.3.0"
   TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
   COMMIT_TIME = 1_764_892_800
+  UNITS = %w[runewarp-endpoint.service runewarp-relay.service].freeze
   LINUX_INTERPRETERS = {
     "x86_64-unknown-linux-gnu" => "/lib64/ld-linux-x86-64.so.2",
     "aarch64-unknown-linux-gnu" => "/lib/ld-linux-aarch64.so.1"
@@ -46,6 +47,12 @@ class ReleaseArchivesTest < Minitest::Test
     File.write(File.join(@source, "CHANGELOG.md"), "# Changelog\n")
     FileUtils.mkdir_p(File.join(@source, "packaging"))
     FileUtils.cp(File.join(REPO_ROOT, "packaging", "nfpm.yaml"), File.join(@source, "packaging", "nfpm.yaml"))
+    FileUtils.mkdir_p(File.join(@source, "packaging", "systemd"))
+    UNITS.each { |unit| File.write(File.join(@source, "packaging", "systemd", unit), unit_text(unit)) }
+  end
+
+  def unit_text(unit)
+    "[Unit]\nDescription=#{unit} from the release source\n"
   end
 
   def git_commit_all!
@@ -477,17 +484,71 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "gave different bytes")
   end
 
-  def test_archive_holds_one_versioned_directory_with_the_binary_and_docs
+  def test_linux_archive_holds_the_binary_docs_and_systemd_units_in_one_versioned_directory
     out = package!(File.join(@temp_dir, "dist"))
     target = "x86_64-unknown-linux-gnu"
     root = "runewarp-#{VERSION}-#{target}"
     entries = tar_entries(File.join(out, archive_name(target)))
 
-    assert_equal(["#{root}/", "#{root}/CHANGELOG.md", "#{root}/LICENSE", "#{root}/README.md", "#{root}/runewarp"], entries.map { |entry| entry[:name] })
-    assert_equal([0o755, 0o644, 0o644, 0o644, 0o755], entries.map { |entry| entry[:mode] })
+    assert_equal(
+      ["#{root}/", "#{root}/CHANGELOG.md", "#{root}/LICENSE", "#{root}/README.md", "#{root}/runewarp",
+       "#{root}/systemd/", "#{root}/systemd/runewarp-endpoint.service", "#{root}/systemd/runewarp-relay.service"],
+      entries.map { |entry| entry[:name] }
+    )
+    assert_equal([0o755, 0o644, 0o644, 0o644, 0o755, 0o755, 0o644, 0o644], entries.map { |entry| entry[:mode] })
     assert(entries.all? { |entry| entry[:uid].zero? && entry[:gid].zero? && entry[:mtime] == COMMIT_TIME })
     assert_equal("Apache-2.0 License\n", entries.find { |entry| entry[:name].end_with?("/LICENSE") }[:data])
-    assert_equal(fake_binary(target), entries.last[:data])
+    assert_equal(fake_binary(target), entries.find { |entry| entry[:name] == "#{root}/runewarp" }[:data])
+    UNITS.each do |unit|
+      assert_equal(unit_text(unit), entries.find { |entry| entry[:name] == "#{root}/systemd/#{unit}" }[:data])
+    end
+  end
+
+  def test_macos_archive_holds_no_systemd_units
+    out = package!(File.join(@temp_dir, "dist"))
+    target = "aarch64-apple-darwin"
+    root = "runewarp-#{VERSION}-#{target}"
+
+    assert_equal(
+      ["#{root}/", "#{root}/CHANGELOG.md", "#{root}/LICENSE", "#{root}/README.md", "#{root}/runewarp"],
+      tar_entries(File.join(out, archive_name(target))).map { |entry| entry[:name] }
+    )
+  end
+
+  # A release source from before the units existed keeps the unit-less layout, so newer
+  # automation can still package, verify and recover older releases.
+  def test_a_unit_less_release_source_packages_and_verifies_the_unit_less_contract
+    FileUtils.rm_rf(File.join(@source, "packaging", "systemd"))
+    @commit = git_commit_all!
+    out = package!(File.join(@temp_dir, "dist"))
+    root = "runewarp-#{VERSION}-x86_64-unknown-linux-gnu"
+
+    assert_equal(
+      ["#{root}/", "#{root}/CHANGELOG.md", "#{root}/LICENSE", "#{root}/README.md", "#{root}/runewarp"],
+      tar_entries(File.join(out, archive_name("x86_64-unknown-linux-gnu"))).map { |entry| entry[:name] }
+    )
+    deb = JSON.parse(File.read(File.join(out, "runewarp_#{VERSION}_amd64.deb")))
+    refute(deb["files"].any? { |file| file["dst"].include?("systemd") })
+    result = verify(out)
+    assert(result.success?, result.stderr)
+  end
+
+  def test_a_release_source_with_only_one_unit_fails_to_package
+    FileUtils.rm(File.join(@source, "packaging", "systemd", "runewarp-relay.service"))
+    @commit = git_commit_all!
+    result = release_archives("package", "--repo-root", @source, "--binaries", write_binaries(File.join(@temp_dir, "binaries")), "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "packaging/systemd is missing runewarp-relay.service")
+  end
+
+  def test_a_release_source_with_an_unknown_unit_fails_to_package
+    File.write(File.join(@source, "packaging", "systemd", "runewarp@.service"), "[Unit]\n")
+    @commit = git_commit_all!
+    result = release_archives("package", "--repo-root", @source, "--binaries", write_binaries(File.join(@temp_dir, "binaries")), "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "packaging/systemd holds unexpected runewarp@.service")
   end
 
   def test_executable_mode_survives_extraction
@@ -571,6 +632,95 @@ class ReleaseArchivesTest < Minitest::Test
   def rewrite_manifest(out, version: VERSION)
     manifest = asset_names(version: version).map { |name| "#{Digest::SHA256.file(File.join(out, name)).hexdigest}  #{name}\n" }.join
     File.write(File.join(out, "runewarp-#{version}-sha256sums.txt"), manifest)
+  end
+
+  # Rewrites one Linux archive from the release source docs, the archive's own binary and the
+  # given units, then refreshes the manifest, so only the unit set differs from the contract.
+  def rewrite_archive_units(out, target, units)
+    root = "runewarp-#{VERSION}-#{target}"
+    path = File.join(out, archive_name(target))
+    binary = tar_entries(path).find { |entry| entry[:name] == "#{root}/runewarp" }[:data]
+    docs = %w[CHANGELOG.md LICENSE README.md].to_h { |name| [name, File.binread(File.join(@source, name))] }
+    File.binwrite(path, Runewarp::ReleaseArchives.archive_bytes(VERSION, target, binary, docs, COMMIT_TIME, units))
+    rewrite_manifest(out)
+  end
+
+  def source_units
+    UNITS.to_h { |unit| [unit, unit_text(unit)] }
+  end
+
+  def test_verify_rejects_a_linux_archive_missing_a_unit
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "aarch64-unknown-linux-gnu", source_units.except("runewarp-relay.service"))
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, archive_name("aarch64-unknown-linux-gnu"))
+    assert_includes(result.stderr, "systemd/runewarp-relay.service")
+  end
+
+  def test_verify_rejects_a_linux_archive_with_an_extra_unit
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "x86_64-unknown-linux-gnu", source_units.merge("runewarp@.service" => "[Unit]\n"))
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd/runewarp@.service")
+  end
+
+  def test_verify_rejects_a_linux_archive_whose_unit_differs_from_the_release_source
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "x86_64-unknown-linux-gnu", source_units.merge("runewarp-endpoint.service" => "[Service]\nUser=root\n"))
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd/runewarp-endpoint.service differs from the release source")
+  end
+
+  def test_verify_rejects_a_unit_in_the_macos_archive
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "aarch64-apple-darwin", source_units)
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, archive_name("aarch64-apple-darwin"))
+  end
+
+  def unit_entry(unit, bytes: unit_text(unit), mode: 0o644)
+    require "base64"
+    { "dst" => "/usr/lib/systemd/system/#{unit}", "mode" => mode, "owner" => "root", "group" => "root", "type" => "file", "bytes" => Base64.strict_encode64(bytes) }
+  end
+
+  def test_package_payloads_install_both_units_as_plain_root_files
+    out = package!(File.join(@temp_dir, "dist"))
+    package_names.each do |name|
+      files = JSON.parse(File.read(File.join(out, name)))["files"]
+      units = files.select { |file| file["dst"].start_with?("/usr/lib/systemd/system/") }
+
+      assert_equal(UNITS.map { |unit| "/usr/lib/systemd/system/#{unit}" }, units.map { |file| file["dst"] }.sort, name)
+      units.each do |file|
+        assert_equal([0o644, "root", "root", "file"], [file["mode"], file["owner"], file["group"], file["type"]], "#{name} #{file['dst']}")
+        assert_equal(unit_text(File.basename(file["dst"])), Base64.decode64(file["bytes"]), "#{name} #{file['dst']}")
+      end
+    end
+  end
+
+  def test_verify_rejects_packages_with_a_missing_extra_changed_or_loose_unit
+    {
+      "missing" => ->(files) { files.reject! { |file| file["dst"].end_with?("runewarp-relay.service") } },
+      "extra" => ->(files) { files << unit_entry("runewarp@.service") },
+      "changed" => ->(files) { files.find { |file| file["dst"].end_with?("runewarp-endpoint.service") }.replace(unit_entry("runewarp-endpoint.service", bytes: "[Service]\nUser=root\n")) },
+      "loose" => ->(files) { files.find { |file| file["dst"].end_with?("runewarp-relay.service") }["mode"] = 0o755 }
+    }.each do |label, mutation|
+      ["runewarp_#{VERSION}_arm64.deb", "runewarp-#{VERSION}-1.x86_64.rpm"].each do |pkg_name|
+        out = package!(File.join(@temp_dir, "#{label}-#{pkg_name}"))
+        mutate_package(out, pkg_name) { |data| mutation.call(data["files"]) }
+
+        result = verify(out)
+        refute(result.success?, "#{pkg_name} with a #{label} unit must fail verify")
+        assert_includes(result.stderr, pkg_name, label)
+      end
+    end
   end
 
   def test_verify_rejects_a_glibc_symbol_above_the_floor
@@ -825,7 +975,7 @@ class ReleaseArchivesTest < Minitest::Test
   def test_smoke_packages_installs_checks_and_uninstalls_deb_and_rpm_via_docker
     log = File.join(@temp_dir, "docker.log")
     out = package!(File.join(@temp_dir, "dist"))
-    result = release_archives("smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+    result = release_archives("smoke-packages", "--dir", out, "--repo-root", @source, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
 
     assert(result.success?, result.stderr)
     runs = File.readlines(log, chomp: true)
@@ -839,6 +989,7 @@ class ReleaseArchivesTest < Minitest::Test
       assert_includes(run, "runewarp --help")
       assert_includes(run, "apt-get remove")
       assert_includes(run, "/usr/bin/runewarp")
+      assert_unit_checks(run)
     end
     %w[rockylinux/rockylinux:9 fedora:latest].each do |image|
       run = runs.find { |line| line.include?(" #{image} ") }
@@ -849,13 +1000,55 @@ class ReleaseArchivesTest < Minitest::Test
       assert_includes(run, "runewarp --help")
       assert_includes(run, "dnf remove")
       assert_includes(run, "/usr/bin/runewarp")
+      assert_unit_checks(run)
     end
+  end
+
+  # Each installed unit must be a root-owned 0644 file with the release source bytes, and
+  # gone after uninstall.
+  def assert_unit_checks(run)
+    UNITS.each do |unit|
+      path = "/usr/lib/systemd/system/#{unit}"
+      assert_includes(run, "stat -c '%a %U %G' #{path}")
+      assert_includes(run, Digest::SHA256.hexdigest(unit_text(unit)))
+      assert_includes(run, "test ! -e #{path}")
+    end
+    # The package's own file list, so a unit at any other path fails too.
+    expected = UNITS.map { |unit| "/usr/lib/systemd/system/#{unit}" }.join(" ")
+    assert_match(/(dpkg-query -L|rpm -ql) runewarp \| grep '/, run)
+    assert_includes(run, "= '#{expected}'")
+    install, removal = run.split(/apt-get remove|dnf remove/, 2)
+    assert_includes(install, "sha256sum")
+    assert_includes(removal, "test ! -e /usr/lib/systemd/system/runewarp-endpoint.service")
+  end
+
+  def test_smoke_packages_for_a_unit_less_release_requires_that_no_unit_is_installed
+    FileUtils.rm_rf(File.join(@source, "packaging", "systemd"))
+    @commit = git_commit_all!
+    log = File.join(@temp_dir, "docker.log")
+    out = package!(File.join(@temp_dir, "dist"))
+    result = release_archives("smoke-packages", "--dir", out, "--repo-root", @source, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+
+    assert(result.success?, result.stderr)
+    File.readlines(log, chomp: true).each do |run|
+      install = run.split(/apt-get remove|dnf remove/, 2).first
+      refute_includes(install, "sha256sum")
+      UNITS.each { |unit| assert_includes(install, "test ! -e /usr/lib/systemd/system/#{unit}") }
+    end
+  end
+
+  def test_smoke_packages_requires_the_release_source
+    out = package!(File.join(@temp_dir, "dist"))
+    result = release_archives("smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit)
+
+    refute(result.success?)
+    assert_includes(result.stderr, "smoke-packages requires --repo-root")
   end
 
   def test_smoke_packages_fails_when_a_distro_image_fails
     log = File.join(@temp_dir, "docker.log")
     out = package!(File.join(@temp_dir, "dist"))
-    result = release_archives("smoke-packages", "--dir", out, "--target", "aarch64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_DOCKER_FAIL_IMAGE" => "fedora:latest" })
+    result = release_archives("smoke-packages", "--dir", out, "--repo-root", @source, "--target", "aarch64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_DOCKER_FAIL_IMAGE" => "fedora:latest" })
 
     refute(result.success?)
     assert_includes(result.stderr, "fedora:latest")
@@ -876,7 +1069,7 @@ class ReleaseArchivesTest < Minitest::Test
     SH
 
     result = release_archives(
-      "smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit,
+      "smoke-packages", "--dir", out, "--repo-root", @source, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit,
       env: {
         "PATH" => "#{@bin_dir}:#{stub_bin}:#{ENV.fetch('PATH')}",
         "FAKE_DOCKER_EXEC_SMOKE_SH" => "1"
@@ -905,6 +1098,7 @@ class ReleaseArchivesTest < Minitest::Test
     result = run_command(
       ruby_script("scripts", "verify-published-packages"),
       "--tag", "v#{VERSION}",
+      "--repo-root", @source,
       env: {
         "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
         "FAKE_DOCKER_LOG" => docker_log,
@@ -946,6 +1140,7 @@ class ReleaseArchivesTest < Minitest::Test
     result = run_command(
       ruby_script("scripts", "verify-published-packages"),
       "--tag", "v#{VERSION}",
+      "--repo-root", @source,
       "--target", "aarch64-unknown-linux-gnu",
       env: {
         "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
@@ -983,6 +1178,7 @@ class ReleaseArchivesTest < Minitest::Test
     result = run_command(
       ruby_script("scripts", "verify-published-packages"),
       "--tag", "v#{VERSION}",
+      "--repo-root", @source,
       "--target", "x86_64-unknown-linux-gnu",
       env: {
         "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}",
@@ -994,6 +1190,84 @@ class ReleaseArchivesTest < Minitest::Test
     refute(result.success?)
     assert_includes(result.stderr, "does not match manifest")
     refute(File.exist?(docker_log))
+  end
+
+  def install_fake_release_download
+    write_executable(File.join(@bin_dir, "gh"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "fileutils"
+      dir = ARGV[ARGV.index("--dir") + 1]
+      FileUtils.mkdir_p(dir)
+      Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
+        next unless name.end_with?(".tar.gz", ".deb", ".rpm", "-sha256sums.txt")
+        FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
+      end
+    RUBY
+  end
+
+  def verify_published(release_dir, repo_root: @source)
+    run_command(
+      ruby_script("scripts", "verify-published-packages"),
+      "--tag", "v#{VERSION}", "--repo-root", repo_root, "--target", "x86_64-unknown-linux-gnu",
+      env: { "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}", "FAKE_DOCKER_LOG" => File.join(@temp_dir, "published-docker.log"), "FAKE_RELEASE_DIR" => release_dir }
+    )
+  end
+
+  # Manual Publish recovery runs newer automation against an older release: the contract
+  # comes from the release commit, so a unit-less release still verifies.
+  def test_verify_published_packages_accepts_a_unit_less_release_against_its_unit_less_source
+    install_fake_release_download
+    FileUtils.rm_rf(File.join(@source, "packaging", "systemd"))
+    @commit = git_commit_all!
+    out = package!(File.join(@temp_dir, "dist"))
+
+    result = verify_published(out)
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "Release contract: base")
+  end
+
+  def test_verify_published_packages_rejects_a_unit_bearing_release_missing_a_unit
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "aarch64-unknown-linux-gnu", source_units.except("runewarp-endpoint.service"))
+
+    result = verify_published(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "#{archive_name('aarch64-unknown-linux-gnu')}: systemd units runewarp-relay.service, expected runewarp-endpoint.service, runewarp-relay.service")
+  end
+
+  def test_verify_published_packages_rejects_units_in_a_unit_less_release
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    unit_less_source = File.join(@temp_dir, "unit-less-source")
+    FileUtils.cp_r(@source, unit_less_source)
+    FileUtils.rm_rf(File.join(unit_less_source, "packaging", "systemd"))
+
+    result = verify_published(out, repo_root: unit_less_source)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd units runewarp-endpoint.service, runewarp-relay.service, expected none")
+  end
+
+  def test_verify_published_packages_rejects_a_unit_at_another_path_in_a_tarball
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    units = source_units
+    units["nested/runewarp-relay.service"] = units.delete("runewarp-relay.service")
+    rewrite_archive_units(out, "x86_64-unknown-linux-gnu", units)
+
+    result = verify_published(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd units nested/runewarp-relay.service, runewarp-endpoint.service, expected")
+  end
+
+  def test_verify_published_packages_rejects_a_changed_unit_in_a_tarball
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_units(out, "x86_64-unknown-linux-gnu", source_units.merge("runewarp-relay.service" => "[Service]\nUser=root\n"))
+
+    result = verify_published(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "systemd/runewarp-relay.service differs from the release source")
   end
 end
 

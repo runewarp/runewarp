@@ -270,6 +270,7 @@ A simple, open-source client/server tunneling tool whose config model and simple
 
 - [Operator guide](docs/usage.md): install, identity, Static and Managed setup, Docker, logs, and troubleshooting
 - [Configuration reference](docs/configuration.md): config shapes, keys, defaults, and validation
+- [Run under a service manager](docs/service-manager.md): the packaged systemd units, credentials, overrides, upgrades, and removal
 - [Upgrading from v0.3 to v0.4](docs/upgrading-v0.3-to-v0.4.md): `run`, target URLs, flags and environment variables, ACME, hostname, and key exchange changes
 - [Upgrading from v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md): CLI, flat config, path, certificate, and telemetry migration
 - [Relay certificates](docs/relay-certificates.md): Relay certificate sources, Endpoint trust, Service certificates, and Relay ACME ownership

@@ -34,6 +34,8 @@ class AurTest < Minitest::Test
       install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
       install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
       install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+      install -Dm644 systemd/runewarp-endpoint.service "${pkgdir}/usr/lib/systemd/system/runewarp-endpoint.service"
+      install -Dm644 systemd/runewarp-relay.service "${pkgdir}/usr/lib/systemd/system/runewarp-relay.service"
     }
   SH
 
@@ -78,8 +80,52 @@ class AurTest < Minitest::Test
       install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
       install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
       install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+      install -Dm644 packaging/systemd/runewarp-endpoint.service "${pkgdir}/usr/lib/systemd/system/runewarp-endpoint.service"
+      install -Dm644 packaging/systemd/runewarp-relay.service "${pkgdir}/usr/lib/systemd/system/runewarp-relay.service"
     }
   SH
+
+  # A release source from before the units existed: a 0.3.0 Cargo.toml and no packaging/systemd.
+  def unit_less_release_source(dir)
+    FileUtils.mkdir_p(dir)
+    cargo_toml = File.read(File.join(REPO_ROOT, "Cargo.toml")).sub(/^version = "[^"]+"/, 'version = "0.3.0"')
+    File.write(File.join(dir, "Cargo.toml"), cargo_toml)
+    dir
+  end
+
+  def strip_unit_lines(pkgbuild)
+    pkgbuild.lines.reject { |line| line.include?("systemd") }.join
+  end
+
+  # Manual Publish recovery renders from newer automation: the release source decides.
+  def test_render_follows_the_unit_less_contract_of_an_older_release_source
+    Dir.mktmpdir("aur-render-unit-less") do |dir|
+      manifest = write_manifest(dir, version: "0.3.0")
+      source = unit_less_release_source(File.join(dir, "source"))
+
+      bin = Runewarp::Aur.render(
+        package: "runewarp-bin", version: "0.3.0", manifest_path: manifest,
+        url_base: "https://github.com/runewarp/runewarp/releases/download/v0.3.0/", repo_root: source
+      )
+      src = Runewarp::Aur.render(package: "runewarp", version: "0.3.0", commit: RELEASE_COMMIT, repo_root: source)
+
+      assert_equal(strip_unit_lines(EXPECTED_BIN_PKGBUILD), bin)
+      assert_equal(strip_unit_lines(EXPECTED_SOURCE_PKGBUILD), src)
+    end
+  end
+
+  def test_render_rejects_a_release_source_missing_either_unit
+    Dir.mktmpdir("aur-render-partial") do |dir|
+      source = unit_less_release_source(File.join(dir, "source"))
+      FileUtils.mkdir_p(File.join(source, "packaging", "systemd"))
+      FileUtils.cp(File.join(REPO_ROOT, "packaging", "systemd", "runewarp-relay.service"), File.join(source, "packaging", "systemd"))
+
+      error = assert_raises(Runewarp::Error) do
+        Runewarp::Aur.render(package: "runewarp", version: "0.3.0", commit: RELEASE_COMMIT, repo_root: source)
+      end
+      assert_includes(error.message, "packaging/systemd is missing runewarp-endpoint.service")
+    end
+  end
 
   def write_manifest(dir, version:, linux_x64: LINUX_X64_SHA, linux_arm: LINUX_ARM_SHA)
     path = File.join(dir, "runewarp-#{version}-sha256sums.txt")
@@ -652,6 +698,9 @@ class AurTest < Minitest::Test
     assert_includes(pkgbuild, "sha256sums=('SKIP')\n")
     assert_includes(pkgbuild, 'RUNEWARP_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --frozen --release')
     refute_includes(pkgbuild, "git describe", "runewarp-git pkgver() must not depend on git describe")
+    %w[runewarp-endpoint.service runewarp-relay.service].each do |unit|
+      assert_includes(pkgbuild, %(install -Dm644 packaging/systemd/#{unit} "${pkgdir}/usr/lib/systemd/system/#{unit}"\n))
+    end
 
     assert_includes(srcinfo, "pkgbase = runewarp-git\n")
     assert_includes(srcinfo, "\tprovides = runewarp\n")

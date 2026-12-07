@@ -13,6 +13,7 @@ mod hostname;
 mod identity;
 #[doc(hidden)]
 pub mod latency_probes;
+mod listener_socket;
 pub mod managed_session;
 mod metrics;
 mod opaque_control_token;

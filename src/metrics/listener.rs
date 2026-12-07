@@ -47,6 +47,36 @@ impl MetricsListener {
                 return None;
             }
         };
+        Self::from_listener(role, config_key, bind_addr, listener, collector)
+    }
+
+    /// Like [`Self::bind`], but binds IPv6 addresses with `IPV6_V6ONLY` (used by the Relay).
+    pub(crate) async fn bind_ipv6_only(
+        role: &'static str,
+        config_key: &'static str,
+        bind_addr: SocketAddr,
+        collector: Arc<dyn Collector>,
+    ) -> Option<Self> {
+        let listener = match crate::listener_socket::bind_tcp_listener(
+            bind_addr,
+            crate::listener_socket::DEFAULT_TCP_BACKLOG,
+        ) {
+            Ok(listener) => listener,
+            Err(error) => {
+                runtime_log::metrics_listener_bind_failed(role, config_key, bind_addr, &error);
+                return None;
+            }
+        };
+        Self::from_listener(role, config_key, bind_addr, listener, collector)
+    }
+
+    fn from_listener(
+        role: &'static str,
+        config_key: &'static str,
+        bind_addr: SocketAddr,
+        listener: TcpListener,
+        collector: Arc<dyn Collector>,
+    ) -> Option<Self> {
         let local_addr = match listener.local_addr() {
             Ok(address) => address,
             Err(error) => {

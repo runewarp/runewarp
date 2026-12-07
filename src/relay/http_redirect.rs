@@ -103,7 +103,11 @@ impl HttpRedirectListeners {
         // Dropping the collection on an error releases every earlier socket.
         let mut listeners = Vec::with_capacity(settings.bind_addrs.len());
         for address in settings.bind_addrs {
-            let listener = TcpListener::bind(address).await.map_err(|source| {
+            let listener = crate::listener_socket::bind_tcp_listener(
+                address,
+                crate::listener_socket::DEFAULT_TCP_BACKLOG,
+            )
+            .map_err(|source| {
                 io::Error::new(
                     source.kind(),
                     format!("failed to bind http-redirect-listeners {address}: {source}"),

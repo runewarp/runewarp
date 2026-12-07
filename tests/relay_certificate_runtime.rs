@@ -293,3 +293,92 @@ backend = "tls://127.0.0.1:1"
     assert!(controller.install_snapshot(snapshot).is_err());
     assert!(controller.status().maintenance, "maintenance is terminal");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_acme_route_observer_proves_ownership_over_ipv6()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let (_, roots) =
+        certificate_support::material("edge.example.test", 1_789_900_000, 1_990_100_000);
+    let policy = CertificateValidation::new(
+        "edge.example.test".try_into().expect("literal hostname"),
+        Arc::new(roots),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    )?;
+    let identity = generate_endpoint_identity()?;
+    fs::create_dir(path.join("acme"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path.join("acme"), fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(
+        path.join("relay.toml"),
+        format!(
+            r#"
+hostname = "edge.example.test"
+
+[acme]
+email = "admin@example.test"
+state-dir = "acme"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
+"#,
+            identity.endpoint_identity
+        ),
+    )?;
+
+    let route = Arc::new(Route(Mutex::new(None)));
+    let ca_tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+    );
+    let mut options = RelayAcmeOptions::new(
+        policy,
+        "https://localhost:1/directory",
+        ca_tls,
+        route.clone(),
+    )?;
+    options.request_ownership_on_start = false;
+    options.retry_interval = Duration::from_millis(20);
+
+    let relay = PreparedRelay::bind_listeners_with_acme(
+        &load_relay_config(&path.join("relay.toml"))?,
+        vec!["[::1]:0".parse()?],
+        vec!["[::1]:0".parse()?],
+        options,
+        runewarp::RelayRuntimeGeneration::generate(),
+    )
+    .await?;
+    let visitor_addr = relay.visitor_addr()?;
+    assert!(visitor_addr.is_ipv6(), "expected IPv6 visitor listener");
+    let controller = relay.certificate_controller().expect("ACME controller");
+    let relay_task = tokio::spawn(relay.run());
+
+    *route.0.lock().unwrap() = Some(visitor_addr);
+    controller.request_ownership();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = controller.status();
+        if status.owns_acme
+            && status.driving_acme
+            && status.route_version.as_deref() == Some("ingress-v1")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for IPv6 ACME route proof; status={status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    relay_task.abort();
+    Ok(())
+}

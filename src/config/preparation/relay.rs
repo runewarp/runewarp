@@ -77,14 +77,50 @@ impl RelayRuntimeArgs {
     }
 }
 
+/// One prepared Relay listener entry before socket-address validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedListenerAddress {
+    pub(crate) address: String,
+    pub(crate) implicit_default: bool,
+}
+
+impl PreparedListenerAddress {
+    pub(crate) fn explicit(address: String) -> Self {
+        Self {
+            address,
+            implicit_default: false,
+        }
+    }
+
+    pub(crate) fn implicit_default(address: &str) -> Self {
+        Self {
+            address: address.to_owned(),
+            implicit_default: true,
+        }
+    }
+}
+
+fn prepare_defaulted_listeners(raw: Option<Vec<String>>) -> Vec<PreparedListenerAddress> {
+    match raw {
+        Some(values) => values
+            .into_iter()
+            .map(PreparedListenerAddress::explicit)
+            .collect(),
+        None => vec![
+            PreparedListenerAddress::implicit_default("0.0.0.0:443"),
+            PreparedListenerAddress::implicit_default("[::]:443"),
+        ],
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedRelayConfig {
     pub(crate) hostname: Option<String>,
     pub(crate) log_level: LogLevel,
     pub(crate) log_format: LogFormat,
     pub(crate) trace_export: Option<crate::TraceExportConfig>,
-    pub(crate) visitor_listeners: Vec<String>,
-    pub(crate) tunnel_listeners: Vec<String>,
+    pub(crate) visitor_listeners: Vec<PreparedListenerAddress>,
+    pub(crate) tunnel_listeners: Vec<PreparedListenerAddress>,
     pub(crate) readiness_listeners: Option<Vec<String>>,
     pub(crate) metrics_listeners: Option<Vec<String>>,
     pub(crate) http_redirect_listeners: Option<Vec<String>>,
@@ -268,12 +304,8 @@ fn prepare_raw_relay_config_with_defaults(
         log_level: raw.log_level.unwrap_or_default(),
         log_format: raw.log_format.unwrap_or_default(),
         trace_export,
-        visitor_listeners: raw
-            .visitor_listeners
-            .unwrap_or_else(|| vec!["0.0.0.0:443".to_owned()]),
-        tunnel_listeners: raw
-            .tunnel_listeners
-            .unwrap_or_else(|| vec!["0.0.0.0:443".to_owned()]),
+        visitor_listeners: prepare_defaulted_listeners(raw.visitor_listeners),
+        tunnel_listeners: prepare_defaulted_listeners(raw.tunnel_listeners),
         readiness_listeners: raw.readiness_listeners,
         metrics_listeners: raw.metrics_listeners,
         http_redirect_listeners: raw.http_redirect_listeners,
@@ -598,8 +630,20 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 
         assert_eq!(prepared.hostname, Some("relay.example.test".to_owned()));
         assert_eq!(prepared.log_level, LogLevel::Info);
-        assert_eq!(prepared.visitor_listeners, vec!["0.0.0.0:443".to_owned()]);
-        assert_eq!(prepared.tunnel_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(
+            prepared.visitor_listeners,
+            vec![
+                super::PreparedListenerAddress::implicit_default("0.0.0.0:443"),
+                super::PreparedListenerAddress::implicit_default("[::]:443"),
+            ]
+        );
+        assert_eq!(
+            prepared.tunnel_listeners,
+            vec![
+                super::PreparedListenerAddress::implicit_default("0.0.0.0:443"),
+                super::PreparedListenerAddress::implicit_default("[::]:443"),
+            ]
+        );
         assert_eq!(prepared.readiness_listeners, None);
         assert_eq!(prepared.metrics_listeners, None);
         assert_eq!(prepared.graceful_shutdown_duration, "60s");
@@ -820,8 +864,20 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
             manual.manual_key_file,
             Some(PreparedValue::Ready(default_key_file))
         );
-        assert_eq!(manual.visitor_listeners, vec!["0.0.0.0:443".to_owned()]);
-        assert_eq!(manual.tunnel_listeners, vec!["0.0.0.0:443".to_owned()]);
+        assert_eq!(
+            manual.visitor_listeners,
+            vec![
+                super::PreparedListenerAddress::implicit_default("0.0.0.0:443"),
+                super::PreparedListenerAddress::implicit_default("[::]:443"),
+            ]
+        );
+        assert_eq!(
+            manual.tunnel_listeners,
+            vec![
+                super::PreparedListenerAddress::implicit_default("0.0.0.0:443"),
+                super::PreparedListenerAddress::implicit_default("[::]:443"),
+            ]
+        );
         assert_eq!(manual.readiness_listeners, None);
         assert_eq!(manual.graceful_shutdown_duration, "60s");
 
@@ -934,9 +990,16 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 
         assert_eq!(
             prepared.visitor_listeners,
-            vec!["127.0.0.1:8443".to_owned()]
+            vec![super::PreparedListenerAddress::explicit(
+                "127.0.0.1:8443".to_owned()
+            )]
         );
-        assert_eq!(prepared.tunnel_listeners, vec!["127.0.0.1:9443".to_owned()]);
+        assert_eq!(
+            prepared.tunnel_listeners,
+            vec![super::PreparedListenerAddress::explicit(
+                "127.0.0.1:9443".to_owned()
+            )]
+        );
         assert_eq!(
             prepared.readiness_listeners,
             Some(vec!["127.0.0.1:9000".to_owned()])
@@ -945,6 +1008,37 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         assert_eq!(
             prepared.acme.expect("acme").state_directory,
             PreparedDirectory::Explicit(tempdir.path().join("nested").join("acme-state"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_default_addresses_are_not_marked_implicit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join("relay.toml");
+        fs::write(
+            &path,
+            r#"
+hostname = "relay.example.test"
+visitor-listeners = ["0.0.0.0:443", "[::]:443"]
+tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
+"#,
+        )?;
+        let prepared = prepare_relay_config_from_path(&path)?;
+        assert_eq!(
+            prepared.visitor_listeners,
+            vec![
+                super::PreparedListenerAddress::explicit("0.0.0.0:443".to_owned()),
+                super::PreparedListenerAddress::explicit("[::]:443".to_owned()),
+            ]
+        );
+        assert_eq!(
+            prepared.tunnel_listeners,
+            vec![
+                super::PreparedListenerAddress::explicit("0.0.0.0:443".to_owned()),
+                super::PreparedListenerAddress::explicit("[::]:443".to_owned()),
+            ]
         );
         Ok(())
     }

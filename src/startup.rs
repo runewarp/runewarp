@@ -91,7 +91,32 @@ impl PreparedRelay {
         .await
     }
 
-    /// Bind as Relay runtime `generation`.
+    /// Bind using the listeners prepared on `config`, preserving implicit-default provenance
+    /// so an implicit default IPv6 entry can be skipped on an IPv4-only host.
+    pub(crate) async fn bind_configured_with_acme_options(
+        config: &RelayConfig,
+        acme_options: Option<RelayAcmeOptions>,
+        generation: RelayRuntimeGeneration,
+    ) -> Result<Self, RelayStartupError> {
+        let visitor_targets = configured_listener_targets(
+            &config.visitor_bind_addresses,
+            &config.visitor_listener_targets,
+        );
+        let tunnel_targets = configured_listener_targets(
+            &config.tunnel_connection_bind_addresses,
+            &config.tunnel_listener_targets,
+        );
+        Self::bind_targets_with_acme_options(
+            config,
+            visitor_targets,
+            tunnel_targets,
+            acme_options,
+            generation,
+        )
+        .await
+    }
+
+    /// Bind as Relay runtime `generation`. Caller-supplied addresses are always treated as explicit.
     pub(crate) async fn bind_with_acme_options(
         config: &RelayConfig,
         visitor_bind_addrs: Vec<SocketAddr>,
@@ -99,6 +124,34 @@ impl PreparedRelay {
         acme_options: Option<RelayAcmeOptions>,
         generation: RelayRuntimeGeneration,
     ) -> Result<Self, RelayStartupError> {
+        let visitor_targets = visitor_bind_addrs
+            .into_iter()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect();
+        let tunnel_targets = tunnel_bind_addrs
+            .into_iter()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect();
+        Self::bind_targets_with_acme_options(
+            config,
+            visitor_targets,
+            tunnel_targets,
+            acme_options,
+            generation,
+        )
+        .await
+    }
+
+    async fn bind_targets_with_acme_options(
+        config: &RelayConfig,
+        visitor_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+        tunnel_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+        acme_options: Option<RelayAcmeOptions>,
+        generation: RelayRuntimeGeneration,
+    ) -> Result<Self, RelayStartupError> {
+        let visitor_bind_addrs: Vec<SocketAddr> =
+            visitor_targets.iter().map(|t| t.address).collect();
+        let tunnel_bind_addrs: Vec<SocketAddr> = tunnel_targets.iter().map(|t| t.address).collect();
         if acme_options.is_some()
             && !matches!(config.certificate, RelayCertificateConfig::Acme { .. })
         {
@@ -190,7 +243,7 @@ impl PreparedRelay {
                 (quic_server_config, Some(controller))
             }
         };
-        let relay = Relay::bind_with_proxy_and_certificate(
+        let relay = Relay::bind_with_listener_targets(
             RelayBindConfig {
                 visitor_bind_addrs,
                 tunnel_connection_bind_addrs: tunnel_bind_addrs,
@@ -204,6 +257,8 @@ impl PreparedRelay {
                 quic_server_config,
                 admission: config.admission,
             },
+            visitor_targets,
+            tunnel_targets,
             config.visitor_proxy_protocol,
             config.visitor_proxy_trusted_networks.clone(),
             acme_runtime.clone(),
@@ -880,6 +935,26 @@ impl PreparedEndpoint {
             instance.stop_acme().await;
         }
         result
+    }
+}
+
+fn configured_listener_targets(
+    addresses: &[SocketAddr],
+    prepared_targets: &[crate::listener_socket::ListenerBindTarget],
+) -> Vec<crate::listener_socket::ListenerBindTarget> {
+    if prepared_targets.len() == addresses.len()
+        && prepared_targets
+            .iter()
+            .zip(addresses)
+            .all(|(target, addr)| target.address == *addr)
+    {
+        prepared_targets.to_vec()
+    } else {
+        addresses
+            .iter()
+            .copied()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect()
     }
 }
 
@@ -1690,6 +1765,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -1726,6 +1807,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse().unwrap(),
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse().unwrap(),
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -2325,6 +2412,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -2562,6 +2655,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:0".parse().unwrap(),
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:0".parse().unwrap(),
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -2596,6 +2695,191 @@ mod tests {
             directory.join(RELAY_KEY_FILENAME),
             signing_key.serialize_pem(),
         )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_startup_skips_implicit_ipv6_default_with_warning_and_fails_explicit_ipv6_with_rollback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+
+        use crate::RelayRuntimeGeneration;
+        use crate::private_permissions::test_support::captured_warnings_async;
+
+        let tempdir = tempfile::tempdir()?;
+        write_manual_relay_certificate(tempdir.path())?;
+        let default_path = tempdir.path().join("default-relay.toml");
+        fs::write(
+            &default_path,
+            format!(
+                r#"
+hostname = "tunnel.example.test"
+cert-file = "{RELAY_CERT_FILENAME}"
+key-file = "{RELAY_KEY_FILENAME}"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+"#
+            ),
+        )?;
+        let default_config = crate::load_relay_config(&default_path)?;
+
+        let ipv4_only_tcp = |addr: SocketAddr| {
+            if addr.is_ipv6() {
+                Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "ipv6 disabled in test host",
+                ))
+            } else {
+                crate::listener_socket::bind_tcp_listener(
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                    crate::listener_socket::DEFAULT_TCP_BACKLOG,
+                )
+            }
+        };
+        let ipv4_only_udp = |addr: SocketAddr| {
+            if addr.is_ipv6() {
+                Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "ipv6 disabled in test host",
+                ))
+            } else {
+                crate::listener_socket::bind_udp_socket(SocketAddr::from(([127, 0, 0, 1], 0)))
+            }
+        };
+
+        // Omitted listener keys: config-driven startup skips implicit [::]:443 with warnings and
+        // leaves the IPv4 visitor and tunnel listeners bound.
+        let (result, warnings) =
+            captured_warnings_async(crate::relay::with_listener_bind_overrides(
+                ipv4_only_tcp,
+                ipv4_only_udp,
+                crate::RelayRuntime::prepare_configured(
+                    &default_config,
+                    RelayRuntimeGeneration::generate(),
+                ),
+            ))
+            .await;
+        let runtime = result.map_err(|err| err.to_string())?;
+        assert_eq!(runtime.visitor_addrs()?.len(), 1);
+        assert!(runtime.visitor_addr()?.is_ipv4());
+        assert_eq!(runtime.tunnel_addrs()?.len(), 1);
+        assert!(runtime.tunnel_addr()?.is_ipv4());
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("config-key=visitor-listeners")
+                    && line.contains("bind-address=[::]:443")),
+            "expected visitor-listeners IPv6 skip warning: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("config-key=tunnel-listeners")
+                    && line.contains("bind-address=[::]:443")),
+            "expected tunnel-listeners IPv6 skip warning: {warnings:?}"
+        );
+        drop(runtime);
+
+        // Caller-supplied addresses passed to prepare_listeners are always explicit even when
+        // they equal the defaults, so they must fail rather than skip.
+        let (explicit_call_result, explicit_call_warnings) =
+            captured_warnings_async(crate::relay::with_listener_bind_overrides(
+                ipv4_only_tcp,
+                ipv4_only_udp,
+                crate::RelayRuntime::prepare_listeners(
+                    &default_config,
+                    default_config.visitor_bind_addresses.clone(),
+                    default_config.tunnel_connection_bind_addresses.clone(),
+                    RelayRuntimeGeneration::generate(),
+                ),
+            ))
+            .await;
+        assert!(
+            explicit_call_result.is_err(),
+            "explicitly passed listener addresses must never inherit implicit skip"
+        );
+        assert!(
+            !explicit_call_warnings
+                .iter()
+                .any(|line| line.contains("relay default IPv6 listener skipped")),
+            "explicitly passed addresses must not emit skip warning: {explicit_call_warnings:?}"
+        );
+
+        // Explicit ["0.0.0.0:443", "[::]:443"] in relay.toml must fail startup on IPv6 error
+        // and roll back the earlier IPv4 reservation (verified by rebinding the same IPv4 addr).
+        let explicit_path = tempdir.path().join("explicit-relay.toml");
+        fs::write(
+            &explicit_path,
+            format!(
+                r#"
+hostname = "tunnel.example.test"
+cert-file = "{RELAY_CERT_FILENAME}"
+key-file = "{RELAY_KEY_FILENAME}"
+visitor-listeners = ["0.0.0.0:443", "[::]:443"]
+tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+"#
+            ),
+        )?;
+        let explicit_config = crate::load_relay_config(&explicit_path)?;
+        let bound_ipv4 = Arc::new(Mutex::new(None::<SocketAddr>));
+        let bound_ipv4_for_bind = bound_ipv4.clone();
+        let (explicit_result, explicit_warnings) =
+            captured_warnings_async(crate::relay::with_listener_bind_overrides(
+                move |addr| {
+                    if addr.is_ipv6() {
+                        Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "ipv6 disabled in test host",
+                        ))
+                    } else {
+                        let listener = crate::listener_socket::bind_tcp_listener(
+                            SocketAddr::from(([127, 0, 0, 1], 0)),
+                            crate::listener_socket::DEFAULT_TCP_BACKLOG,
+                        )?;
+                        *bound_ipv4_for_bind.lock().unwrap() = Some(listener.local_addr()?);
+                        Ok(listener)
+                    }
+                },
+                ipv4_only_udp,
+                crate::RelayRuntime::prepare_configured(
+                    &explicit_config,
+                    RelayRuntimeGeneration::generate(),
+                ),
+            ))
+            .await;
+        let error = match explicit_result {
+            Ok(_) => panic!("explicit IPv6 bind failure must stop startup"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("failed to bind visitor-listeners [::]:443:"),
+            "unexpected explicit IPv6 failure: {error}"
+        );
+        assert!(
+            !explicit_warnings
+                .iter()
+                .any(|line| line.contains("relay default IPv6 listener skipped")),
+            "explicit IPv6 failure must not emit skip warning: {explicit_warnings:?}"
+        );
+        let released_ipv4 = bound_ipv4
+            .lock()
+            .unwrap()
+            .expect("IPv4 listener bound before IPv6 failed");
+        let rebound = std::net::TcpListener::bind(released_ipv4);
+        assert!(
+            rebound.is_ok(),
+            "earlier IPv4 listener {released_ipv4} must be released on rollback: {:?}",
+            rebound.err()
+        );
         Ok(())
     }
 }

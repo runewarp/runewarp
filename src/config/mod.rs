@@ -96,6 +96,10 @@ pub struct RelayConfig {
     pub certificate: RelayCertificateConfig,
     pub visitor_bind_addresses: Vec<SocketAddr>,
     pub tunnel_connection_bind_addresses: Vec<SocketAddr>,
+    /// Per-entry bind metadata recording whether each Visitor listener came from the default.
+    pub(crate) visitor_listener_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+    /// Per-entry bind metadata recording whether each Tunnel listener came from the default.
+    pub(crate) tunnel_listener_targets: Vec<crate::listener_socket::ListenerBindTarget>,
     /// Optional probe-only TCP readiness listeners; empty keeps readiness listeners off.
     pub readiness_bind_addresses: Vec<SocketAddr>,
     /// Optional Prometheus scrape listeners; empty keeps metrics off.
@@ -615,10 +619,18 @@ fn validate_prepared_relay_config(
         }),
     };
 
-    let visitor_bind_addresses =
-        validate_socket_addresses_field("visitor-listeners", visitor_listeners, &mut messages);
-    let tunnel_connection_bind_addresses =
-        validate_socket_addresses_field("tunnel-listeners", tunnel_listeners, &mut messages);
+    let (visitor_bind_addresses, visitor_listener_targets) =
+        validate_prepared_listener_addresses_field(
+            "visitor-listeners",
+            visitor_listeners,
+            &mut messages,
+        );
+    let (tunnel_connection_bind_addresses, tunnel_listener_targets) =
+        validate_prepared_listener_addresses_field(
+            "tunnel-listeners",
+            tunnel_listeners,
+            &mut messages,
+        );
     let readiness_bind_addresses = match readiness_listeners {
         Some(listeners) => {
             validate_socket_addresses_field("readiness-listeners", listeners, &mut messages)
@@ -816,6 +828,8 @@ fn validate_prepared_relay_config(
             certificate: certificate.expect("validated relay certificate settings"),
             visitor_bind_addresses,
             tunnel_connection_bind_addresses,
+            visitor_listener_targets,
+            tunnel_listener_targets,
             readiness_bind_addresses,
             metrics_bind_addresses,
             http_redirect_bind_addresses,
@@ -1557,6 +1571,38 @@ fn validate_unique_relay_addresses(relay_addresses: &[RelayAddress], messages: &
             ));
         }
     }
+}
+
+fn validate_prepared_listener_addresses_field(
+    field_name: &str,
+    entries: Vec<preparation::PreparedListenerAddress>,
+    messages: &mut Vec<String>,
+) -> (
+    Vec<SocketAddr>,
+    Vec<crate::listener_socket::ListenerBindTarget>,
+) {
+    if !(1..=8).contains(&entries.len()) {
+        messages.push(format!(
+            "{field_name} must contain 1 to 8 distinct addresses"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(entries.len());
+    let mut targets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(address) = validate_socket_address_field(field_name, entry.address, messages) {
+            parsed.push(address);
+            targets.push(crate::listener_socket::ListenerBindTarget {
+                address,
+                implicit_default: entry.implicit_default,
+            });
+        }
+    }
+    if let Err(message) = validate_bind_addresses(field_name, &parsed)
+        && !messages.contains(&message)
+    {
+        messages.push(message);
+    }
+    (parsed, targets)
 }
 
 fn validate_socket_addresses_field(

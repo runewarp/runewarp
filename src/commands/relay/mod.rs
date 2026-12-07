@@ -54,14 +54,7 @@ async fn serve(
     config: runewarp::RelayConfig,
     generation: runewarp::RelayRuntimeGeneration,
 ) -> CommandResult {
-    let relay = match RelayRuntime::prepare_listeners(
-        &config,
-        config.visitor_bind_addresses.clone(),
-        config.tunnel_connection_bind_addresses.clone(),
-        generation,
-    )
-    .await
-    {
+    let relay = match RelayRuntime::prepare_configured(&config, generation).await {
         Ok(relay) => relay,
         Err(error) => return Err(logged_runtime_failure(error)),
     };

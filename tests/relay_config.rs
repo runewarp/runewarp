@@ -33,8 +33,8 @@ fn relay_config_defaults_and_accepts_listener_arrays() -> Result<(), Box<dyn std
     for (bindings, visitor, tunnel, readiness, metrics, redirect) in [
         (
             "",
-            vec!["0.0.0.0:443"],
-            vec!["0.0.0.0:443"],
+            vec!["0.0.0.0:443", "[::]:443"],
+            vec!["0.0.0.0:443", "[::]:443"],
             vec![],
             vec![],
             vec![],

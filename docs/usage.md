@@ -367,7 +367,7 @@ NAT64 does not help here. NAT64 lets IPv6-only clients reach IPv4 servers, which
 
 ### Relay ACME reachability
 
-Every address family advertised in DNS for the Relay hostname must reach the Relay on TCP 443 for Relay ACME to succeed. The same applies to each Public hostname that uses Endpoint ACME. Let's Encrypt prefers IPv6 when an `AAAA` record exists, so a stale `AAAA` record or a firewall blocking inbound TCP 443 over IPv6 breaks TLS-ALPN-01 validation even while IPv4 works.
+Every address family advertised in DNS for the Relay hostname must reach the Relay on TCP 443 for reliable Relay ACME validation. The same applies to each Public hostname that uses Endpoint ACME. Let's Encrypt prefers IPv6 when an `AAAA` record exists, so a stale `AAAA` record or a firewall blocking inbound TCP 443 over IPv6 can break TLS-ALPN-01 validation even while IPv4 works.
 
 Every IPv6 listener in Runewarp sets `IPV6_V6ONLY` on every OS, so a lone `[::]:443` accepts IPv6 only. On a dual-stack host that sets custom listeners, list both the IPv4 and IPv6 addresses in `visitor-listeners` and `tunnel-listeners`.
 
@@ -400,13 +400,13 @@ On an IPv6-only host at `2001:db8::10`:
 
 ### No purchased domain with deSEC
 
-If you do not own a domain, register a free `<name>.dedyn.io` zone at [deSEC](https://desec.io/). `dedyn.io` is on the Public Suffix List, so Let's Encrypt gives your `<name>.dedyn.io` zone its own rate limit instead of sharing one across all `dedyn.io` users. Both Relay ACME and Endpoint ACME work under that limit.
+If you already hold a `<name>.dedyn.io` zone at [deSEC](https://desec.io/), you can run Runewarp without buying a domain. deSEC has suspended new `.dedyn.io` registrations until further notice; if you do not have an existing zone, use [Account-free setup with `sslip.io`](#account-free-setup-with-sslipio) below or bring your own domain. `dedyn.io` is on the Public Suffix List, so Let's Encrypt gives your `<name>.dedyn.io` zone its own rate limit instead of sharing one across all `dedyn.io` users. Both Relay ACME and Endpoint ACME work under that limit.
 
 Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`, so keep the Relay and your Services on separate names under your zone, such as `relay.myhome.dedyn.io` and `app.myhome.dedyn.io`:
 
-1. Create `<name>.dedyn.io` in deSEC, such as `myhome.dedyn.io`.
+1. Open your existing `<name>.dedyn.io` zone in deSEC, such as `myhome.dedyn.io`.
 2. Add an `AAAA` record for `relay.myhome.dedyn.io` pointing to the Relay host's IPv6 address, plus an `A` record if the Relay is dual-stack.
-3. Add a `CNAME` record for `app.myhome.dedyn.io` pointing to `relay.myhome.dedyn.io.`. To avoid adding a record per Service later, add a wildcard `CNAME` with `subname` set to `*` and target `relay.myhome.dedyn.io.` in the deSEC console or via the REST API at `POST https://desec.io/api/v1/domains/myhome.dedyn.io/rrsets/`; the explicit `relay` record still takes precedence over the wildcard. The legacy `https://update.dedyn.io/` dynamic-DNS endpoint updates `A` and `AAAA` records on the base domain, accepts `myipv4=<ip>&myipv6=<ip>` or `preserve` so updating one family does not clear the other, and does not accept `*`.
+3. Add a `CNAME` record for `app.myhome.dedyn.io` pointing to `relay.myhome.dedyn.io.`.
 4. Write `~/.config/runewarp/relay.toml` on the Relay host. On an IPv6-only host, add `visitor-listeners = ["[::]:443"]` and `tunnel-listeners = ["[::]:443"]`:
 
    ```toml
@@ -430,10 +430,10 @@ Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`
 
 To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io/), which resolves any hostname containing an IP address directly to that IP:
 
-- For IPv6, replace each `:` with `-` so `::` becomes `--`, and never use dots in the address label. `2001:db8::10` becomes `2001-db8--10.sslip.io`, and you can prepend distinct labels such as `relay.2001-db8--10.sslip.io` and `app.2001-db8--10.sslip.io`.
+- For IPv6, replace each `:` with `-` so `::` becomes `--`, and never use dots in the address label. If the address ends in `::`, spell out the trailing zero before substituting so the label does not end in a hyphen, such as `2001-db8--0.sslip.io` for `2001:db8::`. `2001:db8::10` becomes `2001-db8--10.sslip.io`, and you can prepend distinct labels such as `relay.2001-db8--10.sslip.io` and `app.2001-db8--10.sslip.io`.
 - For IPv4, use dashes or dots, such as `relay.203-0-113-10.sslip.io` and `app.203-0-113-10.sslip.io`.
 
-`sslip.io` is not on the Public Suffix List, so all `sslip.io` users share one Let's Encrypt limit of 50 certificates per 7 days. Public ACME issuance on `sslip.io` fails whenever other users exhaust that pool. Keep Let's Encrypt out of the Relay link by using a self-signed Relay certificate and Endpoint `ca-file`:
+`sslip.io` is not on the Public Suffix List, so all `sslip.io` users share one suffix-wide Let's Encrypt rate-limit pool. Public ACME issuance on `sslip.io` fails unpredictably whenever other users exhaust that pool. Keep Let's Encrypt out of the Relay link by using a self-signed Relay certificate and Endpoint `ca-file`:
 
 1. On the Relay host, generate a self-signed certificate for the Relay's `sslip.io` hostname:
 
@@ -441,9 +441,9 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
    runewarp relay cert --hostname relay.2001-db8--10.sslip.io
    ```
 
-   This writes `~/.local/share/runewarp/relay.crt` and `relay.key`. Copy `relay.crt` to the Endpoint host.
+   This writes `relay.crt` and `relay.key` in the data directory, `~/.local/share/runewarp/` by default, and prints their paths. Copy the printed `relay.crt` to the Endpoint host.
 
-2. Write `~/.config/runewarp/relay.toml` without `[acme]`, so the Relay loads the default `relay.crt` and `relay.key`. On a dual-stack host, omit the listener lines to use the defaults:
+2. Write `~/.config/runewarp/relay.toml` without `[acme]`, so the Relay loads the default `relay.crt` and `relay.key`. Keep the explicit IPv6-only `visitor-listeners` and `tunnel-listeners` lines only on an IPv6-only host; omit them on dual-stack or IPv4-only hosts to use the defaults:
 
    ```toml
    hostname = "relay.2001-db8--10.sslip.io"
@@ -467,7 +467,7 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
      --service app.2001-db8--10.sslip.io=tls://127.0.0.1:8443
    ```
 
-   If you pass `--acme` for a `tcp://` Service on `sslip.io`, it hits the same shared 50-certificates-per-7-days Let's Encrypt limit; switch to a `dedyn.io` zone or your own domain for reliable public ACME.
+   If you pass `--acme` for a `tcp://` Service on `sslip.io`, it draws from the same shared `sslip.io` Let's Encrypt rate-limit pool; use an existing `dedyn.io` zone or your own domain for reliable public ACME.
 
 ## Services from flags
 

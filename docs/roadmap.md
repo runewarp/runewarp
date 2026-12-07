@@ -9,7 +9,7 @@ Status terms are intentionally broad:
 
 ## Current baseline
 
-Runewarp ships TLS-over-TCP ingress through a public Relay and outbound QUIC Tunnel connections to Endpoints. It supports static and Managed-session configuration, explicit Public-hostname authorization, Endpoint-side passthrough or Terminate mode, pooled Endpoint instances, static fanout, readiness, bounded graceful shutdown, ACME and manual trust paths, and multi-architecture container publication.
+Runewarp ships TLS-over-TCP ingress through a public Relay and outbound QUIC Tunnel connections to Endpoints. It supports static and Managed-session configuration, explicit Public-hostname authorization, Endpoint-side passthrough or Terminate mode, pooled Endpoint instances, static fanout, readiness, bounded graceful shutdown, ACME and manual trust paths, multi-architecture container publication, and documented service-manager operation: hardened systemd units in the Linux packages and a `brew services` Endpoint on macOS (see the [service-manager guide](service-manager.md)).
 
 See [architecture](architecture.md), [protocol](protocol.md), and [configuration](configuration.md) for implemented behavior.
 
@@ -45,7 +45,6 @@ Visitor HTTP/3 QUIC passthrough needs its own UDP listener configuration key. A 
 
 - validated live config reload with explicit in-flight behavior
 - `config show`, `config init`, and `config edit` workflows
-- documented service-manager operation before any background-process CLI surface: Linux packages ship hardened systemd units with a [service-manager guide](service-manager.md); a Homebrew service on macOS is next
 - shorter Endpoint startup forms, such as positional `HOST=TARGET` arguments
 - IP-literal Relay addresses; deferred because Visitors need DNS names for SNI anyway, and `sslip.io` with a self-signed Relay certificate covers an IP-only Relay link today
 - clearer external/NAT port mapping and later per-hostname public ports; Relay listeners already support multiple IPv4/IPv6 addresses and configurable ports through `visitor-listeners` and `tunnel-listeners`

@@ -516,6 +516,7 @@ class WorkflowContractTest < Minitest::Test
       render-release-notes
       resolve-images-lineage
       resolve-release-metadata
+      smoke-homebrew-service
       stage-github-release
       test-automation
       validate-release-gates
@@ -896,10 +897,21 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(validate_run, "brew install")
     assert_includes(validate_run, "brew test")
     assert_includes(validate_run, "brew audit --strict")
+    assert_homebrew_style_and_macos_service_smoke(validate_run)
     assert_includes(validate_run, "brew uninstall")
 
     assert_includes(stage["needs"], "homebrew-candidate")
     assert_includes(stage["if"], "needs.homebrew-candidate.result == 'success'")
+  end
+
+  # Style and audit run on every target; the live `brew services` run needs launchd, so only
+  # macOS runs it, between install and uninstall.
+  def assert_homebrew_style_and_macos_service_smoke(run)
+    assert_includes(run, "brew style runewarp/candidate/runewarp")
+    smoke = "./scripts/smoke-homebrew-service --formula runewarp/candidate/runewarp"
+    assert_includes(run, "if [ \"$RUNNER_OS\" = \"macOS\" ]; then\n  #{smoke}\nfi")
+    assert_operator(run.index("brew install runewarp/candidate/runewarp"), :<, run.index(smoke))
+    assert_operator(run.index(smoke), :<, run.index("brew uninstall runewarp/candidate/runewarp"))
   end
 
   def test_archive_check_runs_homebrew_candidate_and_head_on_formula_change_and_weekly_schedule
@@ -913,6 +925,8 @@ class WorkflowContractTest < Minitest::Test
       scripts/render-homebrew-formula
       scripts/publish-homebrew-tap
       scripts/lib/runewarp/homebrew.rb
+      scripts/smoke-homebrew-service
+      scripts/lib/runewarp/homebrew_service_smoke.rb
     ].each do |path|
       assert_includes(paths, path)
     end
@@ -929,6 +943,9 @@ class WorkflowContractTest < Minitest::Test
       ],
       candidate.dig("strategy", "matrix", "include")
     )
+    candidate_run = steps_named(candidate).fetch("Validate Homebrew candidate formula")["run"]
+    assert_includes(candidate_run, "brew audit --strict")
+    assert_homebrew_style_and_macos_service_smoke(candidate_run)
 
     head_job = jobs.fetch("homebrew-head")
     assert_equal(

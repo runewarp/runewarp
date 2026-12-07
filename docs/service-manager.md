@@ -7,7 +7,9 @@ The `.deb`, `.rpm` and AUR packages install two systemd units. Each unit runs on
 | `runewarp-endpoint.service` | `runewarp run -c /etc/runewarp/config.toml` | `/etc/runewarp/config.toml` and the identity key credential | `/var/lib/runewarp-endpoint` |
 | `runewarp-relay.service` | `runewarp relay -c /etc/runewarp/relay.toml` | `/etc/runewarp/relay.toml` | `/var/lib/runewarp-relay` |
 
-Linux release tarballs carry the same files under `systemd/`. Both units run `/usr/bin/runewarp`, so if you install from a tarball, put the binary there or change `ExecStart=` in an override. Homebrew installs no service.
+Linux release tarballs carry the same files under `systemd/`. Both units run `/usr/bin/runewarp`, so if you install from a tarball, put the binary there or change `ExecStart=` in an override.
+
+On macOS, the Homebrew formula runs the Endpoint as a login service instead: see [macOS with Homebrew](#macos-with-homebrew). Homebrew on Linux installs no service, so use the `.deb`, `.rpm` or AUR package there.
 
 ## Contents
 
@@ -19,6 +21,7 @@ Linux release tarballs carry the same files under `systemd/`. Both units run `/u
 - [Network](#network)
 - [Lifecycle](#lifecycle)
 - [Overrides and logs](#overrides-and-logs)
+- [macOS with Homebrew](#macos-with-homebrew)
 
 ## What the units do
 
@@ -168,3 +171,57 @@ ExecStart=/usr/local/bin/runewarp run -c /etc/runewarp/config.toml
 `systemctl edit` reloads systemd for you. Restart the unit to apply the change. `systemctl cat runewarp-endpoint` shows the unit with its drop-ins.
 
 Logs go to the journal: `journalctl -u runewarp-relay` for one unit, `-f` to follow, and `-b` for the current boot. Set `log-format = "json"` for one JSON object per line. See [Runtime logs](usage.md#runtime-logs).
+
+## macOS with Homebrew
+
+On macOS, `brew services` runs the Endpoint as a launchd agent: as your user, while you're logged in, with `runewarp run` and no flags. There is no Relay service on macOS.
+
+launchd starts the agent with `HOME` set and no `XDG_*` variables, so the service reads the CLI's default paths:
+
+| File | Path |
+| --- | --- |
+| Config | `~/.config/runewarp/config.toml` |
+| Identity key | `~/.local/share/runewarp/identity.key` |
+| ACME state | `~/.local/state/runewarp/acme/` |
+| Log (stdout and stderr) | `$(brew --prefix)/var/log/runewarp.log`, which is `/opt/homebrew/var/log/runewarp.log` on Apple silicon |
+
+If your shell sets `XDG_CONFIG_HOME` or `XDG_DATA_HOME`, unset them for the commands below so the CLI writes where the service reads. The service doesn't see your shell's `RUNEWARP_*` variables either, so put settings in the config file.
+
+1. Install, create the identity key and print its fingerprint:
+
+   ```bash
+   brew install runewarp/tap/runewarp
+   runewarp identity init
+   runewarp identity show
+   ```
+
+2. Register the fingerprint, as for the [systemd Endpoint](#endpoint).
+
+3. Write `~/.config/runewarp/config.toml`. Static:
+
+   ```toml
+   relays = ["relay.example.com"]
+
+   [[service]]
+   backend = "tls://127.0.0.1:8443"
+   ```
+
+   Managed: set `control` instead of `relays`. The service uses the default identity key, so leave `identity-key` unset.
+
+4. Start it and register it to start at login:
+
+   ```bash
+   brew services start runewarp
+   tail -f "$(brew --prefix)/var/log/runewarp.log"
+   ```
+
+   The Endpoint logs the same readiness lines as under systemd. `brew services info runewarp` shows whether it's running.
+
+How the service behaves:
+
+- **Login, not boot.** The agent starts when you log in and stops when you log out. On a headless Mac, turn on automatic login so the Endpoint comes back after a reboot. `brew services run runewarp` starts it now without registering it for login.
+- **Restarts.** launchd restarts the Endpoint whenever it exits, waiting 10 seconds between starts. A missing or invalid config exits at once, so the same error repeats in the log every 10 seconds until you fix the file.
+- **Stop.** `brew services stop runewarp` sends `SIGTERM`, which starts a graceful drain ([Shutdown](usage.md#shutdown)), and unregisters the agent from login. launchd waits 90 seconds, longer than the default `graceful-shutdown-duration` of `60s`, then kills the process. Homebrew can't change that timeout, so keep `graceful-shutdown-duration` under 90 seconds. `brew services stop` itself returns after 60 seconds while launchd keeps waiting; add `--max-wait 0` to wait until the Endpoint exits.
+- **Upgrade.** `brew upgrade runewarp` replaces the binary but doesn't restart the running Endpoint. Run `brew services restart runewarp` to drain and start the new version.
+- **Logs.** Nothing rotates `runewarp.log`. Set `log-format = "json"` for one JSON object per line, and truncate the file when it grows too large.
+- **Remove.** Run `brew services stop runewarp` before `brew uninstall runewarp`. Uninstalling leaves your config, identity key, ACME state and log in place.

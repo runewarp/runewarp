@@ -16,7 +16,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Tunnels from flags](#tunnels-from-flags)
 - [Settings from flags and the environment](#settings-from-flags-and-the-environment)
 - [Run in Docker](#run-in-docker)
-- [Run under systemd](#run-under-systemd)
+- [Run under a service manager](#run-under-a-service-manager)
 - [Run a Managed Relay](#run-a-managed-relay)
 - [Evaluate with the Docker example](#evaluate-with-the-docker-example)
 - [Metrics and traces](#metrics-and-traces)
@@ -244,7 +244,7 @@ runewarp relay
 runewarp run
 ```
 
-To run either role as a system service, see [Run under systemd](#run-under-systemd). `runewarp relay` uses `relay.toml` and `runewarp run` uses `config.toml` when it exists; without one, each starts from [flags and the environment](#settings-from-flags-and-the-environment) alone. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
+To run either role as a system service, see [Run under a service manager](#run-under-a-service-manager). `runewarp relay` uses `relay.toml` and `runewarp run` uses `config.toml` when it exists; without one, each starts from [flags and the environment](#settings-from-flags-and-the-environment) alone. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
 
 The Endpoint logs `endpoint ready: relay-address=relay.example.com:443` once its first Tunnel connection is up.
 
@@ -569,9 +569,9 @@ On Linux, `network_mode: host` lets the container reach a backend on `127.0.0.1`
 
 A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too.
 
-## Run under systemd
+## Run under a service manager
 
-The `.deb`, `.rpm` and AUR packages install `runewarp-endpoint.service` and `runewarp-relay.service`, disabled. They read `/etc/runewarp/config.toml` and `/etc/runewarp/relay.toml`, run as an unprivileged dynamic user, and take private keys as systemd credentials. The [service-manager guide](service-manager.md) covers setup per role, overrides, upgrades and removal.
+The `.deb`, `.rpm` and AUR packages install `runewarp-endpoint.service` and `runewarp-relay.service`, disabled. They read `/etc/runewarp/config.toml` and `/etc/runewarp/relay.toml`, run as an unprivileged dynamic user, and take private keys as systemd credentials. The [service-manager guide](service-manager.md) covers setup per role, overrides, upgrades and removal. On macOS, `brew services start runewarp` runs the Endpoint at login instead; see [macOS with Homebrew](service-manager.md#macos-with-homebrew).
 
 ## Run a Managed Relay
 

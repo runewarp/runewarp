@@ -13,6 +13,9 @@ module Runewarp
     HOMEPAGE = "https://runewarp.com"
     LICENSE = "Apache-2.0"
     HEAD_URL = "https://github.com/runewarp/runewarp.git"
+    # The first release whose Endpoint subcommand is `runewarp run`. Earlier releases named
+    # it `serve`, so recovery renders for them leave the service out.
+    SERVICE_SINCE = "0.4.0"
     FORMULA_REL_PATH = "Formula/runewarp.rb"
     COMMIT_AUTHOR_NAME = "Runewarp Maintainers"
     COMMIT_AUTHOR_EMAIL = "maintainers@runewarp.com"
@@ -43,6 +46,7 @@ module Runewarp
       # `version` stanza under `brew audit --strict`; emit explicit `version` only
       # for non-X.Y.Z versions (such as `-dev` builds in PR archive checks).
       explicit_version = !version_str.match?(/\A\d+\.\d+\.\d+\z/)
+      endpoint_service = (ReleaseContract.release_number(version_str) <=> ReleaseContract.release_number(SERVICE_SINCE)) >= 0
 
       macos_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-apple-darwin")
       linux_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-unknown-linux-gnu")

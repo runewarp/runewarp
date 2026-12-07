@@ -34,6 +34,8 @@ on:
       - scripts/lib/runewarp/release_docs.rb
       - scripts/lib/runewarp/image_lineage.rb
       - scripts/lib/runewarp/homebrew.rb
+      - scripts/lib/runewarp/homebrew_service_smoke.rb
+      - scripts/smoke-homebrew-service
       - scripts/lib/runewarp/aur.rb
       - Cargo.toml
       - Cargo.lock
@@ -194,6 +196,10 @@ jobs:
           fi
           brew test runewarp/candidate/runewarp
           brew audit --strict --formula runewarp/candidate/runewarp
+          brew style runewarp/candidate/runewarp
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ./scripts/smoke-homebrew-service --formula runewarp/candidate/runewarp
+          fi
           brew uninstall runewarp/candidate/runewarp
 
   homebrew-head:

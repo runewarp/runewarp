@@ -52,6 +52,17 @@ class HomebrewTest < Minitest::Test
     end
   RUBY
 
+  # The macOS Endpoint service, rendered for releases whose CLI has `runewarp run`.
+  SERVICE_BLOCK = <<~'RUBY'
+    service do
+      run macos: [opt_bin/"runewarp", "run"]
+      keep_alive true
+      stop_timeout 90
+      log_path var/"log/runewarp.log"
+      error_log_path var/"log/runewarp.log"
+    end
+  RUBY
+
   def write_manifest(dir, version:, macos_arm: MACOS_ARM_SHA, linux_arm: LINUX_ARM_SHA, linux_x64: LINUX_X64_SHA)
     path = File.join(dir, "runewarp-#{version}-sha256sums.txt")
     lines = []
@@ -75,7 +86,39 @@ class HomebrewTest < Minitest::Test
       )
 
       assert_equal(EXPECTED_STABLE_FORMULA, rendered)
-      refute_includes(rendered, "service do")
+    end
+  end
+
+  def test_render_formula_runs_the_endpoint_as_a_macos_service_from_0_4_0
+    Dir.mktmpdir("homebrew-render-service") do |dir|
+      %w[0.4.0 0.4.0-dev 1.2.3].each do |version|
+        rendered = Runewarp::Homebrew.render(
+          version: version,
+          manifest_path: write_manifest(dir, version: version),
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v#{version}",
+          repo_root: REPO_ROOT
+        )
+
+        expected = EXPECTED_STABLE_FORMULA.gsub("0.3.0", version)
+          .sub("\n  test do", "\n#{SERVICE_BLOCK.gsub(/^/, '  ')}\n  test do")
+        expected = expected.sub("  license", "  version #{version.inspect}\n  license") if version.include?("-")
+        assert_equal(expected, rendered, version)
+      end
+    end
+  end
+
+  def test_render_formula_has_no_service_for_releases_before_runewarp_run
+    Dir.mktmpdir("homebrew-render-no-service") do |dir|
+      %w[0.3.0 0.3.9].each do |version|
+        rendered = Runewarp::Homebrew.render(
+          version: version,
+          manifest_path: write_manifest(dir, version: version),
+          url_base: "https://github.com/runewarp/runewarp/releases/download/v#{version}",
+          repo_root: REPO_ROOT
+        )
+
+        refute_includes(rendered, "service do", version)
+      end
     end
   end
 
@@ -357,6 +400,7 @@ class HomebrewTest < Minitest::Test
         def on_linux(&block) = (instance_eval(&block) unless meta[:mac])
         def on_arm(&block) = (instance_eval(&block) if meta[:arm])
         def on_intel(&block) = (instance_eval(&block) unless meta[:arm])
+        def service(&block) = (meta[:service_block] = block)
         def test(&block) = (meta[:test_block] = block)
       end
 

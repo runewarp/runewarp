@@ -182,7 +182,7 @@ where
     std::fs::write(
         &config_path,
         format!(
-            "relays = [\"localhost:{port}\"]\nmax-visitor-streams = 256\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"{backend_address}\"\n"
+            "relays = [\"localhost:{port}\"]\nmax-visitor-streams = 256\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"tls://{backend_address}\"\n"
         ),
     )?;
     let settings = crate::load_endpoint_config(&config_path)?;

@@ -1647,6 +1647,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         };
 
         let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
@@ -1712,6 +1713,7 @@ mod tests {
             acme: None,
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         };
 
         let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
@@ -1822,6 +1824,7 @@ mod tests {
             acme: None,
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         };
 
         let error = match super::load_termination_tls_configs(&settings).await {
@@ -1863,6 +1866,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         }
     }
 
@@ -2049,6 +2053,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         }
     }
 
@@ -2236,6 +2241,7 @@ mod tests {
             }),
             control: None,
             admission: crate::EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         };
 
         let error = match super::prepare_endpoint_acme_state_dir(&settings) {
@@ -2363,6 +2369,7 @@ mod tests {
                 trust: ControlTrust::System,
             }),
             admission: crate::EndpointAdmission::Managed,
+            replaced_file_lists: Vec::new(),
         };
 
         let connect_error =

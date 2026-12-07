@@ -53,7 +53,8 @@ pub use crate::config::endpoint::{
     select_endpoint_config,
 };
 pub(crate) use service::{
-    MISSING_SERVICE_CERTIFICATE_MESSAGE, ServiceSelector, WILDCARD_ACME_MESSAGE, validate_services,
+    MISSING_SERVICE_CERTIFICATE_MESSAGE, MISSING_SERVICE_CERTIFICATE_REASON, ServiceSelector,
+    WILDCARD_ACME_MESSAGE, WILDCARD_ACME_REASON, validate_services,
 };
 
 #[derive(Clone)]

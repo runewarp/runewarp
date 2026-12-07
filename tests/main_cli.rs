@@ -7,7 +7,8 @@ fn no_args_prints_the_top_level_help() {
 
     assert!(stdout.contains("Public ingress. Private by design."));
     assert!(stdout.contains("Usage:"));
-    assert!(stdout.contains("serve"));
+    assert!(stdout.contains("run"));
+    assert!(!stdout.contains("serve"));
     assert!(stdout.contains("identity"));
     assert!(stdout.contains("relay"));
 }
@@ -58,7 +59,7 @@ fn top_level_help_describes_the_main_entry_points() -> Result<(), Box<dyn std::e
         .success();
     let stdout = String::from_utf8(assert.get_output().stdout.clone())?;
 
-    assert!(stdout.contains("serve     Run the Endpoint runtime"));
+    assert!(stdout.contains("run       Run the Endpoint runtime"));
     assert!(stdout.contains("identity  Manage Endpoint identity"));
     assert!(stdout.contains("relay     Operate the Relay runtime and setup commands"));
     assert!(stdout.contains("-c, --config <PATH>"));

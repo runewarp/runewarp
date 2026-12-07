@@ -1609,7 +1609,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/endpoint.key"
 
 [[service]]
-backend = "{backend_addr}"
+backend = "tls://{backend_addr}"
 "#
         ),
     )
@@ -1634,11 +1634,11 @@ identity-key = "{identity_dir}/endpoint.key"
 
 [[service]]
 hostnames = ["{APP_HOSTNAME}"]
-backend = "{app_backend_addr}"
+backend = "tls://{app_backend_addr}"
 
 [[service]]
 hostnames = ["{API_HOSTNAME}"]
-backend = "{api_backend_addr}"
+backend = "tls://{api_backend_addr}"
 "#
         ),
     )

@@ -518,6 +518,7 @@ mod tests {
             acme: None,
             control: None,
             admission: EndpointAdmission::Static,
+            replaced_file_lists: Vec::new(),
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -661,7 +662,7 @@ mod capacity_tests {
             } else {
                 "relays = [\"relay.example.test\"]\n"
             };
-            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"endpoint.key\"\n[[service]]\nbackend = \"localhost:8443\"\n")).expect("config");
+            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"endpoint.key\"\n[[service]]\nbackend = \"tls://localhost:8443\"\n")).expect("config");
             let settings = crate::load_endpoint_config(&path).expect("valid settings");
             let runtime =
                 EndpointRuntime::prepare(&settings, "127.0.0.1:0".parse().expect("address"))

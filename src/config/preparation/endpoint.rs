@@ -6,6 +6,7 @@ use crate::config::endpoint::{
 use crate::config::preparation::{
     PreparedAcmeConfig, PreparedValue, prepare_acme_config, resolve_path, resolve_path_with_default,
 };
+use crate::config::service_item::parse_service_item;
 use crate::config::{
     ConfigFileError, LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig,
     collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
@@ -29,6 +30,10 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: PreparedValue<PathBuf>,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
+    /// Whether `services` came from `--service` flags rather than the config file.
+    pub(crate) services_from_flags: bool,
+    /// File list keys that a flag replaced, such as `service`.
+    pub(crate) replaced_file_lists: Vec<&'static str>,
     pub(crate) acme_present: bool,
     pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
@@ -40,22 +45,18 @@ pub(crate) struct PreparedEndpointConfig {
 pub(crate) struct PreparedEndpointServiceConfig {
     pub(crate) hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<String>,
-    pub(crate) tls_mode: PreparedEndpointTlsMode,
+    /// A removed `tls-mode` value, kept only to report its migration hint.
+    pub(crate) removed_tls_mode: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
+    /// The `--service` item this Service came from; `None` for a `[[service]]` table.
+    pub(crate) flag_item: Option<String>,
 }
 
 struct EndpointPreparationDefaults<'a> {
     default_identity_key: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
     default_endpoint_acme_state_dir: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparedEndpointTlsMode {
-    Passthrough,
-    Terminate,
-    Invalid(String),
 }
 
 pub(crate) fn prepare_endpoint_config_from_cli(
@@ -124,14 +125,8 @@ fn prepare_selected_config_endpoint_config(
     }
 
     let mut extra_messages = Vec::new();
-    if runtime.backend_address.is_some() && service_block_count > 0 {
-        extra_messages.push(
-            "--backend may be used only when the selected config contributes no [[service]] blocks"
-                .to_owned(),
-        );
-    }
     if !runtime.relay_addresses.is_empty() && runtime.control_address.is_some() {
-        extra_messages.push("--relay may not be used with --control".to_owned());
+        extra_messages.push("--relays may not be used with --control".to_owned());
     }
 
     if let Some(control) = runtime.control_address.clone() {
@@ -141,33 +136,63 @@ fn prepare_selected_config_endpoint_config(
 
     if managed {
         if !runtime.relay_addresses.is_empty() && runtime.control_address.is_none() {
-            extra_messages.push("--relay may not be used in managed mode".to_owned());
+            extra_messages.push("--relays may not be used in managed mode".to_owned());
         }
     } else if !runtime.relay_addresses.is_empty() {
         raw.relays = Some(runtime.relay_addresses.clone());
     }
 
-    if service_block_count == 0
-        && let Some(backend_address) = &runtime.backend_address
-    {
-        raw.service = vec![RawServiceConfig {
-            hostnames: None,
-            backend: Some(backend_address.clone()),
-            tls_mode: None,
-            proxy_protocol: None,
-            cert_file: None,
-            key_file: None,
-        }];
-    }
+    let replaced_file_lists = if runtime.services.is_empty() {
+        Vec::new()
+    } else {
+        raw.service = Vec::new();
+        if service_block_count > 0 {
+            vec!["service"]
+        } else {
+            Vec::new()
+        }
+    };
 
-    Ok(prepare_raw_endpoint_config(
+    let mut prepared = prepare_raw_endpoint_config(
         Some(path),
         raw,
         runtime.ca_file.clone(),
         unknown_field_messages,
         extra_messages,
         default_identity_key,
-    ))
+    );
+    apply_service_flags(&mut prepared, &runtime.services);
+    prepared.replaced_file_lists = replaced_file_lists;
+    Ok(prepared)
+}
+
+/// Replaces the prepared Services with `--service` items. A malformed item reports its error
+/// and contributes no Service. Paths stay relative to the working directory.
+fn apply_service_flags(prepared: &mut PreparedEndpointConfig, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    prepared.services_from_flags = true;
+    prepared.services = items
+        .iter()
+        .filter_map(|item| match parse_service_item(item) {
+            Ok(service) => Some(PreparedEndpointServiceConfig {
+                hostnames: service.hostnames,
+                backend: Some(service.backend),
+                removed_tls_mode: None,
+                proxy_protocol: service.proxy_protocol,
+                cert_file: service.cert_file,
+                key_file: service.key_file,
+                flag_item: Some(item.clone()),
+            }),
+            Err(error) => {
+                prepared
+                    .extra_messages
+                    .push(format!("--service \"{item}\": {error}"));
+                None
+            }
+        })
+        .collect();
 }
 
 fn prepare_cli_only_endpoint_config(
@@ -178,20 +203,15 @@ fn prepare_cli_only_endpoint_config(
     let managed = runtime.control_address.is_some();
     if managed {
         if !runtime.relay_addresses.is_empty() {
-            messages.push("--relay may not be used with --control".to_owned());
+            messages.push("--relays may not be used with --control".to_owned());
         }
-        if runtime.backend_address.is_none() {
-            messages.push("--backend is required when no endpoint config is selected".to_owned());
-        }
-    } else {
-        if runtime.relay_addresses.is_empty() {
-            messages.push(
-                "--relay or --control is required when no endpoint config is selected".to_owned(),
-            );
-        }
-        if runtime.backend_address.is_none() {
-            messages.push("--backend is required when no endpoint config is selected".to_owned());
-        }
+    } else if runtime.relay_addresses.is_empty() {
+        messages.push(
+            "--relays or --control is required when no endpoint config is selected".to_owned(),
+        );
+    }
+    if runtime.services.is_empty() {
+        messages.push("--service is required when no endpoint config is selected".to_owned());
     }
     if !messages.is_empty() {
         return Err(EndpointConfigResolutionError::Validation {
@@ -200,7 +220,7 @@ fn prepare_cli_only_endpoint_config(
         });
     }
 
-    Ok(prepare_raw_endpoint_config(
+    let mut prepared = prepare_raw_endpoint_config(
         None,
         RawEndpointConfig {
             log_level: None,
@@ -215,20 +235,15 @@ fn prepare_cli_only_endpoint_config(
             graceful_shutdown_duration: None,
             metrics_listeners: None,
             acme: runtime.acme.then(RawAcmeConfig::default),
-            service: vec![RawServiceConfig {
-                hostnames: None,
-                backend: runtime.backend_address.clone(),
-                tls_mode: None,
-                proxy_protocol: None,
-                cert_file: None,
-                key_file: None,
-            }],
+            service: Vec::new(),
         },
         runtime.ca_file.clone(),
         Vec::new(),
         Vec::new(),
         default_identity_key,
-    ))
+    );
+    apply_service_flags(&mut prepared, &runtime.services);
+    Ok(prepared)
 }
 
 pub(crate) fn prepare_raw_endpoint_config(
@@ -313,6 +328,8 @@ fn prepare_raw_endpoint_config_with_defaults(
             .into_iter()
             .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
+        services_from_flags: false,
+        replaced_file_lists: Vec::new(),
         acme_present,
         acme: raw.acme.map(|acme| {
             prepare_acme_config(acme, &config_dir, defaults.default_endpoint_acme_state_dir)
@@ -330,11 +347,8 @@ fn prepare_endpoint_service(
     PreparedEndpointServiceConfig {
         hostnames: raw.hostnames,
         backend: raw.backend,
-        tls_mode: match raw.tls_mode.as_deref() {
-            None | Some("passthrough") => PreparedEndpointTlsMode::Passthrough,
-            Some("terminate") => PreparedEndpointTlsMode::Terminate,
-            Some(value) => PreparedEndpointTlsMode::Invalid(value.to_owned()),
-        },
+        removed_tls_mode: raw.tls_mode,
+        flag_item: None,
         proxy_protocol: raw.proxy_protocol,
         cert_file: raw.cert_file.map(|path| {
             if path.as_os_str().is_empty() {
@@ -441,10 +455,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
-    use super::{
-        EndpointPreparationDefaults, PreparedEndpointTlsMode, PreparedValue,
-        prepare_selected_endpoint_config,
-    };
+    use super::{EndpointPreparationDefaults, PreparedValue, prepare_selected_endpoint_config};
     use crate::config::endpoint::{EndpointRuntimeArgs, SelectedEndpointConfig};
     use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig};
 
@@ -475,7 +486,7 @@ mod tests {
             SelectedEndpointConfig::None,
             &EndpointRuntimeArgs {
                 relay_addresses: vec!["relay.example.test".to_owned()],
-                backend_address: Some("backend.internal:443".to_owned()),
+                services: vec!["tls://backend.internal:443".to_owned()],
                 control_address: None,
                 ca_file: Some(PathBuf::from("relay.crt")),
                 log_format: None,
@@ -493,11 +504,7 @@ mod tests {
         assert_eq!(prepared.services[0].hostnames, None);
         assert_eq!(
             prepared.services[0].backend,
-            Some("backend.internal:443".to_owned())
-        );
-        assert_eq!(
-            prepared.services[0].tls_mode,
-            PreparedEndpointTlsMode::Passthrough
+            Some("tls://backend.internal:443".to_owned())
         );
         Ok(())
     }
@@ -532,8 +539,8 @@ mod tests {
                 }),
                 service: vec![RawServiceConfig {
                     hostnames: Some(vec!["app.example.test".to_owned()]),
-                    backend: Some("127.0.0.1:8080".to_owned()),
-                    tls_mode: Some("terminate".to_owned()),
+                    backend: Some("tcp://127.0.0.1:8080".to_owned()),
+                    tls_mode: None,
                     proxy_protocol: None,
                     cert_file: None,
                     key_file: None,

@@ -320,10 +320,10 @@ fn rotate_requires_an_existing_key() {
 }
 
 #[test]
-fn identity_commands_reject_serve_runtime_flags_natively() {
+fn identity_commands_reject_run_runtime_flags_natively() {
     let tempdir = tempdir().unwrap();
 
-    for flag in ["--relay", "--backend", "--control", "--ca-file"] {
+    for flag in ["--relays", "--service", "--control", "--ca-file"] {
         let stderr =
             stderr_of_failure(runewarp(tempdir.path()).args(["identity", flag, "value", "init"]));
         assert!(

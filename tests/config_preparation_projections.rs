@@ -122,7 +122,7 @@ identity-key = "configured/identity/endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "localhost:8443"
+backend = "tls://localhost:8443"
 "#,
     )?;
 

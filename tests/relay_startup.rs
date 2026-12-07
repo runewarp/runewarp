@@ -203,7 +203,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
                 backend.0
             ),
@@ -732,7 +732,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -820,7 +820,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -911,7 +911,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -998,11 +998,11 @@ identity-key = "endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "{}"
+backend = "tls://{}"
 
 [[service]]
 hostnames = ["api.example.test"]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend.0, api_backend.0
         ),
@@ -1093,7 +1093,7 @@ identity-key = "endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "{}"
+backend = "tls://{}"
 "#,
             backend.0
         ),
@@ -1193,7 +1193,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend.0
         ),
@@ -1208,7 +1208,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             api_backend.0
         ),
@@ -1321,7 +1321,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend_one.0
         ),
@@ -1336,7 +1336,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend_two.0
         ),
@@ -1351,7 +1351,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             api_backend.0
         ),
@@ -1495,7 +1495,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-one/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend_one.0
         ),
@@ -1510,7 +1510,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-two/endpoint.key"
 
 [[service]]
-backend = "{}"
+backend = "tls://{}"
 "#,
             app_backend_two.0
         ),
@@ -1621,7 +1621,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )

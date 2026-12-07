@@ -25,7 +25,7 @@ relays = ["Tunnel.Example.Test."]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "localhost:8443"
+backend = "tls://localhost:8443"
 "#,
     )?;
 
@@ -37,7 +37,7 @@ backend = "localhost:8443"
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &runewarp::EndpointRuntimeArgs {
             relay_addresses: Vec::new(),
-            backend_address: None,
+            services: Vec::new(),
             control_address: None,
             ca_file: None,
             log_format: None,

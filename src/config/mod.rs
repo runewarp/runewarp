@@ -10,10 +10,10 @@ use serde::de::DeserializeOwned;
 pub mod endpoint;
 mod preparation;
 pub mod relay;
+mod service_item;
+mod service_target;
 
-use self::preparation::endpoint::{
-    PreparedEndpointConfig, PreparedEndpointServiceConfig, PreparedEndpointTlsMode,
-};
+use self::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServiceConfig};
 use self::preparation::relay::{PreparedRelayConfig, PreparedRelayTunnelConfig};
 use self::preparation::{PreparedAcmeConfig, PreparedDirectory};
 use crate::control_address::ControlAddress;
@@ -158,6 +158,8 @@ pub struct EndpointConfig {
     pub control: Option<ControlConfig>,
     /// Prepared static-vs-managed outcome for Address-controller wiring.
     pub admission: crate::EndpointAdmission,
+    /// Config file list keys that a flag replaced, such as `service`; logged at startup.
+    pub replaced_file_lists: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +216,7 @@ struct ValidatedRelayTunnel {
 struct ValidatedEndpointService {
     settings: Option<ServiceConfig>,
     public_hostnames: Vec<PublicHostnamePattern>,
+    flag_item: Option<String>,
 }
 
 struct ValidatedAcmeStateDirectory {
@@ -718,6 +721,8 @@ pub(crate) fn validate_prepared_endpoint_config(
         ca_file,
         identity_key,
         services,
+        services_from_flags,
+        replaced_file_lists,
         acme_present,
         acme,
         unknown_field_messages,
@@ -797,14 +802,20 @@ pub(crate) fn validate_prepared_endpoint_config(
         .iter()
         .filter(|service| service.hostnames.is_none())
         .count();
-    if service_count == 0 {
+    // Malformed `--service` items already reported their own errors.
+    if service_count == 0 && !services_from_flags {
         messages.push("at least one [[service]] entry is required".to_owned());
     }
     let validated_services = services
         .into_iter()
         .map(|service| validate_prepared_endpoint_service(service, acme_present, &mut messages))
         .collect::<Vec<_>>();
-    validate_endpoint_service_shapes(service_count, omitted_service_hostnames, &mut messages);
+    validate_endpoint_service_shapes(
+        service_count,
+        omitted_service_hostnames,
+        services_from_flags,
+        &mut messages,
+    );
     validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
 
     let acme_config = if acme_present {
@@ -873,6 +884,7 @@ pub(crate) fn validate_prepared_endpoint_config(
             } else {
                 crate::EndpointAdmission::Static
             },
+            replaced_file_lists,
         })
     } else {
         Err(ConfigFileError::Validation {
@@ -1103,71 +1115,113 @@ fn validate_endpoint_identity_list(
     }
 }
 
+/// How messages name one Service's fields: `service[].key` for a `[[service]]` table, or
+/// `--service "ITEM": key` for a `--service` item.
+struct ServiceFields<'a> {
+    flag_item: Option<&'a str>,
+}
+
+impl ServiceFields<'_> {
+    fn field(&self, key: &str) -> String {
+        match self.flag_item {
+            Some(item) => format!("--service \"{item}\": {key}"),
+            None => format!("service[].{key}"),
+        }
+    }
+
+    /// A field named after another in the same message: `service[].key` or `key`.
+    fn sibling(&self, key: &str) -> String {
+        match self.flag_item {
+            Some(_) => key.to_owned(),
+            None => format!("service[].{key}"),
+        }
+    }
+
+    /// A message about the whole Service, from a reason that reads after it.
+    fn service_message(&self, file_message: &str, reason: &str) -> String {
+        match self.flag_item {
+            Some(item) => format!("--service \"{item}\": {reason}"),
+            None => file_message.to_owned(),
+        }
+    }
+}
+
 fn validate_prepared_endpoint_service(
     raw: PreparedEndpointServiceConfig,
     acme_present: bool,
     messages: &mut Vec<String>,
 ) -> ValidatedEndpointService {
+    let fields = ServiceFields {
+        flag_item: raw.flag_item.as_deref(),
+    };
+    let hostname_messages_start = messages.len();
     let public_hostnames =
-        validate_optional_public_hostnames("service[].hostnames", raw.hostnames, messages);
+        validate_optional_public_hostnames(&fields.field("hostnames"), raw.hostnames, messages);
+    if fields.flag_item.is_some() {
+        // An unquoted wildcard can reach the shell's globbing before Runewarp sees it.
+        for message in &mut messages[hostname_messages_start..] {
+            message.push_str("; quote wildcard hostnames in the shell, e.g. '*.example.com'");
+        }
+    }
 
-    let backend_address = match raw.backend {
-        Some(backend_address) => {
-            if !is_valid_backend_address(&backend_address) {
-                messages
-                    .push("service[].backend must be a TCP address or host:port pair".to_owned());
+    let target = match (raw.backend, raw.removed_tls_mode) {
+        (backend, Some(tls_mode)) => {
+            messages.push(removed_tls_mode_message(&tls_mode, backend.as_deref()));
+            None
+        }
+        (Some(backend), None) => match service_target::parse_service_target(&backend) {
+            Ok(target) => Some(target),
+            Err(error) => {
+                messages.push(format!("{} {error}", fields.field("backend")));
                 None
-            } else {
-                Some(backend_address)
             }
-        }
-        None => {
-            messages.push("service[].backend is required".to_owned());
+        },
+        (None, None) => {
+            messages.push(format!("{} is required", fields.field("backend")));
             None
         }
     };
-
-    let parsed_tls_mode = match raw.tls_mode {
-        PreparedEndpointTlsMode::Passthrough => Some(EndpointTlsMode::Passthrough),
-        PreparedEndpointTlsMode::Terminate => Some(EndpointTlsMode::Terminate),
-        PreparedEndpointTlsMode::Invalid(_) => {
-            messages.push("service[].tls-mode must be \"passthrough\" or \"terminate\"".to_owned());
-            None
-        }
-    };
+    let parsed_tls_mode = target.as_ref().map(|target| target.mode.clone());
     let proxy_protocol = match raw.proxy_protocol.as_deref() {
         None => Some(None),
         Some("v2") => Some(Some(ProxyProtocolVersion::V2)),
         Some(_) => {
-            messages.push("service[].proxy-protocol must be \"v2\"".to_owned());
+            messages.push(format!("{} must be \"v2\"", fields.field("proxy-protocol")));
             None
         }
     };
 
     if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
-        messages.push("service[].tls-mode = \"terminate\" requires explicit hostnames".to_owned());
+        messages.push(format!(
+            "{} tcp:// (Terminate mode) requires explicit hostnames; a Catch-all Service must use tls://",
+            fields.field("backend")
+        ));
     }
     let mut cert_valid = true;
     let mut certificate = None;
 
     match (raw.cert_file, raw.key_file) {
         (Some(_), None) | (None, Some(_)) => {
-            messages.push(
-                "service[].cert-file and service[].key-file must both be set or both omitted"
-                    .to_owned(),
-            );
+            messages.push(format!(
+                "{} and {} must both be set or both omitted",
+                fields.field("cert-file"),
+                fields.sibling("key-file")
+            ));
             cert_valid = false;
         }
         (Some(cert_file), Some(key_file)) => {
             if parsed_tls_mode != Some(EndpointTlsMode::Terminate) {
-                messages.push(
-                    "service[].cert-file and service[].key-file are allowed only when tls-mode = \"terminate\""
-                        .to_owned(),
-                );
+                messages.push(format!(
+                    "{} and {} are allowed only with a tcp:// backend",
+                    fields.field("cert-file"),
+                    fields.sibling("key-file")
+                ));
                 cert_valid = false;
             } else {
-                let cert_file = validate_existing_file("service[].cert-file", cert_file, messages);
-                let key_file = validate_existing_file("service[].key-file", key_file, messages);
+                let cert_file =
+                    validate_existing_file(&fields.field("cert-file"), cert_file, messages);
+                let key_file =
+                    validate_existing_file(&fields.field("key-file"), key_file, messages);
                 match (cert_file, key_file) {
                     (Some(cert_file), Some(key_file)) => {
                         if let Err(error) = validate_leaf_tls_material(
@@ -1175,7 +1229,10 @@ fn validate_prepared_endpoint_service(
                             &key_file,
                             &public_hostnames.valid_hostnames,
                         ) {
-                            messages.push(format!("Service TLS material is invalid: {error}"));
+                            messages.push(fields.service_message(
+                                &format!("Service TLS material is invalid: {error}"),
+                                &format!("Service TLS material is invalid: {error}"),
+                            ));
                             cert_valid = false;
                         } else {
                             certificate = Some(ServiceCertificateFiles {
@@ -1197,35 +1254,39 @@ fn validate_prepared_endpoint_service(
                 .iter()
                 .any(PublicHostnamePattern::is_wildcard)
             {
-                messages.push(crate::endpoint::WILDCARD_ACME_MESSAGE.to_owned());
+                messages.push(fields.service_message(
+                    crate::endpoint::WILDCARD_ACME_MESSAGE,
+                    crate::endpoint::WILDCARD_ACME_REASON,
+                ));
                 cert_valid = false;
             } else if !acme_present {
-                messages.push(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
+                messages.push(fields.service_message(
+                    crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE,
+                    crate::endpoint::MISSING_SERVICE_CERTIFICATE_REASON,
+                ));
                 cert_valid = false;
             }
         }
         (None, None) => {}
     }
 
-    let settings = if public_hostnames.is_valid
-        && parsed_tls_mode.is_some()
-        && proxy_protocol.is_some()
-        && cert_valid
-    {
-        backend_address.map(|backend_address| ServiceConfig {
-            public_hostnames: public_hostnames.values.clone(),
-            backend_address,
-            tls_mode: parsed_tls_mode.clone().expect("validated tls mode"),
-            proxy_protocol: proxy_protocol.expect("validated proxy protocol"),
-            certificate,
-        })
-    } else {
-        None
+    let settings = match (target, proxy_protocol) {
+        (Some(target), Some(proxy_protocol)) if public_hostnames.is_valid && cert_valid => {
+            Some(ServiceConfig {
+                public_hostnames: public_hostnames.values.clone(),
+                backend_address: target.address,
+                tls_mode: target.mode,
+                proxy_protocol,
+                certificate,
+            })
+        }
+        _ => None,
     };
 
     ValidatedEndpointService {
         settings,
         public_hostnames: public_hostnames.valid_hostnames,
+        flag_item: raw.flag_item,
     }
 }
 
@@ -1480,13 +1541,17 @@ fn validate_unique_relay_hostnames(
 fn validate_endpoint_service_shapes(
     service_count: usize,
     omitted_service_hostnames: usize,
+    services_from_flags: bool,
     messages: &mut Vec<String>,
 ) {
     if service_count > 1 && omitted_service_hostnames > 0 {
-        messages.push(
+        messages.push(if services_from_flags {
+            "--service without a hostname makes the Catch-all Service, which must be the only Service"
+                .to_owned()
+        } else {
             "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
-                .to_owned(),
-        );
+                .to_owned()
+        });
     }
 }
 
@@ -1498,19 +1563,35 @@ fn validate_unique_endpoint_service_hostnames(
     for service in services {
         for hostname in &service.public_hostnames {
             if seen.insert(hostname.clone(), ()).is_err() {
-                messages.push(format!(
-                    "service[].hostnames must be unique after normalization: {hostname}"
-                ));
+                messages.push(match &service.flag_item {
+                    Some(item) => format!(
+                        "--service \"{item}\": hostname {hostname} is already used by another --service"
+                    ),
+                    None => format!(
+                        "service[].hostnames must be unique after normalization: {hostname}"
+                    ),
+                });
             }
         }
     }
 }
 
-pub(crate) fn is_valid_backend_address(backend_address: &str) -> bool {
-    backend_address.parse::<std::net::SocketAddr>().is_ok()
-        || backend_address
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+/// The migration hint for a removed `tls-mode`, naming the new `backend` spelling when the
+/// old scheme-less backend is known.
+fn removed_tls_mode_message(tls_mode: &str, backend: Option<&str>) -> String {
+    let scheme = match tls_mode {
+        "terminate" => Some("tcp"),
+        "passthrough" => Some("tls"),
+        _ => None,
+    };
+    match (scheme, backend) {
+        (Some(scheme), Some(backend)) if service_target::is_scheme_less_host_port(backend) => {
+            format!(
+                "service[].tls-mode was removed; write backend = \"{scheme}://{backend}\" instead of tls-mode = \"{tls_mode}\""
+            )
+        }
+        _ => "service[].tls-mode was removed; the backend scheme sets the mode: backend = \"tcp://HOST:PORT\" for Terminate mode or backend = \"tls://HOST:PORT\" for TLS passthrough".to_owned(),
+    }
 }
 
 fn validate_duration_field(
@@ -1758,7 +1839,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::{ConfigFileError, is_valid_backend_address, parse_duration};
+    use super::{ConfigFileError, parse_duration};
 
     #[test]
     fn parses_human_duration_strings() {
@@ -1773,13 +1854,6 @@ mod tests {
         assert!(parse_duration("60").is_err());
         assert!(parse_duration("-1s").is_err());
         assert!(parse_duration("abc").is_err());
-    }
-
-    #[test]
-    fn accepts_host_port_local_backend_pairs() {
-        assert!(is_valid_backend_address("localhost:8443"));
-        assert!(is_valid_backend_address("127.0.0.1:443"));
-        assert!(!is_valid_backend_address("caddy.local"));
     }
 
     #[test]

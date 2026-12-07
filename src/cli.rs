@@ -20,16 +20,24 @@ impl From<LogFormatArg> for runewarp::LogFormat {
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
-  runewarp serve
+  runewarp run
   runewarp identity init
   runewarp relay
   runewarp relay cert --hostname tunnel.example.com";
 
-const SERVE_EXAMPLES: &str = "\
+const RUN_EXAMPLES: &str = "\
 Examples:
-  runewarp serve
-  runewarp serve --relay tunnel.example.com --backend 127.0.0.1:443
-  runewarp serve --relay tunnel-a.example.com --relay tunnel-b.example.com --backend 127.0.0.1:443";
+  runewarp run
+  runewarp run --relays relay.example.com --acme --service app.example.com=tcp://127.0.0.1:8080
+  runewarp run --relays relay-a.example.com,relay-b.example.com \\
+    --service nas.example.com=tls://127.0.0.1:5001 \\
+    --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,cert-file=wiki.crt,key-file=wiki.key'
+  runewarp run --relays relay.example.com --service tls://127.0.0.1:443
+
+--service takes [HOST[,HOST...]=]TARGET[,key=value...]. TARGET is tcp://HOST:PORT (Runewarp
+terminates TLS and forwards plaintext TCP) or tls://HOST:PORT (TLS passthrough). Options are
+[[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the sole
+Catch-all Service, which must use tls://. Quote wildcard hostnames, e.g. '*.example.com'.";
 
 const IDENTITY_EXAMPLES: &str = "\
 Examples:
@@ -51,7 +59,7 @@ Examples:
   runewarp relay cert --hostname tunnel.example.com
   runewarp relay cert --hostname tunnel.example.com --cert-file ./relay.crt --key-file ./relay.key";
 
-const SERVE_HEADER: &str = "Runewarp Endpoint";
+const RUN_HEADER: &str = "Runewarp Endpoint";
 const IDENTITY_HEADER: &str = "Runewarp Endpoint Identity";
 const RELAY_HEADER: &str = "Runewarp Relay";
 const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
@@ -67,7 +75,7 @@ const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
 )]
 pub struct Cli {
     /// Use an explicit config file instead of the default config path
-    /// (config.toml for serve/identity, relay.toml for relay).
+    /// (config.toml for run/identity, relay.toml for relay).
     #[arg(short = 'c', long, value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
     #[command(subcommand)]
@@ -77,7 +85,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum TopLevelCommand {
     /// Run the Endpoint runtime.
-    Serve(ServeArgs),
+    Run(RunArgs),
     /// Manage Endpoint identity.
     Identity(EndpointIdentityArgs),
     /// Operate the Relay runtime and setup commands.
@@ -88,17 +96,21 @@ pub enum TopLevelCommand {
 #[command(
     about = "Run the Endpoint runtime",
     long_about = None,
-    before_help = SERVE_HEADER,
-    after_help = SERVE_EXAMPLES
+    before_help = RUN_HEADER,
+    after_help = RUN_EXAMPLES
 )]
-pub struct ServeArgs {
-    /// Override configured Relay addresses. Repeatable; mutually exclusive with --control.
-    #[arg(long = "relay", value_name = "HOSTNAME[:PORT]")]
-    pub relays: Vec<String>,
-    /// Supply a catch-all local backend address when config.toml has no [[service]] blocks.
-    #[arg(long = "backend", value_name = "ADDRESS")]
-    pub backend: Option<String>,
-    /// Override the Control address and enable Managed mode. Mutually exclusive with --relay.
+pub struct RunArgs {
+    /// Override the configured Relay addresses with one comma-separated list. Mutually
+    /// exclusive with --control.
+    #[arg(long, value_name = "HOSTNAME[:PORT][,...]", value_parser = parse_comma_list)]
+    pub relays: Option<CommaList>,
+    /// Add a Service; repeat for more. Replaces every [[service]] in config.toml.
+    #[arg(
+        long = "service",
+        value_name = "[HOST[,HOST...]=]TARGET[,key=value...]"
+    )]
+    pub services: Vec<String>,
+    /// Override the Control address and enable Managed mode. Mutually exclusive with --relays.
     #[arg(long = "control", value_name = "HOSTNAME[:PORT]")]
     pub control: Option<String>,
     /// Override ca-file to select Exclusive CA trust for Relays and Control.
@@ -110,6 +122,18 @@ pub struct ServeArgs {
     /// Enable ACME as if config.toml had an empty [acme] table. A configured [acme] is kept.
     #[arg(long)]
     pub acme: bool,
+}
+
+/// A list flag's one comma-separated value, such as `--relays a,b`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommaList(pub Vec<String>);
+
+fn parse_comma_list(value: &str) -> Result<CommaList, String> {
+    let items = value.split(',').map(str::to_owned).collect::<Vec<_>>();
+    if items.iter().any(String::is_empty) {
+        return Err("empty item between commas".to_owned());
+    }
+    Ok(CommaList(items))
 }
 
 #[derive(Debug, Args)]

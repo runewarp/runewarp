@@ -525,6 +525,17 @@ pub struct PreparedEndpoint {
 
 type LoadedTerminationTls = (TerminationTlsConfigs, Vec<ManagedAcmeRuntime>);
 
+fn load_endpoint_quic_client_config(
+    config: &EndpointConfig,
+) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
+    let loaded_roots = load_root_store(&config.relay_trust)?;
+    let (cert_chain, private_key) = load_endpoint_identity_material(&config.identity_key)?;
+    let quic_client_config =
+        make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
+            .map_err(EndpointStartupError::QuicConfig)?;
+    Ok((quic_client_config, loaded_roots.native_root_error_count))
+}
+
 fn classify_endpoint_connect_error(
     error: &EndpointConnectError,
 ) -> crate::endpoint::dial::FailureClass {
@@ -639,12 +650,8 @@ impl PreparedEndpoint {
     where
         BindSocket: Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
     {
-        let loaded_roots = load_root_store(&config.relay_trust).map_err(|e| (e, Vec::new()))?;
-        let (cert_chain, private_key) =
-            load_endpoint_identity_material(&config.identity_key).map_err(|e| (e, Vec::new()))?;
-        let quic_client_config =
-            make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
-                .map_err(|e| (EndpointStartupError::QuicConfig(e), Vec::new()))?;
+        let (quic_client_config, native_root_error_count) =
+            load_endpoint_quic_client_config(config).map_err(|e| (e, Vec::new()))?;
         let hostname = relay_address.hostname().clone();
         let bind_socket = Arc::new(bind_socket);
 
@@ -752,7 +759,7 @@ impl PreparedEndpoint {
         Ok((
             Self {
                 endpoint,
-                native_root_error_count: loaded_roots.native_root_error_count,
+                native_root_error_count,
                 instance: Arc::clone(instance),
             },
             winning_addr,
@@ -767,11 +774,8 @@ impl PreparedEndpoint {
         relay_addr: SocketAddr,
         expected_generation: Option<crate::tunnel::RelayRuntimeGeneration>,
     ) -> Result<Self, EndpointStartupError> {
-        let loaded_roots = load_root_store(&config.relay_trust)?;
-        let (cert_chain, private_key) = load_endpoint_identity_material(&config.identity_key)?;
-        let quic_client_config =
-            make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
-                .map_err(EndpointStartupError::QuicConfig)?;
+        let (quic_client_config, native_root_error_count) =
+            load_endpoint_quic_client_config(config)?;
         let endpoint =
             Endpoint::connect_with_services(crate::endpoint::RoutedEndpointConnectConfig {
                 local_bind_addr,
@@ -788,7 +792,7 @@ impl PreparedEndpoint {
 
         Ok(Self {
             endpoint,
-            native_root_error_count: loaded_roots.native_root_error_count,
+            native_root_error_count,
             instance: Arc::clone(instance),
         })
     }

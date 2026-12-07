@@ -96,6 +96,7 @@ impl FakeConnection {
         let connection = Arc::clone(self);
         TunnelAttemptOutcome::Connected {
             configured_relay_addr: "tunnel.example.test:443".to_owned(),
+            resolved_relay_addr: None,
             hints,
             generation: crate::tunnel::RelayRuntimeGeneration::generate(),
             run: Box::new(move |shutdown| {

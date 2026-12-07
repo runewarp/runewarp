@@ -15,21 +15,26 @@ use tokio::time::{Instant, Sleep};
 /// IPv6 sockets explicitly enable `IPV6_V6ONLY` so Endpoint sockets are never dual-stack and
 /// never dial or accept IPv4-mapped peers.
 pub(crate) fn bind_endpoint_udp_socket(target: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    let (domain, bind_addr) = match target {
-        SocketAddr::V4(_) => (
-            socket2::Domain::IPV4,
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        ),
-        SocketAddr::V6(_) => (
-            socket2::Domain::IPV6,
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-        ),
+    let bind_addr = match target {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    bind_explicit_udp_socket(bind_addr)
+}
+
+/// Create a UDP socket bound to `local_bind_addr` with `IPV6_V6ONLY` enabled for IPv6.
+pub(crate) fn bind_explicit_udp_socket(
+    local_bind_addr: SocketAddr,
+) -> io::Result<std::net::UdpSocket> {
+    let domain = match local_bind_addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    if target.is_ipv6() {
+    if local_bind_addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
+    socket.bind(&socket2::SockAddr::from(local_bind_addr))?;
     Ok(socket.into())
 }
 
@@ -129,6 +134,19 @@ where
     loop {
         tokio::select! {
             biased;
+            () = &mut budget_sleep => {
+                drop(in_flight);
+                let timeout_error = on_timeout();
+                let timeout_precedence = match classify(&timeout_error) {
+                    FailureClass::Fatal => DialFailurePrecedence::Transport,
+                    FailureClass::Retryable(precedence) => precedence,
+                };
+                record_best_error(&mut best_error, timeout_precedence, timeout_error);
+                let error = best_error
+                    .map(|(_, error)| error)
+                    .unwrap_or_else(&on_timeout);
+                return Err(RaceFailure { error, tried });
+            }
             completed = in_flight.next(), if !in_flight.is_empty() => {
                 let Some((addr, outcome)) = completed else {
                     continue;
@@ -182,19 +200,6 @@ where
                         stagger_sleep = Some(Box::pin(tokio::time::sleep(stagger)));
                     }
                 }
-            }
-            () = &mut budget_sleep => {
-                drop(in_flight);
-                let timeout_error = on_timeout();
-                let timeout_precedence = match classify(&timeout_error) {
-                    FailureClass::Fatal => DialFailurePrecedence::Transport,
-                    FailureClass::Retryable(precedence) => precedence,
-                };
-                record_best_error(&mut best_error, timeout_precedence, timeout_error);
-                let error = best_error
-                    .map(|(_, error)| error)
-                    .unwrap_or_else(&on_timeout);
-                return Err(RaceFailure { error, tried });
             }
         }
     }
@@ -643,17 +648,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn walk_candidates_runs_sequentially_and_prefers_wrong_generation_over_transport() {
+    async fn race_budget_expiry_takes_priority_over_simultaneous_stagger_and_completion() {
         let a = addr("[2001:db8::1]:443");
         let b = addr("203.0.113.1:443");
+        let budget = Duration::from_millis(250);
 
+        let failure = race_candidates(
+            vec![a, b],
+            budget,
+            STAGGER_DELAY,
+            move |_| async move {
+                tokio::time::sleep(budget).await;
+                Ok::<_, FakeError>("too-late")
+            },
+            classify_fake,
+            || FakeError::TimedOut,
+        )
+        .await
+        .expect_err("budget expiry must win over simultaneous completion and stagger");
+
+        assert_eq!(failure.error, FakeError::TimedOut);
+        assert_eq!(failure.tried, vec![a]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn walk_candidates_runs_sequentially_and_prefers_wrong_generation_over_transport() {
+        use std::sync::{Arc, Mutex};
+
+        let a = addr("[2001:db8::1]:443");
+        let b = addr("203.0.113.1:443");
+        let starts: Arc<Mutex<Vec<(SocketAddr, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+        let epoch = tokio::time::Instant::now();
+
+        let starts_for_dial = Arc::clone(&starts);
         let failure = walk_candidates(
             vec![a, b],
-            move |target| async move {
-                if target == a {
-                    Err::<(), _>(FakeError::WrongGeneration)
-                } else {
-                    Err(FakeError::Transport("timed out"))
+            move |target| {
+                let starts = Arc::clone(&starts_for_dial);
+                async move {
+                    starts
+                        .lock()
+                        .unwrap()
+                        .push((target, tokio::time::Instant::now() - epoch));
+                    if target == a {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Err::<(), _>(FakeError::WrongGeneration)
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Err(FakeError::Transport("timed out"))
+                    }
                 }
             },
             classify_fake,
@@ -663,6 +706,10 @@ mod tests {
 
         assert_eq!(failure.error, FakeError::WrongGeneration);
         assert_eq!(failure.tried, vec![a, b]);
+        assert_eq!(
+            *starts.lock().unwrap(),
+            vec![(a, Duration::ZERO), (b, Duration::from_millis(50))]
+        );
     }
 
     #[test]

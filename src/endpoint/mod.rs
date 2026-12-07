@@ -234,6 +234,13 @@ impl Endpoint {
         })?;
 
         let connection = connecting.await.map_err(EndpointConnectError::Handshake)?;
+        // Quinn resolves `Connecting` as soon as the client completes its TLS side, before the
+        // Relay verifies the Endpoint's mTLS certificate and sends `HANDSHAKE_DONE`. Wait for peer
+        // confirmation (or connection close, such as TLS `access_denied`) within the race budget
+        // so a fast rejecting Relay cannot win over an authorized alternative.
+        wait_for_peer_handshake_confirmation(&connection)
+            .await
+            .map_err(EndpointConnectError::Handshake)?;
         let endpoint = endpoint_guard
             .disarm()
             .expect("endpoint guard is armed until handshake completes");
@@ -301,31 +308,20 @@ impl Endpoint {
                 server_name.clone(),
             ))
         })?;
-        // The drivers outlive the `endpoint.tunnel_connect` span, so they must not adopt it.
-        let (endpoint_guard, connecting) = crate::trace_export::outside_spans(|| {
-            let mut endpoint =
-                quinn::Endpoint::client(local_bind_addr).map_err(EndpointConnectError::Bind)?;
-            endpoint.set_default_client_config(quic_client_config);
-            let connecting = endpoint
-                .connect(relay_addr, &server_name)
-                .map_err(EndpointConnectError::Connect);
-            match connecting {
-                Ok(connecting) => Ok((ClosingEndpointGuard::new(endpoint), connecting)),
-                Err(error) => {
-                    endpoint.close(quinn::VarInt::from_u32(0), b"");
-                    Err(error)
-                }
-            }
-        })?;
-
-        let connection = with_handshake_timeout(connecting, HANDSHAKE_TIMEOUT, || {
-            quinn::ConnectionError::TimedOut
-        })
-        .await
-        .map_err(EndpointConnectError::Handshake)?;
-        let endpoint = endpoint_guard
-            .disarm()
-            .expect("endpoint guard is armed until handshake completes");
+        if local_bind_addr.is_ipv6() != relay_addr.is_ipv6() {
+            return Err(EndpointConnectError::Bind(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local bind address and Relay address must use the same IP address family",
+            )));
+        }
+        let socket =
+            dial::bind_explicit_udp_socket(local_bind_addr).map_err(EndpointConnectError::Bind)?;
+        let (endpoint, connection) = with_handshake_timeout(
+            Self::handshake_quic_with_socket(socket, relay_addr, &server_name, quic_client_config),
+            HANDSHAKE_TIMEOUT,
+            || EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut),
+        )
+        .await?;
         let (services, termination_tls_configs, stream_budget) =
             services_and_configs_for_route_mode(route_mode);
         Self::establish_routed_tunnel(
@@ -471,6 +467,29 @@ impl Endpoint {
                 .handle_traced(stream, trace, connection_closed)
                 .await;
         });
+    }
+}
+
+/// Wait until the peer confirms the QUIC handshake (`HANDSHAKE_DONE`) or closes the connection.
+async fn wait_for_peer_handshake_confirmation(
+    connection: &quinn::Connection,
+) -> Result<(), quinn::ConnectionError> {
+    if connection.stats().frame_rx.handshake_done > 0 {
+        return Ok(());
+    }
+    let closed = connection.closed();
+    tokio::pin!(closed);
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(5));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if connection.stats().frame_rx.handshake_done > 0 {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            error = &mut closed => return Err(error),
+            _ = poll.tick() => {}
+        }
     }
 }
 

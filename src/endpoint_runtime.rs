@@ -16,6 +16,10 @@ pub struct EndpointRuntime {
 }
 
 impl EndpointRuntime {
+    /// Prepare an Endpoint runtime.
+    ///
+    /// Dual-stack Relay dialing binds a fresh family-specific ephemeral UDP socket (`IPV6_V6ONLY`
+    /// on IPv6) per address attempt, so `local_bind_addr` is retained only for API compatibility.
     pub async fn prepare(
         settings: &crate::EndpointConfig,
         local_bind_addr: SocketAddr,

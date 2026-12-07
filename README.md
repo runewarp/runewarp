@@ -119,7 +119,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    curl https://app.example.com/
    ```
 
-The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
 Every flag also has an environment variable, which suits containers and service managers. This starts the same Static Endpoint:
 

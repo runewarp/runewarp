@@ -29,6 +29,8 @@ pub type TunnelConnectionRun = Box<
 pub enum TunnelAttemptOutcome {
     Connected {
         configured_relay_addr: String,
+        /// Winning Relay socket address for this connection, when known.
+        resolved_relay_addr: Option<SocketAddr>,
         run: TunnelConnectionRun,
         /// Replacement hint the address worker follows while this connection is its primary.
         hints: watch::Receiver<ReplacementHint>,
@@ -284,6 +286,10 @@ pub struct EndpointTunnelAttempt {
 }
 
 impl EndpointTunnelAttempt {
+    /// Construct a production attempt dialer.
+    ///
+    /// Dual-stack dialing binds a fresh family-specific ephemeral UDP socket (`IPV6_V6ONLY` on
+    /// IPv6) per target address, so `_local_bind_addr` is retained only for API compatibility.
     pub fn new(
         settings: Arc<crate::EndpointConfig>,
         instance: Arc<EndpointInstancePrep>,
@@ -439,6 +445,7 @@ impl EndpointTunnelAttempt {
             let generation = endpoint.relay_generation();
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr,
+                resolved_relay_addr: Some(resolved_relay_addr),
                 hints,
                 generation,
                 run: Box::new(move |shutdown| {
@@ -501,6 +508,7 @@ fn record_attempt(
     match outcome {
         TunnelAttemptOutcome::Connected {
             configured_relay_addr,
+            resolved_relay_addr,
             run,
             hints,
             generation,
@@ -508,6 +516,7 @@ fn record_attempt(
             let live = metrics.tunnel_connection_opened();
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr,
+                resolved_relay_addr,
                 run: Box::new(move |shutdown| {
                     let run = run(shutdown);
                     Box::pin(async move {
@@ -1453,24 +1462,125 @@ backend = "tls://127.0.0.1:443"
     }
 
     #[tokio::test]
+    async fn fast_unauthorized_relay_does_not_win_over_authorized_alternative() {
+        let fixture = DualStackFixture::new().await;
+        // First address: a live Relay that authorizes a different Endpoint identity and rejects
+        // ours via TLS `access_denied` during mTLS verification.
+        let other_identity = crate::generate_endpoint_identity()
+            .unwrap()
+            .endpoint_identity;
+        let unauthorized_auth = crate::RelayAuthorization::from_static_tunnels(
+            &crate::RelayHostname::try_from("tunnel.example.test").unwrap(),
+            &[crate::RelayTunnelConfig {
+                id: None,
+                public_hostnames: vec![
+                    crate::PublicHostname::try_from("app.example.test")
+                        .unwrap()
+                        .into(),
+                ],
+                authorized_endpoint_identities: vec![other_identity],
+                http_redirect: true,
+            }],
+        )
+        .unwrap();
+        let rejecting_relay = crate::Relay::bind_with_proxy_and_certificate(
+            crate::RelayBindConfig {
+                visitor_bind_addrs: vec!["[::1]:0".parse().unwrap()],
+                tunnel_connection_bind_addrs: vec!["[::1]:0".parse().unwrap()],
+                readiness_bind_addrs: Vec::new(),
+                metrics_bind_addrs: Vec::new(),
+                relay_hostname: crate::RelayHostname::try_from("tunnel.example.test").unwrap(),
+                authorization: unauthorized_auth.clone(),
+                visitor_tls_config: None,
+                quic_server_config: crate::make_relay_tunnel_h3_config(
+                    vec![fixture.cert_der.clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(fixture.key_der.clone()).into(),
+                    Arc::new(unauthorized_auth),
+                )
+                .unwrap(),
+                admission: crate::RelayAdmission::Static,
+            },
+            None,
+            Vec::new(),
+            None,
+            RelayRuntimeGeneration::generate(),
+            None,
+        )
+        .await
+        .unwrap();
+        let rejecting_addr = rejecting_relay.tunnel_addr().unwrap();
+        let rejecting_task = tokio::spawn(async move {
+            let _ = rejecting_relay.run().await;
+        });
+
+        // Second address: an authorized Relay on IPv4 loopback.
+        let (authorized_addr, expected_gen, authorized_task) = fixture
+            .start_relay(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await;
+
+        let dial = EndpointTunnelAttempt::with_resolver(
+            Arc::clone(&fixture.settings),
+            Arc::clone(&fixture.instance),
+            Arc::new(ScriptedResolver {
+                results: Mutex::new(VecDeque::from([Ok(vec![rejecting_addr, authorized_addr])])),
+            }),
+        );
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dial.establish(RelayAddress::parse("tunnel.example.test").unwrap()),
+        )
+        .await
+        .expect("reaches authorized alternative after fast rejecting Relay");
+
+        match outcome {
+            TunnelAttemptOutcome::Connected {
+                generation,
+                resolved_relay_addr,
+                ..
+            } => {
+                assert_eq!(generation, expected_gen);
+                assert_eq!(resolved_relay_addr, Some(authorized_addr));
+            }
+            TunnelAttemptOutcome::Retryable(failure) => {
+                panic!(
+                    "expected authorized alternative to connect, got Retryable: {}",
+                    failure.message
+                );
+            }
+            TunnelAttemptOutcome::FatalLocalMaterial(message) => {
+                panic!(
+                    "expected authorized alternative to connect, got FatalLocalMaterial: {message}"
+                );
+            }
+        }
+
+        rejecting_task.abort();
+        authorized_task.abort();
+        let _ = rejecting_task.await;
+        let _ = authorized_task.await;
+    }
+
+    #[tokio::test]
     async fn missing_identity_material_fails_at_once_without_dialing_candidates() {
         let fixture = DualStackFixture::new().await;
         std::fs::remove_file(&fixture.settings.identity_key).unwrap();
-        let bind_calls = Arc::new(AtomicUsize::new(0));
-        let bind_calls_for_binder = Arc::clone(&bind_calls);
+        let peer_v6 = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        peer_v6.set_nonblocking(true).unwrap();
+        let peer_v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_v4.set_nonblocking(true).unwrap();
 
-        let dial = EndpointTunnelAttempt::with_resolver_and_socket_binder(
+        let dial = EndpointTunnelAttempt::with_resolver(
             Arc::clone(&fixture.settings),
             Arc::clone(&fixture.instance),
             Arc::new(ScriptedResolver {
                 results: Mutex::new(VecDeque::from([Ok(vec![
-                    "[::1]:443".parse().unwrap(),
-                    "127.0.0.1:443".parse().unwrap(),
+                    peer_v6.local_addr().unwrap(),
+                    peer_v4.local_addr().unwrap(),
                 ])])),
-            }),
-            Arc::new(move |target| {
-                bind_calls_for_binder.fetch_add(1, Ordering::SeqCst);
-                super::super::dial::bind_endpoint_udp_socket(target)
             }),
         );
 
@@ -1482,10 +1592,16 @@ backend = "tls://127.0.0.1:443"
             outcome,
             TunnelAttemptOutcome::FatalLocalMaterial(_)
         ));
+        let mut buf = [0_u8; 64];
         assert_eq!(
-            bind_calls.load(Ordering::SeqCst),
-            0,
-            "material load failure must short-circuit before dialing any address"
+            peer_v6.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "material load failure must not send packets to IPv6 candidate"
+        );
+        assert_eq!(
+            peer_v4.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "material load failure must not send packets to IPv4 candidate"
         );
     }
 }

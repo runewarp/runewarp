@@ -1019,15 +1019,22 @@ pub fn endpoint_tunnel_candidate_failed(
 }
 
 /// A validated candidate joined the address as a second active connection.
-pub fn endpoint_tunnel_candidate_joined(configured_relay_addr: &str, relay_generation: &str) {
+pub fn endpoint_tunnel_candidate_joined(
+    configured_relay_addr: &str,
+    resolved_relay_addr: Option<SocketAddr>,
+    relay_generation: &str,
+) {
     emit(
         EventLevel::Info,
         &event_line(
             "endpoint tunnel candidate joined",
-            [
-                ("relay-address", Cow::Borrowed(configured_relay_addr)),
-                ("relay-generation", Cow::Borrowed(relay_generation)),
-            ],
+            [("relay-address", Cow::Borrowed(configured_relay_addr))]
+                .into_iter()
+                .chain(
+                    resolved_relay_addr
+                        .map(|addr| ("resolved-address", Cow::Owned(addr.to_string()))),
+                )
+                .chain([("relay-generation", Cow::Borrowed(relay_generation))]),
         ),
     );
 }
@@ -2575,7 +2582,11 @@ mod tests {
                 3,
                 "failed to connect: connection refused",
             );
-            endpoint_tunnel_candidate_joined("a.example.test:443", &generation);
+            endpoint_tunnel_candidate_joined(
+                "a.example.test:443",
+                Some("[2001:db8::1]:443".parse().unwrap()),
+                &generation,
+            );
             endpoint_tunnel_candidate_aborted("a.example.test:443", "hint-withdrawn");
             endpoint_tunnel_handed_over("a.example.test:443");
         });
@@ -2587,7 +2598,7 @@ mod tests {
             "WARN endpoint tunnel candidate rejected: relay-address=a.example.test:443 reason=wrong-generation next-retry-delay=2s".to_owned(),
             "WARN endpoint tunnel candidate failed: relay-address=a.example.test:443 next-retry-delay=3s: failed to connect".to_owned(),
             format!(
-                "INFO endpoint tunnel candidate joined: relay-address=a.example.test:443 relay-generation={generation}"
+                "INFO endpoint tunnel candidate joined: relay-address=a.example.test:443 resolved-address=[2001:db8::1]:443 relay-generation={generation}"
             ),
             "INFO endpoint tunnel candidate aborted: relay-address=a.example.test:443 reason=hint-withdrawn".to_owned(),
             "INFO endpoint tunnel handed over: relay-address=a.example.test:443".to_owned(),

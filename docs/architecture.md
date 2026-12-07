@@ -45,7 +45,7 @@ For each transport, the Relay accepts an array of 1 to 8 distinct literal socket
 
 Runewarp turns hostname input into opaque canonical domain values at the first validation seam:
 
-- `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relay`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
+- `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relays`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
 - `tunnel[].hostnames`, `service[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
 - lowercase normalization and trailing-dot stripping happen before duplicate detection and route lookup
 
@@ -116,7 +116,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 
 ### Terminate (opt-in per Service)
 
-Steps 1–9 are the same. In step 8, when the matched Service has `tls-mode = "terminate"`:
+Steps 1–9 are the same. In step 8, when the matched Service has a `tcp://` backend:
 
 8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path); one Endpoint can mix both. With Endpoint ACME the **Endpoint instance** owns one live ACME manager per **Public hostname** on the ACME path for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
 8b. The Endpoint connects to the Local backend in plaintext TCP.
@@ -152,7 +152,7 @@ Endpoint fork intake, pending-prefix and per-session delivery queues each admit 
 | --- | --- |
 | **Relay hostname** | Identifies the public Runewarp Relay, not the operator application |
 | **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`) |
-| **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `serve`; Control on `relay`); every cert in the bundle acts as a trust anchor |
+| **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `run`; Control on `relay`); every cert in the bundle acts as a trust anchor |
 | **Endpoint identity** | Pinned public-key identity (`identity-key`) used to authenticate the Endpoint to the Relay and Control; each Tunnel may authorize one or more of them |
 | **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames` at startup, or Control-published snapshots in **Managed mode** |
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |

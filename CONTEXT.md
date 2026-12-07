@@ -91,8 +91,12 @@ The routing model where the **Relay** chooses the **Tunnel** from **Public hostn
 _Avoid_: Endpoint registration, Endpoint-authoritative routing
 
 **Service**:
-An Endpoint-side routing unit, one `[[service]]` block, that maps incoming admitted traffic to one **Local backend**.
+An Endpoint-side routing unit, one `[[service]]` block or `--service` item, that maps incoming admitted traffic to one **Local backend** through its **Service target**.
 _Avoid_: Backend, process, app
+
+**Service target**:
+The URL that names a **Service**'s **Local backend**, `tcp://HOST:PORT` or `tls://HOST:PORT`, whose scheme states what the Local backend receives and so selects the **TLS mode**: `tcp://` for **Terminate mode**, `tls://` for **TLS passthrough**. Other schemes are reserved (`quic://`, `udp://`, `dtls://`) or rejected (`http://`, `https://`).
+_Avoid_: Backend address, tls-mode
 
 **Service hostname matching**:
 The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, after traffic has already been admitted into a **Tunnel**.
@@ -137,7 +141,7 @@ An **Endpoint**-offered opportunity for a **Relay instance** to open a **Visitor
 _Avoid_: Receive slot, backend capacity, request slot
 
 **TLS passthrough**:
-The Visitor-traffic behavior where Runewarp forwards customer TLS without decrypting it on the public **Relay**. The Relay always uses TLS passthrough for routed traffic, and a **Service** preserves it by default.
+The Visitor-traffic behavior where Runewarp forwards customer TLS without decrypting it on the public **Relay**. The Relay always uses TLS passthrough for routed traffic, and a **Service** with a `tls://` **Service target** preserves it to the **Local backend**.
 _Avoid_: Raw proxy mode
 
 **Terminate mode**:
@@ -145,7 +149,7 @@ The per-**Service** behavior where the **Endpoint instance** terminates **Visito
 _Avoid_: Edge termination, decrypted mode
 
 **TLS mode**:
-The per-**Service** setting that chooses between **TLS passthrough** and **Terminate mode** on the **Endpoint**.
+The per-**Service** choice between **TLS passthrough** and **Terminate mode** on the **Endpoint**, made by the scheme of its **Service target**.
 _Avoid_: Relay mode, tunnel mode
 
 **Canonical Visitor TCP tuple**:

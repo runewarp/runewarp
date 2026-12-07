@@ -31,7 +31,6 @@ See [Crypto provider and key exchange](security.md#crypto-provider-and-key-excha
 | `serve --control`, `--ca-file`, `--log-format` | `run --control`, `--ca-file`, `--log-format` | Unchanged apart from the subcommand |
 | `identity {init,show,rotate} --key <PATH>` | `identity {init,show,rotate} --identity-key <PATH>` | Matches the `identity-key` key; `RUNEWARP_IDENTITY_KEY` also works |
 | `relay --hostname`, `--control`, `--ca-file`, `--log-format` | Unchanged | |
-| `relay --hostname <HOST> cert` | `relay cert --hostname <HOST>` | Key flags before `cert` are rejected; `relay cert` takes its own `--hostname`, `--cert-file`, and `--key-file` |
 
 ### Service backends (`config.toml`)
 
@@ -57,7 +56,7 @@ Relay addresses are not Public hostnames: Relay `hostname`, `relays`, and `contr
 
 - `acme.email` is optional in both roles; without it the account has no contact. `email = ""` is rejected: omit the key instead.
 - Endpoint ACME now trusts the system root store for the ACME directory, like the Relay, instead of roots bundled into the binary. A minimal host or image without a system CA bundle needs one, or `acme.directory-ca-file`.
-- Changing `email` or `directory` registers a new ACME account. A v0.3 Relay refused to start when its ACME state held another contact; v0.4 registers a new account and keeps its certificate.
+- Changing `email` or `directory` registers a new ACME account. A v0.3 Relay refused to start when its ACME state held another contact; v0.4 registers a new account. After a `directory` change, the Relay keeps serving its certificate only while it still validates against system roots plus `directory-ca-file`, and the Endpoint orders new Service certificates at once.
 - On the Endpoint, a `tcp://` Service with its own `cert-file` and `key-file` uses them even when `[acme]` is set, and the rest use ACME. v0.3 rejected that mix. `[acme]` with no Service that needs it now logs a warning instead of failing.
 
 Existing `[acme]` tables, including `email` and `state-dir`, keep working without edits, and ACME state carries over.
@@ -67,6 +66,7 @@ Existing `[acme]` tables, including `email` and `state-dir`, keep working withou
 v0.3 read one variable, `RUNEWARP_RELAY_HOSTNAME`. v0.4 reads one per key: `RUNEWARP_<KEY>` for `runewarp run` and `RUNEWARP_RELAY_<KEY>` for `runewarp relay`, plus `RUNEWARP_CONFIG` and `RUNEWARP_RELAY_CONFIG` for the config path. `runewarp identity` reads `RUNEWARP_IDENTITY_KEY` and `RUNEWARP_CONTROL`, and `runewarp relay cert` reads `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_CERT_FILE` and `RUNEWARP_RELAY_KEY_FILE`. Precedence is flag, environment, file, default.
 
 - A leftover `RUNEWARP_*` variable in a service unit, container, or shell profile now overrides the config file. Startup logs which keys came from the environment, by name, and which file keys they override.
+- A list from a flag or variable replaces the file's whole list rather than adding to it. That includes `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS`, which replace every `[[service]]` or `[[tunnel]]`, so give them every Service or Tunnel you want.
 - A misspelt or unknown `RUNEWARP_*` variable logs a warning with a suggestion and is otherwise ignored.
 - `RUNEWARP_RELAY_HOSTNAME` keeps its meaning.
 
@@ -90,19 +90,19 @@ Keys, fingerprints, and default paths are unchanged. What changed is first start
 
 ### Library embedders
 
-Runewarp switched its TLS crypto provider from ring to aws-lc-rs, passes it explicitly to every rustls and Quinn configuration, and no longer reads a process-wide default provider installed by the embedding host. The config resolution API changed with the CLI (for example, `EndpointRuntimeArgs` carries flags, environment, and Services). The [CHANGELOG](../CHANGELOG.md) lists each change.
+Runewarp switched its TLS crypto provider from ring to aws-lc-rs, passes it explicitly to every rustls and Quinn configuration, and no longer reads a process-wide default provider installed by the embedding host. The config resolution API changed with the CLI (for example, `EndpointRuntimeArgs` carries flags, environment, and Services). The Rust API is not stable before 1.0: rebuild against v0.4 and follow the compiler, using the [CHANGELOG](../CHANGELOG.md) for the behaviour behind each change.
 
 ## Step-by-step upgrade procedure
 
 ### 1. Back up
 
-Keep the v0.3 binary (or image tag `runewarp/runewarp:0.3`) and copy your config files:
+Keep the v0.3 binary (or image tag `runewarp/runewarp:0.3`). Stop Runewarp on the host, then copy its config files. These commands use the default paths; also copy any config file you pass with `-c` (such as `/etc/runewarp/config.toml`):
 
 ```bash
 cp -a "${XDG_CONFIG_HOME:-$HOME/.config}/runewarp" "${XDG_CONFIG_HOME:-$HOME/.config}/runewarp.v0.3.bak"
 ```
 
-Data and state need no migration. Back up the state directory too, since v0.4 may register a new ACME account there that a v0.3 Relay would refuse on rollback:
+Data and state need no migration. Back up the ACME state directory too, still with Runewarp stopped, since v0.4 may register a new ACME account there that a v0.3 Relay would refuse on rollback. Copy your `acme.state-dir` instead if you set one:
 
 ```bash
 cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp" "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp.v0.3.bak"
@@ -179,7 +179,7 @@ ExecStart=/usr/bin/runewarp run -c /etc/runewarp/config.toml
 
 Run `systemctl daemon-reload` after editing the unit. Remove any `RUNEWARP_*` `Environment=` lines you don't mean to apply.
 
-**Docker:** change the image tag and the command. A v0.3 container that mounts `config.toml` keeps working with `run`:
+**Docker:** change the image tag and the command. A v0.3 container that mounts `config.toml` works with `run` once that file is rewritten as in [step 2](#2-rewrite-service-backends):
 
 ```bash
 # v0.3
@@ -253,7 +253,7 @@ None of these need changes to a working v0.3 setup:
 - **`--service` and `--tunnel`:** create Services and Tunnels on the command line, with `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` as their variables. `runewarp run` and `runewarp relay` can start without a config file. See [Services from flags](usage.md#services-from-flags) and [Tunnels from flags](usage.md#tunnels-from-flags).
 - **A flag and variable for every key**, such as `--acme-state-dir` and `RUNEWARP_RELAY_VISITOR_LISTENERS`. See the [key reference](configuration.md#key-reference).
 - **`--acme` and `--no-acme`** switch `[acme]` without editing the file.
-- **Any ACME CA without External Account Binding:** `acme.directory` (Let's Encrypt staging, step-ca, Pebble) and `acme.directory-ca-file` for a private directory. See [ACME](configuration.md#acme-acme).
+- **Any ACME CA without External Account Binding** that supports TLS-ALPN-01 (the Relay also needs certificates valid for more than 24 hours): `acme.directory` (Let's Encrypt staging, step-ca, Pebble) and `acme.directory-ca-file` for a private directory. See [ACME](configuration.md#acme-acme).
 - **Mixed Service certificates:** per-Service files beside Endpoint ACME.
 - **Startup logs** show each Service's shape and which keys came from the environment.
 - **Homebrew and AUR packages:** see [Install](../README.md#install).
@@ -262,6 +262,7 @@ None of these need changes to a working v0.3 setup:
 
 1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
 2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
-3. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
+3. In Managed mode, make sure Control's TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
+4. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
 
 v0.3 reads the same identity keys. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

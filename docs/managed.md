@@ -104,7 +104,7 @@ Core does not follow redirects, honor `Retry-After`, or attach runtime-instance 
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
 
-Pre-release Managed builds used `/v1/server/*` and `/v1/client/*`; v0.3 removed them with no alias. The pre-release input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `hostnames`, `authorized_identities`, or `relays` fails validation as missing those fields. Core never emits the pre-release Endpoint state field `servers`.
+Core uses no other paths, including the pre-release `/v1/server/*` and `/v1/client/*`. The pre-release input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `hostnames`, `authorized_identities`, or `relays` fails validation as missing those fields. Core never emits the pre-release Endpoint state field `servers`.
 
 SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, and wrong media types all fail the session and trigger reconnect. A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
 

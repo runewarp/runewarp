@@ -11,6 +11,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Static mode: run your own Relay](#static-mode-run-your-own-relay)
 - [Managed mode: connect to a Control](#managed-mode-connect-to-a-control)
 - [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)
+- [IPv6 and no-domain deployments](#ipv6-and-no-domain-deployments)
 - [Services from flags](#services-from-flags)
 - [Tunnels from flags](#tunnels-from-flags)
 - [Settings from flags and the environment](#settings-from-flags-and-the-environment)
@@ -165,7 +166,7 @@ The recommended setup uses `[acme]` on the Relay for a Let's Encrypt certificate
 
 On a host with a public IP:
 
-- create an A record for the **Relay hostname** (`relay.example.com`) pointing to the host. Endpoints dial Tunnel connections over IPv4 and use the first address DNS returns, so an AAAA record on the Relay hostname can stop Endpoints from connecting
+- create an A record, an AAAA record, or both for the **Relay hostname** (`relay.example.com`) pointing to the host; see [IPv6 and no-domain deployments](#ipv6-and-no-domain-deployments) for IPv6-only hosts and setups without a purchased domain
 - point each **Public hostname** at the Relay hostname with a CNAME (or at the same IP)
 - allow inbound TCP 443 (Visitors and ACME) and UDP 443 (Endpoint Tunnel connections); `visitor-listeners` and `tunnel-listeners` change the bind addresses
 - let the Relay bind port 443: run it as root, in a container that maps the ports, or grant the binary `CAP_NET_BIND_SERVICE` with `sudo setcap cap_net_bind_service=+ep "$(command -v runewarp)"`
@@ -267,7 +268,7 @@ Give them your Endpoint fingerprint (`runewarp identity show`). Get back:
 - the Public hostnames assigned to you, already pointed at their Relays
 - the CA certificate for Control, only if Control does not use a publicly trusted certificate
 
-The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
+The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
 ### Configure the Endpoint
 
@@ -353,6 +354,120 @@ step certificate create app.example.com app.crt app.key --profile leaf --ca ca.c
 ```
 
 Point the Service's `cert-file` and `key-file` at `app.crt` and `app.key`.
+
+## IPv6 and no-domain deployments
+
+A Relay listens on both `0.0.0.0:443` and `[::]:443` by default, skipping the implicit `[::]:443` with a warning on IPv4-only hosts. An Endpoint resolves every `A` and `AAAA` record for each Relay hostname and races QUIC handshakes across address families. You can run a Relay on an IPv6-only host, and you can deploy without buying a domain.
+
+### IPv6-only reach
+
+IPv4-only Visitors and IPv4-only Endpoints cannot reach an IPv6-only Relay. If any Visitor or Endpoint sits on an IPv4-only network, run the Relay on a dual-stack host or place an IPv4 ingress in front of it that forwards both TCP 443 for Visitors and ACME and UDP 443 for Endpoint Tunnel connections.
+
+NAT64 does not help here. NAT64 lets IPv6-only clients reach IPv4 servers, which is the wrong direction for IPv4-only Visitors or Endpoints trying to reach an IPv6-only Relay.
+
+### Relay ACME reachability
+
+Every address family advertised in DNS for the Relay hostname must reach the Relay on TCP 443 for reliable Relay ACME validation. The same applies to each Public hostname that uses Endpoint ACME. Let's Encrypt prefers IPv6 when an `AAAA` record exists, so a stale `AAAA` record or a firewall blocking inbound TCP 443 over IPv6 can break TLS-ALPN-01 validation even while IPv4 works.
+
+Every IPv6 listener in Runewarp sets `IPV6_V6ONLY` on every OS, so a lone `[::]:443` accepts IPv6 only. On a dual-stack host that sets custom listeners, list both the IPv4 and IPv6 addresses in `visitor-listeners` and `tunnel-listeners`.
+
+### AAAA-only Relay
+
+On an IPv6-only host at `2001:db8::10`:
+
+1. Create an `AAAA` record for the Relay hostname `relay.example.com` pointing to `2001:db8::10`, with no `A` record. Point each Public hostname such as `app.example.com` at `relay.example.com` with a `CNAME`, or with an `AAAA` record to `2001:db8::10`.
+2. Allow inbound IPv6 TCP 443 and UDP 443 on the host firewall.
+3. Configure `~/.config/runewarp/relay.toml` with explicit IPv6 listeners so the Relay binds IPv6 only and stops startup if IPv6 cannot bind:
+
+   ```toml
+   hostname = "relay.example.com"
+   visitor-listeners = ["[::]:443"]
+   tunnel-listeners = ["[::]:443"]
+
+   [acme]
+
+   [[tunnel]]
+   hostnames = ["app.example.com"]
+   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   ```
+
+4. Start the Relay with `runewarp relay`, then start the Endpoint on an IPv6-capable host:
+
+   ```bash
+   runewarp run --relays relay.example.com --acme \
+     --service app.example.com=tcp://127.0.0.1:8080
+   ```
+
+### No purchased domain with deSEC
+
+If you already hold a `<name>.dedyn.io` zone at [deSEC](https://desec.io/), you can run Runewarp without buying a domain. deSEC has suspended new `.dedyn.io` registrations until further notice; if you do not have an existing zone, use [Account-free setup with `sslip.io`](#account-free-setup-with-sslipio) below or bring your own domain. `dedyn.io` is on the Public Suffix List, so Let's Encrypt gives your `<name>.dedyn.io` zone its own rate limit instead of sharing one across all `dedyn.io` users. Both Relay ACME and Endpoint ACME work under that limit.
+
+Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`, so keep the Relay and your Services on separate names under your zone, such as `relay.myhome.dedyn.io` and `app.myhome.dedyn.io`:
+
+1. Open your existing `<name>.dedyn.io` zone in deSEC, such as `myhome.dedyn.io`.
+2. Add an `AAAA` record for `relay.myhome.dedyn.io` pointing to the Relay host's IPv6 address, plus an `A` record if the Relay is dual-stack.
+3. Add a `CNAME` record for `app.myhome.dedyn.io` pointing to `relay.myhome.dedyn.io.`.
+4. Write `~/.config/runewarp/relay.toml` on the Relay host. On an IPv6-only host, add `visitor-listeners = ["[::]:443"]` and `tunnel-listeners = ["[::]:443"]`:
+
+   ```toml
+   hostname = "relay.myhome.dedyn.io"
+
+   [acme]
+
+   [[tunnel]]
+   hostnames = ["app.myhome.dedyn.io"]
+   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   ```
+
+5. Start the Relay with `runewarp relay`, then start the Endpoint:
+
+   ```bash
+   runewarp run --relays relay.myhome.dedyn.io --acme \
+     --service app.myhome.dedyn.io=tcp://127.0.0.1:8080
+   ```
+
+### Account-free setup with `sslip.io`
+
+To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io/), which resolves any hostname containing an IP address directly to that IP:
+
+- For IPv6, replace each `:` with `-` so `::` becomes `--`, and never use dots in the address label. If the address ends in `::`, spell out the trailing zero before substituting so the label does not end in a hyphen, such as `2001-db8--0.sslip.io` for `2001:db8::`. `2001:db8::10` becomes `2001-db8--10.sslip.io`, and you can prepend distinct labels such as `relay.2001-db8--10.sslip.io` and `app.2001-db8--10.sslip.io`.
+- For IPv4, use dashes or dots, such as `relay.203-0-113-10.sslip.io` and `app.203-0-113-10.sslip.io`.
+
+`sslip.io` is not on the Public Suffix List, so all `sslip.io` users share one suffix-wide Let's Encrypt rate-limit pool. Public ACME issuance on `sslip.io` fails unpredictably whenever other users exhaust that pool. Keep Let's Encrypt out of the Relay link by using a self-signed Relay certificate and Endpoint `ca-file`:
+
+1. On the Relay host, generate a self-signed certificate for the Relay's `sslip.io` hostname:
+
+   ```bash
+   runewarp relay cert --hostname relay.2001-db8--10.sslip.io
+   ```
+
+   This writes `relay.crt` and `relay.key` in the data directory, `~/.local/share/runewarp/` by default, and prints their paths. Copy the printed `relay.crt` to the Endpoint host.
+
+2. Write `~/.config/runewarp/relay.toml` without `[acme]`, so the Relay loads the default `relay.crt` and `relay.key`. Keep the explicit IPv6-only `visitor-listeners` and `tunnel-listeners` lines only on an IPv6-only host; omit them on dual-stack or IPv4-only hosts to use the defaults:
+
+   ```toml
+   hostname = "relay.2001-db8--10.sslip.io"
+   visitor-listeners = ["[::]:443"]
+   tunnel-listeners = ["[::]:443"]
+
+   [[tunnel]]
+   hostnames = ["app.2001-db8--10.sslip.io"]
+   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   ```
+
+3. Start the Relay with `runewarp relay`. On the Endpoint host, pass `--ca-file relay.crt` so the Endpoint trusts the self-signed Relay certificate. For the Service itself, use TLS passthrough with `tls://` or private Service certificate files from [Private Service certificates](#private-service-certificates) to avoid public ACME on `sslip.io`:
+
+   ```bash
+   # Terminate mode with private Service certificate files
+   runewarp run --relays relay.2001-db8--10.sslip.io --ca-file relay.crt \
+     --service app.2001-db8--10.sslip.io=tcp://127.0.0.1:8080,cert-file=app.crt,key-file=app.key
+
+   # Or TLS passthrough to a backend that serves its own TLS
+   runewarp run --relays relay.2001-db8--10.sslip.io --ca-file relay.crt \
+     --service app.2001-db8--10.sslip.io=tls://127.0.0.1:8443
+   ```
+
+   If you pass `--acme` for a `tcp://` Service on `sslip.io`, it draws from the same shared `sslip.io` Let's Encrypt rate-limit pool; use an existing `dedyn.io` zone or your own domain for reliable public ACME.
 
 ## Services from flags
 

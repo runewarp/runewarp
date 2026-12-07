@@ -59,7 +59,7 @@ A **Relay instance** UDP listener that accepts **Endpoint instance** **Tunnel co
 _Avoid_: Visitor listener
 
 **Public hostname**:
-An operator-owned application hostname that a **Relay** routes through a **Tunnel**.
+An operator-owned, fully qualified application hostname (at least two labels, so never `localhost`) that a **Relay** routes through a **Tunnel**.
 _Avoid_: Relay hostname, tunnel hostname
 
 **Relay hostname**:
@@ -67,7 +67,7 @@ The DNS hostname that identifies a **Relay** itself, never an operator applicati
 _Avoid_: Public hostname, app hostname, Relay address
 
 **Relay address**:
-The **Relay hostname** with an optional port that an **Endpoint instance** dials for its **Tunnel connection**. Never an IP literal.
+The **Relay hostname** with an optional port that an **Endpoint instance** dials for its **Tunnel connection**. Never an IP literal. Unlike a **Public hostname**, it may be a single label such as `localhost`.
 _Avoid_: Relay hostname, bind address
 
 **Control address**:
@@ -103,7 +103,7 @@ The Endpoint-side rule that selects a **Service** from its configured **Public h
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:
-The sole configured **Service** in an Endpoint configuration when it omits explicit **Public hostnames**, receiving every hostname admitted into its **Tunnel**.
+The sole configured **Service** in an Endpoint configuration when it omits explicit **Public hostnames**. It must pass TLS through (`tls://`) and receives every hostname admitted into its **Tunnel**; terminating TLS needs known hostnames, so a hostname-less `tcp://` Service is rejected.
 _Avoid_: Default service, wildcard service
 
 **Hostname mirroring**:

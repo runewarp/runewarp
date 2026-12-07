@@ -126,7 +126,8 @@ pub(crate) fn parse_request<B>(request: &Request<B>) -> Option<RedirectRequest> 
     })
 }
 
-/// Strip an optional valid `:port`, then normalize and validate as a Public hostname.
+/// Strip an optional valid `:port`, then normalize and check the hostname's syntax; a single
+/// label passes so a single-label Relay hostname is still recognized.
 /// IP literals, wildcards, userinfo and non-ASCII names fail validation.
 fn normalize_authority(value: &str) -> Option<PublicHostname> {
     let host = match value.rsplit_once(':') {
@@ -142,7 +143,7 @@ fn normalize_authority(value: &str) -> Option<PublicHostname> {
         }
         None => value,
     };
-    PublicHostname::try_from(host).ok()
+    PublicHostname::from_visitor(host).ok()
 }
 
 /// `https://<canonical-hostname>[:<port>]<path-and-query>`, omitting `:443`.
@@ -319,6 +320,20 @@ mod tests {
             ),
             Decision::BadRequest
         );
+    }
+
+    #[test]
+    fn single_label_relay_and_unknown_hostnames_are_misdirected() {
+        let relay = RelayHostname::try_from("localhost").expect("literal hostname");
+        for host in ["localhost", "localhost:8080", "app"] {
+            assert_eq!(
+                decide(&request("GET", "/", &[host]), &relay, 443, true, |_| {
+                    HostnameRedirect::Unknown
+                }),
+                Decision::Misdirected,
+                "{host}"
+            );
+        }
     }
 
     #[test]

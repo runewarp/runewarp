@@ -467,7 +467,10 @@ key-file = "only-app.key"
     )
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(err.contains("requires explicit hostnames"), "{err}");
+    assert!(
+        err.contains("service[].backend tcp:// requires hostnames"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1102,7 +1105,7 @@ fn service_backend_without_scheme_or_with_tls_mode_fails_with_the_new_spelling()
 fn catch_all_service_must_use_tls() {
     let error = load_backend_target("backend = \"tcp://127.0.0.1:8096\"").unwrap_err();
     assert!(
-        error.contains("tcp:// (Terminate mode) requires explicit hostnames; a Catch-all Service must use tls://"),
+        error.contains("tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname"),
         "{error}"
     );
 }

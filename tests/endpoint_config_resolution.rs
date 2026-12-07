@@ -567,7 +567,7 @@ fn service_flag_without_hostnames_is_the_sole_tls_catch_all() -> Result<(), Box<
 
     let error = resolve_service_flags(&["tcp://127.0.0.1:8096"], true).unwrap_err();
     assert!(
-        error.contains("--service \"tcp://127.0.0.1:8096\": backend tcp:// (Terminate mode) requires explicit hostnames; a Catch-all Service must use tls://"),
+        error.contains("--service \"tcp://127.0.0.1:8096\": backend tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname"),
         "{error}"
     );
 

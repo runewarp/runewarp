@@ -475,10 +475,11 @@ At the default `log-level = "info"`, Runewarp logs startup, readiness, Tunnel co
 
 Set `log-format = "json"`, or pass `--log-format json` to `run` or `relay`, to emit one JSON object per line, such as `{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","message":"relay runtime started: relay-generation=<uuid>"}`. See the [configuration reference](configuration.md#shared-root-keys-configtoml-and-relaytoml).
 
-Log lines start with `endpoint ` or `relay ` and carry `key=value` fields.
+Log lines start with `endpoint ` or `relay `, and most carry `key=value` fields.
 
 Endpoint lines to know:
 
+- `endpoint Service: <hostnames> -> <backend>` or `endpoint Service: Catch-all -> tls://<addr>`: each Service's resolved shape, one line per Service at startup
 - `endpoint ready: relay-address=<addr>`: Static mode's first Tunnel connection is up
 - `endpoint assignment convergence: status=<unconverged|partially-converged|converged>`: Managed mode's progress toward a Tunnel connection to every assigned Relay
 - `endpoint tunnel candidate starting|joined|rejected ...` and `endpoint tunnel handed over: relay-address=<addr>`: replacement connections during Relay restarts or upgrades

@@ -1012,3 +1012,118 @@ fn managed_relay_tunnel_errors_name_the_flag_or_variable() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+const NOT_FULLY_QUALIFIED: &str = "Public hostnames must be fully qualified (at least two labels)";
+
+#[test]
+fn single_label_public_hostnames_are_rejected_from_every_source() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = endpoint_config(tempdir.path(), "")?;
+    let toml = tempdir.path().join("single-label.toml");
+    fs::write(
+        &toml,
+        "identity-key = \"identity.key\"\nrelays = [\"relay.example.test\"]\n\n[[service]]\nhostnames = [\"app\"]\nbackend = \"tls://127.0.0.1:8443\"\n",
+    )?;
+    let error =
+        resolve_endpoint(&toml, EndpointRuntimeArgs::default()).expect_err("[[service]] hostnames");
+    assert!(
+        messages(&error).contains(&format!(
+            "service[].hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+        )),
+        "{error}"
+    );
+
+    for (runtime, label) in [
+        (
+            EndpointRuntimeArgs::default().service("app=tls://127.0.0.1:8443"),
+            "--service \"app=tls://127.0.0.1:8443\"",
+        ),
+        (
+            EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", "app=tls://127.0.0.1:8443"),
+            "RUNEWARP_SERVICES item \"app=tls://127.0.0.1:8443\"",
+        ),
+    ] {
+        let error = resolve_endpoint(&path, runtime).expect_err(label);
+        assert!(
+            messages(&error)
+                .iter()
+                .any(|message| message.starts_with(&format!(
+                    "{label}: hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+                ))),
+            "{error}"
+        );
+    }
+
+    let relay_path = relay_config(tempdir.path(), "")?;
+    let relay_toml = tempdir.path().join("single-label-relay.toml");
+    fs::write(
+        &relay_toml,
+        fs::read_to_string(&relay_path)?.replace("\"app.example.test\"", "\"app\""),
+    )?;
+    let error = resolve_relay_config_from_cli(Some(relay_toml), RelayRuntimeArgs::default())
+        .expect_err("[[tunnel]] hostnames")
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "tunnel[].hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+        )),
+        "{error}"
+    );
+
+    let item = format!("app={RWID}");
+    for (runtime, label) in [
+        (
+            RelayRuntimeArgs::default().tunnel(&item),
+            format!("--tunnel \"{item}\""),
+        ),
+        (
+            RelayRuntimeArgs::default().env("RUNEWARP_RELAY_TUNNELS", &item),
+            format!("RUNEWARP_RELAY_TUNNELS item \"{item}\""),
+        ),
+    ] {
+        let error = resolve_relay_config_from_cli(Some(relay_path.clone()), runtime)
+            .expect_err(&label)
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "{label}: hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+            )),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn relay_addresses_still_accept_single_label_hostnames() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = endpoint_config(tempdir.path(), "")?;
+    let endpoint = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().flag("relays", "localhost"),
+    )?;
+    assert_eq!(endpoint.services.len(), 1);
+
+    let managed = tempdir.path().join("managed.toml");
+    fs::write(
+        &managed,
+        "identity-key = \"identity.key\"\ncontrol = \"localhost\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:8443\"\n",
+    )?;
+    resolve_endpoint(&managed, EndpointRuntimeArgs::default())?;
+
+    let hostname =
+        runewarp::RelayHostname::try_from("localhost").map_err(|error| format!("{error:?}"))?;
+    let cert_file = tempdir.path().join("localhost.crt");
+    let key_file = tempdir.path().join("localhost.key");
+    generate_self_signed_relay_certificate(&cert_file, &key_file, &hostname)?;
+    let relay = resolve_selected_relay_config(
+        SelectedRelayConfig::None,
+        RelayRuntimeArgs::default()
+            .flag("hostname", "localhost")
+            .flag("cert-file", cert_file.to_string_lossy())
+            .flag("key-file", key_file.to_string_lossy())
+            .tunnel(format!("app.example.test={RWID}")),
+    )?;
+    assert_eq!(relay.hostname.as_str(), "localhost");
+    Ok(())
+}

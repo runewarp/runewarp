@@ -28,6 +28,7 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RunArgs) -> Comma
         runewarp::TraceRole::Endpoint,
     )?;
     runewarp::runtime_log::config_overrides(ConfigRole::Endpoint, &config.overrides);
+    runewarp::runtime_log::endpoint_services(&config.services);
     let result = serve(config).await;
     runewarp::runtime_log::shutdown_trace_export().await;
     result

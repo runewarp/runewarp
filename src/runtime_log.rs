@@ -435,6 +435,32 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     );
 }
 
+/// Logs each Service's resolved shape at startup: `Catch-all -> tls://HOST:PORT` for the
+/// hostname-less Service, or the hostnames it routes.
+pub fn endpoint_services(services: &[crate::ServiceConfig]) {
+    for service in services {
+        let scheme = match service.tls_mode {
+            crate::EndpointTlsMode::Passthrough => "tls",
+            crate::EndpointTlsMode::Terminate => "tcp",
+        };
+        let routes = match &service.public_hostnames {
+            None => "Catch-all".to_owned(),
+            Some(hostnames) => hostnames
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        emit(
+            EventLevel::Info,
+            &format!(
+                "endpoint Service: {routes} -> {scheme}://{}",
+                service.backend_address
+            ),
+        );
+    }
+}
+
 /// Logs what flags and the environment changed at startup: a created identity key, keys
 /// from the environment and the file keys they shadow, replaced file lists, and unknown
 /// variables. Names only, never values.

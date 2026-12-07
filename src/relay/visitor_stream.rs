@@ -2120,6 +2120,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serves_acme_tls_for_a_single_label_relay_hostname() -> io::Result<()> {
+        let router = TunnelRouter::single(vec![public_hostname("app.example.test")])?;
+        let (certificate, visitor_tls_config) = make_visitor_tls_config("localhost")?;
+        let intake = VisitorIntake::new(
+            relay_hostname("localhost"),
+            router,
+            Some(visitor_tls_config),
+            test_admission_policy(),
+        )?;
+        let metrics = intake.tunnel_router.metrics();
+
+        let listener = TcpListener::bind(localhost(0)).await?;
+        let visitor_addr = listener.local_addr()?;
+        let intake_task = spawn_intake_task(listener, intake);
+
+        let connector = TlsConnector::from(make_client_tls_config(
+            &certificate,
+            vec![ACME_TLS_ALPN.to_vec()],
+        )?);
+        let visitor_stream = TcpStream::connect(visitor_addr).await?;
+        let tls_stream = timeout(
+            Duration::from_secs(1),
+            connector.connect(
+                ServerName::try_from("localhost".to_owned()).map_err(io::Error::other)?,
+                visitor_stream,
+            ),
+        )
+        .await
+        .map_err(|_| timeout_error("ACME TLS handshake should complete"))?
+        .map_err(io::Error::other)?;
+
+        drop(tls_stream);
+        intake_task
+            .await
+            .map_err(|error| join_error("intake task failed", error))??;
+        assert_eq!(
+            sample(
+                &metrics.render(),
+                r#"runewarp_acme_events_total{event="challenge_handled"}"#
+            ),
+            Some(1.0)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stalled_acme_challenges_with_a_certificate_are_capped_then_time_out() -> io::Result<()>
     {
         let challenge_timeout = Duration::from_millis(300);

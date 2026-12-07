@@ -8,11 +8,13 @@ A Relay instance presents the Relay certificate for its **Relay hostname** on th
 
 | Source | Configure | Endpoints trust it with |
 | --- | --- | --- |
-| Relay ACME (Let's Encrypt TLS-ALPN-01) | `[acme]` with `email` | System roots, so no `ca-file` |
+| Relay ACME (TLS-ALPN-01, Let's Encrypt by default) | `[acme]`, or `runewarp relay --acme` | System roots, so no `ca-file`, for a publicly trusted CA; that CA's root as `ca-file` otherwise |
 | `runewarp relay cert` | Nothing, or root `cert-file` and `key-file` pointing at its output | The generated `relay.crt` as `ca-file` |
 | Operator files from any CA | Root `cert-file` and `key-file` | That CA's certificate as `ca-file`, unless it is already in system roots |
 
 `[acme]` and `cert-file`/`key-file` are mutually exclusive. Without `[acme]`, the Relay reads `cert-file` and `key-file`, defaulting to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`.
+
+Every `[acme]` key is optional, so an empty `[acme]` table works. `email` is optional; without it the account has no contact. `directory` selects any RFC 8555 CA that needs no External Account Binding, and `directory-ca-file` replaces system roots for that directory's TLS and for checking the issued certificate. Changing `email` or `directory` registers a new account; the current certificate keeps serving until it is due for renewal. Enabling `[acme]` accepts the CA's terms, and a publicly trusted CA publishes the Relay hostname to Certificate Transparency logs. See [ACME](configuration.md#acme-acme) for every key.
 
 ### Self-signed with `runewarp relay cert`
 
@@ -36,10 +38,12 @@ The Relay certificate is unrelated to the Managed **Relay identity**. Endpoints 
 
 ## Service certificates
 
-A Service in Terminate mode presents a **Service certificate** to Visitors. The Relay certificate is never used for this. In `config.toml`, choose one path for all Terminate-mode Services:
+A Service in Terminate mode presents a **Service certificate** to Visitors. The Relay certificate is never used for this. In `config.toml`, each Terminate-mode Service takes one of two sources, and the two can mix:
 
-- Endpoint ACME, with root `[acme]` and `email`. Each terminating Public hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01. Until a hostname has a certificate, its handshake fails closed.
-- Per-Service files, with `cert-file` and `key-file` on every Terminate-mode `[[service]]`. The leaf's SANs must cover that block's `hostnames` and the key must match. A [wildcard](configuration.md#wildcard-public-hostnames) entry such as `*.preview.example.com` needs the identical wildcard SAN, and is the only way to terminate a wildcard Service, because Endpoint ACME is exact-only.
+- Per-Service files, with `cert-file` and `key-file` on that `[[service]]`. A Service with its own files uses them even when `[acme]` is set. The leaf's SANs must cover that block's `hostnames` and the key must match. A [wildcard](configuration.md#wildcard-public-hostnames) entry such as `*.preview.example.com` needs the identical wildcard SAN, and is the only way to terminate a wildcard Service, because Endpoint ACME is exact-only.
+- Endpoint ACME, with root `[acme]` (or `runewarp serve --acme`) for every Terminate-mode Service without its own files. Every key is optional: without `email` the account has no contact, and changing `email` or `directory` registers a new account. Each such Public hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01. Until a hostname has a certificate, its handshake fails closed. Enabling `[acme]` accepts the CA's terms, and a publicly trusted CA publishes each hostname to Certificate Transparency logs.
+
+A Terminate-mode Service with neither fails validation. `[acme]` that no Service uses logs a startup warning.
 
 Core issues no Service certificates. For private ones, use a local CA tool such as `mkcert` or `step`; [the upgrade guide](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates) has a recipe. Hand that CA certificate to the Visitors that need to trust it.
 
@@ -47,7 +51,7 @@ Core issues no Service certificates. For private ones, use a local CA tool such 
 
 Relay ACME separates ordinary certificate serving from ACME driving. A replacement Relay instance can serve an immutable, validated **Relay certificate snapshot** (certificate and key only) while the previous process retains exclusive renewal ownership. Neither the snapshot nor the certificate controller carries Public hostname authorization, Endpoint identities or ACME account material. Manual Relay certificates, Endpoint ACME and customer TLS passthrough retain their own paths.
 
-By default the Relay and the Endpoint share `$XDG_STATE_HOME/runewarp/acme/`. The Relay keeps its state in `owner.lock` and `committed/` (holding the `current.json` manifest, a transient `candidate.json`, and `generations/`), and the Endpoint keeps rustls-acme `cached_account_*` and `cached_cert_*` files beside them. Neither role reads the other's certificate, because certificates are keyed by hostname and the Relay hostname is never a Public hostname. Each role keeps its own Let's Encrypt account, even with the same `acme.email`. Both roles create a defaulted directory with mode `0700`; if you create a shared `state-dir` by hand, make it `0700` too, or both roles log a warning.
+By default the Relay and the Endpoint share `$XDG_STATE_HOME/runewarp/acme/`. The Relay keeps its state in `owner.lock` and `committed/` (holding the `current.json` manifest, a transient `candidate.json`, and `generations/`), and the Endpoint keeps rustls-acme `cached_account_*` and `cached_cert_*` files beside them. Neither role reads the other's certificate, because certificates are keyed by hostname and the Relay hostname is never a Public hostname. Each role keeps its own ACME account, even with the same `acme.email`. Both roles create a defaulted directory with mode `0700`; if you create a shared `state-dir` by hand, make it `0700` too, or both roles log a warning.
 
 ### Ownership and persistence
 
@@ -61,9 +65,9 @@ Publication writes and syncs both complete files, atomically renames them, syncs
 
 ### Process integration
 
-The ordinary CLI Relay path uses the controller too. It automatically attempts ownership, independently validates committed material using native system trust roots, and makes a real TLS connection through `<hostname>:443` to observe the consumed challenge route before polling ACME. This path uses Let's Encrypt production, a minimum remaining lifetime of 24 hours, a one-hour certificate safety margin, a five-minute recovery timeout and one-second retry intervals. A first boot stays unready until exclusive issuance and durable validation succeed. Visitor listener bind-port warnings remain advisory because ingress can map external TCP 443 to a different local port.
+The ordinary CLI Relay path uses the controller too. It automatically attempts ownership, independently validates committed material using `acme.directory-ca-file` or, when unset, native system trust roots, and makes a real TLS connection through `<hostname>:443` to observe the consumed challenge route before polling ACME. This path uses `acme.directory` (Let's Encrypt production by default) over HTTPS trusted by the same roots, the optional `acme.email` contact, a minimum remaining lifetime of 24 hours, a one-hour certificate safety margin, a five-minute recovery timeout and one-second retry intervals. A first boot stays unready until exclusive issuance and durable validation succeed. Visitor listener bind-port warnings remain advisory because ingress can map external TCP 443 to a different local port.
 
-An embedding rollout caller uses `RelayRuntime::prepare_listeners_with_acme` and its `certificate_controller()` handle. `PreparedRelay::bind_listeners_with_acme` exposes the same lower-level construction. Both take a `RelayRuntimeGeneration` the caller mints fresh for every start; pass the same value to `TraceRole::Relay` so exported spans match the generation the runtime reports. `RelayAcmeOptions::new` selects explicit ownership requests, accepts the certificate trust/lifetime policy, HTTPS CA transport and `ChallengeRouteObserver`, and leaves ACME idle until `request_ownership()`. The normal QUIC and exact-Relay-hostname TCP challenge resolvers are installed at initial bind. Activation never rebuilds a listener or restarts the replacement process.
+An embedding rollout caller uses `RelayRuntime::prepare_listeners_with_acme` and its `certificate_controller()` handle. `PreparedRelay::bind_listeners_with_acme` exposes the same lower-level construction. Both take a `RelayRuntimeGeneration` the caller mints fresh for every start; pass the same value to `TraceRole::Relay` so exported spans match the generation the runtime reports. `RelayAcmeOptions::from_config` builds these CLI defaults from a `RelayConfig` for a caller to adjust. `RelayAcmeOptions::new` selects explicit ownership requests, accepts the certificate trust/lifetime policy, HTTPS CA transport and `ChallengeRouteObserver`, and leaves ACME idle until `request_ownership()`. The normal QUIC and exact-Relay-hostname TCP challenge resolvers are installed at initial bind. Activation never rebuilds a listener or restarts the replacement process.
 
 `install_snapshot` revalidates an authenticated owner export for the receiver's exact hostname, signing-key correspondence, trusted chain, current validity and minimum remaining lifetime. Invalid replacement material leaves the last-good snapshot untouched. `RelayCertificateSnapshot::to_pem` is private transport material and must never be logged. An owner can call `export_snapshot(required_remaining)` before drain to revalidate and confirm durable storage. This synchronous I/O operation belongs on a caller-owned blocking worker with a bounded pre-drain wait. It does not wait for a CA order to finish or promise that every renewal will complete.
 

@@ -15,8 +15,11 @@ hostname = "relay.example.com"
 # http-redirect-https-port = 443
 # graceful-shutdown-duration = "60s"
 
+# Every [acme] key is optional; an empty [acme] table uses Let's Encrypt production.
 [acme]
 email = "admin@example.com"
+# directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# directory-ca-file = "/etc/runewarp/acme-ca.pem"
 # state-dir = "/var/lib/runewarp/acme"
 
 [[tunnel]]

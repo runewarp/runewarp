@@ -224,14 +224,21 @@ Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (
 
 ### Service certificates (TLS termination)
 
-When one or more `[[service]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Two mutually exclusive paths are supported in `config.toml`:
+When one or more `[[service]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Each Terminate-mode Service takes one of two sources in `config.toml`, and the two can mix:
 
-- **Per-Service files (`service[].cert-file` and `service[].key-file`):** each Terminate-mode `[[service]]` supplies its own certificate and key files (no default path). At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
-- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from Let's Encrypt for the `hostnames` of all terminating `[[service]]` blocks. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
+- **Per-Service files (`service[].cert-file` and `service[].key-file`):** a Terminate-mode `[[service]]` that supplies its own certificate and key files (no default path) uses them, even when `[acme]` is set. Wildcard Services must use this path. At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
+- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from the configured ACME CA (Let's Encrypt by default) for the `hostnames` of every terminating `[[service]]` block without its own files. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
 ## ACME scope
 
-Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. The CLI ACME configuration is fixed to Let's Encrypt. The Relay runtime controller interface also accepts an explicit HTTPS CA transport and trust policy.
+Runewarp uses `rustls-acme` in **TLS-ALPN-01 only** mode. ACME is on only when `[acme]` is present (or `--acme` supplies an empty one); it is never on by default or implied. Both roles share these properties:
+
+- `acme.directory` selects the CA, Let's Encrypt production by default. It must be `https`. Any RFC 8555 CA that needs no External Account Binding works; External Account Binding is not supported.
+- `acme.directory-ca-file` replaces system roots for the directory's TLS and is never combined with them. The Relay also validates the certificate it is issued against those roots. A missing, unreadable, empty or invalid bundle fails validation instead of falling back to system roots.
+- `acme.email` is optional. Without it the account is registered with an empty contact list, so the account carries no personal data, and the CA can't send expiry or incident email. An empty `email = ""` is rejected so a blank template value isn't mistaken for a deliberate choice.
+- Each role caches its account per contact and directory, so changing `email` or `directory` registers a new account.
+- Registering an account accepts the CA's terms of service (the Let's Encrypt Subscriber Agreement by default). Publicly trusted CAs publish every certificate they issue to public Certificate Transparency logs, so each Relay hostname and Public hostname issued through ACME becomes public; use certificate files for hostnames that must stay private.
+- The Relay runtime controller interface also accepts an explicit HTTPS CA transport and trust policy.
 
 ### Relay ACME
 
@@ -247,7 +254,7 @@ Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls
 
 ### Endpoint ACME
 
-`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has both `tls-mode = "terminate"` and explicit `hostnames`. TLS-ALPN-01 cannot issue wildcard certificates, so `[acme]` with a terminating wildcard Service is rejected at config load and at startup.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has `tls-mode = "terminate"`, explicit `hostnames` and no `cert-file`/`key-file` of its own. TLS-ALPN-01 cannot issue wildcard certificates, so a terminating wildcard Service without its own files is rejected at config load and at startup. `[acme]` with an empty managed hostname set logs a startup warning and runs no ACME.
 
 For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 

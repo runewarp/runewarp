@@ -56,7 +56,7 @@ You need:
    hostname = "relay.example.com"
 
    [acme]
-   email = "admin@example.com"
+   email = "admin@example.com"  # optional
 
    [[tunnel]]
    hostnames = ["app.example.com"]

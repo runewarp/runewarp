@@ -14,7 +14,7 @@ A Relay instance presents the Relay certificate for its **Relay hostname** on th
 
 `[acme]` and `cert-file`/`key-file` are mutually exclusive. Without `[acme]`, the Relay reads `cert-file` and `key-file`, defaulting to `$XDG_DATA_HOME/runewarp/relay.crt` and `relay.key`.
 
-Every `[acme]` key is optional, so an empty `[acme]` table works. `email` is optional; without it the account has no contact. `directory` selects any RFC 8555 CA that needs no External Account Binding, and `directory-ca-file` replaces system roots for that directory's TLS and is added to them for checking the issued certificate. Changing `email` or `directory` registers a new account; the current certificate keeps serving until it is due for renewal. Enabling `[acme]` accepts the CA's terms, and a publicly trusted CA publishes the Relay hostname to Certificate Transparency logs. See [ACME](configuration.md#acme-acme) for every key.
+Every `[acme]` key is optional, so an empty `[acme]` table works. `email` is optional; without it the account has no contact. `directory` selects any RFC 8555 CA that needs no External Account Binding, and `directory-ca-file` replaces system roots for that directory's TLS and is added to them for checking the issued certificate. Changing `email` or `directory` registers a new account; the current certificate keeps serving until it is due for renewal if it still validates against the new trust roots. The CA must issue certificates valid for more than 24 hours. Enabling `[acme]` accepts the CA's terms, and a publicly trusted CA publishes the Relay hostname to Certificate Transparency logs. See [ACME](configuration.md#acme-acme) for every key.
 
 ### Self-signed with `runewarp relay cert`
 

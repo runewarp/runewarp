@@ -1911,6 +1911,86 @@ mod tests {
         instance.stop_acme().await;
     }
 
+    /// Completes an in-memory TLS handshake for `server_name` and returns the leaf the
+    /// server presented, trusting only `trusted`.
+    fn presented_leaf(
+        server: &Arc<rustls::ServerConfig>,
+        server_name: &str,
+        trusted: &CertificateDer<'static>,
+    ) -> Result<CertificateDer<'static>, rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(trusted.clone()).unwrap();
+        let client_config = crate::crypto::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            server_name.to_owned().try_into().unwrap(),
+        )?;
+        let mut server = rustls::ServerConnection::new(Arc::clone(server))?;
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            let server_result = server.process_new_packets();
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            client.process_new_packets()?;
+            server_result?;
+        }
+        Ok(client.peer_certificates().unwrap()[0].clone().into_owned())
+    }
+
+    /// A Service with its own files serves them; another Service in the same config gets
+    /// Endpoint ACME, which has nothing to serve before issuance.
+    #[tokio::test]
+    async fn endpoint_serves_own_files_and_uses_acme_for_the_other_terminate_services() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let own = generate_simple_self_signed(vec!["own.example.test".to_owned()]).unwrap();
+        let cert_file = tempdir.path().join("own.crt");
+        let key_file = tempdir.path().join("own.key");
+        fs::write(&cert_file, own.cert.pem()).unwrap();
+        fs::write(&key_file, own.signing_key.serialize_pem()).unwrap();
+        let mut settings = acme_endpoint_settings(&tempdir, "issued.example.test");
+        settings.services.push(ServiceConfig {
+            public_hostnames: Some(vec![public_hostname("own.example.test").into()]),
+            backend_address: "127.0.0.1:8081".to_owned(),
+            tls_mode: EndpointTlsMode::Terminate,
+            proxy_protocol: None,
+            certificate: Some(ServiceCertificateFiles {
+                cert_file,
+                key_file,
+            }),
+        });
+
+        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+            .await
+            .unwrap();
+
+        assert_eq!(acme_runtimes.len(), 1);
+        let own_leaf = own.cert.der().clone();
+        let own_config = configs.default_server_config("own.example.test").unwrap();
+        assert_eq!(
+            presented_leaf(own_config, "own.example.test", &own_leaf).unwrap(),
+            own_leaf
+        );
+        assert!(
+            configs
+                .acme_challenge_server_config("own.example.test")
+                .is_none()
+        );
+        let issued_config = configs
+            .default_server_config("issued.example.test")
+            .unwrap();
+        assert!(presented_leaf(issued_config, "issued.example.test", &own_leaf).is_err());
+        assert!(
+            configs
+                .acme_challenge_server_config("issued.example.test")
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn endpoint_instance_prep_stop_acme_awaits_supervised_tasks() {
         let tempdir = tempfile::tempdir().unwrap();

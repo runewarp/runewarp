@@ -14,7 +14,9 @@ use crate::{XdgPathError, default_endpoint_identity_key_path};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointRuntimeArgs {
     pub relay_addresses: Vec<String>,
-    pub backend_address: Option<String>,
+    /// `--service` items in the compact grammar. When any are given they replace the
+    /// selected config's `[[service]]` list.
+    pub services: Vec<String>,
     pub control_address: Option<String>,
     /// Overrides root `ca-file` in `config.toml`; resolved relative to CWD.
     pub ca_file: Option<PathBuf>,

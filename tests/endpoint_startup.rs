@@ -99,7 +99,7 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "localhost:443"
+backend = "tls://localhost:443"
 "#,
     )
     .unwrap();
@@ -172,7 +172,7 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "localhost:443"
+backend = "tls://localhost:443"
 "#,
             tunnel_addr.port()
         ),
@@ -262,6 +262,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let join = tokio::spawn(async move {
@@ -333,6 +334,7 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
@@ -396,6 +398,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
@@ -449,6 +452,7 @@ async fn prepared_endpoint_rejects_missing_service_cert_material_for_terminating
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
@@ -542,6 +546,7 @@ async fn prepared_endpoint_loads_valid_service_cert_material_for_terminating_ser
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let result = PreparedEndpoint::connect_to(&settings, localhost(0), tunnel_addr).await;
@@ -644,6 +649,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     // Startup must succeed — mixed services are valid
@@ -749,6 +755,7 @@ async fn acme_endpoint_starts_without_blocking_on_cert_readiness() {
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     // Startup must succeed without blocking — the ACME resolver starts with no cert loaded,
@@ -844,6 +851,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
@@ -964,6 +972,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
     let connect = || {
@@ -992,7 +1001,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let _ = relay_task.await;
 }
 
-/// ACME mode only builds configs for services with tls-mode = "terminate".
+/// ACME mode only builds configs for services with a tcp:// backend.
 /// Passthrough services must not contribute hostnames to the ACME hostname set.
 #[tokio::test]
 async fn acme_endpoint_only_manages_terminating_service_hostnames() {
@@ -1091,6 +1100,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     // Startup must succeed: the passthrough service does not require ACME management.
@@ -1175,7 +1185,7 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "127.0.0.1:443"
+backend = "tls://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -1195,7 +1205,7 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "127.0.0.1:443"
+backend = "tls://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -1252,7 +1262,7 @@ ca-file = "ca-end-entity.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "127.0.0.1:443"
+backend = "tls://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -1307,12 +1317,13 @@ async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certif
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
         Err(runewarp::EndpointStartupError::InvalidSettings(message)) => assert!(
             message.contains(
-                "service[] with tls-mode = \"terminate\" and a wildcard in hostnames needs its own cert-file and key-file"
+                "service[] with a tcp:// backend and a wildcard in hostnames needs its own cert-file and key-file"
             ),
             "{message}"
         ),

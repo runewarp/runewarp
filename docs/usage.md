@@ -7,10 +7,11 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Concepts](#concepts)
 - [Install](#install)
 - [Create the Endpoint identity](#create-the-endpoint-identity)
+- [Publish a plain-HTTP app](#publish-a-plain-http-app)
 - [Static mode: run your own Relay](#static-mode-run-your-own-relay)
 - [Managed mode: connect to a Control](#managed-mode-connect-to-a-control)
 - [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)
-- [Start an Endpoint without a config file](#start-an-endpoint-without-a-config-file)
+- [Services from flags](#services-from-flags)
 - [Run in Docker](#run-in-docker)
 - [Run a Managed Relay](#run-a-managed-relay)
 - [Evaluate with the Docker example](#evaluate-with-the-docker-example)
@@ -21,9 +22,9 @@ This guide takes an operator from install to verified traffic. It starts with th
 
 ## Concepts
 
-- An **Endpoint** (`runewarp serve`) runs next to your **Local backend** and keeps outbound QUIC **Tunnel connections** to one or more Relays. It needs no inbound ports.
+- An **Endpoint** (`runewarp run`) runs next to your **Local backend** and keeps outbound QUIC **Tunnel connections** to one or more Relays. It needs no inbound ports.
 - A **Relay** (`runewarp relay`) runs on a public host. It accepts **Visitor** TLS on TCP 443, reads the SNI, and forwards the still-encrypted stream to an Endpoint authorized for that **Public hostname**.
-- A **Service** (`[[service]]` in `config.toml`) maps Public hostnames to a backend. By default the Endpoint passes TLS through to the backend (**TLS passthrough**), so the backend holds the certificate. **Terminate mode** makes the Endpoint terminate TLS instead.
+- A **Service** (`--service`, or `[[service]]` in `config.toml`) maps Public hostnames to a backend target whose scheme sets the mode. `tls://HOST:PORT` passes the Visitor's TLS through to a backend that serves its own (**TLS passthrough**). `tcp://HOST:PORT` makes the Endpoint terminate TLS and forward plaintext TCP (**Terminate mode**), for apps that speak plain HTTP.
 - An **Endpoint identity** is the fingerprint of the Endpoint's public key, `rwid_` followed by 64 hex characters. The matching private key stays on the Endpoint host in `identity.key`; the fingerprint is safe to share.
 
 | Mode | Who tells the Endpoint which Relays to dial | Who authorizes Public hostnames | Use it when |
@@ -31,7 +32,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 | **Static** | `relays` in your `config.toml` | `[[tunnel]]` in your `relay.toml` | You run your own Relay |
 | **Managed** | Control, over a Managed session | Control | A Control operator runs the Relays for you |
 
-Both modes keep Services, backends, and TLS mode in your local `config.toml`.
+Both modes keep Services and backends on your Endpoint, in `--service` flags or your local `config.toml`.
 
 ## Install
 
@@ -42,7 +43,7 @@ runewarp --version
 runewarp --help
 ```
 
-One binary carries every role: `runewarp serve` (Endpoint), `runewarp relay` (Relay), `runewarp relay cert` (self-signed Relay certificate), and `runewarp identity` (identity keys). Each has `--help`.
+One binary carries every role: `runewarp run` (Endpoint), `runewarp relay` (Relay), `runewarp relay cert` (self-signed Relay certificate), and `runewarp identity` (identity keys). Each has `--help`.
 
 Runewarp reads config from the XDG config directory by default, so most commands need no flags:
 
@@ -100,6 +101,58 @@ mv "$key.new" "$key"
 
 `runewarp identity rotate` replaces the key in place in one step. Use it only when an outage until the new fingerprint is authorized is acceptable, such as replacing a compromised key.
 
+## Publish a plain-HTTP app
+
+Most home-lab apps, such as Jellyfin, Home Assistant, or Grafana, speak plain HTTP. One `runewarp run` command publishes one at `https://` with a certificate from Let's Encrypt and no config file on the Endpoint:
+
+```bash
+runewarp run --relays relay.example.com --acme \
+  --service jellyfin.example.com=tcp://127.0.0.1:8096
+```
+
+`tcp://` puts the Service in Terminate mode: the Endpoint terminates Visitor TLS with an ACME certificate and forwards plaintext TCP to the app. Terminate mode adds no HTTP forwarding headers such as `X-Forwarded-For` or `X-Forwarded-Proto`, and the app sees connections from the Endpoint unless the Service adds `proxy-protocol=v2`, so configure the app's public URL (`https://jellyfin.example.com`) if it builds absolute links or redirects. An app that serves its own TLS takes `tls://` instead. Repeat `--service` for more apps; see [Services from flags](#services-from-flags) for the full grammar.
+
+With `--acme`, the Endpoint registers an account with Let's Encrypt, which accepts the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/), and every issued hostname appears in public Certificate Transparency logs. Keep a hostname private by giving its Service its own `cert-file` and `key-file` instead (see [Terminate TLS on the Endpoint](#terminate-tls-on-the-endpoint)).
+
+Two kinds of readiness show in the Endpoint's log, and they are independent. Tunnel readiness: `endpoint ready: relay-address=<addr>` in Static mode, or `endpoint assignment convergence: status=converged` in Managed mode. Certificate readiness per hostname: `endpoint acme certificate issued: public-hostname=<hostname>` after first issuance, which needs the Tunnel connection for its challenge, or `endpoint acme cached certificate ready` at startup when a cached certificate is reused. Until a hostname has a certificate, its TLS handshakes fail. Confirm HTTPS readiness with `curl https://<hostname>/`.
+
+### Static: your own Relay
+
+You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), then:
+
+1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rwid_` fingerprint.
+2. **Authorization.** In the Relay's `relay.toml`, authorize the hostname for that fingerprint, then restart the Relay:
+
+   ```toml
+   [[tunnel]]
+   hostnames = ["jellyfin.example.com"]
+   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   ```
+
+3. **DNS and network.** Point `jellyfin.example.com` at the Relay hostname with a CNAME. Visitors and the ACME TLS-ALPN-01 challenge both reach the Endpoint through the Relay's TCP 443, so it must be open to the internet.
+4. **Start the Endpoint.** Add `--ca-file relay.crt` when the Relay uses a self-signed (`runewarp relay cert`) or private-CA certificate:
+
+   ```bash
+   runewarp run --relays relay.example.com --acme \
+     --service jellyfin.example.com=tcp://127.0.0.1:8096
+   ```
+
+5. **Verify.** After `endpoint acme certificate issued: public-hostname=jellyfin.example.com`, run `curl https://jellyfin.example.com/`.
+
+### Managed: a Control assigns your Relays
+
+1. **Identity.** Run `runewarp identity init` and send the printed `rwid_` fingerprint to your Control operator.
+2. **Authorization.** Your Control operator enrolls the fingerprint, assigns `jellyfin.example.com` to you, and points it at their Relays. Ask for the Control address and, only if Control uses a private CA, its CA certificate.
+3. **DNS and network.** The Control operator handles public DNS and the Relays' TCP 443. Your Endpoint needs only outbound TCP to Control and outbound UDP to the assigned Relays.
+4. **Start the Endpoint.** Add `--ca-file control-ca.crt` when Control uses a private CA, after reading [Trust for Control and Relays](#trust-for-control-and-relays):
+
+   ```bash
+   runewarp run --control control.example.com --acme \
+     --service jellyfin.example.com=tcp://127.0.0.1:8096
+   ```
+
+5. **Verify.** After `endpoint assignment convergence: status=converged` and `endpoint acme certificate issued: public-hostname=jellyfin.example.com`, run `curl https://jellyfin.example.com/`.
+
 ## Static mode: run your own Relay
 
 The recommended setup uses `[acme]` on the Relay for a Let's Encrypt certificate and TLS passthrough to a backend that terminates its own TLS. Application keys and plaintext never reach the Relay.
@@ -156,10 +209,10 @@ Endpoint, `~/.config/runewarp/config.toml`:
 relays = ["relay.example.com"]
 
 [[service]]
-backend = "127.0.0.1:8443"
+backend = "tls://127.0.0.1:8443"
 ```
 
-That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
+That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. A Catch-all Service must use `tls://`, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
 
 If the Relay uses `runewarp relay cert` or a private CA, copy its certificate to the Endpoint host and add `ca-file` at the top of the Endpoint config, above any `[[service]]`:
 
@@ -168,7 +221,7 @@ relays = ["relay.example.com"]
 ca-file = "relay.crt"
 
 [[service]]
-backend = "127.0.0.1:8443"
+backend = "tls://127.0.0.1:8443"
 ```
 
 Relative paths in a config file resolve against that file's directory, so this reads `~/.config/runewarp/relay.crt`.
@@ -182,10 +235,10 @@ For fanout, list up to 256 Relay addresses in `relays`; the Endpoint keeps a Tun
 runewarp relay
 
 # On the Endpoint host
-runewarp serve
+runewarp run
 ```
 
-`runewarp relay` requires `relay.toml`. `runewarp serve` uses `config.toml` when it exists. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
+`runewarp relay` requires `relay.toml`. `runewarp run` uses `config.toml` when it exists. When one shared `relay.toml` serves several Relay hosts, `runewarp relay --hostname <HOSTNAME>` or `RUNEWARP_RELAY_HOSTNAME` sets the hostname per process.
 
 The Endpoint logs `endpoint ready: relay-address=relay.example.com:443` once its first Tunnel connection is up.
 
@@ -199,7 +252,7 @@ Under TLS passthrough, the backend's own certificate appears. In Terminate mode,
 
 ## Managed mode: connect to a Control
 
-In Managed mode, the Endpoint opens a Managed session to a Control server. Control tells the Endpoint which Relays to dial and tells those Relays which Public hostnames your identity may serve. Your Services, backends, and TLS mode stay in your local `config.toml`, and Control never sees Visitor traffic.
+In Managed mode, the Endpoint opens a Managed session to a Control server. Control tells the Endpoint which Relays to dial and tells those Relays which Public hostnames your identity may serve. Your Services and backends stay on your Endpoint, in `--service` flags or your local `config.toml`, and Control never sees Visitor traffic.
 
 ### What you need from your Control operator
 
@@ -220,7 +273,7 @@ Create the identity first ([above](#create-the-endpoint-identity)), then write `
 control = "control.example.com"
 
 [[service]]
-backend = "127.0.0.1:8443"
+backend = "tls://127.0.0.1:8443"
 ```
 
 `control` replaces `relays`; a config cannot set both. A sole `[[service]]` without `hostnames` forwards every hostname Control assigns to one backend. To split hostnames across backends, list the assigned hostnames in each `[[service]]`. A Visitor for an assigned hostname that matches no Service gets a TLS `unrecognized_name` alert.
@@ -232,7 +285,7 @@ Without `ca-file`, the Endpoint checks Control and every Relay against the syste
 ### Start and verify
 
 ```bash
-runewarp serve
+runewarp run
 ```
 
 The Endpoint dials no Relay until Control sends its first assignment. Watch for:
@@ -248,45 +301,61 @@ curl https://app.example.com/
 
 ## Terminate TLS on the Endpoint
 
-Skip this when every backend terminates its own TLS. If a backend speaks plain HTTP or TCP, set `tls-mode = "terminate"` on its Service. The Endpoint then terminates Visitor TLS and sends plaintext to the backend. Terminate-mode Services must list their `hostnames`.
+Skip this when every backend terminates its own TLS. If a backend speaks plain HTTP or TCP, give its Service a `tcp://` backend. The Endpoint then terminates Visitor TLS and sends plaintext to the backend, with no HTTP forwarding headers. Terminate-mode Services must list their `hostnames`, so a Catch-all Service can't use `tcp://`.
 
 Choose a certificate source per Service; one Endpoint can mix both:
 
 | Source | When to use it | What to do |
 | --- | --- | --- |
-| Endpoint ACME | Publicly routable Public hostnames | Add `[acme]` at the root of `config.toml`, or run `runewarp serve --acme`. Services without their own files use it |
-| Per-Service files | Private deployments, your own certificates, or [wildcard hostnames](configuration.md#wildcard-public-hostnames) | Set `cert-file` and `key-file` on that Terminate-mode `[[service]]` |
+| Endpoint ACME | Publicly routable Public hostnames | Add `[acme]` at the root of `config.toml`, or run `runewarp run --acme`. Services without their own files use it |
+| Per-Service files | Private deployments, your own certificates, or [wildcard hostnames](configuration.md#wildcard-public-hostnames) | Set `cert-file` and `key-file` on that `tcp://` Service |
 
 ```toml
 [[service]]
 hostnames = ["admin.example.com"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 cert-file = "admin.example.com.crt"
 key-file = "admin.example.com.key"
 ```
 
+The same Service from a flag, with paths relative to the working directory:
+
+```bash
+runewarp run --relays relay.example.com \
+  --service admin.example.com=tcp://127.0.0.1:8080,cert-file=admin.example.com.crt,key-file=admin.example.com.key
+```
+
 Runewarp does not issue Service certificates. For private ones, use a local CA tool such as `mkcert` or `step` (see [Issuing new private Service certificates](upgrading-v0.2-to-v0.3.md#3-issuing-new-private-service-certificates)) and give Visitors that CA certificate.
 
-A Terminate-mode Service with neither its own files nor `[acme]` fails validation, and the error names both fixes. With `[acme]` set but every Terminate-mode Service using its own files, the Endpoint logs a warning and runs no ACME.
+A `tcp://` Service with neither its own files nor `[acme]` fails validation, and the error names both fixes. With `[acme]` set but every `tcp://` Service using its own files, the Endpoint logs a warning and runs no ACME.
 
 Endpoint ACME does not block startup. Until a hostname has a certificate, its TLS handshake fails, with no fallback to passthrough. Each such hostname must be authorized on the Relay, resolve to it, and be reachable on TCP 443 for TLS-ALPN-01.
 
 Endpoint ACME registers an account with the CA (Let's Encrypt by default), which accepts its terms of service, such as the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/). A publicly trusted CA publishes every issued hostname to public Certificate Transparency logs, so give hostnames you want to keep private their own files instead. `email` is optional: without it the account has no contact, and the CA can't email you about it. Changing `email` or `directory` later registers a new account. See [ACME](configuration.md#acme-acme) for every key.
 
-## Start an Endpoint without a config file
+## Services from flags
 
-When no `config.toml` exists, `runewarp serve` can run from flags alone with one Catch-all Service:
+`--service` creates a Service from the command line, so a single `runewarp run` needs no `config.toml`. Repeat it for more Services:
 
 ```bash
-# Static, with one or more Relays (add --ca-file <PATH> for a self-signed or private-CA Relay)
-runewarp serve --relay relay-a.example.com --relay relay-b.example.com --backend 127.0.0.1:8443
+runewarp run --relays relay-a.example.com,relay-b.example.com --acme \
+  --service jellyfin.example.com=tcp://127.0.0.1:8096 \
+  --service nas.example.com,files.example.com=tls://127.0.0.1:5001,proxy-protocol=v2
 
 # Managed
-runewarp serve --control control.example.com --backend 127.0.0.1:8443
+runewarp run --control control.example.com --service tls://127.0.0.1:8443
 ```
 
-This uses the default identity key path and system trust unless `--ca-file` is given. Use `config.toml` for a custom key path, several Services, or Terminate mode. Flags also override a config file; see [`runewarp serve` precedence](configuration.md#runewarp-serve-precedence).
+Each value is `[HOST[,HOST...]=]TARGET[,key=value...]`, with commas as the only separator:
+
+- Hostnames come before `=`, and the target after it: `tcp://HOST:PORT` or `tls://HOST:PORT`. Bracket IPv6 literals: `tls://[::1]:8443`.
+- Options follow the target as `,key=value`, named after `[[service]]` keys: `proxy-protocol`, `cert-file`, and `key-file`. Paths resolve against the working directory.
+- A piece without `=` continues the list before it, so `a.example.com,b.example.com=…` lists two hostnames. A piece after an option that takes one value is an error.
+- Values cannot contain `,`, `=`, or whitespace; put such paths in `config.toml`. `?`, `&`, braces, quotes, and other shell metacharacters are not accepted, so values other than wildcards need no quoting.
+- Without hostnames, the item is the sole Catch-all Service, which must use `tls://`.
+- Quote wildcard hostnames so the shell doesn't expand them: `--service '*.preview.example.com=tls://127.0.0.1:8443'`.
+
+`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `--relays` or `--control` and at least one `--service`, uses the default identity key path, and trusts system roots unless `--ca-file` is given. Flags also override other config file keys; see [`runewarp run` precedence](configuration.md#runewarp-run-precedence).
 
 ## Run in Docker
 
@@ -310,10 +379,10 @@ runewarp_docker --rm runewarp/runewarp:0.3 identity init
 # Run the Endpoint
 runewarp_docker -d --name runewarp-endpoint --restart unless-stopped \
   --network host \
-  runewarp/runewarp:0.3 serve
+  runewarp/runewarp:0.3 run
 ```
 
-On Linux, `--network host` lets the container reach a backend on `127.0.0.1` with the config unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `--network host` and point `backend` at a container on the same Docker network (`--network <name>`, then `backend = "<container>:8443"`), or on Docker Desktop at `host.docker.internal:8443`. Follow logs with `docker logs -f runewarp-endpoint`.
+On Linux, `--network host` lets the container reach a backend on `127.0.0.1` with the config unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `--network host` and point `backend` at a container on the same Docker network (`--network <name>`, then `backend = "tls://<container>:8443"`), or on Docker Desktop at `tls://host.docker.internal:8443`. Follow logs with `docker logs -f runewarp-endpoint`.
 
 A Relay container needs TCP 443 and UDP 443 published (`-p 443:443/tcp -p 443:443/udp`) and the `relay` command.
 
@@ -354,7 +423,7 @@ Set root `otlp-traces-endpoint` to export spans to an OTLP/HTTP collector, and `
 
 At the default `log-level = "info"`, Runewarp logs startup, readiness, Tunnel connection lifecycle, warnings, and errors to stderr. `log-level = "debug"` adds Visitor routing and connection failure detail.
 
-Set `log-format = "json"`, or pass `--log-format json` to `serve` or `relay`, to emit one JSON object per line, such as `{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","message":"relay runtime started: relay-generation=<uuid>"}`. See the [configuration reference](configuration.md#shared-root-keys-configtoml-and-relaytoml).
+Set `log-format = "json"`, or pass `--log-format json` to `run` or `relay`, to emit one JSON object per line, such as `{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","message":"relay runtime started: relay-generation=<uuid>"}`. See the [configuration reference](configuration.md#shared-root-keys-configtoml-and-relaytoml).
 
 Log lines start with `endpoint ` or `relay ` and carry `key=value` fields.
 
@@ -388,16 +457,18 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 | Symptom | Likely cause | What to check |
 | --- | --- | --- |
-| `serve` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or remove the Service's `cert-file` and `key-file` and add `[acme]` |
-| `serve` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the configured path | Run `runewarp identity init` (add `-c <path>` for a non-default config, or `--key <path>` for a Managed config) |
+| `run` exits with `cert-file file not found` or `key-file file not found` for a Terminate-mode Service | The Service certificate files are missing; this error names the path and gives no command hint | Create or copy the certificate and key to the named paths, or remove the Service's `cert-file` and `key-file` and add `[acme]` |
+| `run` exits with `identity-key file not found` and `Hint: runewarp identity init` | No key at the configured path | Run `runewarp identity init` (add `-c <path>` for a non-default config, or `--key <path>` for a Managed config) |
 | `identity init` fails with "not supported for managed-mode configs without --key" | `config.toml` already sets `control` | Pass `--key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
 | Relay logs `unauthorized` with `endpoint-identity=rwid_...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
-| No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp serve` is running and can reach the Relay's `tunnel-listeners` over UDP |
+| No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |
 | Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |
 | Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | No matching `[[service]]` on the Endpoint | Check `hostnames` on each `[[service]]`, or use a sole Catch-all Service |
-| Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or set `tls-mode = "terminate"` on that Service |
-| Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Point a Terminate-mode Service at a plaintext backend |
+| Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or change that Service's backend to `tcp://` |
+| Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Change that Service's backend to `tls://`, or point it at a plaintext backend |
+| An app behind a `tcp://` Service redirects to `http://` or a wrong host | Terminate mode adds no HTTP forwarding headers | Set the app's public URL to its `https://` Public hostname |
+| `run` fails with `tls-mode was removed` or `needs a scheme` | A config written before target URLs | Write `backend = "tcp://HOST:PORT"` for `tls-mode = "terminate"`, and `backend = "tls://HOST:PORT"` otherwise |
 | Startup warns about key or state permissions | Group or others can read a private key or ACME state | `chmod 600` the key file or `chmod 700` the state directory; see [Private file permissions](configuration.md#private-file-permissions) |
 | `relay` exits with `cert-file file not found` and `Hint: runewarp relay cert` | No `[acme]` and no Relay certificate at the configured or default path | Run the hinted command, set `cert-file` and `key-file`, or add `[acme]` |
 | Relay with `[acme]` stays unready | No validated certificate yet | Confirm the Relay hostname resolves to the host and TCP 443 is reachable from the internet |

@@ -17,7 +17,7 @@ services:
 
   endpoint:
     image: ${RUNEWARP_IMAGE:-runewarp/runewarp:local}
-    command: ["serve"]
+    command: ["run"]
     environment:
       XDG_CONFIG_HOME: /runewarp/config
       XDG_DATA_HOME: /runewarp/data

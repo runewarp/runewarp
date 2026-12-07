@@ -219,7 +219,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -310,7 +310,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -399,7 +399,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend_addr.to_string()),
@@ -496,7 +496,7 @@ identity-key = "endpoint-identity/endpoint.key"
         SelectedEndpointConfig::Explicit(tempdir.path().join("endpoint.toml")),
         &EndpointRuntimeArgs {
             relay_addresses: vec!["tunnel.example.test".to_owned()],
-            backend_address: Some(backend.0.to_string()),
+            services: vec![format!("tls://{}", backend.0)],
             control_address: None,
             ca_file: None,
             log_format: None,
@@ -794,7 +794,7 @@ ca-file = "relay-a.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -828,7 +828,7 @@ ca-file = "relay-b.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "__BACKEND_ADDRESS__"
+backend = "tls://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -1752,8 +1752,7 @@ identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "__BACKEND_ADDRESS__"
-tls-mode = "terminate"
+backend = "tcp://__BACKEND_ADDRESS__"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 "#
@@ -1874,8 +1873,7 @@ identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "__BACKEND_ADDRESS__"
-tls-mode = "terminate"
+backend = "tcp://__BACKEND_ADDRESS__"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 proxy-protocol = "v2"
@@ -1990,15 +1988,13 @@ identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "{term_backend}"
-tls-mode = "terminate"
+backend = "tcp://{term_backend}"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 
 [[service]]
 hostnames = ["api.example.test"]
-backend = "{pass_backend}"
-tls-mode = "passthrough"
+backend = "tls://{pass_backend}"
 "#,
             term_backend = term_backend_addr,
             pass_backend = pass_backend_addr,
@@ -2132,6 +2128,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2292,6 +2289,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2440,6 +2438,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
 
     let instance = EndpointInstancePrep::prepare(&endpoint_settings)
@@ -2625,6 +2624,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -2757,6 +2757,7 @@ authorized-identities = ["{}"]
         }),
         control: None,
         admission: runewarp::EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
         .await
@@ -3705,10 +3706,10 @@ identity-key = "endpoint.key"
 graceful-shutdown-duration = "10s"
 [[service]]
 hostnames = ["app.example.test"]
-backend = "{staged_addr}"
+backend = "tls://{staged_addr}"
 [[service]]
 hostnames = ["api.example.test"]
-backend = "{api_addr}"
+backend = "tls://{api_addr}"
 "#,
                 port = address.local_addr().port(),
             ),
@@ -3990,7 +3991,7 @@ async fn wildcard_tunnels_route_one_label_end_to_end_and_reject_other_names() {
     .await;
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
-        &format!("[[service]]\nbackend = \"{backend_addr}\"\n"),
+        &format!("[[service]]\nbackend = \"tls://{backend_addr}\"\n"),
         |_| {},
     )
     .await;
@@ -4044,7 +4045,7 @@ async fn endpoint_and_relay_rejections_send_identical_unrecognized_name_alerts()
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
         &format!(
-            "[[service]]\nhostnames = [\"pr-1.preview.example.test\"]\nbackend = \"{backend_addr}\"\n"
+            "[[service]]\nhostnames = [\"pr-1.preview.example.test\"]\nbackend = \"tls://{backend_addr}\"\n"
         ),
         |_| {},
     )
@@ -4185,12 +4186,11 @@ async fn exact_terminating_service_beats_a_wildcard_passthrough_service() {
             r#"
 [[service]]
 hostnames = ["*.preview.example.test"]
-backend = "{pass_addr}"
+backend = "tls://{pass_addr}"
 
 [[service]]
 hostnames = ["carve.preview.example.test"]
-backend = "{term_addr}"
-tls-mode = "terminate"
+backend = "tcp://{term_addr}"
 cert-file = "carve-cert/service.crt"
 key-file = "carve-cert/service.key"
 "#
@@ -4241,8 +4241,7 @@ async fn wildcard_terminating_service_serves_an_operator_supplied_wildcard_certi
             r#"
 [[service]]
 hostnames = ["*.preview.example.test"]
-backend = "{backend_addr}"
-tls-mode = "terminate"
+backend = "tcp://{backend_addr}"
 cert-file = "wildcard-cert/service.crt"
 key-file = "wildcard-cert/service.key"
 "#
@@ -4269,4 +4268,169 @@ key-file = "wildcard-cert/service.key"
 
     backend_task.abort();
     deployment.stop().await;
+}
+
+/// `runewarp run --service HOST=tcp://…` serves HTTPS through a fixture Relay from a plaintext
+/// Local backend. The Endpoint resolves its config through the same seam as `runewarp run`, with
+/// a real identity and a preseeded ACME certificate; `--service` replaces the file's Services.
+#[tokio::test]
+async fn run_service_flag_serves_https_from_a_plaintext_backend() {
+    let tempdir = tempdir().unwrap();
+    write_relay_cert(
+        tempdir.path().join("relay-cert").as_path(),
+        "tunnel.example.test",
+    )
+    .unwrap();
+
+    let endpoint_identity = generate_endpoint_identity().unwrap();
+    let identity_key = tempdir.path().join("endpoint-identity/endpoint.key");
+    std::fs::create_dir_all(identity_key.parent().unwrap()).unwrap();
+    std::fs::write(&identity_key, &endpoint_identity.private_key_pem).unwrap();
+
+    let acme_state_dir = tempdir.path().join("acme-state");
+    std::fs::create_dir(&acme_state_dir).unwrap();
+    let cached_public_cert =
+        generate_simple_self_signed(vec!["app.example.test".to_owned()]).unwrap();
+    DirCache::new(acme_state_dir)
+        .store_cert(
+            &["app.example.test".to_owned()],
+            LETS_ENCRYPT_PRODUCTION_DIRECTORY,
+            format!(
+                "{}\n{}",
+                cached_public_cert.signing_key.serialize_pem(),
+                cached_public_cert.cert.pem()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    // A plain-HTTP app: it never sees TLS.
+    let backend_listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let backend_address = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut stream, _) = backend_listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "the Visitor closed before a full request");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    std::fs::write(
+        tempdir.path().join("relay.toml"),
+        format!(
+            r#"
+hostname = "tunnel.example.test"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["{}"]
+"#,
+            endpoint_identity.endpoint_identity
+        ),
+    )
+    .unwrap();
+    let relay_settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+    let relay = PreparedRelay::bind(&relay_settings, localhost(0), localhost(0))
+        .await
+        .unwrap();
+    let visitor_addr = relay.visitor_addr().unwrap();
+    let tunnel_addr = relay.tunnel_addr().unwrap();
+    let relay_task = tokio::spawn(relay.run());
+
+    std::fs::write(
+        tempdir.path().join("config.toml"),
+        r#"
+ca-file = "relay-cert/relay.crt"
+identity-key = "endpoint-identity/endpoint.key"
+
+[acme]
+state-dir = "acme-state"
+
+[[service]]
+hostnames = ["replaced.example.test"]
+backend = "tls://127.0.0.1:9"
+"#,
+    )
+    .unwrap();
+    let endpoint_settings = resolve_selected_endpoint_config(
+        SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
+        &EndpointRuntimeArgs {
+            relay_addresses: vec!["tunnel.example.test".to_owned()],
+            services: vec![format!("app.example.test=tcp://{backend_address}")],
+            ..EndpointRuntimeArgs::default()
+        },
+        &EndpointConfigResolutionDefaults {
+            identity_key: tempdir.path().join("unused-default"),
+        },
+    )
+    .unwrap();
+    assert_eq!(endpoint_settings.replaced_file_lists, vec!["service"]);
+    assert_eq!(endpoint_settings.services.len(), 1);
+    assert_eq!(
+        endpoint_settings.services[0].tls_mode,
+        EndpointTlsMode::Terminate
+    );
+    let endpoint = PreparedEndpoint::connect_to(&endpoint_settings, localhost(0), tunnel_addr)
+        .await
+        .unwrap();
+    let endpoint_task = tokio::spawn(endpoint.run());
+
+    let mut client_tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store_with(&cached_public_cert.cert.der().clone()))
+        .with_no_client_auth();
+    client_tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(client_tls_config));
+    // The cached certificate is installed asynchronously, so retry the trusted handshake.
+    let mut tls_stream = timeout(Duration::from_secs(5), async {
+        loop {
+            let attempt = async {
+                let tcp_stream = TcpStream::connect(visitor_addr).await?;
+                connector
+                    .connect(
+                        ServerName::try_from("app.example.test").unwrap(),
+                        tcp_stream,
+                    )
+                    .await
+            };
+            match attempt.await {
+                Ok(tls_stream) => return tls_stream,
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("a trusted handshake within the deadline");
+    tls_stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: app.example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(
+        Duration::from_secs(5),
+        tls_stream.read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\nhello"), "{response}");
+
+    backend_task.await.unwrap();
+    relay_task.abort();
+    endpoint_task.abort();
+    let _ = relay_task.await;
+    let _ = endpoint_task.await;
 }

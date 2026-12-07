@@ -4,12 +4,37 @@ use std::sync::Arc;
 use crate::hostname::PublicHostnameMap;
 use crate::{EndpointTlsMode, PublicHostname, PublicHostnamePattern, ServiceConfig};
 
-/// Rejection for a Terminate-mode Service that lists a wildcard but has no certificate files.
-/// TLS-ALPN-01 cannot issue wildcard certificates, so ACME can never serve such a Service.
-pub(crate) const WILDCARD_ACME_MESSAGE: &str = "service[] with tls-mode = \"terminate\" and a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only";
+macro_rules! wildcard_acme_reason {
+    () => {
+        "a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only"
+    };
+}
 
-/// Rejection for a Terminate-mode Service with neither its own certificate files nor `[acme]`.
-pub(crate) const MISSING_SERVICE_CERTIFICATE_MESSAGE: &str = "service[] with tls-mode = \"terminate\" needs a certificate: set its cert-file and key-file, or add [acme] to issue one";
+macro_rules! missing_service_certificate_reason {
+    () => {
+        "needs a certificate: set its cert-file and key-file, or enable ACME with [acme] or --acme to issue one"
+    };
+}
+
+/// Why a Terminate-mode Service that lists a wildcard but has no certificate files is
+/// rejected. TLS-ALPN-01 cannot issue wildcard certificates, so ACME can never serve it.
+pub(crate) const WILDCARD_ACME_REASON: &str = wildcard_acme_reason!();
+
+/// [`WILDCARD_ACME_REASON`] for a `[[service]]` table.
+pub(crate) const WILDCARD_ACME_MESSAGE: &str = concat!(
+    "service[] with a tcp:// backend and ",
+    wildcard_acme_reason!()
+);
+
+/// Why a Terminate-mode Service with neither its own certificate files nor `[acme]` is
+/// rejected.
+pub(crate) const MISSING_SERVICE_CERTIFICATE_REASON: &str = missing_service_certificate_reason!();
+
+/// [`MISSING_SERVICE_CERTIFICATE_REASON`] for a `[[service]]` table.
+pub(crate) const MISSING_SERVICE_CERTIFICATE_MESSAGE: &str = concat!(
+    "service[] with a tcp:// backend ",
+    missing_service_certificate_reason!()
+);
 
 #[derive(Clone)]
 pub(crate) struct ServiceSelector {

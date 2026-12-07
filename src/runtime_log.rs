@@ -435,6 +435,15 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     );
 }
 
+/// A flag replaced the config file's list for `key`, such as `service` by `--service`.
+pub fn endpoint_config_list_replaced(key: &str) {
+    emit(EventLevel::Info, &endpoint_config_list_replaced_line(key));
+}
+
+fn endpoint_config_list_replaced_line(key: &str) -> String {
+    format!("endpoint config: --{key} replaces the config file's {key} list")
+}
+
 pub fn warning(role: &str, message: &str) {
     emit(EventLevel::Warn, &warning_line(role, message));
 }

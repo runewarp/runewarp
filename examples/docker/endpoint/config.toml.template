@@ -2,4 +2,4 @@ relays = ["tunnel.example.test"]
 ca-file = "/runewarp/data/runewarp/relay.crt"
 
 [[service]]
-backend = "caddy:443"
+backend = "tls://caddy:443"

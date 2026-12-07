@@ -2,8 +2,8 @@
 # 1. Before copying this file, create the Endpoint identity and send the printed rwid_ fingerprint
 #    to your Control operator:  runewarp identity init
 #    (Once a config sets `control`, identity init and rotate need --key <path>.)
-# 2. Copy to ~/.config/runewarp/config.toml, or pass with: runewarp serve -c managed-endpoint.toml
-# 3. Start with: runewarp serve (or runewarp serve -c managed-endpoint.toml if you did not copy it)
+# 2. Copy to ~/.config/runewarp/config.toml, or pass with: runewarp run -c managed-endpoint.toml
+# 3. Start with: runewarp run (or runewarp run -c managed-endpoint.toml if you did not copy it)
 # Guide: docs/usage.md#managed-mode-connect-to-a-control
 
 control = "control.example.com"
@@ -17,5 +17,6 @@ control = "control.example.com"
 # metrics-listeners = ["127.0.0.1:9101"]
 # graceful-shutdown-duration = "60s"
 
+# The sole Catch-all Service passes every assigned hostname's TLS through (tls://).
 [[service]]
-backend = "127.0.0.1:443"
+backend = "tls://127.0.0.1:443"

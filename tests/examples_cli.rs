@@ -141,7 +141,7 @@ fn assert_cli_boots_offline(
 }
 
 #[test]
-fn static_endpoint_example_validates_and_boots_via_serve_cli() {
+fn static_endpoint_example_validates_and_boots_via_run_cli() {
     let tempdir = tempdir().unwrap();
     let xdg_config = tempdir.path().join("xdg-config");
     let xdg_data = tempdir.path().join("xdg-data");
@@ -185,7 +185,7 @@ fn static_endpoint_example_validates_and_boots_via_serve_cli() {
     assert_eq!(resolved.services[1].tls_mode, EndpointTlsMode::Terminate);
     assert!(resolved.services[1].certificate.is_some());
 
-    // Boot the unmodified example through `runewarp serve`, overriding `--relay` to loopback so no
+    // Boot the unmodified example through `runewarp run`, overriding `--relays` to loopback so no
     // public DNS lookup or external network traffic occurs.
     let local_relay = format!("localhost:{}", unused_local_port());
     assert_cli_boots_offline(
@@ -196,10 +196,10 @@ fn static_endpoint_example_validates_and_boots_via_serve_cli() {
             ("XDG_STATE_HOME", &xdg_state),
         ],
         &[
-            "serve",
+            "run",
             "-c",
             "static-endpoint.toml",
-            "--relay",
+            "--relays",
             &local_relay,
             "--log-format",
             "json",
@@ -209,7 +209,7 @@ fn static_endpoint_example_validates_and_boots_via_serve_cli() {
 }
 
 #[test]
-fn managed_endpoint_example_validates_and_boots_via_serve_cli() {
+fn managed_endpoint_example_validates_and_boots_via_run_cli() {
     let tempdir = tempdir().unwrap();
     let xdg_config = tempdir.path().join("xdg-config");
     let xdg_data = tempdir.path().join("xdg-data");
@@ -245,7 +245,7 @@ fn managed_endpoint_example_validates_and_boots_via_serve_cli() {
     assert_eq!(resolved.services.len(), 1);
     assert!(resolved.services[0].public_hostnames.is_none());
 
-    // Boot the unmodified example through `runewarp serve`, overriding `--control` to loopback so
+    // Boot the unmodified example through `runewarp run`, overriding `--control` to loopback so
     // no public DNS lookup or external network traffic occurs.
     let local_control = format!("localhost:{}", unused_local_port());
     assert_cli_boots_offline(
@@ -256,7 +256,7 @@ fn managed_endpoint_example_validates_and_boots_via_serve_cli() {
             ("XDG_STATE_HOME", &xdg_state),
         ],
         &[
-            "serve",
+            "run",
             "-c",
             "managed-endpoint.toml",
             "--control",
@@ -442,5 +442,50 @@ async fn managed_relay_example_validates_and_boots_offline_via_relay_cli() {
             "relay readiness listener enabled",
             "relay metrics listener enabled",
         ],
+    );
+}
+
+#[test]
+fn service_flags_replace_the_example_services_and_log_the_key() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config = tempdir.path().join("xdg-config");
+    let xdg_data = tempdir.path().join("xdg-data");
+    let xdg_state = tempdir.path().join("xdg-state");
+    fs::copy(
+        repo_example("static-endpoint.toml"),
+        tempdir.path().join("static-endpoint.toml"),
+    )
+    .unwrap();
+    Command::cargo_bin("runewarp")
+        .unwrap()
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args(["identity", "init"])
+        .assert()
+        .success();
+
+    // The example's admin Service needs certificate files that are absent here; --service
+    // replaces it, so startup succeeds without them.
+    let local_relay = format!("localhost:{}", unused_local_port());
+    assert_cli_boots_offline(
+        tempdir.path(),
+        &[
+            ("XDG_CONFIG_HOME", &xdg_config),
+            ("XDG_DATA_HOME", &xdg_data),
+            ("XDG_STATE_HOME", &xdg_state),
+        ],
+        &[
+            "run",
+            "-c",
+            "static-endpoint.toml",
+            "--relays",
+            &local_relay,
+            "--service",
+            "app.example.com=tls://127.0.0.1:8443",
+            "--log-format",
+            "json",
+        ],
+        &["endpoint config: --service replaces the config file's service list"],
     );
 }

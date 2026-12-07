@@ -10,10 +10,10 @@ use crate::error_handling::logged_runtime_failure;
 
 pub(crate) mod identity;
 
-pub(crate) async fn run(config: Option<PathBuf>, command: cli::ServeArgs) -> CommandResult {
-    let cli::ServeArgs {
+pub(crate) async fn run(config: Option<PathBuf>, command: cli::RunArgs) -> CommandResult {
+    let cli::RunArgs {
         relays,
-        backend,
+        services,
         control,
         ca_file,
         log_format,
@@ -21,8 +21,8 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::ServeArgs) -> Com
     } = command;
 
     let runtime = EndpointRuntimeArgs {
-        relay_addresses: relays,
-        backend_address: backend,
+        relay_addresses: relays.map(|relays| relays.0).unwrap_or_default(),
+        services,
         control_address: control,
         ca_file,
         log_format: log_format.map(Into::into),
@@ -36,6 +36,9 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::ServeArgs) -> Com
         config.trace_export.as_ref(),
         runewarp::TraceRole::Endpoint,
     )?;
+    for key in &config.replaced_file_lists {
+        runewarp::runtime_log::endpoint_config_list_replaced(key);
+    }
     let result = serve(config).await;
     runewarp::runtime_log::shutdown_trace_export().await;
     result

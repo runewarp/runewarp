@@ -150,8 +150,7 @@ state-dir = "state"
 
 [[service]]
 hostnames = ["{HOSTNAME}"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 "#,
             fake.directory
         ),
@@ -200,14 +199,13 @@ state-dir = "state"
 
 [[service]]
 hostnames = ["{HOSTNAME}"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 cert-file = "service.crt"
 key-file = "service.key"
 
 [[service]]
 hostnames = ["passthrough.example.test"]
-backend = "127.0.0.1:8443"
+backend = "tls://127.0.0.1:8443"
 "#
         ),
     )
@@ -252,15 +250,13 @@ state-dir = "state"
 
 [[service]]
 hostnames = ["own.example.test"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 cert-file = "own.crt"
 key-file = "own.key"
 
 [[service]]
 hostnames = ["issued-a.example.test", "issued-b.example.test"]
-backend = "127.0.0.1:8081"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8081"
 "#,
     )
     .unwrap();
@@ -311,8 +307,7 @@ identity-key = "identity.key"
 {acme}
 [[service]]
 hostnames = ["endpoint.pebble.test"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 "#
         ),
     )

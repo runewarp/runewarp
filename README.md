@@ -12,13 +12,13 @@
   </p>
 </div>
 
-Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, while preserving end-to-end TLS by default in passthrough mode.
+Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, with end-to-end TLS when your app serves its own.
 
 ## Why Runewarp
 
 - **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
-- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default TLS runs end to end to your backend; a Service can opt into [Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint) to terminate TLS on the Endpoint instead.
-- **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp serve`) and the Relay (`runewarp relay`), on infrastructure you control.
+- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. A `tls://` Service runs TLS end to end to your backend; a `tcp://` Service terminates TLS on the Endpoint ([Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint)), so plain-HTTP apps work too.
+- **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp run`) and the Relay (`runewarp relay`), on infrastructure you control.
 - **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
 - **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
 
@@ -28,12 +28,12 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 
 Runewarp has two runtime roles:
 
-- an **Endpoint** (`runewarp serve`) runs next to your service and dials out to one or more Relays
+- an **Endpoint** (`runewarp run`) runs next to your service and dials out to one or more Relays
 - a **Relay** (`runewarp relay`) runs on a public host, accepts Visitor TLS, and routes each connection by SNI to the right Endpoint
 
-You can run both yourself with config files (**Static mode**), or point your Endpoint at a **Control** server that assigns its Relays (**Managed mode**).
+You can run both yourself (**Static mode**), or point your Endpoint at a **Control** server that assigns its Relays (**Managed mode**).
 
-The examples forward to a Local backend at `127.0.0.1:8443` that serves TLS for `app.example.com`. Runewarp passes TLS through untouched by default, so the backend holds the certificate. If your backend speaks plain HTTP, use [Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint) instead.
+The examples publish a plain-HTTP app on `127.0.0.1:8080` as `https://app.example.com`. Its `tcp://` target puts the Service in Terminate mode: the Endpoint gets a certificate from Let's Encrypt (`--acme`), terminates Visitor TLS, and forwards plaintext TCP to the app. If your app serves its own TLS, use `tls://127.0.0.1:8443` instead, and TLS passes through untouched.
 
 ### Static: run your own Relay
 
@@ -69,22 +69,16 @@ You need:
    runewarp relay
    ```
 
-3. On the Endpoint host, write `~/.config/runewarp/config.toml`:
-
-   ```toml
-   relays = ["relay.example.com"]
-
-   [[service]]
-   backend = "127.0.0.1:8443"
-   ```
-
-   Then start it and wait for `endpoint ready: relay-address=relay.example.com:443`:
+3. On the Endpoint host, start the Endpoint:
 
    ```bash
-   runewarp serve
+   runewarp run --relays relay.example.com --acme \
+     --service app.example.com=tcp://127.0.0.1:8080
    ```
 
-4. From anywhere, check that your backend answers:
+   `endpoint ready: relay-address=relay.example.com:443` means the Tunnel connection is up. HTTPS works once `endpoint acme certificate issued: public-hostname=app.example.com` follows, which needs `app.example.com` to resolve to the Relay with TCP 443 open. With `--acme`, the Endpoint registers an account with Let's Encrypt and accepts its terms, and the issued hostname appears in public Certificate Transparency logs. A self-signed Relay (`runewarp relay cert`) also needs `--ca-file relay.crt`.
+
+4. From anywhere, check that your app answers:
 
    ```bash
    curl https://app.example.com/
@@ -100,24 +94,18 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
    runewarp identity init
    ```
 
-2. Ask your Control operator for the Control address (`hostname` or `hostname:port`; HTTPS, 443 by default) and the Public hostnames assigned to you, then write `~/.config/runewarp/config.toml`:
-
-   ```toml
-   control = "control.example.com"
-
-   [[service]]
-   backend = "127.0.0.1:8443"
-   ```
-
-   If Control uses a private CA, add `ca-file = "<path>"` at the top of the file, above `[[service]]`, and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
-
-3. Start the Endpoint and wait for `endpoint assignment convergence: status=converged`:
+2. Ask your Control operator for the Control address (`hostname` or `hostname:port`; HTTPS, 443 by default) and the Public hostnames assigned to you, then start the Endpoint:
 
    ```bash
-   runewarp serve
+   runewarp run --control control.example.com --acme \
+     --service app.example.com=tcp://127.0.0.1:8080
    ```
 
-4. Check that your backend answers on an assigned Public hostname:
+   If Control uses a private CA, add `--ca-file <path>` and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
+
+3. Wait for `endpoint assignment convergence: status=converged` (Tunnel connections are up), then `endpoint acme certificate issued: public-hostname=app.example.com` (HTTPS is ready).
+
+4. Check that your app answers on an assigned Public hostname:
 
    ```bash
    curl https://app.example.com/
@@ -125,7 +113,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
 
 The Endpoint needs outbound TCP to Control (the port in `control`, 443 by default) and outbound IPv4 UDP to each assigned Relay (443 unless Control assigns another port). It needs no inbound ports.
 
-For multiple Services, Terminate mode, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
+Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 
 ## Install
 
@@ -227,7 +215,7 @@ flowchart TD
     E -->|"select Service and proxy"| B
 ```
 
-Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service can opt into Terminate mode when the Endpoint, not the backend, should terminate TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
+Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A `tcp://` Service uses Terminate mode, where the Endpoint, not the backend, terminates TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
 
 ## Comparison
 

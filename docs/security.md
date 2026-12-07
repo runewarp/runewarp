@@ -11,7 +11,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 - leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
 - account for the Relay's visibility into SNI, Visitor source addresses, timing, and byte counts
 - probe `readiness-listeners` rather than Visitor TLS when readiness is configured
-- use `tls-mode = "terminate"` only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
+- use a `tcp://` backend (Terminate mode) only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
 
 ## What the Relay can and cannot see
 
@@ -87,8 +87,8 @@ The hook is process-wide, so only the binary installs it. The library installs n
 - a Visitor naming an unauthorized **Public hostname** receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
 - a hostname a Tunnel admits but no Endpoint **Service** matches receives the same best-effort alert, written by the Endpoint into the Tunnel stream within one second and forwarded unchanged, so in a ClientHello-only exchange it gets the same bytes and EOF as an unauthorized hostname (response timing, and how each side handles bytes sent after the ClientHello, are not covered); the Relay still terminates no customer TLS and the Endpoint sends no certificate
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity
-- **Local backends** must terminate TLS when `tls-mode = "passthrough"` (default)
-- the **Endpoint** terminates TLS when `tls-mode = "terminate"`; the Local backend receives plaintext
+- **Local backends** must terminate TLS behind a `tls://` backend (TLS passthrough)
+- the **Endpoint** terminates TLS behind a `tcp://` backend (Terminate mode); the Local backend receives plaintext
 
 ## Tunnel HTTP/3 boundary
 
@@ -145,7 +145,7 @@ The Managed-session protocol, endpoints, and Control interoperability checklist 
 
 1. the Relay authenticates to Control with its **Relay identity** key at `identity-key` in `relay.toml`
 2. the Endpoint authenticates to Control with the same Endpoint identity key it uses for Tunnel mTLS, at `identity-key` in `config.toml`
-3. each process validates Control through system trust (default) or its root `ca-file` / `--ca-file` exclusive trust bundle (on `runewarp serve`, the same `ca-file` governs both Relays and Control)
+3. each process validates Control through system trust (default) or its root `ca-file` / `--ca-file` exclusive trust bundle (on `runewarp run`, the same `ca-file` governs both Relays and Control)
 4. each **Managed session** requires mutually authenticated TLS with mandatory HTTP/2 ALPN; Core does not follow Control redirects and does not fall back to HTTP/1.1
 5. each peer reports its full **Managed state document** on that same authenticated connection after each successfully handled snapshot and when a reported fact changes, at most once per second. The Relay document carries the applied opaque **Revision**, its opaque **Relay runtime generation**, whether it is draining, the number of open Tunnel connections per **Tunnel ID**, and its in-flight Visitor count. The Endpoint document carries the revision and, per assigned **Relay address**, the generations of its connections carrying credit. Documents carry no Endpoint identities, Public hostnames, Visitor addresses, or other per-Visitor data, and Core sends no periodic heartbeat. A document does not represent **Relay readiness** or **Endpoint assignment convergence**. State reporting stays off the downlink reconciliation critical path (one request in flight, one pending) with 5-second request and response deadlines; success requires exact bodyless `204`
 6. Managed-session SSE framing, snapshot bytes, and role-input cardinalities are hard-bounded (documented in [`managed.md`](managed.md)). The snapshot byte limit is checked before parsing, and input decodes straight into typed fields, skipping unknown fields without keeping them. Control is a trusted, mTLS-authenticated peer, so Core does not bound decoding further. Limit violations fail the session without partial apply and log only bounded metadata. Rejected input logs name the field and its position with a fixed reason, never the rejected value
@@ -224,9 +224,9 @@ Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (
 
 ### Service certificates (TLS termination)
 
-When one or more `[[service]]` blocks use `tls-mode = "terminate"`, the Endpoint needs Service certificates for those hostnames. Each Terminate-mode Service takes one of two sources in `config.toml`, and the two can mix:
+When one or more Services use a `tcp://` backend, the Endpoint needs Service certificates for those hostnames. Each Terminate-mode Service takes one of two sources in `config.toml`, and the two can mix:
 
-- **Per-Service files (`service[].cert-file` and `service[].key-file`):** a Terminate-mode `[[service]]` that supplies its own certificate and key files (no default path) uses them, even when `[acme]` is set. Wildcard Services must use this path. At startup, `runewarp serve` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
+- **Per-Service files (`service[].cert-file` and `service[].key-file`):** a Terminate-mode `[[service]]` that supplies its own certificate and key files (no default path) uses them, even when `[acme]` is set. Wildcard Services must use this path. At startup, `runewarp run` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
 - **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from the configured ACME CA (Let's Encrypt by default) for the `hostnames` of every terminating `[[service]]` block without its own files. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for the process lifetime (shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
 ## ACME scope
@@ -254,7 +254,7 @@ Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls
 
 ### Endpoint ACME
 
-`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every `[[service]]` block that has `tls-mode = "terminate"`, explicit `hostnames` and no `cert-file`/`key-file` of its own. TLS-ALPN-01 cannot issue wildcard certificates, so a terminating wildcard Service without its own files is rejected at config load and at startup. `[acme]` with an empty managed hostname set logs a startup warning and runs no ACME.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every Service that has a `tcp://` backend, explicit `hostnames` and no `cert-file`/`key-file` of its own. TLS-ALPN-01 cannot issue wildcard certificates, so a terminating wildcard Service without its own files is rejected at config load and at startup. `[acme]` with an empty managed hostname set logs a startup warning and runs no ACME.
 
 For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 
@@ -280,7 +280,7 @@ A **Managed drain** can only start from Control over the authenticated Managed s
 | --- | --- |
 | Cross-side hostname drift | The runtime does not validate cross-side hostname coverage under **Hostname mirroring** |
 | Local backend health | There is no pre-flight Local backend health check |
-| Unified `ca-file` trust | Setting `ca-file` replaces system roots for every Runewarp peer the process dials (Relays and Control on `serve`); mixing a private CA for one peer with system roots for another is not supported |
+| Unified `ca-file` trust | Setting `ca-file` replaces system roots for every Runewarp peer the process dials (Relays and Control on `run`); mixing a private CA for one peer with system roots for another is not supported |
 | Same-Tunnel member policing | The runtime keeps a connected pool member in service even if that member rejects some placed streams; there is no automatic ejection or quarantine |
 
 These are current limits, not hidden guarantees.

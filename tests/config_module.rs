@@ -20,7 +20,7 @@ fn endpoint_config_can_be_resolved_through_the_deep_config_module() -> Result<()
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs {
             relay_addresses: vec!["Tunnel.Example.Test.".to_owned()],
-            backend_address: Some("localhost:8443".to_owned()),
+            services: vec!["tls://localhost:8443".to_owned()],
             control_address: None,
             ca_file: None,
             log_format: None,

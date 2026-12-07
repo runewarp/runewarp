@@ -1192,7 +1192,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::fs::write(
         &config_path,
         format!(
-            "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"{backend_address}\"\n",
+            "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"tls://{backend_address}\"\n",
             tunnel_addr.port()
         ),
     )?;

@@ -202,7 +202,7 @@ ca-file = "root.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "127.0.0.1:1"
+backend = "tls://127.0.0.1:1"
 "#,
     )
     .unwrap();

@@ -59,11 +59,11 @@ Managed mode is enabled when an effective Control address is present after confi
 | Concern | Behavior |
 | --- | --- |
 | Config key | Root `control` in `relay.toml` or `config.toml` |
-| Runtime override | `runewarp relay --control` / `runewarp serve --control` (runtime commands only) |
+| Runtime override | `runewarp relay --control` / `runewarp run --control` (runtime commands only) |
 | Precedence | CLI flag, then config |
 | Address shape | DNS hostname with optional port; default port `443`; schemes, paths, and IP literals rejected |
-| Trust | System roots by default, or exclusive PEM bundle via root `ca-file` / `--ca-file` (no implicit default CA path; on `serve`, `ca-file` governs both Control and Relays) |
-| Static exclusivity | Managed Relay forbids `[[tunnel]]`; Managed Endpoint forbids `relays` and `--relay` |
+| Trust | System roots by default, or exclusive PEM bundle via root `ca-file` / `--ca-file` (no implicit default CA path; on `run`, `ca-file` governs both Control and Relays) |
+| Static exclusivity | Managed Relay forbids `[[tunnel]]`; Managed Endpoint forbids `relays` and `--relays` |
 | Relay identity | Managed Relay requires a valid key at `identity-key` in `relay.toml` (defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key`); create it with `runewarp identity init --key <path>` |
 | Endpoint identity | Managed Endpoint reuses `identity-key` in `config.toml` (defaults to `$XDG_DATA_HOME/runewarp/identity.key`) for Tunnel and Control mTLS |
 | Mode switch | Static↔managed requires config replacement plus process restart; no in-process switch or static fallback |

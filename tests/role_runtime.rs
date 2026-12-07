@@ -38,6 +38,7 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
         acme: None,
         control: None,
         admission: EndpointAdmission::Static,
+        replaced_file_lists: Vec::new(),
     };
     let runtime = EndpointRuntime::prepare(&config, localhost(0))
         .await

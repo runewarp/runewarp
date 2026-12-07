@@ -137,7 +137,7 @@ ca-file = "cert/relay.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "{backend_address}"
+backend = "tls://{backend_address}"
 ''')
         launch('endpoint')
         wait_json(directory / 'endpoint.counts.json', lambda value: value['established_tunnel_connections'] == connections)

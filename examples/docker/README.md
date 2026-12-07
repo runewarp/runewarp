@@ -62,7 +62,7 @@ From the repository root:
 - copies the Relay certificate and key (`relay.crt`, `relay.key`), the single Endpoint identity key (`identity.key`), and a copy of `relay.crt` for the Endpoint's `ca-file` into the read-only trees under `examples/docker/generated/relay` and `examples/docker/generated/endpoint`
 - derives the Endpoint identity fingerprint from the key (`rwid_` and the SHA-256 of its DER SubjectPublicKeyInfo) and renders it into the Relay's `[[tunnel]]` entry
 - normalizes those runtime files for the distroless `nonroot` containers used by the example, so the stack boots cleanly on Linux CI without keeping extra staging trees in the repository
-- renders XDG-style runtime config and data trees under `examples/docker/generated/relay`, `examples/docker/generated/endpoint`, and `examples/docker/generated/caddy`, so the containers use default config discovery (`relay.toml` for `relay`, `config.toml` for `serve`) plus default material paths inside the example
+- renders XDG-style runtime config and data trees under `examples/docker/generated/relay`, `examples/docker/generated/endpoint`, and `examples/docker/generated/caddy`, so the containers use default config discovery (`relay.toml` for `relay`, `config.toml` for `run`) plus default material paths inside the example
 
 The Compose file defaults to the locally built `runewarp/runewarp:local` image for both the `relay` and `endpoint` services.
 
@@ -72,7 +72,7 @@ To smoke a published image instead, pass `--image-ref`:
 ./scripts/docker-example smoke --image-ref docker.io/runewarp/runewarp:<12-char-commit>
 ```
 
-The helper expects a v0.3+ image with `runewarp relay`, `runewarp relay cert`, `runewarp serve`, and `runewarp identity init`. For an image built before v0.3, run the example from a checkout of that commit.
+The helper expects an image built from `main` after `runewarp serve` became `runewarp run` and Service backends became `tls://` or `tcp://` targets, with `runewarp relay`, `runewarp relay cert`, `runewarp run`, and `runewarp identity init`. For an older image, such as `v0.3.0`, run the example from a checkout of that image's commit or tag.
 
 This helper is intentionally example-specific. For a normal operator setup, run `runewarp relay cert --hostname ...` on the machine that will run the Relay and `runewarp identity init` on the machine that will run the Endpoint, then place the resulting material in the usual config and data locations described in [`docs/usage.md`](../../docs/usage.md) and [`docs/configuration.md`](../../docs/configuration.md). The example helper just stages those same artifacts into `examples/docker/generated` so Compose can mount them read-only.
 
@@ -87,7 +87,7 @@ docker compose -f examples/docker/docker-compose.yml up -d
 The stack contains:
 
 - `relay`: the public Runewarp **Relay** (`runewarp relay`)
-- `endpoint`: the Runewarp **Endpoint** (`runewarp serve`)
+- `endpoint`: the Runewarp **Endpoint** (`runewarp run`)
 - `caddy`: the TLS-terminating backend
 
 The example publishes only the Relay's Visitor TCP listener on `localhost:8443` for local testing. Its UDP Tunnel listener stays inside the Docker network, where the example Endpoint can reach it. A real deployment must expose the configured UDP listener to remote Endpoints as described in [`docs/usage.md`](../../docs/usage.md).

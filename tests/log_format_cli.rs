@@ -37,8 +37,7 @@ email = "admin@example.test"
 
 [[service]]
 hostnames = ["app.example.test"]
-backend = "127.0.0.1:8080"
-tls-mode = "terminate"
+backend = "tcp://127.0.0.1:8080"
 "#
         ),
     )
@@ -50,7 +49,7 @@ fn run_failing_endpoint(dir: &Path, extra_args: &[&str]) -> String {
         .unwrap()
         .current_dir(dir)
         .env("XDG_STATE_HOME", dir.join("blocked-state-home"))
-        .args(["serve", "--config", "config.toml"])
+        .args(["run", "--config", "config.toml"])
         .args(extra_args)
         .assert()
         .failure();
@@ -158,7 +157,7 @@ fn invalid_log_format_in_config_is_rejected() {
 fn invalid_log_format_flag_is_rejected() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
-        .args(["serve", "--log-format", "yaml"])
+        .args(["run", "--log-format", "yaml"])
         .assert()
         .failure();
 

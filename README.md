@@ -44,7 +44,7 @@ You need:
 - an A record for the Relay (`relay.example.com`) pointing at the host; Endpoints dial Relays over IPv4
 - a CNAME for each Public hostname (`app.example.com`) pointing at `relay.example.com`
 
-1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`:
+1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`. (`runewarp run` also creates it on first start, but the Relay needs the fingerprint first.)
 
    ```bash
    runewarp identity init
@@ -88,7 +88,7 @@ You need:
 
 Your Control operator enrolls your Endpoint, assigns it Relays, and points Public hostnames at those Relays. You keep your Services and backends in your own `config.toml`.
 
-1. Create the Endpoint identity before you write a Managed `config.toml`, and send the printed `rwid_` fingerprint to your Control operator. It is a public key fingerprint, so it is safe to share:
+1. Create the Endpoint identity and send the printed `rwid_` fingerprint to your Control operator. It is a public key fingerprint, so it is safe to share. (`runewarp run` also creates it on first start and logs the fingerprint.)
 
    ```bash
    runewarp identity init

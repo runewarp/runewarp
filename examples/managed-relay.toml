@@ -2,7 +2,7 @@
 # Copy to ~/.config/runewarp/relay.toml or pass with: runewarp relay -c managed-relay.toml
 # Generate a self-signed Relay certificate with: runewarp relay cert -c managed-relay.toml
 # Create the Relay identity key registered with Control, from the directory holding this file, with:
-#   runewarp identity init --key relay-identity.key
+#   runewarp identity init --identity-key relay-identity.key
 # Register the printed fingerprint with Control, then start with: runewarp relay (or runewarp relay -c managed-relay.toml)
 
 control = "control.example.com"

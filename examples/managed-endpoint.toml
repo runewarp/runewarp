@@ -1,7 +1,8 @@
 # Runewarp Endpoint (Managed mode)
 # 1. Before copying this file, create the Endpoint identity and send the printed rwid_ fingerprint
 #    to your Control operator:  runewarp identity init
-#    (Once a config sets `control`, identity init and rotate need --key <path>.)
+#    (`runewarp run` also creates it on first start. Once a config sets `control`, identity
+#    init and rotate need --identity-key <path> or RUNEWARP_IDENTITY_KEY.)
 # 2. Copy to ~/.config/runewarp/config.toml, or pass with: runewarp run -c managed-endpoint.toml
 # 3. Start with: runewarp run (or runewarp run -c managed-endpoint.toml if you did not copy it)
 # Guide: docs/usage.md#managed-mode-connect-to-a-control

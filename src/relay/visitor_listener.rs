@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 
 /// Accept-queue length requested for every Visitor listener, instead of Tokio's 128.
 ///
@@ -14,23 +14,15 @@ use tokio::net::{TcpListener, TcpSocket};
 /// limit on Visitor pre-routing work. macOS clamps it to `kern.ipc.somaxconn` (default 128).
 pub(crate) const VISITOR_LISTENER_BACKLOG: u32 = 4096;
 
-/// Binds one Visitor listener the way `TcpListener::bind` does (socket family from the
-/// address, `SO_REUSEADDR` except on Windows) but with [`VISITOR_LISTENER_BACKLOG`].
+/// Binds one Visitor listener with `IPV6_V6ONLY` on IPv6, `SO_REUSEADDR` except on Windows,
+/// and [`VISITOR_LISTENER_BACKLOG`].
 pub(super) fn bind_visitor_listener(address: SocketAddr) -> io::Result<TcpListener> {
     #[cfg(test)]
     let backlog = crate::burst_diagnostic::backlog_override().unwrap_or(VISITOR_LISTENER_BACKLOG);
     #[cfg(not(test))]
     let backlog = VISITOR_LISTENER_BACKLOG;
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    // Matches Mio: Windows SO_REUSEADDR allows binding a port another socket is using.
-    #[cfg(not(windows))]
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    socket.listen(backlog)
+    let backlog = i32::try_from(backlog).unwrap_or(i32::MAX);
+    crate::listener_socket::bind_tcp_listener(address, backlog)
 }
 
 #[cfg(all(test, target_os = "linux"))]

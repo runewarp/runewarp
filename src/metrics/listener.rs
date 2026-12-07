@@ -40,7 +40,10 @@ impl MetricsListener {
         bind_addr: SocketAddr,
         collector: Arc<dyn Collector>,
     ) -> Option<Self> {
-        let listener = match TcpListener::bind(bind_addr).await {
+        let listener = match crate::listener_socket::bind_tcp_listener(
+            bind_addr,
+            crate::listener_socket::DEFAULT_TCP_BACKLOG,
+        ) {
             Ok(listener) => listener,
             Err(error) => {
                 runtime_log::metrics_listener_bind_failed(role, config_key, bind_addr, &error);

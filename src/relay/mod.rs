@@ -33,7 +33,7 @@ use self::drain::RelayDrain;
 use crate::metrics::{LabelValue as _, MetricsListener, RelayMetrics, TunnelRejectReason};
 use crate::trace_export::TracedStage;
 use crate::tunnel::{RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
 
@@ -215,16 +215,22 @@ impl ReadinessProbe {
         // Reserve the readiness port at startup. For managed admission, keep the
         // socket bound without listen() so probes stay Unready and no other
         // process can claim the port, then listen only after the first apply.
-        let socket = tcp_socket_for(bind_addr)?;
-        socket.bind(bind_addr).map_err(|source| {
+        let socket = crate::listener_socket::bind_tcp_socket(bind_addr).map_err(|source| {
             io::Error::new(
                 source.kind(),
                 format!("failed to bind readiness-listeners {bind_addr}: {source}"),
             )
         })?;
-        let bind_address = socket.local_addr()?;
+        let bind_address = socket
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| io::Error::other("readiness socket returned non-IP local address"))?;
         let task = if gate.is_ready() {
-            let listener = socket.listen(128).map_err(|source| {
+            let listener = crate::listener_socket::listen_tcp_socket(
+                socket,
+                crate::listener_socket::DEFAULT_TCP_BACKLOG,
+            )
+            .map_err(|source| {
                 io::Error::new(
                     source.kind(),
                     format!("failed to listen on readiness-listeners {bind_address}: {source}"),
@@ -237,7 +243,10 @@ impl ReadinessProbe {
             let accept_gate = gate.clone();
             tokio::spawn(async move {
                 accept_gate.wait_until_ready().await;
-                match socket.listen(128) {
+                match crate::listener_socket::listen_tcp_socket(
+                    socket,
+                    crate::listener_socket::DEFAULT_TCP_BACKLOG,
+                ) {
                     Ok(listener) => {
                         // Emit gained only after listen succeeds so a failed
                         // listen cannot leave operators thinking readiness is up.
@@ -286,13 +295,6 @@ async fn track_readiness(gate: ReadinessGate, metrics: RelayMetrics) {
     gate.watch(|ready| metrics.set_ready(ready)).await;
 }
 
-fn tcp_socket_for(bind_addr: SocketAddr) -> io::Result<TcpSocket> {
-    match bind_addr {
-        SocketAddr::V4(_) => TcpSocket::new_v4(),
-        SocketAddr::V6(_) => TcpSocket::new_v6(),
-    }
-}
-
 async fn accept_readiness_connections(listener: TcpListener) {
     while let Ok((stream, _)) = listener.accept().await {
         drop(stream);
@@ -332,6 +334,42 @@ impl Relay {
         generation: RelayRuntimeGeneration,
         http_redirect: Option<HttpRedirectSettings>,
     ) -> io::Result<Self> {
+        let visitor_targets = config
+            .visitor_bind_addrs
+            .iter()
+            .copied()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect();
+        let tunnel_targets = config
+            .tunnel_connection_bind_addrs
+            .iter()
+            .copied()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect();
+        Self::bind_with_listener_targets(
+            config,
+            visitor_targets,
+            tunnel_targets,
+            visitor_proxy_protocol,
+            visitor_proxy_trusted_networks,
+            certificate,
+            generation,
+            http_redirect,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_with_listener_targets(
+        config: RelayBindConfig,
+        visitor_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+        tunnel_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+        visitor_proxy_protocol: Option<crate::ProxyProtocolVersion>,
+        visitor_proxy_trusted_networks: Vec<crate::TrustedNetwork>,
+        certificate: Option<crate::relay_certificate::RelayCertificateController>,
+        generation: RelayRuntimeGeneration,
+        http_redirect: Option<HttpRedirectSettings>,
+    ) -> io::Result<Self> {
         let mut limits = RelayAdmissionLimits::default();
         let redirect_listeners = http_redirect
             .as_ref()
@@ -356,6 +394,8 @@ impl Relay {
         let redirect_connections = effective.http_redirect_connections;
         Self::bind_with_admission_limits_and_proxy(
             config,
+            visitor_targets,
+            tunnel_targets,
             limits,
             visitor_proxy_protocol,
             visitor_proxy_trusted_networks,
@@ -371,8 +411,11 @@ impl Relay {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn bind_with_admission_limits_and_proxy(
         config: RelayBindConfig,
+        visitor_targets: Vec<crate::listener_socket::ListenerBindTarget>,
+        tunnel_targets: Vec<crate::listener_socket::ListenerBindTarget>,
         admission_limits: RelayAdmissionLimits,
         visitor_proxy_protocol: Option<crate::ProxyProtocolVersion>,
         visitor_proxy_trusted_networks: Vec<crate::TrustedNetwork>,
@@ -442,31 +485,16 @@ impl Relay {
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         // Bind everything before starting readiness or accepting any work. Dropping these
         // collections on an error releases every earlier socket reservation.
-        let mut visitor_listeners = Vec::new();
-        for address in config.visitor_bind_addrs {
-            let listener = visitor_listener::bind_visitor_listener(address).map_err(|source| {
-                io::Error::new(
-                    source.kind(),
-                    format!("failed to bind visitor-listeners {address}: {source}"),
-                )
-            })?;
-            visitor_listeners.push(listener);
-        }
-        let mut tunnel_sockets = Vec::new();
-        for address in config.tunnel_connection_bind_addrs {
-            let socket = std::net::UdpSocket::bind(address)
-                .and_then(|socket| {
-                    socket.set_nonblocking(true)?;
-                    Ok(socket)
-                })
-                .map_err(|source| {
-                    io::Error::new(
-                        source.kind(),
-                        format!("failed to bind tunnel-listeners {address}: {source}"),
-                    )
-                })?;
-            tunnel_sockets.push(socket);
-        }
+        let visitor_listeners = crate::listener_socket::bind_listeners_with(
+            "visitor-listeners",
+            &visitor_targets,
+            visitor_listener::bind_visitor_listener,
+        )?;
+        let tunnel_sockets = crate::listener_socket::bind_listeners_with(
+            "tunnel-listeners",
+            &tunnel_targets,
+            crate::listener_socket::bind_udp_socket,
+        )?;
         let http_redirect = match http_redirect {
             Some((settings, limits)) => Some(
                 HttpRedirectListeners::bind(

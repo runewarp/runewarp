@@ -811,6 +811,25 @@ pub fn metrics_listener_enabled(role: &str, bind_address: SocketAddr) {
     );
 }
 
+/// The implicit default IPv6 listener could not bind because IPv6 is unavailable on this host.
+pub fn relay_default_ipv6_listener_skipped(
+    config_key: &str,
+    bind_address: SocketAddr,
+    error: &io::Error,
+) {
+    emit(
+        EventLevel::Warn,
+        &event_line_with_summary(
+            "relay default IPv6 listener skipped",
+            [
+                ("config-key", Cow::Borrowed(config_key)),
+                ("bind-address", Cow::Owned(bind_address.to_string())),
+            ],
+            &format!("IPv6 unavailable: {error}"),
+        ),
+    );
+}
+
 /// Metrics never gate serving: the runtime continues with metrics disabled.
 pub fn metrics_listener_bind_failed(
     role: &str,

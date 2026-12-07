@@ -190,7 +190,17 @@ impl PreparedRelay {
                 (quic_server_config, Some(controller))
             }
         };
-        let relay = Relay::bind_with_proxy_and_certificate(
+        let visitor_targets = resolve_listener_targets(
+            &visitor_bind_addrs,
+            &config.visitor_bind_addresses,
+            &config.visitor_listener_targets,
+        );
+        let tunnel_targets = resolve_listener_targets(
+            &tunnel_bind_addrs,
+            &config.tunnel_connection_bind_addresses,
+            &config.tunnel_listener_targets,
+        );
+        let relay = Relay::bind_with_listener_targets(
             RelayBindConfig {
                 visitor_bind_addrs,
                 tunnel_connection_bind_addrs: tunnel_bind_addrs,
@@ -204,6 +214,8 @@ impl PreparedRelay {
                 quic_server_config,
                 admission: config.admission,
             },
+            visitor_targets,
+            tunnel_targets,
             config.visitor_proxy_protocol,
             config.visitor_proxy_trusted_networks.clone(),
             acme_runtime.clone(),
@@ -880,6 +892,22 @@ impl PreparedEndpoint {
             instance.stop_acme().await;
         }
         result
+    }
+}
+
+fn resolve_listener_targets(
+    requested: &[SocketAddr],
+    configured_addrs: &[SocketAddr],
+    configured_targets: &[crate::listener_socket::ListenerBindTarget],
+) -> Vec<crate::listener_socket::ListenerBindTarget> {
+    if requested == configured_addrs && configured_targets.len() == requested.len() {
+        configured_targets.to_vec()
+    } else {
+        requested
+            .iter()
+            .copied()
+            .map(crate::listener_socket::ListenerBindTarget::explicit)
+            .collect()
     }
 }
 
@@ -1690,6 +1718,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -1726,6 +1760,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse().unwrap()],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse().unwrap(),
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse().unwrap(),
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -2325,6 +2365,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:443".parse()?],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:443".parse()?],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:443".parse()?,
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),
@@ -2562,6 +2608,12 @@ mod tests {
             },
             visitor_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
             tunnel_connection_bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
+            visitor_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:0".parse().unwrap(),
+            )],
+            tunnel_listener_targets: vec![crate::listener_socket::ListenerBindTarget::explicit(
+                "127.0.0.1:0".parse().unwrap(),
+            )],
             readiness_bind_addresses: Vec::new(),
             metrics_bind_addresses: Vec::new(),
             http_redirect_bind_addresses: Vec::new(),

@@ -7,6 +7,7 @@ pub(crate) mod material;
 pub(crate) mod relay;
 
 pub(crate) use material::{MaterialDirectoryError, resolve_material_path};
+pub(crate) use relay::PreparedListenerAddress;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedValue<T> {

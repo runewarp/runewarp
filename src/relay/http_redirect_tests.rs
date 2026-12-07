@@ -74,10 +74,22 @@ async fn start(options: Options) -> Result<Fixture, Box<dyn std::error::Error>> 
         Some(networks) => (Some(crate::ProxyProtocolVersion::V2), networks),
         None => (None, Vec::new()),
     };
+    let visitor_bind_addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse()?];
+    let tunnel_connection_bind_addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse()?];
+    let visitor_targets = visitor_bind_addrs
+        .iter()
+        .copied()
+        .map(crate::listener_socket::ListenerBindTarget::explicit)
+        .collect();
+    let tunnel_targets = tunnel_connection_bind_addrs
+        .iter()
+        .copied()
+        .map(crate::listener_socket::ListenerBindTarget::explicit)
+        .collect();
     let relay = Relay::bind_with_admission_limits_and_proxy(
         RelayBindConfig {
-            visitor_bind_addrs: vec!["127.0.0.1:0".parse()?],
-            tunnel_connection_bind_addrs: vec!["127.0.0.1:0".parse()?],
+            visitor_bind_addrs,
+            tunnel_connection_bind_addrs,
             readiness_bind_addrs: Vec::new(),
             metrics_bind_addrs: Vec::new(),
             relay_hostname: hostname,
@@ -90,6 +102,8 @@ async fn start(options: Options) -> Result<Fixture, Box<dyn std::error::Error>> 
             )?,
             admission: options.admission,
         },
+        visitor_targets,
+        tunnel_targets,
         RelayAdmissionLimits::default(),
         proxy_protocol,
         trusted,

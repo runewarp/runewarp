@@ -34,10 +34,23 @@ async fn fixture(
             .collect::<Result<Vec<_>, _>>()?,
         rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.private_key_pem.as_bytes())?,
     )?;
+    let visitor_bind_addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
+    let tunnel_connection_bind_addrs: Vec<SocketAddr> =
+        vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
+    let visitor_targets = visitor_bind_addrs
+        .iter()
+        .copied()
+        .map(crate::listener_socket::ListenerBindTarget::explicit)
+        .collect();
+    let tunnel_targets = tunnel_connection_bind_addrs
+        .iter()
+        .copied()
+        .map(crate::listener_socket::ListenerBindTarget::explicit)
+        .collect();
     let relay = Relay::bind_with_admission_limits_and_proxy(
         RelayBindConfig {
-            visitor_bind_addrs: vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?],
-            tunnel_connection_bind_addrs: vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?],
+            visitor_bind_addrs,
+            tunnel_connection_bind_addrs,
             readiness_bind_addrs: Vec::new(),
             metrics_bind_addrs: Vec::new(),
             relay_hostname: hostname,
@@ -50,6 +63,8 @@ async fn fixture(
             )?,
             admission: RelayAdmission::Static,
         },
+        visitor_targets,
+        tunnel_targets,
         limits,
         None,
         vec![],
@@ -227,5 +242,205 @@ async fn graceful_shutdown_finishes_visitors_on_every_listener()
     for endpoint in endpoints {
         let _ = timeout(Duration::from_secs(2), endpoint).await??;
     }
+    Ok(())
+}
+
+async fn fixture_with_listeners(
+    visitor_bind_addrs: Vec<SocketAddr>,
+    tunnel_connection_bind_addrs: Vec<SocketAddr>,
+    readiness_bind_addrs: Vec<SocketAddr>,
+    metrics_bind_addrs: Vec<SocketAddr>,
+    http_redirect_bind_addrs: Vec<SocketAddr>,
+    admission: RelayAdmission,
+) -> Result<(Relay, quinn::ClientConfig), Box<dyn std::error::Error>> {
+    let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
+    let identity = crate::generate_endpoint_identity()?;
+    let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
+    let authorization = match admission {
+        RelayAdmission::Static => RelayAuthorization::from_static_tunnels(
+            &hostname,
+            &[RelayTunnelConfig {
+                id: None,
+                public_hostnames: vec![
+                    crate::PublicHostname::try_from("app.example.test")
+                        .expect("literal hostname")
+                        .into(),
+                ],
+                authorized_endpoint_identities: vec![identity.endpoint_identity],
+                http_redirect: true,
+            }],
+        )?,
+        RelayAdmission::Managed => RelayAuthorization::empty_managed(),
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone())?;
+    use rustls::pki_types::pem::PemObject;
+    let endpoint_config = crate::make_endpoint_tunnel_h3_config(
+        roots,
+        rustls::pki_types::CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()?,
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.private_key_pem.as_bytes())?,
+    )?;
+    let http_redirect = (!http_redirect_bind_addrs.is_empty()).then_some(HttpRedirectSettings {
+        bind_addrs: http_redirect_bind_addrs,
+        https_port: 443,
+    });
+    let relay = Relay::bind_with_proxy_and_certificate(
+        RelayBindConfig {
+            visitor_bind_addrs,
+            tunnel_connection_bind_addrs,
+            readiness_bind_addrs,
+            metrics_bind_addrs,
+            relay_hostname: hostname,
+            authorization: authorization.clone(),
+            visitor_tls_config: None,
+            quic_server_config: crate::make_relay_tunnel_h3_config(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+                Arc::new(authorization),
+            )?,
+            admission,
+        },
+        None,
+        vec![],
+        None,
+        crate::RelayRuntimeGeneration::generate(),
+        http_redirect,
+    )
+    .await?;
+    Ok((relay, endpoint_config))
+}
+
+fn pick_unused_tcp_port() -> io::Result<u16> {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn pick_unused_udp_port() -> io::Result<u16> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    Ok(socket.local_addr()?.port())
+}
+
+#[tokio::test]
+async fn explicit_ipv4_and_ipv6_wildcard_pair_binds_on_same_port()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Retry a few times in case a parallel test grabs an ephemeral port between probe and bind.
+    let mut last_err = None;
+    for _ in 0..5 {
+        let visitor_port = pick_unused_tcp_port()?;
+        let tunnel_port = pick_unused_udp_port()?;
+        let readiness_port = pick_unused_tcp_port()?;
+        let metrics_port = pick_unused_tcp_port()?;
+        let redirect_port = pick_unused_tcp_port()?;
+        match fixture_with_listeners(
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], visitor_port)),
+                SocketAddr::from(([0u16; 8], visitor_port)),
+            ],
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], tunnel_port)),
+                SocketAddr::from(([0u16; 8], tunnel_port)),
+            ],
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], readiness_port)),
+                SocketAddr::from(([0u16; 8], readiness_port)),
+            ],
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], metrics_port)),
+                SocketAddr::from(([0u16; 8], metrics_port)),
+            ],
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], redirect_port)),
+                SocketAddr::from(([0u16; 8], redirect_port)),
+            ],
+            RelayAdmission::Static,
+        )
+        .await
+        {
+            Ok((relay, _)) => {
+                assert_eq!(relay.visitor_addrs()?.len(), 2);
+                assert_eq!(relay.tunnel_addrs()?.len(), 2);
+                assert_eq!(relay.readiness_addrs().len(), 2);
+                assert_eq!(relay.metrics_addrs().len(), 2);
+                assert_eq!(relay.http_redirect_addrs().len(), 2);
+                return Ok(());
+            }
+            Err(error) => {
+                last_err = Some(error);
+            }
+        }
+    }
+    Err(last_err.expect("loop ran at least once"))
+}
+
+#[tokio::test]
+async fn lone_ipv6_listeners_refuse_ipv4_connections() -> Result<(), Box<dyn std::error::Error>> {
+    let (relay, endpoint_config) = fixture_with_listeners(
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        vec!["[::]:0".parse()?],
+        RelayAdmission::Static,
+    )
+    .await?;
+
+    let visitor_port = relay.visitor_addr()?.port();
+    let tunnel_port = relay.tunnel_addr()?.port();
+    let readiness_port = relay.readiness_addr().expect("readiness bound").port();
+    let metrics_port = relay.metrics_addr().expect("metrics bound").port();
+    let redirect_port = relay.http_redirect_addrs()[0].port();
+
+    let shutdown = OrderlyShutdown::new(Duration::from_secs(2), Duration::ZERO);
+    let trigger = shutdown.clone();
+    let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+
+    // Every TCP listener must accept on [::1] and refuse on 127.0.0.1.
+    for (name, port) in [
+        ("visitor", visitor_port),
+        ("readiness", readiness_port),
+        ("metrics", metrics_port),
+        ("http-redirect", redirect_port),
+    ] {
+        let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        let v4_addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let v6_stream = timeout(Duration::from_secs(2), TcpStream::connect(v6_addr))
+            .await?
+            .map_err(|err| format!("{name} listener should accept IPv6 {v6_addr}: {err}"))?;
+        drop(v6_stream);
+
+        let v4_result = timeout(Duration::from_secs(2), TcpStream::connect(v4_addr)).await?;
+        assert!(
+            v4_result.is_err(),
+            "{name} lone IPv6 listener must refuse IPv4 connection to {v4_addr}"
+        );
+    }
+
+    // Tunnel UDP listener must accept QUIC on [::1] and refuse/ignore IPv4 on 127.0.0.1.
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let v6_tunnel = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], tunnel_port));
+    let v4_tunnel = SocketAddr::from(([127, 0, 0, 1], tunnel_port));
+
+    let v6_endpoint = timeout(
+        Duration::from_secs(2),
+        connect(endpoint_config.clone(), v6_tunnel, backend.local_addr()?),
+    )
+    .await??;
+    drop(v6_endpoint);
+
+    // An IPv4 QUIC handshake to 127.0.0.1:<tunnel_port> must NOT succeed against a lone IPv6 socket.
+    let v4_attempt = timeout(
+        Duration::from_millis(500),
+        connect(endpoint_config, v4_tunnel, backend.local_addr()?),
+    )
+    .await;
+    assert!(
+        !matches!(v4_attempt, Ok(Ok(_))),
+        "tunnel lone IPv6 listener must not accept IPv4 QUIC connection on {v4_tunnel}"
+    );
+
+    trigger.begin_fast();
+    timeout(Duration::from_secs(2), relay_task).await???;
     Ok(())
 }

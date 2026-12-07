@@ -1368,9 +1368,11 @@ fn validate_prepared_endpoint_service(
         }
     };
 
+    // A hostname-less tcp:// Service is reserved for a future Service whose hostname Control
+    // assigns; until then the only hostname-less shape is the tls:// Catch-all.
     if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
         messages.push(format!(
-            "{} tcp:// (Terminate mode) requires explicit hostnames; a Catch-all Service must use tls://",
+            "{} tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname",
             fields.field("backend")
         ));
     }

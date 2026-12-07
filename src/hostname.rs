@@ -17,6 +17,9 @@ pub enum PublicHostnameError {
     WildcardParentTooShort,
     IpLiteral,
     RawUnicode,
+    /// A single-label name such as `localhost`. Public hostnames need at least two labels;
+    /// Relay hostnames do not.
+    NotFullyQualified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -50,7 +53,7 @@ impl TryFrom<&str> for PublicHostname {
     type Error = PublicHostnameError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        validate_public_hostname(value).map(Self)
+        validate_fully_qualified_public_hostname(value).map(Self)
     }
 }
 
@@ -125,7 +128,7 @@ impl TryFrom<&str> for PublicHostnamePattern {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         let normalized = normalize_public_hostname(value);
         if !normalized.contains('*') {
-            return validate_public_hostname(&normalized)
+            return validate_fully_qualified_public_hostname(&normalized)
                 .map(|hostname| Self::Exact(PublicHostname(hostname)));
         }
         let Some(parent) = normalized.strip_prefix("*.") else {
@@ -295,8 +298,20 @@ impl fmt::Display for PublicHostnameError {
             }
             Self::IpLiteral => formatter.write_str("IP literals are not supported"),
             Self::RawUnicode => formatter.write_str("raw Unicode hostnames are not supported"),
+            Self::NotFullyQualified => formatter
+                .write_str("Public hostnames must be fully qualified (at least two labels)"),
         }
     }
+}
+
+/// [`validate_public_hostname`] plus the Public hostname rule of at least two labels, which
+/// [`RelayHostname`] skips so Relay addresses such as `localhost` keep working.
+fn validate_fully_qualified_public_hostname(hostname: &str) -> Result<String, PublicHostnameError> {
+    let hostname = validate_public_hostname(hostname)?;
+    if !hostname.contains('.') {
+        return Err(PublicHostnameError::NotFullyQualified);
+    }
+    Ok(hostname)
 }
 
 pub(crate) fn validate_public_hostname(hostname: &str) -> Result<String, PublicHostnameError> {
@@ -418,10 +433,41 @@ mod tests {
             if let Ok(validated) = validate_public_hostname(&hostname) {
                 prop_assert_eq!(normalize_public_hostname(&validated), validated.clone());
                 prop_assert_eq!(validate_public_hostname(&validated), Ok(validated.clone()));
-                let typed = PublicHostname::try_from(validated.as_str()).unwrap();
-                prop_assert_eq!(typed.as_str(), validated);
+                let typed = RelayHostname::try_from(validated.as_str()).unwrap();
+                prop_assert_eq!(typed.as_str(), validated.as_str());
+                if validated.contains('.') {
+                    let typed = PublicHostname::try_from(validated.as_str()).unwrap();
+                    prop_assert_eq!(typed.as_str(), validated);
+                }
             }
         }
+    }
+
+    #[test]
+    fn public_hostnames_must_be_fully_qualified() {
+        for value in ["localhost", "App.", "xn--bcher-kva"] {
+            assert_eq!(
+                PublicHostname::try_from(value).unwrap_err(),
+                PublicHostnameError::NotFullyQualified,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            PublicHostnameError::NotFullyQualified.to_string(),
+            "Public hostnames must be fully qualified (at least two labels)"
+        );
+        assert_eq!(
+            PublicHostname::try_from("app.test").unwrap().as_str(),
+            "app.test"
+        );
+    }
+
+    #[test]
+    fn relay_hostnames_accept_single_labels() {
+        assert_eq!(
+            RelayHostname::try_from("LocalHost.").unwrap().as_str(),
+            "localhost"
+        );
     }
 
     #[test]
@@ -483,6 +529,14 @@ mod pattern_tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn exact_patterns_must_be_fully_qualified() {
+        assert_eq!(
+            PublicHostnamePattern::try_from("localhost").unwrap_err(),
+            PublicHostnameError::NotFullyQualified
+        );
     }
 
     #[test]

@@ -627,5 +627,42 @@ fn run_reads_services_from_the_process_environment() -> Result<(), Box<dyn std::
         "{stderr}"
     );
     assert!(!stderr.contains("invalid endpoint config"), "{stderr}");
+    assert!(
+        stderr.contains("endpoint Service: app.example.test -> tls://127.0.0.1:443"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("endpoint Service: api.example.test -> tls://127.0.0.1:444"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_logs_a_catch_all_service_as_one() -> Result<(), Box<dyn std::error::Error>> {
+    let tempdir = tempdir()?;
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    fs::create_dir_all(xdg_config_home.join("runewarp"))?;
+
+    // The runtime keeps dialing the unresolvable Relay, so stop it once startup has logged.
+    let output = Command::cargo_bin("runewarp")?
+        .current_dir(tempdir.path())
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+        .args([
+            "run",
+            "--relays",
+            "tunnel.invalid",
+            "--service",
+            "tls://127.0.0.1:443",
+        ])
+        .timeout(std::time::Duration::from_secs(3))
+        .output()?;
+
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("endpoint Service: Catch-all -> tls://127.0.0.1:443"),
+        "{stderr}"
+    );
     Ok(())
 }

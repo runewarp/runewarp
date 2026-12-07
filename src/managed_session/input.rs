@@ -640,6 +640,22 @@ mod tests {
     }
 
     #[test]
+    fn relay_input_rejects_single_label_tunnel_hostnames() {
+        let error = parse_relay_input(
+            json!({"tunnels": [{"id": "t1", "hostnames": ["app.example.test", "app"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]}),
+            &default_limits(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            InputError::InvalidShape(
+                "tunnels[0].hostnames[1] is invalid: Public hostnames must be fully qualified (at least two labels)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn relay_input_counts_each_wildcard_once_against_hostname_limits() {
         let limits = ManagedSessionLimits {
             max_public_hostnames_per_tunnel: 2,

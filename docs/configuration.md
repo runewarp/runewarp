@@ -34,6 +34,7 @@ Runewarp keeps routing split cleanly:
 - the supported routing shapes are **Hostname mirroring** and an Endpoint with a **Catch-all Service**
 - Relay Catch-all is not supported
 - Catch-all Services must use a `tls://` backend (TLS passthrough)
+- startup logs each Service's resolved shape, such as `endpoint Service: Catch-all -> tls://127.0.0.1:8443` or `endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080`
 
 ## Routing shapes
 
@@ -398,7 +399,7 @@ A Terminate-mode Service with neither its own files nor `[acme]` fails validatio
 
 ### Endpoint TLS termination validation
 
-- A `tcp://` backend requires explicit `service[].hostnames` (Catch-all Services cannot terminate TLS).
+- A `tcp://` backend requires explicit `service[].hostnames`. A Service without hostnames is the Catch-all, which passes TLS through to every admitted hostname, so it must use `tls://`; terminating needs at least one hostname.
 - `service[].cert-file` and `service[].key-file` must be set together and are allowed only with a `tcp://` backend. When set, the certificate SANs must cover all `hostnames` in that block.
 - Without `[acme]` (or `--acme`), every `tcp://` Service must provide both `cert-file` and `key-file`; the error names both fixes.
 - `[acme]` with no `tcp://` Service that lacks its own files is valid; startup logs a warning.
@@ -415,7 +416,9 @@ A Terminate-mode Service with neither its own files nor `[acme]` fails validatio
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
 - `tunnel[].hostnames` is always required and non-empty.
 - `service[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
-- Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected. `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
+- Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected.
+- Public hostnames (`tunnel[].hostnames`, `service[].hostnames`, their `--tunnel`, `--service`, `RUNEWARP_RELAY_TUNNELS` and `RUNEWARP_SERVICES` items, and Managed `tunnels[].hostnames`) must be fully qualified, with at least two labels: `app` and `localhost` are rejected, and config errors name the value and its key, flag or variable. Wildcard rules are unchanged. `hostname`, `relays`, and `control` are Relay and Control addresses, not Public hostnames, and still accept a single label such as `localhost`.
+- `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
 - A `tcp://` Service that lists a wildcard must set its own `cert-file` and `key-file`, because TLS-ALPN-01 cannot issue wildcard certificates.
 - The host portion of `relays[]`, `--relays`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
 - Duplicate normalized `relays[]` entries, identical `tunnel[].hostnames` entries, and identical `service[].hostnames` entries are rejected; an exact entry under a wildcard is not a duplicate.

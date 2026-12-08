@@ -1,0 +1,22 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "lib/runewarp"
+
+USAGE = "smoke-homebrew-service --formula NAME"
+
+Runewarp::Core.run_cli do
+  formula = nil
+  args = ARGV.dup
+  while (arg = args.shift)
+    case arg
+    when "--formula"
+      formula = args.shift
+    else
+      Runewarp::Core.usage_error(USAGE)
+    end
+  end
+  Runewarp::Core.usage_error(USAGE) if formula.to_s.empty?
+
+  Runewarp::HomebrewServiceSmoke.run!(formula: formula)
+end

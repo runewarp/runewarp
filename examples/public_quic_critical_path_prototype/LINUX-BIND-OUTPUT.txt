@@ -1,0 +1,6 @@
+# docker run --rm -i ruby:3.3-alpine ruby - < bind_overlap_linux.rb   (kernel: Linux 6.8.0-100-generic)
+0.0.0.0 then 127.0.0.1 reuseaddr=false: second failed: Errno::EADDRINUSE
+127.0.0.1 then 0.0.0.0 reuseaddr=false: second failed: Errno::EADDRINUSE
+0.0.0.0 then 0.0.0.0 reuseaddr=false: second failed: Errno::EADDRINUSE
+:: then 0.0.0.0 reuseaddr=false: both bound
+0.0.0.0 then 127.0.0.1 reuseaddr=true: both bound; datagram to 127.0.0.1 reached first=false second=true

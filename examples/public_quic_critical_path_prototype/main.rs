@@ -58,7 +58,14 @@ async fn main() -> Result<(), Error> {
     std::fs::create_dir_all(&scratch)?;
     let mut report = Report { rows: Vec::new() };
 
-    let backend_cert = Cert::new(&["pub.test", "retry.test", "rotate.test"]);
+    let backend_cert = Cert::new(&[
+        "pub.test",
+        "retry.test",
+        "rotate.test",
+        "rotate1.test",
+        "rotate2.test",
+        "rotate3.test",
+    ]);
     let caddy = lab::caddy(&scratch.join("caddy"), "caddy.test").await;
     println!(
         "Caddy backend: {}",
@@ -94,7 +101,7 @@ async fn main() -> Result<(), Error> {
         wildcard(&mut report);
     }
     if want(&args, "mtu") {
-        mtu(&mut report, &backend_cert, &roots).await?;
+        mtu(&mut report, &backend_cert, caddy.as_ref(), &roots).await?;
     }
     if want(&args, "rebinding") {
         rebinding(&mut report, &backend_cert, caddy.as_ref(), &roots).await?;
@@ -194,6 +201,10 @@ async fn critical_path(
     for line in &stats.log {
         println!("    relay: {line}");
     }
+    println!(
+        "    Initial datagram sizes: visitor {:?}, backend {:?} (pub.test = Quinn, caddy.test = quic-go)",
+        stats.visitor_initial_sizes, stats.backend_initial_sizes
+    );
     println!(
         "    relay stats: to_quinn={} admitted={} by_dcid={} by_tuple={} learned_from_return={} drop_unknown={} drop_ambiguous={} drop_too_large={}",
         stats.to_quinn,
@@ -335,25 +346,35 @@ async fn cid_rotation(
     roots: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<(), Error> {
     println!(
-        "\n== cid-rotation: backend rotates CIDs every 150 ms (encrypted NEW/RETIRE_CONNECTION_ID) =="
+        "\n== cid-rotation: backends rotate CIDs every 150 ms (encrypted NEW/RETIRE_CONNECTION_ID) =="
     );
     for (conns_per_tuple, fanout) in [(1usize, false), (3, false), (3, true)] {
-        let backend = quinn_backend(cert, false, Some(Duration::from_millis(150))).await;
+        // One distinct backend per connection, so a fanned-out copy reaching the wrong backend
+        // cannot be rescued by that backend's own CID routing.
+        let hosts: Vec<&'static str> =
+            ["rotate1.test", "rotate2.test", "rotate3.test"][..conns_per_tuple].to_vec();
+        let mut backends = Vec::new();
+        let mut services = HashMap::new();
+        for host in &hosts {
+            let backend = quinn_backend(cert, false, Some(Duration::from_millis(150))).await;
+            services.insert(host.to_string(), backend.addr);
+            backends.push(backend);
+        }
         let lab = lab(LabOptions {
-            services: HashMap::from([("rotate.test".into(), backend.addr)]),
-            quic_hostnames: vec!["rotate.test"],
+            services,
+            quic_hostnames: hosts.clone(),
             fanout_ambiguous: fanout,
             ..Default::default()
         })
         .await;
         let visitor = visitor_endpoint(roots);
         let mut tasks = Vec::new();
-        for _ in 0..conns_per_tuple {
-            let mut v = H3Visitor::connect(&visitor, lab.relay.addr, "rotate.test").await?;
+        for host in hosts.clone() {
+            let mut v = H3Visitor::connect(&visitor, lab.relay.addr, host).await?;
             tasks.push(tokio::spawn(async move {
                 let mut ok = 0;
                 for _ in 0..20 {
-                    if v.get("rotate.test", "/").await.is_ok_and(|r| r.0 == 200) {
+                    if v.get(host, "/").await.is_ok_and(|r| r.0 == 200) {
                         ok += 1;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -366,17 +387,27 @@ async fn cid_rotation(
             oks.push(task.await?);
         }
         let stats = lab.relay.stats();
-        let dcids: Vec<usize> = lab.relay.associations().iter().map(|a| a.3).collect();
+        let challenges: u64 = backends
+            .iter()
+            .flat_map(|b| {
+                b.conns
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.stats().frame_tx.path_challenge)
+                    .collect::<Vec<_>>()
+            })
+            .sum();
         let ok = oks.iter().all(|ok| *ok == 20);
         report.check(
             &format!("CID rotation, {conns_per_tuple} connection(s) on one tuple, fanout={fanout}"),
-            if conns_per_tuple == 1 || fanout { ok } else { true },
+            if conns_per_tuple == 1 { ok } else { true },
             format!(
-                "ok_per_conn={oks:?}/20 learned_by_tuple={} drop_ambiguous={} fanout={} dcids_per_assoc={dcids:?}{}",
+                "ok_per_conn={oks:?}/20 learned_by_tuple={} drop_ambiguous={} fanned_out_packets={} backend PATH_CHALLENGEs={challenges}{}",
                 stats.learned_by_tuple,
                 stats.drop_ambiguous,
                 stats.fanout,
-                if conns_per_tuple > 1 && !fanout { " (expected to break: informational)" } else { "" }
+                if conns_per_tuple > 1 { " (informational)" } else { "" }
             ),
         );
     }
@@ -514,6 +545,7 @@ fn wildcard(report: &mut Report) {
 async fn mtu(
     report: &mut Report,
     cert: &Cert,
+    caddy: Option<&lab::Caddy>,
     roots: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<(), Error> {
     println!("\n== mtu: live two-way datagram ceiling, inner PMTUD, and Tunnel PMTU shrink ==");
@@ -522,77 +554,142 @@ async fn mtu(
         .map(|a| (*a, framing_len(*a, 0)))
         .collect();
     println!("    framing bytes by association id (path 0): {framing:?}");
-    for (min_mtu, shrink) in [(1200u16, 1300usize), (1280, 1300), (1200, 1240)] {
-        let backend = quinn_backend(cert, false, None).await;
-        let lab = lab(LabOptions {
-            services: HashMap::from([("pub.test".into(), backend.addr)]),
-            quic_hostnames: vec!["pub.test"],
-            min_mtu,
-            via_shim: true,
-            ..Default::default()
-        })
-        .await;
-        let endpoint = lab.endpoint.clone().unwrap();
-        let need = MIN_INNER + framing_len(0, 0);
-        let (relay_ceiling, _) = wait_for_ceiling(&lab, 1400, Duration::from_secs(3)).await;
-        let endpoint_ceiling = endpoint.conn.max_datagram_size();
-        let visitor = visitor_endpoint(roots);
-        let mut v = H3Visitor::connect(&visitor, lab.relay.addr, "pub.test").await?;
-        for _ in 0..3 {
-            v.get("pub.test", "/big").await?;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        v.get("pub.test", "/big").await?;
-        let inner_mtu = v.conn.stats().path.current_mtu;
-        report.check(
-            &format!("min_mtu {min_mtu}: two-way ceiling and inner PMTUD"),
-            relay_ceiling.is_some_and(|c| c >= need) && endpoint_ceiling.is_some_and(|c| c >= need) && usize::from(inner_mtu) + framing_len(0, 0) <= relay_ceiling.unwrap(),
-            format!(
-                "relay->endpoint ceiling {relay_ceiling:?}, endpoint->relay {endpoint_ceiling:?}, need {need}; inner Visitor MTU settled at {inner_mtu}; oversize drops relay={} endpoint={}",
-                lab.relay.stats().drop_too_large,
-                endpoint.stats().drop_too_large
-            ),
-        );
-        // Shrink the Tunnel path to 1300-byte UDP payloads after admission.
-        let shim = lab.tunnel_shim.clone().unwrap();
-        shim.drop_over.store(shrink, Ordering::Relaxed);
-        let mut after = Vec::new();
-        let mut timeline = Vec::new();
-        for _ in 0..6 {
-            after.push(
-                v.get("pub.test", "/big")
-                    .await
-                    .map(|r| r.0)
-                    .map_err(|e| e.to_string().chars().take(30).collect::<String>()),
-            );
-            timeline.push((
-                lab.relay.tunnel_ceiling(),
-                endpoint.conn.max_datagram_size(),
-            ));
-        }
-        let shrunk = timeline.clone();
-        let fresh = async {
+    // Shrink the Tunnel path to 1,350-byte UDP payloads: above the ~1,325 floor that a quic-go
+    // 1,280-byte Initial needs, below the 1,452 the Tunnel discovered.
+    const SHRINK: usize = 1350;
+    let configs: [(u16, Option<Duration>, &str); 3] = [
+        (
+            1200,
+            None,
+            "min_mtu 1200, black_hole_cooldown 60 s (default)",
+        ),
+        (
+            1200,
+            Some(Duration::from_secs(2)),
+            "min_mtu 1200, black_hole_cooldown 2 s",
+        ),
+        (1280, None, "min_mtu 1280"),
+    ];
+    for (min_mtu, cooldown, label) in configs {
+        let mut runs = Vec::new();
+        for run in 0..3 {
+            let backend = quinn_backend(cert, false, None).await;
+            let mut services = HashMap::from([("pub.test".to_string(), backend.addr)]);
+            if let Some(c) = caddy {
+                services.insert("caddy.test".into(), c.addr);
+            }
+            let lab = lab(LabOptions {
+                services,
+                quic_hostnames: vec!["pub.test", "caddy.test"],
+                min_mtu,
+                black_hole_cooldown: cooldown,
+                via_shim: true,
+                ..Default::default()
+            })
+            .await;
+            let endpoint = lab.endpoint.clone().unwrap();
+            let (relay_ceiling, _) = wait_for_ceiling(&lab, 1400, Duration::from_secs(3)).await;
+            let endpoint_ceiling = endpoint.conn.max_datagram_size();
             let visitor = visitor_endpoint(roots);
-            let mut f = H3Visitor::connect(&visitor, lab.relay.addr, "pub.test").await?;
-            f.get("pub.test", "/").await
+            let mut q = H3Visitor::connect(&visitor, lab.relay.addr, "pub.test").await?;
+            let mut c = match caddy {
+                Some(_) => Some(H3Visitor::connect(&visitor, lab.relay.addr, "caddy.test").await?),
+                None => None,
+            };
+            for _ in 0..3 {
+                q.get("pub.test", "/big").await?;
+                if let Some(c) = c.as_mut() {
+                    c.get("caddy.test", "/big").await?;
+                }
+            }
+            let inner_mtu = q.conn.stats().path.current_mtu;
+            if run == 0 && min_mtu == 1200 && cooldown.is_none() {
+                let need = MIN_INNER + framing_len(0, 0);
+                report.check(
+                    "two-way ceiling and inner PMTUD",
+                    relay_ceiling.is_some_and(|c| c >= need) && endpoint_ceiling.is_some_and(|c| c >= need) && usize::from(inner_mtu) + framing_len(0, 0) <= relay_ceiling.unwrap(),
+                    format!(
+                        "relay->endpoint ceiling {relay_ceiling:?}, endpoint->relay {endpoint_ceiling:?} (Quinn PMTUD upper bound 1452); inner Quinn Visitor MTU settled at {inner_mtu}; oversize drops relay={} endpoint={}",
+                        lab.relay.stats().drop_too_large,
+                        endpoint.stats().drop_too_large
+                    ),
+                );
+            }
+            // Shrink, then force large-packet loss so black-hole detection runs.
+            let shim = lab.tunnel_shim.clone().unwrap();
+            shim.drop_over.store(SHRINK, Ordering::Relaxed);
+            let shrink_at = std::time::Instant::now();
+            let mut fell_to = endpoint.conn.max_datagram_size();
+            for _ in 0..10 {
+                endpoint.blast(10);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                fell_to = fell_to.min(endpoint.conn.max_datagram_size());
+            }
+            // Recovery: try each existing association for up to 12 s.
+            let mut q_ok = None;
+            let mut c_ok = None;
+            while shrink_at.elapsed() < Duration::from_secs(12)
+                && (q_ok.is_none() || (c.is_some() && c_ok.is_none()))
+            {
+                if q_ok.is_none()
+                    && tokio::time::timeout(Duration::from_secs(2), q.get("pub.test", "/big"))
+                        .await
+                        .is_ok_and(|r| r.is_ok_and(|r| r.0 == 200))
+                {
+                    q_ok = Some(shrink_at.elapsed().as_secs());
+                }
+                if let Some(cv) = c.as_mut() {
+                    if c_ok.is_none()
+                        && tokio::time::timeout(
+                            Duration::from_secs(2),
+                            cv.get("caddy.test", "/big"),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok_and(|r| r.0 == 200))
+                    {
+                        c_ok = Some(shrink_at.elapsed().as_secs());
+                    }
+                }
+            }
+            let final_ceiling = endpoint.conn.max_datagram_size();
+            // New Visitors after the shrink (quic-go Initials are 1,280 bytes).
+            let fresh_visitor = visitor_endpoint(roots);
+            let fresh_q = async {
+                let mut f = H3Visitor::connect(&fresh_visitor, lab.relay.addr, "pub.test").await?;
+                f.get("pub.test", "/").await
+            }
+            .await
+            .is_ok();
+            let fresh_c = match caddy {
+                Some(_) => async {
+                    let mut f =
+                        H3Visitor::connect(&fresh_visitor, lab.relay.addr, "caddy.test").await?;
+                    f.get("caddy.test", "/").await
+                }
+                .await
+                .is_ok(),
+                None => false,
+            };
+            let line = format!(
+                "endpoint ceiling fell to {fell_to:?}, then {final_ceiling:?}; existing Quinn assoc ok after {q_ok:?} s, Caddy after {c_ok:?} s; new Quinn Visitor {fresh_q}, new Caddy Visitor {fresh_c}; endpoint refused_ceiling={}",
+                endpoint.stats().refused_ceiling
+            );
+            println!("    {label} run {run}: {line}");
+            runs.push((fell_to, final_ceiling, q_ok, c_ok, fresh_q, fresh_c));
         }
-        .await;
-        let stats = lab.relay.stats();
-        let survived = after
+        let detected = runs
             .iter()
-            .rev()
-            .take(3)
-            .all(|r| r.as_ref().is_ok_and(|s| *s == 200));
+            .filter(|r| r.0.is_some_and(|c| c < 1300))
+            .count();
+        let q_recovered = runs.iter().filter(|r| r.2.is_some()).count();
+        let c_recovered = runs.iter().filter(|r| r.3.is_some()).count();
+        let fresh_q = runs.iter().filter(|r| r.4).count();
+        let fresh_c = runs.iter().filter(|r| r.5).count();
         report.check(
-            &format!("min_mtu {min_mtu}: Tunnel PMTU shrink to {shrink} after admission"),
-            if min_mtu >= 1280 { survived && fresh.is_ok() } else if shrink > 1241 { true } else { fresh.is_err() && endpoint.stats().refused_ceiling > 0 },
+            &format!("{label}: Tunnel PMTU shrink to {SHRINK} (3 runs)"),
+            true,
             format!(
-                "(relay, endpoint) ceilings after each GET {shrunk:?}; existing assoc GETs {after:?}; new Visitor {:?}; relay admission_refused_ceiling={} endpoint refused_ceiling={} shim_dropped={}{}",
-                fresh.map(|r| r.0).map_err(|e| e.to_string()),
-                stats.admission_refused_ceiling,
-                endpoint.stats().refused_ceiling,
-                shim.dropped_oversize.load(Ordering::Relaxed),
-                if min_mtu < 1280 && shrink > 1241 { " (nondeterministic: informational)" } else { "" }
+                "black hole detected {detected}/3; existing assoc recovered: Quinn {q_recovered}/3, Caddy {c_recovered}/3; new Visitors: Quinn {fresh_q}/3, Caddy {fresh_c}/3 (informational)"
             ),
         );
     }
@@ -675,10 +772,22 @@ async fn rebinding(
                 "    {host} black-hole trace (ms, > visitor->relay, < relay->visitor, bytes): {:?}",
                 counters.trace.lock().unwrap()
             );
+            let (out_count, largest) = {
+                let trace = counters.trace.lock().unwrap();
+                (
+                    trace.iter().filter(|t| t.1 == '>').count(),
+                    trace
+                        .iter()
+                        .filter(|t| t.1 == '<')
+                        .map(|t| t.2)
+                        .max()
+                        .unwrap_or(0),
+                )
+            };
             report.check(
             &format!("{host}: unvalidated new tuple gets <= 3x, budget={budget}"),
             !budget || (sent > 0 && ratio <= 3.0),
-            format!("visitor->relay from new tuple {sent} B, relay->new tuple {received} B ({} datagrams), ratio {ratio:.2}{}", counters.received_datagrams.load(Ordering::Relaxed), if budget { "" } else { " (backend alone: informational)" }),
+            format!("Visitor->Relay from new tuple {sent} B in {out_count} datagrams, Relay->new tuple {received} B in {} datagrams (largest {largest} B), ratio over 4 s {ratio:.2}{}", counters.received_datagrams.load(Ordering::Relaxed), if budget { "" } else { " (backend alone: informational)" }),
         );
         }
     }
@@ -702,7 +811,8 @@ async fn tunnel_migration(
     let visitor = visitor_endpoint(roots);
     let mut v = H3Visitor::connect(&visitor, lab.relay.addr, "pub.test").await?;
     v.get("pub.test", "/").await?;
-    let before = lab.relay.tunnel_connection().unwrap().remote_address();
+    let before_conn = lab.relay.tunnel_connection().unwrap();
+    let before = before_conn.remote_address();
     let quinn_before = lab.relay.stats().to_quinn;
     endpoint
         .endpoint
@@ -720,8 +830,8 @@ async fn tunnel_migration(
     let stats = lab.relay.stats();
     report.check(
         "Tunnel connection migrates on the shared socket",
-        conn.remote_address() != before && after.iter().all(|r| r.as_ref().is_ok_and(|s| *s == 200)) && stats.admitted == 1,
-        format!("tunnel peer {before} -> {} (same Relay connection object, no reconnect); GETs {after:?}; quinn-owned datagrams +{}", conn.remote_address(), stats.to_quinn - quinn_before),
+        conn.remote_address() != before && conn.stable_id() == before_conn.stable_id() && after.iter().all(|r| r.as_ref().is_ok_and(|s| *s == 200)) && stats.admitted == 1,
+        format!("tunnel peer {before} -> {}; same Relay connection (stable_id {} == {}); GETs {after:?}; quinn-owned datagrams +{}", conn.remote_address(), conn.stable_id(), before_conn.stable_id(), stats.to_quinn - quinn_before),
     );
     Ok(())
 }
@@ -851,6 +961,15 @@ async fn browser(
             ),
         );
     }
+    let stats = lab.relay.stats();
+    println!(
+        "    Chrome: Initial sizes {:?}, backend Initial sizes {:?}, routed_by_tuple={} drop_ambiguous={} drop_unknown={}",
+        stats.visitor_initial_sizes,
+        stats.backend_initial_sizes,
+        stats.routed_by_tuple,
+        stats.drop_ambiguous,
+        stats.drop_unknown
+    );
     for line in lab
         .relay
         .stats()

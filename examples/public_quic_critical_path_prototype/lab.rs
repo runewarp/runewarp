@@ -76,9 +76,17 @@ pub fn client_config(
     config
 }
 
-pub fn tunnel_transport(min_mtu: u16) -> quinn::TransportConfig {
+pub fn tunnel_transport(
+    min_mtu: u16,
+    black_hole_cooldown: Option<Duration>,
+) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.min_mtu(min_mtu).initial_mtu(min_mtu);
+    if let Some(cooldown) = black_hole_cooldown {
+        let mut mtud = quinn::MtuDiscoveryConfig::default();
+        mtud.black_hole_cooldown(cooldown);
+        transport.mtu_discovery_config(Some(mtud));
+    }
     transport.datagram_receive_buffer_size(Some(4 << 20));
     transport.datagram_send_buffer_size(4 << 20);
     transport.keep_alive_interval(Some(Duration::from_millis(500)));
@@ -310,6 +318,7 @@ pub struct LabOptions {
     pub idle_timeout: Duration,
     pub min_mtu: u16,
     pub via_shim: bool,
+    pub black_hole_cooldown: Option<Duration>,
     pub rebind_budget: bool,
     pub fanout_ambiguous: bool,
 }
@@ -324,6 +333,7 @@ impl Default for LabOptions {
             idle_timeout: Duration::from_secs(30),
             min_mtu: 1200,
             via_shim: false,
+            black_hole_cooldown: None,
             rebind_budget: false,
             fanout_ambiguous: false,
         }
@@ -343,7 +353,11 @@ pub async fn lab(options: LabOptions) -> Lab {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay = Relay::start(
         socket,
-        server_config(&relay_cert, b"h3", tunnel_transport(options.min_mtu)),
+        server_config(
+            &relay_cert,
+            b"h3",
+            tunnel_transport(options.min_mtu, options.black_hole_cooldown),
+        ),
         RelayConfig {
             relay_hostnames: options
                 .relay_hostnames
@@ -375,7 +389,7 @@ pub async fn lab(options: LabOptions) -> Lab {
     endpoint.set_default_client_config(client_config(
         &[relay_cert.der.clone()],
         b"h3",
-        tunnel_transport(options.min_mtu),
+        tunnel_transport(options.min_mtu, options.black_hole_cooldown),
     ));
     let connected = tokio::time::timeout(
         Duration::from_secs(5),

@@ -151,18 +151,45 @@ pub struct Stats {
     pub drop_early_zero_rtt: u64,
     pub drop_budget: u64,
     pub fanout: u64,
+    pub paths_evicted: u64,
+    /// Largest datagram of each admitted Visitor Initial flight.
+    pub visitor_initial_sizes: Vec<usize>,
+    /// First backend datagram carrying a server Initial, per association.
+    pub backend_initial_sizes: Vec<usize>,
     pub retired: u64,
     pub log: Vec<String>,
 }
 
+struct PathEntry {
+    id: u64,
+    addr: SocketAddr,
+    last: Instant,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl PathEntry {
+    fn new(id: u64, addr: SocketAddr) -> Self {
+        Self {
+            id,
+            addr,
+            last: Instant::now(),
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+}
+
 struct Assoc {
     sni: String,
-    paths: Vec<SocketAddr>,
+    /// Visitor tuples. Path 0 is the admitting tuple; rebinding adds more, evicting the least
+    /// recently used once `MAX_PATHS` is reached.
+    paths: Vec<PathEntry>,
+    next_path: u64,
     dcids: HashSet<Vec<u8>>,
     cid_len: Option<usize>,
     last_seen: Instant,
-    path_in: Vec<u64>,
-    path_out: Vec<u64>,
+    backend_initial_seen: bool,
 }
 
 struct Pending {
@@ -280,7 +307,14 @@ impl Relay {
         let mut out: Vec<_> = state
             .assocs
             .iter()
-            .map(|(id, a)| (*id, a.sni.clone(), a.paths.clone(), a.dcids.len()))
+            .map(|(id, a)| {
+                (
+                    *id,
+                    a.sni.clone(),
+                    a.paths.iter().map(|p| p.addr).collect(),
+                    a.dcids.len(),
+                )
+            })
             .collect();
         out.sort_by_key(|entry| entry.0);
         out
@@ -370,10 +404,10 @@ impl Relay {
                 state.by_dcid.remove(dcid);
             }
             for path in &assoc.paths {
-                if let Some(list) = state.by_tuple.get_mut(path) {
+                if let Some(list) = state.by_tuple.get_mut(&path.addr) {
                     list.retain(|a| *a != id);
                     if list.is_empty() {
-                        state.by_tuple.remove(path);
+                        state.by_tuple.remove(&path.addr);
                     }
                 }
             }
@@ -549,7 +583,10 @@ impl Relay {
             return vec![];
         };
         let id = state.next_assoc;
-        let need = MIN_INNER + framing_len(id, 0);
+        // Gate on the largest Initial this Visitor actually sent (quic-go and Chrome pad above 1200).
+        let initial = pending.datagrams.iter().map(|d| d.len()).max().unwrap_or(0);
+        state.stats.visitor_initial_sizes.push(initial);
+        let need = initial.max(MIN_INNER) + framing_len(id, 0);
         let ceiling = tunnel.conn.max_datagram_size().unwrap_or(0);
         if ceiling < need {
             state.stats.admission_refused_ceiling += 1;
@@ -566,12 +603,12 @@ impl Relay {
             id,
             Assoc {
                 sni: sni.clone(),
-                paths: vec![src],
+                paths: vec![PathEntry::new(0, src)],
+                next_path: 1,
                 dcids: HashSet::from([header.dcid.clone()]),
                 cid_len: None,
                 last_seen: Instant::now(),
-                path_in: vec![0],
-                path_out: vec![0],
+                backend_initial_seen: false,
             },
         );
         state.by_dcid.insert(header.dcid.clone(), id);
@@ -598,7 +635,8 @@ impl Relay {
             state.stats.to_quinn += 1;
             return vec![Action::Quinn(datagram)];
         }
-        for len in state.cid_lens.iter().copied().collect::<Vec<_>>() {
+        // Longest CID length first, so a short learned CID cannot shadow a longer one.
+        for len in state.cid_lens.iter().rev().copied().collect::<Vec<_>>() {
             if let Some(dcid) = datagram.get(1..1 + len) {
                 if let Some(id) = state.by_dcid.get(dcid).copied() {
                     state.stats.routed_by_dcid += 1;
@@ -654,33 +692,53 @@ impl Relay {
             state.stats.drop_no_tunnel += 1;
             return vec![];
         };
+        let now = Instant::now();
         let assoc = state.assocs.get_mut(&id).unwrap();
-        assoc.last_seen = Instant::now();
-        let path = match assoc.paths.iter().position(|p| *p == src) {
-            Some(path) => path,
-            None if by_dcid && assoc.paths.len() < MAX_PATHS => {
+        assoc.last_seen = now;
+        let mut evicted = None;
+        let mut added = None;
+        let index = match assoc.paths.iter().position(|p| p.addr == src) {
+            Some(index) => index,
+            None if by_dcid => {
                 // Unambiguous rebinding: keep the old path, add a new one. The Endpoint mirrors
                 // it with a new backend socket so the backend validates the new address itself.
-                assoc.paths.push(src);
-                assoc.path_in.push(0);
-                assoc.path_out.push(0);
-                let path = assoc.paths.len() - 1;
-                state.by_tuple.entry(src).or_default().push(id);
-                state.stats.paths_added += 1;
-                Self::log(
-                    state,
-                    format!("assoc {id} rebinding: new path {path} from {src}"),
-                );
-                path
+                // Rebinding-added tuples never join the tuple fallback, so a party that knows
+                // another Visitor's DCID cannot make that Visitor's tuple ambiguous.
+                if assoc.paths.len() >= MAX_PATHS {
+                    let lru = (0..assoc.paths.len())
+                        .min_by_key(|i| assoc.paths[*i].last)
+                        .unwrap();
+                    evicted = Some(assoc.paths.remove(lru).addr);
+                }
+                let path_id = assoc.next_path;
+                assoc.next_path += 1;
+                assoc.paths.push(PathEntry::new(path_id, src));
+                added = Some(path_id);
+                assoc.paths.len() - 1
             }
             None => {
                 state.stats.drop_unknown += 1;
                 return vec![];
             }
         };
-        let assoc = state.assocs.get_mut(&id).unwrap();
-        assoc.path_in[path] += datagram.len() as u64;
-        vec![Action::Tunnel(conn, frame(id, path as u64, &datagram))]
+        let entry = &mut assoc.paths[index];
+        entry.last = now;
+        entry.bytes_in += datagram.len() as u64;
+        let path = entry.id;
+        if let Some(addr) = evicted {
+            state.stats.paths_evicted += 1;
+            if let Some(list) = state.by_tuple.get_mut(&addr) {
+                list.retain(|a| *a != id);
+            }
+        }
+        if let Some(path_id) = added {
+            state.stats.paths_added += 1;
+            Self::log(
+                state,
+                format!("assoc {id} rebinding: new path {path_id} from {src}"),
+            );
+        }
+        vec![Action::Tunnel(conn, frame(id, path, &datagram))]
     }
 
     async fn handle_return(&self, datagram: &[u8]) {
@@ -695,20 +753,25 @@ impl Relay {
                 return;
             };
             assoc.last_seen = Instant::now();
-            let target = assoc.paths.get(path as usize).copied();
-            if let Some(p) = target.map(|_| path as usize) {
-                let len = payload.len() as u64;
-                if p > 0
-                    && self.config.rebind_budget
-                    && assoc.path_out[p] + len > 3 * assoc.path_in[p]
-                {
-                    state.stats.drop_budget += 1;
-                    return;
+            let rebind_budget = self.config.rebind_budget;
+            let target = match assoc.paths.iter_mut().find(|p| p.id == path) {
+                Some(entry) => {
+                    let len = payload.len() as u64;
+                    if entry.id > 0 && rebind_budget && entry.bytes_out + len > 3 * entry.bytes_in {
+                        state.stats.drop_budget += 1;
+                        return;
+                    }
+                    entry.bytes_out += len;
+                    Some(entry.addr)
                 }
-                assoc.path_out[p] += len;
+                None => None,
+            };
+            let packets = wire::long_packets(payload);
+            if packets.iter().any(|h| h.ty == LongType::Initial) {
+                state.stats.backend_initial_sizes.push(payload.len());
             }
             // Learn backend-issued CIDs from visible long-header SCIDs (Initial, Handshake, Retry).
-            for header in wire::long_packets(payload) {
+            for header in packets {
                 if header.scid.is_empty() || assoc.dcids.contains(&header.scid) {
                     continue;
                 }

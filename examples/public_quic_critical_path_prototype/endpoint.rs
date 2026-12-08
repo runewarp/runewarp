@@ -12,7 +12,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
-use crate::relay::{MIN_INNER, frame, framing_len, unframe};
+use crate::relay::{frame, framing_len, unframe};
+
+/// Largest server Initial seen from a real backend (quic-go pads to 1280). The Endpoint cannot
+/// know a backend's Initial size before it answers, so it gates its direction on this.
+pub const BACKEND_INITIAL_FLOOR: usize = 1280;
 
 #[derive(Debug, Default, Clone)]
 pub struct EndpointStats {
@@ -111,6 +115,18 @@ impl EndpointSide {
         self.state.lock().unwrap().stats.clone()
     }
 
+    /// Send full-ceiling filler datagrams (to an unused association) so Quinn sees large-packet
+    /// loss on a shrunk path and runs black-hole detection deterministically.
+    pub fn blast(&self, count: usize) {
+        for _ in 0..count {
+            if let Some(max) = self.conn.max_datagram_size() {
+                let mut filler = frame(1 << 29, 0, &[]);
+                filler.resize(max, 0);
+                let _ = self.conn.send_datagram(Bytes::from(filler));
+            }
+        }
+    }
+
     pub fn association_count(&self) -> usize {
         self.state.lock().unwrap().assocs.len()
     }
@@ -129,7 +145,7 @@ impl EndpointSide {
                     state.stats.no_service += 1;
                     Some("no-service")
                 }
-                Some(_) if ceiling < MIN_INNER + framing_len(id, 0) => {
+                Some(_) if ceiling < BACKEND_INITIAL_FLOOR + framing_len(id, 0) => {
                     state.stats.refused_ceiling += 1;
                     Some("ceiling")
                 }

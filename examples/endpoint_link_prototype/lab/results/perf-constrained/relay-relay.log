@@ -1,0 +1,22 @@
+1796720865958 relay listening 0.0.0.0:4433 id rwid_28959f7ccbe6959607ef39246c94c76630acd087e73a299c11f5bf0956d92af7
+1796720866691 relay tunnel 1 up from 10.64.3.2:44852 identity bd798c82 ceiling 1287
+1796720867075 relay tunnel 2 up from 10.64.1.10:33296 identity c4531113 ceiling 1287
+1796720867959 relay stats {"opens":0,"accepted":0,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":0,"fwd_bytes":0,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":0,"tunnels":2}
+1796721012521 relay link 2:1 <-> 1:1 (c4531113 -> bd798c82) ceilings 1413 / 1413
+1796721014117 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":247,"fwd_bytes":53606,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721016118 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":577,"fwd_bytes":107958,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721018120 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":905,"fwd_bytes":162072,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721020122 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":1232,"fwd_bytes":216175,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721022123 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":1556,"fwd_bytes":270169,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721024124 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":1670,"fwd_bytes":288449,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721026125 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":6366,"fwd_bytes":4880335,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721028126 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":11473,"fwd_bytes":9685166,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721030127 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":16557,"fwd_bytes":14462796,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721032128 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":21648,"fwd_bytes":19239129,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721034129 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":26707,"fwd_bytes":23979955,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721036130 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":31811,"fwd_bytes":28785084,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721038131 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":36839,"fwd_bytes":33492766,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721040132 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":41941,"fwd_bytes":38293956,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721042133 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":47024,"fwd_bytes":43069488,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721044134 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":52109,"fwd_bytes":47846482,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721046135 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":52932,"fwd_bytes":48549631,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}

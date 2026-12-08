@@ -1,0 +1,8 @@
+1796721072737 relay listening 0.0.0.0:4433 id rwid_28959f7ccbe6959607ef39246c94c76630acd087e73a299c11f5bf0956d92af7
+1796721073520 relay tunnel 1 up from 10.64.3.2:34133 identity bd798c82 ceiling 1287
+1796721073902 relay tunnel 2 up from 10.64.1.10:37247 identity c4531113 ceiling 1287
+1796721074743 relay stats {"opens":0,"accepted":0,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":0,"fwd_bytes":0,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":0,"tunnels":2}
+1796721078447 relay link 2:1 <-> 1:1 (c4531113 -> bd798c82) ceilings 1413 / 1413
+1796721078750 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":34,"fwd_bytes":18339,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721080754 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":58,"fwd_bytes":36183,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}
+1796721082757 relay stats {"opens":1,"accepted":1,"rej_unavailable":0,"rej_too_small":0,"rej_by_dest":0,"fwd":61,"fwd_bytes":39037,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":1,"tunnels":2}

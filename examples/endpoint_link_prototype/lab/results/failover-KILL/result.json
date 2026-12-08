@@ -1,0 +1,42 @@
+{
+  "long_tcp_first_failure": [
+    3428,
+    "timeout"
+  ],
+  "long_tcp_ok_after": 1,
+  "long_udp_lost_after": 50,
+  "long_udp_first_ok_after_ms": 61,
+  "long_udp_ok_after": 63,
+  "canary_failures_after": 17,
+  "canary_first_ok_after_ms": 60429,
+  "bulk_end": [
+    [
+      20344,
+      "eof 70513990"
+    ]
+  ],
+  "bulk_last_bytes": "70513990",
+  "placement": [
+    "1796722128056 relay link 3:1 <-> 1:1 (c4531113 -> bd798c82) ceilings 1413 / 1413",
+    "1796722128396 relay link 4:1 <-> 2:1 (0cc5ca92 -> bd798c82) ceilings 1413 / 1413"
+  ],
+  "first_flows": [
+    "{\"outcome\":\"ok\",\"ms\":135}",
+    "{\"outcome\":\"ok\",\"ms\":138}"
+  ],
+  "killed": "dest1",
+  "relay_after": [
+    "1796722194175 relay link 3:1 closed: destination control ended",
+    "1796722194175 relay reject c4531113 -> bd798c82: unavailable",
+    "1796722194203 relay link 3:10 <-> 2:2 (c4531113 -> bd798c82) ceilings 1413 / 1413",
+    "1796722195355 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54331,\"fwd_bytes\":72556875,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722197357 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54375,\"fwd_bytes\":72558593,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722199359 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54422,\"fwd_bytes\":72560397,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722201360 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54469,\"fwd_bytes\":72562234,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722203361 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54515,\"fwd_bytes\":72564048,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722205366 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54558,\"fwd_bytes\":72565730,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722207373 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54604,\"fwd_bytes\":72567560,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722209373 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54641,\"fwd_bytes\":72569016,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}",
+    "1796722211374 relay stats {\"opens\":11,\"accepted\":3,\"rej_unavailable\":8,\"rej_too_small\":0,\"rej_by_dest\":0,\"fwd\":54645,\"fwd_bytes\":72569154,\"drop_unmapped\":0,\"drop_too_big\":0,\"drop_send\":0,\"links\":2,\"tunnels\":3}"
+  ]
+}

@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use runewarp::{
+    EndpointIdentity, IdentityKey, IdentityRole, endpoint_identity_from_certificate_der,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use runewarp::{EndpointIdentity, IdentityKey, IdentityRole, endpoint_identity_from_certificate_der};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -108,7 +110,9 @@ pub fn load_key(path: &str) -> IdentityKey {
 }
 
 pub fn parse_id(s: &str) -> [u8; 32] {
-    *s.parse::<EndpointIdentity>().expect("rwid_ identity").as_bytes()
+    *s.parse::<EndpointIdentity>()
+        .expect("rwid_ identity")
+        .as_bytes()
 }
 
 pub fn id_text(id: &[u8; 32]) -> String {
@@ -121,7 +125,10 @@ pub fn short(id: &[u8; 32]) -> String {
 }
 
 pub fn peer_id(conn: &quinn::Connection) -> Option<[u8; 32]> {
-    let certs = conn.peer_identity()?.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    let certs = conn
+        .peer_identity()?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
     let id = endpoint_identity_from_certificate_der(certs.first()?).ok()?;
     Some(*id.as_bytes())
 }
@@ -191,7 +198,8 @@ impl ServerCertVerifier for Pin {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.check(end_entity).map(|_| ServerCertVerified::assertion())
+        self.check(end_entity)
+            .map(|_| ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
         &self,
@@ -224,7 +232,8 @@ impl ClientCertVerifier for Pin {
         _: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        self.check(end_entity).map(|_| ClientCertVerified::assertion())
+        self.check(end_entity)
+            .map(|_| ClientCertVerified::assertion())
     }
     fn verify_tls12_signature(
         &self,
@@ -247,12 +256,19 @@ impl ClientCertVerifier for Pin {
     }
 }
 
-fn creds(key: &IdentityKey, role: IdentityRole) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+fn creds(
+    key: &IdentityKey,
+    role: IdentityRole,
+) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let c = key.tls_credentials(role).expect("credentials");
     (c.cert_chain, c.private_key)
 }
 
-pub fn server_crypto(key: &IdentityKey, role: IdentityRole, client: Option<[u8; 32]>) -> Arc<QuicServerConfig> {
+pub fn server_crypto(
+    key: &IdentityKey,
+    role: IdentityRole,
+    client: Option<[u8; 32]>,
+) -> Arc<QuicServerConfig> {
     let (chain, pk) = creds(key, role);
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -344,7 +360,11 @@ impl quinn::crypto::HmacKey for ResetKey {
     fn verify(&self, data: &[u8], sig: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
         let mut e = [0u8; 32];
         self.sign(data, &mut e);
-        if e[..] == sig[..] { Ok(()) } else { Err(quinn::crypto::CryptoError) }
+        if e[..] == sig[..] {
+            Ok(())
+        } else {
+            Err(quinn::crypto::CryptoError)
+        }
     }
 }
 

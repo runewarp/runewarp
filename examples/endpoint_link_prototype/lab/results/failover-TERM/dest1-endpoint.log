@@ -1,0 +1,11 @@
+1796722031216 endpoint identity rwid_bd798c82831c7f2bf17be4d71dcbb5341caf14f1df90b2b0ee7643021faf4ce2
+1796722031217 endpoint tunnel 1 up to 10.64.2.2:4433 in 1 ms, ceiling Some(1351)
+1796722033217 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":0,"vsock_recv":0,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":0,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796722035438 endpoint accept link 1 from c4531113 on tunnel 1 as [fd00::1]:1, carrier max 1412
+1796722035487 endpoint inner link from c4531113 up in 26 ms (direct=false)
+1796722037219 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":13114,"vsock_recv":712,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":712,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":1,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":1,"udp_send_err":0}
+1796722039221 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":33503,"vsock_recv":1758,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":1758,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":1,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":1,"udp_send_err":0}
+1796722041223 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":51509,"vsock_recv":2734,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":2734,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":1,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":1,"udp_send_err":0}
+1796722041500 endpoint link 1 on tunnel 1 ended: control stream ended
+1796722041500 endpoint tunnel 1 closed: closed; ended 0 links
+1796722041808 endpoint shutdown

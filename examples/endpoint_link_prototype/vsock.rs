@@ -58,7 +58,16 @@ impl VSock {
     /// A fresh virtual peer address for one link open, bound to its carrier.
     pub fn register(&self, carrier: Arc<dyn LinkCarrier>) -> SocketAddr {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let ip = Ipv6Addr::new(0xfd00, 0, 0, 0, (n >> 48) as u16, (n >> 32) as u16, (n >> 16) as u16, n as u16);
+        let ip = Ipv6Addr::new(
+            0xfd00,
+            0,
+            0,
+            0,
+            (n >> 48) as u16,
+            (n >> 32) as u16,
+            (n >> 16) as u16,
+            n as u16,
+        );
         let addr = SocketAddr::new(ip.into(), 1);
         let prev = self.routes.lock().unwrap().insert(addr, carrier);
         assert!(prev.is_none(), "virtual address collision");
@@ -118,7 +127,12 @@ impl AsyncUdpSocket for VSock {
         Ok(())
     }
 
-    fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
         let mut rx = self.rx.lock().unwrap();
         let mut n = 0;
         while n < bufs.len().min(meta.len()) {
@@ -137,11 +151,18 @@ impl AsyncUdpSocket for VSock {
                 Poll::Pending => break,
             }
         }
-        if n == 0 { Poll::Pending } else { Poll::Ready(Ok(n)) }
+        if n == 0 {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(n))
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(SocketAddr::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0).into(), 1))
+        Ok(SocketAddr::new(
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0).into(),
+            1,
+        ))
     }
 
     fn max_receive_segments(&self) -> usize {

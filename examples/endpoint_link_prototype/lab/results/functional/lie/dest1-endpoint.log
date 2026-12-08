@@ -1,0 +1,5 @@
+1796720303720 endpoint identity rwid_bd798c82831c7f2bf17be4d71dcbb5341caf14f1df90b2b0ee7643021faf4ce2
+1796720303721 endpoint tunnel 1 up to 10.64.2.2:4433 in 2 ms, ceiling Some(1351)
+1796720304543 endpoint accept link 1 from 07070707 on tunnel 1 as [fd00::1]:1, carrier max 1412
+1796720304544 endpoint caller mismatch: announced 07070707 presented c4531113
+1796720304544 endpoint link 1 on tunnel 1 ended: control stream ended

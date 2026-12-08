@@ -17,7 +17,9 @@ pub async fn backend() -> Result<(), Error> {
     let udp = UdpSocket::bind("0.0.0.0:7003").await?;
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = echo.accept().await else { continue };
+            let Ok((mut s, _)) = echo.accept().await else {
+                continue;
+            };
             tokio::spawn(async move {
                 let _ = s.set_nodelay(true);
                 let (mut r, mut w) = s.split();
@@ -27,7 +29,9 @@ pub async fn backend() -> Result<(), Error> {
     });
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = sink.accept().await else { continue };
+            let Ok((mut s, _)) = sink.accept().await else {
+                continue;
+            };
             tokio::spawn(async move {
                 let mut mode = [0u8; 1];
                 if s.read_exact(&mut mode).await.is_err() {
@@ -57,7 +61,9 @@ pub async fn backend() -> Result<(), Error> {
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn stats_json(mut v: Vec<f64>) -> String {
@@ -184,7 +190,9 @@ async fn udp_probe(addr: SocketAddr, until: Instant, size: usize, pps: u64) -> S
 
 async fn bulk(addr: SocketAddr, until: Instant, dir: &str) -> String {
     let start = Instant::now();
-    let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await else {
+    let Ok(Ok(mut s)) =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
+    else {
         return "{\"error\":\"connect\"}".into();
     };
     let buf = vec![0x5au8; 65536];
@@ -201,7 +209,8 @@ async fn bulk(addr: SocketAddr, until: Instant, dir: &str) -> String {
         }
         let _ = s.shutdown().await;
         let mut t = [0u8; 8];
-        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut t)).await {
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut t)).await
+        {
             total = u64::from_be_bytes(t);
         }
     } else {
@@ -215,18 +224,34 @@ async fn bulk(addr: SocketAddr, until: Instant, dir: &str) -> String {
         }
     }
     let secs = start.elapsed().as_secs_f64();
-    format!("{{\"bytes\":{total},\"secs\":{secs:.2},\"mbps\":{:.2}}}", total as f64 * 8.0 / secs / 1e6)
+    format!(
+        "{{\"bytes\":{total},\"secs\":{secs:.2},\"mbps\":{:.2}}}",
+        total as f64 * 8.0 / secs / 1e6
+    )
 }
 
 /// `probe [--echo A] [--udp A] [--bulk A] [--secs N] [--dir up|down] [--udp-size N] [--udp-pps N]`
 pub async fn probe(args: &[String]) -> Result<(), Error> {
-    let secs: u64 = arg(args, "--secs").map(|s| s.parse().unwrap()).unwrap_or(20);
+    let secs: u64 = arg(args, "--secs")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(20);
     let until = Instant::now() + Duration::from_secs(secs);
     let dir = arg(args, "--dir").unwrap_or("up".into());
-    let size: usize = arg(args, "--udp-size").map(|s| s.parse().unwrap()).unwrap_or(200);
-    let pps: u64 = arg(args, "--udp-pps").map(|s| s.parse().unwrap()).unwrap_or(50);
-    let echo = arg(args, "--echo").map(|a| tokio::spawn(echo_probe(a.parse().unwrap(), until, Duration::from_millis(50))));
-    let udp = arg(args, "--udp").map(|a| tokio::spawn(udp_probe(a.parse().unwrap(), until, size, pps)));
+    let size: usize = arg(args, "--udp-size")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(200);
+    let pps: u64 = arg(args, "--udp-pps")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(50);
+    let echo = arg(args, "--echo").map(|a| {
+        tokio::spawn(echo_probe(
+            a.parse().unwrap(),
+            until,
+            Duration::from_millis(50),
+        ))
+    });
+    let udp =
+        arg(args, "--udp").map(|a| tokio::spawn(udp_probe(a.parse().unwrap(), until, size, pps)));
     let bulk_t = arg(args, "--bulk").map(|a| {
         let d = dir.clone();
         tokio::spawn(async move { bulk(a.parse().unwrap(), until, &d).await })
@@ -277,7 +302,11 @@ pub async fn udpmax(args: &[String]) -> Result<(), Error> {
     let (mut lo, mut hi) = (1usize, 1473usize);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
-        if rt(&sock, mid, &mut buf, &mut tries).await { lo = mid } else { hi = mid }
+        if rt(&sock, mid, &mut buf, &mut tries).await {
+            lo = mid
+        } else {
+            hi = mid
+        }
     }
     println!("{{\"max_udp_payload\":{lo},\"ok_1200\":{ok1200}}}");
     Ok(())
@@ -307,7 +336,9 @@ pub async fn once(args: &[String]) -> Result<(), Error> {
 /// `recovery --echo A --udp A --bulk A --secs N`: long-lived flows plus a fresh-connection canary,
 /// logging each outcome with a timestamp so the harness can line them up with the disruption.
 pub async fn recovery(args: &[String]) -> Result<(), Error> {
-    let secs: u64 = arg(args, "--secs").map(|s| s.parse().unwrap()).unwrap_or(60);
+    let secs: u64 = arg(args, "--secs")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(60);
     let until = Instant::now() + Duration::from_secs(secs);
     let echo: SocketAddr = arg(args, "--echo").unwrap().parse()?;
     let udp: SocketAddr = arg(args, "--udp").unwrap().parse()?;
@@ -351,7 +382,8 @@ pub async fn recovery(args: &[String]) -> Result<(), Error> {
             let _ = sock.send(&seq.to_be_bytes()).await;
             let deadline = Instant::now() + Duration::from_millis(1000);
             let mut ok = false;
-            while let Ok(Ok(n)) = tokio::time::timeout_at(deadline.into(), sock.recv(&mut b)).await {
+            while let Ok(Ok(n)) = tokio::time::timeout_at(deadline.into(), sock.recv(&mut b)).await
+            {
                 if n == 4 && b[..4] == seq.to_be_bytes() {
                     ok = true;
                     break;
@@ -387,7 +419,9 @@ pub async fn recovery(args: &[String]) -> Result<(), Error> {
     // Long bulk transfer, logging progress every second.
     let bulk_t = bulk_addr.map(|a| {
         tokio::spawn(async move {
-            let Ok(mut s) = TcpStream::connect(a).await else { return };
+            let Ok(mut s) = TcpStream::connect(a).await else {
+                return;
+            };
             let _ = s.write_all(b"D").await;
             let mut rb = vec![0u8; 65536];
             let mut total = 0u64;

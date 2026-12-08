@@ -1,0 +1,10 @@
+1796720683642 endpoint identity rwid_c4531113fef248b301af4498dfb4206ec5f2d6d9cc0750c8fb0e4d8ffdba9c81
+1796720683642 endpoint forward tcp 127.0.0.1:7301 -> bd798c82/echo
+1796720683642 endpoint forward tcp 127.0.0.1:7309 -> bd798c82/nope
+1796720683642 endpoint forward tcp 127.0.0.1:7322 -> bd798c82/ssh
+1796720683642 endpoint forward tcp 127.0.0.1:7302 -> bd798c82/sink
+1796720683642 endpoint forward udp 127.0.0.1:7303 -> bd798c82/echo
+1796720685644 endpoint stats {"tunnel_ceilings":[],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":0,"vsock_recv":0,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":0,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796720794383 endpoint link to bd798c82 open in 78 ms, inner dgram ceiling Some(1351)
+1796720795826 endpoint stats {"tunnel_ceilings":[],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":0,"vsock_recv":0,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":0,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796720826422 endpoint tcp flow sink ended: Broken pipe (os error 32)

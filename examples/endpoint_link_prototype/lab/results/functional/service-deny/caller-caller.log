@@ -1,0 +1,10 @@
+1796720294585 endpoint identity rwid_c4531113fef248b301af4498dfb4206ec5f2d6d9cc0750c8fb0e4d8ffdba9c81
+1796720294585 endpoint forward tcp 127.0.0.1:7102 -> bd798c82/sink
+1796720294585 endpoint forward tcp 127.0.0.1:7122 -> bd798c82/ssh
+1796720294585 endpoint forward tcp 127.0.0.1:7109 -> bd798c82/nope
+1796720294585 endpoint forward udp 127.0.0.1:7103 -> bd798c82/echo
+1796720294585 endpoint forward tcp 127.0.0.1:7101 -> bd798c82/echo
+1796720294586 endpoint tunnel 1 up to 10.64.2.2:4433 in 1 ms, ceiling Some(1382)
+1796720295013 endpoint link to bd798c82 open in 2 ms, inner dgram ceiling Some(1321)
+1796720295013 endpoint tcp flow echo ended: stream reset by peer: error 82
+1796720295151 endpoint tcp flow nope ended: stream reset by peer: error 82

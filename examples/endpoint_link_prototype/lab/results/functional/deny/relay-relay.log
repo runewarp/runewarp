@@ -1,0 +1,8 @@
+1796720286286 relay listening 0.0.0.0:4433 id rwid_28959f7ccbe6959607ef39246c94c76630acd087e73a299c11f5bf0956d92af7
+1796720287090 relay tunnel 1 up from 10.64.3.2:37162 identity bd798c82 ceiling 1350
+1796720287461 relay tunnel 2 up from 10.64.1.10:58982 identity c4531113 ceiling 1350
+1796720287857 relay reject c4531113 -> bd798c82: unavailable
+1796720288279 relay tunnel 3 up from 10.64.1.10:46565 identity c4531113 ceiling 1287
+1796720288290 relay stats {"opens":1,"accepted":0,"rej_unavailable":1,"rej_too_small":0,"rej_by_dest":0,"fwd":0,"fwd_bytes":0,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":0,"tunnels":3}
+1796720290022 relay reject c4531113 -> 6af6d026: unavailable
+1796720290292 relay stats {"opens":2,"accepted":0,"rej_unavailable":2,"rej_too_small":0,"rej_by_dest":0,"fwd":0,"fwd_bytes":0,"drop_unmapped":0,"drop_too_big":0,"drop_send":0,"links":0,"tunnels":3}

@@ -142,12 +142,12 @@ end
 def reset_counters = dx('router', 'nft reset counters table ip lab >/dev/null')
 
 def stop_procs
-  %w[caller relay dest1 dest2].each { |c| dx(c, 'pkill -f "elp (relay|endpoint)"; pkill socat; true') }
+  %w[caller relay dest1 dest2].each { |c| dx(c, 'kill $(pgrep -f "^elp (relay|endpoint)") 2>/dev/null; pkill -x socat; true') }
   sleep 0.5
 end
 
 def spawn_in(c, log, env, cmd)
-  envs = env.map { |k, v| "#{k}='#{v}'" }.join(' ')
+  envs = env.merge((ENV["ELP_EXTRA"] || "").split(",").to_h { |kv| kv.split("=", 2) }).map { |k, v| "#{k}='#{v}'" }.join(" ")
   sh('docker', 'exec', '-d', "elp-#{c}", 'sh', '-c', "#{envs} exec #{cmd} >> /out/#{log}.log 2>&1")
 end
 
@@ -417,7 +417,7 @@ def restart(reset_key)
   caller_shape('delay 5ms rate 50mbit')
   dx('caller', 'elp once 127.0.0.1:7101')
   event, out = recovery_run(name, secs: 90, at: 8) do
-    dx('relay', 'pkill -9 -f "elp relay"; true')
+    dx('relay', 'kill -9 $(pgrep -f "^elp relay"); true')
     sleep 2
     start_relay(env)
     note 'relay restarted'
@@ -456,7 +456,7 @@ def failover(signal)
   # Kill whichever replica holds the caller's link.
   holder = dx('dest1', 'cat /out/endpoint.log').include?('inner link from') ? 'dest1' : 'dest2'
   event, out = recovery_run("failover-#{signal}", secs: 80, at: 5) do
-    dx(holder, "pkill -#{signal} -f 'elp endpoint'; true")
+    dx(holder, "kill -#{signal} $(pgrep -f '^elp endpoint'); true")
     note "killed #{holder} with #{signal}"
   end
   netem(nil)

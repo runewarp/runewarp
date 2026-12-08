@@ -1,0 +1,165 @@
+H 1796720274696 lab up
+H 1796720319431 netem delay 5ms
+H 1796720360191 clean plain-direct: idle echo p95 15.19 loaded p95 14.81 bulk 2081.86 Mbps
+H 1796720393756 clean plain-relay: idle echo p95 28.77 loaded p95 26.6 bulk 1690.65 Mbps
+H 1796720427157 clean quic-direct: idle echo p95 15.01 loaded p95 14.82 bulk 163.36 Mbps
+H 1796720460858 clean quic-relay: idle echo p95 28.61 loaded p95 26.31 bulk 97.14 Mbps
+H 1796720494579 clean nested: idle echo p95 28.56 loaded p95 26.37 bulk 89.74 Mbps
+H 1796720495722 netem off
+H 1796720502623 netem delay 5ms loss 1%
+H 1796720543316 loss1 plain-direct: idle echo p95 15.25 loaded p95 15.19 bulk 31.91 Mbps
+H 1796720576844 loss1 plain-relay: idle echo p95 29.53 loaded p95 29.76 bulk 13.23 Mbps
+H 1796720610351 loss1 quic-direct: idle echo p95 15.32 loaded p95 24.44 bulk 11.52 Mbps
+H 1796720644278 loss1 quic-relay: idle echo p95 30.22 loaded p95 53.04 bulk 3.93 Mbps
+H 1796720677934 loss1 nested: idle echo p95 29.05 loaded p95 55.94 bulk 3.59 Mbps
+H 1796720679184 netem off
+H 1796720685980 netem delay 5ms loss 3%
+H 1796720727110 loss3 plain-direct: idle echo p95 229.92 loaded p95 234.19 bulk 6.79 Mbps
+H 1796720760591 loss3 plain-relay: idle echo p95 264.48 loaded p95 256.5 bulk 5.76 Mbps
+H 1796720794103 loss3 quic-direct: idle echo p95 33.37 loaded p95 40.92 bulk 6.44 Mbps
+H 1796720827761 loss3 quic-relay: idle echo p95 57.82 loaded p95 95.5 bulk 2.07 Mbps
+H 1796720861462 loss3 nested: idle echo p95 68.84 loaded p95 100.95 bulk 1.97 Mbps
+H 1796720862684 netem off
+H 1796720869774 netem delay 5ms
+H 1796720870652 caller link delay 5ms rate 20mbit limit 200
+H 1796720911455 constrained plain-direct: idle echo p95 15.28 loaded p95 209.88 bulk 19.0 Mbps
+H 1796720944971 constrained plain-relay: idle echo p95 28.59 loaded p95 223.89 bulk 18.98 Mbps
+H 1796720978472 constrained quic-direct: idle echo p95 14.99 loaded p95 124.0 bulk 18.88 Mbps
+H 1796721012297 constrained quic-relay: idle echo p95 28.05 loaded p95 134.6 bulk 18.85 Mbps
+H 1796721045947 constrained nested: idle echo p95 28.63 loaded p95 111.5 bulk 18.15 Mbps
+H 1796721047079 netem off
+H 1796721071853 path MTU c2r=1500 r2c=open r2d=open d2r=open
+H 1796721085894 floor c2r 1500: {"leg":"c2r","path_mtu":1500,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1372,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721088432 path MTU c2r=1360 r2c=open r2d=open d2r=open
+H 1796721104672 floor c2r 1360: {"leg":"c2r","path_mtu":1360,"caller_tunnel_ceiling":1288,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1248,"tcp":"ok","tcp_ms":2,"max_udp":1246,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721107093 path MTU c2r=1340 r2c=open r2d=open d2r=open
+H 1796721122224 floor c2r 1340: {"leg":"c2r","path_mtu":1340,"caller_tunnel_ceiling":1255,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1215,"tcp":"ok","tcp_ms":2,"max_udp":1213,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721124752 path MTU c2r=1330 r2c=open r2d=open d2r=open
+H 1796721139856 floor c2r 1330: {"leg":"c2r","path_mtu":1330,"caller_tunnel_ceiling":1255,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1215,"tcp":"ok","tcp_ms":2,"max_udp":1213,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721142385 path MTU c2r=1320 r2c=open r2d=open d2r=open
+H 1796721158674 floor c2r 1320: {"leg":"c2r","path_mtu":1320,"caller_tunnel_ceiling":1224,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1184,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721161255 path MTU c2r=1310 r2c=open r2d=open d2r=open
+H 1796721177655 floor c2r 1310: {"leg":"c2r","path_mtu":1310,"caller_tunnel_ceiling":1224,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1184,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721180125 path MTU c2r=1300 r2c=open r2d=open d2r=open
+H 1796721196007 floor c2r 1300: {"leg":"c2r","path_mtu":1300,"caller_tunnel_ceiling":1224,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1184,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721198451 path MTU c2r=1290 r2c=open r2d=open d2r=open
+H 1796721214977 floor c2r 1290: {"leg":"c2r","path_mtu":1290,"caller_tunnel_ceiling":1224,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1184,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721217475 path MTU c2r=1280 r2c=open r2d=open d2r=open
+H 1796721227319 floor c2r 1280: {"leg":"c2r","path_mtu":1280,"caller_tunnel_ceiling":1192,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":0,"tcp":"error: connection reset","tcp_ms":1,"max_udp":null,"ok_1200":null,"link_error":"link to bd798c82 failed after 1 ms: too_small: carrier ceiling 1190","relay_reject":null}
+H 1796721229845 path MTU c2r=open r2c=1500 r2d=open d2r=open
+H 1796721243800 floor r2c 1500: {"leg":"r2c","path_mtu":1500,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1372,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721246348 path MTU c2r=open r2c=1360 r2d=open d2r=open
+H 1796721261393 floor r2c 1360: {"leg":"r2c","path_mtu":1360,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1238,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721263943 path MTU c2r=open r2c=1340 r2d=open d2r=open
+H 1796721280272 floor r2c 1340: {"leg":"r2c","path_mtu":1340,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1212,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721282790 path MTU c2r=open r2c=1330 r2d=open d2r=open
+H 1796721299163 floor r2c 1330: {"leg":"r2c","path_mtu":1330,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1212,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721301657 path MTU c2r=open r2c=1320 r2d=open d2r=open
+H 1796721319303 floor r2c 1320: {"leg":"r2c","path_mtu":1320,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721321912 path MTU c2r=open r2c=1310 r2d=open d2r=open
+H 1796721339486 floor r2c 1310: {"leg":"r2c","path_mtu":1310,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721341986 path MTU c2r=open r2c=1300 r2d=open d2r=open
+H 1796721359510 floor r2c 1300: {"leg":"r2c","path_mtu":1300,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721362102 path MTU c2r=open r2c=1290 r2d=open d2r=open
+H 1796721379841 floor r2c 1290: {"leg":"r2c","path_mtu":1290,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721382293 path MTU c2r=open r2c=1280 r2d=open d2r=open
+H 1796721391958 floor r2c 1280: {"leg":"r2c","path_mtu":1280,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":0,"tcp":"error: connection reset","tcp_ms":0,"max_udp":null,"ok_1200":null,"link_error":"link to bd798c82 failed after 0 ms: rejected: too_small","relay_reject":"reject c4531113 -> bd798c82: too_small"}
+H 1796721394542 path MTU c2r=open r2c=open r2d=1500 d2r=open
+H 1796721408265 floor r2d 1500: {"leg":"r2d","path_mtu":1500,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1372,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721410688 path MTU c2r=open r2c=open r2d=1360 d2r=open
+H 1796721425632 floor r2d 1360: {"leg":"r2d","path_mtu":1360,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1240,"tcp":"ok","tcp_ms":3,"max_udp":1238,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721428170 path MTU c2r=open r2c=open r2d=1340 d2r=open
+H 1796721444357 floor r2d 1340: {"leg":"r2d","path_mtu":1340,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1214,"tcp":"ok","tcp_ms":3,"max_udp":1212,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721446848 path MTU c2r=open r2c=open r2d=1330 d2r=open
+H 1796721463126 floor r2d 1330: {"leg":"r2d","path_mtu":1330,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1214,"tcp":"ok","tcp_ms":2,"max_udp":1212,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721465678 path MTU c2r=open r2c=open r2d=1320 d2r=open
+H 1796721483282 floor r2d 1320: {"leg":"r2d","path_mtu":1320,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1162,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721485819 path MTU c2r=open r2c=open r2d=1310 d2r=open
+H 1796721503433 floor r2d 1310: {"leg":"r2d","path_mtu":1310,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1162,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721505951 path MTU c2r=open r2c=open r2d=1300 d2r=open
+H 1796721523582 floor r2d 1300: {"leg":"r2d","path_mtu":1300,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1162,"tcp":"ok","tcp_ms":3,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721526081 path MTU c2r=open r2c=open r2d=1290 d2r=open
+H 1796721543618 floor r2d 1290: {"leg":"r2d","path_mtu":1290,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1162,"tcp":"ok","tcp_ms":2,"max_udp":1160,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721546200 path MTU c2r=open r2c=open r2d=1280 d2r=open
+H 1796721555878 floor r2d 1280: {"leg":"r2d","path_mtu":1280,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":0,"tcp":"error: connection reset","tcp_ms":0,"max_udp":null,"ok_1200":null,"link_error":"link to bd798c82 failed after 0 ms: rejected: too_small","relay_reject":"reject c4531113 -> bd798c82: too_small"}
+H 1796721558397 path MTU c2r=open r2c=open r2d=open d2r=1500
+H 1796721572138 floor d2r 1500: {"leg":"d2r","path_mtu":1500,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1414,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1372,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721574648 path MTU c2r=open r2c=open r2d=open d2r=1360
+H 1796721590974 floor d2r 1360: {"leg":"d2r","path_mtu":1360,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1288,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":4,"max_udp":1246,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721593506 path MTU c2r=open r2c=open r2d=open d2r=1340
+H 1796721608420 floor d2r 1340: {"leg":"d2r","path_mtu":1340,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1255,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1213,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721610891 path MTU c2r=open r2c=open r2d=open d2r=1330
+H 1796721626007 floor d2r 1330: {"leg":"d2r","path_mtu":1330,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1255,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1213,"ok_1200":true,"link_error":null,"relay_reject":null}
+H 1796721628455 path MTU c2r=open r2c=open r2d=open d2r=1320
+H 1796721644774 floor d2r 1320: {"leg":"d2r","path_mtu":1320,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1224,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":2,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721647189 path MTU c2r=open r2c=open r2d=open d2r=1310
+H 1796721663558 floor d2r 1310: {"leg":"d2r","path_mtu":1310,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1224,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721666189 path MTU c2r=open r2c=open r2d=open d2r=1300
+H 1796721682587 floor d2r 1300: {"leg":"d2r","path_mtu":1300,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1224,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721685102 path MTU c2r=open r2c=open r2d=open d2r=1290
+H 1796721701657 floor d2r 1290: {"leg":"d2r","path_mtu":1290,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1224,"inner_dgram_ceiling":1374,"tcp":"ok","tcp_ms":3,"max_udp":1182,"ok_1200":false,"link_error":null,"relay_reject":null}
+H 1796721704121 path MTU c2r=open r2c=open r2d=open d2r=1280
+H 1796721713769 floor d2r 1280: {"leg":"d2r","path_mtu":1280,"caller_tunnel_ceiling":1414,"dest_tunnel_ceiling":1192,"inner_dgram_ceiling":0,"tcp":"error: connection reset","tcp_ms":1,"max_udp":null,"ok_1200":null,"link_error":"link to bd798c82 failed after 0 ms: rejected: too_small","relay_reject":"reject c4531113 -> bd798c82: too_small"}
+H 1796721715104 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796721744754 netem delay 5ms
+H 1796721745649 caller link delay 5ms rate 50mbit
+H 1796721779873 netem off
+H 1796721786861 netem delay 5ms
+H 1796721787756 caller link delay 5ms rate 50mbit
+H 1796721826333 netem delay 5ms
+H 1796721827188 caller link delay 5ms rate 50mbit
+H 1796721837752 relay restarted
+H 1796721923150 netem off
+H 1796721929897 netem delay 5ms
+H 1796721930903 caller link delay 5ms rate 50mbit
+H 1796721941602 relay restarted
+H 1796722027102 netem off
+H 1796722035170 netem delay 5ms
+H 1796722035995 placement: ["1796722035443 relay link 3:1 <-> 1:1 (c4531113 -> bd798c82) ceilings 1413 / 1413", "1796722035730 relay link 4:1 <-> 2:1 (0cc5ca92 -> bd798c82) ceilings 1413 / 1413"]
+H 1796722041473 killed dest1 with TERM
+H 1796722120017 netem off
+H 1796722127864 netem delay 5ms
+H 1796722128635 placement: ["1796722128056 relay link 3:1 <-> 1:1 (c4531113 -> bd798c82) ceilings 1413 / 1413", "1796722128396 relay link 4:1 <-> 2:1 (0cc5ca92 -> bd798c82) ceilings 1413 / 1413"]
+H 1796722134127 killed dest1 with KILL
+H 1796722212489 netem off
+H 1796722218871 netem delay 5ms
+H 1796722219717 caller link delay 5ms rate 50mbit
+H 1796722226443 path MTU c2r=1340 r2c=open r2d=open d2r=open
+H 1796722262785 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722264002 netem off
+H 1796722275097 netem delay 5ms
+H 1796722275962 caller link delay 5ms rate 50mbit
+H 1796722282661 path MTU c2r=1270 r2c=open r2d=open d2r=open
+H 1796722319001 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722320241 netem off
+H 1796722353746 netem delay 5ms
+H 1796722354620 caller link delay 5ms rate 50mbit
+H 1796722366235 netem delay 5ms
+H 1796722367099 caller link delay 5ms rate 50mbit
+H 1796722378634 netem delay 5ms
+H 1796722379512 caller link delay 5ms rate 50mbit
+H 1796722439595 netem delay 5ms
+H 1796722440477 caller link delay 5ms rate 50mbit
+H 1796722447222 path MTU c2r=open r2c=1340 r2d=open d2r=open
+H 1796722483669 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722484872 netem off
+H 1796722511272 netem delay 5ms
+H 1796722512137 caller link delay 5ms rate 50mbit
+H 1796722518831 path MTU c2r=open r2c=1300 r2d=open d2r=open
+H 1796722555190 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722556416 netem off
+H 1796722582831 netem delay 5ms
+H 1796722583706 caller link delay 5ms rate 50mbit
+H 1796722590483 path MTU c2r=open r2c=1270 r2d=open d2r=open
+H 1796722626869 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722628071 netem off
+H 1796722761541 lab up
+H 1796722766772 netem delay 5ms
+H 1796722767593 caller link delay 5ms rate 50mbit
+H 1796722778270 relay restarted
+H 1796722863603 netem off
+H 1796722870266 netem delay 5ms
+H 1796722871184 caller link delay 5ms rate 50mbit
+H 1796722877892 path MTU c2r=open r2c=1340 r2d=open d2r=open
+H 1796722914241 path MTU c2r=open r2c=open r2d=open d2r=open
+H 1796722915414 netem off

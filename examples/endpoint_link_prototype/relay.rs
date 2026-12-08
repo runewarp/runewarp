@@ -63,7 +63,9 @@ impl Relay {
     fn allowed(&self, dest: &[u8; 32], caller: &[u8; 32]) -> bool {
         match &self.allow {
             None => true,
-            Some(m) => m.get(dest).is_some_and(|c| c.contains(caller) || c.contains(&[0; 32])),
+            Some(m) => m
+                .get(dest)
+                .is_some_and(|c| c.contains(caller) || c.contains(&[0; 32])),
         }
     }
 }
@@ -86,18 +88,32 @@ fn parse_allow(s: &str) -> Option<HashMap<[u8; 32], Vec<[u8; 32]>>> {
 
 pub async fn run() -> Result<(), Error> {
     let key = load_key(&std::env::var("RELAY_KEY")?);
-    let listen: SocketAddr = std::env::var("LISTEN").unwrap_or("0.0.0.0:4433".into()).parse()?;
+    let listen: SocketAddr = std::env::var("LISTEN")
+        .unwrap_or("0.0.0.0:4433".into())
+        .parse()?;
     let mut sc = quinn::ServerConfig::with_crypto(server_crypto(&key, IdentityRole::Relay, None));
     sc.transport_config(Arc::new(tunnel_transport(false)));
     sc.migration(true);
     let ep_cfg = match std::env::var("RESET_KEY") {
         Ok(k) => {
             use sha2::Digest;
-            quinn::EndpointConfig::new(Arc::new(ResetKey(sha2::Sha256::digest(k.as_bytes()).into())))
+            let d: [u8; 32] = sha2::Sha256::digest(k.as_bytes()).into();
+            let mut c = quinn::EndpointConfig::new(Arc::new(ResetKey(d)));
+            // Persist the CID hash key too: Quinn drops CIDs from another key before any reset.
+            let cid_key = u64::from_le_bytes(d[..8].try_into().unwrap());
+            c.cid_generator(move || {
+                Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
+            });
+            c
         }
         Err(_) => quinn::EndpointConfig::default(),
     };
-    let ep = quinn::Endpoint::new(ep_cfg, Some(sc), std::net::UdpSocket::bind(listen)?, Arc::new(quinn::TokioRuntime))?;
+    let ep = quinn::Endpoint::new(
+        ep_cfg,
+        Some(sc),
+        std::net::UdpSocket::bind(listen)?,
+        Arc::new(quinn::TokioRuntime),
+    )?;
     let relay = Arc::new(Relay {
         conns: Mutex::new(HashMap::new()),
         links: Mutex::new(HashMap::new()),
@@ -105,7 +121,13 @@ pub async fn run() -> Result<(), Error> {
         misroute: std::env::var("MISROUTE").is_ok(),
         stats: Stats::default(),
     });
-    log("relay", format!("listening {listen} id {}", id_text(key.endpoint_identity().as_bytes())));
+    log(
+        "relay",
+        format!(
+            "listening {listen} id {}",
+            id_text(key.endpoint_identity().as_bytes())
+        ),
+    );
     tokio::spawn(stats_loop(relay.clone()));
     let next = AtomicU64::new(1);
     while let Some(incoming) = ep.accept().await {
@@ -175,7 +197,15 @@ async fn serve_tunnel(relay: Arc<Relay>, id: u64, incoming: quinn::Incoming) -> 
         active: AtomicUsize::new(0),
     });
     relay.conns.lock().unwrap().insert(id, rconn.clone());
-    log("relay", format!("tunnel {id} up from {} identity {} ceiling {}", conn.remote_address(), short(&identity), rconn.ceiling()));
+    log(
+        "relay",
+        format!(
+            "tunnel {id} up from {} identity {} ceiling {}",
+            conn.remote_address(),
+            short(&identity),
+            rconn.ceiling()
+        ),
+    );
 
     let r = relay.clone();
     let rc = rconn.clone();
@@ -183,7 +213,9 @@ async fn serve_tunnel(relay: Arc<Relay>, id: u64, incoming: quinn::Incoming) -> 
         while let Ok(Some(resolver)) = rc.session.accept_bi().await {
             let (r, rc) = (r.clone(), rc.clone());
             tokio::spawn(async move {
-                if let Ok(h3_webtransport::server::AcceptedBi::BidiStream(_, s)) = resolver.resolve().await {
+                if let Ok(h3_webtransport::server::AcceptedBi::BidiStream(_, s)) =
+                    resolver.resolve().await
+                {
                     if let Err(e) = handle_control(r, rc, s).await {
                         log("relay", format!("control error: {e}"));
                     }
@@ -208,7 +240,9 @@ async fn serve_tunnel(relay: Arc<Relay>, id: u64, incoming: quinn::Incoming) -> 
 }
 
 fn forward(relay: &Relay, from: u64, payload: &Bytes) {
-    let Some((link, rest)) = get_varint(payload) else { return };
+    let Some((link, rest)) = get_varint(payload) else {
+        return;
+    };
     let Some((pc, plink)) = relay.links.lock().unwrap().get(&(from, link)).copied() else {
         relay.stats.drop_unmapped.fetch_add(1, Ordering::Relaxed);
         return;
@@ -229,7 +263,10 @@ fn forward(relay: &Relay, from: u64, payload: &Bytes) {
     match peer.sender.lock().unwrap().send_datagram(Bytes::from(out)) {
         Ok(()) => {
             relay.stats.fwd.fetch_add(1, Ordering::Relaxed);
-            relay.stats.fwd_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            relay
+                .stats
+                .fwd_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
         }
         Err(SendDatagramError::TooLarge { .. }) => {
             relay.stats.drop_too_big.fetch_add(1, Ordering::Relaxed);
@@ -242,7 +279,11 @@ fn forward(relay: &Relay, from: u64, payload: &Bytes) {
 
 type WtBidi = h3_webtransport::stream::BidiStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-async fn handle_control(relay: Arc<Relay>, caller: Arc<RConn>, stream: WtBidi) -> Result<(), Error> {
+async fn handle_control(
+    relay: Arc<Relay>,
+    caller: Arc<RConn>,
+    stream: WtBidi,
+) -> Result<(), Error> {
     let (mut cs, mut cr) = stream.split();
     if read_varint(&mut cr).await? != KIND_LINK_CONTROL {
         cs.reset(0x10);
@@ -260,13 +301,24 @@ async fn handle_control(relay: Arc<Relay>, caller: Arc<RConn>, stream: WtBidi) -
     let (dconn, mut ds, mut dr, la, lb) = match placed {
         Ok(Ok(p)) => p,
         other => {
-            let code = match other { Ok(Err(c)) => c, _ => REJECT_UNAVAILABLE };
+            let code = match other {
+                Ok(Err(c)) => c,
+                _ => REJECT_UNAVAILABLE,
+            };
             match code {
                 REJECT_TOO_SMALL => relay.stats.rej_too_small.fetch_add(1, Ordering::Relaxed),
                 REJECT_UNAVAILABLE => relay.stats.rej_unavailable.fetch_add(1, Ordering::Relaxed),
                 _ => relay.stats.rej_by_dest.fetch_add(1, Ordering::Relaxed),
             };
-            log("relay", format!("reject {} -> {}: {}", short(&caller.identity), short(&dest), reject_name(code)));
+            log(
+                "relay",
+                format!(
+                    "reject {} -> {}: {}",
+                    short(&caller.identity),
+                    short(&dest),
+                    reject_name(code)
+                ),
+            );
             cs.write_all(&[OP_REJECT, code]).await?;
             cs.shutdown().await?;
             return Ok(());
@@ -280,7 +332,14 @@ async fn handle_control(relay: Arc<Relay>, caller: Arc<RConn>, stream: WtBidi) -
         "relay",
         format!(
             "link {}:{} <-> {}:{} ({} -> {}) ceilings {} / {}",
-            caller.id, la, dconn.id, lb, short(&caller.identity), short(&dconn.identity), caller.ceiling(), dconn.ceiling()
+            caller.id,
+            la,
+            dconn.id,
+            lb,
+            short(&caller.identity),
+            short(&dconn.identity),
+            caller.ceiling(),
+            dconn.ceiling()
         ),
     );
 
@@ -348,7 +407,11 @@ async fn place(relay: &Relay, caller: &Arc<RConn>, dest: [u8; 32]) -> Result<Pla
     open.push(OP_OPEN);
     put_varint(&mut open, lb);
     // Lab fault: a lying Relay announces the wrong caller identity.
-    open.extend_from_slice(if std::env::var("LIE_CALLER").is_ok() { &[7u8; 32] } else { &caller.identity });
+    open.extend_from_slice(if std::env::var("LIE_CALLER").is_ok() {
+        &[7u8; 32]
+    } else {
+        &caller.identity
+    });
     ds.write_all(&open).await.map_err(|_| REJECT_UNAVAILABLE)?;
     match dr.read_u8().await.map_err(|_| REJECT_UNAVAILABLE)? {
         OP_ACCEPT => {}

@@ -1,0 +1,13 @@
+1796721073899 endpoint identity rwid_c4531113fef248b301af4498dfb4206ec5f2d6d9cc0750c8fb0e4d8ffdba9c81
+1796721073901 endpoint forward tcp 127.0.0.1:7102 -> bd798c82/sink
+1796721073901 endpoint forward tcp 127.0.0.1:7122 -> bd798c82/ssh
+1796721073901 endpoint forward udp 127.0.0.1:7103 -> bd798c82/echo
+1796721073901 endpoint forward tcp 127.0.0.1:7109 -> bd798c82/nope
+1796721073901 endpoint forward tcp 127.0.0.1:7101 -> bd798c82/echo
+1796721073902 endpoint tunnel 1 up to 10.64.2.2:4433 in 1 ms, ceiling Some(1382)
+1796721075912 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":0,"vsock_recv":0,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":0,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":0,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721078449 endpoint link to bd798c82 open in 3 ms, inner dgram ceiling Some(1321)
+1796721079036 endpoint udp message 1381 > max 1372: dropped
+1796721079929 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":25,"vsock_recv":23,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":23,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":3,"udp_unknown_flow":0,"udp_send_err":0}
+1796721081940 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":32,"vsock_recv":29,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":29,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":8,"udp_unknown_flow":0,"udp_send_err":0}
+1796721083946 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":32,"vsock_recv":29,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":29,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":9,"udp_unknown_flow":0,"udp_send_err":0}

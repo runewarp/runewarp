@@ -1,0 +1,39 @@
+{
+  "ssh": "Warning: Permanently added '[127.0.0.1]:7122' (ED25519) to the list of known hosts.\r\nssh-ok\n10.64.3.2",
+  "tcp_echo": {
+    "outcome": "ok",
+    "ms": 1
+  },
+  "udp": {
+    "max_udp_payload": 1372,
+    "ok_1200": true
+  },
+  "unknown_service": {
+    "outcome": "error: unexpected end of file",
+    "ms": 0
+  },
+  "relay_denied": {
+    "outcome": "error: connection reset",
+    "ms": 0
+  },
+  "unknown_identity": {
+    "outcome": "error: connection reset",
+    "ms": 1
+  },
+  "service_denied": {
+    "outcome": "error: unexpected end of file",
+    "ms": 2
+  },
+  "service_unknown": {
+    "outcome": "error: unexpected end of file",
+    "ms": 1
+  },
+  "misrouted": {
+    "outcome": "error: connection reset",
+    "ms": 1
+  },
+  "lying_relay": {
+    "outcome": "error: connection reset",
+    "ms": 1
+  }
+}

@@ -1,0 +1,137 @@
+1796721824237 endpoint identity rwid_c4531113fef248b301af4498dfb4206ec5f2d6d9cc0750c8fb0e4d8ffdba9c81
+1796721824237 endpoint forward udp 127.0.0.1:7103 -> bd798c82/echo
+1796721824238 endpoint forward tcp 127.0.0.1:7122 -> bd798c82/ssh
+1796721824238 endpoint forward tcp 127.0.0.1:7109 -> bd798c82/nope
+1796721824238 endpoint forward tcp 127.0.0.1:7102 -> bd798c82/sink
+1796721824238 endpoint forward tcp 127.0.0.1:7101 -> bd798c82/echo
+1796721824270 endpoint tunnel 1 up to 10.64.2.2:4433 in 32 ms, ceiling Some(1351)
+1796721824386 endpoint link to bd798c82 open in 84 ms, inner dgram ceiling Some(1321)
+1796721826238 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":36,"vsock_recv":25,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":25,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721828239 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":1593,"vsock_recv":3057,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":3057,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721830240 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":5762,"vsock_recv":11288,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":11288,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721832241 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":10007,"vsock_recv":19666,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":19666,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721834242 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":14253,"vsock_recv":28041,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":28041,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721836250 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17465,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721838258 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17473,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721840263 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17480,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721842265 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17487,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721844268 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17491,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721846269 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17498,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721848274 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17501,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721850277 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17508,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721852288 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17513,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721854295 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17521,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721855804 endpoint link 1 on tunnel 1 ended
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow sink ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint udp flow 8 ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint udp flow 44 ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721855805 endpoint tcp flow echo ended: connection lost
+1796721855804 endpoint tcp flow echo ended: connection lost
+1796721856298 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":0,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721861317 endpoint link to bd798c82 failed after 5005 ms: OPEN timed out
+1796721862314 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":1,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721866320 endpoint link to bd798c82 failed after 5003 ms: OPEN timed out
+1796721868322 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":2,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721871331 endpoint link to bd798c82 failed after 5011 ms: OPEN timed out
+1796721872336 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":3,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721876334 endpoint link to bd798c82 failed after 5003 ms: OPEN timed out
+1796721876343 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":4,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721881343 endpoint link to bd798c82 failed after 5009 ms: OPEN timed out
+1796721882352 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":5,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721886349 endpoint link to bd798c82 failed after 5005 ms: OPEN timed out
+1796721886363 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":6,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721891360 endpoint link to bd798c82 failed after 5011 ms: OPEN timed out
+1796721892376 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":7,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721895756 endpoint tunnel 1 closed: timed out; ended 0 links
+1796721895757 endpoint link to bd798c82 failed after 4396 ms: connection lost
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895757 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721895758 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721896260 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721896288 endpoint link to bd798c82 failed after 0 ms: no Tunnel connection
+1796721896303 endpoint tunnel 2 up to 10.64.2.2:4433 in 44 ms, ceiling Some(1351)
+1796721896388 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[],"routes":0,"vsock_sent":17524,"vsock_recv":34377,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34377,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":1,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721896872 endpoint link to bd798c82 open in 111 ms, inner dgram ceiling Some(1321)
+1796721898390 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17548,"vsock_recv":34397,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34397,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721900392 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17575,"vsock_recv":34413,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34413,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721902398 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17601,"vsock_recv":34429,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34429,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721904403 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17630,"vsock_recv":34446,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34446,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721906404 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17656,"vsock_recv":34461,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34461,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721908411 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17683,"vsock_recv":34478,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34478,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721910421 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17711,"vsock_recv":34495,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34495,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721912427 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17737,"vsock_recv":34512,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34512,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721914428 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17767,"vsock_recv":34530,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34530,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721916430 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17792,"vsock_recv":34546,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34546,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721918432 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17805,"vsock_recv":34554,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34554,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}
+1796721922434 endpoint stats {"tunnel_ceilings":[1414],"inner_dgram_ceilings":[1374],"routes":1,"vsock_sent":17806,"vsock_recv":34555,"vsock_recv_dropped":0,"vsock_unknown_peer":0,"tunnel_dgram_in":34555,"tunnel_dgram_unmapped":0,"tunnel_send_too_large":0,"tunnel_send_err":0,"links_opened":2,"links_accepted":0,"link_open_failed":73,"caller_mismatch":0,"incoming_unknown":0,"flows_refused":0,"udp_oversize":0,"udp_unknown_flow":0,"udp_send_err":0}

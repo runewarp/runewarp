@@ -1,0 +1,8 @@
+1796720304151 endpoint identity rwid_c4531113fef248b301af4498dfb4206ec5f2d6d9cc0750c8fb0e4d8ffdba9c81
+1796720304152 endpoint forward tcp 127.0.0.1:7102 -> bd798c82/sink
+1796720304152 endpoint forward udp 127.0.0.1:7103 -> bd798c82/echo
+1796720304152 endpoint forward tcp 127.0.0.1:7122 -> bd798c82/ssh
+1796720304152 endpoint forward tcp 127.0.0.1:7109 -> bd798c82/nope
+1796720304152 endpoint forward tcp 127.0.0.1:7101 -> bd798c82/echo
+1796720304153 endpoint tunnel 1 up to 10.64.2.2:4433 in 1 ms, ceiling Some(1382)
+1796720304544 endpoint link to bd798c82 failed after 1 ms: WebTransport connection driver stopped

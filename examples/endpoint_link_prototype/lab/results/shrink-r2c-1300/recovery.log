@@ -1,0 +1,135 @@
+1796722512721 R canary ok 45.0
+1796722512721 R long_tcp ok 45.0
+1796722513070 R long_tcp ok 147.8
+1796722513425 R canary ok 203.3
+1796722513467 R long_tcp ok 197.5
+1796722513676 R bulk progress 5167666
+1796722513677 R long_udp lost
+1796722513868 R long_tcp ok 200.0
+1796722513913 R long_udp ok 34.7
+1796722514132 R canary ok 206.7
+1796722514270 R long_tcp ok 201.2
+1796722514317 R long_udp ok 203.7
+1796722514520 R long_tcp ok 48.7
+1796722514544 R long_udp ok 26.1
+1796722514676 R bulk progress 10677401
+1796722514797 R canary ok 164.0
+1796722514886 R long_tcp ok 164.9
+1796722514910 R long_udp ok 164.9
+1796722515251 R long_tcp ok 165.1
+1796722515275 R long_udp ok 164.9
+1796722515463 R canary ok 165.1
+1796722515617 R long_tcp ok 165.1
+1796722515641 R long_udp ok 164.8
+1796722515676 R bulk progress 16401365
+1796722515983 R long_tcp ok 165.3
+1796722516007 R long_udp ok 165.3
+1796722516130 R canary ok 166.8
+1796722516353 R long_tcp ok 169.4
+1796722516377 R long_udp ok 169.7
+1796722516676 R bulk progress 22124007
+1796722516728 R long_tcp ok 174.0
+1796722516752 R long_udp ok 174.2
+1796722516806 R canary ok 175.0
+1796722517107 R long_tcp ok 178.4
+1796722517131 R long_udp ok 178.5
+1796722517489 R canary ok 182.3
+1796722517490 R long_tcp ok 182.2
+1796722517514 R long_udp ok 182.3
+1796722517676 R bulk progress 27842485
+1796722517876 R long_tcp ok 185.7
+1796722517900 R long_udp ok 185.6
+1796722518178 R canary ok 188.1
+1796722518265 R long_tcp ok 188.5
+1796722518289 R long_udp ok 188.6
+1796722518657 R long_tcp ok 191.2
+1796722518676 R bulk progress 33560984
+1796722518681 R long_udp ok 191.2
+1796722518871 R canary ok 192.3
+1796722519889 R long_udp lost
+1796722520039 R bulk progress 35618449
+1796722521041 R bulk progress 35618449
+1796722521105 R long_udp lost
+1796722521860 R long_tcp timeout
+1796722522048 R bulk progress 35618449
+1796722522325 R long_udp lost
+1796722522378 R canary timeout
+1796722523054 R bulk progress 35618449
+1796722523537 R long_udp lost
+1796722524056 R bulk progress 35618449
+1796722524756 R long_udp lost
+1796722525059 R bulk progress 35618449
+1796722525065 R long_tcp timeout
+1796722525883 R canary timeout
+1796722525966 R long_udp lost
+1796722526062 R bulk progress 35618449
+1796722527064 R bulk progress 35618449
+1796722527168 R long_udp lost
+1796722528069 R bulk progress 35618449
+1796722528269 R long_tcp timeout
+1796722528385 R long_udp lost
+1796722529076 R bulk progress 35618449
+1796722529386 R canary timeout
+1796722529600 R long_udp lost
+1796722530086 R bulk progress 35618449
+1796722530808 R long_udp lost
+1796722531090 R bulk progress 35618449
+1796722531475 R long_tcp timeout
+1796722532020 R long_udp lost
+1796722532095 R bulk progress 35618449
+1796722532898 R canary timeout
+1796722533097 R bulk progress 35618449
+1796722533224 R long_udp lost
+1796722534107 R bulk progress 35618449
+1796722534437 R long_udp lost
+1796722534682 R long_tcp timeout
+1796722535111 R bulk progress 35618449
+1796722535647 R long_udp lost
+1796722536115 R bulk progress 35618449
+1796722536419 R canary timeout
+1796722536856 R long_udp lost
+1796722537117 R bulk progress 35618449
+1796722537899 R long_tcp timeout
+1796722538058 R long_udp lost
+1796722538120 R bulk progress 35618449
+1796722539124 R bulk progress 35618449
+1796722539241 R canary error unexpected end of file
+1796722539241 R bulk eof 35618449
+1796722539241 R long_tcp error unexpected end of file
+1796722539262 R long_udp lost
+1796722539761 R canary error connection reset
+1796722540274 R canary error connection reset
+1796722540471 R long_udp lost
+1796722540788 R canary error connection reset
+1796722541305 R canary error connection reset
+1796722541686 R long_udp lost
+1796722541822 R canary error connection reset
+1796722542338 R canary error connection reset
+1796722542853 R canary error connection reset
+1796722542894 R long_udp lost
+1796722543376 R canary error connection reset
+1796722543894 R canary error connection reset
+1796722544099 R long_udp lost
+1796722544412 R canary error connection reset
+1796722544934 R canary error connection reset
+1796722545303 R long_udp lost
+1796722545452 R canary error connection reset
+1796722545975 R canary error connection reset
+1796722546491 R canary error connection reset
+1796722546515 R long_udp lost
+1796722547011 R canary error connection reset
+1796722547530 R canary error connection reset
+1796722547734 R long_udp lost
+1796722548046 R canary error connection reset
+1796722548569 R canary error connection reset
+1796722548941 R long_udp lost
+1796722549083 R canary error connection reset
+1796722549601 R canary error connection reset
+1796722550121 R canary error connection reset
+1796722550154 R long_udp lost
+1796722550636 R canary error connection reset
+1796722551154 R canary error connection reset
+1796722551367 R long_udp lost
+1796722551667 R canary error connection reset
+1796722552182 R canary error connection reset
+1796722552581 R long_udp lost

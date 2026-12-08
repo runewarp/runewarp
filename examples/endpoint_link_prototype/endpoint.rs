@@ -19,7 +19,8 @@ use crate::common::*;
 use crate::vsock::{LinkCarrier, VSock};
 
 type Sender = DatagramSender<h3_quinn::datagram::SendDatagramHandler, Bytes>;
-type ClientSession = h3_webtransport::client::WebTransportSession<h3_quinn::BidiStream<Bytes>, Bytes>;
+type ClientSession =
+    h3_webtransport::client::WebTransportSession<h3_quinn::BidiStream<Bytes>, Bytes>;
 type ServerSession = h3_webtransport::server::WebTransportSession<h3_quinn::Connection, Bytes>;
 
 const ROLE: &str = "endpoint";
@@ -95,12 +96,19 @@ impl LinkCarrier for TunnelCarrier {
         let mut out = Vec::with_capacity(packet.len() + 8);
         put_varint(&mut out, self.link);
         out.extend_from_slice(packet);
-        let r = self.tunnel.sender.lock().unwrap().send_datagram(Bytes::from(out));
+        let r = self
+            .tunnel
+            .sender
+            .lock()
+            .unwrap()
+            .send_datagram(Bytes::from(out));
         if let Some(ep) = self.tunnel.ep.upgrade() {
             match r {
                 Ok(()) => {}
                 Err(h3_datagram::datagram_handler::SendDatagramError::TooLarge { .. }) => {
-                    ep.stats.tunnel_send_too_large.fetch_add(1, Ordering::Relaxed);
+                    ep.stats
+                        .tunnel_send_too_large
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(_) => {
                     ep.stats.tunnel_send_err.fetch_add(1, Ordering::Relaxed);
@@ -142,7 +150,11 @@ fn parse_services(s: &str) -> HashMap<(String, u8), SocketAddr> {
         .map(|e| {
             let (name, target) = e.split_once('=').expect("name=tcp://addr");
             let (scheme, addr) = target.split_once("://").expect("scheme://addr");
-            let t = if scheme == "udp" { TRANSPORT_UDP } else { TRANSPORT_TCP };
+            let t = if scheme == "udp" {
+                TRANSPORT_UDP
+            } else {
+                TRANSPORT_TCP
+            };
             ((name.to_string(), t), addr.parse().expect("target addr"))
         })
         .collect()
@@ -171,7 +183,9 @@ impl Ep {
     }
 
     fn any_service_admits(&self, caller: &[u8; 32]) -> bool {
-        self.services.keys().any(|(n, _)| self.service_admits(n, caller))
+        self.services
+            .keys()
+            .any(|(n, _)| self.service_admits(n, caller))
     }
 
     fn cleanup_link(&self, vaddr: SocketAddr, why: &str) {
@@ -192,27 +206,38 @@ pub async fn run() -> Result<(), Error> {
     ep_cfg.max_udp_payload_size(1452)?;
     let quinn = quinn::Endpoint::new_with_abstract_socket(
         ep_cfg,
-        Some(quinn::ServerConfig::with_crypto(server_crypto(&key, IdentityRole::Endpoint, None))),
+        Some(quinn::ServerConfig::with_crypto(server_crypto(
+            &key,
+            IdentityRole::Endpoint,
+            None,
+        ))),
         vsock.clone(),
         Arc::new(quinn::TokioRuntime),
     )?;
     let direct = match std::env::var("DIRECT_LISTEN") {
         Ok(a) => {
-            let mut sc = quinn::ServerConfig::with_crypto(server_crypto(&key, IdentityRole::Endpoint, None));
+            let mut sc =
+                quinn::ServerConfig::with_crypto(server_crypto(&key, IdentityRole::Endpoint, None));
             sc.transport_config(link_transport(1452));
             Some(quinn::Endpoint::server(sc, a.parse()?)?)
         }
-        Err(_) if std::env::var("DIRECT_PEER").is_ok() => Some(quinn::Endpoint::client("0.0.0.0:0".parse()?)?),
+        Err(_) if std::env::var("DIRECT_PEER").is_ok() => {
+            Some(quinn::Endpoint::client("0.0.0.0:0".parse()?)?)
+        }
         Err(_) => None,
     };
     let ep = Arc::new(Ep {
         me,
-        relay_id: std::env::var("RELAY_ID").map(|s| parse_id(&s)).unwrap_or([0; 32]),
+        relay_id: std::env::var("RELAY_ID")
+            .map(|s| parse_id(&s))
+            .unwrap_or([0; 32]),
         key,
         vsock,
         quinn,
         direct,
-        direct_peer: std::env::var("DIRECT_PEER").ok().map(|a| a.parse().unwrap()),
+        direct_peer: std::env::var("DIRECT_PEER")
+            .ok()
+            .map(|a| a.parse().unwrap()),
         tunnels: Mutex::new(Vec::new()),
         services: parse_services(&std::env::var("SERVICES").unwrap_or_default()),
         service_allow: parse_service_allow(&std::env::var("SERVICE_ALLOW").unwrap_or_default()),
@@ -235,12 +260,21 @@ pub async fn run() -> Result<(), Error> {
         let outer = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
         for (i, addr) in relays.split(',').filter(|a| !a.is_empty()).enumerate() {
             let addr: SocketAddr = addr.parse()?;
-            tokio::spawn(tunnel_loop(ep.clone(), outer.clone(), addr, i as u64 * 1000));
+            tokio::spawn(tunnel_loop(
+                ep.clone(),
+                outer.clone(),
+                addr,
+                i as u64 * 1000,
+            ));
         }
     }
 
     // Caller forwards.
-    for spec in std::env::var("FORWARDS").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+    for spec in std::env::var("FORWARDS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+    {
         let (proto, rest) = spec.split_once(':').unwrap();
         let (listen, target) = rest.rsplit_once('=').unwrap();
         let (dest, service) = target.split_once('/').unwrap();
@@ -253,16 +287,16 @@ pub async fn run() -> Result<(), Error> {
         }
     }
 
-tokio::spawn(stats_loop(ep.clone()));
-// SIGTERM: close every Tunnel and link cleanly, so the Relay learns at once.
-let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-term.recv().await;
-for t in ep.tunnels.lock().unwrap().iter() {
-    t.conn.close(0u32.into(), b"shutdown");
-}
-tokio::time::sleep(Duration::from_millis(300)).await;
-log(ROLE, "shutdown");
-std::process::exit(0);
+    tokio::spawn(stats_loop(ep.clone()));
+    // SIGTERM: close every Tunnel and link cleanly, so the Relay learns at once.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    term.recv().await;
+    for t in ep.tunnels.lock().unwrap().iter() {
+        t.conn.close(0u32.into(), b"shutdown");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    log(ROLE, "shutdown");
+    std::process::exit(0);
 }
 
 async fn stats_loop(ep: Arc<Ep>) {
@@ -326,7 +360,15 @@ async fn tunnel_loop(ep: Arc<Ep>, outer: quinn::Endpoint, addr: SocketAddr, id_b
         let started = Instant::now();
         match connect_tunnel(&ep, &outer, addr, id_base + n).await {
             Ok((tunnel, session)) => {
-                log(ROLE, format!("tunnel {} up to {addr} in {:.0} ms, ceiling {:?}", tunnel.id, elapsed_ms(started), tunnel.conn.max_datagram_size()));
+                log(
+                    ROLE,
+                    format!(
+                        "tunnel {} up to {addr} in {:.0} ms, ceiling {:?}",
+                        tunnel.id,
+                        elapsed_ms(started),
+                        tunnel.conn.max_datagram_size()
+                    ),
+                );
                 ep.tunnels.lock().unwrap().push(tunnel.clone());
                 // Destination: accept link OPENs from the Relay.
                 let (e2, t2, s2) = (ep.clone(), tunnel.clone(), session.clone());
@@ -344,11 +386,24 @@ async fn tunnel_loop(ep: Arc<Ep>, outer: quinn::Endpoint, addr: SocketAddr, id_b
                 opens.abort();
                 ep.tunnels.lock().unwrap().retain(|t| t.id != tunnel.id);
                 // Losing the Tunnel ends every link on it at once (#462 item 26).
-                let slots: Vec<SocketAddr> = tunnel.links.lock().unwrap().drain().map(|(_, v)| v).collect();
+                let slots: Vec<SocketAddr> = tunnel
+                    .links
+                    .lock()
+                    .unwrap()
+                    .drain()
+                    .map(|(_, v)| v)
+                    .collect();
                 for v in &slots {
                     ep.cleanup_link(*v, "tunnel lost");
                 }
-                log(ROLE, format!("tunnel {} closed: {reason}; ended {} links", tunnel.id, slots.len()));
+                log(
+                    ROLE,
+                    format!(
+                        "tunnel {} closed: {reason}; ended {} links",
+                        tunnel.id,
+                        slots.len()
+                    ),
+                );
                 drop(session);
             }
             Err(e) => log(ROLE, format!("tunnel to {addr} failed: {e}")),
@@ -357,10 +412,19 @@ async fn tunnel_loop(ep: Arc<Ep>, outer: quinn::Endpoint, addr: SocketAddr, id_b
     }
 }
 
-async fn connect_tunnel(ep: &Arc<Ep>, outer: &quinn::Endpoint, addr: SocketAddr, id: u64) -> Result<(Arc<Tunnel>, Arc<ClientSession>), Error> {
+async fn connect_tunnel(
+    ep: &Arc<Ep>,
+    outer: &quinn::Endpoint,
+    addr: SocketAddr,
+    id: u64,
+) -> Result<(Arc<Tunnel>, Arc<ClientSession>), Error> {
     let mut cfg = quinn::ClientConfig::new(client_crypto(&ep.key, ep.relay_id, true));
     cfg.transport_config(Arc::new(tunnel_transport(true)));
-    let conn = tokio::time::timeout(Duration::from_secs(5), outer.connect_with(cfg, addr, "relay")?).await??;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        outer.connect_with(cfg, addr, "relay")?,
+    )
+    .await??;
     let (driver, send_request) = h3::client::builder()
         .enable_webtransport(true)
         .enable_extended_connect(true)
@@ -399,12 +463,16 @@ async fn connect_tunnel(ep: &Arc<Ep>, outer: &quinn::Endpoint, addr: SocketAddr,
     tokio::spawn(async move {
         while let Ok(d) = reader.read_datagram().await {
             e.stats.tunnel_dgram_in.fetch_add(1, Ordering::Relaxed);
-            let Some((link, rest)) = get_varint(d.payload()) else { continue };
+            let Some((link, rest)) = get_varint(d.payload()) else {
+                continue;
+            };
             let vaddr = t.links.lock().unwrap().get(&link).copied();
             match vaddr {
                 Some(v) => e.vsock.inject(v, rest.to_vec()),
                 None => {
-                    e.stats.tunnel_dgram_unmapped.fetch_add(1, Ordering::Relaxed);
+                    e.stats
+                        .tunnel_dgram_unmapped
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -429,25 +497,48 @@ async fn handle_open(ep: Arc<Ep>, tunnel: Arc<Tunnel>, stream: WtBidi) -> Result
     r.read_exact(&mut caller).await?;
     // Link-level refusal uses the same generic code as the Relay (#462 item 10).
     if !ep.any_service_admits(&caller) {
-        log(ROLE, format!("refuse link from {}: no Service admits it", short(&caller)));
+        log(
+            ROLE,
+            format!("refuse link from {}: no Service admits it", short(&caller)),
+        );
         s.write_all(&[OP_REJECT, REJECT_UNAVAILABLE]).await?;
         s.shutdown().await?;
         return Ok(());
     }
     let max = tunnel.max_packet(link);
     if max < INNER_MIN_MTU as usize {
-        log(ROLE, format!("refuse link from {}: carrier ceiling {max} < 1200", short(&caller)));
+        log(
+            ROLE,
+            format!(
+                "refuse link from {}: carrier ceiling {max} < 1200",
+                short(&caller)
+            ),
+        );
         s.write_all(&[OP_REJECT, REJECT_TOO_SMALL]).await?;
         s.shutdown().await?;
         return Ok(());
     }
-    let vaddr = ep.vsock.register(Arc::new(TunnelCarrier { tunnel: tunnel.clone(), link }));
+    let vaddr = ep.vsock.register(Arc::new(TunnelCarrier {
+        tunnel: tunnel.clone(),
+        link,
+    }));
     tunnel.links.lock().unwrap().insert(link, vaddr);
     // Per-link server config inputs are ready before the inner handshake can arrive.
     ep.pending.lock().unwrap().insert(vaddr, caller);
-    ep.upper.lock().unwrap().insert(vaddr, max.min(u16::MAX as usize) as u16);
+    ep.upper
+        .lock()
+        .unwrap()
+        .insert(vaddr, max.min(u16::MAX as usize) as u16);
     s.write_all(&[OP_ACCEPT]).await?;
-    log(ROLE, format!("accept link {} from {} on tunnel {} as {vaddr}, carrier max {max}", link, short(&caller), tunnel.id));
+    log(
+        ROLE,
+        format!(
+            "accept link {} from {} on tunnel {} as {vaddr}, carrier max {max}",
+            link,
+            short(&caller),
+            tunnel.id
+        ),
+    );
     let mut buf = [0u8; 64];
     loop {
         match r.read(&mut buf).await {
@@ -457,21 +548,36 @@ async fn handle_open(ep: Arc<Ep>, tunnel: Arc<Tunnel>, stream: WtBidi) -> Result
     }
     tunnel.links.lock().unwrap().remove(&link);
     ep.cleanup_link(vaddr, "control ended");
-    log(ROLE, format!("link {link} on tunnel {} ended: control stream ended", tunnel.id));
+    log(
+        ROLE,
+        format!(
+            "link {link} on tunnel {} ended: control stream ended",
+            tunnel.id
+        ),
+    );
     Ok(())
 }
 
 async fn accept_links(ep: Arc<Ep>, endpoint: quinn::Endpoint, direct: bool) {
     while let Some(inc) = endpoint.accept().await {
         let addr = inc.remote_address();
-        let expected = if direct { None } else { ep.pending.lock().unwrap().remove(&addr) };
+        let expected = if direct {
+            None
+        } else {
+            ep.pending.lock().unwrap().remove(&addr)
+        };
         if !direct && expected.is_none() {
             ep.stats.incoming_unknown.fetch_add(1, Ordering::Relaxed);
             inc.refuse();
             continue;
         }
-        let upper = if direct { 1452 } else { ep.upper.lock().unwrap().get(&addr).copied().unwrap_or(1200) };
-        let mut sc = quinn::ServerConfig::with_crypto(server_crypto(&ep.key, IdentityRole::Endpoint, None));
+        let upper = if direct {
+            1452
+        } else {
+            ep.upper.lock().unwrap().get(&addr).copied().unwrap_or(1200)
+        };
+        let mut sc =
+            quinn::ServerConfig::with_crypto(server_crypto(&ep.key, IdentityRole::Endpoint, None));
         sc.transport_config(link_transport(upper));
         sc.migration(false);
         let ep = ep.clone();
@@ -490,14 +596,28 @@ async fn accept_links(ep: Arc<Ep>, endpoint: quinn::Endpoint, direct: bool) {
             if let Some(exp) = expected {
                 if exp != caller {
                     ep.stats.caller_mismatch.fetch_add(1, Ordering::Relaxed);
-                    log(ROLE, format!("caller mismatch: announced {} presented {}", short(&exp), short(&caller)));
+                    log(
+                        ROLE,
+                        format!(
+                            "caller mismatch: announced {} presented {}",
+                            short(&exp),
+                            short(&caller)
+                        ),
+                    );
                     conn.close(1u32.into(), b"caller mismatch");
                     return;
                 }
             }
             ep.stats.links_accepted.fetch_add(1, Ordering::Relaxed);
             ep.inner.lock().unwrap().insert(addr, conn.clone());
-            log(ROLE, format!("inner link from {} up in {:.0} ms (direct={direct})", short(&caller), elapsed_ms(started)));
+            log(
+                ROLE,
+                format!(
+                    "inner link from {} up in {:.0} ms (direct={direct})",
+                    short(&caller),
+                    elapsed_ms(started)
+                ),
+            );
             if let Err(e) = serve_link(ep.clone(), conn.clone(), caller).await {
                 log(ROLE, format!("link from {} ended: {e}", short(&caller)));
             }
@@ -529,7 +649,9 @@ async fn serve_link(ep: Arc<Ep>, conn: quinn::Connection, caller: [u8; 32]) -> R
     let (e, f) = (ep.clone(), flows.clone());
     let dg = tokio::spawn(async move {
         while let Ok(d) = reader.read_datagram().await {
-            let Some((flow, data)) = get_varint(d.payload()) else { continue };
+            let Some((flow, data)) = get_varint(d.payload()) else {
+                continue;
+            };
             let sock = f.lock().unwrap().get(&flow).cloned();
             match sock {
                 Some(s) => {
@@ -544,7 +666,9 @@ async fn serve_link(ep: Arc<Ep>, conn: quinn::Connection, caller: [u8; 32]) -> R
     while let Ok(Some(resolver)) = session.accept_bi().await {
         let (ep, flows, sender) = (ep.clone(), flows.clone(), sender.clone());
         tokio::spawn(async move {
-            if let Ok(h3_webtransport::server::AcceptedBi::BidiStream(_, s)) = resolver.resolve().await {
+            if let Ok(h3_webtransport::server::AcceptedBi::BidiStream(_, s)) =
+                resolver.resolve().await
+            {
                 if let Err(e) = handle_flow(ep, caller, s, flows, sender).await {
                     log(ROLE, format!("flow error: {e}"));
                 }
@@ -574,7 +698,13 @@ async fn handle_flow(
         Some(t) if ep.service_admits(&name, &caller) => t,
         _ => {
             ep.stats.flows_refused.fetch_add(1, Ordering::Relaxed);
-            log(ROLE, format!("refuse flow {flow} {name}/{transport} from {}", short(&caller)));
+            log(
+                ROLE,
+                format!(
+                    "refuse flow {flow} {name}/{transport} from {}",
+                    short(&caller)
+                ),
+            );
             let (mut s, mut r) = stream.split();
             s.reset(FLOW_REFUSED as u64);
             r.stop_sending(FLOW_REFUSED as u64);
@@ -632,17 +762,36 @@ async fn get_link(ep: &Arc<Ep>, dest: [u8; 32]) -> Result<Arc<Link>, Error> {
         }
     }
     let started = Instant::now();
-    let r = if ep.direct_peer.is_some() { open_direct(ep, dest).await } else { open_link(ep, dest).await };
+    let r = if ep.direct_peer.is_some() {
+        open_direct(ep, dest).await
+    } else {
+        open_link(ep, dest).await
+    };
     match r {
         Ok(l) => {
             ep.stats.links_opened.fetch_add(1, Ordering::Relaxed);
-            log(ROLE, format!("link to {} open in {:.0} ms, inner dgram ceiling {:?}", short(&dest), elapsed_ms(started), l.conn.max_datagram_size()));
+            log(
+                ROLE,
+                format!(
+                    "link to {} open in {:.0} ms, inner dgram ceiling {:?}",
+                    short(&dest),
+                    elapsed_ms(started),
+                    l.conn.max_datagram_size()
+                ),
+            );
             links.insert(dest, l.clone());
             Ok(l)
         }
         Err(e) => {
             ep.stats.link_open_failed.fetch_add(1, Ordering::Relaxed);
-            log(ROLE, format!("link to {} failed after {:.0} ms: {e}", short(&dest), elapsed_ms(started)));
+            log(
+                ROLE,
+                format!(
+                    "link to {} failed after {:.0} ms: {e}",
+                    short(&dest),
+                    elapsed_ms(started)
+                ),
+            );
             Err(e)
         }
     }
@@ -678,7 +827,9 @@ async fn open_on(ep: &Arc<Ep>, tunnel: &Arc<Tunnel>, dest: [u8; 32]) -> Result<A
     let link = tokio::time::timeout(Duration::from_secs(5), async {
         match cr.read_u8().await? {
             OP_ACCEPT => Ok::<_, Error>(read_varint(&mut cr).await?),
-            OP_REJECT => Err(format!("rejected: {}", reject_name(cr.read_u8().await.unwrap_or(0))).into()),
+            OP_REJECT => {
+                Err(format!("rejected: {}", reject_name(cr.read_u8().await.unwrap_or(0))).into())
+            }
             _ => Err("bad reply".into()),
         }
     })
@@ -689,7 +840,10 @@ async fn open_on(ep: &Arc<Ep>, tunnel: &Arc<Tunnel>, dest: [u8; 32]) -> Result<A
         let _ = cs.reset(0u32.into());
         return Err(format!("too_small: carrier ceiling {max}").into());
     }
-    let vaddr = ep.vsock.register(Arc::new(TunnelCarrier { tunnel: tunnel.clone(), link }));
+    let vaddr = ep.vsock.register(Arc::new(TunnelCarrier {
+        tunnel: tunnel.clone(),
+        link,
+    }));
     tunnel.links.lock().unwrap().insert(link, vaddr);
     let fail = |e: String| {
         tunnel.links.lock().unwrap().remove(&link);
@@ -698,7 +852,10 @@ async fn open_on(ep: &Arc<Ep>, tunnel: &Arc<Tunnel>, dest: [u8; 32]) -> Result<A
     };
     let mut cfg = quinn::ClientConfig::new(client_crypto(&ep.key, dest, false));
     cfg.transport_config(link_transport(max.min(u16::MAX as usize) as u16));
-    let connecting = ep.quinn.connect_with(cfg, vaddr, "link").map_err(|e| fail(e.to_string()))?;
+    let connecting = ep
+        .quinn
+        .connect_with(cfg, vaddr, "link")
+        .map_err(|e| fail(e.to_string()))?;
     let conn = match tokio::time::timeout(Duration::from_secs(5), connecting).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
@@ -711,7 +868,9 @@ async fn open_on(ep: &Arc<Ep>, tunnel: &Arc<Tunnel>, dest: [u8; 32]) -> Result<A
         }
     };
     ep.inner.lock().unwrap().insert(vaddr, conn.clone());
-    let link_obj = finish_link(conn.clone(), dest, Some(cs)).await.map_err(|e| fail(e.to_string()))?;
+    let link_obj = finish_link(conn.clone(), dest, Some(cs))
+        .await
+        .map_err(|e| fail(e.to_string()))?;
     // When either control stream ends, the link ends (#462 item 7).
     let (e, t, c) = (ep.clone(), tunnel.clone(), conn.clone());
     tokio::spawn(async move {
@@ -731,13 +890,20 @@ async fn open_direct(ep: &Arc<Ep>, dest: [u8; 32]) -> Result<Arc<Link>, Error> {
     let mut cfg = quinn::ClientConfig::new(client_crypto(&ep.key, dest, false));
     cfg.transport_config(link_transport(1452));
     let direct = ep.direct.as_ref().unwrap();
-    let conn = tokio::time::timeout(Duration::from_secs(5), direct.connect_with(cfg, ep.direct_peer.unwrap(), "link")?)
-        .await
-        .map_err(|_| "direct handshake timed out")??;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        direct.connect_with(cfg, ep.direct_peer.unwrap(), "link")?,
+    )
+    .await
+    .map_err(|_| "direct handshake timed out")??;
     finish_link(conn, dest, None).await
 }
 
-async fn finish_link(conn: quinn::Connection, dest: [u8; 32], control: Option<quinn::SendStream>) -> Result<Arc<Link>, Error> {
+async fn finish_link(
+    conn: quinn::Connection,
+    dest: [u8; 32],
+    control: Option<quinn::SendStream>,
+) -> Result<Arc<Link>, Error> {
     let (driver, send_request) = h3::client::builder()
         .enable_webtransport(true)
         .enable_extended_connect(true)
@@ -749,7 +915,8 @@ async fn finish_link(conn: quinn::Connection, dest: [u8; 32], control: Option<qu
     let sid = h3::quic::StreamId::try_from(0u64).unwrap();
     let sender = driver.get_datagram_sender(sid);
     let mut reader = driver.get_datagram_reader();
-    let (mut driver, mut client) = h3_webtransport::client::new(driver, send_request, Default::default());
+    let (mut driver, mut client) =
+        h3_webtransport::client::new(driver, send_request, Default::default());
     tokio::spawn(async move {
         let _ = driver.wait_idle().await;
     });
@@ -771,7 +938,9 @@ async fn finish_link(conn: quinn::Connection, dest: [u8; 32], control: Option<qu
     tokio::spawn(async move {
         let _session = session;
         while let Ok(d) = reader.read_datagram().await {
-            let Some((flow, data)) = get_varint(d.payload()) else { continue };
+            let Some((flow, data)) = get_varint(d.payload()) else {
+                continue;
+            };
             let target = l.udp_flows.lock().unwrap().get(&flow).cloned();
             if let Some((sock, src)) = target {
                 let _ = sock.try_send_to(data, src);
@@ -782,7 +951,11 @@ async fn finish_link(conn: quinn::Connection, dest: [u8; 32], control: Option<qu
 }
 
 /// Open one flow stream: WebTransport signal, session ID, then the `{service, transport}` header.
-async fn open_flow(link: &Link, service: &str, transport: u8) -> Result<(quinn::SendStream, quinn::RecvStream), Error> {
+async fn open_flow(
+    link: &Link,
+    service: &str,
+    transport: u8,
+) -> Result<(quinn::SendStream, quinn::RecvStream), Error> {
     let (mut s, r) = link.conn.open_bi().await?;
     let mut hdr = Vec::new();
     put_varint(&mut hdr, WT_BIDI);
@@ -796,14 +969,21 @@ async fn open_flow(link: &Link, service: &str, transport: u8) -> Result<(quinn::
 
 async fn tcp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: String) {
     let listener = TcpListener::bind(listen).await.unwrap();
-    log(ROLE, format!("forward tcp {listen} -> {}/{service}", short(&dest)));
+    log(
+        ROLE,
+        format!("forward tcp {listen} -> {}/{service}", short(&dest)),
+    );
     loop {
-        let Ok((mut sock, _)) = listener.accept().await else { continue };
+        let Ok((mut sock, _)) = listener.accept().await else {
+            continue;
+        };
         let (ep, service) = (ep.clone(), service.clone());
         tokio::spawn(async move {
             let _ = sock.set_nodelay(true);
             // A failed link open closes the local connection at once: never a silent hang.
-            let Ok(link) = get_link(&ep, dest).await else { return };
+            let Ok(link) = get_link(&ep, dest).await else {
+                return;
+            };
             let (s, r) = match open_flow(&link, &service, TRANSPORT_TCP).await {
                 Ok(x) => x,
                 Err(e) => return log(ROLE, format!("flow open failed: {e}")),
@@ -825,15 +1005,24 @@ struct UdpFlow {
 
 async fn udp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: String) {
     let sock = Arc::new(UdpSocket::bind(listen).await.unwrap());
-    log(ROLE, format!("forward udp {listen} -> {}/{service}", short(&dest)));
+    log(
+        ROLE,
+        format!("forward udp {listen} -> {}/{service}", short(&dest)),
+    );
     let mut flows: HashMap<SocketAddr, UdpFlow> = HashMap::new();
     let mut buf = vec![0u8; 65536];
     loop {
-        let Ok((n, src)) = sock.recv_from(&mut buf).await else { continue };
-        let alive = flows.get(&src).is_some_and(|f| f.link.conn.close_reason().is_none());
+        let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        let alive = flows
+            .get(&src)
+            .is_some_and(|f| f.link.conn.close_reason().is_none());
         if !alive {
             flows.remove(&src);
-            let Ok(link) = get_link(&ep, dest).await else { continue };
+            let Ok(link) = get_link(&ep, dest).await else {
+                continue;
+            };
             let (s, mut r) = match open_flow(&link, &service, TRANSPORT_UDP).await {
                 Ok(x) => x,
                 Err(e) => {
@@ -842,7 +1031,10 @@ async fn udp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: S
                 }
             };
             let id = quinn::VarInt::from(s.id()).into_inner();
-            link.udp_flows.lock().unwrap().insert(id, (sock.clone(), src));
+            link.udp_flows
+                .lock()
+                .unwrap()
+                .insert(id, (sock.clone(), src));
             let l = link.clone();
             tokio::spawn(async move {
                 let mut b = [0u8; 64];
@@ -858,7 +1050,15 @@ async fn udp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: S
                 }
                 l.udp_flows.lock().unwrap().remove(&id);
             });
-            flows.insert(src, UdpFlow { link, id, _send: s, warned: false });
+            flows.insert(
+                src,
+                UdpFlow {
+                    link,
+                    id,
+                    _send: s,
+                    warned: false,
+                },
+            );
         }
         let f = flows.get_mut(&src).unwrap();
         let max = f.link.max_udp(f.id);
@@ -874,7 +1074,13 @@ async fn udp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: S
         let mut out = Vec::with_capacity(n + 8);
         put_varint(&mut out, f.id);
         out.extend_from_slice(&buf[..n]);
-        if f.link.dgram.lock().unwrap().send_datagram(Bytes::from(out)).is_err() {
+        if f.link
+            .dgram
+            .lock()
+            .unwrap()
+            .send_datagram(Bytes::from(out))
+            .is_err()
+        {
             ep.stats.udp_send_err.fetch_add(1, Ordering::Relaxed);
         }
     }

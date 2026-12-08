@@ -1,0 +1,4 @@
+1796720299065 endpoint identity rwid_6af6d0260a82f34e2eb961108d46d523a5d2c4cc3714ae435008e77b60dba14c
+1796720299066 endpoint tunnel 1 up to 10.64.2.2:4433 in 1 ms, ceiling Some(1414)
+1796720299862 endpoint accept link 1 from c4531113 on tunnel 1 as [fd00::1]:1, carrier max 1412
+1796720299863 endpoint link 1 on tunnel 1 ended: control stream ended

@@ -1,0 +1,119 @@
+Caddy backend: 127.0.0.1:51481
+
+== critical-path: shared socket, classification, blind relay to real HTTP/3 backends ==
+  [PASS] tunnel over shared socket: error=None stats.tunnel_client_hello_datagrams=[2]
+  [PASS] tunnel ceiling reaches admission gate: at connect Some(1414), after 666ns Some(1414), need 1203
+  [PASS] quinn backend GET via relay: status=200 len=26 server=quinn-h3-backend
+  [PASS] quinn backend 300 KB GET: status=200 len=300000
+  [PASS] caddy (quic-go) GET via relay: status=200 len=16 server=Caddy
+  [PASS] caddy 300 KB GET: status=200 len=300000
+    relay: tunnel ClientHello sni=relay.test datagrams=2 len=1515
+    relay: tunnel connected from 127.0.0.1:57617
+    relay: visitor sni=pub.test alpn=["h3"] ech=false datagrams=2 -> assoc 0 (ceiling 1414, need 1203)
+    relay: visitor sni=caddy.test alpn=["h3"] ech=false datagrams=2 -> assoc 1 (ceiling 1414, need 1203)
+    relay stats: to_quinn=550 admitted=2 by_dcid=193 by_tuple=0 learned_from_return=2 drop_unknown=0 drop_ambiguous=0 drop_too_large=6
+    endpoint stats: Some(EndpointStats { buffered_before_open: 4, dropped_before_open: 0, backend_sockets: 2, to_backend: 191, from_backend: 525, drop_too_large: 3, refused_ceiling: 0, no_service: 0, closed: 0 })
+
+== unauthorized: Visitor SNI without a QUIC route gets an Initial close ==
+  [PASS] unauthorized hostname -> CRYPTO_ERROR 0x0170: visitor saw ConnectionClosed(ConnectionClose { error_code: Code::crypto(70), frame_type: Some(CRYPTO), reason: b"" }); initial_close_sent=1
+
+== retry: backend-originated Retry changes the next Initial's DCID ==
+  [PASS] backend Retry keeps packet ownership: get=Ok(200) retry_scids_learned=1 admitted=1 by_dcid=9
+
+== multi-conn: several QUIC connections from one Visitor tuple ==
+  [PASS] several connections share one Visitor tuple: targets=["pub.test", "pub.test", "pub.test", "pub.test", "caddy.test", "caddy.test"] ok_per_conn=[10, 10, 10, 10, 10, 10] tuple=127.0.0.1:52450 admitted=6 drop_ambiguous=0 by_tuple=0
+
+== cid-rotation: backend rotates CIDs every 150 ms (encrypted NEW/RETIRE_CONNECTION_ID) ==
+  [PASS] CID rotation, 1 connection(s) on one tuple, fanout=false: ok_per_conn=[20]/20 learned_by_tuple=13 drop_ambiguous=0 fanout=0 dcids_per_assoc=[15]
+  [PASS] CID rotation, 3 connection(s) on one tuple, fanout=false: ok_per_conn=[2, 2, 2]/20 learned_by_tuple=1 drop_ambiguous=140 fanout=0 dcids_per_assoc=[3] (expected to break: informational)
+  [PASS] CID rotation, 3 connection(s) on one tuple, fanout=true: ok_per_conn=[20, 20, 20]/20 learned_by_tuple=0 drop_ambiguous=0 fanout=197 dcids_per_assoc=[2, 2, 2]
+
+== aliases: Relay hostname aliases on a shared socket ==
+  [PASS] configured alias SNI -> Tunnel: error=None
+  [PASS] unlisted alias SNI fails closed as a Visitor: error=Some("aborted by peer: the cryptographic handshake failed: error 112") initial_close_sent=1
+  [PASS] Public hostname equal to a Relay hostname is shadowed: visitor error=the cryptographic handshake failed: error 51: invalid peer certificate: BadSignature; tunnel classifications=2 admitted=0 => config must reject the overlap
+
+== wildcard: bind overlap between tunnel-listeners and visitor-quic-listeners (macos) ==
+    0.0.0.0 then 127.0.0.1 reuseaddr=false: second failed: address in use
+    127.0.0.1 then 0.0.0.0 reuseaddr=false: second failed: address in use
+    0.0.0.0 then 0.0.0.0 reuseaddr=false: second failed: address in use
+    [::] then 0.0.0.0 reuseaddr=false: both bound
+    0.0.0.0 then 127.0.0.1 reuseaddr=true: both bound; datagram to 127.0.0.1 reached first=false second=true
+  [PASS] wildcard overlap fails closed without SO_REUSEADDR: ["0.0.0.0+127.0.0.1 reuse=false: second failed: address in use", "127.0.0.1+0.0.0.0 reuse=false: second failed: address in use", "0.0.0.0+0.0.0.0 reuse=false: second failed: address in use", "[::]+0.0.0.0 reuse=false: both bound", "0.0.0.0+127.0.0.1 reuse=true: both bound; datagram to 127.0.0.1 reached first=false second=true"]
+
+== mtu: live two-way datagram ceiling, inner PMTUD, and Tunnel PMTU shrink ==
+    framing bytes by association id (path 0): [(0, 3), (63, 3), (64, 4), (16383, 4), (16384, 6)]
+  [PASS] min_mtu 1200: two-way ceiling and inner PMTUD: relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+  [PASS] min_mtu 1200: Tunnel PMTU shrink to 1300 after admission: (relay, endpoint) ceilings after each GET [(Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410))]; existing assoc GETs [Ok(200), Ok(200), Ok(200), Ok(200), Ok(200), Ok(200)]; new Visitor Ok(200); relay admission_refused_ceiling=0 endpoint refused_ceiling=0 shim_dropped=430 (nondeterministic: informational)
+  [PASS] min_mtu 1280: two-way ceiling and inner PMTUD: relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+  [PASS] min_mtu 1280: Tunnel PMTU shrink to 1300 after admission: (relay, endpoint) ceilings after each GET [(Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410))]; existing assoc GETs [Ok(200), Ok(200), Ok(200), Ok(200), Ok(200), Ok(200)]; new Visitor Ok(200); relay admission_refused_ceiling=0 endpoint refused_ceiling=0 shim_dropped=445
+  [PASS] min_mtu 1200: two-way ceiling and inner PMTUD: relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+  [PASS] min_mtu 1200: Tunnel PMTU shrink to 1240 after admission: (relay, endpoint) ceilings after each GET [(Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158))]; existing assoc GETs [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")]; new Visitor Err("deadline has elapsed"); relay admission_refused_ceiling=0 endpoint refused_ceiling=3 shim_dropped=440
+
+== rebinding: Visitor NAT rebinding, mirrored to a new backend source port ==
+  -- relay rebind budget: false
+  [PASS] pub.test: NAT rebinding followed, budget=false: paths_added=1 GETs after rebind [Ok(200), Ok(200), Ok(200)] backend now sees 127.0.0.1:60286 drop_budget=0
+    pub.test black-hole trace (ms, > visitor->relay, < relay->visitor, bytes): [(0, '>', 84), (0, '>', 48), (0, '<', 1200), (30, '>', 65), (30, '>', 59), (89, '>', 65), (89, '>', 59), (90, '<', 1326), (204, '>', 67), (204, '>', 59), (205, '<', 1326), (435, '>', 67), (435, '>', 59), (436, '<', 1326), (897, '>', 67), (897, '>', 59), (898, '<', 1326), (1811, '>', 67), (1811, '>', 59), (1812, '<', 1326), (3631, '>', 67), (3631, '>', 59), (3633, '<', 1326)]
+  [PASS] pub.test: unvalidated new tuple gets <= 3x, budget=false: visitor->relay from new tuple 1010 B, relay->new tuple 9156 B (7 datagrams), ratio 9.07 (backend alone: informational)
+  [PASS] caddy.test: NAT rebinding followed, budget=false: paths_added=1 GETs after rebind [Ok(200), Ok(200), Ok(200)] backend now sees n/a drop_budget=0
+    caddy.test black-hole trace (ms, > visitor->relay, < relay->visitor, bytes): [(0, '>', 45), (0, '<', 1200), (34, '>', 29), (34, '>', 26), (105, '>', 29), (105, '>', 26), (230, '>', 31), (230, '>', 26), (480, '>', 31), (480, '>', 26), (972, '>', 31), (972, '>', 26), (1952, '>', 31), (1952, '>', 26), (1954, '<', 1200), (3901, '>', 31), (3901, '>', 26), (3903, '<', 1200)]
+  [PASS] caddy.test: unvalidated new tuple gets <= 3x, budget=false: visitor->relay from new tuple 440 B, relay->new tuple 3600 B (3 datagrams), ratio 8.18 (backend alone: informational)
+  -- relay rebind budget: true
+  [PASS] pub.test: NAT rebinding followed, budget=true: paths_added=1 GETs after rebind [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")] backend now sees 127.0.0.1:64843 drop_budget=71 (informational)
+    pub.test black-hole trace (ms, > visitor->relay, < relay->visitor, bytes): [(0, '>', 48), (34, '>', 61), (34, '>', 31), (95, '>', 61), (95, '>', 31), (210, '>', 63), (210, '>', 31), (440, '>', 63), (440, '>', 31), (905, '>', 63), (905, '>', 31), (906, '<', 1326), (1818, '>', 63), (1818, '>', 31), (3627, '>', 63), (3627, '>', 31)]
+  [PASS] pub.test: unvalidated new tuple gets <= 3x, budget=true: visitor->relay from new tuple 702 B, relay->new tuple 1326 B (1 datagrams), ratio 1.89
+  [PASS] caddy.test: NAT rebinding followed, budget=true: paths_added=1 GETs after rebind [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")] backend now sees n/a drop_budget=83 (informational)
+    caddy.test black-hole trace (ms, > visitor->relay, < relay->visitor, bytes): [(0, '>', 50), (40, '>', 56), (40, '>', 50), (122, '>', 56), (122, '>', 50), (276, '>', 58), (276, '>', 50), (594, '>', 58), (594, '>', 50), (1212, '>', 58), (1212, '>', 50), (1214, '<', 1200), (2446, '>', 58), (2446, '>', 50)]
+  [PASS] caddy.test: unvalidated new tuple gets <= 3x, budget=true: visitor->relay from new tuple 694 B, relay->new tuple 1200 B (1 datagrams), ratio 1.73
+
+== tunnel-migration: Endpoint changes network while associations are live ==
+  [PASS] Tunnel connection migrates on the shared socket: tunnel peer 127.0.0.1:62806 -> 127.0.0.1:61367; same connection true; GETs [Ok(200), Ok(200), Ok(200)]; quinn-owned datagrams +714
+
+== browser: headless Chrome as a real HTTP/3 Visitor ==
+    dom: <html><head><meta name="color-scheme" content="light dark"></head><body><pre style="word-wrap: break-word; white-space: pre-wrap;">hello from quinn backend /</pre></body></html> 
+  [PASS] Chrome HTTP/3 via relay to pub.test: dom contains "hello from quinn backend": true; Chrome ClientHello datagrams [2]
+    dom: <html><head></head><body>hello from caddy</body></html> 
+  [PASS] Chrome HTTP/3 via relay to caddy.test: dom contains "hello from caddy": true; Chrome ClientHello datagrams [2]
+    relay: visitor sni=pub.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1203)
+    relay: visitor sni=caddy.test alpn=["h3"] ech=true datagrams=2 -> assoc 1 (ceiling 1414, need 1203)
+
+== teardown: one association ends, then the Tunnel ends ==
+  [PASS] closing one association leaves the other intact: B GETs 10/10 while A retired; relay assocs=1 endpoint assocs=1
+  [PASS] Tunnel loss retires every association, no forwarding elsewhere: B after tunnel loss: Err("deadline has elapsed"); retired=2 drop_no_tunnel=0 drop_unknown=15
+
+=== Summary ===
+PASS | tunnel over shared socket | error=None stats.tunnel_client_hello_datagrams=[2]
+PASS | tunnel ceiling reaches admission gate | at connect Some(1414), after 666ns Some(1414), need 1203
+PASS | quinn backend GET via relay | status=200 len=26 server=quinn-h3-backend
+PASS | quinn backend 300 KB GET | status=200 len=300000
+PASS | caddy (quic-go) GET via relay | status=200 len=16 server=Caddy
+PASS | caddy 300 KB GET | status=200 len=300000
+PASS | unauthorized hostname -> CRYPTO_ERROR 0x0170 | visitor saw ConnectionClosed(ConnectionClose { error_code: Code::crypto(70), frame_type: Some(CRYPTO), reason: b"" }); initial_close_sent=1
+PASS | backend Retry keeps packet ownership | get=Ok(200) retry_scids_learned=1 admitted=1 by_dcid=9
+PASS | several connections share one Visitor tuple | targets=["pub.test", "pub.test", "pub.test", "pub.test", "caddy.test", "caddy.test"] ok_per_conn=[10, 10, 10, 10, 10, 10] tuple=127.0.0.1:52450 admitted=6 drop_ambiguous=0 by_tuple=0
+PASS | CID rotation, 1 connection(s) on one tuple, fanout=false | ok_per_conn=[20]/20 learned_by_tuple=13 drop_ambiguous=0 fanout=0 dcids_per_assoc=[15]
+PASS | CID rotation, 3 connection(s) on one tuple, fanout=false | ok_per_conn=[2, 2, 2]/20 learned_by_tuple=1 drop_ambiguous=140 fanout=0 dcids_per_assoc=[3] (expected to break: informational)
+PASS | CID rotation, 3 connection(s) on one tuple, fanout=true | ok_per_conn=[20, 20, 20]/20 learned_by_tuple=0 drop_ambiguous=0 fanout=197 dcids_per_assoc=[2, 2, 2]
+PASS | configured alias SNI -> Tunnel | error=None
+PASS | unlisted alias SNI fails closed as a Visitor | error=Some("aborted by peer: the cryptographic handshake failed: error 112") initial_close_sent=1
+PASS | Public hostname equal to a Relay hostname is shadowed | visitor error=the cryptographic handshake failed: error 51: invalid peer certificate: BadSignature; tunnel classifications=2 admitted=0 => config must reject the overlap
+PASS | wildcard overlap fails closed without SO_REUSEADDR | ["0.0.0.0+127.0.0.1 reuse=false: second failed: address in use", "127.0.0.1+0.0.0.0 reuse=false: second failed: address in use", "0.0.0.0+0.0.0.0 reuse=false: second failed: address in use", "[::]+0.0.0.0 reuse=false: both bound", "0.0.0.0+127.0.0.1 reuse=true: both bound; datagram to 127.0.0.1 reached first=false second=true"]
+PASS | min_mtu 1200: two-way ceiling and inner PMTUD | relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+PASS | min_mtu 1200: Tunnel PMTU shrink to 1300 after admission | (relay, endpoint) ceilings after each GET [(Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410))]; existing assoc GETs [Ok(200), Ok(200), Ok(200), Ok(200), Ok(200), Ok(200)]; new Visitor Ok(200); relay admission_refused_ceiling=0 endpoint refused_ceiling=0 shim_dropped=430 (nondeterministic: informational)
+PASS | min_mtu 1280: two-way ceiling and inner PMTUD | relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+PASS | min_mtu 1280: Tunnel PMTU shrink to 1300 after admission | (relay, endpoint) ceilings after each GET [(Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410)), (Some(1414), Some(1410))]; existing assoc GETs [Ok(200), Ok(200), Ok(200), Ok(200), Ok(200), Ok(200)]; new Visitor Ok(200); relay admission_refused_ceiling=0 endpoint refused_ceiling=0 shim_dropped=445
+PASS | min_mtu 1200: two-way ceiling and inner PMTUD | relay->endpoint ceiling Some(1414), endpoint->relay Some(1410), need 1203; inner Visitor MTU settled at 1389; oversize drops relay=3 endpoint=3
+PASS | min_mtu 1200: Tunnel PMTU shrink to 1240 after admission | (relay, endpoint) ceilings after each GET [(Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158)), (Some(1414), Some(1158))]; existing assoc GETs [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")]; new Visitor Err("deadline has elapsed"); relay admission_refused_ceiling=0 endpoint refused_ceiling=3 shim_dropped=440
+PASS | pub.test: NAT rebinding followed, budget=false | paths_added=1 GETs after rebind [Ok(200), Ok(200), Ok(200)] backend now sees 127.0.0.1:60286 drop_budget=0
+PASS | pub.test: unvalidated new tuple gets <= 3x, budget=false | visitor->relay from new tuple 1010 B, relay->new tuple 9156 B (7 datagrams), ratio 9.07 (backend alone: informational)
+PASS | caddy.test: NAT rebinding followed, budget=false | paths_added=1 GETs after rebind [Ok(200), Ok(200), Ok(200)] backend now sees n/a drop_budget=0
+PASS | caddy.test: unvalidated new tuple gets <= 3x, budget=false | visitor->relay from new tuple 440 B, relay->new tuple 3600 B (3 datagrams), ratio 8.18 (backend alone: informational)
+PASS | pub.test: NAT rebinding followed, budget=true | paths_added=1 GETs after rebind [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")] backend now sees 127.0.0.1:64843 drop_budget=71 (informational)
+PASS | pub.test: unvalidated new tuple gets <= 3x, budget=true | visitor->relay from new tuple 702 B, relay->new tuple 1326 B (1 datagrams), ratio 1.89
+PASS | caddy.test: NAT rebinding followed, budget=true | paths_added=1 GETs after rebind [Err("deadline has elapsed"), Err("deadline has elapsed"), Err("deadline has elapsed")] backend now sees n/a drop_budget=83 (informational)
+PASS | caddy.test: unvalidated new tuple gets <= 3x, budget=true | visitor->relay from new tuple 694 B, relay->new tuple 1200 B (1 datagrams), ratio 1.73
+PASS | Tunnel connection migrates on the shared socket | tunnel peer 127.0.0.1:62806 -> 127.0.0.1:61367; same connection true; GETs [Ok(200), Ok(200), Ok(200)]; quinn-owned datagrams +714
+PASS | Chrome HTTP/3 via relay to pub.test | dom contains "hello from quinn backend": true; Chrome ClientHello datagrams [2]
+PASS | Chrome HTTP/3 via relay to caddy.test | dom contains "hello from caddy": true; Chrome ClientHello datagrams [2]
+PASS | closing one association leaves the other intact | B GETs 10/10 while A retired; relay assocs=1 endpoint assocs=1
+PASS | Tunnel loss retires every association, no forwarding elsewhere | B after tunnel loss: Err("deadline has elapsed"); retired=2 drop_no_tunnel=0 drop_unknown=15

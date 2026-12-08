@@ -1,0 +1,150 @@
+{
+  "profile": "constrained-all",
+  "netem": "delay 5ms rate 20mbit limit 200",
+  "caller_link": null,
+  "ping_ms": {
+    "caller-dest1": 13.536,
+    "caller-relay": 13.635,
+    "relay-dest1": 13.536
+  },
+  "paths": {
+    "quic-direct": {
+      "cold_ms": 55,
+      "idle": {
+        "echo": {
+          "rtt": {
+            "n": 192,
+            "p50": 13.13,
+            "p95": 15.53,
+            "p99": 15.82,
+            "max": 17.69
+          },
+          "fails": 0,
+          "stalls_over_1s": 0,
+          "connects": 1
+        },
+        "udp": {
+          "sent": 500,
+          "received": 499,
+          "loss_pct": 0.2,
+          "rtt": {
+            "n": 499,
+            "p50": 13.77,
+            "p95": 15.84,
+            "p99": 16.22,
+            "max": 16.45
+          },
+          "jitter_ms": 1.51,
+          "longest_loss_run_ms": 20
+        }
+      },
+      "loaded": {
+        "echo": {
+          "rtt": {
+            "n": 190,
+            "p50": 107.06,
+            "p95": 124.33,
+            "p99": 125.71,
+            "max": 233.39
+          },
+          "fails": 0,
+          "stalls_over_1s": 0,
+          "connects": 1
+        },
+        "udp": {
+          "sent": 1000,
+          "received": 999,
+          "loss_pct": 0.1,
+          "rtt": {
+            "n": 999,
+            "p50": 106.5,
+            "p95": 123.88,
+            "p99": 125.19,
+            "max": 125.65
+          },
+          "jitter_ms": 0.9,
+          "longest_loss_run_ms": 20
+        },
+        "bulk": {
+          "bytes": 55377920,
+          "secs": 23.44,
+          "mbps": 18.9
+        }
+      },
+      "cpu_pct": {
+        "relay": 0.0,
+        "dest1": 11.5,
+        "caller": 6.4
+      }
+    },
+    "nested": {
+      "cold_ms": 140,
+      "idle": {
+        "echo": {
+          "rtt": {
+            "n": 193,
+            "p50": 25.87,
+            "p95": 28.37,
+            "p99": 29.28,
+            "max": 29.75
+          },
+          "fails": 0,
+          "stalls_over_1s": 0,
+          "connects": 1
+        },
+        "udp": {
+          "sent": 500,
+          "received": 499,
+          "loss_pct": 0.2,
+          "rtt": {
+            "n": 499,
+            "p50": 25.87,
+            "p95": 28.66,
+            "p99": 29.36,
+            "max": 30.35
+          },
+          "jitter_ms": 1.8,
+          "longest_loss_run_ms": 20
+        }
+      },
+      "loaded": {
+        "echo": {
+          "rtt": {
+            "n": 180,
+            "p50": 109.11,
+            "p95": 148.37,
+            "p99": 154.58,
+            "max": 171.39
+          },
+          "fails": 0,
+          "stalls_over_1s": 0,
+          "connects": 1
+        },
+        "udp": {
+          "sent": 1000,
+          "received": 996,
+          "loss_pct": 0.4,
+          "rtt": {
+            "n": 996,
+            "p50": 109.3,
+            "p95": 149.25,
+            "p99": 155.52,
+            "max": 177.73
+          },
+          "jitter_ms": 1.92,
+          "longest_loss_run_ms": 40
+        },
+        "bulk": {
+          "bytes": 49938432,
+          "secs": 23.37,
+          "mbps": 17.1
+        }
+      },
+      "cpu_pct": {
+        "relay": 17.7,
+        "dest1": 20.2,
+        "caller": 9.7
+      }
+    }
+  }
+}

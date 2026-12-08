@@ -1,0 +1,75 @@
+H 1796724644870 lab up
+H 1796724650837 netem delay 5ms loss 1%
+H 1796724695497 loss1 quic-direct: idle echo p95 15.35 loaded p95 24.26 bulk 11.76 Mbps
+H 1796724736041 loss1 nested: idle echo p95 29.18 loaded p95 57.83 bulk 3.61 Mbps
+H 1796724737212 netem off
+H 1796724744134 netem delay 5ms rate 20mbit limit 200
+H 1796724787399 constrained-all quic-direct: idle echo p95 15.53 loaded p95 124.33 bulk 18.9 Mbps
+H 1796724823487 constrained-all nested: idle echo p95 28.37 loaded p95 148.37 bulk 17.1 Mbps
+H 1796724824658 netem off
+H 1796724831928 netem delay 5ms loss 1%
+H 1796724875552 loss1 quic-direct: idle echo p95 15.19 loaded p95 24.37 bulk 11.77 Mbps
+H 1796724920919 loss1 nested: idle echo p95 28.73 loaded p95 64.02 bulk 3.67 Mbps
+H 1796724922142 netem off
+H 1796724929022 netem delay 5ms rate 20mbit limit 200
+H 1796724971305 constrained-all quic-direct: idle echo p95 15.36 loaded p95 123.0 bulk 18.9 Mbps
+H 1796725006546 constrained-all nested: idle echo p95 28.53 loaded p95 184.77 bulk 17.08 Mbps
+H 1796725007717 netem off
+H 1796725014842 netem delay 5ms loss 1%
+H 1796725059309 loss1 quic-direct: idle echo p95 15.31 loaded p95 23.74 bulk 11.75 Mbps
+H 1796725107382 loss1 nested: idle echo p95 29.56 loaded p95 73.28 bulk 3.59 Mbps
+H 1796725108575 netem off
+H 1796725115564 netem delay 5ms rate 20mbit limit 200
+H 1796725157844 constrained-all quic-direct: idle echo p95 14.92 loaded p95 124.31 bulk 18.89 Mbps
+H 1796725193478 constrained-all nested: idle echo p95 28.67 loaded p95 204.38 bulk 17.09 Mbps
+H 1796725194739 netem off
+H 1796725201814 netem delay 5ms loss 1%
+H 1796725245977 loss1 quic-direct: idle echo p95 15.36 loaded p95 22.89 bulk 12.38 Mbps
+H 1796725292702 loss1 nested: idle echo p95 29.63 loaded p95 77.26 bulk 3.58 Mbps
+H 1796725293941 netem off
+H 1796725300987 netem delay 5ms rate 20mbit limit 200
+H 1796725343211 constrained-all quic-direct: idle echo p95 15.34 loaded p95 123.43 bulk 18.89 Mbps
+H 1796725379119 constrained-all nested: idle echo p95 25.44 loaded p95 213.18 bulk 17.1 Mbps
+H 1796725380457 netem off
+H 1796725518996 lab up
+H 1796725525189 netem delay 5ms loss 1%
+H 1796725566106 loss1 quic-direct: idle echo p95 13.33 loaded p95 22.16 bulk 365.16 Mbps
+H 1796725603252 loss1 nested: idle echo p95 25.26 loaded p95 525.14 bulk 10.97 Mbps
+H 1796725604558 netem off
+H 1796725611603 netem delay 5ms rate 20mbit limit 200
+H 1796725654208 constrained-all quic-direct: idle echo p95 15.1 loaded p95 41.2 bulk 18.88 Mbps
+H 1796725689367 constrained-all nested: idle echo p95 28.61 loaded p95 555.7 bulk 16.84 Mbps
+H 1796725690527 netem off
+H 1796725697683 netem delay 5ms loss 1%
+H 1796725738549 loss1 quic-direct: idle echo p95 15.27 loaded p95 14.32 bulk 361.27 Mbps
+H 1796725776198 loss1 nested: idle echo p95 28.87 loaded p95 703.73 bulk 9.6 Mbps
+H 1796725777408 netem off
+H 1796725784534 netem delay 5ms rate 20mbit limit 200
+H 1796725826837 constrained-all quic-direct: idle echo p95 15.17 loaded p95 66.61 bulk 18.81 Mbps
+H 1796725862391 constrained-all nested: idle echo p95 28.36 loaded p95 558.72 bulk 16.83 Mbps
+H 1796725863622 netem off
+H 1796725888927 lab up
+H 1796725894586 netem delay 5ms loss 1%
+H 1796725941693 loss1 nested: idle echo p95 29.87 loaded p95 63.93 bulk 3.66 Mbps
+H 1796725942880 netem off
+H 1796725949863 netem delay 5ms rate 20mbit limit 200
+H 1796725992804 constrained-all nested: idle echo p95 28.54 loaded p95 128.17 bulk 17.08 Mbps
+H 1796725994054 netem off
+H 1796726001010 netem delay 5ms loss 1%
+H 1796726044224 loss1 nested: idle echo p95 55.53 loaded p95 240.54 bulk 8.98 Mbps
+H 1796726045404 netem off
+H 1796726052350 netem delay 5ms rate 20mbit limit 200
+H 1796726095118 constrained-all nested: idle echo p95 28.89 loaded p95 362.13 bulk 16.61 Mbps
+H 1796726096329 netem off
+H 1796726103370 netem delay 5ms loss 1%
+H 1796726157589 loss1 nested: idle echo p95 29.15 loaded p95 54.76 bulk 3.72 Mbps
+H 1796726158802 netem off
+H 1796726165907 netem delay 5ms rate 20mbit limit 200
+H 1796726208714 constrained-all nested: idle echo p95 29.08 loaded p95 129.24 bulk 17.09 Mbps
+H 1796726209964 netem off
+H 1796726216839 netem delay 5ms loss 1%
+H 1796726262831 loss1 nested: idle echo p95 29.64 loaded p95 407.99 bulk 8.93 Mbps
+H 1796726264011 netem off
+H 1796726271254 netem delay 5ms rate 20mbit limit 200
+H 1796726314310 constrained-all nested: idle echo p95 28.72 loaded p95 311.86 bulk 16.52 Mbps
+H 1796726315484 netem off

@@ -988,6 +988,31 @@ async fn tcp_forward(ep: Arc<Ep>, listen: SocketAddr, dest: [u8; 32], service: S
                 Ok(x) => x,
                 Err(e) => return log(ROLE, format!("flow open failed: {e}")),
             };
+            if std::env::var("FLOW_PRIORITY").is_ok() {
+                // Experiment (#464 decision 2B): small flows first. A flow keeps priority 0
+                // until it has sent 64 KiB, then drops to -1 so bulk yields to interactive.
+                let (mut sr, mut sw) = sock.into_split();
+                let (mut s, mut r) = (s, r);
+                let up = async move {
+                    let mut buf = vec![0u8; 16384];
+                    let mut sent = 0usize;
+                    loop {
+                        let n = sr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = s.finish();
+                            return Ok::<_, std::io::Error>(());
+                        }
+                        s.write_all(&buf[..n]).await?;
+                        sent += n;
+                        if sent > 65536 {
+                            let _ = s.set_priority(-1);
+                        }
+                    }
+                };
+                let down = async move { tokio::io::copy(&mut r, &mut sw).await.map(|_| ()) };
+                let _ = tokio::join!(up, down);
+                return;
+            }
             let mut remote = tokio::io::join(r, s);
             if let Err(e) = tokio::io::copy_bidirectional(&mut sock, &mut remote).await {
                 log(ROLE, format!("tcp flow {service} ended: {e}"));

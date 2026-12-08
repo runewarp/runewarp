@@ -248,19 +248,19 @@ def perf(profile, spec, caller_spec: nil, secs: 20)
   sleep 1
   rtt = { 'caller-dest1' => ping_rtt('caller', DEST1), 'caller-relay' => ping_rtt('caller', RELAY), 'relay-dest1' => ping_rtt('relay', DEST1) }
   results = { 'profile' => profile, 'netem' => spec, 'caller_link' => caller_spec, 'ping_ms' => rtt, 'paths' => {} }
-  PATHS.each do |name, (host, echo, udp, bulk)|
+  PATHS.select { |n, _| ENV["ELP_PATHS"].nil? || ENV["ELP_PATHS"].split(",").include?(n) }.each do |name, (host, echo, udp, bulk)|
     # Cold connection: first TCP echo through the path (opens the link for Endpoint paths).
     cold = JSON.parse(dx('caller', "elp once #{host}:#{echo}").lines.last)
     idle = run_probe("--echo #{host}:#{echo} --udp #{host}:#{udp} --secs 10")
     t0 = cpu_ticks
-    loaded = run_probe("--echo #{host}:#{echo} --udp #{host}:#{udp} --bulk #{host}:#{bulk} --dir down --secs #{secs}")
+    loaded = run_probe("--echo #{host}:#{echo} --udp #{host}:#{udp} --bulk #{host}:#{bulk} --dir #{ENV["ELP_DIR"] || "down"} --secs #{secs}")
     t1 = cpu_ticks
     cpu = t1.to_h { |k, v| [k, ((v - t0[k]) / secs.to_f).round(1)] } # percent of one core (100 ticks/s)
     results['paths'][name] = { 'cold_ms' => cold['ms'], 'idle' => idle, 'loaded' => loaded, 'cpu_pct' => cpu }
     note "#{profile} #{name}: idle echo p95 #{idle.dig('echo', 'rtt', 'p95')} loaded p95 #{loaded.dig('echo', 'rtt', 'p95')} bulk #{loaded.dig('bulk', 'mbps')} Mbps"
   end
   netem(nil)
-  dir = File.join(OUT, "perf-#{profile}")
+  dir = File.join(OUT, "perf-#{profile}#{ENV["ELP_TAG"]}")
   save_logs(dir)
   File.write(File.join(dir, 'result.json'), JSON.pretty_generate(results))
   results
@@ -505,6 +505,7 @@ when 'perf'
     'loss1' => ['delay 5ms loss 1%', nil],
     'loss3' => ['delay 5ms loss 3%', nil],
     'constrained' => ['delay 5ms', 'delay 5ms rate 20mbit limit 200'],
+    'constrained-all' => ['delay 5ms rate 20mbit limit 200', nil],
   }
   profiles.select { |k, _| which == 'all' || which.split(',').include?(k) }.each { |k, (s, c)| perf(k, s, caller_spec: c) }
 when 'floor' then floor(*[ARGV[0]&.split(','), ARGV[1]&.split(',')&.map(&:to_i)].compact)

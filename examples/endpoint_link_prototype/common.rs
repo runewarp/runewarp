@@ -339,6 +339,9 @@ pub fn link_transport(upper_bound: u16) -> Arc<quinn::TransportConfig> {
     t.max_concurrent_uni_streams(8u32.into());
     t.keep_alive_interval(Some(env_secs("LINK_KEEPALIVE", 5)));
     t.max_idle_timeout(Some(env_secs("LINK_IDLE", 20).try_into().unwrap()));
+    if std::env::var("LINK_CC").as_deref() == Ok("bbr") {
+        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     Arc::new(t)
 }
 

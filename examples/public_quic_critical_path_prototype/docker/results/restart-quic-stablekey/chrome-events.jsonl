@@ -1,0 +1,18 @@
+{"at":1796717939457,"t":0,"msg":"START restart Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796717939465,"t":8,"msg":"pre 0 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":8,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796717939975,"t":519,"msg":"pre 1 {\"ok\":true,\"status\":200,\"ttfb\":10,\"ms\":10,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717939976,"t":519,"msg":"MARK BIG_START"}
+{"at":1796717939981,"t":524,"msg":"big headers {\"status\":200,\"ttfb\":5}"}
+{"at":1796717943053,"t":3597,"msg":"probe 3 {\"ok\":true,\"status\":200,\"ttfb\":77,\"ms\":77,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717944976,"t":5520,"msg":"big progress {\"bytes\":11518116,\"mbps\":18.47}"}
+{"at":1796717945289,"t":5832,"msg":"big done {\"ok\":false,\"err\":\"TypeError: network error\",\"ms\":5313,\"bytes\":12236254,\"proto\":\"h3\"}"}
+{"at":1796717945982,"t":6525,"msg":"probe 6 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":2,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717949738,"t":10442,"msg":"probe 9 {\"ok\":true,\"status\":200,\"ttfb\":921,\"ms\":921,\"bytes\":1024,\"proto\":\"\"}"}
+{"at":1796717951831,"t":12536,"msg":"probe 12 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717954835,"t":15539,"msg":"probe 15 {\"ok\":true,\"status\":200,\"ttfb\":8,\"ms\":8,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717957833,"t":18538,"msg":"probe 18 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717960669,"t":21534,"msg":"probe 21 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717963665,"t":24530,"msg":"probe 24 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717966667,"t":27532,"msg":"probe 27 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717969507,"t":30533,"msg":"probe 30 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":7,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717969507,"t":30533,"msg":"DONE"}

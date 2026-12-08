@@ -1,0 +1,17 @@
+T 1796716224538 relay listening udp+tcp 0.0.0.0:443
+T 1796716224643 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716225065 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1515
+T 1796716225166 relay log tunnel WebTransport session from 10.82.0.2:42500
+T 1796716225166 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716228447 relay log visitor sni=c1.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1253)
+T 1796716228447 relay log assoc 0 (c1.lab.test) retired: endpoint close
+T 1796716228447 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250] backend_initials=[]
+T 1796716229379 relay log visitor sni=c1.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 1 (ceiling 1414, need 1253)
+T 1796716229379 relay log assoc 1 (c1.lab.test) retired: endpoint close
+T 1796716229379 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250] backend_initials=[]
+T 1796716232481 relay log visitor sni=c1.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 2 (ceiling 1414, need 1253)
+T 1796716232481 relay log assoc 2 (c1.lab.test) retired: endpoint close
+T 1796716232481 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=3 visitor_initials=[1250, 1250, 1250] backend_initials=[]
+T 1796716233323 relay log visitor sni=c1.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 3 (ceiling 1414, need 1253)
+T 1796716233323 relay log assoc 3 (c1.lab.test) retired: endpoint close
+T 1796716233323 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=4 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=4 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[]

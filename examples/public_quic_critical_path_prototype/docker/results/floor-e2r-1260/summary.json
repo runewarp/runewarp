@@ -1,0 +1,18 @@
+{
+  "trial": "floor-e2r-1260",
+  "tunnel": true,
+  "relay": "ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=4 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=4 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[]",
+  "endpoint": "ceiling=1188 mtu=1230 black_holes=0 lost_pkts=0 probes=10/9 rtt_ms=3 assocs=0 refused_ceiling=4 drop_too_large=0 to_backend=0 from_backend=0 closed=0",
+  "chrome": [
+    "small {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4007,\"bytes\":0,\"proto\":\"\"}",
+    "mid {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4007,\"bytes\":0,\"proto\":\"\"}"
+  ],
+  "counters": {
+    "frags": 0,
+    "nodf_udp": 0,
+    "r2e_pkts": 39,
+    "e2r_pkts": 45,
+    "r2e_drop": 0,
+    "e2r_drop": 9
+  }
+}

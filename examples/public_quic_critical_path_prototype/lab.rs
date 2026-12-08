@@ -33,6 +33,15 @@ impl Cert {
             key: cert.signing_key.serialize_der(),
         }
     }
+    pub fn from_der(der: Vec<u8>, key: Vec<u8>) -> Self {
+        Self {
+            der: CertificateDer::from(der),
+            key,
+        }
+    }
+    pub fn key_der(&self) -> &[u8] {
+        &self.key
+    }
     fn key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
     }

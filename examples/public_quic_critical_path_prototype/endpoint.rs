@@ -7,11 +7,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+use crate::carrier::{self, Carrier, ClientSession, ControlWrite, Sent};
 use crate::relay::{frame, framing_len, unframe};
 
 /// Largest server Initial seen from a real backend (quic-go pads to 1280). The Endpoint cannot
@@ -59,9 +59,11 @@ struct State {
 pub struct EndpointSide {
     pub endpoint: quinn::Endpoint,
     pub conn: quinn::Connection,
+    pub carrier: Arc<Carrier>,
+    pub session: Arc<ClientSession>,
     services: HashMap<String, SocketAddr>,
     state: Arc<Mutex<State>>,
-    control: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+    control: ControlWrite,
 }
 
 const PENDING_LIMIT: usize = 8;
@@ -74,14 +76,21 @@ impl EndpointSide {
         services: HashMap<String, SocketAddr>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = endpoint.connect(relay, relay_hostname)?.await?;
-        let (mut send, recv) = conn.open_bi().await?;
-        send.write_all(b"HELLO\n").await?;
+        let (established, session) = carrier::connect(conn.clone(), relay_hostname).await?;
+        let carrier::Established {
+            carrier,
+            mut reader,
+            control_write,
+            control_read: recv,
+        } = established;
         let side = Arc::new(Self {
             endpoint,
             conn: conn.clone(),
+            carrier,
+            session,
             services,
             state: Arc::new(Mutex::new(State::default())),
-            control: Arc::new(tokio::sync::Mutex::new(send)),
+            control: control_write,
         });
         let control_side = side.clone();
         tokio::spawn(async move {
@@ -102,8 +111,8 @@ impl EndpointSide {
         });
         let datagram_side = side.clone();
         tokio::spawn(async move {
-            while let Ok(datagram) = datagram_side.conn.read_datagram().await {
-                datagram_side.inbound(&datagram).await;
+            while let Ok(datagram) = reader.read_datagram().await {
+                datagram_side.inbound(datagram.payload()).await;
             }
             // Tunnel loss retires every association.
             datagram_side.state.lock().unwrap().assocs.clear();
@@ -119,10 +128,10 @@ impl EndpointSide {
     /// loss on a shrunk path and runs black-hole detection deterministically.
     pub fn blast(&self, count: usize) {
         for _ in 0..count {
-            if let Some(max) = self.conn.max_datagram_size() {
+            if let Some(max) = self.carrier.ceiling() {
                 let mut filler = frame(1 << 29, 0, &[]);
-                filler.resize(max, 0);
-                let _ = self.conn.send_datagram(Bytes::from(filler));
+                filler.resize(max - 1, 0);
+                let _ = self.carrier.send(filler);
             }
         }
     }
@@ -137,7 +146,7 @@ impl EndpointSide {
             .get(sni)
             .or_else(|| self.services.get("*"))
             .copied();
-        let ceiling = self.conn.max_datagram_size().unwrap_or(0);
+        let ceiling = self.carrier.ceiling().unwrap_or(0);
         let refuse = {
             let mut state = self.state.lock().unwrap();
             match backend {
@@ -145,7 +154,7 @@ impl EndpointSide {
                     state.stats.no_service += 1;
                     Some("no-service")
                 }
-                Some(_) if ceiling < BACKEND_INITIAL_FLOOR + framing_len(id, 0) => {
+                Some(_) if ceiling < gate_floor() + framing_len(id, 0) => {
                     state.stats.refused_ceiling += 1;
                     Some("ceiling")
                 }
@@ -217,7 +226,14 @@ impl EndpointSide {
             };
             let backend = assoc.backend;
             if !assoc.paths.contains_key(&path) {
-                let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let bind: SocketAddr = if backend.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                }
+                .parse()
+                .unwrap();
+                let std_socket = std::net::UdpSocket::bind(bind).unwrap();
                 std_socket.set_nonblocking(true).unwrap();
                 let socket = Arc::new(UdpSocket::from_std(std_socket).unwrap());
                 let task = tokio::spawn(backend_reader(
@@ -225,7 +241,7 @@ impl EndpointSide {
                     backend,
                     id,
                     path,
-                    self.conn.clone(),
+                    self.carrier.clone(),
                     self.state.clone(),
                 ));
                 assoc.paths.insert(path, Path { socket, task });
@@ -247,7 +263,7 @@ async fn backend_reader(
     backend: SocketAddr,
     id: u64,
     path: u64,
-    conn: quinn::Connection,
+    carrier: Arc<Carrier>,
     state: Arc<Mutex<State>>,
 ) {
     let mut buf = vec![0u8; 65_536];
@@ -259,11 +275,19 @@ async fn backend_reader(
             continue; // backend replies stay inside their association
         }
         let framed = frame(id, path, &buf[..len]);
-        let result = conn.send_datagram(Bytes::from(framed));
+        let result = carrier.send(framed);
         let mut state = state.lock().unwrap();
         state.stats.from_backend += 1;
-        if let Err(quinn::SendDatagramError::TooLarge) = result {
+        if let Sent::TooLarge = result {
             state.stats.drop_too_large += 1;
         }
     }
+}
+
+/// Lab override for the Endpoint-direction admission floor (default 1280).
+fn gate_floor() -> usize {
+    std::env::var("ENDPOINT_GATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(BACKEND_INITIAL_FLOOR)
 }

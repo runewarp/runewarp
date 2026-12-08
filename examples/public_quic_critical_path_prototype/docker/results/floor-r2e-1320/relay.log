@@ -1,0 +1,14 @@
+T 1796716053078 relay listening udp+tcp 0.0.0.0:443
+T 1796716053189 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716053614 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1520
+T 1796716053715 relay log tunnel WebTransport session from 10.82.0.2:46341
+T 1796716053715 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/5 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716053816 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/6 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716057112 relay log visitor sni=c1.lab.test refused: tunnel datagram ceiling 1224 < 1253
+T 1796716057112 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/6 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=1 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250] backend_initials=[]
+T 1796716057917 relay log visitor sni=c1.lab.test refused: tunnel datagram ceiling 1224 < 1253
+T 1796716057917 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/6 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=2 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250] backend_initials=[]
+T 1796716061004 relay log visitor sni=c1.lab.test refused: tunnel datagram ceiling 1224 < 1253
+T 1796716061004 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/6 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=3 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250, 1250] backend_initials=[]
+T 1796716061934 relay log visitor sni=c1.lab.test refused: tunnel datagram ceiling 1224 < 1253
+T 1796716061934 relay ceiling=1224 mtu=1262 black_holes=0 lost_pkts=0 probes=7/6 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=4 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[]

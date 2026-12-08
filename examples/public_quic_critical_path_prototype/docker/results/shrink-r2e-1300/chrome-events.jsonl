@@ -1,0 +1,35 @@
+{"at":1796716516047,"t":0,"msg":"START shrink Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796716516059,"t":12,"msg":"warm {\"ok\":true,\"status\":200,\"ttfb\":12,\"ms\":12,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796716516059,"t":12,"msg":"MARK BIG_START"}
+{"at":1796716516063,"t":16,"msg":"big headers {\"status\":200,\"ttfb\":4}"}
+{"at":1796716520943,"t":5013,"msg":"big progress {\"bytes\":4593029,\"mbps\":7.37}"}
+{"at":1796716525942,"t":10013,"msg":"big progress {\"bytes\":9210566,\"mbps\":7.38}"}
+{"at":1796716529830,"t":14014,"msg":"probe c1 10 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4002,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716530829,"t":15013,"msg":"big progress {\"bytes\":13821522,\"mbps\":7.4}"}
+{"at":1796716535829,"t":20013,"msg":"big progress {\"bytes\":18433543,\"mbps\":7.35}"}
+{"at":1796716539714,"t":24015,"msg":"probe c2 20 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4003,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716540712,"t":25013,"msg":"big progress {\"bytes\":23049694,\"mbps\":7.4}"}
+{"at":1796716545712,"t":30013,"msg":"big progress {\"bytes\":27604439,\"mbps\":7.28}"}
+{"at":1796716550596,"t":35013,"msg":"big progress {\"bytes\":32156440,\"mbps\":7.3}"}
+{"at":1796716554598,"t":39015,"msg":"probe c3 35 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4003,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716555596,"t":40013,"msg":"big progress {\"bytes\":36708434,\"mbps\":7.28}"}
+{"at":1796716560491,"t":45013,"msg":"big progress {\"bytes\":41259049,\"mbps\":7.28}"}
+{"at":1796716565490,"t":50013,"msg":"big progress {\"bytes\":45811043,\"mbps\":7.29}"}
+{"at":1796716569368,"t":54016,"msg":"probe c4 50 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4004,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716570364,"t":55013,"msg":"big progress {\"bytes\":50361986,\"mbps\":7.29}"}
+{"at":1796716575364,"t":60013,"msg":"big progress {\"bytes\":54915359,\"mbps\":7.29}"}
+{"at":1796716580230,"t":65013,"msg":"big progress {\"bytes\":59465965,\"mbps\":7.29}"}
+{"at":1796716585230,"t":70013,"msg":"big progress {\"bytes\":64016580,\"mbps\":7.3}"}
+{"at":1796716589092,"t":74013,"msg":"probe c5 70 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4001,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716590091,"t":75013,"msg":"big progress {\"bytes\":68565825,\"mbps\":7.29}"}
+{"at":1796716595092,"t":80013,"msg":"big progress {\"bytes\":73115061,\"mbps\":7.28}"}
+{"at":1796716599954,"t":85013,"msg":"big progress {\"bytes\":77667055,\"mbps\":7.27}"}
+{"at":1796716604954,"t":90013,"msg":"big progress {\"bytes\":82217670,\"mbps\":7.28}"}
+{"at":1796716608819,"t":94016,"msg":"probe c6 90 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4004,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716609816,"t":95013,"msg":"big progress {\"bytes\":86771043,\"mbps\":7.26}"}
+{"at":1796716614816,"t":100013,"msg":"big progress {\"bytes\":91325795,\"mbps\":7.26}"}
+{"at":1796716619680,"t":105013,"msg":"big progress {\"bytes\":95879168,\"mbps\":7.27}"}
+{"at":1796716624680,"t":110013,"msg":"big progress {\"bytes\":100431481,\"mbps\":7.28}"}
+{"at":1796716628522,"t":114016,"msg":"probe c7 110 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4004,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716629380,"t":114874,"msg":"big done {\"ok\":true,\"ms\":114862,\"bytes\":104857600,\"proto\":\"h3\"}"}
+{"at":1796716629380,"t":114874,"msg":"DONE"}

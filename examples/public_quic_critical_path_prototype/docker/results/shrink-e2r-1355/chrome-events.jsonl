@@ -1,0 +1,50 @@
+{"at":1796716294591,"t":0,"msg":"START shrink Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796716294603,"t":13,"msg":"warm {\"ok\":true,\"status\":200,\"ttfb\":12,\"ms\":12,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796716294603,"t":13,"msg":"MARK BIG_START"}
+{"at":1796716294607,"t":16,"msg":"big headers {\"status\":200,\"ttfb\":4}"}
+{"at":1796716299475,"t":5013,"msg":"big progress {\"bytes\":4594415,\"mbps\":7.38}"}
+{"at":1796716304477,"t":10014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716308371,"t":14023,"msg":"probe c1 10 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4009,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716309362,"t":15014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716314362,"t":20013,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716318257,"t":24024,"msg":"probe c2 20 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4011,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716319247,"t":25013,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716324248,"t":30014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716329137,"t":35017,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716333144,"t":39024,"msg":"probe c3 35 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4007,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716334135,"t":40014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716339030,"t":45024,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716344019,"t":50013,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716347911,"t":54018,"msg":"probe c4 50 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4006,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796716348915,"t":55022,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716353911,"t":60019,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716358743,"t":65015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716363742,"t":70014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716364666,"t":70938,"msg":"probe c5 70 {\"ok\":true,\"status\":200,\"ttfb\":923,\"ms\":924,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716368620,"t":75021,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716373618,"t":80019,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716378502,"t":85016,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716383501,"t":90015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716383520,"t":90034,"msg":"probe c6 90 {\"ok\":true,\"status\":200,\"ttfb\":19,\"ms\":19,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716388391,"t":95019,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716393387,"t":100015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716398274,"t":105017,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716403273,"t":110015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716403291,"t":110034,"msg":"probe c7 110 {\"ok\":true,\"status\":200,\"ttfb\":19,\"ms\":19,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716408178,"t":115023,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716413171,"t":120016,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716418168,"t":125013,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716423169,"t":130014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716428174,"t":135019,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716433175,"t":140021,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716438176,"t":145022,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716443171,"t":150016,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716448039,"t":155014,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716453041,"t":160016,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716457928,"t":165019,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716462925,"t":170017,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716467926,"t":175017,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716472807,"t":180013,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716477809,"t":185015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716482691,"t":190015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}
+{"at":1796716487691,"t":195015,"msg":"big progress {\"bytes\":4920716,\"mbps\":0}"}

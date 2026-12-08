@@ -1,0 +1,47 @@
+T 1796717238532 relay listening udp+tcp 0.0.0.0:443
+T 1796717238634 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717239046 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1516
+T 1796717239046 relay log tunnel WebTransport session from 10.82.0.2:38302
+T 1796717239046 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717241570 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1253)
+T 1796717241570 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=22 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717244600 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 1 (ceiling 1414, need 1253)
+T 1796717244600 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=72 assocs=2 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796717244701 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=74 assocs=2 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 39, 39]
+T 1796717248789 relay listening udp+tcp 0.0.0.0:443
+T 1796717248897 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717250255 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=2 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717250459 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=2 drop_no_tunnel=1 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717251290 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=2 drop_no_tunnel=2 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717254000 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=4 drop_no_tunnel=2 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717256476 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=4 drop_no_tunnel=3 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717257305 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=4 drop_no_tunnel=4 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717261224 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=4 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717262256 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=5 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717263182 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=6 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717268119 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=7 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717269065 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=8 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717274080 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=9 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717275024 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=10 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717275977 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=10 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717279993 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=11 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717280936 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=12 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717286001 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=13 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717286932 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=14 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717291840 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=15 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717292761 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=16 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717297793 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=17 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717298561 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=18 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717303612 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=18 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717303718 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=19 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717304551 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=20 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717305274 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717306441 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1516
+T 1796717306548 relay log tunnel WebTransport session from 10.82.0.2:44427
+T 1796717306548 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717309517 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1253)
+T 1796717309517 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717314543 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717319640 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717324670 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717329711 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=10 drop_no_tunnel=20 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]

@@ -1,0 +1,30 @@
+T 1796717571116 endpoint tunnel WebTransport session up in 59 ms
+T 1796717571217 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=12 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717574246 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=6 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717579185 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=2 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717584271 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=282 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717589190 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717594249 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717599147 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717604228 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717609141 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717614199 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717619083 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717624182 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717629105 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717634161 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717639079 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717644146 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=489 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796717648425 endpoint tunnel closed: Some(TimedOut); reconnecting
+T 1796717648958 endpoint tunnel WebTransport session up in 30 ms
+T 1796717649062 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=10 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717654122 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=6 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717659037 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=4 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717664122 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=4 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717669035 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=5 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717674122 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=4 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717679009 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=4 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717684094 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=4 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717688961 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=3 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717693989 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=3 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796717698872 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=2 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0

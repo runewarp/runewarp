@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, Runtime, UdpPoller};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::carrier::{self, Carrier, ControlWrite, Sent};
 use crate::wire::{self, LongType};
 
 pub const TUNNEL_CID_LEN: usize = 12;
@@ -152,6 +152,8 @@ pub struct Stats {
     pub drop_budget: u64,
     pub fanout: u64,
     pub paths_evicted: u64,
+    /// Received GRO batches (more than one datagram per read) split by the demux.
+    pub gro_batches: u64,
     /// Largest datagram of each admitted Visitor Initial flight.
     pub visitor_initial_sizes: Vec<usize>,
     /// First backend datagram carrying a server Initial, per association.
@@ -201,8 +203,8 @@ struct Pending {
 }
 
 struct Tunnel {
-    conn: quinn::Connection,
-    control: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+    carrier: Arc<Carrier>,
+    control: ControlWrite,
 }
 
 #[derive(Default)]
@@ -233,6 +235,9 @@ pub struct Relay {
     pub addr: SocketAddr,
     pub endpoint: quinn::Endpoint,
     socket: Arc<UdpSocket>,
+    /// quinn-udp state for the shared socket. Quinn enables UDP GRO on it (Linux), so the demux
+    /// must read with segment metadata and split each batch by stride.
+    udp_state: quinn::udp::UdpSocketState,
     key: [u8; 32],
     config: RelayConfig,
     state: Mutex<State>,
@@ -240,7 +245,6 @@ pub struct Relay {
 
 pub fn frame(assoc: u64, path: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 8);
-    wire::write_varint(&mut out, 0); // WebTransport Quarter Stream ID for session stream 0
     wire::write_varint(&mut out, assoc);
     wire::write_varint(&mut out, path);
     out.extend_from_slice(payload);
@@ -249,14 +253,14 @@ pub fn frame(assoc: u64, path: u64, payload: &[u8]) -> Vec<u8> {
 
 pub fn unframe(datagram: &[u8]) -> Option<(u64, u64, &[u8])> {
     let mut pos = 0;
-    wire::read_varint(datagram, &mut pos)?;
     let assoc = wire::read_varint(datagram, &mut pos)?;
     let path = wire::read_varint(datagram, &mut pos)?;
     Some((assoc, path, &datagram[pos..]))
 }
 
+/// Tunnel framing per inner packet, including h3's 1-byte Quarter Stream ID.
 pub fn framing_len(assoc: u64, path: u64) -> usize {
-    frame(assoc, path, &[]).len()
+    1 + frame(assoc, path, &[]).len()
 }
 
 impl Relay {
@@ -267,7 +271,17 @@ impl Relay {
     ) -> io::Result<Arc<Self>> {
         std_socket.set_nonblocking(true)?;
         let addr = std_socket.local_addr()?;
-        let key: [u8; 32] = rand::random();
+        // LAB_RELAY_KEY (64 hex) keeps the CID tag key and stateless-reset key across restarts.
+        let key: [u8; 32] = std::env::var("LAB_RELAY_KEY")
+            .ok()
+            .map(|hex| {
+                (0..32)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap()
+            })
+            .unwrap_or_else(rand::random);
         let sender = quinn::TokioRuntime.wrap_udp_socket(std_socket.try_clone()?)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let demuxed = Arc::new(DemuxedSocket {
@@ -275,7 +289,11 @@ impl Relay {
             rx: Mutex::new(rx),
             local: addr,
         });
-        let mut endpoint_config = quinn::EndpointConfig::default();
+        let mut endpoint_config = if std::env::var("LAB_RELAY_KEY").is_ok() {
+            quinn::EndpointConfig::new(Arc::new(ResetKey(key)))
+        } else {
+            quinn::EndpointConfig::default()
+        };
         endpoint_config.cid_generator(move || Box::new(TaggedCidGenerator(key)));
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             endpoint_config,
@@ -283,11 +301,13 @@ impl Relay {
             demuxed,
             Arc::new(quinn::TokioRuntime),
         )?;
+        let udp_state = quinn::udp::UdpSocketState::new((&std_socket).into())?;
         let socket = Arc::new(UdpSocket::from_std(std_socket)?);
         let relay = Arc::new(Self {
             addr,
             endpoint,
             socket,
+            udp_state,
             key,
             config,
             state: Mutex::new(State::default()),
@@ -322,10 +342,7 @@ impl Relay {
 
     pub fn tunnel_ceiling(&self) -> Option<usize> {
         let state = self.state.lock().unwrap();
-        state
-            .tunnel
-            .as_ref()
-            .and_then(|t| t.conn.max_datagram_size())
+        state.tunnel.as_ref().and_then(|t| t.carrier.ceiling())
     }
 
     pub fn tunnel_connection(&self) -> Option<quinn::Connection> {
@@ -334,7 +351,16 @@ impl Relay {
             .unwrap()
             .tunnel
             .as_ref()
-            .map(|t| t.conn.clone())
+            .map(|t| t.carrier.conn.clone())
+    }
+
+    pub fn carrier(&self) -> Option<Arc<Carrier>> {
+        self.state
+            .lock()
+            .unwrap()
+            .tunnel
+            .as_ref()
+            .map(|t| t.carrier.clone())
     }
 
     fn log(state: &mut State, line: String) {
@@ -346,18 +372,32 @@ impl Relay {
             let relay = self.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                let Ok((send, recv)) = conn.accept_bi().await else {
-                    return;
+                let established = match carrier::accept(conn.clone()).await {
+                    Ok(established) => established,
+                    Err(err) => {
+                        let mut state = relay.state.lock().unwrap();
+                        Self::log(
+                            &mut state,
+                            format!("tunnel WebTransport setup failed: {err}"),
+                        );
+                        return;
+                    }
                 };
+                let carrier::Established {
+                    carrier,
+                    mut reader,
+                    control_write,
+                    control_read: recv,
+                } = established;
                 {
                     let mut state = relay.state.lock().unwrap();
                     state.tunnel = Some(Tunnel {
-                        conn: conn.clone(),
-                        control: Arc::new(tokio::sync::Mutex::new(send)),
+                        carrier: carrier.clone(),
+                        control: control_write,
                     });
                     Self::log(
                         &mut state,
-                        format!("tunnel connected from {}", conn.remote_address()),
+                        format!("tunnel WebTransport session from {}", conn.remote_address()),
                     );
                 }
                 let control_relay = relay.clone();
@@ -374,8 +414,8 @@ impl Relay {
                     }
                 });
                 loop {
-                    match conn.read_datagram().await {
-                        Ok(datagram) => relay.handle_return(&datagram).await,
+                    match reader.read_datagram().await {
+                        Ok(datagram) => relay.handle_return(datagram.payload()).await,
                         Err(err) => {
                             let mut state = relay.state.lock().unwrap();
                             let ids: Vec<u64> = state.assocs.keys().copied().collect();
@@ -385,7 +425,7 @@ impl Relay {
                             if state
                                 .tunnel
                                 .as_ref()
-                                .is_some_and(|t| t.conn.stable_id() == conn.stable_id())
+                                .is_some_and(|t| t.carrier.conn.stable_id() == conn.stable_id())
                             {
                                 state.tunnel = None;
                             }
@@ -454,36 +494,54 @@ impl Relay {
 
     async fn demux(self: Arc<Self>, quinn_tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>) {
         let mut buf = vec![0u8; 65_536];
+        let mut batches = 0u64;
         loop {
-            let Ok((len, src)) = self.socket.recv_from(&mut buf).await else {
-                return;
-            };
-            let datagram = buf[..len].to_vec();
-            let actions = self.classify(datagram, src);
-            for action in actions {
-                match action {
-                    Action::Quinn(d) => {
-                        let _ = quinn_tx.send((d, src));
-                    }
-                    Action::Tunnel(conn, d) => {
-                        if let Err(quinn::SendDatagramError::TooLarge) =
-                            conn.send_datagram(Bytes::from(d))
-                        {
-                            self.state.lock().unwrap().stats.drop_too_large += 1;
+            let mut meta = [RecvMeta::default()];
+            let received = self
+                .socket
+                .async_io(tokio::io::Interest::READABLE, || {
+                    let mut bufs = [IoSliceMut::new(&mut buf)];
+                    self.udp_state
+                        .recv((&*self.socket).into(), &mut bufs, &mut meta)
+                })
+                .await;
+            if received.is_err() {
+                continue;
+            }
+            let (len, stride, src) = (meta[0].len, meta[0].stride.max(1), meta[0].addr);
+            if len > stride {
+                batches += 1;
+                self.state.lock().unwrap().stats.gro_batches = batches;
+            }
+            for datagram in buf[..len]
+                .chunks(stride)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+            {
+                let actions = self.classify(datagram, src);
+                for action in actions {
+                    match action {
+                        Action::Quinn(d) => {
+                            let _ = quinn_tx.send((d, src));
                         }
-                    }
-                    Action::Reply(d) => {
-                        let _ = self.socket.send_to(&d, src).await;
-                    }
-                    Action::Open(control, id, sni) => {
-                        // Lifecycle goes on the reliable control stream; packets may beat it.
-                        tokio::spawn(async move {
-                            let _ = control
-                                .lock()
-                                .await
-                                .write_all(format!("OPEN {id} {sni}\n").as_bytes())
-                                .await;
-                        });
+                        Action::Tunnel(carrier, d) => {
+                            if let Sent::TooLarge = carrier.send(d) {
+                                self.state.lock().unwrap().stats.drop_too_large += 1;
+                            }
+                        }
+                        Action::Reply(d) => {
+                            let _ = self.socket.send_to(&d, src).await;
+                        }
+                        Action::Open(control, id, sni) => {
+                            // Lifecycle goes on the reliable control stream; packets may beat it.
+                            tokio::spawn(async move {
+                                let _ = control
+                                    .lock()
+                                    .await
+                                    .write_all(format!("OPEN {id} {sni}\n").as_bytes())
+                                    .await;
+                            });
+                        }
                     }
                 }
             }
@@ -587,7 +645,7 @@ impl Relay {
         let initial = pending.datagrams.iter().map(|d| d.len()).max().unwrap_or(0);
         state.stats.visitor_initial_sizes.push(initial);
         let need = initial.max(MIN_INNER) + framing_len(id, 0);
-        let ceiling = tunnel.conn.max_datagram_size().unwrap_or(0);
+        let ceiling = tunnel.carrier.ceiling().unwrap_or(0);
         if ceiling < need {
             state.stats.admission_refused_ceiling += 1;
             Self::log(
@@ -597,7 +655,7 @@ impl Relay {
             return vec![];
         }
         state.next_assoc += 1;
-        let conn = tunnel.conn.clone();
+        let conn = tunnel.carrier.clone();
         let control = tunnel.control.clone();
         state.assocs.insert(
             id,
@@ -688,7 +746,7 @@ impl Relay {
         datagram: Vec<u8>,
         by_dcid: bool,
     ) -> Vec<Action> {
-        let Some(conn) = state.tunnel.as_ref().map(|t| t.conn.clone()) else {
+        let Some(conn) = state.tunnel.as_ref().map(|t| t.carrier.clone()) else {
             state.stats.drop_no_tunnel += 1;
             return vec![];
         };
@@ -798,7 +856,37 @@ impl Relay {
 
 enum Action {
     Quinn(Vec<u8>),
-    Tunnel(quinn::Connection, Vec<u8>),
+    Tunnel(Arc<Carrier>, Vec<u8>),
     Reply(Vec<u8>),
-    Open(Arc<tokio::sync::Mutex<quinn::SendStream>>, u64, String),
+    Open(ControlWrite, u64, String),
+}
+
+/// Lab stateless-reset key derived from the persistent Relay key (keyed SHA-256, not HMAC).
+struct ResetKey([u8; 32]);
+
+impl quinn_proto::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        let digest = Sha256::new()
+            .chain_update(b"reset")
+            .chain_update(self.0)
+            .chain_update(data)
+            .finalize();
+        out.copy_from_slice(&digest[..out.len()]);
+    }
+    fn signature_len(&self) -> usize {
+        32
+    }
+    fn verify(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+    ) -> Result<(), quinn_proto::crypto::CryptoError> {
+        let mut expected = [0u8; 32];
+        self.sign(data, &mut expected);
+        if expected[..] == signature[..] {
+            Ok(())
+        } else {
+            Err(quinn_proto::crypto::CryptoError)
+        }
+    }
 }

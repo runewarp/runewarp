@@ -1,0 +1,6 @@
+{"at":1796717196594,"t":0,"msg":"START pause Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796717197063,"t":469,"msg":"paused 1048576"}
+{"at":1796717221625,"t":25476,"msg":"resume"}
+{"at":1796717221782,"t":25633,"msg":"a done {\"ok\":false,\"err\":\"TypeError: network error\",\"bytes\":9436229,\"ms\":156}"}
+{"at":1796717221796,"t":25647,"msg":"after {\"ok\":true,\"status\":200,\"ttfb\":12,\"ms\":13,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796717221797,"t":25647,"msg":"DONE"}

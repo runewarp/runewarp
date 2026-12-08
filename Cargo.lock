@@ -816,6 +816,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "h3",
+ "h3-datagram",
  "quinn",
  "tokio-util",
 ]
@@ -1686,6 +1687,7 @@ dependencies = [
  "clap",
  "futures-util",
  "h3",
+ "h3-datagram",
  "h3-quinn",
  "h3-webtransport",
  "http",

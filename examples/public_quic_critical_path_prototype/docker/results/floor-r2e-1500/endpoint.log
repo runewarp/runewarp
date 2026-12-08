@@ -1,0 +1,4 @@
+T 1796716081856 endpoint tunnel WebTransport session up in 53 ms
+T 1796716081958 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=9 assocs=0 refused_ceiling=0 drop_too_large=0 to_backend=0 from_backend=0 closed=0
+T 1796716085386 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=8 assocs=1 refused_ceiling=0 drop_too_large=0 to_backend=3 from_backend=3 closed=0
+T 1796716085487 endpoint ceiling=1410 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=1 refused_ceiling=0 drop_too_large=1 to_backend=137 from_backend=859 closed=0

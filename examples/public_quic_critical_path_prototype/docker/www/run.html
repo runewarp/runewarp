@@ -1,0 +1,171 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pq180 lab</title>
+<script>
+// PROTOTYPE (#180) Chrome driver. Each probe uses a fresh hostname with its own certificate, so
+// Chrome opens a new QUIC connection (a new Relay association) instead of coalescing.
+const P = new URLSearchParams(location.search);
+const T0 = performance.now();
+const log = (...a) => console.log('LAB', Date.now(), Math.round(performance.now() - T0), ...a);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const proto = url => { const e = performance.getEntriesByName(url).pop(); return e ? e.nextHopProtocol : '?'; };
+
+async function get(url, timeoutMs = 15000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const s = performance.now();
+  let n = 0, ttfb = null;
+  try {
+    const r = await fetch(url, { cache: 'no-store', signal: ctl.signal });
+    ttfb = performance.now() - s;
+    const rd = r.body.getReader();
+    for (;;) { const { done, value } = await rd.read(); if (done) break; n += value.length; }
+    return { ok: true, status: r.status, ttfb: Math.round(ttfb), ms: Math.round(performance.now() - s), bytes: n, proto: proto(url) };
+  } catch (e) {
+    return { ok: false, err: String(e).slice(0, 80), ttfb: ttfb && Math.round(ttfb), ms: Math.round(performance.now() - s), bytes: n, proto: proto(url) };
+  } finally { clearTimeout(timer); }
+}
+
+// Long download with a 1 s progress log. Gives up after `stallMs` without bytes.
+async function big(url, tag, stallMs = 600000) {
+  const ctl = new AbortController();
+  const s = performance.now();
+  let n = 0, last = n, lastAt = s, stalledSince = null;
+  const tick = setInterval(() => {
+    const now = performance.now();
+    if (n === last) { stalledSince ??= lastAt; if (now - stalledSince > stallMs) ctl.abort(); }
+    else stalledSince = null;
+    log(tag, 'progress', JSON.stringify({ bytes: n, mbps: +((n - last) * 8 / (now - lastAt) / 1000).toFixed(2) }));
+    last = n; lastAt = now;
+  }, 1000);
+  try {
+    const r = await fetch(url, { cache: 'no-store', signal: ctl.signal });
+    log(tag, 'headers', JSON.stringify({ status: r.status, ttfb: Math.round(performance.now() - s) }));
+    const rd = r.body.getReader();
+    for (;;) { const { done, value } = await rd.read(); if (done) break; n += value.length; }
+    return { ok: true, ms: Math.round(performance.now() - s), bytes: n, proto: proto(url) };
+  } catch (e) {
+    return { ok: false, err: String(e).slice(0, 80), ms: Math.round(performance.now() - s), bytes: n, proto: proto(url) };
+  } finally { clearInterval(tick); }
+}
+
+// Repeated small GETs for `secs`; returns TTFB percentiles.
+async function smalls(url, secs) {
+  const t = performance.now(), ttfb = [], protos = {};
+  let fails = 0;
+  while (performance.now() - t < secs * 1000) {
+    const r = await get(url, 10000);
+    if (r.ok) { ttfb.push(r.ttfb); protos[r.proto] = (protos[r.proto] || 0) + 1; } else { fails++; log("small-fail", JSON.stringify(r)); }
+    await sleep(200);
+  }
+  ttfb.sort((x, y) => x - y);
+  const pct = p => ttfb.length ? ttfb[Math.min(ttfb.length - 1, Math.floor(p * ttfb.length))] : null;
+  return { n: ttfb.length, fails, p50: pct(0.5), p95: pct(0.95), max: ttfb[ttfb.length - 1] ?? null, protos };
+}
+
+// Download repeatedly for `secs`, then abort; returns goodput.
+async function timedBig(url, secs, tag) {
+  const end = performance.now() + secs * 1000;
+  let total = 0, runs = 0, proto = "?", errors = 0;
+  while (performance.now() < end) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), end - performance.now());
+    let n = 0, last = 0, lastAt = performance.now();
+    const tick = setInterval(() => { const now = performance.now(); log(tag, "progress", JSON.stringify({ bytes: total + n, mbps: +((n - last) * 8 / (now - lastAt) / 1000).toFixed(2) })); last = n; lastAt = now; }, 1000);
+    try {
+      const r = await fetch(url, { cache: "no-store", signal: ctl.signal });
+      const rd = r.body.getReader();
+      for (;;) { const { done, value } = await rd.read(); if (done) break; n += value.length; }
+      runs++;
+    } catch (e) { if (performance.now() < end - 50) { errors++; log(tag, "error", String(e).slice(0, 80)); } }
+    finally { clearTimeout(timer); clearInterval(tick); total += n; proto = proto === "?" ? (performance.getEntriesByName(url).pop()?.nextHopProtocol || "?") : proto; }
+  }
+  return { mbps: +(total * 8 / (secs * 1000) / 1000).toFixed(2), bytes: total, runs, errors, proto };
+}
+
+const scenarios = {
+  // Fresh connection through the Tunnel: small and 1 MB GET.
+  async floor() {
+    log('small', JSON.stringify(await get('https://c1.lab.test/small.txt')));
+    log('mid', JSON.stringify(await get('https://c1.lab.test/mid.bin', 30000)));
+  },
+  // Long download on a.lab.test; the harness shrinks the path after BIG_START. Fresh
+  // connections (c1..c8) probe admission at fixed offsets.
+  async shrink() {
+    log('warm', JSON.stringify(await get('https://a.lab.test/small.txt')));
+    const at = (P.get('probes') || '10,20,35,50,70,90,110').split(',').map(Number);
+    log('MARK', 'BIG_START');
+    const t = performance.now();
+    const dl = big('https://a.lab.test/big.bin', 'big', +(P.get('stall') || 600000)).then(r => log('big', 'done', JSON.stringify(r)));
+    const probes = at.map((sec, i) => (async () => {
+      await sleep(sec * 1000 - (performance.now() - t));
+      log('probe', `c${i + 1}`, sec, JSON.stringify(await get(`https://c${i + 1}.lab.test/small.txt`)));
+    })());
+    await Promise.all([dl, ...probes]);
+  },
+// Check 2: long download on a + small requests on b (another association on the same Tunnel).
+async mix() {
+  const secs = +(P.get("secs") || 20);
+  log("warm", JSON.stringify(await get("https://a.lab.test/small.txt")), JSON.stringify(await get("https://b.lab.test/small.txt")));
+  const idle = await smalls("https://b.lab.test/small.txt", 5);
+  const bigP = timedBig("https://a.lab.test/big.bin", secs, "big");
+  const busy = await smalls("https://b.lab.test/small.txt", secs);
+  const b = await bigP;
+  log("RESULT", JSON.stringify({ idle, busy, big: b }));
+},
+// Check 2: one association expires at the Relay while another keeps downloading.
+async expiry() {
+  const idle = +(P.get("idle") || 15);
+  log("a1", JSON.stringify(await get("https://a.lab.test/small.txt")));
+  const bP = timedBig("https://b.lab.test/big.bin", idle + 40, "b");
+  await sleep(idle * 1000);
+  log("a2", JSON.stringify(await get("https://a.lab.test/small.txt", 60000)));
+  log("a3", JSON.stringify(await get("https://a.lab.test/small.txt", 20000)));
+  log("b", "done", JSON.stringify(await bP));
+},
+// Check 2: a Visitor stream goes quiet (reader paused) past the Relay association idle timeout.
+async pause() {
+  const idle = +(P.get("idle") || 20);
+  const r = await fetch("https://a.lab.test/big.bin", { cache: "no-store" });
+  const rd = r.body.getReader();
+  let n = 0;
+  while (n < 1 << 20) { const { value } = await rd.read(); n += value.length; }
+  log("paused", n);
+  await sleep(idle * 1000);
+  log("resume");
+  const s = performance.now();
+  let last = n, lastAt = s;
+  const tick = setInterval(() => { log("a progress", JSON.stringify({ bytes: n, mbps: +((n - last) * 8 / (performance.now() - lastAt) / 1000).toFixed(2) })); last = n; lastAt = performance.now(); }, 1000);
+  try {
+    for (;;) { const { done, value } = await rd.read(); if (done) break; n += value.length; }
+    log("a done", JSON.stringify({ ok: true, bytes: n, ms: Math.round(performance.now() - s) }));
+  } catch (e) { log("a done", JSON.stringify({ ok: false, err: String(e).slice(0, 80), bytes: n, ms: Math.round(performance.now() - s) })); }
+  clearInterval(tick);
+  log("after", JSON.stringify(await get("https://a.lab.test/small.txt")));
+},
+// Check 3: the harness restarts the Relay after BIG_START; probes every 3 s.
+async restart() {
+  for (let i = 0; i < 20; i++) {
+    const r = await get("https://a.lab.test/small.txt");
+    log("pre", i, JSON.stringify(r));
+    if (r.proto === "h3" || P.get("anyproto")) break;
+    await sleep(500);
+  }
+  log("MARK", "BIG_START");
+  const bigP = big("https://a.lab.test/big.bin", "big").then(r => log("big", "done", JSON.stringify(r)));
+  const probes = [];
+  for (let s = 3; s <= +(P.get("until") || 120); s += 3) probes.push((async () => {
+    await sleep(s * 1000);
+    log("probe", s, JSON.stringify(await get("https://a.lab.test/small.txt", 60000)));
+  })());
+  await Promise.all([bigP, ...probes]);
+},
+};
+
+(async () => {
+  const name = P.get('s') || 'floor';
+  log('START', name, navigator.userAgent);
+  try { await scenarios[name](); } catch (e) { log('ERROR', String(e)); }
+  log('DONE');
+})();
+</script>

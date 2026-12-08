@@ -15,8 +15,10 @@
 
 #![allow(dead_code, clippy::all)]
 
+mod carrier;
 mod endpoint;
 mod lab;
+mod labproc;
 mod relay;
 mod shim;
 mod wire;
@@ -53,6 +55,12 @@ fn want(args: &[String], name: &str) -> bool {
 async fn main() -> Result<(), Error> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("certs") => return labproc::certs(&args[1..]),
+        Some("relay-proc") => return labproc::relay_proc().await,
+        Some("endpoint-proc") => return labproc::endpoint_proc().await,
+        _ => {}
+    }
     let scratch =
         std::env::temp_dir().join(format!("runewarp-180-prototype-{}", std::process::id()));
     std::fs::create_dir_all(&scratch)?;

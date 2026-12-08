@@ -1,0 +1,77 @@
+T 1796717570574 relay listening udp+tcp 0.0.0.0:443
+T 1796717570677 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717571189 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1517
+T 1796717571189 relay log tunnel WebTransport session from 10.82.0.2:47823
+T 1796717571189 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717574217 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1253)
+T 1796717574217 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717579123 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717584190 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=51 assocs=1 gro_batches=0 admitted=1 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250] backend_initials=[1200, 1200]
+T 1796717591042 relay listening udp+tcp 0.0.0.0:443
+T 1796717591144 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717592552 relay tcp from 10.80.0.10:44348: no tunnel, closing
+T 1796717592554 relay tcp from 10.80.0.10:44350: no tunnel, closing
+T 1796717592591 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=2 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717595547 relay tcp from 10.80.0.10:44360: no tunnel, closing
+T 1796717595548 relay tcp from 10.80.0.10:44370: no tunnel, closing
+T 1796717597010 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=4 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717598394 relay tcp from 10.80.0.10:42684: no tunnel, closing
+T 1796717598395 relay tcp from 10.80.0.10:42692: no tunnel, closing
+T 1796717601394 relay tcp from 10.80.0.10:42708: no tunnel, closing
+T 1796717601395 relay tcp from 10.80.0.10:42712: no tunnel, closing
+T 1796717601885 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=4 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717604392 relay tcp from 10.80.0.10:42724: no tunnel, closing
+T 1796717604393 relay tcp from 10.80.0.10:42736: no tunnel, closing
+T 1796717605447 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717607394 relay tcp from 10.80.0.10:34072: no tunnel, closing
+T 1796717607395 relay tcp from 10.80.0.10:34076: no tunnel, closing
+T 1796717610255 relay tcp from 10.80.0.10:34090: no tunnel, closing
+T 1796717610256 relay tcp from 10.80.0.10:34100: no tunnel, closing
+T 1796717610381 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717613255 relay tcp from 10.80.0.10:34114: no tunnel, closing
+T 1796717613256 relay tcp from 10.80.0.10:34126: no tunnel, closing
+T 1796717615472 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717616249 relay tcp from 10.80.0.10:53380: no tunnel, closing
+T 1796717616250 relay tcp from 10.80.0.10:53394: no tunnel, closing
+T 1796717619096 relay tcp from 10.80.0.10:53404: no tunnel, closing
+T 1796717619097 relay tcp from 10.80.0.10:53408: no tunnel, closing
+T 1796717620340 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=6 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717622093 relay tcp from 10.80.0.10:53420: no tunnel, closing
+T 1796717622094 relay tcp from 10.80.0.10:53434: no tunnel, closing
+T 1796717622510 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717625094 relay tcp from 10.80.0.10:53450: no tunnel, closing
+T 1796717625095 relay tcp from 10.80.0.10:53458: no tunnel, closing
+T 1796717627523 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717627938 relay tcp from 10.80.0.10:58102: no tunnel, closing
+T 1796717627938 relay tcp from 10.80.0.10:58114: no tunnel, closing
+T 1796717630940 relay tcp from 10.80.0.10:58116: no tunnel, closing
+T 1796717630941 relay tcp from 10.80.0.10:58118: no tunnel, closing
+T 1796717632428 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717633939 relay tcp from 10.80.0.10:58134: no tunnel, closing
+T 1796717633940 relay tcp from 10.80.0.10:58140: no tunnel, closing
+T 1796717636941 relay tcp from 10.80.0.10:35966: no tunnel, closing
+T 1796717636944 relay tcp from 10.80.0.10:35974: no tunnel, closing
+T 1796717637468 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=8 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717639794 relay tcp from 10.80.0.10:35990: no tunnel, closing
+T 1796717639795 relay tcp from 10.80.0.10:36004: no tunnel, closing
+T 1796717642190 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717642795 relay tcp from 10.80.0.10:36016: no tunnel, closing
+T 1796717642796 relay tcp from 10.80.0.10:36030: no tunnel, closing
+T 1796717645799 relay tcp from 10.80.0.10:59410: no tunnel, closing
+T 1796717645800 relay tcp from 10.80.0.10:59420: no tunnel, closing
+T 1796717647287 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717648638 relay tcp from 10.80.0.10:59434: no tunnel, closing
+T 1796717648639 relay tcp from 10.80.0.10:59440: no tunnel, closing
+T 1796717648955 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1516
+T 1796717649055 relay log tunnel WebTransport session from 10.82.0.2:47368
+T 1796717649055 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717654118 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717659039 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717664122 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=0 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717669039 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717674122 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717679011 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717684020 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717688898 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717693989 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796717698872 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=9 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]

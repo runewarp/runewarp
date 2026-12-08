@@ -1,0 +1,16 @@
+{"at":1796716993193,"t":0,"msg":"START expiry Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796716993203,"t":10,"msg":"a1 {\"ok\":true,\"status\":200,\"ttfb\":10,\"ms\":10,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796716998038,"t":5011,"msg":"b progress {\"bytes\":11505705,\"mbps\":18.46}"}
+{"at":1796717003038,"t":10011,"msg":"b progress {\"bytes\":23044178,\"mbps\":18.47}"}
+{"at":1796717007916,"t":15011,"msg":"b progress {\"bytes\":34566424,\"mbps\":18.37}"}
+{"at":1796717008063,"t":15158,"msg":"a2 {\"ok\":true,\"status\":200,\"ttfb\":146,\"ms\":146,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717008209,"t":15304,"msg":"a3 {\"ok\":true,\"status\":200,\"ttfb\":146,\"ms\":146,\"bytes\":1024,\"proto\":\"h3\"}"}
+{"at":1796717012916,"t":20011,"msg":"b progress {\"bytes\":46036610,\"mbps\":18.36}"}
+{"at":1796717017916,"t":25011,"msg":"b progress {\"bytes\":57513356,\"mbps\":18.36}"}
+{"at":1796717022771,"t":30011,"msg":"b progress {\"bytes\":68990430,\"mbps\":18.36}"}
+{"at":1796717027771,"t":35011,"msg":"b progress {\"bytes\":80467504,\"mbps\":18.36}"}
+{"at":1796717032608,"t":40011,"msg":"b progress {\"bytes\":91944578,\"mbps\":18.36}"}
+{"at":1796717037608,"t":45011,"msg":"b progress {\"bytes\":103419945,\"mbps\":18.36}"}
+{"at":1796717043076,"t":50639,"msg":"b progress {\"bytes\":116314317,\"mbps\":18.37}"}
+{"at":1796717047448,"t":55011,"msg":"b done {\"mbps\":18.38,\"bytes\":126350978,\"runs\":1,\"errors\":0,\"proto\":\"h3\"}"}
+{"at":1796717047448,"t":55011,"msg":"DONE"}

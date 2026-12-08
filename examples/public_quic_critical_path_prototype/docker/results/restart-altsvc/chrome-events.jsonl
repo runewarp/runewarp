@@ -1,0 +1,66 @@
+{"at":1796717573638,"t":0,"msg":"START restart Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796717573648,"t":11,"msg":"pre 0 {\"ok\":true,\"status\":200,\"ttfb\":10,\"ms\":10,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796717574206,"t":568,"msg":"pre 1 {\"ok\":true,\"status\":200,\"ttfb\":55,\"ms\":56,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717574711,"t":1073,"msg":"pre 2 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717575218,"t":1580,"msg":"pre 3 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717575721,"t":2083,"msg":"pre 4 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717576232,"t":2594,"msg":"pre 5 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717576736,"t":3098,"msg":"pre 6 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717577242,"t":3604,"msg":"pre 7 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717577747,"t":4109,"msg":"pre 8 {\"ok\":true,\"status\":200,\"ttfb\":4,\"ms\":4,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717578090,"t":4619,"msg":"pre 9 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717578602,"t":5130,"msg":"pre 10 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717579114,"t":5642,"msg":"pre 11 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":5,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717579629,"t":6157,"msg":"pre 12 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717580138,"t":6666,"msg":"pre 13 {\"ok\":true,\"status\":200,\"ttfb\":4,\"ms\":4,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717580644,"t":7172,"msg":"pre 14 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717581152,"t":7680,"msg":"pre 15 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":7,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717581666,"t":8194,"msg":"pre 16 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717582177,"t":8705,"msg":"pre 17 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717582685,"t":9213,"msg":"pre 18 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":3,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717583193,"t":9721,"msg":"pre 19 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717583697,"t":10225,"msg":"MARK BIG_START"}
+{"at":1796717583701,"t":10229,"msg":"big headers {\"status\":200,\"ttfb\":4}"}
+{"at":1796717588543,"t":15226,"msg":"big progress {\"bytes\":11780096,\"mbps\":18.87}"}
+{"at":1796717588806,"t":15490,"msg":"big done {\"ok\":false,\"err\":\"TypeError: network error\",\"ms\":5264,\"bytes\":12402688,\"proto\":\"h2\"}"}
+{"at":1796717588807,"t":15491,"msg":"probe 3 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":2265,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717589547,"t":16231,"msg":"probe 6 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":3,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717592555,"t":19239,"msg":"probe 9 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":6,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717595550,"t":22233,"msg":"probe 12 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717598397,"t":25235,"msg":"probe 15 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717601397,"t":28235,"msg":"probe 18 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717604394,"t":31232,"msg":"probe 21 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717607396,"t":34234,"msg":"probe 24 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717610258,"t":37238,"msg":"probe 27 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717613257,"t":40237,"msg":"probe 30 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717616252,"t":43232,"msg":"probe 33 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717619099,"t":46236,"msg":"probe 36 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717622095,"t":49232,"msg":"probe 39 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717625097,"t":52233,"msg":"probe 42 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717627939,"t":55231,"msg":"probe 45 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":3,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717630942,"t":58234,"msg":"probe 48 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":4,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717633941,"t":61233,"msg":"probe 51 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717636945,"t":64238,"msg":"probe 54 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":7,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717639797,"t":67232,"msg":"probe 57 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717642798,"t":70233,"msg":"probe 60 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717645802,"t":73237,"msg":"probe 63 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717648641,"t":76233,"msg":"probe 66 {\"ok\":false,\"err\":\"TypeError: Failed to fetch\",\"ttfb\":null,\"ms\":5,\"bytes\":0,\"proto\":\"\"}"}
+{"at":1796717651690,"t":79282,"msg":"probe 69 {\"ok\":true,\"status\":200,\"ttfb\":55,\"ms\":55,\"bytes\":1024,\"proto\":\"\"}"}
+{"at":1796717654641,"t":82232,"msg":"probe 72 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":5,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717657643,"t":85234,"msg":"probe 75 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717660503,"t":88234,"msg":"probe 78 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":5,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717663503,"t":91233,"msg":"probe 81 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717666505,"t":94235,"msg":"probe 84 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717669353,"t":97238,"msg":"probe 87 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717672393,"t":100279,"msg":"probe 90 {\"ok\":true,\"status\":200,\"ttfb\":3,\"ms\":50,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717675347,"t":103232,"msg":"probe 93 {\"ok\":true,\"status\":200,\"ttfb\":4,\"ms\":5,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717678193,"t":106235,"msg":"probe 96 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717681191,"t":109233,"msg":"probe 99 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":7,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717684234,"t":112276,"msg":"probe 102 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":47,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717687193,"t":115235,"msg":"probe 105 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717690037,"t":118234,"msg":"probe 108 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":6,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717693039,"t":121237,"msg":"probe 111 {\"ok\":true,\"status\":200,\"ttfb\":4,\"ms\":5,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717696081,"t":124279,"msg":"probe 114 {\"ok\":true,\"status\":200,\"ttfb\":5,\"ms\":47,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717698880,"t":127234,"msg":"probe 117 {\"ok\":true,\"status\":200,\"ttfb\":7,\"ms\":7,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717701881,"t":130235,"msg":"probe 120 {\"ok\":true,\"status\":200,\"ttfb\":6,\"ms\":7,\"bytes\":1024,\"proto\":\"h2\"}"}
+{"at":1796717701881,"t":130235,"msg":"DONE"}

@@ -1,0 +1,28 @@
+T 1796716990218 relay listening udp+tcp 0.0.0.0:443
+T 1796716990323 relay tunnel=none assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716990742 relay log tunnel ClientHello sni=relay.lab.test datagrams=2 len=1521
+T 1796716990843 relay log tunnel WebTransport session from 10.82.0.2:52856
+T 1796716990843 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=1 assocs=0 gro_batches=0 admitted=0 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[] backend_initials=[]
+T 1796716993249 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 0 (ceiling 1414, need 1253)
+T 1796716993249 relay log visitor sni=b.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 1 (ceiling 1414, need 1253)
+T 1796716993249 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=13 assocs=2 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796716998133 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=88 assocs=2 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=0 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796717001365 relay log assoc 0 (a.lab.test) retired: idle
+T 1796717001365 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=108 assocs=1 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796717006415 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=133 assocs=1 gro_batches=0 admitted=2 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796717008010 relay log visitor sni=a.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 2 (ceiling 1414, need 1253)
+T 1796717008010 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=141 assocs=2 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 1200, 1200, 1200]
+T 1796717008111 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=140 assocs=2 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 1200, 39, 39]
+T 1796717008212 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=140 assocs=2 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717013262 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=162 assocs=2 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=1 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717016595 relay log assoc 2 (a.lab.test) retired: idle
+T 1796717016595 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=174 assocs=1 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717021500 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=191 assocs=1 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717026550 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=207 assocs=1 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717031437 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=221 assocs=1 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717036487 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=235 assocs=1 gro_batches=0 admitted=3 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250] backend_initials=[1200, 39, 39, 41]
+T 1796717038145 relay log visitor sni=b.lab.test alpn=["h3"] ech=true datagrams=2 -> assoc 3 (ceiling 1414, need 1253)
+T 1796717038145 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=30 assocs=2 gro_batches=0 admitted=4 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[39, 41, 1200, 1200]
+T 1796717043195 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=90 assocs=2 gro_batches=0 admitted=4 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=2 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[39, 41, 1200, 1200]
+T 1796717046225 relay log assoc 1 (b.lab.test) retired: idle
+T 1796717046225 relay ceiling=1414 mtu=1452 black_holes=0 lost_pkts=0 probes=4/0 rtt_ms=108 assocs=1 gro_batches=0 admitted=4 refused_ceiling=0 drop_too_large=0 drop_unknown=0 drop_no_tunnel=0 retired=3 visitor_initials=[1250, 1250, 1250, 1250] backend_initials=[39, 41, 1200, 1200]

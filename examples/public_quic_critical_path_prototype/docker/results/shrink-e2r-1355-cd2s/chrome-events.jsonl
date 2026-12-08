@@ -1,0 +1,47 @@
+{"at":1796716647905,"t":0,"msg":"START shrink Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"}
+{"at":1796716647918,"t":13,"msg":"warm {\"ok\":true,\"status\":200,\"ttfb\":13,\"ms\":13,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716647918,"t":13,"msg":"MARK BIG_START"}
+{"at":1796716647922,"t":17,"msg":"big headers {\"status\":200,\"ttfb\":4}"}
+{"at":1796716652918,"t":5013,"msg":"big progress {\"bytes\":4594415,\"mbps\":7.37}"}
+{"at":1796716657919,"t":10014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716658706,"t":10939,"msg":"probe c1 10 {\"ok\":true,\"status\":200,\"ttfb\":925,\"ms\":925,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716662781,"t":15014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716667781,"t":20014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716667798,"t":20031,"msg":"probe c2 20 {\"ok\":true,\"status\":200,\"ttfb\":17,\"ms\":18,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716672653,"t":25024,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716677643,"t":30014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716682515,"t":35025,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716682535,"t":35045,"msg":"probe c3 35 {\"ok\":true,\"status\":200,\"ttfb\":21,\"ms\":22,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716687509,"t":40019,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716692375,"t":45024,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716697366,"t":50015,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716697385,"t":50033,"msg":"probe c4 50 {\"ok\":true,\"status\":200,\"ttfb\":19,\"ms\":19,\"bytes\":1024,\"proto\":\"?\"}"}
+{"at":1796716702242,"t":55016,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716707240,"t":60014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716712101,"t":65015,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716717102,"t":70015,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716721961,"t":75014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716726964,"t":80017,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716731832,"t":85019,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716736827,"t":90014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716741697,"t":95025,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716746693,"t":100021,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716751547,"t":105017,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716756549,"t":110019,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716761408,"t":115020,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716766401,"t":120014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716771260,"t":125014,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716776262,"t":130016,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716781129,"t":135021,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716786124,"t":140016,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716790993,"t":145015,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716795994,"t":150016,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716800880,"t":155017,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716805880,"t":160017,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716810744,"t":165022,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716815746,"t":170024,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716820597,"t":175016,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716825598,"t":180017,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716830479,"t":185022,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716835473,"t":190015,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}
+{"at":1796716840343,"t":195022,"msg":"big progress {\"bytes\":5046272,\"mbps\":0}"}

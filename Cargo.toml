@@ -54,6 +54,9 @@ async-trait = "0.1.92"
 base64 = "0.22.1"
 
 [dev-dependencies]
+# PROTOTYPE (#180): H3 datagrams on the lab WebTransport carrier.
+h3-datagram = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
+h3-quinn = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058", features = ["datagram"] }
 assert_cmd = "2.2.2"
 bytes = "1.10"
 futures-util = "0.3.32"

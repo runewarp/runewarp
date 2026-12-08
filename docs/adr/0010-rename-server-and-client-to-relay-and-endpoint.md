@@ -15,4 +15,4 @@ Runewarp Core renames **Server** to **Relay** and **Client** to **Endpoint** in 
 - Lowercase `client` and `server` survive only as transport roles (TLS client, QUIC server, HTTP client), never as Runewarp component names.
 - Derived terms move with the rename: Relay hostname, Relay address, Relay identity, Relay certificate, Relay ACME, Relay certificate snapshot, Relay readiness, Relay runtime generation, Relay-authoritative routing, Visitor listener, Endpoint identity, Endpoint ACME, Endpoint readiness, Endpoint assignment convergence, and Service certificate. [ADR 0011](0011-core-issues-no-ca-signed-certificates.md) removes the Relay CA and Service CA.
 - **Tunnel** keeps its name, Tunnel HTTP/3 paths (`/v1/tunnel/events`, `/v1/tunnel/session`, `/v1/tunnel/withdrawal`) and Tunnel event-stream JSON stay unchanged, and the pinned public-key identity text form (64 lowercase hex characters of DER SubjectPublicKeyInfo SHA-256) stays unchanged. [ADR 0014](0014-identity-text-form.md) later adds the `rwid_` prefix.
-- `CONTEXT.md` carries the v0.3 glossary now that the rename has shipped.
+- `GLOSSARY.md` carries the v0.3 glossary now that the rename has shipped.

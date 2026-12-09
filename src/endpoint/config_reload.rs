@@ -93,7 +93,8 @@ impl EndpointConfigReloader {
             &candidate.certificates,
         );
         if changes.is_empty() {
-            self.running = candidate.config;
+            // Keep `running` as is: its Services line up by index with `tls.certificates`,
+            // and an equivalent candidate may list them in another order.
             runtime_log::endpoint_config_reload_unchanged();
             return Some(self.count(ConfigReloadOutcome::Unchanged));
         }
@@ -373,6 +374,19 @@ key-file = "secure.key"
 
         // Nothing changed since, including the certificate contents.
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
+    }
+
+    #[tokio::test]
+    async fn reordered_services_still_pick_up_a_later_certificate_rotation() {
+        let passthrough = passthrough("app.example.test", 8443);
+        let mut fixture = Fixture::new(&format!("{TERMINATE}{passthrough}")).await;
+        fixture.edit(&format!("{passthrough}{TERMINATE}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
+
+        let before = fixture.secure_tls();
+        rotate_certificate(fixture.directory.path(), "secure.example.test");
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert!(!Arc::ptr_eq(&before, &fixture.secure_tls()));
     }
 
     #[tokio::test]

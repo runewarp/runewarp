@@ -443,8 +443,6 @@ where
     }
 }
 
-/// Leaf expiry for the manual-certificate metric. An unparsable leaf leaves it unknown;
-/// TLS setup already validated the chain.
 /// Endpoint-instance preparation shared across independent Tunnel-connection workers.
 ///
 /// Owns validated Services, Terminate-mode TLS resolver state, and Endpoint ACME

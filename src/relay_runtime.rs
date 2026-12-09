@@ -208,6 +208,27 @@ impl RelayRuntime {
         self.relay.certificate_controller()
     }
 
+    /// Run as [`Self::run`] while applying config reloads from `requests`.
+    ///
+    /// `source` and `running` are the pinned config inputs and the config this runtime was
+    /// prepared from. A Static Relay applies each candidate's `[[tunnel]]` list; a Managed Relay
+    /// logs each request as ignored. Once shutdown starts, waiting requests are discarded and a
+    /// reload already committing finishes.
+    pub async fn run_with_reloads(
+        self,
+        requests: crate::ConfigReloadRequests,
+        source: crate::RelayConfigSource,
+        running: RelayConfig,
+    ) -> io::Result<()> {
+        let reloader = self.relay.config_reloader(source, running);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let reloads = tokio::spawn(reloader.serve(requests, self.shutdown.clone(), stop_rx));
+        let result = self.run().await;
+        let _ = stop_tx.send(());
+        let _ = reloads.await;
+        result
+    }
+
     pub async fn run(self) -> io::Result<()> {
         let Self {
             mut relay,

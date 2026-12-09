@@ -3,6 +3,7 @@ mod listener_tests;
 
 mod admission;
 mod authorization;
+mod config_reload;
 mod drain;
 mod http_redirect;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod visitor_listener;
 mod visitor_stream;
 
 pub use self::authorization::{AuthorizationSnapshot, RelayAuthorization};
+pub(crate) use self::config_reload::RelayConfigReloader;
 pub(crate) use self::http_redirect::HttpRedirectSettings;
 pub use self::managed_adapter::RelayAuthorizationAdapter;
 #[cfg(test)]
@@ -743,6 +745,22 @@ impl Relay {
     /// Shared Managed-session role adapter for atomic authorization applies.
     pub fn authorization_adapter(&self) -> RelayAuthorizationAdapter {
         self.authorization_adapter.clone()
+    }
+
+    /// Config reloads for this Relay, applied through the same Authorization commit.
+    pub(crate) fn config_reloader(
+        &self,
+        managed: bool,
+        source: crate::RelayConfigSource,
+        running: crate::RelayConfig,
+    ) -> RelayConfigReloader {
+        RelayConfigReloader::new(
+            self.tunnel_router.clone(),
+            self.metrics.clone(),
+            managed,
+            source,
+            running,
+        )
     }
 
     pub async fn run(self) -> io::Result<()> {

@@ -147,6 +147,9 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) identity_key_defaulted: bool,
     /// Whether validation may create a missing identity key at the default path.
     pub(crate) create_missing_identity_key: bool,
+    /// Whether validation reads and checks the manual `cert-file` and `key-file`. A reload
+    /// candidate skips them: their paths are restart-only and their contents are not reloaded.
+    pub(crate) check_manual_tls_material: bool,
     pub(crate) extra_messages: Vec<String>,
     /// What flags and the environment changed, for startup logs.
     pub(crate) overrides: ConfigOverrideReport,
@@ -359,6 +362,7 @@ fn prepare_raw_relay_config_with_defaults(
         ),
         identity_key_defaulted,
         create_missing_identity_key: false,
+        check_manual_tls_material: true,
         extra_messages,
         overrides: ConfigOverrideReport::default(),
         override_sources: Vec::new(),

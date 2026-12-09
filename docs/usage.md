@@ -21,6 +21,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Evaluate with the Docker example](#evaluate-with-the-docker-example)
 - [Metrics and traces](#metrics-and-traces)
 - [Runtime logs](#runtime-logs)
+- [Reload the Relay config](#reload-the-relay-config)
 - [Shutdown](#shutdown)
 - [Troubleshooting](#troubleshooting)
 
@@ -94,10 +95,10 @@ key=~/.local/share/runewarp/identity.key
 runewarp identity init --identity-key "$key.new"   # prints the new fingerprint
 ```
 
-- Static: add the new fingerprint to the Relay's `authorized-identities` beside the old one and restart the Relay.
+- Static: add the new fingerprint to the Relay's `authorized-identities` beside the old one and [reload the Relay](#reload-the-relay-config).
 - Managed: ask your Control operator to enroll the new fingerprint beside the old one.
 
-Then install the new key and remove the old fingerprint once the Endpoint has reconnected:
+Then install the new key. Once the Endpoint has reconnected, remove the old fingerprint (in Static mode, edit `relay.toml` and reload again):
 
 ```bash
 mv "$key.new" "$key"
@@ -125,7 +126,7 @@ Two kinds of readiness show in the Endpoint's log, and they are independent. Tun
 You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), then:
 
 1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rwid_` fingerprint. The Relay must authorize it before the Endpoint connects, so create it now rather than on first start.
-2. **Authorization.** In the Relay's `relay.toml`, authorize the hostname for that fingerprint, then restart the Relay:
+2. **Authorization.** In the Relay's `relay.toml`, authorize the hostname for that fingerprint, then [reload the Relay](#reload-the-relay-config):
 
    ```toml
    [[tunnel]]
@@ -567,7 +568,7 @@ Create both host directories first (`mkdir -p ~/.local/share/runewarp ~/.local/s
 
 On Linux, `network_mode: host` lets the container reach a backend on `127.0.0.1` unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `network_mode` and target a container on the same Compose network (`tls://<service>:8443`), or on Docker Desktop `tls://host.docker.internal:8443`.
 
-A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too.
+A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too; mount the directory so `docker kill -s HUP` can [reload](#reload-the-relay-config) edits to `relay.toml`. Tunnels from environment variables are fixed at container start.
 
 ## Run under a service manager
 
@@ -628,11 +629,26 @@ Relay lines to know:
 - startup and listeners: `relay runtime started: relay-generation=<uuid>`, `relay visitor listener ready: bind-address=<addr>`, `relay tunnel listener ready: bind-address=<addr>`, `relay readiness listener enabled: bind-address=<addr> kind=tcp-probe-only`, `relay readiness gained`, `relay readiness lost`, `relay drain started`, `relay metrics listener enabled: bind-address=<addr>`, `relay trace export enabled: endpoint=<url> sample-ratio=<ratio>`
 - Tunnel connections: `accepted` and `closed` at INFO; `unauthorized`, `failed`, and `dropped` at WARN. All but `failed` carry `endpoint-identity=<fingerprint>`; `failed` means the handshake broke before an identity was known
 - admission: `relay admission saturated: scope=<scope> active-work=<n> limit=<n>` / `relay admission recovered: scope=<scope>`
+- config reload: `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n>`, `outcome=unchanged`, and `outcome=ignored` at INFO; `outcome=rejected: <reason>` at WARN
 - task failures: ERROR `relay task panicked: task=<visitor-intake|tunnel-handshake>`, with that task's `relay-generation` and `connection-id` but never the panic message; the Relay keeps serving (see [security](security.md#panic-reports))
 
 Each Relay runtime logs `relay runtime started` once, before any listener or readiness event. Its `relay-generation` is a UUIDv7 that also appears in Tunnel event snapshots. Visitor routing outcomes and Tunnel connection events carry `relay-generation=<uuid>` and `connection-id=<n>`, from one increasing per-process sequence. Successful routes and routing rejections log at DEBUG; unavailable routes at WARN.
 
 If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for ingress readiness instead of the Visitor TLS port.
+
+## Reload the Relay config
+
+On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`, and the Endpoint has no reload. See [Config reload](configuration.md#config-reload) for what can change.
+
+```bash
+kill -HUP <relay-pid>                     # any Unix host
+sudo systemctl reload runewarp-relay      # systemd unit
+docker kill -s HUP <relay-container>      # Docker
+```
+
+Each of these only confirms that the signal was delivered. Check the outcome in the `relay config reload: outcome=...` log line or the `runewarp_relay_config_reloads_total` metric.
+
+A Relay in Docker reads a config file only when it is mounted. Mount the config directory, not the file: editors and `mv` replace the file with a new inode, which a single-file bind mount never sees.
 
 ## Shutdown
 

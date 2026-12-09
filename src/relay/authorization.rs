@@ -7,8 +7,9 @@
 //! live work, and open first-success Relay readiness.
 //!
 //! Continuity is first-class at construction: static snapshots have no Tunnel
-//! IDs (startup-only, ordinal pools); managed snapshots carry Tunnel IDs (live
-//! replacement, ID-keyed pools).
+//! IDs (replaced on config reload, pools rebuilt by index); managed snapshots
+//! carry Tunnel IDs (replaced by Control, ID-keyed pools). A replacement never
+//! changes continuity.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -90,7 +91,7 @@ impl EndpointIdentityAdmission for RelayAuthorization {
 /// How Tunnel pools continue under an Authorization snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AuthorizationContinuity {
-    /// Static mode: no Tunnel IDs; ordinal pool layout; startup-only authorization.
+    /// Static mode: no Tunnel IDs; ordinal pool layout, rebuilt on each config reload.
     Static,
     /// Managed mode: Tunnel IDs key live pools across Authorization replacement.
     Managed(Vec<TunnelId>),
@@ -355,7 +356,7 @@ fn build_authorization_maps(
     })
 }
 
-/// Validated managed candidate ready to replace the live authorization snapshot.
+/// Validated candidate ready to replace the live authorization snapshot.
 ///
 /// Not a complete Authorization replacement by itself: callers must still
 /// realign Tunnel pools, revoke live work, and open readiness through the
@@ -363,6 +364,12 @@ fn build_authorization_maps(
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedAuthorization {
     snapshot: Arc<AuthorizationSnapshot>,
+}
+
+impl PreparedAuthorization {
+    pub(crate) fn snapshot(&self) -> &Arc<AuthorizationSnapshot> {
+        &self.snapshot
+    }
 }
 
 /// Live authorization state that readers observe as one coherent snapshot.
@@ -408,7 +415,7 @@ impl AuthorizationState {
 
     /// Validate a managed replacement candidate beside the live snapshot.
     ///
-    /// Rejects when the live snapshot is static (startup-only) or when the
+    /// Rejects when the live snapshot is static (replaced only by config reload) or when the
     /// candidate fails managed Tunnel-ID validation. Does not mutate live state.
     pub(crate) fn prepare_managed_replacement(
         &self,
@@ -419,12 +426,33 @@ impl AuthorizationState {
             AuthorizationContinuity::Static => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "static Relay authorization does not support live replacement",
+                    "static Relay authorization does not support Managed replacement",
                 ));
             }
             AuthorizationContinuity::Managed(_) => {}
         }
         let snapshot = AuthorizationSnapshot::try_from_managed_tunnels(relay_hostname, tunnels)?;
+        Ok(PreparedAuthorization {
+            snapshot: Arc::new(snapshot),
+        })
+    }
+
+    /// Validate a Static replacement candidate (a config reload) beside the live snapshot.
+    ///
+    /// Rejects when the live snapshot is managed, or when the candidate fails Static
+    /// validation. Does not mutate live state.
+    pub(crate) fn prepare_static_replacement(
+        &self,
+        relay_hostname: &RelayHostname,
+        tunnels: &[RelayTunnelConfig],
+    ) -> io::Result<PreparedAuthorization> {
+        if let AuthorizationContinuity::Managed(_) = self.current().continuity() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed Relay authorization comes from Control, not a Static replacement",
+            ));
+        }
+        let snapshot = AuthorizationSnapshot::try_from_static_tunnels(relay_hostname, tunnels)?;
         Ok(PreparedAuthorization {
             snapshot: Arc::new(snapshot),
         })

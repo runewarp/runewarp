@@ -347,6 +347,14 @@ impl PreparedRelay {
         self.managed.then(|| self.relay.authorization_adapter())
     }
 
+    pub(crate) fn config_reloader(
+        &self,
+        source: crate::RelayConfigSource,
+        running: RelayConfig,
+    ) -> crate::relay::RelayConfigReloader {
+        self.relay.config_reloader(self.managed, source, running)
+    }
+
     pub async fn run(self) -> io::Result<()> {
         let shutdown = OrderlyShutdown::new(
             self.graceful_shutdown_duration,

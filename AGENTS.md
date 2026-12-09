@@ -32,4 +32,4 @@ Use the canonical triage labels `needs-triage`, `needs-info`, `ready-for-agent`,
 
 ### Domain docs
 
-This repo uses a single-context layout rooted at `CONTEXT.md` and `docs/adr/`. See `docs/agents/domain.md`.
+This repo uses a single-context layout rooted at `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.

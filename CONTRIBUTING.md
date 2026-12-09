@@ -5,7 +5,7 @@ Runewarp welcomes focused changes to the open-source Endpoint, Relay, protocols,
 ## Before changing code
 
 - read [`AGENTS.md`](AGENTS.md) for repository rules
-- use [`CONTEXT.md`](CONTEXT.md) and [`docs/adr/`](docs/adr/) for canonical vocabulary and architectural decisions
+- use [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) for canonical vocabulary and architectural decisions
 - start with [`docs/architecture.md`](docs/architecture.md), then read the protocol, security, and configuration documents relevant to the change
 
 ## Validate changes
@@ -31,7 +31,7 @@ The dependency audit treats vulnerabilities and informational RustSec findings a
 ## Documentation and pull requests
 
 - keep all documents except the roadmap evergreen and synchronized with implementation
-- preserve the domain vocabulary in [`CONTEXT.md`](CONTEXT.md); record durable architectural trade-offs in [`docs/adr/`](docs/adr/)
+- preserve the domain vocabulary in [`GLOSSARY.md`](GLOSSARY.md); record durable architectural trade-offs in [`docs/adr/`](docs/adr/)
 - update `CHANGELOG.md` for user-facing changes, following Keep a Changelog and referencing the introducing PR or PRs (related changes can share one item); omit internal-only refactors
 - keep commits focused and PR descriptions explicit about behavior, tests, and documentation
 

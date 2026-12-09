@@ -5,7 +5,7 @@ This is the Core contract for **Managed mode**: how a Runewarp **Relay** or **En
 > [!TIP]
 > Running a Managed Endpoint against an existing Control? You need only the [Managed mode walkthrough](usage.md#managed-mode-connect-to-a-control) and the [configuration reference](configuration.md). This document is the wire contract for Control implementers.
 
-Use it when you implement a compatible Control service or integrate Core runtimes with one. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`CONTEXT.md`](../CONTEXT.md).
+Use it when you implement a compatible Control service or integrate Core runtimes with one. Operator config keys live in [`configuration.md`](configuration.md). Tunnel wire behavior stays in [`protocol.md`](protocol.md). Trust boundaries are in [`security.md`](security.md). System shape is in [`architecture.md`](architecture.md). Domain terms are in [`GLOSSARY.md`](../GLOSSARY.md).
 
 This document describes what Core implements today. Product policy (lifecycle labels, persistence, certificate issuance, identity cardinality) is out of scope and called out explicitly.
 
@@ -28,7 +28,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | [`security.md`](security.md) | Authentication and revocation boundaries |
 | [`configuration.md`](configuration.md) | Root `control`, `ca-file`, identity keys, and validation |
 | [`usage.md`](usage.md) | Operator workflows for Static and Managed setup |
-| [`CONTEXT.md`](../CONTEXT.md) | Canonical domain vocabulary |
+| [`GLOSSARY.md`](../GLOSSARY.md) | Canonical domain vocabulary |
 | [`roadmap.md`](roadmap.md) | Forward-looking work outside this implemented contract |
 
 ## Domain boundary

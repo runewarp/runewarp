@@ -117,7 +117,7 @@ class SystemdSmokeTest < Minitest::Test
   def test_only_the_relay_unit_reloads_with_sighup
     unit = ->(name) { File.read(File.join(REPO_ROOT, "packaging", "systemd", name)) }
 
-    assert_includes(unit.call("runewarp-relay.service"), "\nExecReload=/bin/kill -HUP $MAINPID\n")
+    assert_includes(unit.call("runewarp-relay.service"), "\nExecReload=/bin/sh -c 'kill -HUP $MAINPID'\n")
     refute_includes(unit.call("runewarp-endpoint.service"), "ExecReload")
   end
 

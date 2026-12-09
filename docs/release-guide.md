@@ -43,7 +43,7 @@ The release-prep PR is where the release candidate becomes reviewable.
 1. Update `Cargo.toml` and `Cargo.lock` to the target stable version.
 2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and the PR references on each retained bullet.
 3. Review the release-facing docs and examples so they match the release claims.
-4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` digest and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
+4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` and `MUSL_BUILDER_IMAGE` digests and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`. Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
 5. Merge the PR to `main` only after the aggregate `CI` check is green.
 
 If the repo is already on a stable version because the post-release rollover has not happened yet, do the rollover first and then prepare the next stable release from the resulting `-dev` state.
@@ -58,10 +58,12 @@ Use the `Release` workflow's manual form when you want a non-publishing rehearsa
 4. Confirm the workflow summary shows rehearsal mode, the workflow ref, the release source ref, the release commit, the candidate image digest recorded by `Images`, the planned Docker tags, and the rendered release notes preview.
 5. Confirm `Rehearse Docker Hub index comparison` passed the planned-index dry-run check against the commit's recorded `Images` index.
 6. Confirm the crates.io existence probe completed before the dry-run publish step. While crates.io publishing is paused, confirm the dry-run step was skipped and the pause check printed its reason.
-7. Confirm the `Release archives` jobs passed: all three builds and native smoke tests, the clean-distro binary runs for both Linux architectures, `Verify release archives`, per-architecture package install smoke (`smoke-packages`), the live systemd run of the packaged units (`smoke-systemd`), and package linting (`lint-packages`).
+7. Confirm the `Release archives` jobs passed: all five builds and native smoke tests, the hybrid key exchange tests on both musl builds, the clean-distro binary runs for all four Linux targets, the Alpine Tunnel smoke for both musl targets, `Verify release archives`, per-architecture package install smoke (`smoke-packages`), the live systemd run of the packaged units (`smoke-systemd`), and package linting (`lint-packages`).
 8. Treat any rehearsal failure as a release-prep problem. Fix the candidate on `main`, let `CI` and `Images` go green again, and rerun the rehearsal.
 
 Rehearsal runs outside the `release` environment with no secrets. It validates release metadata and rehearsal gates, runs `cargo publish --dry-run`, looks up the `main` commit's recorded `Images` index digest for the planned-index dry-run comparison, and builds and verifies fresh archives. It does not run signed-tag or prior-CI/Nix gates, does not verify full image lineage (provenance, both platforms, or `--version` probe), and does not sign images, create Docker tags, publish the crate, attest archives, or stage a GitHub Release. A real tag run rebuilds the archives; rehearsal bytes are never released.
+
+Pull requests that change only Rust sources don't run `Archive check`, so nothing builds the static musl targets before they merge (see [Archive check](release-automation.md#archive-check)). Check that the latest weekly `Archive check` run on `main` passed, and rehearse before tagging: a musl-only break shows up there rather than in the tag run.
 
 ## Candidate tag run
 
@@ -71,8 +73,8 @@ Once the candidate is green, cut the candidate tag:
 2. Create an SSH-signed tag in `vX.Y.Z` form on that commit: `git tag -s vX.Y.Z <commit>`.
 3. Verify the signature locally with `git tag -v vX.Y.Z`.
 4. Push only that tag with `git push origin vX.Y.Z`.
-5. Watch the `Release` workflow until the archives are verified, `Verify crates.io package` finishes its dry-run, `Verify and sign candidate Docker image` signs the candidate digest without creating Docker tags, `Attest release archives` attests all nine files (including `runewarp-X.Y.Z-image.txt`), `Stage GitHub release draft` stages the draft, and `Verify Nix tag` passes on all three systems.
-6. Confirm nothing public has moved yet: no `X.Y.Z`, `X.Y`, `X`, or `latest` Docker tag was written for this candidate, no crate was published to crates.io, and GitHub holds a **draft** release for `vX.Y.Z` with all nine assets and the candidate digest (`docker pull runewarp/runewarp@sha256:…`) in both the run summary and the draft notes.
+5. Watch the `Release` workflow until the archives are verified, `Verify crates.io package` finishes its dry-run, `Verify and sign candidate Docker image` signs the candidate digest without creating Docker tags, `Attest release archives` attests every asset (including `runewarp-X.Y.Z-image.txt`; eleven from 0.4.0 on), `Stage GitHub release draft` stages the draft, and `Verify Nix tag` passes on all three systems.
+6. Confirm nothing public has moved yet: no `X.Y.Z`, `X.Y`, `X`, or `latest` Docker tag was written for this candidate, no crate was published to crates.io, and GitHub holds a **draft** release for `vX.Y.Z` with every asset of its [release generation](release-automation.md#release-generations) plus the image record and the candidate digest (`docker pull runewarp/runewarp@sha256:…`) in both the run summary and the draft notes.
 
 Until the draft GitHub Release is published, the tag is only a candidate; see [Replacing a bad candidate (re-tag policy)](#replacing-a-bad-candidate-re-tag-policy).
 
@@ -84,7 +86,7 @@ Before publishing the draft, complete this pre-publish checklist:
 
 1. Run the exact-candidate Managed smoke against `docker pull runewarp/runewarp@sha256:…` using the candidate digest from the `Release` run summary or draft notes, and record the smoke result.
 2. Match the draft release id, the tag commit (`git rev-list -n1 vX.Y.Z`), and the candidate image digest in `runewarp-X.Y.Z-image.txt` to the recorded Managed smoke. If a staging retry changed the digest, run a new Managed smoke before publishing.
-3. Download all nine draft assets to a clean directory: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`.
+3. Download every draft asset to a clean directory: `gh release download vX.Y.Z --pattern '*' --dir /tmp/rw`.
 4. Check every archive and package digest against the manifest: `(cd /tmp/rw && sha256sum -c runewarp-X.Y.Z-sha256sums.txt)`.
 5. Verify build provenance on every asset (including `runewarp-X.Y.Z-image.txt`): `for f in /tmp/rw/*; do gh attestation verify "$f" --repo runewarp/runewarp; done`.
 6. Publish the draft GitHub Release (`gh release edit vX.Y.Z --draft=false` or in the GitHub UI).
@@ -117,7 +119,7 @@ Once a release is published, dispatching `.github/workflows/publish.yml` (`Publi
 
 `Publish` is idempotent and safe for older releases: `docker` never overwrites an existing `X.Y.Z` pointing at another digest, recovers each floating alias independently, and never moves `X.Y`, `X`, or `latest` backwards behind a newer published release. `crates` skips an already-published version. `homebrew` skips committing when `Formula/runewarp.rb` is unchanged (pushing only a verified pending publisher commit if a prior push failed in the same checkout, while workflow runs always start from a fresh clone; `--dry-run` checks local content without contacting the remote) and refuses to downgrade below the version the tap already holds. `aur` preflights AUR RPC ownership against `AUR_ACCOUNT`, skips committing when every tracked file is unchanged, bumps `pkgrel` for same-version packaging-only changes, and refuses to downgrade below the version already published on the AUR. `verify-published` runs whenever `verify-release` passed, even if a sibling channel failed.
 
-Recovery works for releases cut before the systemd units existed. `aur`, `aur-dry-run` and `verify-published` check out the verified release commit and take the [release contract generation](release-automation.md#release-contract-generations) from it, so a pre-unit release renders, validates and verifies without units, while a newer one must carry them.
+Recovery works for releases cut before the systemd units existed. `aur`, `aur-dry-run` and `verify-published` check out the verified release commit and take the [release contract generation](release-automation.md#release-contract-generations) from it, so a pre-unit release renders, validates and verifies without units, while a newer one must carry them. `verify-release` and `verify-published` likewise take the expected archives from the tag's [release generation](release-automation.md#release-generations), so v0.3.0 verifies against its three archives and four packages; its musl `verify-published` legs check the manifest and skip their probes.
 
 ## Homebrew tap
 

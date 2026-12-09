@@ -13,6 +13,9 @@ module Runewarp
     HOMEPAGE = "https://runewarp.com"
     LICENSE = "Apache-2.0"
     HEAD_URL = "https://github.com/runewarp/runewarp.git"
+    # The archives the formula installs: its own fixed list, so a release that ships more
+    # targets never changes the formula or its HEAD fixture.
+    TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
     # The first release whose Endpoint subcommand is `runewarp run`. Earlier releases named
     # it `serve`, so recovery renders for them leave the service out.
     SERVICE_SINCE = "0.4.0"
@@ -81,7 +84,7 @@ module Runewarp
       desc[0].upcase + desc[1..]
     end
 
-    def parse_manifest(manifest_path, version, targets: ReleaseArchives::TARGETS)
+    def parse_manifest(manifest_path, version, targets: TARGETS)
       Core.die("manifest #{manifest_path} is missing") unless File.file?(manifest_path.to_s)
 
       entries = {}

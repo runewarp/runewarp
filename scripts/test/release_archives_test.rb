@@ -75,12 +75,18 @@ class ReleaseArchivesTest < Minitest::Test
       path = ARGV.last
       target = File.binread(path)[/TARGET=(\S+)/n, 1]
       machine = ENV.fetch("FAKE_MACHINE_#{target.tr('-', '_')}", target.start_with?("x86_64") ? "Advanced Micro Devices X86-64" : "AArch64")
-      interpreter = ENV.fetch("FAKE_INTERPRETER", target.start_with?("x86_64") ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1")
-      glibc = ENV.fetch("FAKE_GLIBC", "2.31")
-      needed = ENV.fetch("FAKE_NEEDED", "libgcc_s.so.1 libpthread.so.0 libm.so.6 libdl.so.2 libc.so.6").split
       puts "ELF Header:"
       puts "  Class:                             ELF64"
       puts "  Machine:                           #{machine}"
+      # A static musl binary has no interpreter, no DT_NEEDED and no GLIBC versions by default.
+      if target.end_with?("-musl")
+        puts "      [Requesting program interpreter: #{ENV['FAKE_MUSL_INTERPRETER']}]" if ENV["FAKE_MUSL_INTERPRETER"]
+        ENV.fetch("FAKE_MUSL_NEEDED", "").split.each { |lib| puts " 0x0000000000000001 (NEEDED)             Shared library: [#{lib}]" }
+        exit 0
+      end
+      interpreter = ENV.fetch("FAKE_INTERPRETER", target.start_with?("x86_64") ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1")
+      glibc = ENV.fetch("FAKE_GLIBC", "2.31")
+      needed = ENV.fetch("FAKE_NEEDED", "libgcc_s.so.1 libpthread.so.0 libm.so.6 libdl.so.2 libc.so.6").split
       puts "      [Requesting program interpreter: #{interpreter}]"
       needed.each { |lib| puts " 0x0000000000000001 (NEEDED)             Shared library: [#{lib}]" }
       puts "Version needs section '.gnu.version_r' contains 2 entries:"
@@ -579,6 +585,101 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "unexpected release binaries: release-binary-x86_64-apple-darwin")
   end
 
+  MUSL_VERSION = "0.4.0"
+  MUSL_TARGETS = %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl].freeze
+
+  # Moves the release source to the first musl-generation version and packages its five
+  # binaries, returning the output directory and the new commit.
+  def package_musl_release!(out, targets: TARGETS + MUSL_TARGETS)
+    write_source(MUSL_VERSION)
+    commit = git_commit_all!
+    binaries = write_binaries(File.join(@temp_dir, "musl-binaries"), targets, version_line: "runewarp #{MUSL_VERSION}")
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", MUSL_VERSION, "--out", out)
+    [result, commit]
+  end
+
+  def verify_musl(dir, commit, *extra, env: {})
+    release_archives("verify", "--dir", dir, "--repo-root", @source, "--version", MUSL_VERSION, "--commit", commit, *extra, env: env)
+  end
+
+  def test_package_for_a_musl_release_adds_static_musl_archives_without_packages
+    out = File.join(@temp_dir, "musl-dist")
+    result, = package_musl_release!(out)
+
+    assert(result.success?, result.stderr)
+    assert_equal(
+      %w[
+        runewarp-0.4.0-1.aarch64.rpm
+        runewarp-0.4.0-1.x86_64.rpm
+        runewarp-0.4.0-aarch64-apple-darwin.tar.gz
+        runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz
+        runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz
+        runewarp-0.4.0-sha256sums.txt
+        runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz
+        runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz
+        runewarp_0.4.0_amd64.deb
+        runewarp_0.4.0_arm64.deb
+      ],
+      Dir.children(out).sort
+    )
+    manifest_names = File.readlines(File.join(out, "runewarp-0.4.0-sha256sums.txt"), chomp: true).map { |line| line.split("  ", 2).last }
+    assert_equal(Dir.children(out).sort - ["runewarp-0.4.0-sha256sums.txt"], manifest_names)
+    musl_entries = tar_entries(File.join(out, "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz")).map { |entry| entry[:name] }
+    assert_includes(musl_entries, "runewarp-0.4.0-x86_64-unknown-linux-musl/runewarp")
+    assert_includes(musl_entries, "runewarp-0.4.0-x86_64-unknown-linux-musl/systemd/runewarp-relay.service")
+  end
+
+  def test_package_for_a_musl_release_rejects_a_missing_musl_binary
+    result, = package_musl_release!(File.join(@temp_dir, "musl-dist"), targets: TARGETS + ["x86_64-unknown-linux-musl"])
+
+    refute(result.success?)
+    assert_includes(result.stderr, "missing release binaries for aarch64-unknown-linux-musl")
+  end
+
+  def test_package_for_a_pre_musl_release_rejects_musl_binaries
+    binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS + MUSL_TARGETS)
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release binaries: release-binary-aarch64-unknown-linux-musl, release-binary-x86_64-unknown-linux-musl")
+  end
+
+  def test_verify_accepts_a_musl_release_and_checks_its_static_binaries
+    out = File.join(@temp_dir, "musl-dist")
+    _, commit = package_musl_release!(out)
+    result = verify_musl(out, commit, "--run-target", "x86_64-unknown-linux-musl")
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "x86_64-unknown-linux-musl: Advanced Micro Devices X86-64, static, no program interpreter or shared libraries")
+    assert_includes(result.stderr, "aarch64-unknown-linux-musl: AArch64, static, no program interpreter or shared libraries")
+    assert_includes(result.stderr, "x86_64-unknown-linux-musl --version: runewarp #{MUSL_VERSION}")
+  end
+
+  def test_verify_of_a_musl_release_rejects_a_missing_or_extra_archive
+    out = File.join(@temp_dir, "musl-dist")
+    _, commit = package_musl_release!(out)
+    extra = File.join(out, "runewarp-#{MUSL_VERSION}-armv7-unknown-linux-gnueabihf.tar.gz")
+    File.write(extra, "extra")
+
+    result = verify_musl(out, commit)
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release files: #{File.basename(extra)}")
+
+    FileUtils.rm([extra, File.join(out, "runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz")])
+    result = verify_musl(out, commit)
+    refute(result.success?)
+    assert_includes(result.stderr, "missing release files: runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz")
+  end
+
+  def test_verify_of_a_pre_musl_release_rejects_a_musl_archive
+    out = package!(File.join(@temp_dir, "dist"))
+    File.write(File.join(out, archive_name("x86_64-unknown-linux-musl")), "extra")
+
+    result = verify(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release files: #{archive_name('x86_64-unknown-linux-musl')}")
+  end
+
   def test_verify_accepts_a_packaged_set_and_runs_the_host_binary
     out = package!(File.join(@temp_dir, "dist"))
     result = verify(out, "--run-target", "x86_64-unknown-linux-gnu")
@@ -599,7 +700,7 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "does not match the archives")
   end
 
-  def test_verify_requires_exactly_the_three_archives_and_the_manifest
+  def test_verify_of_a_pre_musl_release_requires_exactly_its_three_archives_and_the_manifest
     out = package!(File.join(@temp_dir, "dist"))
     File.write(File.join(out, "runewarp-#{VERSION}-x86_64-apple-darwin.tar.gz"), "extra")
 
@@ -745,6 +846,23 @@ class ReleaseArchivesTest < Minitest::Test
 
     refute(result.success?)
     assert_includes(result.stderr, "interpreter is /lib/ld-musl-x86_64.so.1")
+
+    # A static musl target must have no interpreter at all.
+    musl_out = File.join(@temp_dir, "musl-dist")
+    _, commit = package_musl_release!(musl_out)
+    result = verify_musl(musl_out, commit, env: { "FAKE_MUSL_INTERPRETER" => "/lib/ld-musl-x86_64.so.1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "aarch64-unknown-linux-musl: has program interpreter /lib/ld-musl-x86_64.so.1, expected a static binary")
+  end
+
+  def test_verify_rejects_a_musl_binary_with_a_dynamic_dependency
+    out = File.join(@temp_dir, "musl-dist")
+    _, commit = package_musl_release!(out)
+    result = verify_musl(out, commit, env: { "FAKE_MUSL_NEEDED" => "libc.musl-x86_64.so.1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "aarch64-unknown-linux-musl: needs shared libraries libc.musl-x86_64.so.1, expected a static binary")
   end
 
   def test_verify_rejects_unexpected_shared_libraries
@@ -963,6 +1081,17 @@ class ReleaseArchivesTest < Minitest::Test
     end
   end
 
+  def test_smoke_images_runs_a_musl_binary_in_alpine_and_the_glibc_floor_image
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary("x86_64-unknown-linux-musl")
+    result = release_archives("smoke-images", "--target", "x86_64-unknown-linux-musl", "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+
+    assert(result.success?, result.stderr)
+    runs = File.readlines(log, chomp: true)
+    assert_equal(%w[alpine:3.23 alpine:3.23 debian:11 debian:11], runs.map { |run| run.split[-3] })
+    assert(runs.all? { |run| run.include?("--platform linux/amd64") }, runs.join("\n"))
+  end
+
   def test_smoke_images_fails_when_a_distro_cannot_run_the_binary
     log = File.join(@temp_dir, "docker.log")
     binary = single_binary("x86_64-unknown-linux-gnu")
@@ -1153,9 +1282,65 @@ class ReleaseArchivesTest < Minitest::Test
     assert(result.success?, result.stderr)
     runs = File.readlines(docker_log, chomp: true)
     assert_equal(5, runs.length, "expected 5 distro images for one native architecture")
-    refute(runs.any? { |line| line.include?("--platform") }, "native runner smoke must not pass --platform")
+    assert(runs.all? { |line| line.include?("--platform linux/arm64") }, "each probe must run on the target's own platform")
     assert(runs.any? { |line| line.include?("runewarp_#{VERSION}_arm64.deb") })
     assert(runs.any? { |line| line.include?("runewarp-#{VERSION}-1.aarch64.rpm") })
+  end
+
+  def fake_gh_release(dir)
+    write_executable(File.join(@bin_dir, "gh"), <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "fileutils"
+      dir = ARGV[ARGV.index("--dir") + 1]
+      FileUtils.mkdir_p(dir)
+      Dir.children(ENV.fetch("FAKE_RELEASE_DIR")).each do |name|
+        next unless name.end_with?(".tar.gz", ".deb", ".rpm", "-sha256sums.txt")
+        FileUtils.cp(File.join(ENV.fetch("FAKE_RELEASE_DIR"), name), File.join(dir, name))
+      end
+    RUBY
+    { "PATH" => "#{@bin_dir}:#{ENV.fetch('PATH')}", "FAKE_RELEASE_DIR" => dir }
+  end
+
+  def verify_published_tag(tag, *extra, env:)
+    run_command(ruby_script("scripts", "verify-published-packages"), "--tag", tag, "--repo-root", @source, *extra, env: env)
+  end
+
+  def test_verify_published_packages_runs_a_musl_target_archive_on_its_platform
+    out = File.join(@temp_dir, "musl-dist")
+    result, = package_musl_release!(out)
+    assert(result.success?, result.stderr)
+    docker_log = File.join(@temp_dir, "pub-musl-docker.log")
+
+    result = verify_published_tag("v#{MUSL_VERSION}", "--target", "aarch64-unknown-linux-musl", env: fake_gh_release(out).merge("FAKE_DOCKER_LOG" => docker_log))
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz: matches runewarp-#{MUSL_VERSION}-sha256sums.txt")
+    runs = File.readlines(docker_log, chomp: true)
+    assert_equal(%w[alpine:3.23 alpine:3.23 debian:11 debian:11], runs.map { |run| run.split[-3] })
+    assert(runs.all? { |run| run.include?("--platform linux/arm64") }, runs.join("\n"))
+  end
+
+  def test_verify_published_packages_accepts_a_pre_musl_release_on_a_musl_leg
+    out = package!(File.join(@temp_dir, "dist"))
+    docker_log = File.join(@temp_dir, "pub-pre-musl-docker.log")
+
+    result = verify_published_tag("v#{VERSION}", "--target", "x86_64-unknown-linux-musl", env: fake_gh_release(out).merge("FAKE_DOCKER_LOG" => docker_log))
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "checksum manifest runewarp-#{VERSION}-sha256sums.txt verified")
+    assert_includes(result.stderr, "v#{VERSION} predates x86_64-unknown-linux-musl")
+    refute(File.exist?(docker_log), "a release without the target runs no probe")
+  end
+
+  def test_verify_published_packages_rejects_a_musl_release_missing_a_musl_archive
+    out = File.join(@temp_dir, "musl-dist")
+    package_musl_release!(out)
+    FileUtils.rm(File.join(out, "runewarp-#{MUSL_VERSION}-x86_64-unknown-linux-musl.tar.gz"))
+
+    result = verify_published_tag("v#{MUSL_VERSION}", "--target", "x86_64-unknown-linux-gnu", env: fake_gh_release(out))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "published asset runewarp-#{MUSL_VERSION}-x86_64-unknown-linux-musl.tar.gz was not downloaded")
   end
 
   def test_verify_published_packages_fails_when_a_tarball_digest_mismatches_manifest

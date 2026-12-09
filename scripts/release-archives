@@ -4,7 +4,7 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|smoke-systemd|lint-packages|package|verify|resolve-reuse|current-bundle> " \
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|smoke-systemd|smoke-tunnel|lint-packages|package|verify|resolve-reuse|current-bundle> " \
         "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
         "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE] [--platform PLATFORM]"
 
@@ -44,13 +44,22 @@ Runewarp::Core.run_cli do
   when "smoke"
     archives.smoke!(target: fetch.(:target), binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit))
   when "smoke-images"
-    images = options[:images].empty? ? archives::SMOKE_IMAGES : options[:images]
-    archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images)
+    images = if !options[:images].empty?
+      options[:images]
+    elsif options[:target]
+      archives.smoke_images_for(options[:target])
+    else
+      archives::SMOKE_IMAGES
+    end
+    platform = options[:platform] || (options[:target] && archives::TARGET_SPECS.fetch(options[:target], {})[:docker_platform])
+    archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images, platform: platform)
   when "smoke-packages"
     archives.smoke_packages!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), target: fetch.(:target), version: fetch.(:version), commit: fetch.(:commit), platform: options[:platform])
   when "smoke-systemd"
     images = options[:images].empty? ? Runewarp::SystemdSmoke::IMAGES : options[:images]
     Runewarp::SystemdSmoke.run!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), target: fetch.(:target), version: fetch.(:version), images: images, platform: options[:platform])
+  when "smoke-tunnel"
+    Runewarp::TunnelSmoke.run!(target: fetch.(:target), binary: fetch.(:binary))
   when "lint-packages"
     Runewarp::PackageLint.lint!(dir: fetch.(:dir), version: fetch.(:version))
   when "package"

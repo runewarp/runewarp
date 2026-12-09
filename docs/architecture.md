@@ -157,7 +157,7 @@ Endpoint fork intake, pending-prefix and per-session delivery queues each admit 
 | **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames`, loaded at startup and on each [config reload](configuration.md#config-reload), or Control-published snapshots in **Managed mode** |
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
 | **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
-| **Service certificate** (file-based) | Operator-supplied `service[].cert-file` and `service[].key-file` on a Terminate-mode `[[service]]` block |
+| **Service certificate** (file-based) | Operator-supplied `service[].cert-file` and `service[].key-file` on a Terminate-mode `[[service]]` block; re-read on each [config reload](configuration.md#endpoint-reload) and served to new Visitor streams, while open streams keep theirs |
 | **Service certificate via Endpoint ACME** | Automatically provisioned by the configured ACME CA (Let's Encrypt by default) via `[acme]` in `config.toml` for **Public hostnames** of terminating Services without their own files; `acme-tls/1` challenge traffic for those hostnames is routed through the Relay to the Endpoint like ordinary Visitor TLS |
 
 The Endpoint validates the Relay certificate through typed system trust or an exclusive CA bundle. Exclusive-CA attempts do not load or combine system roots. The Relay authenticates a pinned **Endpoint identity** from the Endpoint's ECDSA P-256 public key alone. The Endpoint builds its certificate in memory from its one key file on each attempt, and the Relay ignores every certificate field except the public key ([ADR 0009](adr/0009-identity-is-a-pinned-public-key.md)).
@@ -178,6 +178,18 @@ A Managed apply and a Static config reload run one Relay commit. The candidate i
 - keeps a merged pool's connections even when they exceed the per-Tunnel connection limit; new registrations for that Tunnel are refused until it is back under the limit
 
 A Visitor that was routed under the previous snapshot but not yet placed when a non-equivalent commit lands is refused as `unauthorized_hostname`, even when the new snapshot still authorizes its hostname. Tunnel registration holds the pool layout while it inserts, so a connection registering during a commit lands in the new pools. A Static reload leaves **Relay readiness** to the certificate gate; first-success readiness is Managed-only. Once shutdown starts, pending Static reloads are discarded, and a commit already in progress finishes.
+
+### Live Service replacement
+
+An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. The ACME-issued TLS configs carry over unchanged, since the set of ACME hostnames is restart-only.
+
+Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
+
+- a stream open before the swap finishes on its old Service: its backend, TLS mode, `proxy-protocol` setting and Terminate-mode certificate
+- a stream accepted after the swap selects its Service from the new snapshot, so a removed hostname is rejected as `no_service`
+- Tunnel connections, their Visitor credit and the stream budget are untouched; a reload never closes a Tunnel connection or resets a stream
+
+Once shutdown starts, pending Endpoint reloads are discarded; a reload that has already begun applying finishes.
 
 ## Relay certificate lifecycle
 

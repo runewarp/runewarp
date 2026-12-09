@@ -23,6 +23,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Runtime logs](#runtime-logs)
 - [Reload the Relay config](#reload-the-relay-config)
   - [Renew a manual Relay certificate](#renew-a-manual-relay-certificate)
+- [Reload the Endpoint config](#reload-the-endpoint-config)
 - [Shutdown](#shutdown)
 - [Troubleshooting](#troubleshooting)
 
@@ -569,6 +570,8 @@ Create both host directories first (`mkdir -p ~/.local/share/runewarp ~/.local/s
 
 On Linux, `network_mode: host` lets the container reach a backend on `127.0.0.1` unchanged. Elsewhere, `127.0.0.1` inside the container is the container itself: drop `network_mode` and target a container on the same Compose network (`tls://<service>:8443`), or on Docker Desktop `tls://host.docker.internal:8443`.
 
+Services from `RUNEWARP_SERVICES` are fixed at container start. To edit Services without a restart, keep them in a `config.toml` in a mounted directory (for example `/config/runewarp`, with `XDG_CONFIG_HOME=/config`) and drop `RUNEWARP_SERVICES`; `docker kill -s HUP` then [reloads](#reload-the-endpoint-config) it. Mount the directory, not the file.
+
 A Relay container works the same way with `command: ["relay"]`, `RUNEWARP_RELAY_HOSTNAME`, `RUNEWARP_RELAY_ACME` and `RUNEWARP_RELAY_TUNNELS`, a state volume for its ACME certificate, and TCP 443 and UDP 443 published (`443:443/tcp` and `443:443/udp`). The same variables work with `docker run -e`, or with `--env-file` for a list of Services; a config file mounted at `/config/runewarp` with `XDG_CONFIG_HOME=/config` still works too; mount the directory so `docker kill -s HUP` can [reload](#reload-the-relay-config) edits to `relay.toml`. Tunnels from environment variables are fixed at container start.
 
 ## Run under a service manager
@@ -624,6 +627,7 @@ Endpoint lines to know:
 - `endpoint tunnel candidate starting|joined|rejected ...` and `endpoint tunnel handed over: relay-address=<addr>`: replacement connections during Relay restarts or upgrades
 - `endpoint stream handlers saturated: active-work=<n> limit=<n>` / `endpoint stream handlers recovered`: the Endpoint is at its concurrent Visitor limit
 - `endpoint metrics listener enabled: bind-address=<addr>` and `endpoint trace export enabled: endpoint=<url> sample-ratio=<ratio>`
+- config reload: `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n>` and `outcome=unchanged` at INFO; `outcome=rejected: <reason>` at WARN
 
 Relay lines to know:
 
@@ -639,7 +643,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 ## Reload the Relay config
 
-On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Without `[acme]`, it also re-reads `cert-file` and `key-file`, so a renewed certificate serves new Tunnel handshakes. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`, and the Endpoint has no reload. See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Without `[acme]`, it also re-reads `cert-file` and `key-file`, so a renewed certificate serves new Tunnel handshakes. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`. The Endpoint has its own [reload](#reload-the-endpoint-config). See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <relay-pid>                     # any Unix host
@@ -666,6 +670,22 @@ certbot renew --deploy-hook 'pkill -HUP -f "runewarp relay"'
 ```
 
 The Relay process must be able to read both files. A key handed over with `LoadCredential=` is copied when the unit starts, and `systemctl reload` does not refresh that copy unless your systemd supports refreshing credentials on reload; otherwise restart the unit after a renewal ([service manager](service-manager.md#keys-and-credentials)).
+
+## Reload the Endpoint config
+
+On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors, and a changed `backend`, TLS mode (`tls://` or `tcp://`), `proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams; its open streams finish. Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
+
+```bash
+kill -HUP <endpoint-pid>                  # any Unix host
+sudo systemctl reload runewarp-endpoint   # systemd unit
+docker kill -s HUP <endpoint-container>   # Docker
+```
+
+Each of these only confirms that the signal was delivered. Check the outcome in the `endpoint config reload: outcome=...` log line or the `runewarp_endpoint_config_reloads_total` metric.
+
+To publish a new app, authorize its hostname on the Relay as well ([reload the Relay](#reload-the-relay-config) or update Control), then add its Service and reload the Endpoint. Adding or removing a hostname that Endpoint ACME issues for still needs a restart.
+
+An Endpoint in Docker reads a config file only when it is mounted, and Services from `RUNEWARP_SERVICES` are fixed at container start. Mount the config directory, not the file: editors and `mv` replace the file with a new inode, which a single-file bind mount never sees.
 
 ## Shutdown
 

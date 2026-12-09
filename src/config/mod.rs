@@ -44,7 +44,10 @@ pub use self::overrides::{
 };
 pub use self::preparation::material::MaterialDirectoryError;
 pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs, SelectedRelayConfig};
-pub use self::reload::{ConfigReloadRejection, RelayConfigSource, RelayReloadCandidate};
+pub use self::reload::{
+    ConfigReloadRejection, EndpointConfigSource, EndpointReloadCandidate, RelayConfigSource,
+    RelayReloadCandidate,
+};
 
 pub use crate::trust::ControlTrust;
 
@@ -867,6 +870,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         override_sources,
         identity_key_defaulted,
         create_missing_identity_key,
+        check_service_tls_material,
         acme_present,
         acme,
         unknown_field_messages,
@@ -958,7 +962,14 @@ pub(crate) fn validate_prepared_endpoint_config(
     }
     let validated_services = services
         .into_iter()
-        .map(|service| validate_prepared_endpoint_service(service, acme_present, &mut messages))
+        .map(|service| {
+            validate_prepared_endpoint_service(
+                service,
+                acme_present,
+                check_service_tls_material,
+                &mut messages,
+            )
+        })
         .collect::<Vec<_>>();
     validate_endpoint_service_shapes(service_count, &catch_all_services, &mut messages);
     validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
@@ -1360,6 +1371,7 @@ impl ItemFields<'_> {
 fn validate_prepared_endpoint_service(
     raw: PreparedEndpointServiceConfig,
     acme_present: bool,
+    check_tls_material: bool,
     messages: &mut Vec<String>,
 ) -> ValidatedEndpointService {
     let fields = ItemFields {
@@ -1432,6 +1444,12 @@ fn validate_prepared_endpoint_service(
                 let key_file =
                     validate_existing_file(&fields.field("key-file"), key_file, messages);
                 match (cert_file, key_file) {
+                    (Some(cert_file), Some(key_file)) if !check_tls_material => {
+                        certificate = Some(ServiceCertificateFiles {
+                            cert_file,
+                            key_file,
+                        });
+                    }
                     (Some(cert_file), Some(key_file)) => {
                         if let Err(error) = validate_leaf_tls_material(
                             &cert_file,

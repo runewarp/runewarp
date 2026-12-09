@@ -38,6 +38,9 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) identity_key_defaulted: bool,
     /// Whether validation may create a missing identity key at the default path.
     pub(crate) create_missing_identity_key: bool,
+    /// Whether validation reads each Service's `cert-file`/`key-file`. A reload skips it and loads
+    /// them once afterwards, so the files it checks are the files it serves.
+    pub(crate) check_service_tls_material: bool,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
     /// Whether `services` came from `--service` or `RUNEWARP_SERVICES` items rather than the
     /// config file.
@@ -72,20 +75,27 @@ struct EndpointPreparationDefaults<'a> {
     default_endpoint_acme_state_dir: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
 }
 
-pub(crate) fn prepare_endpoint_config_from_cli(
+/// Select `config.toml` for `runewarp run`: `config`, else `RUNEWARP_CONFIG`, else the default
+/// path. Also returns whether the environment chose it.
+pub(crate) fn select_endpoint_config_from_cli(
     config: Option<PathBuf>,
-    runtime: EndpointRuntimeArgs,
+    environment: &ConfigEnvironment,
+) -> Result<(SelectedEndpointConfig, bool), XdgPathError> {
+    let config_from_environment =
+        config.is_none() && environment.config_path(ConfigRole::Endpoint).is_some();
+    let config = config.or_else(|| environment.config_path(ConfigRole::Endpoint));
+    let selected = select_endpoint_config_with_default(config, default_config_path)?;
+    Ok((selected, config_from_environment))
+}
+
+/// Prepare the selected `config.toml` with `runtime`, as `runewarp run` does.
+pub(crate) fn prepare_endpoint_config_from_cli(
+    selected_config: SelectedEndpointConfig,
+    config_from_environment: bool,
+    runtime: &EndpointRuntimeArgs,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    let config_from_environment = config.is_none()
-        && runtime
-            .environment
-            .config_path(ConfigRole::Endpoint)
-            .is_some();
-    let config = config.or_else(|| runtime.environment.config_path(ConfigRole::Endpoint));
-    let selected_config = select_endpoint_config_with_default(config, default_config_path)
-        .map_err(EndpointConfigResolutionError::XdgPath)?;
     let mut prepared =
-        prepare_selected_endpoint_config(selected_config, &runtime, &default_identity_key_path)?;
+        prepare_selected_endpoint_config(selected_config, runtime, &default_identity_key_path)?;
     if config_from_environment {
         prepared.overrides.environment_keys.insert(
             0,
@@ -293,6 +303,7 @@ fn prepare_raw_endpoint_config_with_defaults(
         ),
         identity_key_defaulted,
         create_missing_identity_key: false,
+        check_service_tls_material: true,
         services: raw
             .service
             .into_iter()

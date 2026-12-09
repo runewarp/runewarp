@@ -379,17 +379,20 @@ A Terminate-mode Service with neither its own files nor `[acme]` fails validatio
 
 ## Config reload
 
-On Unix, a Static Relay reloads its config when it receives `SIGHUP` (`kill -HUP <pid>`, `systemctl reload runewarp-relay`, `docker kill -s HUP <container>`). The handler is installed before readiness opens, so `SIGHUP` never stops a running Relay. On other platforms there is no reload: restart the Relay to apply changes. The Endpoint does not reload; restart it to apply changes to `config.toml`.
+On Unix, the Relay and the Endpoint reload their config when they receive `SIGHUP` (`kill -HUP <pid>`, `systemctl reload runewarp-relay` or `runewarp-endpoint`, `docker kill -s HUP <container>`). The handler is installed before the process starts serving (before Relay readiness opens, and before the Endpoint dials a Relay), so `SIGHUP` never stops a running process. On other platforms there is no reload: restart to apply changes.
 
-A reload re-reads the `relay.toml` selected at startup and re-applies the flags and `RUNEWARP_RELAY_*` variables the Relay started with, so it means the same as a restart with the same command. It does not re-read the process environment, and it reads no other path. The file is validated as a whole, then compared with the running config on effective values: an edit that a startup flag or variable masks changes nothing.
+A reload re-reads the config file selected at startup (`relay.toml` or `config.toml`) and re-applies the flags, `--tunnel` or `--service` items and `RUNEWARP_*` variables the process started with, so it means the same as a restart with the same command. It does not re-read the process environment, and it reads no other path. The file is validated as a whole, then compared with the running config on effective values: an edit that a startup flag or variable masks changes nothing.
 
-A reload is applied in full or not at all. When the file fails to read, parse or validate, or changes a restart-only key, the reload is rejected and the Relay keeps serving its running config. A rejection that changes restart-only keys names every one of them.
+A reload is applied in full or not at all. When the file fails to read, parse or validate, or changes a restart-only key, the reload is rejected and the process keeps serving its running config. A rejection that changes restart-only keys names every one of them. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
 
-| Reloads live | Needs a restart |
-| --- | --- |
-| `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+| Role | Reloads live | Needs a restart |
+| --- | --- | --- |
+| Relay | `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+| Endpoint | `[[service]]`: `hostnames`, `backend` (including switching between `tls://` and `tcp://`), `proxy-protocol`, `cert-file` and `key-file` (their paths and their contents), and adding, removing or reordering Services | `relays`, `control`, the `identity-key` and `ca-file` paths (their contents are already read again on each connection attempt), `[acme]` and its keys, the set of hostnames Endpoint ACME issues for (adding or removing a `tcp://` Service hostname without its own files, or giving it files), `max-visitor-streams`, `graceful-shutdown-duration`, `metrics-listeners`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, and the mode (Static or Managed) |
 
-Without `[acme]`, every reload reads `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers `hostname`. A file that fails to load or check rejects the whole reload, Tunnel edits included, and the running certificate keeps serving. A new certificate serves new Tunnel handshakes; established Tunnel connections keep the session they negotiated. Endpoints pin the Relay CA ([ADR 0002](adr/0002-manual-server-ca-and-exclusive-client-trust.md)), so a certificate from a CA outside their `ca-file` (or system roots) makes every Endpoint fail its next reconnect. Replace both files before sending `SIGHUP`. A Managed Relay takes its Tunnels from Control: it logs each `SIGHUP` as `ignored` and changes nothing. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
+### Relay reload
+
+Without `[acme]`, every reload reads `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers `hostname`. A file that fails to load or check rejects the whole reload, Tunnel edits included, and the running certificate keeps serving. A new certificate serves new Tunnel handshakes; established Tunnel connections keep the session they negotiated. Endpoints pin the Relay CA ([ADR 0002](adr/0002-manual-server-ca-and-exclusive-client-trust.md)), so a certificate from a CA outside their `ca-file` (or system roots) makes every Endpoint fail its next reconnect. Replace both files before sending `SIGHUP`. A Managed Relay takes its Tunnels from Control: it logs each `SIGHUP` as `ignored` and changes nothing.
 
 Each reload logs one line and counts one `runewarp_relay_config_reloads_total{outcome}` ([metrics](metrics.md#relay)):
 
@@ -399,6 +402,20 @@ Each reload logs one line and counts one `runewarp_relay_config_reloads_total{ou
 - `relay config reload: outcome=ignored: Managed mode takes authorization from Control` at INFO.
 
 Signal delivery only confirms that the signal arrived, so check this line or the metric to confirm an edit applied. What an applied reload does to live Tunnel connections and Visitor streams is described in [architecture](architecture.md#live-authorization-replacement).
+
+### Endpoint reload
+
+The Endpoint's Services and their Terminate-mode TLS configs form one snapshot that every Tunnel connection shares, and a reload replaces it whole. Every reload reads each Service's `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers the Service's `hostnames`. A file that fails to load or check rejects the whole reload, Service edits included, and the running Services and certificates keep serving.
+
+A Visitor stream routes against the snapshot it started with, so it finishes on its old backend, `proxy-protocol` setting and certificate; new streams use the new Services. Removing a hostname refuses its new streams as `no_service`. Whether the Relay still routes that hostname is the Relay's own config. ACME-issued certificates keep renewing as before. A Managed Endpoint reloads its Services the same way, and Control still owns its Relay addresses.
+
+Each reload logs one line and counts one `runewarp_endpoint_config_reloads_total{outcome}` ([metrics](metrics.md#endpoint)):
+
+- `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n>` at INFO. A Service is matched by its `hostnames`, so changing a Service's hostnames counts one removed and one added. `services-changed` counts kept Services with a new backend, TLS mode, `proxy-protocol`, certificate path or certificate; `certificates-replaced` counts those now serving a different certificate chain.
+- `endpoint config reload: outcome=unchanged` at INFO: the file is valid and its Services and certificate chains match the running ones, so nothing was touched.
+- `endpoint config reload: outcome=rejected: <reason>` at WARN.
+
+What an applied reload does to live Visitor streams is described in [architecture](architecture.md#live-service-replacement).
 
 ## Validation rules
 

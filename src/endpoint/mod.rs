@@ -1,6 +1,7 @@
 mod address_controller;
 mod address_worker;
 mod assignment_convergence;
+mod config_reload;
 pub(crate) mod dial;
 mod managed_adapter;
 mod service;
@@ -21,6 +22,7 @@ pub use address_worker::{
 #[cfg(test)]
 pub(crate) use address_worker::{wait_for_retry_delay, wait_for_shutdown};
 pub use assignment_convergence::EndpointAssignmentConvergence;
+pub(crate) use config_reload::EndpointConfigReloader;
 pub use managed_adapter::EndpointAssignmentAdapter;
 pub use tunnel_attempt::{
     EndpointTunnelAttempt, TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd,
@@ -54,8 +56,9 @@ pub use crate::config::endpoint::{
     select_endpoint_config,
 };
 pub(crate) use service::{
-    MISSING_SERVICE_CERTIFICATE_MESSAGE, MISSING_SERVICE_CERTIFICATE_REASON, ServiceSelector,
-    WILDCARD_ACME_MESSAGE, WILDCARD_ACME_REASON, validate_services,
+    LiveServices, MISSING_SERVICE_CERTIFICATE_MESSAGE, MISSING_SERVICE_CERTIFICATE_REASON,
+    ServicesSnapshot, WILDCARD_ACME_MESSAGE, WILDCARD_ACME_REASON, load_service_certificate,
+    validate_services,
 };
 
 #[derive(Clone)]
@@ -72,9 +75,8 @@ pub(crate) struct RoutedEndpointConnectConfig {
     pub(crate) local_bind_addr: SocketAddr,
     pub(crate) relay_addr: SocketAddr,
     pub(crate) server_name: String,
-    pub(crate) services: Vec<ServiceConfig>,
+    pub(crate) services: LiveServices,
     pub(crate) quic_client_config: quinn::ClientConfig,
-    pub(crate) termination_tls_configs: TerminationTlsConfigs,
     pub(crate) stream_budget: Arc<EndpointStreamBudget>,
     /// A candidate attempt requires the Relay to report this runtime generation.
     pub(crate) expected_generation: Option<RelayRuntimeGeneration>,
@@ -85,8 +87,7 @@ enum EndpointRouteMode {
         backend_address: String,
     },
     Routed {
-        services: Vec<ServiceConfig>,
-        termination_tls_configs: TerminationTlsConfigs,
+        services: LiveServices,
         stream_budget: Arc<EndpointStreamBudget>,
     },
 }
@@ -194,7 +195,6 @@ impl Endpoint {
             config.quic_client_config,
             EndpointRouteMode::Routed {
                 services: config.services,
-                termination_tls_configs: config.termination_tls_configs,
                 stream_budget: config.stream_budget,
             },
             config.expected_generation,
@@ -253,8 +253,7 @@ impl Endpoint {
         endpoint: quinn::Endpoint,
         connection: quinn::Connection,
         hostname: &crate::RelayHostname,
-        services: Vec<ServiceConfig>,
-        termination_tls_configs: TerminationTlsConfigs,
+        services: LiveServices,
         stream_budget: Arc<EndpointStreamBudget>,
         expected_generation: Option<RelayRuntimeGeneration>,
     ) -> Result<Self, EndpointConnectError> {
@@ -278,12 +277,9 @@ impl Endpoint {
         )
         .await
         .map_err(EndpointConnectError::Tunnel)?;
-        let tunnel_stream_handler = TunnelConnectionStreamHandler::new(
-            services,
-            termination_tls_configs,
-            stream_budget.limits(),
-        )
-        .with_metrics(stream_budget.metrics().clone());
+        let tunnel_stream_handler =
+            TunnelConnectionStreamHandler::new(services, stream_budget.limits())
+                .with_metrics(stream_budget.metrics().clone());
 
         let endpoint = endpoint_guard
             .disarm()
@@ -322,14 +318,12 @@ impl Endpoint {
             || EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut),
         )
         .await?;
-        let (services, termination_tls_configs, stream_budget) =
-            services_and_configs_for_route_mode(route_mode);
+        let (services, stream_budget) = services_for_route_mode(route_mode);
         Self::establish_routed_tunnel(
             endpoint,
             connection,
             &hostname,
             services,
-            termination_tls_configs,
             stream_budget,
             expected_generation,
         )
@@ -493,30 +487,27 @@ async fn wait_for_peer_handshake_confirmation(
     }
 }
 
-fn services_and_configs_for_route_mode(
+fn services_for_route_mode(
     route_mode: EndpointRouteMode,
-) -> (
-    Vec<ServiceConfig>,
-    TerminationTlsConfigs,
-    Arc<EndpointStreamBudget>,
-) {
+) -> (LiveServices, Arc<EndpointStreamBudget>) {
     match route_mode {
         EndpointRouteMode::CatchAll { backend_address } => (
-            vec![ServiceConfig {
-                public_hostnames: None,
-                backend_address,
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            }],
-            TerminationTlsConfigs::empty(),
+            LiveServices::new(ServicesSnapshot::new(
+                vec![ServiceConfig {
+                    public_hostnames: None,
+                    backend_address,
+                    tls_mode: EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                TerminationTlsConfigs::empty(),
+            )),
             Arc::new(EndpointStreamBudget::new(EndpointStreamLimits::default())),
         ),
         EndpointRouteMode::Routed {
             services,
-            termination_tls_configs,
             stream_budget,
-        } => (services, termination_tls_configs, stream_budget),
+        } => (services, stream_budget),
     }
 }
 
@@ -656,20 +647,22 @@ mod tests {
             local_bind_addr: localhost(0),
             relay_addr: endpoint.local_addr().unwrap(),
             server_name: "tunnel.example.test".to_owned(),
-            services: vec![crate::ServiceConfig {
-                public_hostnames: None,
-                backend_address: backend_address.to_owned(),
-                tls_mode: crate::EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            }],
+            services: super::LiveServices::new(super::ServicesSnapshot::new(
+                vec![crate::ServiceConfig {
+                    public_hostnames: None,
+                    backend_address: backend_address.to_owned(),
+                    tls_mode: crate::EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                super::TerminationTlsConfigs::empty(),
+            )),
             quic_client_config: make_endpoint_tunnel_h3_config(
                 root_store_with(&certificate).unwrap(),
                 endpoint_certificate_chain(&identity).unwrap(),
                 endpoint_private_key(&identity).unwrap(),
             )
             .unwrap(),
-            termination_tls_configs: super::TerminationTlsConfigs::empty(),
             stream_budget: budget,
             expected_generation: candidate.then_some(generation),
         };

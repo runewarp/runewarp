@@ -936,6 +936,57 @@ pub fn relay_config_reload_ignored() {
     );
 }
 
+/// Change counts for one applied Endpoint config reload.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EndpointConfigReloadChanges {
+    pub services_added: usize,
+    pub services_removed: usize,
+    pub services_changed: usize,
+    pub certificates_replaced: usize,
+}
+
+pub fn endpoint_config_reload_applied(changes: &EndpointConfigReloadChanges) {
+    let count = |value: usize| Cow::Owned(value.to_string());
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "endpoint config reload",
+            [
+                ("outcome", Cow::Borrowed("applied")),
+                ("services-added", count(changes.services_added)),
+                ("services-removed", count(changes.services_removed)),
+                ("services-changed", count(changes.services_changed)),
+                (
+                    "certificates-replaced",
+                    count(changes.certificates_replaced),
+                ),
+            ],
+        ),
+    );
+}
+
+pub fn endpoint_config_reload_unchanged() {
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "endpoint config reload",
+            [("outcome", Cow::Borrowed("unchanged"))],
+        ),
+    );
+}
+
+/// The running config keeps serving; `reason` says why the candidate was refused.
+pub fn endpoint_config_reload_rejected(reason: &str) {
+    emit(
+        EventLevel::Warn,
+        &event_line_with_summary(
+            "endpoint config reload",
+            [("outcome", Cow::Borrowed("rejected"))],
+            reason,
+        ),
+    );
+}
+
 /// Control requested a Managed drain; the Relay runs its bounded graceful drain and keeps running.
 pub fn relay_drain_started() {
     emit(EventLevel::Info, &event_line("relay drain started", []));

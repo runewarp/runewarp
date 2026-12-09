@@ -13,7 +13,9 @@ use tracing::Instrument as _;
 
 use crate::acme::ACME_TLS_ALPN;
 use crate::client_hello::ParsedClientHello;
-use crate::endpoint::{EndpointStreamLimits, ServiceSelector, TerminationTlsConfigs};
+use crate::endpoint::{
+    EndpointStreamLimits, LiveServices, ServicesSnapshot, TerminationTlsConfigs,
+};
 use crate::metrics::{
     BackendDirection, CountedIo, EndpointMetrics, EndpointVisitor, EndpointVisitorRejectReason,
 };
@@ -38,25 +40,31 @@ pub(crate) fn endpoint_visitor_span() -> TracedStage {
 
 #[derive(Clone)]
 pub(crate) struct TunnelConnectionStreamHandler {
-    service_selector: ServiceSelector,
-    termination_tls_configs: TerminationTlsConfigs,
+    services: LiveServices,
     stream_limits: EndpointStreamLimits,
     metrics: EndpointMetrics,
 }
 
 impl TunnelConnectionStreamHandler {
-    pub(crate) fn new(
-        services: Vec<ServiceConfig>,
-        termination_tls_configs: TerminationTlsConfigs,
-        stream_limits: EndpointStreamLimits,
-    ) -> Self {
+    pub(crate) fn new(services: LiveServices, stream_limits: EndpointStreamLimits) -> Self {
         Self {
-            service_selector: ServiceSelector::new(services),
-            termination_tls_configs,
+            services,
             stream_limits,
             // Detached until an Endpoint instance attaches its own series.
             metrics: EndpointMetrics::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_services(
+        services: Vec<ServiceConfig>,
+        termination_tls_configs: TerminationTlsConfigs,
+        stream_limits: EndpointStreamLimits,
+    ) -> Self {
+        Self::new(
+            LiveServices::new(ServicesSnapshot::new(services, termination_tls_configs)),
+            stream_limits,
+        )
     }
 
     pub(crate) fn with_metrics(mut self, metrics: EndpointMetrics) -> Self {
@@ -81,7 +89,13 @@ impl TunnelConnectionStreamHandler {
         // Lines logged until the span ends carry its trace IDs. The work after it runs outside
         // it, so the span still ends at backend connect or rejection.
         let span = trace.span().clone();
-        match self.connect_visitor(stream, trace).instrument(span).await? {
+        // The stream keeps the Services it started with, even if a config reload replaces them.
+        let services = self.services.load();
+        match self
+            .connect_visitor(stream, trace, &services)
+            .instrument(span)
+            .await?
+        {
             Some(connected) => connected.run(self, connection_closed).await,
             None => Ok(()),
         }
@@ -89,11 +103,12 @@ impl TunnelConnectionStreamHandler {
 
     /// Run a stream until its `endpoint.visitor` span ends. Returns the work left after it, or
     /// `None` for a rejection that is not an error.
-    async fn connect_visitor(
-        &self,
+    async fn connect_visitor<'a>(
+        &'a self,
         mut stream: EndpointTunnelStream,
         trace: TracedStage,
-    ) -> io::Result<Option<AfterEndpointVisitorSpan<'_>>> {
+        services: &'a ServicesSnapshot,
+    ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let visitor = self.metrics.visitor_handled();
         let intake = tokio::time::timeout(self.stream_limits.client_hello_timeout, async {
             let decoded = read_tunnel_stream(&mut stream).await?;
@@ -145,7 +160,7 @@ impl TunnelConnectionStreamHandler {
             crate::latency_probes::Stage::EndpointReadDone,
         );
         let public_hostname = parsed_client_hello.public_hostname().clone();
-        let Some(service) = self.service_selector.select(&public_hostname) else {
+        let Some(service) = services.select(&public_hostname) else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,
@@ -163,6 +178,7 @@ impl TunnelConnectionStreamHandler {
                     stream,
                     parsed_client_hello,
                     service,
+                    services.tls(),
                     addresses,
                     visitor,
                     trace,
@@ -233,20 +249,21 @@ impl TunnelConnectionStreamHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_terminate<'a>(
         &'a self,
         stream: EndpointTunnelStream,
         parsed_client_hello: ParsedClientHello,
         service: &'a ServiceConfig,
+        tls: &'a TerminationTlsConfigs,
         addresses: crate::VisitorTcpAddresses,
         visitor: EndpointVisitor,
         trace: TracedStage,
     ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let public_hostname = parsed_client_hello.public_hostname().clone();
         if parsed_client_hello.offers_alpn_protocol(ACME_TLS_ALPN)
-            && let Some(challenge_tls_config) = self
-                .termination_tls_configs
-                .acme_challenge_server_config(public_hostname.as_str())
+            && let Some(challenge_tls_config) =
+                tls.acme_challenge_server_config(public_hostname.as_str())
         {
             trace.finish("acme_challenge");
             return Ok(Some(AfterEndpointVisitorSpan::AcmeChallenge {
@@ -258,10 +275,7 @@ impl TunnelConnectionStreamHandler {
             }));
         }
 
-        let Some(tls_config) = self
-            .termination_tls_configs
-            .default_server_config(public_hostname.as_str())
-        else {
+        let Some(tls_config) = tls.default_server_config(public_hostname.as_str()) else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::MissingTlsConfig,
@@ -756,7 +770,7 @@ mod tests {
             proxy_protocol: None,
             certificate: None,
         }];
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits {
@@ -815,7 +829,7 @@ mod tests {
             proxy_protocol: None,
             certificate: None,
         }];
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits {
@@ -865,7 +879,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_internal_proxy_header_before_client_hello() -> io::Result<()> {
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: None,
                 backend_address: "127.0.0.1:9".to_owned(),
@@ -925,7 +939,7 @@ mod tests {
     #[tokio::test]
     async fn answers_an_unmatched_hostname_with_the_relay_unrecognized_name_alert() -> io::Result<()>
     {
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
@@ -1144,7 +1158,7 @@ mod tests {
                 tls_config,
             )
             .expect("unique pattern");
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
                 backend_address: unused_localhost_address().await?.to_string(),
@@ -1394,7 +1408,7 @@ mod tests {
             }
         }
 
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits::default(),
@@ -1426,7 +1440,7 @@ mod tests {
         requested_hostname: &str,
         assert_handler_result: impl FnOnce(io::Result<()>),
     ) -> io::Result<()> {
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits::default(),
@@ -1485,7 +1499,7 @@ mod tests {
             }
         }
 
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits::default(),
@@ -1523,7 +1537,7 @@ mod tests {
         expected_series: &[(&str, f64)],
     ) -> io::Result<()> {
         let metrics = EndpointMetrics::new(false);
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::empty(),
             EndpointStreamLimits::default(),
@@ -1987,7 +2001,7 @@ mod tests {
             )
             .unwrap();
         let metrics = EndpointMetrics::new(false);
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::new(tls_configs, HashMap::new()),
             EndpointStreamLimits::default(),
@@ -2064,7 +2078,7 @@ mod tests {
                 Ok::<_, io::Error>(received.len())
             });
             let metrics = EndpointMetrics::new(false);
-            let stream_handler = TunnelConnectionStreamHandler::new(
+            let stream_handler = TunnelConnectionStreamHandler::for_services(
                 vec![ServiceConfig {
                     public_hostnames: None,
                     backend_address,
@@ -2198,7 +2212,7 @@ mod tests {
             let client_hello = build_client_hello("app.example.test")?;
             let backend_listener = TcpListener::bind(localhost(0)).await?;
             let metrics = EndpointMetrics::new(false);
-            let stream_handler = TunnelConnectionStreamHandler::new(
+            let stream_handler = TunnelConnectionStreamHandler::for_services(
                 vec![ServiceConfig {
                     public_hostnames: None,
                     backend_address: backend_listener.local_addr()?.to_string(),
@@ -2305,7 +2319,7 @@ mod tests {
             .with_single_cert(vec![certificate.clone()], private_key_from_der(&key))
             .map_err(io::Error::other)?;
         challenge_config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
-        let handler = TunnelConnectionStreamHandler::new(
+        let handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
                 backend_address: "127.0.0.1:9".to_owned(),
@@ -2442,7 +2456,7 @@ mod tests {
             .unwrap();
         let mut challenge_tls_configs = HashMap::new();
         challenge_tls_configs.insert(hostname.to_owned(), challenge_tls_config);
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::new(tls_configs, challenge_tls_configs),
             EndpointStreamLimits::default(),
@@ -2653,7 +2667,7 @@ mod tests {
                 tls_config,
             )
             .unwrap();
-        let stream_handler = TunnelConnectionStreamHandler::new(
+        let stream_handler = TunnelConnectionStreamHandler::for_services(
             services,
             TerminationTlsConfigs::new(tls_configs, HashMap::new()),
             EndpointStreamLimits::default(),

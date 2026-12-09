@@ -1,0 +1,493 @@
+//! An Endpoint process reloads `config.toml` on a real SIGHUP.
+#![cfg(unix)]
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::generate_endpoint_identity;
+use rcgen::generate_simple_self_signed;
+use runewarp::{
+    PublicHostname, Relay, RelayAdmission, RelayAuthorization, RelayBindConfig, RelayHostname,
+    RelayTunnelConfig, generate_self_signed_relay_certificate, make_relay_tunnel_h3_config,
+};
+use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const PUBLIC_HOSTNAMES: [&str; 3] = [
+    "app.example.test",
+    "new.example.test",
+    "secure.example.test",
+];
+
+/// An in-process Static Relay for `localhost` that routes every Public hostname to one
+/// Endpoint identity.
+struct TestRelay {
+    visitor_addr: SocketAddr,
+    tunnel_port: u16,
+    certificate_pem: String,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for TestRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_relay(identity: &runewarp::EndpointIdentity) -> TestRelay {
+    let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate_pem = certified.cert.pem();
+    let hostname = RelayHostname::try_from("localhost").unwrap();
+    let authorization = RelayAuthorization::from_static_tunnels(
+        &hostname,
+        &[RelayTunnelConfig {
+            id: None,
+            public_hostnames: PUBLIC_HOSTNAMES
+                .iter()
+                .map(|name| PublicHostname::try_from(*name).unwrap().into())
+                .collect(),
+            authorized_endpoint_identities: vec![identity.clone()],
+            http_redirect: false,
+            visitor_networks: None,
+        }],
+    )
+    .unwrap();
+    let relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        // Dual-stack, so either `localhost` address reaches it.
+        tunnel_connection_bind_addrs: vec![SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
+        relay_hostname: hostname,
+        authorization: authorization.clone(),
+        visitor_tls_config: None,
+        quic_server_config: make_relay_tunnel_h3_config(
+            vec![CertificateDer::from(certified.cert)],
+            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            Arc::new(authorization),
+        )
+        .unwrap(),
+        admission: RelayAdmission::Static,
+    })
+    .await
+    .unwrap();
+    TestRelay {
+        visitor_addr: relay.visitor_addr().unwrap(),
+        tunnel_port: relay.tunnel_addr().unwrap().port(),
+        certificate_pem,
+        task: tokio::spawn(relay.run()),
+    }
+}
+
+/// A `runewarp run` child process and the stderr lines it has written so far.
+struct EndpointProcess {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+    directory: tempfile::TempDir,
+    tunnel_port: u16,
+}
+
+impl EndpointProcess {
+    async fn start(services: &str) -> (Self, TestRelay) {
+        let identity = generate_endpoint_identity().unwrap();
+        let relay = start_relay(&identity.endpoint_identity).await;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("relay-ca.pem"),
+            &relay.certificate_pem,
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("identity.key"),
+            &identity.private_key_pem,
+        )
+        .unwrap();
+        restrict(&directory.path().join("identity.key"));
+        std::fs::write(
+            directory.path().join("config.toml"),
+            config_toml(relay.tunnel_port, services),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_runewarp"))
+            .current_dir(directory.path())
+            .args(["run", "--config", "config.toml"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let collected = lines.clone();
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                collected.lock().unwrap().push(line);
+            }
+        });
+        let process = Self {
+            child,
+            lines,
+            directory,
+            tunnel_port: relay.tunnel_port,
+        };
+        process.line("endpoint ready", 0).await;
+        (process, relay)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    /// Wait for the first line containing `needle`, after `skip` earlier matches.
+    async fn line(&self, needle: &str, skip: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(line) = self
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains(needle))
+                .nth(skip)
+            {
+                return line.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with {needle:?}:\n{}",
+                self.lines.lock().unwrap().join("\n")
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Write `config.toml`, send SIGHUP, and return the outcome line of the `nth` reload.
+    async fn reload(&self, config_toml: &str, nth: usize) -> String {
+        std::fs::write(self.path("config.toml"), config_toml).unwrap();
+        let status = Command::new("kill")
+            .args(["-HUP", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        self.line("endpoint config reload", nth).await
+    }
+
+    async fn reload_services(&self, services: &str, nth: usize) -> String {
+        self.reload(&config_toml(self.tunnel_port, services), nth)
+            .await
+    }
+}
+
+impl Drop for EndpointProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn config_toml(tunnel_port: u16, services: &str) -> String {
+    format!(
+        r#"
+relays = ["localhost:{tunnel_port}"]
+ca-file = "relay-ca.pem"
+identity-key = "identity.key"
+{services}
+"#
+    )
+}
+
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn passthrough(hostname: &str, backend: SocketAddr) -> String {
+    format!("[[service]]\nhostnames = [\"{hostname}\"]\nbackend = \"tls://{backend}\"\n")
+}
+
+fn localhost() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+
+/// A self-signed backend certificate for every Public hostname, and a TLS acceptor serving it.
+fn backend_tls() -> (CertificateDer<'static>, TlsAcceptor) {
+    let certified = generate_simple_self_signed(
+        PUBLIC_HOSTNAMES
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let certificate = CertificateDer::from(certified.cert);
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let acceptor = TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap(),
+    ));
+    (certificate, acceptor)
+}
+
+/// A backend that answers each read with `tag` and the bytes read, over TLS with `tls` and
+/// plain TCP without.
+async fn spawn_tagged_backend(tag: u8, tls: Option<TlsAcceptor>) -> SocketAddr {
+    let listener = TcpListener::bind(localhost()).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                match tls {
+                    Some(acceptor) => {
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            answer(stream, tag).await;
+                        }
+                    }
+                    None => answer(stream, tag).await,
+                }
+            });
+        }
+    });
+    address
+}
+
+async fn answer(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, tag: u8) {
+    let mut buffer = [0_u8; 64];
+    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+        let mut reply = vec![tag];
+        reply.extend_from_slice(&buffer[..read]);
+        if stream.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One TLS connection to `name` through the Relay that exchanges data, trusting `trusted`.
+async fn try_visitor(
+    relay: &TestRelay,
+    trusted: &CertificateDer<'static>,
+    name: &str,
+) -> Option<TlsStream<TcpStream>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted.clone()).unwrap();
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let stream = TcpStream::connect(relay.visitor_addr).await.unwrap();
+    let server_name = ServerName::try_from(name.to_owned()).unwrap();
+    let mut stream = timeout(
+        Duration::from_secs(2),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    exchange(&mut stream, b"hi").await.ok()?;
+    Some(stream)
+}
+
+/// A Visitor stream to `name`, retried until it reaches a backend.
+async fn visitor(
+    relay: &TestRelay,
+    trusted: &CertificateDer<'static>,
+    name: &str,
+) -> TlsStream<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(stream) = try_visitor(relay, trusted, name).await {
+            return stream;
+        }
+        assert!(Instant::now() < deadline, "{name} never routed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Send `message` and return the tag of the backend that answered.
+async fn exchange(stream: &mut TlsStream<TcpStream>, message: &[u8]) -> std::io::Result<u8> {
+    timeout(Duration::from_secs(2), async {
+        stream.write_all(message).await?;
+        let mut reply = vec![0_u8; message.len() + 1];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply[1..], message);
+        Ok(reply[0])
+    })
+    .await
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+fn field(line: &str, name: &str) -> String {
+    line.split_whitespace()
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("{name} missing from {line}"))
+        .trim_end_matches(':')
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_sighup_applies_service_edits_while_held_streams_keep_their_backend() {
+    // Both backends serve the same leaf, so one trust anchor reaches either.
+    let (certificate, acceptor) = backend_tls();
+    let old_backend = spawn_tagged_backend(b'A', Some(acceptor.clone())).await;
+    let new_backend = spawn_tagged_backend(b'B', Some(acceptor)).await;
+    let (endpoint, relay) =
+        EndpointProcess::start(&passthrough("app.example.test", old_backend)).await;
+    let mut held = visitor(&relay, &certificate, "app.example.test").await;
+    assert_eq!(exchange(&mut held, b"before").await.unwrap(), b'A');
+
+    // Move app to the new backend and add a Service.
+    let applied = endpoint
+        .reload_services(
+            &format!(
+                "{}{}",
+                passthrough("app.example.test", new_backend),
+                passthrough("new.example.test", old_backend)
+            ),
+            0,
+        )
+        .await;
+    assert_eq!(field(&applied, "outcome"), "applied", "{applied}");
+    assert_eq!(field(&applied, "services-added"), "1", "{applied}");
+    assert_eq!(field(&applied, "services-changed"), "1", "{applied}");
+    assert_eq!(
+        exchange(&mut held, b"still old").await.unwrap(),
+        b'A',
+        "the held stream stays on the backend it started with"
+    );
+    let mut moved = visitor(&relay, &certificate, "app.example.test").await;
+    assert_eq!(exchange(&mut moved, b"moved").await.unwrap(), b'B');
+    let mut added = visitor(&relay, &certificate, "new.example.test").await;
+    assert_eq!(exchange(&mut added, b"added").await.unwrap(), b'A');
+
+    // Remove the added hostname: new streams are refused, the existing one finishes.
+    let applied = endpoint
+        .reload_services(&passthrough("app.example.test", new_backend), 1)
+        .await;
+    assert_eq!(field(&applied, "services-removed"), "1", "{applied}");
+    assert!(
+        try_visitor(&relay, &certificate, "new.example.test")
+            .await
+            .is_none(),
+        "a removed hostname refuses new streams"
+    );
+    assert_eq!(exchange(&mut added, b"finishing").await.unwrap(), b'A');
+
+    // An invalid edit is rejected and the old config keeps serving.
+    let rejected = endpoint.reload("relays = [", 2).await;
+    assert_eq!(field(&rejected, "outcome"), "rejected", "{rejected}");
+    let mut kept = visitor(&relay, &certificate, "app.example.test").await;
+    assert_eq!(exchange(&mut kept, b"kept").await.unwrap(), b'B');
+    assert_eq!(exchange(&mut held, b"held").await.unwrap(), b'A');
+
+    // The same file again changes nothing.
+    let unchanged = endpoint
+        .reload_services(&passthrough("app.example.test", new_backend), 3)
+        .await;
+    assert_eq!(field(&unchanged, "outcome"), "unchanged", "{unchanged}");
+}
+
+/// Write a fresh self-signed pair for `secure.example.test` to `name.crt`/`name.key` and return
+/// its leaf.
+fn issue_service_certificate(endpoint: &EndpointProcess, name: &str) -> CertificateDer<'static> {
+    let staged = tempfile::tempdir().unwrap();
+    let (cert, key) = (staged.path().join("c"), staged.path().join("k"));
+    generate_self_signed_relay_certificate(
+        &cert,
+        &key,
+        &RelayHostname::try_from("secure.example.test").unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(&cert, endpoint.path(&format!("{name}.crt"))).unwrap();
+    std::fs::copy(&key, endpoint.path(&format!("{name}.key"))).unwrap();
+    restrict(&endpoint.path(&format!("{name}.key")));
+    CertificateDer::from_pem_file(cert).unwrap()
+}
+
+fn terminate(backend: SocketAddr, name: &str) -> String {
+    format!(
+        "[[service]]\nhostnames = [\"secure.example.test\"]\nbackend = \"tcp://{backend}\"\ncert-file = \"{name}.crt\"\nkey-file = \"{name}.key\"\n"
+    )
+}
+
+#[tokio::test]
+async fn a_sighup_replaces_terminate_mode_certificates_for_new_streams() {
+    let backend = spawn_tagged_backend(b'T', None).await;
+    // Start with a passthrough Service, then issue the certificate in the Endpoint directory.
+    let (endpoint, relay) = EndpointProcess::start(&passthrough("app.example.test", backend)).await;
+    let original = issue_service_certificate(&endpoint, "secure");
+    let applied = endpoint
+        .reload_services(&terminate(backend, "secure"), 0)
+        .await;
+    assert_eq!(field(&applied, "outcome"), "applied", "{applied}");
+    let mut held = visitor(&relay, &original, "secure.example.test").await;
+
+    // New contents at the same path.
+    let renewed = issue_service_certificate(&endpoint, "secure");
+    assert!(
+        try_visitor(&relay, &renewed, "secure.example.test")
+            .await
+            .is_none(),
+        "not served before the reload"
+    );
+    let applied = endpoint
+        .reload_services(&terminate(backend, "secure"), 1)
+        .await;
+    assert_eq!(field(&applied, "certificates-replaced"), "1", "{applied}");
+    let mut renewed_stream = visitor(&relay, &renewed, "secure.example.test").await;
+    assert_eq!(exchange(&mut renewed_stream, b"new").await.unwrap(), b'T');
+    assert!(
+        try_visitor(&relay, &original, "secure.example.test")
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        exchange(&mut held, b"still here").await.unwrap(),
+        b'T',
+        "the held stream keeps its TLS session"
+    );
+
+    // A changed path.
+    let moved = issue_service_certificate(&endpoint, "next");
+    let applied = endpoint
+        .reload_services(&terminate(backend, "next"), 2)
+        .await;
+    assert_eq!(field(&applied, "certificates-replaced"), "1", "{applied}");
+    visitor(&relay, &moved, "secure.example.test").await;
+    assert!(
+        try_visitor(&relay, &renewed, "secure.example.test")
+            .await
+            .is_none()
+    );
+
+    // A certificate that does not cover the hostname rejects the reload; the old one serves.
+    let staged = tempfile::tempdir().unwrap();
+    generate_self_signed_relay_certificate(
+        &staged.path().join("c"),
+        &staged.path().join("k"),
+        &RelayHostname::try_from("other.example.test").unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(staged.path().join("c"), endpoint.path("next.crt")).unwrap();
+    std::fs::copy(staged.path().join("k"), endpoint.path("next.key")).unwrap();
+    let rejected = endpoint
+        .reload_services(&terminate(backend, "next"), 3)
+        .await;
+    assert_eq!(field(&rejected, "outcome"), "rejected", "{rejected}");
+    visitor(&relay, &moved, "secure.example.test").await;
+}

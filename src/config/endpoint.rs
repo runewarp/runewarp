@@ -1,9 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::preparation::endpoint::{
-    PreparedEndpointConfig, prepare_endpoint_config_from_cli, prepare_selected_endpoint_config,
-};
+use super::preparation::endpoint::{PreparedEndpointConfig, prepare_selected_endpoint_config};
 pub use super::{
     ConfigEnvironment, ConfigFileError, ConfigFlags, EndpointAcmeConfig, EndpointConfig,
     EndpointTlsMode, ServiceCertificateFiles, ServiceConfig, load_endpoint_config,
@@ -148,8 +146,7 @@ pub fn resolve_endpoint_config_from_cli(
     config: Option<PathBuf>,
     runtime: EndpointRuntimeArgs,
 ) -> Result<EndpointConfig, EndpointConfigResolutionError> {
-    let prepared = prepare_endpoint_config_from_cli(config, runtime)?;
-    validate_resolved_endpoint_config(prepared)
+    super::EndpointConfigSource::from_cli(config, runtime)?.resolve()
 }
 
 pub fn resolve_selected_endpoint_config(
@@ -163,7 +160,7 @@ pub fn resolve_selected_endpoint_config(
     validate_resolved_endpoint_config(prepared)
 }
 
-fn validate_resolved_endpoint_config(
+pub(super) fn validate_resolved_endpoint_config(
     prepared: PreparedEndpointConfig,
 ) -> Result<EndpointConfig, EndpointConfigResolutionError> {
     let selected_path = prepared.selected_path.clone();

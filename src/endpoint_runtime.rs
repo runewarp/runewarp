@@ -13,6 +13,7 @@ pub struct EndpointRuntime {
     instance: Arc<EndpointInstancePrep>,
     local_bind_addr: SocketAddr,
     metrics_listeners: Vec<crate::metrics::MetricsListener>,
+    reloads: Option<(crate::ConfigReloadRequests, crate::EndpointConfigSource)>,
 }
 
 impl EndpointRuntime {
@@ -50,7 +51,21 @@ impl EndpointRuntime {
             instance,
             local_bind_addr,
             metrics_listeners,
+            reloads: None,
         })
+    }
+
+    /// Apply config reloads from `requests` while running. `source` holds the inputs the
+    /// runtime's config was resolved from; each reload re-reads them and replaces the Services
+    /// snapshot. Once shutdown starts, waiting requests are discarded and a reload already
+    /// applying finishes.
+    pub fn with_config_reloads(
+        mut self,
+        requests: crate::ConfigReloadRequests,
+        source: crate::EndpointConfigSource,
+    ) -> Self {
+        self.reloads = Some((requests, source));
+        self
     }
 
     /// First bound metrics scrape address, if `metrics-listeners` bound at least one listener.
@@ -93,8 +108,15 @@ impl EndpointRuntime {
             instance,
             local_bind_addr,
             metrics_listeners,
+            reloads,
         } = self;
         instance.start_acme_once();
+        let reloads = reloads.map(|(requests, source)| {
+            (
+                requests,
+                instance.config_reloader(source, settings.as_ref().clone()),
+            )
+        });
 
         let result = run_endpoint(
             Arc::clone(&settings),
@@ -102,6 +124,7 @@ impl EndpointRuntime {
             local_bind_addr,
             shutdown_signal,
             escalation,
+            reloads,
         )
         .await;
         instance.stop_acme().await;
@@ -110,12 +133,32 @@ impl EndpointRuntime {
     }
 }
 
+type EndpointReloads = (
+    crate::ConfigReloadRequests,
+    crate::endpoint::EndpointConfigReloader,
+);
+
+/// Serve `reloads` beside the Endpoint until its shutdown starts or the returned sender drops,
+/// which the caller holds for as long as the Endpoint runs. A reload already applying finishes
+/// on its own.
+fn spawn_reloads(
+    reloads: Option<EndpointReloads>,
+    shutdown: &crate::endpoint::AddressControllerShutdown,
+) -> Option<oneshot::Sender<()>> {
+    reloads.map(|(requests, reloader)| {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        tokio::spawn(reloader.serve(requests, shutdown.orderly().clone(), stop_rx));
+        stop_tx
+    })
+}
+
 async fn run_endpoint<F, E>(
     settings: Arc<crate::EndpointConfig>,
     instance: Arc<EndpointInstancePrep>,
     local_bind_addr: SocketAddr,
     shutdown_signal: F,
     escalation: E,
+    reloads: Option<EndpointReloads>,
 ) -> Result<(), Box<dyn Error>>
 where
     F: Future<Output = io::Result<ShutdownMode>>,
@@ -133,6 +176,7 @@ where
                 local_bind_addr,
                 shutdown_signal,
                 escalation,
+                reloads,
             )
             .await
         }
@@ -146,6 +190,7 @@ where
                 .with_graceful_shutdown_duration(settings.graceful_shutdown_duration);
             controller.seed_configured(settings.relay_addresses.clone());
             let shutdown = controller.shutdown_handle();
+            let _reloads = spawn_reloads(reloads, &shutdown);
 
             let runtime = controller.run();
             tokio::pin!(runtime);
@@ -237,6 +282,7 @@ async fn run_managed_endpoint<F, E>(
     local_bind_addr: SocketAddr,
     shutdown_signal: F,
     escalation: E,
+    reloads: Option<EndpointReloads>,
 ) -> Result<(), Box<dyn Error>>
 where
     F: Future<Output = io::Result<ShutdownMode>>,
@@ -251,6 +297,7 @@ where
     let mut controller =
         controller.with_graceful_shutdown_duration(settings.graceful_shutdown_duration);
     let shutdown = controller.shutdown_handle();
+    let _reloads = spawn_reloads(reloads, &shutdown);
 
     let material = crate::SessionMaterial {
         control_hostname: control.address.hostname().as_str().to_owned(),

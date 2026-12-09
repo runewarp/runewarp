@@ -464,7 +464,7 @@ impl TunnelRouter {
             .authorization
             .prepare_static_replacement(relay_hostname, tunnels)?;
         let previous = self.authorization.current();
-        if previous == *prepared.snapshot() {
+        if previous.is_equivalent_to(prepared.snapshot()) {
             return Ok(StaticAuthorizationChange::Unchanged);
         }
         let next = prepared.snapshot().clone();

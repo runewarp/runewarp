@@ -216,6 +216,19 @@ impl<T> PublicHostnameMap<T> {
         })
     }
 
+    /// Configured patterns with their values, in no particular order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (PublicHostnamePattern, &T)> + '_ {
+        let exact = self
+            .exact
+            .iter()
+            .map(|(hostname, value)| (PublicHostnamePattern::Exact(hostname.clone()), value));
+        let wildcards = self
+            .wildcard_parents
+            .iter()
+            .map(|(parent, value)| (PublicHostnamePattern::Wildcard(parent.clone()), value));
+        exact.chain(wildcards)
+    }
+
     /// Configured patterns, in no particular order.
     pub(crate) fn patterns(&self) -> impl Iterator<Item = PublicHostnamePattern> + '_ {
         let exact = self.exact.keys().cloned().map(PublicHostnamePattern::Exact);

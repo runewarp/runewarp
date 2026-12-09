@@ -11,7 +11,7 @@
 //! carry Tunnel IDs (replaced by Control, ID-keyed pools). A replacement never
 //! changes continuity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -95,6 +95,15 @@ pub(crate) enum AuthorizationContinuity {
     Static,
     /// Managed mode: Tunnel IDs key live pools across Authorization replacement.
     Managed(Vec<TunnelId>),
+}
+
+/// One Tunnel's grants with config order removed, for [`AuthorizationSnapshot::is_equivalent_to`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalTunnel {
+    hostnames: BTreeSet<String>,
+    identities: BTreeSet<String>,
+    http_redirect: bool,
+    visitor_networks: Option<BTreeSet<String>>,
 }
 
 /// Immutable authorization facts consulted by routing and handshake admission.
@@ -188,6 +197,43 @@ impl AuthorizationSnapshot {
             continuity: AuthorizationContinuity::Managed(Vec::new()),
             tunnel_count: 0,
         }
+    }
+
+    /// Whether `other` grants the same access: the same Tunnels, each with the same hostnames,
+    /// identities, `http-redirect` and `visitor-networks`, in any order and with any repeats.
+    /// Derived equality is stricter because Tunnel indices follow config order.
+    pub(crate) fn is_equivalent_to(&self, other: &Self) -> bool {
+        self.relay_hostname == other.relay_hostname
+            && self.continuity == other.continuity
+            && self.trusted_endpoint_identities == other.trusted_endpoint_identities
+            && self.canonical_tunnels() == other.canonical_tunnels()
+    }
+
+    fn canonical_tunnels(&self) -> Vec<CanonicalTunnel> {
+        let mut tunnels = (0..self.tunnel_count)
+            .map(|index| CanonicalTunnel {
+                hostnames: BTreeSet::new(),
+                identities: BTreeSet::new(),
+                http_redirect: self.http_redirects.get(index).copied().unwrap_or_default(),
+                visitor_networks: self
+                    .visitor_networks
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|networks| networks.iter().map(ToString::to_string).collect()),
+            })
+            .collect::<Vec<_>>();
+        for (pattern, &index) in self.public_hostname_to_tunnel.entries() {
+            if let Some(tunnel) = tunnels.get_mut(index) {
+                tunnel.hostnames.insert(pattern.to_string());
+            }
+        }
+        for (identity, &index) in &self.endpoint_identity_to_tunnel {
+            if let Some(tunnel) = tunnels.get_mut(index) {
+                tunnel.identities.insert(identity.to_string());
+            }
+        }
+        tunnels.sort();
+        tunnels
     }
 
     pub fn tunnel_count(&self) -> usize {

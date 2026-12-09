@@ -193,6 +193,45 @@ async fn an_equivalent_static_candidate_commits_nothing() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn reordered_tunnels_and_visitor_networks_are_unchanged() -> io::Result<()> {
+    let app = generate_test_endpoint_identity()?;
+    let api = generate_test_endpoint_identity()?;
+    let networks = |cidrs: &[&str]| {
+        Some(
+            cidrs
+                .iter()
+                .map(|cidr| cidr.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let app_tunnel = |cidrs: &[&str]| RelayTunnelConfig {
+        visitor_networks: networks(cidrs),
+        ..tunnel(&["app.example.test"], &[&app])
+    };
+    let api_tunnel = tunnel(&["api.example.test"], &[&api]);
+    let router = TunnelRouter::configured(
+        &relay_hostname(),
+        &[
+            app_tunnel(&["10.0.0.0/8", "192.0.2.0/24"]),
+            api_tunnel.clone(),
+        ],
+    )?;
+
+    // The same Tunnels in another order, with their networks reordered and repeated.
+    let change = replace(
+        &router,
+        &[
+            api_tunnel,
+            app_tunnel(&["192.0.2.0/24", "10.0.0.0/8", "10.0.0.0/8"]),
+        ],
+    )
+    .await?;
+
+    assert_eq!(change, StaticAuthorizationChange::Unchanged);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_managed_router_rejects_a_static_replacement() -> io::Result<()> {
     let router = TunnelRouter::empty_managed();
     let app = generate_test_endpoint_identity()?;

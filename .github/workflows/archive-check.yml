@@ -2,8 +2,10 @@ name: Archive check
 
 # Runs the release archive build, smoke tests, Homebrew candidate validation and
 # --HEAD checks for pull requests that change release automation or build inputs,
-# plus a weekly scheduled --HEAD build, with a read-only token and without any secret.
-# Nothing is attested or published.
+# plus a weekly scheduled archive build of main and --HEAD build, with a read-only token
+# and without any secret. Source-only pull requests don't trigger it, so the weekly run is
+# what builds the static musl targets from main between releases. Nothing is attested or
+# published.
 on:
   pull_request:
     paths:
@@ -29,6 +31,7 @@ on:
       - scripts/lib/runewarp/release_archives.rb
       - scripts/lib/runewarp/release_contract.rb
       - scripts/lib/runewarp/systemd_smoke.rb
+      - scripts/lib/runewarp/tunnel_smoke.rb
       - scripts/lib/runewarp/package_lint.rb
       - scripts/lib/runewarp/release_assets.rb
       - scripts/lib/runewarp/release_docs.rb
@@ -54,7 +57,7 @@ concurrency:
 jobs:
   source:
     name: Describe archive source
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
@@ -68,6 +71,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'refs/heads/main' || github.ref }}
 
       - name: Describe the pull request source
         id: source
@@ -75,6 +79,7 @@ jobs:
 
       - name: Check whether Homebrew formula template changed
         id: formula
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -86,7 +91,7 @@ jobs:
 
   archives:
     name: Archives
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     needs:
       - source
     uses: ./.github/workflows/archives.yml

@@ -73,24 +73,25 @@ class WorkflowContractTest < Minitest::Test
   STAGE_RELEASE_IF = "${{ !cancelled() && github.event_name == 'push' && needs.crate-release.result == 'success' && needs.archives.result == 'success' && needs.homebrew-candidate.result == 'success' && needs.aur-candidate.result == 'success' && needs.docker-candidate.outputs.signature_verified == 'true' && needs.archive-attest.result == 'success' }}"
   TAP_TOKEN_ACTION = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
   LINUX_BUILDER_IMAGE = "rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf"
+  MUSL_BUILDER_IMAGE = "rust:1.95.0-alpine@sha256:606fd313a0f49743ee2a7bd49a0914bab7deedb12791f3a846a34a4711db7ed2"
+  LINUX_LEGS = [
+    { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
+    { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
+    { "target" => "x86_64-unknown-linux-musl", "runner" => "ubuntu-26.04" },
+    { "target" => "aarch64-unknown-linux-musl", "runner" => "ubuntu-26.04-arm" }
+  ].freeze
   ARCH_CONTAINER_IMAGE = "archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3"
 
   def steps_named(job)
     job.fetch("steps").to_h { |step| [step["name"], step] }
   end
 
-  def test_archive_builds_run_on_native_runners_for_exactly_three_targets
+  def test_archive_builds_run_on_native_runners_for_every_target_of_the_current_generation
     build = archives_jobs.fetch("build")
     matrix = build.dig("strategy", "matrix", "include")
 
-    assert_equal(
-      [
-        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
-        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
-        { "target" => "aarch64-apple-darwin", "runner" => "macos-26" }
-      ],
-      matrix
-    )
+    assert_equal(LINUX_LEGS + [{ "target" => "aarch64-apple-darwin", "runner" => "macos-26" }], matrix)
+    assert_equal(Runewarp::ReleaseArchives::GENERATIONS.last.fetch(:targets).sort, matrix.map { |leg| leg["target"] }.sort, "the build matrix ships the newest release generation")
     assert_equal("${{ matrix.runner }}", build["runs-on"])
     assert_equal("inputs.reuse_artifact_id == ''", build["if"])
     assert_equal({ "contents" => "read" }, build["permissions"])
@@ -104,36 +105,55 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ inputs.release_commit }}", source.dig("with", "ref"))
     assert_operator(names.index("Check release source"), :<, names.index("Build Linux binary in the glibc 2.31 builder"))
     assert_operator(names.index("Check release source"), :<, names.index("Build macOS binary"))
+    assert_operator(names.index("Check release source"), :<, names.index("Build static musl binary in the Alpine builder"))
     assert_includes(archives_workflow, "./scripts/release-archives check-source --repo-root \"$PWD/release-source\" --commit \"$RELEASE_COMMIT\" --version \"$RELEASE_VERSION\" --cargo-lock-sha256 \"$CARGO_LOCK_SHA256\"")
-    assert_equal(2, archives_workflow.scan("build --locked --release --bin runewarp").length)
+    assert_equal(3, archives_workflow.scan("build --locked --release --bin runewarp").length)
     assert_includes(archives_workflow, "RUST_TOOLCHAIN: 1.95.0")
     assert_includes(archives_workflow, "LINUX_BUILDER_IMAGE: #{LINUX_BUILDER_IMAGE}")
+    assert_includes(archives_workflow, "MUSL_BUILDER_IMAGE: #{MUSL_BUILDER_IMAGE}")
     assert_includes(archives_workflow, "MACOSX_DEPLOYMENT_TARGET: \"11.0\"")
     assert_equal(2, archives_workflow.scan("./scripts/release-archives check-source").length, "build and verify both check the source")
   end
 
   def test_linux_binaries_build_in_the_container_while_packaging_stays_on_the_host
     linux = steps_named(archives_jobs.fetch("build")).fetch("Build Linux binary in the glibc 2.31 builder")
+    musl = steps_named(archives_jobs.fetch("build")).fetch("Build static musl binary in the Alpine builder")
 
-    assert_equal("runner.os == 'Linux'", linux["if"])
+    assert_equal("endsWith(matrix.target, '-linux-gnu')", linux["if"])
     assert_includes(linux["run"], "docker run --rm")
     assert_includes(linux["run"], "\"$LINUX_BUILDER_IMAGE\"")
+    assert_equal("endsWith(matrix.target, '-linux-musl')", musl["if"])
+    assert_includes(musl["run"], "docker run --rm")
+    assert_includes(musl["run"], "\"$MUSL_BUILDER_IMAGE\"")
+    assert_includes(musl["run"], "apk info -e gcc musl-dev")
+    assert_includes(musl["run"], "cargo build --locked --release --bin runewarp")
     refute(archives_jobs.values.any? { |job| job.key?("container") }, "checkout, packaging and artifacts run on the host")
     assert_includes(archives_workflow, "./scripts/release-archives smoke --target \"$TARGET\"")
   end
 
   def test_linux_binaries_run_in_clean_distro_images_on_both_architectures
     smoke = archives_jobs.fetch("smoke-linux")
+    steps = steps_named(smoke)
 
     assert_equal(["build"], smoke["needs"])
-    assert_equal(
-      [
-        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
-        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
-      ],
-      smoke.dig("strategy", "matrix", "include")
-    )
-    assert_includes(archives_workflow, "./scripts/release-archives smoke-images --binary")
+    assert_equal(LINUX_LEGS, smoke.dig("strategy", "matrix", "include"))
+    assert_includes(steps.fetch("Run the binary in clean distro images")["run"], "./scripts/release-archives smoke-images --target \"$TARGET\" --binary")
+    tunnel = steps.fetch("Run a Tunnel with the binary on Alpine")
+    assert_equal("endsWith(matrix.target, '-linux-musl')", tunnel["if"])
+    assert_includes(tunnel["run"], "./scripts/release-archives smoke-tunnel --target \"$TARGET\" --binary \"$PWD/binary/runewarp\"")
+  end
+
+  # The hybrid key exchange tests run against the musl build of the release source, after the
+  # binary is uploaded, so the test build can never replace the shipped bytes.
+  def test_musl_builds_run_the_hybrid_key_exchange_tests_in_the_alpine_builder
+    build = archives_jobs.fetch("build")
+    names = build.fetch("steps").map { |step| step["name"] }
+    tests = steps_named(build).fetch("Test hybrid key exchange on the musl build")
+
+    assert_equal("endsWith(matrix.target, '-linux-musl')", tests["if"])
+    assert_includes(tests["run"], "\"$MUSL_BUILDER_IMAGE\"")
+    assert_includes(tests["run"], "cargo test --locked --release --test controlled_link_key_exchange --test managed_session_downlink")
+    assert_operator(names.index("Upload the built binary"), :<, names.index("Test hybrid key exchange on the musl build"))
   end
 
   def test_one_verify_job_packages_or_reuses_and_verifies_the_whole_set
@@ -301,7 +321,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -803,13 +823,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ always() && !cancelled() && needs.verify-release.result == 'success' && needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_verify == 'true' }}", verify_pub["if"])
     assert_nil(verify_pub["environment"])
     assert_equal({ "contents" => "read" }, verify_pub["permissions"])
-    assert_equal(
-      [
-        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
-        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
-      ],
-      verify_pub.dig("strategy", "matrix", "include")
-    )
+    assert_equal(LINUX_LEGS, verify_pub.dig("strategy", "matrix", "include"))
     assert_includes(steps_named(verify_pub).fetch("Verify published archives and packages")["run"], "./scripts/verify-published-packages")
     assert_includes(steps_named(verify_pub).fetch("Verify published Docker version tags")["run"], "./scripts/release-docker-image verify-published")
   end
@@ -961,6 +975,23 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(head_run, "brew install --HEAD")
     assert_includes(head_run, "brew test")
     assert_includes(head_run, "brew uninstall")
+  end
+
+  # Source-only pull requests never trigger Archive check, so the weekly run builds and smokes
+  # every release target, the musl ones included, from main.
+  def test_archive_check_weekly_schedule_builds_every_target_from_main
+    workflow = YAML.safe_load(archive_check_workflow)
+    jobs = workflow.fetch("jobs")
+    schedule_if = "github.event_name == 'pull_request' || github.event_name == 'schedule'"
+
+    assert_equal([{ "cron" => "23 4 * * 0" }], workflow.fetch(true)["schedule"])
+    assert_equal(schedule_if, jobs.fetch("source")["if"])
+    assert_equal(schedule_if, jobs.fetch("archives")["if"])
+    assert_equal("./.github/workflows/archives.yml", jobs.fetch("archives")["uses"])
+    checkout = steps_named(jobs.fetch("source")).fetch("Check out the repository")
+    assert_equal("${{ github.event_name == 'schedule' && 'refs/heads/main' || github.ref }}", checkout.dig("with", "ref"))
+    assert_equal("github.event_name == 'pull_request'", jobs.fetch("homebrew-candidate")["if"])
+    assert_equal("github.event_name == 'pull_request'", jobs.fetch("aur-candidate")["if"])
   end
 
   def test_publish_workflow_homebrew_publish_dry_run_and_verify_contracts

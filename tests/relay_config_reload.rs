@@ -214,8 +214,19 @@ async fn connect_endpoint(
     backend: SocketAddr,
     identity: &GeneratedEndpointIdentity,
 ) -> Result<Endpoint, runewarp::EndpointConnectError> {
+    connect_endpoint_trusting(&relay.relay_certificate, tunnel_addr, backend, identity).await
+}
+
+/// Connect an Endpoint that trusts only `relay_certificate`, so it reaches the Relay only while
+/// the Relay serves that leaf.
+async fn connect_endpoint_trusting(
+    relay_certificate: &CertificateDer<'static>,
+    tunnel_addr: SocketAddr,
+    backend: SocketAddr,
+    identity: &GeneratedEndpointIdentity,
+) -> Result<Endpoint, runewarp::EndpointConnectError> {
     let mut roots = RootCertStore::empty();
-    roots.add(relay.relay_certificate.clone()).unwrap();
+    roots.add(relay_certificate.clone()).unwrap();
     Endpoint::connect(EndpointConnectConfig {
         local_bind_addr: localhost(),
         relay_addr: tunnel_addr,
@@ -369,4 +380,98 @@ async fn a_sighup_applies_tunnel_edits_live_and_rejects_invalid_files() {
     let mut kept = visitor(visitor_addr, &backend_certificate, "new.example.test").await;
     exchange(&mut kept, b"kept").await.unwrap();
     assert!(!second_endpoint.is_finished());
+}
+
+/// Write a fresh Relay certificate pair to `cert`/`key` in the Relay directory, replacing any
+/// files there as a certbot deploy hook would, and return the new leaf.
+fn issue_relay_certificate(relay: &RelayProcess, cert: &str, key: &str) -> CertificateDer<'static> {
+    let staged = tempfile::tempdir().unwrap();
+    let (staged_cert, staged_key) = (staged.path().join("c"), staged.path().join("k"));
+    generate_self_signed_relay_certificate(
+        &staged_cert,
+        &staged_key,
+        &RelayHostname::try_from(RELAY_HOSTNAME).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(&staged_cert, relay.directory.path().join(cert)).unwrap();
+    std::fs::copy(&staged_key, relay.directory.path().join(key)).unwrap();
+    CertificateDer::from_pem_file(staged_cert).unwrap()
+}
+
+fn sha256_hex(certificate: &CertificateDer<'_>) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(certificate.as_ref())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sighup_rotates_the_relay_certificate_for_new_tunnel_handshakes_only() {
+    let identity = generate_endpoint_identity().unwrap();
+    let tunnels = tunnel(&["app.example.test"], &[&identity]);
+    let relay = RelayProcess::start(&tunnels);
+    let visitor_addr = relay.address("visitor").await;
+    let tunnel_addr = relay.address("tunnel").await;
+    let (backend, backend_certificate) = spawn_echo_backend().await;
+    let established = run_endpoint(&relay, tunnel_addr, backend, &identity).await;
+    let mut held = visitor(visitor_addr, &backend_certificate, "app.example.test").await;
+    let original = relay.relay_certificate.clone();
+    let reaches = |certificate: CertificateDer<'static>| {
+        let identity = &identity;
+        async move {
+            connect_endpoint_trusting(&certificate, tunnel_addr, backend, identity)
+                .await
+                .is_ok()
+        }
+    };
+
+    // New contents at the same path.
+    let renewed = issue_relay_certificate(&relay, "relay.crt", "relay.key");
+    assert!(
+        !reaches(renewed.clone()).await,
+        "not served before the reload"
+    );
+    let applied = relay.reload(&relay_toml(&tunnels), 0).await;
+    assert_eq!(field(&applied, "outcome"), "applied", "{applied}");
+    assert_eq!(field(&applied, "certificate"), "replaced", "{applied}");
+    assert_eq!(
+        field(&applied, "previous-certificate-fingerprint"),
+        sha256_hex(&original),
+        "{applied}"
+    );
+    assert_eq!(
+        field(&applied, "certificate-fingerprint"),
+        sha256_hex(&renewed),
+        "{applied}"
+    );
+    assert!(
+        reaches(renewed.clone()).await,
+        "a new Endpoint sees the new leaf"
+    );
+    assert!(!reaches(original).await);
+    exchange(&mut held, b"still here")
+        .await
+        .expect("the established Tunnel connection keeps its TLS session");
+    assert!(!established.is_finished());
+
+    // Nothing changed, including the certificate contents.
+    let unchanged = relay.reload(&relay_toml(&tunnels), 1).await;
+    assert_eq!(field(&unchanged, "outcome"), "unchanged", "{unchanged}");
+
+    // A new path.
+    let moved = issue_relay_certificate(&relay, "next.crt", "next.key");
+    let applied = relay
+        .reload(
+            &relay_toml(&tunnels)
+                .replace("relay.crt", "next.crt")
+                .replace("relay.key", "next.key"),
+            2,
+        )
+        .await;
+    assert_eq!(field(&applied, "certificate"), "replaced", "{applied}");
+    assert!(reaches(moved).await);
+    assert!(!reaches(renewed).await);
+    exchange(&mut held, b"and here").await.unwrap();
+    assert!(!established.is_finished());
 }

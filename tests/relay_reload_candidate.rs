@@ -3,8 +3,8 @@
 use std::fs;
 
 use runewarp::{
-    ConfigReloadRejection, RelayConfig, RelayConfigSource, RelayHostname, RelayRuntimeArgs,
-    generate_self_signed_relay_certificate,
+    ConfigReloadRejection, RelayConfig, RelayConfigSource, RelayHostname, RelayReloadCandidate,
+    RelayRuntimeArgs, generate_self_signed_relay_certificate,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -41,7 +41,7 @@ impl Deployment {
         self.directory.path().join(name)
     }
 
-    fn reload(&self, relay_toml: &str) -> Result<RelayConfig, ConfigReloadRejection> {
+    fn reload(&self, relay_toml: &str) -> Result<RelayReloadCandidate, ConfigReloadRejection> {
         fs::write(self.path("relay.toml"), relay_toml).unwrap();
         self.source.reload_candidate(&self.running)
     }
@@ -71,7 +71,7 @@ authorized-identities = ["{IDENTITY_A}"]
     )
 }
 
-fn restart_keys(result: Result<RelayConfig, ConfigReloadRejection>) -> Vec<&'static str> {
+fn restart_keys(result: Result<RelayReloadCandidate, ConfigReloadRejection>) -> Vec<&'static str> {
     match result {
         Err(ConfigReloadRejection::RestartRequired(keys)) => keys,
         other => panic!("expected a restart-only rejection, got {other:?}"),
@@ -109,10 +109,10 @@ visitor-networks = ["10.0.0.0/8"]
         .expect("Tunnel edits reload");
 
     assert_eq!(
-        hostnames(&candidate),
+        hostnames(&candidate.config),
         ["app.example.test", "new.example.test", "api.example.test"]
     );
-    assert!(candidate.tunnels[1].visitor_networks.is_some());
+    assert!(candidate.config.tunnels[1].visitor_networks.is_some());
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn an_edit_masked_by_a_startup_flag_changes_nothing() {
         )
         .expect("the flag still wins");
 
-    assert_eq!(candidate.hostname, deployment.running.hostname);
+    assert_eq!(candidate.config.hostname, deployment.running.hostname);
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn startup_tunnel_items_still_replace_the_file_tunnels() {
         .reload(&relay_toml("", &one_tunnel(r#""edited.example.test""#)))
         .expect("the file edit is shadowed");
 
-    assert_eq!(hostnames(&candidate), ["item.example.test"]);
+    assert_eq!(hostnames(&candidate.config), ["item.example.test"]);
 }
 
 #[test]
@@ -226,34 +226,103 @@ fn an_invalid_file_is_rejected_with_the_reason() {
     }
 }
 
-#[test]
-fn a_staged_certificate_does_not_block_an_authorization_edit() {
-    let deployment = Deployment::start(
-        &relay_toml("", &one_tunnel(r#""app.example.test""#)),
-        RelayRuntimeArgs::default(),
-    );
-    // Mid-rotation: the key is gone and the certificate is not yet valid PEM.
-    fs::remove_file(deployment.path("relay.key")).unwrap();
-    fs::write(deployment.path("relay.crt"), "staged").unwrap();
+fn fingerprint(candidate: &RelayReloadCandidate) -> String {
+    candidate
+        .certificate_fingerprint()
+        .expect("a manual certificate is loaded")
+        .to_owned()
+}
 
-    let candidate = deployment
-        .reload(&relay_toml("", &one_tunnel(r#""new.example.test""#)))
-        .expect("certificate files are not reloaded");
-
-    assert_eq!(hostnames(&candidate), ["new.example.test"]);
+/// Write a fresh self-signed pair to `cert` and `key`, replacing any files there.
+fn regenerate(deployment: &Deployment, cert: &str, key: &str, hostname: &str) {
+    let staged = tempdir().unwrap();
+    generate_self_signed_relay_certificate(
+        &staged.path().join("relay.crt"),
+        &staged.path().join("relay.key"),
+        &RelayHostname::try_from(hostname).unwrap(),
+    )
+    .unwrap();
+    fs::copy(staged.path().join("relay.crt"), deployment.path(cert)).unwrap();
+    fs::copy(staged.path().join("relay.key"), deployment.path(key)).unwrap();
 }
 
 #[test]
-fn a_certificate_path_change_needs_a_restart() {
+fn every_reload_rereads_the_certificate_at_the_same_path() {
+    let toml = relay_toml("", &one_tunnel(r#""app.example.test""#));
+    let deployment = Deployment::start(&toml, RelayRuntimeArgs::default());
+    let before = fingerprint(&deployment.reload(&toml).unwrap());
+    assert_eq!(
+        fingerprint(&deployment.reload(&toml).unwrap()),
+        before,
+        "the same file gives the same leaf"
+    );
+
+    regenerate(&deployment, "relay.crt", "relay.key", "tunnel.example.test");
+    let after = fingerprint(&deployment.reload(&toml).unwrap());
+
+    assert_ne!(after, before);
+}
+
+#[test]
+fn a_certificate_path_change_loads_the_new_files() {
+    let toml = relay_toml("", &one_tunnel(r#""app.example.test""#));
+    let deployment = Deployment::start(&toml, RelayRuntimeArgs::default());
+    let before = fingerprint(&deployment.reload(&toml).unwrap());
+    regenerate(&deployment, "next.crt", "next.key", "tunnel.example.test");
+
+    let candidate = deployment
+        .reload(
+            &toml
+                .replace("relay.crt", "next.crt")
+                .replace("relay.key", "next.key"),
+        )
+        .expect("certificate paths reload");
+
+    assert_ne!(fingerprint(&candidate), before);
+}
+
+#[test]
+fn a_certificate_that_fails_to_load_or_match_rejects_the_reload() {
+    let toml = relay_toml("", &one_tunnel(r#""new.example.test""#));
     let deployment = Deployment::start(
         &relay_toml("", &one_tunnel(r#""app.example.test""#)),
         RelayRuntimeArgs::default(),
     );
-    fs::copy(deployment.path("relay.crt"), deployment.path("next.crt")).unwrap();
+    let invalid = |toml: &str, reason: &str| match deployment.reload(toml) {
+        Err(ConfigReloadRejection::Invalid(message)) => {
+            assert!(message.contains(reason), "{message}");
+        }
+        other => panic!("expected an invalid rejection, got {other:?}"),
+    };
 
-    let keys = restart_keys(deployment.reload(
-        &relay_toml("", &one_tunnel(r#""app.example.test""#)).replace("relay.crt", "next.crt"),
-    ));
+    // A certificate for another hostname.
+    regenerate(&deployment, "other.crt", "other.key", "other.example.test");
+    invalid(
+        &toml
+            .replace("relay.crt", "other.crt")
+            .replace("relay.key", "other.key"),
+        "is not valid for hostname `tunnel.example.test`",
+    );
+    // A key that does not match the certificate.
+    invalid(
+        &toml.replace("relay.key", "other.key"),
+        "does not match cert-file",
+    );
+    // A missing file, or one that is mid-rotation.
+    invalid(&toml.replace("relay.crt", "missing.crt"), "missing.crt");
+    fs::write(deployment.path("relay.crt"), "staged").unwrap();
+    invalid(&toml, "relay.crt");
+}
 
-    assert_eq!(keys, ["cert-file"]);
+#[test]
+fn switching_between_manual_certificates_and_acme_needs_a_restart() {
+    let deployment = Deployment::start(
+        &relay_toml("", &one_tunnel(r#""app.example.test""#)),
+        RelayRuntimeArgs::default(),
+    );
+    let acme = relay_toml("[acme]", &one_tunnel(r#""app.example.test""#))
+        .replace("cert-file = \"relay.crt\"\n", "")
+        .replace("key-file = \"relay.key\"\n", "");
+
+    assert_eq!(restart_keys(deployment.reload(&acme)), ["acme"]);
 }

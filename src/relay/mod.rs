@@ -753,6 +753,7 @@ impl Relay {
         managed: bool,
         source: crate::RelayConfigSource,
         running: crate::RelayConfig,
+        certificate: Option<Arc<crate::tls_material::SwappableCertificate>>,
     ) -> RelayConfigReloader {
         RelayConfigReloader::new(
             self.tunnel_router.clone(),
@@ -760,6 +761,7 @@ impl Relay {
             managed,
             source,
             running,
+            certificate,
         )
     }
 

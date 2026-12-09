@@ -1,10 +1,14 @@
 //! Static Relay config reload: build a candidate from the pinned config source off the async
-//! worker, then apply its `[[tunnel]]` list through the shared Authorization commit.
+//! worker, then apply its `[[tunnel]]` list through the shared Authorization commit and swap in
+//! its manual certificate.
+
+use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
 use super::tunnel_router::{StaticAuthorizationChange, TunnelRouter};
 use crate::metrics::RelayMetrics;
+use crate::tls_material::SwappableCertificate;
 use crate::{
     ConfigReloadOutcome, ConfigReloadRequests, OrderlyShutdown, RelayConfig, RelayConfigSource,
     runtime_log,
@@ -18,6 +22,8 @@ pub(crate) struct RelayConfigReloader {
     managed: bool,
     source: RelayConfigSource,
     running: RelayConfig,
+    /// The manual certificate new Tunnel handshakes get; `None` under `[acme]`.
+    certificate: Option<Arc<SwappableCertificate>>,
 }
 
 impl RelayConfigReloader {
@@ -27,6 +33,7 @@ impl RelayConfigReloader {
         managed: bool,
         source: RelayConfigSource,
         running: RelayConfig,
+        certificate: Option<Arc<SwappableCertificate>>,
     ) -> Self {
         Self {
             router,
@@ -34,6 +41,7 @@ impl RelayConfigReloader {
             managed,
             source,
             running,
+            certificate,
         }
     }
 
@@ -95,6 +103,14 @@ impl RelayConfigReloader {
                 return Some(self.count(ConfigReloadOutcome::Rejected));
             }
         };
+        let certificate = match (&self.certificate, candidate.certificate) {
+            (Some(serving), Some(next)) => {
+                let current = serving.current();
+                (!current.same_chain(&next)).then_some((serving, current, next))
+            }
+            _ => None,
+        };
+        let candidate = candidate.config;
         let change = match self
             .router
             .replace_static_authorization(&candidate.hostname, &candidate.tunnels)
@@ -106,13 +122,28 @@ impl RelayConfigReloader {
                 return Some(self.count(ConfigReloadOutcome::Rejected));
             }
         };
+        // Authorization committed, so the certificate swap completes the reload: it cannot fail.
+        let certificate = certificate.map(|(serving, current, next)| {
+            if let Some(expires_at) = next.expires_at() {
+                self.metrics.set_certificate_expiry(expires_at);
+            }
+            let fingerprints = runtime_log::CertificateFingerprintChange {
+                previous: current.fingerprint().to_owned(),
+                next: next.fingerprint().to_owned(),
+            };
+            serving.replace(next);
+            fingerprints
+        });
         self.running = candidate;
-        let outcome = match change {
-            StaticAuthorizationChange::Unchanged => {
+        let summary = match change {
+            StaticAuthorizationChange::Unchanged => Default::default(),
+            StaticAuthorizationChange::Applied(summary) => summary,
+        };
+        let outcome =
+            if matches!(change, StaticAuthorizationChange::Unchanged) && certificate.is_none() {
                 runtime_log::relay_config_reload_unchanged();
                 ConfigReloadOutcome::Unchanged
-            }
-            StaticAuthorizationChange::Applied(summary) => {
+            } else {
                 runtime_log::relay_config_reload_applied(&runtime_log::RelayConfigReloadChanges {
                     identities_added: summary.identities_added,
                     identities_removed: summary.identities_removed,
@@ -120,10 +151,10 @@ impl RelayConfigReloader {
                     hostname_patterns_removed: summary.hostname_patterns_removed,
                     connections_closed: summary.connections_closed,
                     streams_reset: summary.streams_reset,
+                    certificate,
                 });
                 ConfigReloadOutcome::Applied
-            }
-        };
+            };
         Some(self.count(outcome))
     }
 
@@ -137,6 +168,7 @@ impl RelayConfigReloader {
 mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::RelayConfigReloader;
@@ -144,6 +176,7 @@ mod tests {
     use crate::metrics::test_support::sample;
     use crate::relay::http_redirect::HostnameRedirect;
     use crate::relay::tunnel_router::TunnelRouter;
+    use crate::tls_material::{LeafTlsMaterial, SwappableCertificate};
     use crate::{
         ConfigReloadOutcome, OrderlyShutdown, PublicHostname, RelayConfigSource, RelayHostname,
         RelayRuntimeArgs, generate_self_signed_relay_certificate,
@@ -174,6 +207,7 @@ authorized-identities = ["{IDENTITY}"]
         metrics: RelayMetrics,
         reloader: RelayConfigReloader,
         shutdown: OrderlyShutdown,
+        certificate: Arc<SwappableCertificate>,
     }
 
     impl Fixture {
@@ -192,15 +226,48 @@ authorized-identities = ["{IDENTITY}"]
             let running = source.resolve().unwrap();
             let router = TunnelRouter::configured(&running.hostname, &running.tunnels).unwrap();
             let metrics = RelayMetrics::for_test();
-            let reloader =
-                RelayConfigReloader::new(router.clone(), metrics.clone(), managed, source, running);
+            let certificate = SwappableCertificate::new(
+                LeafTlsMaterial::load(
+                    &directory.path().join("relay.crt"),
+                    &directory.path().join("relay.key"),
+                    &["tunnel.example.test"],
+                )
+                .unwrap(),
+            );
+            let reloader = RelayConfigReloader::new(
+                router.clone(),
+                metrics.clone(),
+                managed,
+                source,
+                running,
+                Some(certificate.clone()),
+            );
             Self {
                 directory,
                 router,
                 metrics,
                 reloader,
                 shutdown: OrderlyShutdown::new(Duration::ZERO, Duration::ZERO),
+                certificate,
             }
+        }
+
+        /// Replace `relay.crt`/`relay.key` with a fresh pair for `hostname`.
+        fn rotate_certificate(&self, hostname: &str) {
+            let staged = tempfile::tempdir().unwrap();
+            let (cert, key) = (staged.path().join("c"), staged.path().join("k"));
+            generate_self_signed_relay_certificate(
+                &cert,
+                &key,
+                &RelayHostname::try_from(hostname).unwrap(),
+            )
+            .unwrap();
+            fs::copy(cert, self.directory.path().join("relay.crt")).unwrap();
+            fs::copy(key, self.directory.path().join("relay.key")).unwrap();
+        }
+
+        fn serving_fingerprint(&self) -> String {
+            self.certificate.current().fingerprint().to_owned()
         }
 
         fn edit(&self, relay_toml: &str) {
@@ -258,6 +325,38 @@ authorized-identities = ["{IDENTITY}"]
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
         assert!(!fixture.routes("new.example.test"));
         assert_eq!(fixture.reloads("rejected"), 2.0);
+    }
+
+    #[tokio::test]
+    async fn a_rotated_certificate_is_swapped_in_and_counted() {
+        let mut fixture = Fixture::new(false);
+        let before = fixture.serving_fingerprint();
+        fixture.rotate_certificate("tunnel.example.test");
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_ne!(fixture.serving_fingerprint(), before);
+        assert_eq!(fixture.reloads("applied"), 1.0);
+
+        // Nothing changed since, including the certificate contents.
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
+    }
+
+    #[tokio::test]
+    async fn a_bad_certificate_rejects_the_tunnel_edit_beside_it() {
+        let mut fixture = Fixture::new(false);
+        let before = fixture.serving_fingerprint();
+        fixture.rotate_certificate("other.example.test");
+        fixture.edit(&relay_toml(r#""app.example.test", "new.example.test""#));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
+        assert_eq!(fixture.serving_fingerprint(), before);
+        assert!(!fixture.routes("new.example.test"));
+
+        // Once the certificate is fixed, both apply together.
+        fixture.rotate_certificate("tunnel.example.test");
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_ne!(fixture.serving_fingerprint(), before);
+        assert!(fixture.routes("new.example.test"));
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use super::{
     RelayConfigResolutionError, RelayRuntimeArgs, SelectedRelayConfig,
     resolve_selected_relay_config, validate_prepared_relay_config,
 };
+use crate::tls_material::{LeafTlsMaterial, TlsMaterialError};
 
 /// Why a config reload was rejected. The running config keeps serving either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +54,16 @@ impl ConfigReloadRejection {
     }
 }
 
+impl From<TlsMaterialError> for ConfigReloadRejection {
+    fn from(error: TlsMaterialError) -> Self {
+        let mut message = format!("Relay TLS material is invalid: {error}");
+        if let Some(source) = std::error::Error::source(&error) {
+            message.push_str(&format!(": {}", one_line(&source.to_string())));
+        }
+        Self::Invalid(message)
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -79,6 +90,22 @@ impl RestartOnlyKeys {
         } else {
             Err(ConfigReloadRejection::RestartRequired(self.0))
         }
+    }
+}
+
+/// A validated Relay reload candidate: the config, and the manual certificate it names, read
+/// fresh from disk. Apply both or neither.
+#[derive(Clone, Debug)]
+pub struct RelayReloadCandidate {
+    pub config: RelayConfig,
+    /// The `cert-file`/`key-file` material; `None` under `[acme]`.
+    pub(crate) certificate: Option<LeafTlsMaterial>,
+}
+
+impl RelayReloadCandidate {
+    /// The leaf fingerprint of the candidate's manual certificate, if it has one.
+    pub fn certificate_fingerprint(&self) -> Option<&str> {
+        self.certificate.as_ref().map(LeafTlsMaterial::fingerprint)
     }
 }
 
@@ -131,15 +158,14 @@ impl RelayConfigSource {
     }
 
     /// Re-read the pinned `relay.toml` with the startup flags and environment, validate it,
-    /// and compare it with `running`.
+    /// and compare it with `running`. Blocking: call it off the async worker.
     ///
-    /// Certificate files are not read: their paths are restart-only, so certificate material
-    /// that is mid-rotation cannot block an authorization edit. A missing default identity key
-    /// is never created.
+    /// The manual `cert-file`/`key-file` are read once, after the config validates, and must
+    /// match the Relay `hostname`. A missing default identity key is never created.
     pub fn reload_candidate(
         &self,
         running: &RelayConfig,
-    ) -> Result<RelayConfig, ConfigReloadRejection> {
+    ) -> Result<RelayReloadCandidate, ConfigReloadRejection> {
         let path = self.selected.path();
         let mut prepared: PreparedRelayConfig =
             prepare_relay_config_from_cli(path, self.runtime.clone())
@@ -150,11 +176,25 @@ impl RelayConfigSource {
             validate_prepared_relay_config(path.unwrap_or_else(|| Path::new(".")), prepared)
                 .map_err(|error| ConfigReloadRejection::invalid(&error))?;
         relay_restart_only_keys(running, &candidate).into_result()?;
-        Ok(candidate)
+        let certificate = match &candidate.certificate {
+            RelayCertificateConfig::Manual {
+                cert_file,
+                key_file,
+            } => Some(LeafTlsMaterial::load(
+                cert_file,
+                key_file,
+                &[candidate.hostname.as_str()],
+            )?),
+            RelayCertificateConfig::Acme { .. } => None,
+        };
+        Ok(RelayReloadCandidate {
+            config: candidate,
+            certificate,
+        })
     }
 }
 
-/// Every Relay key except `[[tunnel]]` needs a restart. Keys are named as in `relay.toml`.
+/// Every Relay key except `[[tunnel]]` and the manual `cert-file`/`key-file` needs a restart. Keys are named as in `relay.toml`.
 fn relay_restart_only_keys(running: &RelayConfig, candidate: &RelayConfig) -> RestartOnlyKeys {
     let mut keys = RestartOnlyKeys::default();
     keys.check(
@@ -242,19 +282,8 @@ fn check_certificate(
 ) {
     use RelayCertificateConfig::{Acme, Manual};
     match (running, candidate) {
-        (
-            Manual {
-                cert_file,
-                key_file,
-            },
-            Manual {
-                cert_file: next_cert_file,
-                key_file: next_key_file,
-            },
-        ) => {
-            keys.check("cert-file", cert_file, next_cert_file);
-            keys.check("key-file", key_file, next_key_file);
-        }
+        // Manual certificate paths and contents reload.
+        (Manual { .. }, Manual { .. }) => {}
         (
             Acme {
                 email,

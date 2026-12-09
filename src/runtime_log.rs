@@ -853,7 +853,7 @@ pub fn metrics_listener_bind_failed(
 }
 
 /// Change counts for one applied Relay config reload.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RelayConfigReloadChanges {
     pub identities_added: usize,
     pub identities_removed: usize,
@@ -861,28 +861,46 @@ pub struct RelayConfigReloadChanges {
     pub hostname_patterns_removed: usize,
     pub connections_closed: usize,
     pub streams_reset: usize,
+    /// Set when the reload replaced the manual certificate chain.
+    pub certificate: Option<CertificateFingerprintChange>,
+}
+
+/// Leaf fingerprints (hex SHA-256 of the DER) before and after a certificate replacement.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CertificateFingerprintChange {
+    pub previous: String,
+    pub next: String,
 }
 
 pub fn relay_config_reload_applied(changes: &RelayConfigReloadChanges) {
     let count = |value: usize| Cow::Owned(value.to_string());
-    emit(
-        EventLevel::Info,
-        &event_line(
-            "relay config reload",
-            [
-                ("outcome", Cow::Borrowed("applied")),
-                ("identities-added", count(changes.identities_added)),
-                ("identities-removed", count(changes.identities_removed)),
-                ("hostnames-added", count(changes.hostname_patterns_added)),
-                (
-                    "hostnames-removed",
-                    count(changes.hostname_patterns_removed),
-                ),
-                ("connections-closed", count(changes.connections_closed)),
-                ("streams-reset", count(changes.streams_reset)),
-            ],
+    let mut fields = vec![
+        ("outcome", Cow::Borrowed("applied")),
+        ("identities-added", count(changes.identities_added)),
+        ("identities-removed", count(changes.identities_removed)),
+        ("hostnames-added", count(changes.hostname_patterns_added)),
+        (
+            "hostnames-removed",
+            count(changes.hostname_patterns_removed),
         ),
-    );
+        ("connections-closed", count(changes.connections_closed)),
+        ("streams-reset", count(changes.streams_reset)),
+    ];
+    match &changes.certificate {
+        None => fields.push(("certificate", Cow::Borrowed("unchanged"))),
+        Some(change) => fields.extend([
+            ("certificate", Cow::Borrowed("replaced")),
+            (
+                "previous-certificate-fingerprint",
+                Cow::Borrowed(change.previous.as_str()),
+            ),
+            (
+                "certificate-fingerprint",
+                Cow::Borrowed(change.next.as_str()),
+            ),
+        ]),
+    }
+    emit(EventLevel::Info, &event_line("relay config reload", fields));
 }
 
 pub fn relay_config_reload_unchanged() {

@@ -2,10 +2,15 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 use rustls::RootCertStore;
 use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use sha2::{Digest, Sha256};
 use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
 
@@ -245,6 +250,104 @@ pub(crate) fn validate_leaf_tls_material(
     }
 
     Ok((cert_chain, private_key))
+}
+
+/// A validated leaf certificate chain and its private key, loaded from PEM files and ready to
+/// serve. Load it off the async worker: it reads both files.
+#[derive(Clone)]
+pub struct LeafTlsMaterial {
+    key: Arc<CertifiedKey>,
+    fingerprint: String,
+    expires_at: Option<SystemTime>,
+}
+
+impl fmt::Debug for LeafTlsMaterial {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LeafTlsMaterial")
+            .field("fingerprint", &self.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LeafTlsMaterial {
+    /// Read `cert_file` and `key_file` once and validate them as
+    /// [`validate_leaf_tls_material`] does: a matching key, and a leaf whose DNS SANs cover
+    /// every hostname in `required_hostnames`.
+    pub(crate) fn load(
+        cert_file: &Path,
+        key_file: &Path,
+        required_hostnames: &[impl fmt::Display],
+    ) -> Result<Self, TlsMaterialError> {
+        let (cert_chain, private_key) =
+            validate_leaf_tls_material(cert_file, key_file, required_hostnames)?;
+        let fingerprint = Sha256::digest(cert_chain[0].as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let expires_at = leaf_expiry(&cert_chain[0]);
+        let key = CertifiedKey::from_der(cert_chain, private_key, &crate::crypto::provider())
+            .map_err(|source| TlsMaterialError::InvalidConfiguration(source.into()))?;
+        Ok(Self {
+            key: Arc::new(key),
+            fingerprint,
+            expires_at,
+        })
+    }
+
+    /// Lowercase hex SHA-256 of the leaf certificate's DER.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub(crate) fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
+    }
+
+    /// Whether `other` serves the same certificate chain.
+    pub(crate) fn same_chain(&self, other: &Self) -> bool {
+        self.key.cert == other.key.cert
+    }
+}
+
+fn leaf_expiry(leaf: &CertificateDer<'_>) -> Option<SystemTime> {
+    let (_, parsed) = parse_x509_certificate(leaf.as_ref()).ok()?;
+    let seconds = u64::try_from(parsed.validity().not_after.timestamp()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+/// Serves one manually configured certificate that a config reload can replace. Handshakes
+/// that start after [`Self::replace`] get the new certificate; established connections keep
+/// the one they negotiated.
+#[derive(Debug)]
+pub(crate) struct SwappableCertificate(RwLock<LeafTlsMaterial>);
+
+impl SwappableCertificate {
+    pub(crate) fn new(material: LeafTlsMaterial) -> Arc<Self> {
+        Arc::new(Self(RwLock::new(material)))
+    }
+
+    pub(crate) fn current(&self) -> LeafTlsMaterial {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Serve `material` from now on and return what it replaced.
+    pub(crate) fn replace(&self, material: LeafTlsMaterial) -> LeafTlsMaterial {
+        let mut current = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut current, material)
+    }
+}
+
+impl ResolvesServerCert for SwappableCertificate {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current().key)
+    }
 }
 
 fn dns_san_matches_hostname(san: &str, hostname: &str) -> bool {

@@ -1,16 +1,44 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+require "etc"
+require "open3"
+require "rbconfig"
 require_relative "lib/runewarp"
 
+# Runs each Ruby automation test file in its own process, one per CPU at a time, and prints
+# each file's output in one piece when it finishes. Pass test files to run only those.
 test_dir = File.expand_path("test", __dir__)
-$LOAD_PATH.unshift(test_dir)
 
 Runewarp::Core.run_cli do
-  test_paths = Dir.glob(File.join(test_dir, "*_test.rb")).sort
+  test_paths = ARGV.empty? ? Dir.glob(File.join(test_dir, "*_test.rb")).sort : ARGV.map { |path| File.expand_path(path) }
   Runewarp::Core.die("no Ruby automation tests found under #{test_dir}") if test_paths.empty?
 
-  test_paths.each do |path|
-    require path
+  queue = Queue.new
+  test_paths.each { |path| queue << path }
+  queue.close
+  failed = []
+  lock = Mutex.new
+
+  workers = Array.new([Etc.nprocessors, test_paths.length].min) do
+    Thread.new do
+      while (path = queue.pop)
+        output, status = Open3.capture2e(RbConfig.ruby, "-I", test_dir, path)
+        lock.synchronize do
+          Runewarp::Core.section(File.basename(path))
+          $stderr.print(output)
+          failed << path unless status.success?
+        end
+      end
+    end
   end
+  workers.each(&:join)
+
+  unless failed.empty?
+    names = failed.map { |path| File.basename(path) }.sort
+    $stderr.print("\n")
+    Runewarp::Core.die("#{names.length} of #{test_paths.length} test files failed: #{names.join(', ')}")
+  end
+  $stderr.print("\n")
+  Runewarp::Core.success("#{test_paths.length} test files passed")
 end

@@ -182,22 +182,41 @@ class WorkflowContractTest < Minitest::Test
     assert_operator(names.index("Upload the built binary"), :<, names.index(tests["name"]))
   end
 
-  def test_linux_binaries_run_in_clean_distro_images_on_both_architectures
-    smoke = archives_jobs.fetch("smoke-linux")
-    steps = steps_named(smoke)
+  # Each Linux build leg smokes its own uploaded bytes as soon as they exist, so no target
+  # waits on the slowest build, and before the hybrid tests, whose test build may relink them.
+  def test_linux_binaries_run_in_clean_distro_images_in_their_own_build_leg
+    build = archives_jobs.fetch("build")
+    steps = steps_named(build)
+    names = build.fetch("steps").map { |step| step["name"] }
 
-    assert_equal(["build"], smoke["needs"])
-    assert_equal(LINUX_LEGS, smoke.dig("strategy", "matrix", "include"))
-    assert_includes(steps.fetch("Run the binary in clean distro images")["run"], "./scripts/release-archives smoke-images --target \"$TARGET\" --binary")
+    refute(archives_jobs.key?("smoke-linux"), "smokes run inside each build leg, not behind the whole matrix")
+    images = steps.fetch("Run the binary in clean distro images")
+    assert_equal("runner.os == 'Linux'", images["if"])
+    assert_includes(images["run"], "./scripts/release-archives smoke-images --target \"$TARGET\" --binary \"$PWD/$BINARY\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
     qemu = steps.fetch("Set up QEMU for armv7")
     assert_equal("matrix.target == '#{ARMV7}'", qemu["if"])
     assert_equal(SETUP_QEMU_ACTION, qemu["uses"])
     assert_equal({ "image" => BINFMT_IMAGE, "platforms" => "arm", "cache-image" => false }, qemu["with"])
-    names = smoke.fetch("steps").map { |step| step["name"] }
-    assert_operator(names.index("Set up QEMU for armv7"), :<, names.index("Run the binary in clean distro images"))
     tunnel = steps.fetch("Run a Tunnel with the binary")
     assert_equal("endsWith(matrix.target, '-linux-musl') || matrix.target == '#{ARMV7}'", tunnel["if"])
-    assert_includes(tunnel["run"], "./scripts/release-archives smoke-tunnel --target \"$TARGET\" --binary \"$PWD/binary/runewarp\"")
+    assert_includes(tunnel["run"], "./scripts/release-archives smoke-tunnel --target \"$TARGET\" --binary \"$PWD/$BINARY\"")
+
+    assert_operator(names.index("Upload the built binary"), :<, names.index("Set up QEMU for armv7"))
+    assert_operator(names.index("Set up QEMU for armv7"), :<, names.index("Run the binary in clean distro images"))
+    assert_operator(names.index("Run the binary in clean distro images"), :<, names.index("Run a Tunnel with the binary"))
+    assert_operator(names.index("Run a Tunnel with the binary"), :<, names.index("Test hybrid key exchange on the musl build"))
+    assert_operator(names.index("Run a Tunnel with the binary"), :<, names.index("Test hybrid key exchange on the armv7 build under QEMU"))
+  end
+
+  # The shared workflow checks out its automation at the commit under test, never a mutable ref.
+  def test_archive_automation_checkouts_pin_to_the_event_commit
+    refs = archives_jobs.flat_map do |_id, job|
+      Array(job["steps"]).select { |step| step["name"] == "Check out the repository" }.map { |step| step.dig("with", "ref") }
+    end
+
+    refute_empty(refs)
+    refs.each { |ref| assert_equal("${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}", ref) }
+    refute_includes(archives_workflow, "github.ref }}")
   end
 
   # The hybrid key exchange tests run against the musl build of the release source, after the
@@ -217,7 +236,7 @@ class WorkflowContractTest < Minitest::Test
     verify = archives_jobs.fetch("verify")
     steps = steps_named(verify)
 
-    assert_equal(%w[build smoke-linux], verify["needs"])
+    assert_equal(%w[build], verify["needs"])
     assert_equal("${{ !cancelled() && !failure() }}", verify["if"])
     assert_equal("ubuntu-26.04", verify["runs-on"])
     assert_equal({ "contents" => "read", "actions" => "read" }, verify["permissions"])
@@ -355,6 +374,8 @@ class WorkflowContractTest < Minitest::Test
       ["crate-release/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["docker-rehearsal/Check out the repository", "refs/heads/main"],
       ["homebrew-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["aur-source-package/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
+      ["aur-source-package/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["aur-candidate/Check out the repository", "${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}"],
       ["aur-candidate/Check out release source", "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}"],
       ["docker-candidate/Check out the repository", "${{ github.sha }}"],
@@ -378,8 +399,13 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
+    end
+    # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line
+    # its own unit tests cover in CI: the main push after merge and the release rehearsal cover them.
+    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
+      refute_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
     refute_includes(archive_check_workflow, "secrets.")
@@ -387,7 +413,7 @@ class WorkflowContractTest < Minitest::Test
     job = workflow.fetch("jobs").fetch("archives")
     assert_equal("./.github/workflows/archives.yml", job["uses"])
     assert_equal("", job.dig("with", "reuse_artifact_id").to_s)
-    assert_equal("pr-archives", job.dig("with", "bundle_name"))
+    assert_equal("archive-check", job.dig("with", "bundle_name"))
   end
 
   def dockerfile
@@ -421,6 +447,20 @@ class WorkflowContractTest < Minitest::Test
       ci_workflow
     )
     assert_includes(ci_workflow, "RUST_CONTRACT_RESULT: ${{ needs.rust-contract.result }}")
+  end
+
+  # Clippy runs beside the Rust tests rather than before them, and still gates the CI aggregate.
+  def test_ci_runs_clippy_as_its_own_required_job
+    jobs = YAML.safe_load(ci_workflow).fetch("jobs")
+    clippy = jobs.fetch("clippy")
+
+    assert_nil(clippy["needs"])
+    assert_equal("cargo clippy --all-targets -- -D warnings", steps_named(clippy).fetch("Run Clippy")["run"])
+    refute(steps_named(jobs.fetch("rust-contract")).key?("Run Clippy"))
+    assert_includes(jobs.fetch("ci")["needs"], "clippy")
+    aggregate = steps_named(jobs.fetch("ci")).fetch("Enforce aggregate success")
+    assert_equal("${{ needs.clippy.result }}", aggregate.dig("env", "CLIPPY_RESULT"))
+    assert_includes(aggregate["run"], "\"clippy:$CLIPPY_RESULT\"")
   end
 
   def test_release_workflow_uses_ruby_release_helpers
@@ -544,7 +584,17 @@ class WorkflowContractTest < Minitest::Test
 
   def test_ci_rust_caches_stay_split_between_pull_requests_and_trusted_main
     assert_includes(ci_workflow, "RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}")
-    assert_includes(ci_workflow, "key: ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}")
+    # Each Rust job keeps its own cache, so a fast job can't claim the key with a near-empty target/.
+    jobs = YAML.safe_load(ci_workflow).fetch("jobs")
+    keys = jobs.filter_map do |id, job|
+      step = Array(job["steps"]).find { |candidate| candidate["name"] == "Restore Rust build cache" }
+      next unless step
+
+      assert_equal("${{ runner.os }}-rust-ci-#{id}-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}", step.dig("with", "key"))
+      assert_equal("${{ runner.os }}-rust-ci-#{id}-${{ env.RUST_CACHE_SCOPE }}-\n", step.dig("with", "restore-keys"))
+      step.dig("with", "key")
+    end
+    assert_equal(%w[install-path-linux install-path-macos package-readiness rust-contract clippy].length, keys.uniq.length)
     assert_includes(ci_workflow, "${{ env.RUST_DEPENDENCY_CACHE_PATHS }}")
   end
 
@@ -1014,7 +1064,6 @@ class WorkflowContractTest < Minitest::Test
     %w[
       packaging/homebrew/runewarp.rb.erb
       scripts/render-homebrew-formula
-      scripts/publish-homebrew-tap
       scripts/lib/runewarp/homebrew.rb
       scripts/smoke-homebrew-service
       scripts/lib/runewarp/homebrew_service_smoke.rb
@@ -1024,7 +1073,7 @@ class WorkflowContractTest < Minitest::Test
     refute_empty(Array(triggers["schedule"]), "archive-check must include a weekly schedule for --HEAD")
 
     candidate = jobs.fetch("homebrew-candidate")
-    assert_equal("github.event_name == 'pull_request'", candidate["if"])
+    assert_nil(candidate["if"], "homebrew-candidate runs for every Archive check trigger")
     assert_equal(%w[source archives], candidate["needs"])
     assert_equal(
       [
@@ -1054,21 +1103,37 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(head_run, "brew uninstall")
   end
 
-  # Source-only pull requests never trigger Archive check, so the weekly run builds and smokes
-  # every release target, the musl ones included, from main.
-  def test_archive_check_weekly_schedule_builds_every_target_from_main
+  # Every main push, source-only ones included, and a weekly run build and smoke every release
+  # target from main, the musl and armv7 ones included.
+  def test_archive_check_builds_every_target_on_main_pushes_and_weekly
     workflow = YAML.safe_load(archive_check_workflow)
+    triggers = workflow.fetch(true)
     jobs = workflow.fetch("jobs")
-    schedule_if = "github.event_name == 'pull_request' || github.event_name == 'schedule'"
 
-    assert_equal([{ "cron" => "23 4 * * 0" }], workflow.fetch(true)["schedule"])
-    assert_equal(schedule_if, jobs.fetch("source")["if"])
-    assert_equal(schedule_if, jobs.fetch("archives")["if"])
+    assert_equal([{ "cron" => "23 4 * * 0" }], triggers["schedule"])
+    assert_equal(["main"], triggers.dig("push", "branches"))
+    assert_equal(%w[docs/** AGENTS.md CONTRIBUTING.md GLOSSARY.md], triggers.dig("push", "paths-ignore"))
+    %w[README.md CHANGELOG.md LICENSE].each do |packaged|
+      refute(triggers.dig("push", "paths-ignore").any? { |pattern| File.fnmatch?(pattern, packaged, File::FNM_PATHNAME) }, "main pushes that change #{packaged} must rebuild the archives that package it")
+    end
+    assert_equal(%w[pull_request push schedule], triggers.keys.sort, "no dispatch: a dispatched run would check out main's automation")
+    %w[source archives homebrew-candidate aur-source-package aur-candidate].each do |id|
+      assert_nil(jobs.fetch(id)["if"], "#{id} runs for every trigger")
+    end
     assert_equal("./.github/workflows/archives.yml", jobs.fetch("archives")["uses"])
-    checkout = steps_named(jobs.fetch("source")).fetch("Check out the repository")
-    assert_equal("${{ github.event_name == 'schedule' && 'refs/heads/main' || github.ref }}", checkout.dig("with", "ref"))
-    assert_equal("github.event_name == 'pull_request'", jobs.fetch("homebrew-candidate")["if"])
-    assert_equal("github.event_name == 'pull_request'", jobs.fetch("aur-candidate")["if"])
+    checkouts = jobs.flat_map do |id, job|
+      Array(job["steps"]).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.map { |step| [id, step.dig("with", "ref")] }
+    end
+    assert_equal(%w[source homebrew-candidate homebrew-head aur-source-package aur-candidate], checkouts.map(&:first))
+    checkouts.each { |id, ref| assert_equal("${{ github.sha }}", ref, "#{id} must check out the event commit") }
+  end
+
+  # The weekly run has its own group, so a main push can't cancel the --HEAD check it carries.
+  def test_archive_check_cancels_superseded_runs_per_pull_request_main_and_schedule
+    concurrency = YAML.safe_load(archive_check_workflow).fetch("concurrency")
+
+    assert_equal("archive-check-${{ github.event.pull_request.number || (github.event_name == 'schedule' && 'schedule') || github.ref }}", concurrency["group"])
+    assert_equal(true, concurrency["cancel-in-progress"])
   end
 
   def test_publish_workflow_homebrew_publish_dry_run_and_verify_contracts
@@ -1124,7 +1189,7 @@ class WorkflowContractTest < Minitest::Test
     candidate = release_jobs.fetch("aur-candidate")
     stage = release_jobs.fetch("github-release")
 
-    assert_equal(%w[gate archives], candidate["needs"])
+    assert_equal(%w[gate archives aur-source-package], candidate["needs"])
     assert_nil(candidate["if"], "aur-candidate must run on both tag push and rehearsal")
     assert_nil(candidate["environment"])
     assert_equal("ubuntu-26.04", candidate["runs-on"])
@@ -1141,13 +1206,13 @@ class WorkflowContractTest < Minitest::Test
 
     assert_equal("${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}", steps.fetch("Check out release source").dig("with", "ref"))
     validate_run = steps.fetch("Validate AUR candidate packages")["run"]
-    assert_equal(2, validate_run.scan('--repo-root "$PWD/release-source"').length)
+    assert_equal(1, validate_run.scan('--repo-root "$PWD/release-source"').length)
     assert_unit_checks(validate_run, units_dir: '"$PWD/release-source/packaging/systemd"')
     assert_standalone_bin_removal(validate_run)
     assert_includes(validate_run, "useradd -m builder")
     assert_includes(validate_run, "./scripts/render-aur-package")
     assert_includes(validate_run, "file://$PWD/dist")
-    assert_includes(validate_run, "file://$work_dir/source.git")
+    assert_source_package_consumed(steps, validate_run)
     assert_includes(validate_run, "makepkg --printsrcinfo")
     assert_includes(validate_run, "runuser -u builder -- namcap")
     assert_includes(validate_run, "sha256sums_aarch64")
@@ -1157,6 +1222,44 @@ class WorkflowContractTest < Minitest::Test
 
     assert_includes(stage["needs"], "aur-candidate")
     assert_includes(stage["if"], "needs.aur-candidate.result == 'success'")
+
+    assert_source_package_job(release_jobs.fetch("aur-source-package"), needs: "gate", repo_root: '"$PWD/release-source"')
+    assert_equal(
+      "${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.release_source_ref || github.sha }}",
+      steps_named(release_jobs.fetch("aur-source-package")).fetch("Check out release source").dig("with", "ref")
+    )
+  end
+
+  # The runewarp source package compiles from the source commit alone, beside the archives, so
+  # the candidate only installs it.
+  def assert_source_package_job(job, needs:, repo_root:)
+    assert_equal([needs], job["needs"])
+    assert_nil(job["if"])
+    assert_equal("ubuntu-26.04", job["runs-on"])
+    assert_equal(ARCH_CONTAINER_IMAGE, job.dig("container", "image"))
+    assert_equal({ "contents" => "read" }, job["permissions"])
+    refute_includes(YAML.dump(job), "secrets.")
+    steps = steps_named(job)
+    assert_includes(steps.fetch("Install Arch build and validation tools")["run"], "rust")
+    assert_equal(0, steps.fetch("Check out the repository").dig("with", "fetch-depth"))
+    run = steps.fetch("Build the runewarp source package")["run"]
+    assert_includes(run, "--package runewarp \\\n")
+    assert_includes(run, "--repo-root #{repo_root}")
+    assert_includes(run, "file://$work_dir/source.git")
+    assert_includes(run, "${RELEASE_COMMIT}:refs/heads/release-candidate")
+    assert_includes(run, "makepkg --printsrcinfo")
+    assert_equal(2, run.scan("run_namcap \"").length, "namcap checks the PKGBUILD and the built package")
+    assert_includes(run, "makepkg --noconfirm")
+    upload = steps.fetch("Upload the runewarp source package")
+    assert_equal("aur-source-package", upload.dig("with", "name"))
+    assert_equal("error", upload.dig("with", "if-no-files-found"))
+  end
+
+  def assert_source_package_consumed(steps, run)
+    assert_equal("aur-source-package", steps.fetch("Download the runewarp source package").dig("with", "name"))
+    assert_includes(run, 'src_pkg="$(find "$PWD/aur-source-package"')
+    refute_includes(run, "--package runewarp \\\n", "the candidate must not rebuild the source package")
+    refute_includes(steps.fetch("Install Arch build and validation tools")["run"], "rust")
   end
 
   # runewarp-bin removes its own units before the conflict-replacement swap reinstalls it.
@@ -1182,22 +1285,19 @@ class WorkflowContractTest < Minitest::Test
     jobs = workflow.fetch("jobs")
 
     %w[
-      .github/workflows/publish.yml
       packaging/systemd/**
       packaging/aur/runewarp-bin/PKGBUILD.erb
       packaging/aur/runewarp/PKGBUILD.erb
       scripts/render-aur-package
-      scripts/publish-aur-package
       scripts/lib/runewarp.rb
-      scripts/lib/runewarp/publish_release.rb
       scripts/lib/runewarp/aur.rb
     ].each do |path|
       assert_includes(paths, path)
     end
 
     candidate = jobs.fetch("aur-candidate")
-    assert_equal("github.event_name == 'pull_request'", candidate["if"])
-    assert_equal(%w[source archives], candidate["needs"])
+    assert_nil(candidate["if"])
+    assert_equal(%w[source archives aur-source-package], candidate["needs"])
     assert_equal("ubuntu-26.04", candidate["runs-on"])
     assert_equal(ARCH_CONTAINER_IMAGE, candidate.dig("container", "image"))
     assert_nil(candidate["environment"])
@@ -1208,7 +1308,8 @@ class WorkflowContractTest < Minitest::Test
     validate_run = steps_named(candidate).fetch("Validate AUR candidate packages")["run"]
     assert_unit_checks(validate_run, units_dir: '"$PWD/packaging/systemd"')
     assert_standalone_bin_removal(validate_run)
-    assert_includes(validate_run, "file://$work_dir/source.git")
+    assert_source_package_consumed(steps_named(candidate), validate_run)
+    assert_source_package_job(jobs.fetch("aur-source-package"), needs: "source", repo_root: '"$PWD"')
     assert_includes(validate_run, "makepkg --printsrcinfo")
     assert_includes(validate_run, "runuser -u builder -- namcap")
     assert_includes(validate_run, "--ask=4")

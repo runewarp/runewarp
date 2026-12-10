@@ -66,9 +66,9 @@ jobs:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-install-path-linux-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-install-path-linux-${{ env.RUST_CACHE_SCOPE }}-
 
       - name: Install Rust toolchain
         run: |
@@ -100,9 +100,9 @@ jobs:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-install-path-macos-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-install-path-macos-${{ env.RUST_CACHE_SCOPE }}-
 
       - name: Install Rust toolchain
         run: |
@@ -134,9 +134,9 @@ jobs:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-package-readiness-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-package-readiness-${{ env.RUST_CACHE_SCOPE }}-
 
       - name: Install Rust toolchain
         run: |
@@ -166,21 +166,18 @@ jobs:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-rust-contract-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-rust-contract-${{ env.RUST_CACHE_SCOPE }}-
 
       - name: Install Rust toolchain
         run: |
           rustup set profile minimal
-          rustup toolchain install stable --component clippy,rustfmt
+          rustup toolchain install stable --component rustfmt
           rustup default stable
 
       - name: Check Rust formatting
         run: cargo fmt --check
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
 
       - name: Install cargo-binstall
         run: |
@@ -200,6 +197,36 @@ jobs:
 
       - name: Build documentation
         run: cargo doc --no-deps
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
+      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Restore Rust build cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-clippy-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-clippy-${{ env.RUST_CACHE_SCOPE }}-
+
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustup toolchain install stable --component clippy
+          rustup default stable
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
   docker-contract:
     name: Docker contract
@@ -248,6 +275,7 @@ jobs:
       - install-path-macos
       - package-readiness
       - rust-contract
+      - clippy
       - docker-contract
     steps:
       - name: Enforce aggregate success
@@ -258,6 +286,7 @@ jobs:
           INSTALL_PATH_MACOS_RESULT: ${{ needs.install-path-macos.result }}
           PACKAGE_READINESS_RESULT: ${{ needs.package-readiness.result }}
           RUST_CONTRACT_RESULT: ${{ needs.rust-contract.result }}
+          CLIPPY_RESULT: ${{ needs.clippy.result }}
           DOCKER_CONTRACT_RESULT: ${{ needs.docker-contract.result }}
         run: |
           for check in \
@@ -267,6 +296,7 @@ jobs:
             "install-path-macos:$INSTALL_PATH_MACOS_RESULT" \
             "package-readiness:$PACKAGE_READINESS_RESULT" \
             "rust-contract:$RUST_CONTRACT_RESULT" \
+            "clippy:$CLIPPY_RESULT" \
             "docker-contract:$DOCKER_CONTRACT_RESULT"; do
             name="${check%%:*}"
             result="${check#*:}"

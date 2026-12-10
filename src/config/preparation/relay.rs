@@ -148,7 +148,8 @@ pub(crate) struct PreparedRelayConfig {
     /// Whether validation may create a missing identity key at the default path.
     pub(crate) create_missing_identity_key: bool,
     /// Whether validation reads and checks the manual `cert-file` and `key-file`. A reload
-    /// candidate skips them: their paths are restart-only and their contents are not reloaded.
+    /// candidate skips this and loads them once itself, so the files it checks are the ones it
+    /// serves.
     pub(crate) check_manual_tls_material: bool,
     pub(crate) extra_messages: Vec<String>,
     /// What flags and the environment changed, for startup logs.

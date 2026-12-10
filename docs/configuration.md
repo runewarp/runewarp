@@ -274,6 +274,8 @@ Runewarp Core does not run a certificate authority. Without `[acme]`, `runewarp 
 - the private key matches the leaf certificate
 - the leaf certificate's SAN covers the Relay `hostname`
 
+It checks them again on each [config reload](#config-reload), which swaps in new contents or new paths for new Tunnel handshakes.
+
 It performs no chain or issuer verification and reads no CA file, so any issuer works: a self-signed certificate from `runewarp relay cert`, a private CA, or a public CA. Runewarp never renews or rewrites `cert-file` or `key-file`.
 
 `runewarp relay cert [--hostname <HOSTNAME>] [--cert-file <PATH>] [--key-file <PATH>]` writes an ECDSA P-256 private key (unencrypted PKCS#8 PEM, mode `0600`) and a self-signed leaf certificate (PEM, mode `0644`, no CA `basicConstraints`, `notAfter = 99991231235959Z`, single DNS SAN matching the normalized Relay hostname). It refuses to overwrite if either output file exists; rotating means deleting both files and rerunning `runewarp relay cert`.
@@ -385,14 +387,14 @@ A reload is applied in full or not at all. When the file fails to read, parse or
 
 | Reloads live | Needs a restart |
 | --- | --- |
-| `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]`, `cert-file`, `key-file`, `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+| `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
 
-A reload does not read `cert-file` or `key-file`, so certificate files that are mid-replacement never block a Tunnel edit. A Managed Relay takes its Tunnels from Control: it logs each `SIGHUP` as `ignored` and changes nothing. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
+Without `[acme]`, every reload reads `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers `hostname`. A file that fails to load or check rejects the whole reload, Tunnel edits included, and the running certificate keeps serving. A new certificate serves new Tunnel handshakes; established Tunnel connections keep the session they negotiated. Endpoints pin the Relay CA ([ADR 0002](adr/0002-manual-server-ca-and-exclusive-client-trust.md)), so a certificate from a CA outside their `ca-file` (or system roots) makes every Endpoint fail its next reconnect. Replace both files before sending `SIGHUP`. A Managed Relay takes its Tunnels from Control: it logs each `SIGHUP` as `ignored` and changes nothing. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
 
 Each reload logs one line and counts one `runewarp_relay_config_reloads_total{outcome}` ([metrics](metrics.md#relay)):
 
-- `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n>` at INFO. Hostname counts are grants, exact or wildcard.
-- `relay config reload: outcome=unchanged` at INFO: the file is valid and equivalent to the running Tunnels, so nothing was touched.
+- `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n> certificate=<unchanged|replaced>` at INFO. Hostname counts are grants, exact or wildcard. `certificate=replaced` means the served certificate chain changed and adds `previous-certificate-fingerprint=<hex> certificate-fingerprint=<hex>`, the SHA-256 of each leaf's DER: a fingerprint change means a new leaf.
+- `relay config reload: outcome=unchanged` at INFO: the file is valid, equivalent to the running Tunnels, and names the same certificate chain, so nothing was touched. A moved certificate file with the same contents is unchanged.
 - `relay config reload: outcome=rejected: <reason>` at WARN.
 - `relay config reload: outcome=ignored: Managed mode takes authorization from Control` at INFO.
 

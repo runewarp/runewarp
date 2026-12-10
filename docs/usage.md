@@ -22,6 +22,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - [Metrics and traces](#metrics-and-traces)
 - [Runtime logs](#runtime-logs)
 - [Reload the Relay config](#reload-the-relay-config)
+  - [Renew a manual Relay certificate](#renew-a-manual-relay-certificate)
 - [Shutdown](#shutdown)
 - [Troubleshooting](#troubleshooting)
 
@@ -629,7 +630,7 @@ Relay lines to know:
 - startup and listeners: `relay runtime started: relay-generation=<uuid>`, `relay visitor listener ready: bind-address=<addr>`, `relay tunnel listener ready: bind-address=<addr>`, `relay readiness listener enabled: bind-address=<addr> kind=tcp-probe-only`, `relay readiness gained`, `relay readiness lost`, `relay drain started`, `relay metrics listener enabled: bind-address=<addr>`, `relay trace export enabled: endpoint=<url> sample-ratio=<ratio>`
 - Tunnel connections: `accepted` and `closed` at INFO; `unauthorized`, `failed`, and `dropped` at WARN. All but `failed` carry `endpoint-identity=<fingerprint>`; `failed` means the handshake broke before an identity was known
 - admission: `relay admission saturated: scope=<scope> active-work=<n> limit=<n>` / `relay admission recovered: scope=<scope>`
-- config reload: `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n>`, `outcome=unchanged`, and `outcome=ignored` at INFO; `outcome=rejected: <reason>` at WARN
+- config reload: `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n> certificate=<unchanged|replaced>` (plus both leaf fingerprints when replaced), `outcome=unchanged`, and `outcome=ignored` at INFO; `outcome=rejected: <reason>` at WARN
 - task failures: ERROR `relay task panicked: task=<visitor-intake|tunnel-handshake>`, with that task's `relay-generation` and `connection-id` but never the panic message; the Relay keeps serving (see [security](security.md#panic-reports))
 
 Each Relay runtime logs `relay runtime started` once, before any listener or readiness event. Its `relay-generation` is a UUIDv7 that also appears in Tunnel event snapshots. Visitor routing outcomes and Tunnel connection events carry `relay-generation=<uuid>` and `connection-id=<n>`, from one increasing per-process sequence. Successful routes and routing rejections log at DEBUG; unavailable routes at WARN.
@@ -638,7 +639,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 ## Reload the Relay config
 
-On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`, and the Endpoint has no reload. See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Without `[acme]`, it also re-reads `cert-file` and `key-file`, so a renewed certificate serves new Tunnel handshakes. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`, and the Endpoint has no reload. See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <relay-pid>                     # any Unix host
@@ -649,6 +650,22 @@ docker kill -s HUP <relay-container>      # Docker
 Each of these only confirms that the signal was delivered. Check the outcome in the `relay config reload: outcome=...` log line or the `runewarp_relay_config_reloads_total` metric.
 
 A Relay in Docker reads a config file only when it is mounted. Mount the config directory, not the file: editors and `mv` replace the file with a new inode, which a single-file bind mount never sees.
+
+### Renew a manual Relay certificate
+
+With `cert-file` and `key-file` from an external CA, renew the files, then reload. The Relay re-reads both, checks that the key matches and the leaf covers `hostname`, and serves the new certificate to new Tunnel handshakes; established Tunnel connections keep theirs. If either check fails, the reload is rejected and the old certificate keeps serving. The applied log line shows `certificate=replaced` with the previous and new leaf fingerprints.
+
+Endpoints pin the Relay CA ([ADR 0002](adr/0002-manual-server-ca-and-exclusive-client-trust.md)). Renew from the same CA, or add the new CA to every Endpoint's `ca-file` first: otherwise each Endpoint fails its next reconnect.
+
+With certbot, point `cert-file` at `/etc/letsencrypt/live/relay.example.com/fullchain.pem` and `key-file` at `privkey.pem` beside it, and reload from a deploy hook, which certbot runs only after a successful renewal:
+
+```bash
+certbot renew --deploy-hook 'systemctl reload runewarp-relay'
+# or, without systemd:
+certbot renew --deploy-hook 'pkill -HUP -f "runewarp relay"'
+```
+
+The Relay process must be able to read both files. A key handed over with `LoadCredential=` is copied when the unit starts, and `systemctl reload` does not refresh that copy unless your systemd supports refreshing credentials on reload; otherwise restart the unit after a renewal ([service manager](service-manager.md#keys-and-credentials)).
 
 ## Shutdown
 

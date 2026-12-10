@@ -151,7 +151,7 @@ Endpoint fork intake, pending-prefix and per-session delivery queues each admit 
 | Trust boundary | Design |
 | --- | --- |
 | **Relay hostname** | Identifies the public Runewarp Relay, not the operator application |
-| **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`) |
+| **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`); operator files are re-read on each [config reload](configuration.md#config-reload) and served to new handshakes through a swappable certificate resolver, while established Tunnel connections keep theirs |
 | **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `run`; Control on `relay`); every cert in the bundle acts as a trust anchor |
 | **Endpoint identity** | Pinned public-key identity (`identity-key`) used to authenticate the Endpoint to the Relay and Control; each Tunnel may authorize one or more of them |
 | **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames`, loaded at startup and on each [config reload](configuration.md#config-reload), or Control-published snapshots in **Managed mode** |

@@ -19,7 +19,8 @@ use crate::hostname::PublicHostnameMap;
 use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
 use crate::tls_material::{
-    TlsMaterialError, load_certificate_chain, load_private_key, validate_leaf_tls_material,
+    LeafTlsMaterial, SwappableCertificate, TlsMaterialError, load_certificate_chain,
+    validate_leaf_tls_material,
 };
 use crate::{
     Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConnectError, EndpointIdentity,
@@ -28,8 +29,7 @@ use crate::{
     RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::TerminationTlsConfigs,
     endpoint::validate_services,
-    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
-    make_relay_tunnel_h3_config_with_resolver,
+    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
     shutdown::{OrderlyShutdown, ShutdownMode},
 };
 
@@ -38,6 +38,8 @@ pub struct PreparedRelay {
     graceful_shutdown_duration: std::time::Duration,
     trusted_endpoint_identities: Vec<EndpointIdentity>,
     acme_runtime: Option<RelayCertificateController>,
+    /// The reloadable manual certificate; `None` under `[acme]`.
+    manual_certificate: Option<Arc<SwappableCertificate>>,
     managed: bool,
 }
 
@@ -182,23 +184,26 @@ impl PreparedRelay {
         let endpoint_admission: Arc<dyn EndpointIdentityAdmission> =
             Arc::new(authorization.clone());
         let trusted_endpoint_identities = authorization.trusted_endpoint_identities();
-        let mut manual_certificate_expiry = None;
+        let mut manual_certificate = None;
         let (quic_server_config, acme_runtime) = match &config.certificate {
             RelayCertificateConfig::Manual {
                 cert_file,
                 key_file,
             } => {
-                let cert_chain = load_certificate_chain(cert_file)?;
-                manual_certificate_expiry = cert_chain.first().and_then(certificate_expiry);
-                let private_key = load_private_key(key_file)?;
+                // Config validation already matched the leaf to the Relay hostname.
+                let material = LeafTlsMaterial::load(cert_file, key_file, &[] as &[&str])?;
                 crate::private_permissions::warn_if_loose(
                     "relay",
                     crate::private_permissions::PrivatePath::TlsPrivateKey,
                     key_file,
                 );
-                let quic_server_config =
-                    make_relay_tunnel_h3_config(cert_chain, private_key, endpoint_admission)
-                        .map_err(RelayStartupError::QuicConfig)?;
+                let certificate = SwappableCertificate::new(material);
+                let quic_server_config = make_relay_tunnel_h3_config_with_resolver(
+                    certificate.clone(),
+                    endpoint_admission,
+                )
+                .map_err(RelayStartupError::QuicConfig)?;
+                manual_certificate = Some(certificate);
                 (quic_server_config, None)
             }
             RelayCertificateConfig::Acme {
@@ -272,7 +277,10 @@ impl PreparedRelay {
         )
         .await
         .map_err(RelayStartupError::Bind)?;
-        if let Some(expires_at) = manual_certificate_expiry {
+        if let Some(expires_at) = manual_certificate
+            .as_ref()
+            .and_then(|certificate| certificate.current().expires_at())
+        {
             relay.metrics().set_certificate_expiry(expires_at);
         }
 
@@ -281,6 +289,7 @@ impl PreparedRelay {
             graceful_shutdown_duration: config.graceful_shutdown_duration,
             trusted_endpoint_identities,
             acme_runtime,
+            manual_certificate,
             managed: config.admission == crate::RelayAdmission::Managed,
         })
     }
@@ -352,7 +361,12 @@ impl PreparedRelay {
         source: crate::RelayConfigSource,
         running: RelayConfig,
     ) -> crate::relay::RelayConfigReloader {
-        self.relay.config_reloader(self.managed, source, running)
+        self.relay.config_reloader(
+            self.managed,
+            source,
+            running,
+            self.manual_certificate.clone(),
+        )
     }
 
     pub async fn run(self) -> io::Result<()> {
@@ -427,16 +441,6 @@ where
             Err(error)
         }
     }
-}
-
-/// Leaf expiry for the manual-certificate metric. An unparsable leaf leaves it unknown;
-/// TLS setup already validated the chain.
-fn certificate_expiry(
-    certificate: &rustls::pki_types::CertificateDer<'_>,
-) -> Option<std::time::SystemTime> {
-    let (_, parsed) = x509_parser::parse_x509_certificate(certificate.as_ref()).ok()?;
-    let seconds = u64::try_from(parsed.validity().not_after.timestamp()).ok()?;
-    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
 }
 
 /// Endpoint-instance preparation shared across independent Tunnel-connection workers.

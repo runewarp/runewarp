@@ -44,7 +44,7 @@ pub use self::overrides::{
 };
 pub use self::preparation::material::MaterialDirectoryError;
 pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs, SelectedRelayConfig};
-pub use self::reload::{ConfigReloadRejection, RelayConfigSource};
+pub use self::reload::{ConfigReloadRejection, RelayConfigSource, RelayReloadCandidate};
 
 pub use crate::trust::ControlTrust;
 

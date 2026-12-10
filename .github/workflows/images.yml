@@ -41,18 +41,6 @@ jobs:
       - name: Validate main-image metadata
         run: ./scripts/validate-release-metadata images
 
-      - name: Derive main-image refs
-        env:
-          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit_tag="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
-          {
-            printf 'IMAGE_REPOSITORY=%s\n' "$IMAGE_REPOSITORY"
-            printf 'COMMIT_TAG=%s\n' "$commit_tag"
-            printf 'COMMIT_IMAGE_REF=%s:%s\n' "$IMAGE_REPOSITORY" "$commit_tag"
-          } >> "$GITHUB_ENV"
-
       - name: Log in to Docker Hub
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
@@ -74,9 +62,7 @@ jobs:
           cache-from: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_FROM }}
           cache-to: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_TO }}
           platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.COMMIT_IMAGE_REF }}-amd64
+          outputs: type=image,name=docker.io/runewarp/runewarp,push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   publish-arm64:
@@ -97,18 +83,6 @@ jobs:
 
       - name: Validate main-image metadata
         run: ./scripts/validate-release-metadata images
-
-      - name: Derive main-image refs
-        env:
-          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit_tag="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
-          {
-            printf 'IMAGE_REPOSITORY=%s\n' "$IMAGE_REPOSITORY"
-            printf 'COMMIT_TAG=%s\n' "$commit_tag"
-            printf 'COMMIT_IMAGE_REF=%s:%s\n' "$IMAGE_REPOSITORY" "$commit_tag"
-          } >> "$GITHUB_ENV"
 
       - name: Log in to Docker Hub
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
@@ -131,9 +105,7 @@ jobs:
           cache-from: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_FROM }}
           cache-to: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_TO }}
           platforms: linux/arm64
-          push: true
-          tags: |
-            ${{ env.COMMIT_IMAGE_REF }}-arm64
+          outputs: type=image,name=docker.io/runewarp/runewarp,push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   smoke-amd64:

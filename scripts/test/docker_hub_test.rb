@@ -110,7 +110,7 @@ class DockerHubTest < Minitest::Test
     assert_includes(error.message, "failed to list Docker Hub tags for runewarp/runewarp: HTTP 404")
   end
 
-  def test_client_fails_when_a_page_after_a_partial_page_is_missing
+  def test_client_ends_tag_listing_when_docker_hub_links_a_missing_page_after_a_partial_page
     base = "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags"
     requester = lambda do |uri, _request|
       if uri.to_s == "#{base}?page_size=2"
@@ -121,7 +121,7 @@ class DockerHubTest < Minitest::Test
     end
     client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
 
-    assert_raises(Runewarp::Error) { client.list_tags(page_size: 2) }
+    assert_equal(["main"], client.list_tags(page_size: 2).map { |tag| tag["name"] })
   end
 
   RateLimitedResponse = Struct.new(:code, :message, :body, :retry_after) do

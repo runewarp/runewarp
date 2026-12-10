@@ -31,7 +31,7 @@ module Runewarp
       def list_tags(page_size: 100)
         url = "#{HUB_BASE_URL}/v2/namespaces/#{@namespace}/repositories/#{@repository}/tags?page_size=#{page_size}"
         tags = []
-        last_page_size = nil
+        pages_read = 0
         seen_urls = Set.new
 
         while url
@@ -46,9 +46,9 @@ module Runewarp
           request["Accept"] = "application/json"
           label = "list Docker Hub tags for #{@namespace}/#{@repository}"
           response = with_rate_limit_retry(label) { @requester.call(uri, request) }
-          # Docker Hub's tag count lags behind deletions, so the last page it links
-          # to can 404. That only ends the listing after a full page.
-          break if response.code == "404" && !tags.empty? && last_page_size == page_size
+          # Docker Hub's tag count lags behind deletions, so it can link a page past
+          # the last one, which 404s. A 404 after the first page ends the listing.
+          break if response.code == "404" && pages_read.positive?
           raise_unless_success!(response, label)
           payload = parse_json!(response.body, label)
 
@@ -56,7 +56,7 @@ module Runewarp
           Core.die("Docker Hub tags response missing results array") unless results.is_a?(Array)
 
           tags.concat(results)
-          last_page_size = results.length
+          pages_read += 1
           next_url = payload["next"]
           url = next_url.nil? || next_url.empty? ? nil : next_url
         end

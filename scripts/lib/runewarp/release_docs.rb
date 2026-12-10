@@ -123,6 +123,20 @@ module Runewarp
       Gem::Version.correct?(version) && Gem::Version.new(version) >= FIRST_NIX_FLAKE_VERSION
     end
 
+    # What each libc kind asks of the host, as release notes describe it.
+    def archive_requirement(target)
+      case ReleaseArchives::TARGET_SPECS.fetch(target).fetch(:libc)
+      when :macos then "macOS #{ReleaseArchives::MACOS_MINIMUM} or newer"
+      when :glibc then glibc_requirement
+      when :musl_static then "static musl for any distribution including Alpine"
+      end
+    end
+
+    def glibc_requirement
+      "glibc #{ReleaseArchives::GLIBC_FLOOR} or newer"
+    end
+
+    # Lists the archives of the release's own generation, each with its platform and libc.
     def archive_install_notes(version, image_digest: nil)
       linux = ReleaseArchives.archive_name(version, "x86_64-unknown-linux-gnu")
       deb_amd64 = ReleaseArchives.deb_name(version, "x86_64-unknown-linux-gnu")
@@ -130,12 +144,13 @@ module Runewarp
       rpm_x86_64 = ReleaseArchives.rpm_name(version, "x86_64-unknown-linux-gnu")
       rpm_aarch64 = ReleaseArchives.rpm_name(version, "aarch64-unknown-linux-gnu")
       manifest = ReleaseArchives.manifest_name(version)
-      notes = +"Prebuilt archives (Linux needs glibc #{ReleaseArchives::GLIBC_FLOOR} or newer):\n\n"
-      notes << "- macOS (Apple silicon): `#{ReleaseArchives.archive_name(version, 'aarch64-apple-darwin')}`\n"
-      notes << "- Linux x86-64: `#{linux}`\n"
-      notes << "- Linux ARM64: `#{ReleaseArchives.archive_name(version, 'aarch64-unknown-linux-gnu')}`\n"
-      notes << "- Debian/Ubuntu: `#{deb_amd64}`, `#{deb_arm64}`\n"
-      notes << "- Rocky/RHEL/Fedora: `#{rpm_x86_64}`, `#{rpm_aarch64}`\n"
+      notes = +"Prebuilt archives:\n\n"
+      ReleaseArchives.targets(version).each do |target|
+        platform = ReleaseArchives::TARGET_SPECS.fetch(target).fetch(:platform)
+        notes << "- #{platform}, #{archive_requirement(target)}: `#{ReleaseArchives.archive_name(version, target)}`\n"
+      end
+      notes << "- Debian/Ubuntu, #{glibc_requirement}: `#{deb_amd64}`, `#{deb_arm64}`\n"
+      notes << "- Rocky/RHEL/Fedora, #{glibc_requirement}: `#{rpm_x86_64}`, `#{rpm_aarch64}`\n"
       notes << "- SHA-256 manifest: `#{manifest}`\n"
       notes << "- Image digest record: `#{ReleaseArchives.image_record_name(version)}`\n" if image_digest
       notes << "\n"

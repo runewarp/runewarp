@@ -177,6 +177,40 @@ class ReleaseDocsTest < Minitest::Test
     end
   end
 
+  def test_render_release_notes_list_each_generations_archives_with_platform_and_libc
+    {
+      "0.3.0" => <<~MD,
+        Prebuilt archives:
+
+        - macOS (Apple silicon), macOS 11.0 or newer: `runewarp-0.3.0-aarch64-apple-darwin.tar.gz`
+        - Linux ARM64, glibc 2.31 or newer: `runewarp-0.3.0-aarch64-unknown-linux-gnu.tar.gz`
+        - Linux x86-64, glibc 2.31 or newer: `runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz`
+        - Debian/Ubuntu, glibc 2.31 or newer: `runewarp_0.3.0_amd64.deb`, `runewarp_0.3.0_arm64.deb`
+        - Rocky/RHEL/Fedora, glibc 2.31 or newer: `runewarp-0.3.0-1.x86_64.rpm`, `runewarp-0.3.0-1.aarch64.rpm`
+        - SHA-256 manifest: `runewarp-0.3.0-sha256sums.txt`
+      MD
+      "0.4.0" => <<~MD
+        Prebuilt archives:
+
+        - macOS (Apple silicon), macOS 11.0 or newer: `runewarp-0.4.0-aarch64-apple-darwin.tar.gz`
+        - Linux ARM64, glibc 2.31 or newer: `runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz`
+        - Linux ARM64, static musl for any distribution including Alpine: `runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz`
+        - Linux x86-64, glibc 2.31 or newer: `runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz`
+        - Linux x86-64, static musl for any distribution including Alpine: `runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz`
+        - Debian/Ubuntu, glibc 2.31 or newer: `runewarp_0.4.0_amd64.deb`, `runewarp_0.4.0_arm64.deb`
+        - Rocky/RHEL/Fedora, glibc 2.31 or newer: `runewarp-0.4.0-1.x86_64.rpm`, `runewarp-0.4.0-1.aarch64.rpm`
+        - SHA-256 manifest: `runewarp-0.4.0-sha256sums.txt`
+      MD
+    }.each do |version, expected|
+      Dir.mktmpdir do |repo_root|
+        write_repo_files(repo_root, version: version, changelog: release_notes_changelog_for(version))
+        result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", version, "--with-archives")
+        assert(result.success?, result.stderr)
+        assert_includes(result.stdout, "## Install\n\n#{expected}\n", version)
+      end
+    end
+  end
+
   def test_render_release_notes_includes_candidate_image_digest_line_when_provided
     Dir.mktmpdir do |repo_root|
       digest = "sha256:#{'a' * 64}"

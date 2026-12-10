@@ -107,6 +107,24 @@ class HomebrewTest < Minitest::Test
     end
   end
 
+  # The formula serves its own three archives whatever else a release ships, so a manifest
+  # with the musl archives renders the same formula as the three-archive HEAD fixture.
+  def test_render_uses_only_the_three_homebrew_archives_of_a_musl_release
+    Dir.mktmpdir("homebrew-render-musl") do |dir|
+      head_fixture = write_manifest(dir, version: "0.4.0")
+      expected = Runewarp::Homebrew.render(version: "0.4.0", manifest_path: head_fixture, url_base: "https://example.test/v0.4.0", repo_root: REPO_ROOT)
+
+      full = File.join(dir, "full-sha256sums.txt")
+      musl_lines = %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl].map { |target| "#{'5' * 64}  runewarp-0.4.0-#{target}.tar.gz\n" }
+      File.write(full, File.read(head_fixture) + musl_lines.join)
+      rendered = Runewarp::Homebrew.render(version: "0.4.0", manifest_path: full, url_base: "https://example.test/v0.4.0", repo_root: REPO_ROOT)
+
+      assert_equal(expected, rendered)
+      refute_includes(rendered, "musl")
+      assert_equal(3, rendered.scan(/^\s+url "https:\/\/example\.test/).length)
+    end
+  end
+
   def test_render_formula_has_no_service_for_releases_before_runewarp_run
     Dir.mktmpdir("homebrew-render-no-service") do |dir|
       %w[0.3.0 0.3.9].each do |version|

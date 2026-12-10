@@ -123,19 +123,32 @@ class PublishReleaseTest < Minitest::Test
     FileUtils.rm_rf(@temp_dir)
   end
 
-  def build_release_assets!(include_image_record: true, extra_file: nil, corrupt_manifest: false)
+  MUSL_TAG = "v0.4.0"
+  MUSL_ARCHIVE_ASSETS = [
+    "runewarp-0.4.0-1.aarch64.rpm",
+    "runewarp-0.4.0-1.x86_64.rpm",
+    "runewarp-0.4.0-aarch64-apple-darwin.tar.gz",
+    "runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz",
+    "runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz",
+    "runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz",
+    "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz",
+    "runewarp_0.4.0_amd64.deb",
+    "runewarp_0.4.0_arm64.deb"
+  ].freeze
+
+  def build_release_assets!(include_image_record: true, extra_file: nil, corrupt_manifest: false, version: VERSION, archive_assets: ARCHIVE_ASSETS)
     FileUtils.rm_rf(@assets_dir)
     FileUtils.mkdir_p(@assets_dir)
     manifest_lines = []
-    ARCHIVE_ASSETS.each do |name|
+    archive_assets.each do |name|
       path = File.join(@assets_dir, name)
       File.write(path, "bytes-for-#{name}")
       digest = Digest::SHA256.file(path).hexdigest
-      digest = "0" * 64 if corrupt_manifest && name == ARCHIVE_ASSETS.first
+      digest = "0" * 64 if corrupt_manifest && name == archive_assets.first
       manifest_lines << "#{digest}  #{name}"
     end
-    File.write(File.join(@assets_dir, "runewarp-#{VERSION}-sha256sums.txt"), "#{manifest_lines.sort.join("\n")}\n")
-    File.write(File.join(@assets_dir, "runewarp-#{VERSION}-image.txt"), "#{IMAGE_REF}\n") if include_image_record
+    File.write(File.join(@assets_dir, "runewarp-#{version}-sha256sums.txt"), "#{manifest_lines.sort.join("\n")}\n")
+    File.write(File.join(@assets_dir, "runewarp-#{version}-image.txt"), "#{IMAGE_REF}\n") if include_image_record
     File.write(File.join(@assets_dir, extra_file), "extra") if extra_file
 
     Dir.children(@assets_dir).sort.map.with_index(1) do |name, idx|
@@ -269,6 +282,58 @@ class PublishReleaseTest < Minitest::Test
     assert_equal("true", outputs["run_aur"])
     assert_equal("true", outputs["run_verify"])
     assert_equal("", outputs["image_ref"])
+  end
+
+  def dispatch_verify_musl_release!(archive_assets)
+    assets = build_release_assets!(version: "0.4.0", archive_assets: archive_assets)
+    write_state!(
+      releases: [published_release(tag: MUSL_TAG, assets: assets)],
+      remote_tags: { MUSL_TAG => { "tag" => MUSL_TAG, "ref_sha" => "a" * 40, "commit_sha" => COMMIT } }
+    )
+    Runewarp::PublishRelease.verify_release!(
+      event_name: "workflow_dispatch",
+      repository: REPOSITORY,
+      image_repository: IMAGE_REPOSITORY,
+      release_tag: MUSL_TAG,
+      targets: "verify",
+      dry_run: true,
+      signer: FakeCosign.new(present: false, verified: false),
+      github_output: @output_path
+    )
+  end
+
+  def test_dispatch_verifies_a_musl_release_against_its_own_asset_set
+    dispatch_verify_musl_release!(MUSL_ARCHIVE_ASSETS)
+
+    assert_equal("true", outputs["should_publish"])
+    assert_equal("0.4.0", outputs["release_version"])
+    attestation_files = gh_calls.select { |call| call[0] == "attestation" }.map { |call| File.basename(call[2]) }
+    assert_includes(attestation_files, "runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz")
+    assert_includes(attestation_files, "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz")
+  end
+
+  def test_dispatch_rejects_a_musl_release_missing_a_musl_archive
+    error = assert_raises(Runewarp::Error) do
+      dispatch_verify_musl_release!(MUSL_ARCHIVE_ASSETS - ["runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz"])
+    end
+
+    assert_includes(error.message, "release #{MUSL_TAG} has unexpected asset set")
+    assert_includes(error.message, "expected runewarp-0.4.0-1.aarch64.rpm, runewarp-0.4.0-1.x86_64.rpm, runewarp-0.4.0-aarch64-apple-darwin.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz")
+  end
+
+  def test_dispatch_rejects_a_pre_musl_release_with_an_extra_musl_archive
+    assets = build_release_assets!(archive_assets: ARCHIVE_ASSETS + ["runewarp-0.3.0-x86_64-unknown-linux-musl.tar.gz"])
+    write_state!(releases: [published_release(assets: assets)])
+
+    error = assert_raises(Runewarp::Error) do
+      Runewarp::PublishRelease.verify_release!(
+        event_name: "workflow_dispatch", repository: REPOSITORY, image_repository: IMAGE_REPOSITORY,
+        release_tag: TAG, targets: "verify", dry_run: true, signer: FakeCosign.new, github_output: @output_path
+      )
+    end
+
+    assert_includes(error.message, "got runewarp-0.3.0-1.aarch64.rpm")
+    assert_includes(error.message, "runewarp-0.3.0-x86_64-unknown-linux-musl.tar.gz")
   end
 
   def test_dispatch_with_docker_target_fails_when_image_record_is_missing

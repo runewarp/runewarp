@@ -132,7 +132,7 @@ Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such a
 
 ## Install
 
-Runewarp is a single `runewarp` binary for macOS on Apple silicon and Linux on x86-64 and ARM64. Pick one channel.
+Runewarp is a single `runewarp` binary for macOS on Apple silicon and Linux on x86-64 and ARM64, including Alpine through static musl release archives. Pick one channel.
 
 **Homebrew** (macOS on Apple silicon, Linux x86-64/ARM64; add `--HEAD` to build `main` from source):
 
@@ -183,7 +183,15 @@ Then check the install with `runewarp --version` (the Docker block runs its own 
 <details>
 <summary>Release archives, checksums, and platform requirements</summary>
 
-The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) also carries `runewarp-0.3.0-<target>.tar.gz` archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`; put `runewarp` on your `PATH`.
+The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) also carries `runewarp-0.3.0-<target>.tar.gz` archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`; put `runewarp` on your `PATH`. From v0.4.0, releases add static musl archives and Linux archives also hold the systemd units:
+
+| Archive target | Platform | Needs |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | macOS on Apple silicon | macOS 11 or newer |
+| `x86_64-unknown-linux-gnu` | Linux x86-64 | glibc 2.31 or newer |
+| `aarch64-unknown-linux-gnu` | Linux ARM64 | glibc 2.31 or newer |
+| `x86_64-unknown-linux-musl` | Linux x86-64, including Alpine | nothing: static musl binary, from v0.4.0 |
+| `aarch64-unknown-linux-musl` | Linux ARM64, including Alpine | nothing: static musl binary, from v0.4.0 |
 
 Check a downloaded archive or Linux package against the release's SHA-256 manifest and build provenance (substituting the filename you downloaded):
 
@@ -192,7 +200,7 @@ sha256sum --ignore-missing -c runewarp-0.3.0-sha256sums.txt
 gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp
 ```
 
-- **Linux:** the binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. musl distros such as Alpine aren't supported; use the Docker image there.
+- **Linux:** the glibc binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. On Alpine, including Alpine LXC containers and Alpine on a 64-bit Raspberry Pi, use a `*-unknown-linux-musl` archive from v0.4.0 on: it's statically linked, so it also runs on any other Linux distribution. v0.3.0 has no musl build; use the Docker image on Alpine for it.
 - **macOS:** the binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
 - **crates.io:** publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2.
 

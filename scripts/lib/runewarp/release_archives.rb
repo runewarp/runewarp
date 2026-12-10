@@ -15,7 +15,35 @@ module Runewarp
   module ReleaseArchives
     module_function
 
-    TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
+    # Every release target with its platform, libc kind and Linux packages. libc is :macos,
+    # :glibc (dynamically linked, at most GLIBC_FLOOR) or :musl_static (no program interpreter
+    # and no shared libraries). packages holds the .deb and .rpm architectures, or nil for a
+    # target that ships archives only.
+    TARGET_SPECS = {
+      "aarch64-apple-darwin" => { platform: "macOS (Apple silicon)", libc: :macos, packages: nil },
+      "aarch64-unknown-linux-gnu" => {
+        platform: "Linux ARM64", libc: :glibc, machine: "AArch64", interpreter: "/lib/ld-linux-aarch64.so.1",
+        docker_platform: "linux/arm64", packages: { deb_arch: "arm64", rpm_arch: "aarch64", nfpm_arch: "arm64" }
+      },
+      "x86_64-unknown-linux-gnu" => {
+        platform: "Linux x86-64", libc: :glibc, machine: "Advanced Micro Devices X86-64", interpreter: "/lib64/ld-linux-x86-64.so.2",
+        docker_platform: "linux/amd64", packages: { deb_arch: "amd64", rpm_arch: "x86_64", nfpm_arch: "amd64" }
+      },
+      "aarch64-unknown-linux-musl" => { platform: "Linux ARM64", libc: :musl_static, machine: "AArch64", docker_platform: "linux/arm64", packages: nil },
+      "x86_64-unknown-linux-musl" => { platform: "Linux x86-64", libc: :musl_static, machine: "Advanced Micro Devices X86-64", docker_platform: "linux/amd64", packages: nil }
+    }.freeze
+    PRE_MUSL_TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
+    # Release generations: the targets a release ships, keyed by the first version that ships
+    # them, oldest first. Packaging, verification, Publish recovery and published-package
+    # verification all pick the generation from the release version, so a release cut before
+    # a target was added still checks against its own exact set.
+    GENERATIONS = [
+      { name: :pre_musl, since: "0.0.0", targets: PRE_MUSL_TARGETS },
+      { name: :musl, since: "0.4.0", targets: (PRE_MUSL_TARGETS + %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl]).freeze }
+    ].freeze
+    PACKAGE_TARGETS = TARGET_SPECS.filter_map do |target, spec|
+      [target, spec[:packages].merge(docker_platform: spec.fetch(:docker_platform))] if spec[:packages]
+    end.to_h.freeze
     DOC_FILES = %w[CHANGELOG.md LICENSE README.md].freeze
     BINARY_NAME = "runewarp"
     BINARY_ARTIFACT_PREFIX = "release-binary-"
@@ -24,14 +52,6 @@ module Runewarp
     NFPM_CONFIG_PATH = "packaging/nfpm.yaml"
     DEFAULT_NFPM_CONFIG = File.expand_path("../../../#{NFPM_CONFIG_PATH}", __dir__)
     RPM_RELEASE = YAML.safe_load(File.read(DEFAULT_NFPM_CONFIG, encoding: "utf-8")).fetch("rpm_release").to_s.freeze
-    PACKAGE_TARGETS = {
-      "x86_64-unknown-linux-gnu" => { deb_arch: "amd64", rpm_arch: "x86_64", nfpm_arch: "amd64", docker_platform: "linux/amd64" },
-      "aarch64-unknown-linux-gnu" => { deb_arch: "arm64", rpm_arch: "aarch64", nfpm_arch: "arm64", docker_platform: "linux/arm64" }
-    }.freeze
-    LINUX_ELF = {
-      "x86_64-unknown-linux-gnu" => { machine: "Advanced Micro Devices X86-64", interpreter: "/lib64/ld-linux-x86-64.so.2" },
-      "aarch64-unknown-linux-gnu" => { machine: "AArch64", interpreter: "/lib/ld-linux-aarch64.so.1" }
-    }.freeze
     ALLOWED_NEEDED = %w[
       libc.so.6 libm.so.6 libgcc_s.so.1 libpthread.so.0 libdl.so.2 librt.so.1
       ld-linux-x86-64.so.2 ld-linux-aarch64.so.1
@@ -40,6 +60,8 @@ module Runewarp
     DEB_SMOKE_IMAGES = %w[debian:11 debian:13 ubuntu:26.04].freeze
     RPM_SMOKE_IMAGES = %w[rockylinux/rockylinux:9 fedora:latest].freeze
     SMOKE_IMAGES = (DEB_SMOKE_IMAGES + RPM_SMOKE_IMAGES).freeze
+    # A static musl binary must run on Alpine and on the oldest supported glibc distro.
+    MUSL_SMOKE_IMAGES = %w[alpine:3.23 debian:11].freeze
     RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
 
     def archive_name(version, target)
@@ -58,12 +80,30 @@ module Runewarp
       "runewarp-#{package_version(version)}-#{rpm_release}.#{PACKAGE_TARGETS.fetch(target).fetch(:rpm_arch)}.rpm"
     end
 
+    def generation(version)
+      number = ReleaseContract.release_number(version)
+      GENERATIONS.select { |candidate| (number <=> ReleaseContract.release_number(candidate[:since])) >= 0 }.last
+    end
+
+    # The archive targets a release of this version ships, sorted.
+    def targets(version)
+      generation(version).fetch(:targets).sort
+    end
+
+    def package_targets(version)
+      targets(version).select { |target| PACKAGE_TARGETS.key?(target) }
+    end
+
+    def linux_targets(version)
+      targets(version).reject { |target| TARGET_SPECS.fetch(target)[:libc] == :macos }
+    end
+
     def package_names(version)
-      PACKAGE_TARGETS.keys.flat_map { |target| [deb_name(version, target), rpm_name(version, target)] }.sort
+      package_targets(version).flat_map { |target| [deb_name(version, target), rpm_name(version, target)] }.sort
     end
 
     def asset_names(version)
-      (TARGETS.map { |target| archive_name(version, target) } + package_names(version)).sort
+      (targets(version).map { |target| archive_name(version, target) } + package_names(version)).sort
     end
 
     def manifest_name(version)
@@ -169,17 +209,18 @@ module Runewarp
 
     # Packages each built binary into archives and Linux .deb/.rpm packages, twice
     # from independently staged inputs, and fails unless both builds match byte for
-    # byte; then writes the manifest covering all seven assets.
+    # byte; then writes the manifest covering every asset of the release generation.
     def package!(repo_root:, binaries_dir:, version:, out_dir:)
       Core.section("Packaging release archives and Linux packages")
-      binaries = binary_paths(binaries_dir)
+      binaries = binary_paths(binaries_dir, version)
       mtime = commit_time(repo_root)
       docs = DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }
       contract = ReleaseContract.for_source(repo_root)
       Core.note("Release contract: #{contract.generation}")
+      Core.note("Release generation: #{generation(version).fetch(:name)}")
       FileUtils.mkdir_p(out_dir)
 
-      TARGETS.each do |target|
+      targets(version).each do |target|
         binary = File.binread(binaries.fetch(target))
         units = archive_units(contract, target)
         archive = archive_bytes(version, target, binary, docs, mtime, units)
@@ -192,7 +233,7 @@ module Runewarp
       package_linux_packages!(repo_root: repo_root, binaries: binaries, version: version, out_dir: out_dir, docs: docs, mtime: mtime, units: contract.systemd_units)
 
       File.write(File.join(out_dir, manifest_name(version)), manifest(out_dir, version))
-      Core.success("packaged #{TARGETS.length} deterministic release archives and #{package_names(version).length} Linux packages")
+      Core.success("packaged #{targets(version).length} deterministic release archives and #{package_names(version).length} Linux packages")
     end
 
     def package_linux_packages!(repo_root:, binaries:, version:, out_dir:, docs:, mtime:, units:)
@@ -201,7 +242,7 @@ module Runewarp
       rpm_release = nfpm_base.fetch("rpm_release").to_s
 
       Core.with_temp_dir("release-packages-build") do |scratch|
-        PACKAGE_TARGETS.keys.sort.each do |target|
+        package_targets(version).each do |target|
           binary_path = binaries.fetch(target)
           binary = File.binread(binary_path)
           elf = verify_elf!(target, binary_path)
@@ -333,15 +374,15 @@ module Runewarp
       end
     end
 
-    def binary_paths(binaries_dir)
+    def binary_paths(binaries_dir, version)
       entries = Dir.children(binaries_dir).sort
-      expected = TARGETS.map { |target| "#{BINARY_ARTIFACT_PREFIX}#{target}" }
-      missing = TARGETS.reject { |target| entries.include?("#{BINARY_ARTIFACT_PREFIX}#{target}") }
+      expected = targets(version).map { |target| "#{BINARY_ARTIFACT_PREFIX}#{target}" }
+      missing = targets(version).reject { |target| entries.include?("#{BINARY_ARTIFACT_PREFIX}#{target}") }
       extra = entries - expected
       Core.die("missing release binaries for #{missing.join(', ')}") unless missing.empty?
       Core.die("unexpected release binaries: #{extra.join(', ')}") unless extra.empty?
 
-      TARGETS.to_h do |target|
+      targets(version).to_h do |target|
         path = File.join(binaries_dir, "#{BINARY_ARTIFACT_PREFIX}#{target}", BINARY_NAME)
         Core.die("#{path} is missing") unless File.file?(path)
 
@@ -351,7 +392,11 @@ module Runewarp
 
     # Only Linux archives carry the systemd units.
     def archive_units(contract, target)
-      LINUX_ELF.key?(target) ? contract.systemd_units : {}
+      linux_target?(target) ? contract.systemd_units : {}
+    end
+
+    def linux_target?(target)
+      TARGET_SPECS.fetch(target)[:libc] != :macos
     end
 
     def archive_bytes(version, target, binary, docs, mtime, units = {})
@@ -456,13 +501,15 @@ module Runewarp
       linux_binaries = {}
       linux_elfs = {}
 
+      Core.note("Release generation: #{generation(version).fetch(:name)}")
+
       Core.with_temp_dir("release-archives-verify") do |scratch|
-        TARGETS.each do |target|
+        targets(version).each do |target|
           archive = File.join(dir, archive_name(version, target))
           binary = verify_archive_layout!(archive, version, target, docs, mtime, archive_units(contract, target))
           binary_path = verify_extracted_binary!(archive, version, target, scratch)
           Core.die("#{archive_name(version, target)} extracted a different binary") unless File.binread(binary_path) == binary
-          if LINUX_ELF.key?(target)
+          if linux_target?(target)
             linux_binaries[target] = binary
             linux_elfs[target] = verify_elf!(target, binary_path)
           end
@@ -472,7 +519,7 @@ module Runewarp
           end
         end
 
-        PACKAGE_TARGETS.keys.sort.each do |target|
+        package_targets(version).each do |target|
           expected_binary = linux_binaries.fetch(target)
           needed = linux_elfs.fetch(target).fetch(:needed)
           verify_deb!(
@@ -725,16 +772,18 @@ module Runewarp
     end
 
     def verify_elf!(target, binary_path)
-      expected = LINUX_ELF.fetch(target)
+      expected = TARGET_SPECS.fetch(target)
       report = Shell.capture!("readelf", "--file-header", "--program-headers", "--dynamic", "--version-info", "--wide", binary_path)
 
       machine = report[/^\s*Machine:\s*(.+?)\s*$/, 1]
       Core.die("#{target}: ELF machine is #{machine}, expected #{expected[:machine]}") unless machine == expected[:machine]
 
       interpreter = report[/\[Requesting program interpreter: ([^\]]+)\]/, 1]
+      needed = report.scan(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/).flatten
+      return verify_static_elf!(target, machine, interpreter, needed) if expected.fetch(:libc) == :musl_static
+
       Core.die("#{target}: interpreter is #{interpreter}, expected #{expected[:interpreter]}") unless interpreter == expected[:interpreter]
 
-      needed = report.scan(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/).flatten
       unexpected = needed - ALLOWED_NEEDED
       Core.die("#{target}: needs unexpected shared libraries: #{unexpected.join(', ')}") unless unexpected.empty?
 
@@ -747,11 +796,21 @@ module Runewarp
       { machine: machine, interpreter: interpreter, needed: needed, highest_glibc: highest }
     end
 
+    # A static musl binary runs on any Linux distribution only if it asks the kernel for no
+    # program interpreter (PT_INTERP) and the loader for no shared library (DT_NEEDED).
+    def verify_static_elf!(target, machine, interpreter, needed)
+      Core.die("#{target}: has program interpreter #{interpreter}, expected a static binary") unless interpreter.nil?
+      Core.die("#{target}: needs shared libraries #{needed.join(', ')}, expected a static binary") unless needed.empty?
+
+      Core.note("#{target}: #{machine}, static, no program interpreter or shared libraries")
+      { machine: machine, interpreter: nil, needed: [], highest_glibc: nil }
+    end
+
     # Smoke tests
 
     def smoke!(target:, binary:, version:, commit:)
       Core.section("Smoke testing the #{target} binary")
-      Core.die("unknown release target #{target}") unless TARGETS.include?(target)
+      Core.die("unknown release target #{target}") unless TARGET_SPECS.key?(target)
 
       if target.end_with?("-apple-darwin")
         archs = Shell.capture!("lipo", "-archs", binary).split
@@ -771,13 +830,18 @@ module Runewarp
       Core.success("#{target} binary passes its native smoke test")
     end
 
-    def smoke_images!(binary:, version:, commit:, images: SMOKE_IMAGES)
+    def smoke_images_for(target)
+      TARGET_SPECS.fetch(target) { Core.die("unknown release target #{target}") }[:libc] == :musl_static ? MUSL_SMOKE_IMAGES : SMOKE_IMAGES
+    end
+
+    def smoke_images!(binary:, version:, commit:, images: SMOKE_IMAGES, platform: nil)
       Core.section("Smoke testing in clean distro images")
       mount = "#{File.dirname(File.expand_path(binary))}:/opt/runewarp:ro"
       inside = "/opt/runewarp/#{File.basename(binary)}"
+      platform_args = platform.to_s.empty? ? [] : ["--platform", platform]
 
       images.each do |image|
-        docker = ["docker", "run", "--rm", "-v", mount, image, inside]
+        docker = ["docker", "run", "--rm", *platform_args, "-v", mount, image, inside]
         check_version_output!(image, [*docker, "--version"], version, commit)
         check_help_output!(image, [*docker, "--help"])
         Core.note("#{image}: --version and --help pass")
@@ -900,12 +964,12 @@ module Runewarp
     end
 
     # repo_root is a checkout of the verified release commit; its contract decides which
-    # units the published Linux tarballs and packages must carry.
+    # units the published Linux tarballs and packages must carry. The release generation of
+    # the tag decides which assets must be present. Each probe runs on its target's own
+    # platform; a target the release predates has nothing to probe.
     def verify_published_packages!(tag:, repo_root:, repository: "runewarp/runewarp", target: nil)
       version = ReleaseMetadata.version_from_tag(tag)
-      if target && !PACKAGE_TARGETS.key?(target)
-        Core.die("unknown Linux package target #{target}")
-      end
+      Core.die("unknown Linux release target #{target}") if target && !(TARGET_SPECS.key?(target) && linux_target?(target))
       contract = ReleaseContract.for_source(repo_root)
 
       Core.section("Downloading published archives and packages for #{tag} from #{repository}")
@@ -924,29 +988,30 @@ module Runewarp
         verify_checksum_manifest!(dir, version)
         verify_published_archive_units!(dir, version, contract)
 
-        if target
-          smoke_packages!(
-            dir: dir,
-            target: target,
-            version: version,
-            commit: nil,
-            repo_root: repo_root,
-            platform: nil
-          )
-        else
-          PACKAGE_TARGETS.keys.sort.each do |package_target|
-            smoke_packages!(
-              dir: dir,
-              target: package_target,
-              version: version,
-              commit: nil,
-              repo_root: repo_root,
-              platform: PACKAGE_TARGETS.fetch(package_target).fetch(:docker_platform)
-            )
+        probe_targets = target ? [target] : linux_targets(version)
+        probe_targets.each do |probe_target|
+          unless targets(version).include?(probe_target)
+            Core.skipped("#{tag} predates #{probe_target}, so there is nothing to probe")
+            next
           end
+
+          verify_published_target!(dir: dir, target: probe_target, version: version, repo_root: repo_root)
         end
       end
-      Core.success("published archives and packages for #{tag} verified#{target ? " on #{target}" : ' on both architectures'}")
+      Core.success("published archives and packages for #{tag} verified#{target ? " on #{target}" : ''}")
+    end
+
+    def verify_published_target!(dir:, target:, version:, repo_root:)
+      platform = TARGET_SPECS.fetch(target).fetch(:docker_platform)
+      if PACKAGE_TARGETS.key?(target)
+        smoke_packages!(dir: dir, target: target, version: version, commit: nil, repo_root: repo_root, platform: platform)
+        return
+      end
+
+      Core.with_temp_dir("verify-published-#{target}") do |scratch|
+        binary = verify_extracted_binary!(File.join(dir, archive_name(version, target)), version, target, scratch)
+        smoke_images!(binary: binary, version: version, commit: nil, images: smoke_images_for(target), platform: platform)
+      end
     end
 
     # Checks only the systemd entries of each published Linux tarball, so recovery of a release
@@ -954,7 +1019,7 @@ module Runewarp
     def verify_published_archive_units!(dir, version, contract)
       Core.section("Verifying systemd units in published archives")
       Core.note("Release contract: #{contract.generation}")
-      PACKAGE_TARGETS.keys.sort.each do |target|
+      linux_targets(version).each do |target|
         name = archive_name(version, target)
         root = archive_root(version, target)
         entries = read_tar(Zlib::GzipReader.open(File.join(dir, name)) { |gzip| gzip.read.b }, name)

@@ -121,6 +121,8 @@ class DockerPruneTest < Minitest::Test
       make_tag(name: "0.3", index_digest: minor_idx, pushed_at: OLD_PUSH),
       make_tag(name: "0", index_digest: major_idx, pushed_at: OLD_PUSH),
       make_tag(name: "latest", index_digest: latest_idx, pushed_at: OLD_PUSH),
+
+      # Old signature tag whose subject (abcdef012345's index) is unprotected (eligible to prune)
       make_tag(name: "sha256-#{'e' * 64}.sig", index_digest: digest("1"), pushed_at: OLD_PUSH),
 
       # Commit tags protected by :main (merged + per-arch wrapping platform manifest)
@@ -199,7 +201,7 @@ class DockerPruneTest < Minitest::Test
       output: out
     )
 
-    assert_equal(%w[abcdef012345 abcdef012345-amd64 abcdef012345-arm64], result[:pruned].map { |entry| entry[:tag] }.sort)
+    assert_equal(%W[abcdef012345 abcdef012345-amd64 abcdef012345-arm64 sha256-#{'e' * 64}.sig], result[:pruned].map { |entry| entry[:tag] }.sort)
     assert_empty(docker_hub.deleted_tags)
     assert_empty(docker_hub.auth_calls)
 
@@ -220,8 +222,8 @@ class DockerPruneTest < Minitest::Test
     assert_includes(kept_by_tag.fetch("666666666666"), "90-day")
     assert_includes(kept_by_tag.fetch("777777777777"), "90-day")
 
-    assert_includes(out.string, "Kept commit tags")
-    assert_includes(out.string, "Would prune commit tags")
+    assert_includes(out.string, "Kept commit and signature tags")
+    assert_includes(out.string, "Would prune commit and signature tags")
     assert_includes(out.string, "abcdef012345")
   end
 
@@ -310,7 +312,7 @@ class DockerPruneTest < Minitest::Test
     assert_includes(kept_by_tag.fetch("bbbbbbbbbbbb"), "draft release v0.5.0")
     assert_includes(kept_by_tag.fetch("cccccccccccc"), "version tag :0.4.0")
     assert_equal(1, docker_hub.auth_calls.length)
-    assert_includes(out.string, "==> Pruned commit tags (1)")
+    assert_includes(out.string, "==> Pruned commit and signature tags (1)")
     assert_includes(out.string, "aaaaaaaaaaaa")
   end
 
@@ -612,6 +614,189 @@ class DockerPruneTest < Minitest::Test
     assert_includes(kept_by_tag.fetch("eeeeeeeeeeee"), "draft release v0.6.0")
   end
 
+def sig_tag(subject_digest, pushed_at:)
+  make_tag(name: "#{subject_digest.sub(':', '-')}.sig", index_digest: "sha256:#{'f' * 63}0", pushed_at: pushed_at)
+end
+
+def run_prune(tags:, releases: [], assets: {}, manifest_digests: {}, delete: false, **options)
+  docker_hub = FakeDockerHub.new(tags: tags, manifest_digests: manifest_digests)
+  credentials = delete ? { docker_username: "runewarpbot", docker_token: "dckr_pat_example" } : {}
+  result = Runewarp::DockerPrune.run!(
+    image_repository: "docker.io/runewarp/runewarp",
+    docker_hub: docker_hub,
+    github_releases: FakeGitHubReleases.new(releases: releases, assets: assets),
+    now: NOW,
+    delete: delete,
+    output: StringIO.new,
+    **credentials,
+    **options
+  )
+  [result, docker_hub]
+end
+
+def test_delete_mode_prunes_orphaned_old_signature_tag
+  orphan = sig_tag(digest("e"), pushed_at: OLD_PUSH)
+
+  result, docker_hub = run_prune(tags: [orphan], delete: true)
+
+  assert_equal([orphan["name"]], docker_hub.deleted_tags)
+  assert_equal([orphan["name"]], result[:pruned].map { |entry| entry[:tag] })
+end
+
+  def test_signature_tags_for_protected_digests_or_within_retention_are_kept
+    main_idx = digest("1")
+    main_amd64 = digest("2")
+    release_idx = digest("3")
+    draft_idx = digest("4")
+    young_subject = digest("5")
+    tags = [
+      make_tag(name: "main", index_digest: main_idx, pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", main_amd64]]),
+      sig_tag(main_idx, pushed_at: OLD_PUSH),
+      sig_tag(main_amd64, pushed_at: OLD_PUSH),
+      sig_tag(release_idx, pushed_at: OLD_PUSH),
+      sig_tag(draft_idx, pushed_at: OLD_PUSH),
+      sig_tag(young_subject, pushed_at: RECENT_PUSH)
+    ]
+    releases = [
+      { "id" => 1, "tag_name" => "v0.4.0", "draft" => false, "assets" => [{ "name" => "runewarp-0.4.0-image.txt", "url" => "https://api.github.com/assets/1" }] },
+      { "id" => 2, "tag_name" => "v0.5.0", "draft" => true, "assets" => [{ "name" => "runewarp-0.5.0-image.txt", "url" => "https://api.github.com/assets/2" }] }
+    ]
+    assets = {
+      "https://api.github.com/assets/1" => "docker.io/runewarp/runewarp@#{release_idx}\n",
+      "https://api.github.com/assets/2" => "docker.io/runewarp/runewarp@#{draft_idx}\n"
+    }
+
+    result, docker_hub = run_prune(
+      tags: tags,
+      releases: releases,
+      assets: assets,
+      manifest_digests: { release_idx => [digest("6")], draft_idx => [digest("7")] },
+      delete: true
+    )
+
+    assert_empty(docker_hub.deleted_tags)
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("sha256-#{'1' * 64}.sig"), ":main tag")
+    assert_includes(kept_by_tag.fetch("sha256-#{'2' * 64}.sig"), "platform manifest of :main tag")
+    assert_includes(kept_by_tag.fetch("sha256-#{'3' * 64}.sig"), "published release v0.4.0")
+    assert_includes(kept_by_tag.fetch("sha256-#{'4' * 64}.sig"), "draft release v0.5.0")
+    assert_includes(kept_by_tag.fetch("sha256-#{'5' * 64}.sig"), "90-day retention window")
+  end
+
+  def test_delete_mode_rechecks_signature_subject_protection_before_each_delete
+    first_subject = digest("a")
+    second_subject = digest("b")
+    first_sig = sig_tag(first_subject, pushed_at: OLD_PUSH)
+    second_sig = sig_tag(second_subject, pushed_at: OLD_PUSH)
+    releases = []
+    assets = {}
+    docker_hub = FakeDockerHub.new(
+      tags: [first_sig, second_sig],
+      manifest_digests: { second_subject => [digest("c")] },
+      on_delete: lambda do |deleted_tag|
+        next unless deleted_tag == first_sig["name"]
+
+        releases << { "id" => 5, "tag_name" => "v0.6.0", "draft" => true, "assets" => [{ "name" => "runewarp-0.6.0-image.txt", "url" => "https://api.github.com/assets/5" }] }
+        assets["https://api.github.com/assets/5"] = "docker.io/runewarp/runewarp@#{second_subject}\n"
+      end
+    )
+
+    result = Runewarp::DockerPrune.run!(
+      image_repository: "docker.io/runewarp/runewarp",
+      docker_hub: docker_hub,
+      github_releases: FakeGitHubReleases.new(releases: releases, assets: assets),
+      now: NOW,
+      delete: true,
+      docker_username: "runewarpbot",
+      docker_token: "dckr_pat_example",
+      output: StringIO.new
+    )
+
+    assert_equal([first_sig["name"]], docker_hub.deleted_tags)
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch(second_sig["name"]), "draft release v0.6.0")
+  end
+
+  def test_keep_tags_protect_their_index_and_platform_digests
+    pinned_idx = digest("a")
+    pinned_amd64 = digest("b")
+    tags = [
+      make_tag(name: "aaaaaaaaaaaa", index_digest: pinned_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", pinned_amd64]]),
+      make_tag(name: "aaaaaaaaaaaa-amd64", index_digest: pinned_amd64, pushed_at: OLD_PUSH),
+      sig_tag(pinned_idx, pushed_at: OLD_PUSH),
+      make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", digest("d")]])
+    ]
+
+    result, = run_prune(tags: tags, keep_tags: ["aaaaaaaaaaaa"])
+
+    assert_equal(["cccccccccccc"], result[:pruned].map { |entry| entry[:tag] })
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), "--keep-tag :aaaaaaaaaaaa")
+    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa-amd64"), "platform manifest of --keep-tag :aaaaaaaaaaaa")
+    assert_includes(kept_by_tag.fetch("sha256-#{'a' * 64}.sig"), "--keep-tag :aaaaaaaaaaaa")
+  end
+
+  def test_zero_retention_days_makes_every_unprotected_commit_tag_eligible
+    tags = [
+      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("2")]]),
+      make_tag(name: "111111111111", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("2")]]),
+      make_tag(name: "aaaaaaaaaaaa", index_digest: digest("a"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("b")]]),
+      make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: "2026-12-06T11:59:00Z", platform_digests: [["linux", "amd64", digest("d")]])
+    ]
+
+    result, = run_prune(tags: tags, retention_days: 0)
+
+    assert_equal(%w[aaaaaaaaaaaa cccccccccccc], result[:pruned].map { |entry| entry[:tag] })
+    assert_equal(["111111111111"], result[:kept].map { |entry| entry[:tag] })
+  end
+
+  def test_cli_parses_retention_days_and_repeated_keep_tags_and_rejects_invalid_values
+    # An invalid image repository stops the CLI after option parsing and before any network call.
+    parsed = run_command(
+      ruby_script("scripts", "prune-docker-commit-tags"),
+      "--retention-days", "0", "--keep-tag", "aaaaaaaaaaaa", "--keep-tag", "bbbbbbbbbbbb", "--image-repository", "invalid"
+    )
+    refute(parsed.success?)
+    assert_includes(parsed.stderr, "--image-repository must be")
+
+    ["-1", "1.5", "ninety", ""].each do |value|
+      invalid = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--retention-days", value)
+      refute(invalid.success?, "--retention-days #{value.inspect} must be rejected")
+      assert_includes(invalid.stderr, "--retention-days must be a non-negative integer")
+    end
+
+    empty_keep = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--keep-tag", "")
+    refute(empty_keep.success?)
+    assert_includes(empty_keep.stderr, "--keep-tag must not be empty")
+  end
+
+  def test_unresolvable_keep_tag_fails_closed
+    tags = [make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", digest("d")]])]
+
+    error = assert_raises(Runewarp::Error) do
+      run_prune(tags: tags, keep_tags: ["bbbbbbbbbbbb"])
+    end
+
+    assert_includes(error.message, "--keep-tag bbbbbbbbbbbb")
+  end
+
+  def test_malformed_signature_tags_are_kept_and_bare_digest_tags_are_ignored
+    tags = [
+      make_tag(name: "sha256-#{'e' * 63}.sig", index_digest: digest("a"), pushed_at: OLD_PUSH),
+      make_tag(name: "sha256-#{'E' * 64}.sig", index_digest: digest("b"), pushed_at: OLD_PUSH),
+      make_tag(name: "sha256-#{'e' * 64}", index_digest: digest("c"), pushed_at: OLD_PUSH)
+    ]
+
+    result, docker_hub = run_prune(tags: tags, delete: true)
+
+    assert_empty(docker_hub.deleted_tags)
+    assert_empty(result[:pruned])
+    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
+    assert_includes(kept_by_tag.fetch("sha256-#{'e' * 63}.sig"), "malformed signature tag")
+    assert_includes(kept_by_tag.fetch("sha256-#{'E' * 64}.sig"), "malformed signature tag")
+    refute(kept_by_tag.key?("sha256-#{'e' * 64}"), "bare sha256-<hex> tags are not prune candidates")
+  end
+
   FakeHttpResponse = Struct.new(:code, :message, :body, :headers) do
     def [](key)
       (headers || {})[key.downcase]
@@ -699,5 +884,31 @@ class DockerPruneTest < Minitest::Test
 
     refute(missing_docker.success?)
     assert_includes(missing_docker.stderr, "DOCKER_TOKEN")
+  end
+
+  def test_cli_local_delete_requires_operator_and_still_requires_tokens
+    local_env = {
+      "GITHUB_ACTIONS" => "",
+      "GITHUB_TOKEN" => "gho_example",
+      "DOCKER_USERNAME" => "maintainer",
+      "DOCKER_TOKEN" => "dckr_pat_example"
+    }
+
+    without_operator = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", env: local_env)
+    refute(without_operator.success?)
+    assert_includes(without_operator.stderr, "--operator")
+
+    missing_github = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("GITHUB_TOKEN" => ""))
+    refute(missing_github.success?)
+    assert_includes(missing_github.stderr, "GITHUB_TOKEN is required")
+
+    # With --operator the guard passes and the run reaches the Docker credential checks.
+    missing_user = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("DOCKER_USERNAME" => ""))
+    refute(missing_user.success?)
+    assert_includes(missing_user.stderr, "DOCKER_USERNAME is required")
+
+    missing_docker = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("DOCKER_TOKEN" => ""))
+    refute(missing_docker.success?)
+    assert_includes(missing_docker.stderr, "DOCKER_TOKEN is required")
   end
 end

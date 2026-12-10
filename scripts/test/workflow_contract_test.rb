@@ -462,7 +462,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage")
     assert_includes(images_workflow, "timeout-minutes: 60\n    environment: release")
     assert_includes(images_workflow, "timeout-minutes: 30\n    environment: release")
-    assert_includes(images_workflow, "username: ${{ secrets.DOCKER_USERNAME }}")
+    assert_includes(images_workflow, "username: ${{ vars.DOCKER_USERNAME }}")
     assert_includes(images_workflow, "password: ${{ secrets.DOCKER_TOKEN }}")
   end
 
@@ -909,40 +909,25 @@ class WorkflowContractTest < Minitest::Test
     end
   end
 
-  def test_prune_docker_tags_workflow_schedule_dispatch_defaults_permissions_and_deletion_gating
+  def test_prune_docker_tags_workflow_runs_on_main_pushes_and_deletes
     workflow = YAML.safe_load(prune_docker_tags_workflow)
     triggers = workflow.fetch(true)
 
     assert_equal("Prune Docker tags", workflow["name"])
-    assert_equal([{ "cron" => "17 3 * * 0" }], triggers["schedule"])
-
-    inputs = triggers.dig("workflow_dispatch", "inputs")
-    assert_equal(["delete"], inputs.keys)
-    assert_equal("boolean", inputs.dig("delete", "type"))
-    assert_equal(true, inputs.dig("delete", "required"))
-    assert_equal(false, inputs.dig("delete", "default"))
+    assert_equal({ "push" => { "branches" => ["main"] } }, triggers)
     assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_equal({ "group" => "prune-docker-tags", "cancel-in-progress" => false }, workflow["concurrency"])
+    assert_equal(["prune"], prune_docker_tags_jobs.keys)
 
-    report_job = prune_docker_tags_jobs.fetch("prune-report")
-    delete_job = prune_docker_tags_jobs.fetch("prune-delete")
-
-    assert_equal("(github.event_name == 'workflow_dispatch' && !inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE != 'true')", report_job["if"])
-    assert_nil(report_job["environment"], "report-only job must not attach to the release environment")
-    assert_equal({ "contents" => "write" }, report_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
-    refute_includes(YAML.dump(report_job), "secrets.")
-    report_step = steps_named(report_job).fetch("Report Docker Hub commit tags")
-    assert_equal("./scripts/prune-docker-commit-tags", report_step["run"])
-    assert_equal("refs/heads/main", steps_named(report_job).fetch("Check out the repository").dig("with", "ref"))
-
-    assert_equal("(github.event_name == 'workflow_dispatch' && inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE == 'true')", delete_job["if"])
-    assert_equal("release", delete_job["environment"])
-    assert_equal({ "group" => "prune-docker-tags", "cancel-in-progress" => false }, delete_job["concurrency"])
-    assert_equal({ "contents" => "write" }, delete_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
-    delete_step = steps_named(delete_job).fetch("Prune Docker Hub commit tags")
-    assert_equal("./scripts/prune-docker-commit-tags --delete", delete_step["run"])
-    assert_equal("${{ secrets.DOCKER_USERNAME }}", delete_step.dig("env", "DOCKER_USERNAME"))
-    assert_equal("${{ secrets.DOCKER_PRUNE_TOKEN }}", delete_step.dig("env", "DOCKER_PRUNE_TOKEN"))
-    assert_equal("refs/heads/main", steps_named(delete_job).fetch("Check out the repository").dig("with", "ref"))
+    job = prune_docker_tags_jobs.fetch("prune")
+    assert_nil(job["if"])
+    assert_equal("release", job["environment"])
+    assert_equal({ "contents" => "write" }, job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
+    step = steps_named(job).fetch("Prune Docker Hub commit tags")
+    assert_equal("./scripts/prune-docker-commit-tags --delete", step["run"])
+    assert_equal("${{ vars.DOCKER_USERNAME }}", step.dig("env", "DOCKER_USERNAME"))
+    assert_equal("${{ secrets.DOCKER_TOKEN }}", step.dig("env", "DOCKER_TOKEN"))
+    assert_equal("refs/heads/main", steps_named(job).fetch("Check out the repository").dig("with", "ref"))
   end
 
   def test_release_homebrew_candidate_matrix_and_staging_gate

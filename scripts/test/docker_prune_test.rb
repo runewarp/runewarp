@@ -237,11 +237,11 @@ class DockerPruneTest < Minitest::Test
         now: NOW,
         delete: true,
         docker_username: "runewarpbot",
-        docker_prune_token: "",
+        docker_token: "",
         output: StringIO.new
       )
     end
-    assert_includes(missing_token.message, "DOCKER_PRUNE_TOKEN")
+    assert_includes(missing_token.message, "DOCKER_TOKEN")
     assert_equal(0, docker_hub.list_calls)
 
     missing_user = assert_raises(Runewarp::Error) do
@@ -252,7 +252,7 @@ class DockerPruneTest < Minitest::Test
         now: NOW,
         delete: true,
         docker_username: nil,
-        docker_prune_token: "dckr_pat_example",
+        docker_token: "dckr_pat_example",
         output: StringIO.new
       )
     end
@@ -300,7 +300,7 @@ class DockerPruneTest < Minitest::Test
       now: NOW,
       delete: true,
       docker_username: "runewarpbot",
-      docker_prune_token: "dckr_pat_example",
+      docker_token: "dckr_pat_example",
       output: out
     )
 
@@ -354,7 +354,7 @@ class DockerPruneTest < Minitest::Test
       now: NOW,
       delete: true,
       docker_username: "runewarpbot",
-      docker_prune_token: "dckr_pat_example",
+      docker_token: "dckr_pat_example",
       output: StringIO.new
     )
 
@@ -404,7 +404,7 @@ class DockerPruneTest < Minitest::Test
       now: NOW,
       delete: true,
       docker_username: "runewarpbot",
-      docker_prune_token: "dckr_pat_example",
+      docker_token: "dckr_pat_example",
       output: StringIO.new
     )
 
@@ -449,7 +449,7 @@ class DockerPruneTest < Minitest::Test
       now: NOW,
       delete: true,
       docker_username: "runewarpbot",
-      docker_prune_token: "dckr_pat_example",
+      docker_token: "dckr_pat_example",
       output: StringIO.new
     )
 
@@ -665,7 +665,7 @@ class DockerPruneTest < Minitest::Test
         "GITHUB_ACTIONS" => "",
         "GITHUB_TOKEN" => "ghs_example",
         "DOCKER_USERNAME" => "runewarpbot",
-        "DOCKER_PRUNE_TOKEN" => "dckr_pat_example"
+        "DOCKER_TOKEN" => "dckr_pat_example"
       }
     )
 
@@ -679,7 +679,7 @@ class DockerPruneTest < Minitest::Test
         "GITHUB_ACTIONS" => "true",
         "GITHUB_TOKEN" => "",
         "DOCKER_USERNAME" => "runewarpbot",
-        "DOCKER_PRUNE_TOKEN" => "dckr_pat_example"
+        "DOCKER_TOKEN" => "dckr_pat_example"
       }
     )
 
@@ -693,11 +693,11 @@ class DockerPruneTest < Minitest::Test
         "GITHUB_ACTIONS" => "true",
         "GITHUB_TOKEN" => "ghs_example",
         "DOCKER_USERNAME" => "runewarpbot",
-        "DOCKER_PRUNE_TOKEN" => ""
+        "DOCKER_TOKEN" => ""
       }
     )
 
     refute(missing_docker.success?)
-    assert_includes(missing_docker.stderr, "DOCKER_PRUNE_TOKEN")
+    assert_includes(missing_docker.stderr, "DOCKER_TOKEN")
   end
 end

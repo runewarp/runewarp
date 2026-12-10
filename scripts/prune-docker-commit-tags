@@ -51,6 +51,6 @@ Runewarp::Core.run_cli do
     github_releases: github_releases,
     delete: delete,
     docker_username: ENV["DOCKER_USERNAME"],
-    docker_prune_token: ENV["DOCKER_PRUNE_TOKEN"]
+    docker_token: ENV["DOCKER_TOKEN"]
   )
 end

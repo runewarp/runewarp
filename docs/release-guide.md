@@ -162,13 +162,23 @@ Turn on Docker Hub tag immutability for `runewarp/runewarp` `X.Y.Z` version tags
 
 1. Open the `runewarp/runewarp` repository settings on Docker Hub as a maintainer.
 2. Turn on immutable tags with a rule that covers only `X.Y.Z` version tags.
-3. Leave commit tags mutable: the 12-character commit tags and their `-amd64` and `-arm64` per-architecture tags must stay mutable so [commit-tag pruning](#docker-hub-commit-tag-pruning) can delete them after 90 days.
+3. Leave commit and signature tags mutable: the 12-character commit tags (and any older `-amd64` and `-arm64` per-architecture tags) and `sha256-<hex>.sig` signature tags must stay mutable so [commit-tag pruning](#docker-hub-commit-tag-pruning) can delete them after 90 days.
 4. Leave the floating tags mutable: `main`, `X.Y`, `X`, and `latest` move on every publish or release.
 5. Check that the next `Images` run on `main` and the next release still publish their mutable tags.
 
 ## Docker Hub commit-tag pruning
 
-The `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) runs on every push to `main` and deletes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It authenticates with the `release` environment's `DOCKER_USERNAME` variable and `DOCKER_TOKEN` secret, so `DOCKER_TOKEN` needs Docker Hub **Read, Write, Delete** permissions. Deletion runs only from that workflow (which grants `contents: write` so draft releases are visible); run `./scripts/prune-docker-commit-tags` without `--delete` locally to preview the `Kept commit tags` and `Would prune commit tags` lists.
+The `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) runs on every push to `main` and deletes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) and cosign signature tags (`^sha256-[0-9a-f]{64}\.sig$`) older than 90 days while keeping every commit tag whose digest or platform manifest, and every signature tag whose signed digest, belongs to `:main`, a version tag, a published release, or a live draft release. It authenticates with the `release` environment's `DOCKER_USERNAME` variable and `DOCKER_TOKEN` secret, so `DOCKER_TOKEN` needs Docker Hub **Read, Write, Delete** permissions. Scheduled deletion runs only from that workflow (which grants `contents: write` so draft releases are visible); run `./scripts/prune-docker-commit-tags` without `--delete` locally to preview the `Kept commit and signature tags` and `Would prune commit and signature tags` lists.
+
+### One-off cleanup
+
+To delete every unneeded commit and signature tag now instead of waiting out the 90-day window:
+
+1. Check which commit tags downstream deployments currently pin. Pass each one as `--keep-tag`; it protects that tag's index and platform digests and their signature tags.
+2. Report: `./scripts/prune-docker-commit-tags --retention-days 0 --keep-tag <pin> [--keep-tag <pin>...]`. Review the kept and would-prune lists.
+3. Delete: run the same command with `--delete --operator`, with `GITHUB_TOKEN=$(gh auth token)` (a maintainer token, so draft releases are visible), `DOCKER_USERNAME`, and a `DOCKER_TOKEN` with Docker Hub **Read, Write, Delete** permissions in the environment.
+
+The operator run applies the same protection rules and per-delete fresh recheck as the workflow. A `--keep-tag` that doesn't resolve stops the run before anything is deleted.
 
 ## Recovery playbooks
 

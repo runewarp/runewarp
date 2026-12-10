@@ -472,8 +472,6 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage")
     assert_includes(images_workflow, "publish-amd64:\n    name: Publish Docker Hub amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04")
     assert_includes(images_workflow, "publish-arm64:\n    name: Publish Docker Hub arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04-arm")
-    assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-amd64")
-    assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-arm64")
     assert_includes(images_workflow, "smoke-amd64:\n    name: Smoke published amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64")
     assert_includes(images_workflow, "smoke-arm64:\n    name: Smoke published arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-arm64")
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64")
@@ -496,6 +494,18 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "printf 'SOURCE_IMAGE_REF<<EOF\\n%s@%s\\n%s@%s\\nEOF\\n' \"$IMAGE_REPOSITORY\" \"$AMD64_DIGEST\" \"$IMAGE_REPOSITORY\" \"$ARM64_DIGEST\"")
     refute_includes(images_workflow, "COMMIT_IMAGE_REF=%s:%s-amd64")
     refute_includes(images_workflow, "SOURCE_IMAGE_REF<<EOF\\n%s-amd64")
+  end
+
+  def test_images_workflow_pushes_per_architecture_images_by_digest_without_tags
+    %w[amd64 arm64].each do |arch|
+      job = images_jobs.fetch("publish-#{arch}")
+      publish = steps_named(job).fetch("Publish trusted #{arch} image lineage").fetch("with")
+
+      assert_equal("type=image,name=docker.io/runewarp/runewarp,push-by-digest=true,name-canonical=true,push=true", publish["outputs"])
+      refute(publish.key?("push"), "publish-#{arch} must push through outputs, not the push input")
+      refute(publish.key?("tags"), "publish-#{arch} must not create per-architecture tags")
+      refute(steps_named(job).key?("Derive main-image refs"), "publish-#{arch} needs no tag refs")
+    end
   end
 
   def test_images_workflow_records_the_trusted_run_as_provenance_builder

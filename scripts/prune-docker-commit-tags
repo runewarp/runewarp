@@ -5,15 +5,29 @@ require "optparse"
 require_relative "lib/runewarp"
 
 delete = false
+operator = false
+retention_days = Runewarp::DockerPrune::DEFAULT_RETENTION_DAYS
+keep_tags = []
 repository = ENV.fetch("REPOSITORY", "runewarp/runewarp")
 image_repository = ENV.fetch("IMAGE_REPOSITORY", "docker.io/runewarp/runewarp")
 
-USAGE = "prune-docker-commit-tags [--delete] [--repository OWNER/REPO] [--image-repository docker.io/NAMESPACE/REPO]"
+USAGE = "prune-docker-commit-tags [--delete [--operator]] [--retention-days N] [--keep-tag TAG]... [--repository OWNER/REPO] [--image-repository docker.io/NAMESPACE/REPO]"
 
 Runewarp::Core.run_cli do
   parser = OptionParser.new do |opts|
     opts.banner = "usage: #{USAGE}"
-    opts.on("--delete", "Delete eligible commit tags instead of running report-only") { delete = true }
+    opts.on("--delete", "Delete eligible commit and signature tags instead of running report-only") { delete = true }
+    opts.on("--operator", "Allow --delete outside GitHub Actions for a maintainer-run cleanup") { operator = true }
+    opts.on("--retention-days N", "Keep unprotected tags pushed within N days (default #{retention_days})") do |value|
+      Runewarp::Core.usage_error("#{USAGE}\n--retention-days must be a non-negative integer") unless value.match?(/\A\d+\z/)
+
+      retention_days = Integer(value, 10)
+    end
+    opts.on("--keep-tag TAG", "Also protect TAG's index and platform digests (repeatable)") do |value|
+      Runewarp::Core.usage_error("#{USAGE}\n--keep-tag must not be empty") if value.strip.empty?
+
+      keep_tags << value
+    end
     opts.on("--repository OWNER/REPO", "GitHub repository for release lookups") { |value| repository = value }
     opts.on("--image-repository IMAGE_REPO", "Docker Hub repository in docker.io/<namespace>/<repo> form") { |value| image_repository = value }
   end
@@ -28,11 +42,11 @@ Runewarp::Core.run_cli do
 
   github_token = ENV["GITHUB_TOKEN"]
   if delete
-    unless ENV["GITHUB_ACTIONS"] == "true"
-      Runewarp::Core.die("--delete is restricted to the trusted Prune Docker tags GitHub Actions workflow (requires GITHUB_ACTIONS=true with contents: write so draft releases are visible); omit --delete for local report-only use")
+    unless ENV["GITHUB_ACTIONS"] == "true" || operator
+      Runewarp::Core.die("--delete is restricted to the trusted Prune Docker tags GitHub Actions workflow (requires GITHUB_ACTIONS=true with contents: write so draft releases are visible); pass --operator for a maintainer-run cleanup with a GITHUB_TOKEN that can list draft releases, or omit --delete for local report-only use")
     end
     if github_token.nil? || github_token.strip.empty?
-      Runewarp::Core.die("GITHUB_TOKEN is required when deletion is enabled (with contents: write so draft releases are visible)")
+      Runewarp::Core.die("GITHUB_TOKEN is required when deletion is enabled (it must be able to list draft releases: contents: write in Actions, or a maintainer token such as `gh auth token` with --operator)")
     end
   end
 
@@ -49,6 +63,8 @@ Runewarp::Core.run_cli do
     image_repository: image_repository,
     docker_hub: docker_hub,
     github_releases: github_releases,
+    retention_days: retention_days,
+    keep_tags: keep_tags,
     delete: delete,
     docker_username: ENV["DOCKER_USERNAME"],
     docker_token: ENV["DOCKER_TOKEN"]

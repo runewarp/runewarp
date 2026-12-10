@@ -971,7 +971,7 @@ pub(crate) fn validate_prepared_endpoint_config(
             )
         })
         .collect::<Vec<_>>();
-    validate_endpoint_service_shapes(service_count, &catch_all_services, &mut messages);
+    validate_endpoint_service_shapes(&catch_all_services, &mut messages);
     validate_unique_endpoint_service_hostnames(&validated_services, &mut messages);
 
     let acme_config = if acme_present {
@@ -1819,24 +1819,28 @@ fn validate_unique_relay_hostnames(
     }
 }
 
-/// A Catch-all Service must be the only Service. `catch_all_services` holds the item label of
-/// each Service without hostnames, or `None` for a `[[service]]` table.
+/// At most one Service may omit hostnames: the Catch-all Service, which receives every admitted
+/// hostname no named Service matches. `catch_all_services` holds the item label of each Service
+/// without hostnames, or `None` for a `[[service]]` table; only the extra ones are reported.
 fn validate_endpoint_service_shapes(
-    service_count: usize,
     catch_all_services: &[Option<String>],
     messages: &mut Vec<String>,
 ) {
-    if service_count < 2 {
-        return;
-    }
-    for item_label in catch_all_services {
-        messages.push(match item_label {
-            Some(label) => format!(
-                "{label}: without a hostname makes the Catch-all Service, which must be the only Service"
-            ),
-            None => "service[].hostnames may be omitted only when there is exactly one [[service]] entry"
-                .to_owned(),
-        });
+    let mut table_reported = false;
+    for item_label in catch_all_services.iter().skip(1) {
+        match item_label {
+            Some(label) => messages.push(format!(
+                "{label}: without a hostname makes a second Catch-all Service; only one Service may omit hostnames"
+            )),
+            None if !table_reported => {
+                table_reported = true;
+                messages.push(
+                    "service[].hostnames may be omitted on at most one [[service]] entry, the Catch-all Service"
+                        .to_owned(),
+                );
+            }
+            None => {}
+        }
     }
 }
 

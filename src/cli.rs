@@ -25,8 +25,9 @@ Examples:
 
 --service takes [HOST[,HOST...]=]TARGET[,key=value...]. TARGET is tcp://HOST:PORT (Runewarp
 terminates TLS and forwards plaintext TCP) or tls://HOST:PORT (TLS passthrough). Options are
-[[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the sole
-Catch-all Service, which must use tls://. Quote wildcard hostnames, e.g. '*.example.com'.
+[[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the
+Catch-all Service: at most one, tls:// only, receiving hostnames no other item matches. Quote
+wildcard hostnames, e.g. '*.example.com'.
 RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 
 Every flag except --service is a config.toml key: nested keys join with -, lists take one

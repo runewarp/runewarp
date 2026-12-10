@@ -32,7 +32,7 @@ Runewarp keeps routing split cleanly:
 
 - `relay.toml` owns **Public hostname authorization** (or Control supplies it in Managed mode)
 - `config.toml` owns local **Service** selection
-- the supported routing shapes are **Hostname mirroring** and an Endpoint with a **Catch-all Service**
+- the supported routing shapes are **Hostname mirroring**, an Endpoint with only a **Catch-all Service**, and named Services plus a **Catch-all Service**
 - Relay Catch-all is not supported
 - Catch-all Services must use a `tls://` backend (TLS passthrough)
 - startup logs each Service's resolved shape, such as `endpoint Service: Catch-all -> tls://127.0.0.1:8443` or `endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080`
@@ -43,6 +43,7 @@ Runewarp keeps routing split cleanly:
 | --- | --- | --- | --- |
 | **Hostname mirroring** | Every `[[tunnel]]` lists explicit `hostnames` | Every `[[service]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
 | **Catch-all Service** | Every `[[tunnel]]` lists explicit `hostnames` | The sole `[[service]]` omits `hostnames` | One local backend should receive every admitted hostname |
+| **Named Services plus a Catch-all** | Every `[[tunnel]]` lists explicit `hostnames` | One `[[service]]` omits `hostnames`; the others list them | Specific hostnames get their own Services, and a passthrough backend such as a reverse proxy receives the rest |
 
 One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
 
@@ -186,7 +187,7 @@ ca-file = "/etc/runewarp/relay-ca.crt"
 backend = "tls://127.0.0.1:443"
 ```
 
-Omitting `hostnames` is valid only when there is exactly one `[[service]]` block and its backend is `tls://`. `relays` accepts 1 to 256 distinct normalized `hostname[:port]` entries.
+At most one `[[service]]` block may omit `hostnames`, and its backend must be `tls://`. It is the Catch-all Service: an admitted hostname that matches no other Service's exact or wildcard entry goes to it. `relays` accepts 1 to 256 distinct normalized `hostname[:port]` entries.
 
 ### Managed Endpoint (`config.toml`)
 
@@ -257,7 +258,7 @@ Each Visitor listener requests a listen backlog of 4,096 connections waiting for
 | `identity-key` | `--identity-key` | `RUNEWARP_IDENTITY_KEY` | no | Path to the Endpoint identity private key file. Defaults to `$XDG_DATA_HOME/runewarp/identity.key`, created on first start when missing. Any readable path works, including a mounted Kubernetes Secret. |
 | `max-visitor-streams` | `--max-visitor-streams` | `RUNEWARP_MAX_VISITOR_STREAMS` | no | Integer in `256..=1048576`, default `16384`. Shared idle-credit and active-Visitor budget across all Tunnel connections; clamped at Unix startup if the fd limit cannot support it. |
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_ACME` | no | Issues Service certificates with ACME for every `tcp://` `[[service]]` without its own `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). With no Service needing it, startup logs a warning. |
-| `service[].hostnames` | `--service` item | `RUNEWARP_SERVICES` item | exact-match or Terminate | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames). Omit only on a sole Catch-all Service with a `tls://` backend. Required with a `tcp://` backend. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
+| `service[].hostnames` | `--service` item | `RUNEWARP_SERVICES` item | exact-match or Terminate | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames). Omit on at most one Service, the Catch-all Service, which needs a `tls://` backend. Required with a `tcp://` backend. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
 | `service[].backend` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | Local backend target URL, `SCHEME://HOST:PORT`, whose scheme sets the mode. `tls://HOST:PORT` is TLS passthrough: the backend receives the Visitor's TLS and terminates it. `tcp://HOST:PORT` is Terminate mode: the Endpoint terminates TLS and the backend receives plaintext TCP, with no HTTP forwarding headers. HOST is a hostname or IP literal (IPv6 in brackets, such as `[::1]`); PORT is 1 to 65535. `run --service` and `RUNEWARP_SERVICES` replace every `[[service]]`. |
 | `service[].cert-file` | `--service` item | `RUNEWARP_SERVICES` item | `tcp://` without `[acme]`, or wildcard `tcp://` | Path to the Service certificate PEM file. Must be paired with `service[].key-file`. Allowed only with a `tcp://` backend. A Service with its own files uses them, even when `[acme]` is set. Required on a `tcp://` `[[service]]` when `[acme]` is absent or when its `hostnames` include a wildcard. No default path. |
 | `service[].key-file` | `--service` item | `RUNEWARP_SERVICES` item | terminate without `[acme]`, or wildcard terminate | Path to the Service private key PEM file matching `service[].cert-file`. Must be paired with `service[].cert-file`. No default path. |
@@ -407,7 +408,7 @@ Signal delivery only confirms that the signal arrived, so check this line or the
 
 The Endpoint's Services and their Terminate-mode TLS configs form one snapshot that every Tunnel connection shares, and a reload replaces it whole. Every reload reads each Service's `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers the Service's `hostnames`. A file that fails to load or check rejects the whole reload, Service edits included, and the running Services and certificates keep serving.
 
-A Visitor stream routes against the snapshot it started with, so it finishes on its old backend, `proxy-protocol` setting and certificate; new streams use the new Services. Removing a hostname refuses its new streams as `no_service`. Whether the Relay still routes that hostname is the Relay's own config. A Managed Endpoint reloads its Services the same way, and Control still owns its Relay addresses.
+A Visitor stream routes against the snapshot it started with, so it finishes on its old backend, `proxy-protocol` setting and certificate; new streams use the new Services. Removing a hostname refuses its new streams as `no_service`, unless a Catch-all Service is configured, which then receives them. Whether the Relay still routes that hostname is the Relay's own config. A Managed Endpoint reloads its Services the same way, and Control still owns its Relay addresses.
 
 With `[acme]`, each hostname Endpoint ACME issues for has its own ACME runtime, and a reload adds and removes them with the `tcp://` Services that have no files of their own. An added hostname (a new Service or hostname, or a Service whose `cert-file` and `key-file` were removed) starts issuance, logged as at startup, and serves its certificate once the CA issues it; until then its TLS handshakes fail. A removed hostname (its Service or hostname removed, or the Service given its own files) has its renewal task stopped before the reload's outcome line, logged as `endpoint acme removed: public-hostname=<hostname>` at INFO; its open streams finish on the certificate they started with. Other hostnames keep their runtimes and certificates. The `[acme]` settings themselves need a restart.
 
@@ -464,7 +465,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
 - `tunnel[].hostnames` is always required and non-empty.
-- `service[].hostnames` may be omitted only on a sole Catch-all Service; `hostnames = []` is always an error.
+- `service[].hostnames` may be omitted on at most one Service, the Catch-all Service; a second one is an error naming the later item, and `hostnames = []` is always an error.
 - Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected.
 - Public hostnames (`tunnel[].hostnames`, `service[].hostnames`, their `--tunnel`, `--service`, `RUNEWARP_RELAY_TUNNELS` and `RUNEWARP_SERVICES` items, and Managed `tunnels[].hostnames`) must be fully qualified, with at least two labels: `app` and `localhost` are rejected, and Static config errors name the value and its key, flag or variable, while Managed rejections name the field path. Wildcard rules are unchanged. `hostname`, `relays`, and `control` are Relay and Control addresses, not Public hostnames, and still accept a single label such as `localhost`.
 - `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
@@ -503,7 +504,7 @@ authorized-identities = ["<admin Endpoint identity>"]
 Runewarp does not validate cross-side hostname coverage at runtime:
 
 - under **Hostname mirroring**, repeating the explicit hostname set on both sides is an operator responsibility
-- when the Endpoint uses a **Catch-all Service**, the Relay carries the explicit hostname set while the Endpoint intentionally omits it
+- when the Endpoint uses a **Catch-all Service**, the Relay carries the explicit hostname set while the Endpoint intentionally omits it, or lists only the hostnames that need their own Service; a hostname mistyped on the Endpoint then reaches the Catch-all
 
 ## File descriptor capacity
 

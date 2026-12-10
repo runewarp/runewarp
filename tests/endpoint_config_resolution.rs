@@ -559,7 +559,7 @@ fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<d
 }
 
 #[test]
-fn service_flag_without_hostnames_is_the_sole_tls_catch_all() -> Result<(), Box<dyn Error>> {
+fn service_flag_without_hostnames_is_the_tls_catch_all() -> Result<(), Box<dyn Error>> {
     let settings = resolve_service_flags(&["tls://127.0.0.1:8443"], false)?;
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
@@ -571,18 +571,30 @@ fn service_flag_without_hostnames_is_the_sole_tls_catch_all() -> Result<(), Box<
         "{error}"
     );
 
-    let error = resolve_service_flags(
+    let settings = resolve_service_flags(
         &[
             "tls://127.0.0.1:8443",
             "app.example.test=tls://127.0.0.1:9443",
         ],
         false,
+    )?;
+    assert_eq!(settings.services.len(), 2);
+    assert_eq!(settings.services[0].public_hostnames, None);
+
+    let error = resolve_service_flags(
+        &[
+            "tls://127.0.0.1:8443",
+            "app.example.test=tls://127.0.0.1:9443",
+            "tls://127.0.0.1:7443",
+        ],
+        false,
     )
     .unwrap_err();
     assert!(
-        error.contains("--service \"tls://127.0.0.1:8443\": without a hostname makes the Catch-all Service, which must be the only Service"),
-        "{error}"
-    );
+    error.contains("--service \"tls://127.0.0.1:7443\": without a hostname makes a second Catch-all Service; only one Service may omit hostnames"),
+    "{error}"
+);
+    assert!(!error.contains("\"tls://127.0.0.1:8443\""), "{error}");
     Ok(())
 }
 

@@ -221,7 +221,7 @@ relays = ["relay.example.com"]
 backend = "tls://127.0.0.1:8443"
 ```
 
-That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. A Catch-all Service must use `tls://`, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
+That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. You can keep the Catch-all beside them: named Services win, and the Catch-all receives every other admitted hostname, for example a reverse proxy behind `tls://` while `media.example.com` goes to its own `tcp://` Service. A Catch-all Service must use `tls://`, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
 
 If the Relay uses `runewarp relay cert` or a private CA, copy its certificate to the Endpoint host and add `ca-file` at the top of the Endpoint config, above any `[[service]]`:
 
@@ -285,7 +285,7 @@ control = "control.example.com"
 backend = "tls://127.0.0.1:8443"
 ```
 
-`control` replaces `relays`; a config cannot set both. A sole `[[service]]` without `hostnames` forwards every hostname Control assigns to one backend. To split hostnames across backends, list the assigned hostnames in each `[[service]]`. A Visitor for an assigned hostname that matches no Service gets a TLS `unrecognized_name` alert.
+`control` replaces `relays`; a config cannot set both. A `[[service]]` without `hostnames` is the Catch-all Service: it forwards every hostname Control assigns that no other Service lists to one backend. To split hostnames across backends, list the assigned hostnames in each `[[service]]`, with or without a Catch-all beside them. Without a Catch-all, a Visitor for an assigned hostname that matches no Service gets a TLS `unrecognized_name` alert.
 
 ### Trust for Control and Relays
 
@@ -492,7 +492,7 @@ Each value is `[HOST[,HOST...]=]TARGET[,key=value...]`, with commas as the only 
 - Options follow the target as `,key=value`, named after `[[service]]` keys: `proxy-protocol`, `cert-file`, and `key-file`. Paths resolve against the working directory.
 - A piece without `=` continues the list before it, so `a.example.com,b.example.com=…` lists two hostnames. A piece after an option that takes one value is an error.
 - Values cannot contain `,`, `=`, or whitespace; put such paths in `config.toml`. `?`, `&`, braces, quotes, and other shell metacharacters are not accepted, so values other than wildcards need no quoting.
-- Without hostnames, the item is the sole Catch-all Service, which must use `tls://`.
+- Without hostnames, the item is the Catch-all Service, which must use `tls://`. At most one item may omit hostnames; named items win over it.
 - Quote wildcard hostnames so the shell doesn't expand them: `--service '*.preview.example.com=tls://127.0.0.1:8443'`.
 
 `--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` and at least one Service, uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
@@ -673,7 +673,7 @@ The Relay process must be able to read both files. A key handed over with `LoadC
 
 ## Reload the Endpoint config
 
-On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors, and a changed `backend`, TLS mode (`tls://` or `tcp://`), `proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. With `[acme]`, a reload also starts issuance for a `tcp://` Service hostname without its own files that it adds, and stops the renewal of one it removes; other hostnames keep their certificates. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so Visitors on them can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors, and a changed `backend`, TLS mode (`tls://` or `tcp://`), `proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. With `[acme]`, a reload also starts issuance for a `tcp://` Service hostname without its own files that it adds, and stops the renewal of one it removes; other hostnames keep their certificates. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams, or goes to the Catch-all Service if one is configured; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so Visitors on them can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <endpoint-pid>                  # any Unix host
@@ -707,7 +707,7 @@ An Endpoint in Docker reads a config file only when it is mounted, and Services 
 | No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |
 | Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |
-| Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | The canonical Visitor source IP is outside the Tunnel's `visitor-networks`, or no `[[service]]` matches on the Endpoint | Check the Tunnel's `visitor-networks` (and `visitor-proxy-protocol` if behind a load balancer, since the Relay checks the canonical source), or check `hostnames` on each `[[service]]` / use a sole Catch-all Service |
+| Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | The canonical Visitor source IP is outside the Tunnel's `visitor-networks`, or no `[[service]]` matches on the Endpoint | Check the Tunnel's `visitor-networks` (and `visitor-proxy-protocol` if behind a load balancer, since the Relay checks the canonical source), or check `hostnames` on each `[[service]]` / add a Catch-all Service |
 | Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or change that Service's backend to `tcp://` |
 | Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Change that Service's backend to `tls://`, or point it at a plaintext backend |
 | An app behind a `tcp://` Service redirects to `http://` or a wrong host | Terminate mode adds no HTTP forwarding headers | Set the app's public URL to its `https://` Public hostname |

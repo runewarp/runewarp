@@ -285,8 +285,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     let _ = relay_task.await;
 }
 
-#[tokio::test]
-async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
+fn catch_all_settings(services: Vec<ServiceConfig>) -> (tempfile::TempDir, EndpointConfig) {
     let tempdir = tempdir().unwrap();
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
@@ -302,7 +301,6 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
         endpoint_identity.private_key_pem,
     )
     .unwrap();
-
     let settings = EndpointConfig {
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -315,37 +313,60 @@ async fn prepared_endpoint_rejects_multi_service_catch_all_settings() {
         trace_export: None,
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
-        services: vec![
-            ServiceConfig {
-                public_hostnames: None,
-                backend_address: "localhost:443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
-            ServiceConfig {
-                public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:8443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
-        ],
+        services,
         acme: None,
         control: None,
         admission: runewarp::EndpointAdmission::Static,
         overrides: Default::default(),
     };
+    (tempdir, settings)
+}
+
+fn catch_all_service(backend: &str) -> ServiceConfig {
+    ServiceConfig {
+        public_hostnames: None,
+        backend_address: backend.to_owned(),
+        tls_mode: EndpointTlsMode::Passthrough,
+        proxy_protocol: None,
+        certificate: None,
+    }
+}
+
+fn named_service(hostname: &str, backend: &str) -> ServiceConfig {
+    ServiceConfig {
+        public_hostnames: Some(vec![public_hostname(hostname).into()]),
+        ..catch_all_service(backend)
+    }
+}
+
+#[tokio::test]
+async fn endpoint_startup_accepts_one_catch_all_beside_named_services() {
+    let (_tempdir, settings) = catch_all_settings(vec![
+        catch_all_service("localhost:443"),
+        named_service("app.example.test", "localhost:8443"),
+    ]);
+
+    assert!(EndpointInstancePrep::prepare(&settings).await.is_ok());
+}
+
+#[tokio::test]
+async fn prepared_endpoint_rejects_a_second_catch_all_service() {
+    let (_tempdir, settings) = catch_all_settings(vec![
+        catch_all_service("localhost:443"),
+        named_service("app.example.test", "localhost:8443"),
+        catch_all_service("localhost:7443"),
+    ]);
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
-        Ok(_) => panic!("expected endpoint startup to reject a multi-service catch-all shape"),
+        Ok(_) => panic!("expected endpoint startup to reject a second Catch-all Service"),
         Err(error) => error,
     };
 
     assert!(
-        error
-            .to_string()
-            .contains("service[].hostnames may be omitted only when there is exactly one service")
+        error.to_string().contains(
+            "service[].hostnames may be omitted on at most one service, the Catch-all Service"
+        ),
+        "{error}"
     );
 }
 

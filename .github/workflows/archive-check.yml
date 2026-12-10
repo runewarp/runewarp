@@ -1,49 +1,45 @@
 name: Archive check
 
-# Runs the release archive build, smoke tests, Homebrew candidate validation and
-# --HEAD checks for pull requests that change release automation or build inputs,
-# plus a weekly scheduled archive build of main and --HEAD build, with a read-only token
-# and without any secret. Source-only pull requests don't trigger it, so the weekly run is
-# what builds the static musl and armv7 targets from main between releases. Nothing is
-# attested or published.
+# Runs the release archive build, smoke tests, and the Homebrew and AUR candidate validation
+# with a read-only token and without any secret, for pull requests that change what the
+# archive path builds or runs, for every push to main, and weekly for main, plus --HEAD checks
+# when the formula template changes and weekly. Main pushes give every merged change,
+# source-only ones included, the static musl and armv7 builds. Nothing is attested or published.
 on:
   pull_request:
     paths:
       - .github/workflows/archives.yml
       - .github/workflows/archive-check.yml
-      - .github/workflows/release.yml
-      - .github/workflows/publish.yml
       - packaging/nfpm.yaml
       - packaging/systemd/**
       - packaging/homebrew/runewarp.rb.erb
       - packaging/aur/runewarp-bin/PKGBUILD.erb
       - packaging/aur/runewarp/PKGBUILD.erb
       - scripts/release-archives
-      - scripts/stage-github-release
-      - scripts/render-release-notes
       - scripts/render-homebrew-formula
-      - scripts/publish-homebrew-tap
       - scripts/render-aur-package
-      - scripts/publish-aur-package
-      - scripts/verify-published-packages
+      - scripts/smoke-homebrew-service
       - scripts/lib/runewarp.rb
-      - scripts/lib/runewarp/publish_release.rb
       - scripts/lib/runewarp/release_archives.rb
       - scripts/lib/runewarp/release_contract.rb
       - scripts/lib/runewarp/systemd_smoke.rb
       - scripts/lib/runewarp/tunnel_smoke.rb
       - scripts/lib/runewarp/raspios_rootfs.rb
       - scripts/lib/runewarp/package_lint.rb
-      - scripts/lib/runewarp/release_assets.rb
-      - scripts/lib/runewarp/release_docs.rb
-      - scripts/lib/runewarp/image_lineage.rb
       - scripts/lib/runewarp/homebrew.rb
       - scripts/lib/runewarp/homebrew_service_smoke.rb
-      - scripts/smoke-homebrew-service
       - scripts/lib/runewarp/aur.rb
-      - Cargo.toml
       - Cargo.lock
       - build.rs
+  push:
+    branches:
+      - main
+    # Files the archives never package or run.
+    paths-ignore:
+      - docs/**
+      - AGENTS.md
+      - CONTRIBUTING.md
+      - GLOSSARY.md
   schedule:
     - cron: "23 4 * * 0"
 
@@ -52,13 +48,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: archive-check-${{ github.event.pull_request.number || github.event_name }}
+  group: archive-check-${{ github.event.pull_request.number || (github.event_name == 'schedule' && 'schedule') || github.ref }}
   cancel-in-progress: true
 
 jobs:
   source:
     name: Describe archive source
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
@@ -72,9 +67,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event_name == 'schedule' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.sha }}
 
-      - name: Describe the pull request source
+      - name: Describe the archive source
         id: source
         run: ./scripts/release-archives describe-source --repo-root "$PWD"
 
@@ -92,7 +87,6 @@ jobs:
 
   archives:
     name: Archives
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     needs:
       - source
     uses: ./.github/workflows/archives.yml
@@ -103,12 +97,11 @@ jobs:
       release_commit: ${{ needs.source.outputs.release_commit }}
       release_version: ${{ needs.source.outputs.release_version }}
       cargo_lock_sha256: ${{ needs.source.outputs.cargo_lock_sha256 }}
-      bundle_name: pr-archives
+      bundle_name: archive-check
       retention_days: 7
 
   homebrew-candidate:
     name: Validate Homebrew candidate (${{ matrix.target }})
-    if: github.event_name == 'pull_request'
     needs:
       - source
       - archives
@@ -230,7 +223,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'schedule' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.sha }}
 
       - name: Install Homebrew on Linux
         if: runner.os == 'Linux'
@@ -299,12 +292,90 @@ jobs:
           brew test runewarp/candidate/runewarp
           brew uninstall runewarp/candidate/runewarp
 
+  # Compiles the runewarp source package from the source commit alone, in parallel with the
+  # archives, so aur-candidate only installs it.
+  aur-source-package:
+    name: Build AUR source package
+    needs:
+      - source
+    runs-on: ubuntu-26.04
+    container:
+      image: archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Install Arch build and validation tools
+        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust
+
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build the runewarp source package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.source.outputs.release_version }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.release_commit }}
+        run: |
+          set -euo pipefail
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          work_dir="$(mktemp -d)"
+          pkg=runewarp
+          pkg_dir="$work_dir/$pkg"
+          mkdir -p "$pkg_dir" "$PWD/aur-source-package"
+          git init --bare -q "$work_dir/source.git"
+          git -c safe.directory="$PWD" push -q "$work_dir/source.git" "${RELEASE_COMMIT}:refs/heads/release-candidate"
+
+          ./scripts/render-aur-package \
+            --package runewarp \
+            --version "$RELEASE_VERSION" \
+            --commit "$RELEASE_COMMIT" \
+            --git-url "file://$work_dir/source.git" \
+            --repo-root "$PWD" \
+            --out "$pkg_dir/PKGBUILD"
+
+          chown -R builder:builder "$work_dir"
+
+          run_namcap() {
+            local target="$1"
+            local output
+            output="$(runuser -u builder -- namcap "$target")"
+            printf '%s\n' "$output"
+            if printf '%s\n' "$output" | grep -Eq '^([^[:space:]]+|PKGBUILD \([^)]+\)) E:'; then
+              printf 'error: namcap reported errors for %s\n' "$target" >&2
+              exit 1
+            fi
+          }
+
+          su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --printsrcinfo > .SRCINFO"
+          run_namcap "$pkg_dir/PKGBUILD"
+          su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --noconfirm"
+          pkg_file="$(find "$pkg_dir" -maxdepth 1 -type f -name "${pkg}-[0-9]*.pkg.tar.*" ! -name "${pkg}-debug-*" | head -n 1)"
+          if [ -z "$pkg_file" ]; then
+            printf 'error: built package missing for %s\n' "$pkg" >&2
+            exit 1
+          fi
+          run_namcap "$pkg_file"
+          cp "$pkg_file" "$PWD/aur-source-package/"
+
+      - name: Upload the runewarp source package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aur-source-package
+          path: aur-source-package/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   aur-candidate:
     name: Validate AUR candidate packages
-    if: github.event_name == 'pull_request'
     needs:
       - source
       - archives
+      - aur-source-package
     runs-on: ubuntu-26.04
     container:
       image: archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3
@@ -314,12 +385,11 @@ jobs:
       actions: read
     steps:
       - name: Install Arch build and validation tools
-        run: pacman -Syu --noconfirm --needed git ruby ruby-stdlib namcap rust
+        run: pacman -Syu --noconfirm --needed ruby ruby-stdlib namcap
 
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Download verified release archives
@@ -331,6 +401,12 @@ jobs:
           github-token: ${{ github.token }}
           digest-mismatch: error
           path: dist
+
+      - name: Download the runewarp source package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aur-source-package
+          path: aur-source-package
 
       - name: Validate AUR candidate packages
         shell: bash
@@ -348,9 +424,7 @@ jobs:
           trap cleanup EXIT
 
           units_dir="$PWD/packaging/systemd"
-          mkdir -p "$work_dir/runewarp-bin" "$work_dir/runewarp"
-          git init --bare -q "$work_dir/source.git"
-          git -c safe.directory="$PWD" push -q "$work_dir/source.git" "${RELEASE_COMMIT}:refs/heads/release-candidate"
+          mkdir -p "$work_dir/runewarp-bin"
 
           ./scripts/render-aur-package \
             --package runewarp-bin \
@@ -359,14 +433,6 @@ jobs:
             --url-base "file://$PWD/dist" \
             --repo-root "$PWD" \
             --out "$work_dir/runewarp-bin/PKGBUILD"
-
-          ./scripts/render-aur-package \
-            --package runewarp \
-            --version "$RELEASE_VERSION" \
-            --commit "$RELEASE_COMMIT" \
-            --git-url "file://$work_dir/source.git" \
-            --repo-root "$PWD" \
-            --out "$work_dir/runewarp/PKGBUILD"
 
           chown -R builder:builder "$work_dir"
 
@@ -381,25 +447,25 @@ jobs:
             fi
           }
 
-          for pkg in runewarp-bin runewarp; do
-            pkg_dir="$work_dir/$pkg"
-            su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --printsrcinfo > .SRCINFO"
-            run_namcap "$pkg_dir/PKGBUILD"
-            su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --noconfirm"
-            pkg_file="$(find "$pkg_dir" -maxdepth 1 -type f -name "${pkg}-[0-9]*.pkg.tar.*" ! -name "${pkg}-debug-*" | head -n 1)"
-            if [ -z "$pkg_file" ]; then
-              printf 'error: built package missing for %s\n' "$pkg" >&2
-              exit 1
-            fi
-            run_namcap "$pkg_file"
-          done
+          pkg=runewarp-bin
+          pkg_dir="$work_dir/$pkg"
+          su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --printsrcinfo > .SRCINFO"
+          run_namcap "$pkg_dir/PKGBUILD"
+          su -s /bin/bash builder -c "cd '$pkg_dir' && makepkg --noconfirm"
+          pkg_file="$(find "$pkg_dir" -maxdepth 1 -type f -name "${pkg}-[0-9]*.pkg.tar.*" ! -name "${pkg}-debug-*" | head -n 1)"
+          if [ -z "$pkg_file" ]; then
+            printf 'error: built package missing for %s\n' "$pkg" >&2
+            exit 1
+          fi
+          run_namcap "$pkg_file"
 
           expected_arm_sha="$(sha256sum "$PWD/dist/runewarp-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
           grep -Fq "source_aarch64 = file://${PWD}/dist/runewarp-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" "$work_dir/runewarp-bin/.SRCINFO"
           grep -Fq "sha256sums_aarch64 = ${expected_arm_sha}" "$work_dir/runewarp-bin/.SRCINFO"
 
           bin_pkg="$(find "$work_dir/runewarp-bin" -maxdepth 1 -type f -name 'runewarp-bin-[0-9]*.pkg.tar.*' ! -name 'runewarp-bin-debug-*' | head -n 1)"
-          src_pkg="$(find "$work_dir/runewarp" -maxdepth 1 -type f -name 'runewarp-[0-9]*.pkg.tar.*' ! -name 'runewarp-debug-*' | head -n 1)"
+          src_pkg="$(find "$PWD/aur-source-package" -maxdepth 1 -type f -name 'runewarp-[0-9]*.pkg.tar.*' | head -n 1)"
+          test -n "$src_pkg" || { printf 'error: runewarp source package missing\n' >&2; exit 1; }
           expected="$(ruby -Iscripts/lib -rrunewarp -e 'print Runewarp::ImageLineage.expected_version_output(ENV.fetch("RELEASE_VERSION"), ENV.fetch("RELEASE_COMMIT"))')"
 
           pacman -U --noconfirm "$bin_pkg"

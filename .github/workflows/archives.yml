@@ -5,9 +5,8 @@ name: Release archives
 # units live. Static musl binaries also run the hybrid key exchange tests, clean Alpine
 # and Debian 11 images and a live Tunnel. The armv7 binary cross-compiles and runs the same
 # checks under QEMU as a Pi 2's Cortex-A7, in Raspberry Pi OS and Debian 11 armhf. Release
-# calls it for the gated release commit;
-# Archive check calls it read-only for pull requests that change release automation and
-# weekly for main.
+# calls it for the gated release commit; Archive check calls it read-only for pull requests
+# that change the archive path, for every main push, and weekly.
 on:
   workflow_call:
     inputs:
@@ -97,7 +96,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
       - name: Check out release source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -174,7 +173,7 @@ jobs:
           cd release-source
           cargo "+$RUST_TOOLCHAIN" build --locked --release --bin runewarp
 
-      # No runner executes armv7 code; smoke-linux runs it under QEMU.
+      # No runner executes armv7 code natively; the clean-distro smoke below runs it under QEMU.
       - name: Smoke test the binary on its native runner
         if: matrix.target != 'armv7-unknown-linux-gnueabihf'
         run: ./scripts/release-archives smoke --target "$TARGET" --binary "$PWD/$BINARY" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
@@ -188,7 +187,27 @@ jobs:
           retention-days: ${{ inputs.retention_days }}
           overwrite: true
 
-      # Runs after the upload, since the test build may relink target/release/runewarp.
+      # Registers qemu-user for AArch32. The smokes pick the Pi 2's CPU with QEMU_CPU.
+      - name: Set up QEMU for armv7
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm
+          cache-image: false
+
+      # Each leg smokes its own uploaded bytes as soon as they exist, so no target waits on
+      # the slowest build. This runs before the hybrid tests, whose test build may relink the binary.
+      - name: Run the binary in clean distro images
+        if: runner.os == 'Linux'
+        run: ./scripts/release-archives smoke-images --target "$TARGET" --binary "$PWD/$BINARY" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+
+      # In Alpine for musl; in the Raspberry Pi OS root filesystem under QEMU for armv7.
+      - name: Run a Tunnel with the binary
+        if: endsWith(matrix.target, '-linux-musl') || matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: ./scripts/release-archives smoke-tunnel --target "$TARGET" --binary "$PWD/$BINARY"
+
+      # Runs after the upload and smokes, since the test build may relink target/release/runewarp.
       - name: Test hybrid key exchange on the musl build
         if: endsWith(matrix.target, '-linux-musl')
         run: |
@@ -204,66 +223,10 @@ jobs:
         if: matrix.target == 'armv7-unknown-linux-gnueabihf'
         run: docker exec armv7-builder cargo test --locked --release --target armv7-unknown-linux-gnueabihf --test controlled_link_key_exchange --test managed_session_downlink
 
-  smoke-linux:
-    name: Smoke ${{ matrix.target }} on clean distros
-    needs:
-      - build
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-26.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-26.04-arm
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-26.04
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-26.04-arm
-          - target: armv7-unknown-linux-gnueabihf
-            runner: ubuntu-26.04
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
-
-      - name: Download the built binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-binary-${{ matrix.target }}
-          path: binary
-
-      # Registers qemu-user for AArch32. The smokes pick the Pi 2's CPU with QEMU_CPU.
-      - name: Set up QEMU for armv7
-        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm
-          cache-image: false
-
-      - name: Run the binary in clean distro images
-        run: |
-          chmod 0755 binary/runewarp
-          ./scripts/release-archives smoke-images --target "$TARGET" --binary "$PWD/binary/runewarp" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
-
-      # In Alpine for musl; in the Raspberry Pi OS root filesystem under QEMU for armv7.
-      - name: Run a Tunnel with the binary
-        if: endsWith(matrix.target, '-linux-musl') || matrix.target == 'armv7-unknown-linux-gnueabihf'
-        run: ./scripts/release-archives smoke-tunnel --target "$TARGET" --binary "$PWD/binary/runewarp"
-
   verify:
     name: Verify release archives
     needs:
       - build
-      - smoke-linux
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -278,7 +241,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
       - name: Check out release source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -393,7 +356,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
       - name: Check out release source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -438,7 +401,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
       - name: Check out release source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -475,7 +438,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
 
       - name: Download verified release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

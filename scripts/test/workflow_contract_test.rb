@@ -569,33 +569,73 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(nix_workflow, "ubuntu-24.04-arm")
   end
 
+  # Pull requests read trusted main's Buildx cache and write none, so the cache budget stays with main.
   def test_ci_and_images_share_the_trusted_main_docker_cache_scope
     assert_includes(ci_workflow, "TRUSTED_MAIN_DOCKER_CACHE_FROM: type=gha,scope=main-docker")
     assert_includes(ci_workflow, "TRUSTED_MAIN_DOCKER_CACHE_TO: type=gha,scope=main-docker,mode=max")
-    assert_includes(ci_workflow, "- name: Derive Docker cache flags")
-    assert_includes(ci_workflow, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from type=gha,scope=pr-%s-docker --cache-to type=gha,scope=pr-%s-docker,mode=max\\n'")
-    assert_includes(ci_workflow, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s --cache-to %s\\n'")
-    assert_includes(ci_workflow, "\"$TRUSTED_MAIN_DOCKER_CACHE_FROM\"")
-    assert_includes(ci_workflow, "\"$TRUSTED_MAIN_DOCKER_CACHE_TO\"")
+    flags = steps_named(YAML.safe_load(ci_workflow).fetch("jobs").fetch("docker-contract")).fetch("Derive Docker cache flags")["run"]
+    pull_request, trusted = flags.split("else", 2)
+    assert_includes(pull_request, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s\\n'")
+    assert_includes(pull_request, "\"$TRUSTED_MAIN_DOCKER_CACHE_FROM\"")
+    refute_includes(pull_request, "--cache-to")
+    refute_includes(ci_workflow, "scope=pr-")
+    assert_includes(trusted, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s --cache-to %s\\n'")
+    assert_includes(trusted, "\"$TRUSTED_MAIN_DOCKER_CACHE_TO\"")
 
     assert_includes(images_workflow, "cache-from: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_FROM }}")
     assert_includes(images_workflow, "cache-to: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_TO }}")
   end
 
-  def test_ci_rust_caches_stay_split_between_pull_requests_and_trusted_main
-    assert_includes(ci_workflow, "RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}")
-    # Each Rust job keeps its own cache, so a fast job can't claim the key with a near-empty target/.
+  # Pull requests restore trusted main's per-job Rust cache and save none of their own; main
+  # pushes restore and save it. Each job keeps its own key, so a fast job can't claim one with a
+  # near-empty target/.
+  def test_ci_rust_caches_are_saved_only_by_trusted_main
     jobs = YAML.safe_load(ci_workflow).fetch("jobs")
-    keys = jobs.filter_map do |id, job|
-      step = Array(job["steps"]).find { |candidate| candidate["name"] == "Restore Rust build cache" }
-      next unless step
+    cached = jobs.select { |_id, job| Array(job["steps"]).any? { |step| step["uses"].to_s.start_with?("actions/cache") } }
 
-      assert_equal("${{ runner.os }}-rust-ci-#{id}-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}", step.dig("with", "key"))
-      assert_equal("${{ runner.os }}-rust-ci-#{id}-${{ env.RUST_CACHE_SCOPE }}-\n", step.dig("with", "restore-keys"))
-      step.dig("with", "key")
+    assert_equal(%w[install-path-linux install-path-macos package-readiness rust-contract clippy], cached.keys)
+    cached.each do |id, job|
+      steps = steps_named(job)
+      restore = steps.fetch("Restore Rust build cache")
+      save = steps.fetch("Restore and save Rust build cache")
+      key = "${{ runner.os }}-rust-ci-#{id}-trusted-main-${{ hashFiles('Cargo.lock') }}"
+
+      assert_equal("github.event_name == 'pull_request'", restore["if"])
+      assert_match(%r{\Aactions/cache/restore@\h{40}\z}, restore["uses"])
+      assert_equal("github.event_name != 'pull_request'", save["if"])
+      assert_match(%r{\Aactions/cache@\h{40}\z}, save["uses"])
+      [restore, save].each do |step|
+        assert_equal(key, step.dig("with", "key"))
+        assert_equal("${{ runner.os }}-rust-ci-#{id}-trusted-main-\n", step.dig("with", "restore-keys"))
+        assert_includes(step.dig("with", "path"), "${{ env.RUST_DEPENDENCY_CACHE_PATHS }}")
+      end
     end
-    assert_equal(%w[install-path-linux install-path-macos package-readiness rust-contract clippy].length, keys.uniq.length)
-    assert_includes(ci_workflow, "${{ env.RUST_DEPENDENCY_CACHE_PATHS }}")
+    refute_includes(ci_workflow, "RUST_CACHE_SCOPE")
+  end
+
+  # Pull requests can read every trusted-main cache, so nothing that writes one may build with a secret.
+  def test_caches_pull_requests_can_read_hold_no_secrets
+    builds = images_jobs.values.flat_map { |job| Array(job["steps"]) }.select { |step| step["uses"].to_s.start_with?("docker/build-push-action@") }
+
+    refute_empty(builds)
+    builds.each do |step|
+      refute(step.fetch("with").key?("secrets"), "#{step['name']} must not pass build secrets")
+      refute(step.fetch("with").key?("secret-files"), "#{step['name']} must not pass build secret files")
+      refute(step.fetch("with").key?("secret-envs"), "#{step['name']} must not pass build secret envs")
+      assert_equal("RUNEWARP_BUILD_COMMIT=${{ github.event.workflow_run.head_sha }}", step.dig("with", "build-args").strip)
+    end
+    assert_equal(["ARG RUNEWARP_BUILD_COMMIT"], dockerfile.lines.map(&:strip).grep(/\AARG\b/))
+    refute_match(/--mount=type=secret/, dockerfile)
+    ci_jobs = YAML.safe_load(ci_workflow).fetch("jobs")
+    ci_jobs.each { |id, job| refute_includes(YAML.dump(job), "secrets.", "#{id} writes trusted-main caches and must use no secrets") }
+  end
+
+  # Documentation builds beside Clippy, off the Rust tests' critical path.
+  def test_ci_builds_documentation_in_the_clippy_job
+    jobs = YAML.safe_load(ci_workflow).fetch("jobs")
+
+    assert_equal("cargo doc --no-deps", steps_named(jobs.fetch("clippy")).fetch("Build documentation")["run"])
+    refute(steps_named(jobs.fetch("rust-contract")).key?("Build documentation"))
   end
 
   def test_release_rust_cache_stays_in_the_separate_release_scope

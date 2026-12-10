@@ -55,20 +55,32 @@ jobs:
     timeout-minutes: 30
     env:
       RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
-      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests restore trusted main's cache and save none of their own.
       - name: Restore Rust build cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-install-path-linux-trusted-main-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-install-path-linux-trusted-main-
+
+      - name: Restore and save Rust build cache
+        if: github.event_name != 'pull_request'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-install-path-linux-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-install-path-linux-trusted-main-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-install-path-linux-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-install-path-linux-trusted-main-
 
       - name: Install Rust toolchain
         run: |
@@ -89,20 +101,32 @@ jobs:
     timeout-minutes: 30
     env:
       RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
-      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests restore trusted main's cache and save none of their own.
       - name: Restore Rust build cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-install-path-macos-trusted-main-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-install-path-macos-trusted-main-
+
+      - name: Restore and save Rust build cache
+        if: github.event_name != 'pull_request'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-install-path-macos-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-install-path-macos-trusted-main-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-install-path-macos-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-install-path-macos-trusted-main-
 
       - name: Install Rust toolchain
         run: |
@@ -123,20 +147,32 @@ jobs:
     timeout-minutes: 20
     env:
       RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
-      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests restore trusted main's cache and save none of their own.
       - name: Restore Rust build cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-package-readiness-trusted-main-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-package-readiness-trusted-main-
+
+      - name: Restore and save Rust build cache
+        if: github.event_name != 'pull_request'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-package-readiness-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-package-readiness-trusted-main-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-package-readiness-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-package-readiness-trusted-main-
 
       - name: Install Rust toolchain
         run: |
@@ -153,22 +189,34 @@ jobs:
     timeout-minutes: 30
     env:
       RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
-      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
       CARGO_BINSTALL_VERSION: 1.21.0
       CARGO_BINSTALL_SHA256: b1880b3631d1ff0fd1f286a0d20f82f373355651f9fbd7f4d0d7fbfe218bf562
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests restore trusted main's cache and save none of their own.
       - name: Restore Rust build cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-rust-contract-trusted-main-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-rust-contract-trusted-main-
+
+      - name: Restore and save Rust build cache
+        if: github.event_name != 'pull_request'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-rust-contract-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-rust-contract-trusted-main-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-rust-contract-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-rust-contract-trusted-main-
 
       - name: Install Rust toolchain
         run: |
@@ -195,29 +243,38 @@ jobs:
       - name: Run Rust tests
         run: cargo test --quiet
 
-      - name: Build documentation
-        run: cargo doc --no-deps
-
   clippy:
     name: Clippy
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       RUNEWARP_BUILD_COMMIT: ${{ github.sha }}
-      RUST_CACHE_SCOPE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'trusted-main' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests restore trusted main's cache and save none of their own.
       - name: Restore Rust build cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
+            target/
+          key: ${{ runner.os }}-rust-ci-clippy-trusted-main-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-ci-clippy-trusted-main-
+
+      - name: Restore and save Rust build cache
+        if: github.event_name != 'pull_request'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ${{ env.RUST_DEPENDENCY_CACHE_PATHS }}
             target/
-          key: ${{ runner.os }}-rust-ci-clippy-${{ env.RUST_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-ci-clippy-trusted-main-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-ci-clippy-${{ env.RUST_CACHE_SCOPE }}-
+            ${{ runner.os }}-rust-ci-clippy-trusted-main-
 
       - name: Install Rust toolchain
         run: |
@@ -228,6 +285,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Build documentation
+        run: cargo doc --no-deps
+
   docker-contract:
     name: Docker contract
     runs-on: ubuntu-26.04
@@ -236,14 +296,12 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Pull requests read trusted main's Buildx cache and write none of their own.
       - name: Derive Docker cache flags
-        env:
-          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from type=gha,scope=pr-%s-docker --cache-to type=gha,scope=pr-%s-docker,mode=max\n' \
-              "$PULL_REQUEST_NUMBER" \
-              "$PULL_REQUEST_NUMBER" >> "$GITHUB_ENV"
+            printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s\n' \
+              "$TRUSTED_MAIN_DOCKER_CACHE_FROM" >> "$GITHUB_ENV"
           else
             printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s --cache-to %s\n' \
               "$TRUSTED_MAIN_DOCKER_CACHE_FROM" \

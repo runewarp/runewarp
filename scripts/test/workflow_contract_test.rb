@@ -399,11 +399,12 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
-    # Files the archive path never runs: Release and its rehearsal, and every main push, cover them.
-    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml].each do |path|
+    # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line
+    # its own unit tests cover in CI: the main push after merge and the release rehearsal cover them.
+    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
       refute_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -1120,8 +1121,11 @@ class WorkflowContractTest < Minitest::Test
       assert_nil(jobs.fetch(id)["if"], "#{id} runs for every trigger")
     end
     assert_equal("./.github/workflows/archives.yml", jobs.fetch("archives")["uses"])
-    assert_equal("${{ github.sha }}", steps_named(jobs.fetch("source")).fetch("Check out the repository").dig("with", "ref"))
-    assert_equal("${{ github.sha }}", steps_named(jobs.fetch("homebrew-head")).fetch("Check out the repository").dig("with", "ref"))
+    checkouts = jobs.flat_map do |id, job|
+      Array(job["steps"]).select { |step| step["uses"].to_s.start_with?("actions/checkout@") }.map { |step| [id, step.dig("with", "ref")] }
+    end
+    assert_equal(%w[source homebrew-candidate homebrew-head aur-source-package aur-candidate], checkouts.map(&:first))
+    checkouts.each { |id, ref| assert_equal("${{ github.sha }}", ref, "#{id} must check out the event commit") }
   end
 
   # The weekly run has its own group, so a main push can't cancel the --HEAD check it carries.

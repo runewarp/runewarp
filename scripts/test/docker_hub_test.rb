@@ -81,6 +81,87 @@ class DockerHubTest < Minitest::Test
     )
   end
 
+  def test_client_ends_tag_listing_when_docker_hub_links_a_missing_page_after_a_full_page
+    base = "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags"
+    requester = lambda do |uri, _request|
+      case uri.to_s
+      when "#{base}?page_size=2"
+        FakeResponse.new("200", "OK", JSON.generate(
+          "results" => [{ "name" => "main" }, { "name" => "latest" }],
+          "next" => "#{base}?page=2&page_size=2"
+        ))
+      when "#{base}?page=2&page_size=2"
+        FakeResponse.new("404", "Not Found", JSON.generate("message" => "httperror 404: object not found"))
+      else
+        raise "unexpected URL: #{uri}"
+      end
+    end
+
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+
+    assert_equal(%w[main latest], client.list_tags(page_size: 2).map { |tag| tag["name"] })
+  end
+
+  def test_client_fails_when_the_first_tag_page_is_missing
+    requester = ->(_uri, _request) { FakeResponse.new("404", "Not Found", "{}") }
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+
+    error = assert_raises(Runewarp::Error) { client.list_tags }
+    assert_includes(error.message, "failed to list Docker Hub tags for runewarp/runewarp: HTTP 404")
+  end
+
+  def test_client_fails_when_a_page_after_a_partial_page_is_missing
+    base = "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags"
+    requester = lambda do |uri, _request|
+      if uri.to_s == "#{base}?page_size=2"
+        FakeResponse.new("200", "OK", JSON.generate("results" => [{ "name" => "main" }], "next" => "#{base}?page=2&page_size=2"))
+      else
+        FakeResponse.new("404", "Not Found", "{}")
+      end
+    end
+    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
+
+    assert_raises(Runewarp::Error) { client.list_tags(page_size: 2) }
+  end
+
+  RateLimitedResponse = Struct.new(:code, :message, :body, :retry_after) do
+    def [](name)
+      name == "Retry-After" ? retry_after : nil
+    end
+  end
+
+  def test_client_retries_rate_limited_requests_after_retry_after
+    responses = [
+      RateLimitedResponse.new("429", "Too Many Requests", "", "7"),
+      RateLimitedResponse.new("429", "Too Many Requests", "", nil),
+      FakeResponse.new("200", "OK", JSON.generate("results" => [{ "name" => "main" }], "next" => nil))
+    ]
+    sleeps = []
+    client = Runewarp::DockerHub::Client.new(
+      namespace: "runewarp",
+      repository: "runewarp",
+      requester: ->(_uri, _request) { responses.shift },
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    assert_equal(["main"], client.list_tags.map { |tag| tag["name"] })
+    assert_equal([7, 20], sleeps)
+  end
+
+  def test_client_gives_up_after_bounded_rate_limit_retries
+    sleeps = []
+    client = Runewarp::DockerHub::Client.new(
+      namespace: "runewarp",
+      repository: "runewarp",
+      requester: ->(_uri, _request) { RateLimitedResponse.new("429", "Too Many Requests", "", "1") },
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    error = assert_raises(Runewarp::Error) { client.delete_tag("0123456789ab", auth_token: "jwt") }
+    assert_includes(error.message, "HTTP 429")
+    assert_equal(Runewarp::DockerHub::Client::RATE_LIMIT_RETRIES, sleeps.length)
+  end
+
   def test_client_authenticates_and_deletes_tag_by_name
     requests = []
     requester = lambda do |uri, request|

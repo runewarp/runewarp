@@ -228,13 +228,13 @@ std::thread_local! {
     static ACCEPTED_PORT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
-/// The port of the socket just accepted on this thread, once.
 /// Record a Relay accept and remember its port for the synchronous intake hand-off that follows.
 pub(crate) fn accepted(port: u16) {
     record(port, Step::RelayAccept, Outcome::Ok);
     ACCEPTED_PORT.set(Some(port));
 }
 
+/// The port of the socket just accepted on this thread, once.
 pub(crate) fn take_accepted_port() -> Option<u16> {
     ACCEPTED_PORT.take()
 }

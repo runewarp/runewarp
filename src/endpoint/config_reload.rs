@@ -201,9 +201,20 @@ impl EndpointConfigReloader {
         let Some(acme) = &config.acme else {
             return Err(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
         };
-        crate::startup::prepare_endpoint_acme_state_dir(config)
-            .map_err(|error| error.to_string())?;
-        prepare_acme_hostnames(acme, hostnames).await
+        // Both read the filesystem or the system trust store, so keep them off the async worker.
+        let blocking_config = config.clone();
+        let client_config = tokio::task::spawn_blocking(move || {
+            crate::startup::prepare_endpoint_acme_state_dir(&blocking_config)
+                .map_err(|error| error.to_string())?;
+            let acme = blocking_config
+                .acme
+                .as_ref()
+                .ok_or_else(|| crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned())?;
+            super::acme_directory_client_config(acme)
+        })
+        .await
+        .map_err(|error| format!("ACME preparation task failed: {error}"))??;
+        prepare_acme_hostnames(acme, client_config, hostnames).await
     }
 
     fn reject(&self, reason: &str) -> ConfigReloadOutcome {

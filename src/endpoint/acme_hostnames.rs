@@ -25,14 +25,20 @@ pub(crate) struct PreparedAcmeHostname {
     pub(crate) runtime: ManagedAcmeRuntime,
 }
 
+/// The client config that dials the ACME directory. It reads files or the system trust store.
+pub(crate) fn acme_directory_client_config(
+    acme: &EndpointAcmeConfig,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
+        .map_err(|error| format!("ACME directory trust: {error}"))
+}
+
 /// Build the ACME runtime of each of `hostnames`. Nothing is dialed until a runtime starts.
 pub(crate) async fn prepare_acme_hostnames(
     acme: &EndpointAcmeConfig,
+    client_config: Arc<rustls::ClientConfig>,
     hostnames: Vec<PublicHostname>,
 ) -> Result<Vec<PreparedAcmeHostname>, String> {
-    let client_config =
-        crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
-            .map_err(|error| format!("ACME directory trust: {error}"))?;
     let mut prepared = Vec::with_capacity(hostnames.len());
     for hostname in hostnames {
         let state = build_endpoint_acme_state(

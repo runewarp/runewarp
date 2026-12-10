@@ -26,7 +26,8 @@ use crate::{
     RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::{
         AcmeTlsConfigs, EndpointAcmeRuntimes, LiveServices, ServicesSnapshot,
-        TerminationTlsConfigs, load_service_certificate, prepare_acme_hostnames, validate_services,
+        TerminationTlsConfigs, acme_directory_client_config, load_service_certificate,
+        prepare_acme_hostnames, validate_services,
     },
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
     shutdown::{OrderlyShutdown, ShutdownMode},
@@ -1386,7 +1387,8 @@ async fn load_termination_tls_configs(
         Some(_) if acme_hostnames.is_empty() => runtime_log::endpoint_unused_acme_warning(),
         None => {}
         Some(acme) => {
-            for prepared in prepare_acme_hostnames(acme, acme_hostnames).await? {
+            let client_config = acme_directory_client_config(acme)?;
+            for prepared in prepare_acme_hostnames(acme, client_config, acme_hostnames).await? {
                 let hostname = prepared.configs.hostname.to_string();
                 sources.acme.insert(hostname.clone(), prepared.configs);
                 acme_runtimes.insert(hostname, prepared.runtime);

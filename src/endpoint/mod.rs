@@ -10,6 +10,7 @@ mod termination_tls;
 mod tunnel_attempt;
 mod tunnel_stream;
 
+pub(crate) use address_controller::StaticRelays;
 pub use address_controller::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerControl,
     AddressWorkerFactory, MaintenanceIntent,

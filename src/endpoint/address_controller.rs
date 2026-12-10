@@ -43,9 +43,10 @@ pub type AddressWorkerFactory = Arc<
 pub enum MaintenanceIntent {
     /// Dial and reconnect as needed.
     Maintain,
-    /// Stop dialing and reconnecting; leave any live connection until remote close,
-    /// process shutdown, or the controller closes it to stay within
-    /// [`MAX_ADDRESS_WORKERS`].
+    /// Stop dialing and reconnecting. In Managed mode, leave any live connection until remote
+    /// close, process shutdown, or the controller closes it to stay within
+    /// [`MAX_ADDRESS_WORKERS`]. In Static mode, withdraw it gracefully and then close it (see
+    /// [`AddressWorkerControl::retire_withdraws`]).
     Retire,
 }
 
@@ -58,6 +59,7 @@ pub struct AddressWorkerControl {
     ready_logged: Arc<AtomicBool>,
     endpoint_ready_enabled: bool,
     convergence: Option<EndpointAssignmentConvergenceTracker>,
+    retire_withdraws: bool,
 }
 
 impl AddressWorkerControl {
@@ -69,6 +71,13 @@ impl AddressWorkerControl {
 
     pub fn maintenance_intent(&self) -> MaintenanceIntent {
         *self.maintenance.borrow()
+    }
+
+    /// Whether Retire withdraws a live Tunnel connection from placement and then closes it, as
+    /// Static mode does for an address a config reload removed. Otherwise a Retiring connection
+    /// stays live until remote close, process shutdown, or a budget close.
+    pub fn retire_withdraws(&self) -> bool {
+        self.retire_withdraws
     }
 
     /// A receiver whose `changed()` fires only for intent changes after this call.
@@ -154,8 +163,13 @@ enum ControllerMode {
         convergence: Option<EndpointAssignmentConvergenceTracker>,
     },
     /// Static Endpoint startup via [`AddressController::for_static`]: factory-driven seeding,
-    /// **Endpoint readiness** enabled, no managed apply loop.
-    Static { factory: AddressWorkerFactory },
+    /// **Endpoint readiness** enabled, and a config-reload apply channel with no convergence
+    /// acknowledgement.
+    Static {
+        factory: AddressWorkerFactory,
+        apply_tx: mpsc::UnboundedSender<Vec<RelayAddress>>,
+        apply_rx: Option<mpsc::UnboundedReceiver<Vec<RelayAddress>>>,
+    },
     /// Managed-session reconciliation via [`AddressController::for_managed`]: factory,
     /// apply channel, and **Endpoint assignment convergence**; **Endpoint readiness** disabled.
     Managed {
@@ -274,9 +288,26 @@ impl AddressController {
         })
     }
 
-    /// Static Endpoint controller with **Endpoint readiness** enabled and no managed apply loop.
+    /// Static Endpoint controller with **Endpoint readiness** enabled. Config reloads replace
+    /// its addresses through `static_relays`.
     pub fn for_static(factory: AddressWorkerFactory) -> Self {
-        Self::new_with_mode(ControllerMode::Static { factory })
+        let (apply_tx, apply_rx) = mpsc::unbounded_channel();
+        Self::new_with_mode(ControllerMode::Static {
+            factory,
+            apply_tx,
+            apply_rx: Some(apply_rx),
+        })
+    }
+
+    /// Handle that replaces a Static controller's configured **Relay addresses** while
+    /// [`Self::run`] drives it. `None` outside Static mode.
+    pub(crate) fn static_relays(&self) -> Option<StaticRelays> {
+        match &self.mode {
+            ControllerMode::Static { apply_tx, .. } => Some(StaticRelays {
+                apply_tx: apply_tx.clone(),
+            }),
+            ControllerMode::Manual { .. } | ControllerMode::Managed { .. } => None,
+        }
     }
 
     /// Managed Endpoint controller with **Endpoint assignment convergence** tracking and an apply
@@ -304,7 +335,7 @@ impl AddressController {
     fn factory(&self) -> Option<&AddressWorkerFactory> {
         match &self.mode {
             ControllerMode::Manual { .. } => None,
-            ControllerMode::Static { factory } | ControllerMode::Managed { factory, .. } => {
+            ControllerMode::Static { factory, .. } | ControllerMode::Managed { factory, .. } => {
                 Some(factory)
             }
         }
@@ -408,8 +439,12 @@ impl AddressController {
                 if current == MaintenanceIntent::Maintain {
                     return false;
                 }
-                return self.re_adopt(&address);
+                if self.re_adopt(&address) {
+                    return true;
+                }
             }
+            // The slot's worker has exited, or is withdrawing and cannot be re-adopted. A
+            // withdrawing worker runs on untracked until it ends.
             self.workers.remove(&address);
             self.decrement_shared_worker_count();
         }
@@ -446,8 +481,13 @@ impl AddressController {
 
     /// Restore maintenance for a live Retiring address without starting a second dial loop.
     ///
-    /// Returns `false` when no live Retiring worker exists for `address`.
+    /// Returns `false` when no live Retiring worker exists for `address`, and always in Static
+    /// mode: a Retiring Static worker is withdrawing its Tunnel connections, which cannot be
+    /// undone, so adding the address back starts a fresh worker beside it.
     pub fn re_adopt(&mut self, address: &RelayAddress) -> bool {
+        if matches!(self.mode, ControllerMode::Static { .. }) {
+            return false;
+        }
         let Some(slot) = self.workers.get_mut(address) else {
             return false;
         };
@@ -513,10 +553,42 @@ impl AddressController {
 
     /// Drive the controller event loop.
     ///
-    /// Static mode (no apply channel) is equivalent to [`Self::run_until_idle`]. Managed
-    /// mode selects on assignment applies, worker completions, and shutdown.
+    /// Manual mode is equivalent to [`Self::run_until_idle`]. Static mode selects on config
+    /// reload applies, worker completions, and shutdown. Managed mode selects on assignment
+    /// applies, worker completions, and shutdown.
     pub async fn run(&mut self) -> Result<(), String> {
         match &mut self.mode {
+            ControllerMode::Static {
+                factory, apply_rx, ..
+            } => {
+                let Some(mut apply_rx) = apply_rx.take() else {
+                    return self.run_until_idle().await;
+                };
+                let factory = factory.clone();
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                loop {
+                    if !self.has_inflight_workers() {
+                        return Ok(());
+                    }
+                    tokio::select! {
+                        biased;
+                        Some(addresses) = apply_rx.recv() => {
+                            self.replace_intent_with_factory(&addresses, &factory);
+                        }
+                        completion = self.next_completion() => {
+                            if let Some(Err((_address, error))) = completion {
+                                self.request_shutdown();
+                                return self.drain_workers_preserving(Some(error)).await;
+                            }
+                        }
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                return self.run_until_idle().await;
+                            }
+                        }
+                    }
+                }
+            }
             ControllerMode::Managed {
                 factory,
                 apply_rx,
@@ -563,9 +635,7 @@ impl AddressController {
                     }
                 }
             }
-            ControllerMode::Manual { .. } | ControllerMode::Static { .. } => {
-                self.run_until_idle().await
-            }
+            ControllerMode::Manual { .. } => self.run_until_idle().await,
         }
     }
 
@@ -647,6 +717,7 @@ impl AddressController {
             ready_logged: Arc::clone(&self.ready_logged),
             endpoint_ready_enabled: self.endpoint_ready_enabled(),
             convergence: self.convergence_tracker().cloned(),
+            retire_withdraws: matches!(self.mode, ControllerMode::Static { .. }),
         };
         let worker_address = address.clone();
         let future = spawn(address.clone(), control);
@@ -706,6 +777,30 @@ impl AddressController {
                 address.port()
             ));
         }
+    }
+}
+
+/// Replaces a Static controller's configured **Relay addresses**: added addresses start
+/// dialing, kept ones are untouched, and removed ones retire. A Static worker that retires while
+/// Connected withdraws its Tunnel connections from placement under the graceful shutdown
+/// duration, then closes them.
+#[derive(Clone, Debug)]
+pub(crate) struct StaticRelays {
+    apply_tx: mpsc::UnboundedSender<Vec<RelayAddress>>,
+}
+
+impl StaticRelays {
+    /// A handle and the receiving end the controller would own, for tests of the sender.
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<Vec<RelayAddress>>) {
+        let (apply_tx, apply_rx) = mpsc::unbounded_channel();
+        (Self { apply_tx }, apply_rx)
+    }
+
+    /// Queue `addresses` as the new configured set. `false` once the controller has stopped.
+    #[must_use]
+    pub(crate) fn replace(&self, addresses: Vec<RelayAddress>) -> bool {
+        self.apply_tx.send(addresses).is_ok()
     }
 }
 
@@ -1407,6 +1502,78 @@ mod tests {
         assert_eq!(view.worker_count(), 0);
     }
 
+    type StartedWorkers = Arc<std::sync::Mutex<HashMap<RelayAddress, Vec<AddressWorkerControl>>>>;
+
+    /// Records each started worker's control by address; workers stay live until shutdown, as a
+    /// Connected worker does while it withdraws.
+    fn recording_factory() -> (AddressWorkerFactory, StartedWorkers) {
+        let started = StartedWorkers::default();
+        let factory = {
+            let started = Arc::clone(&started);
+            Arc::new(
+                move |address: RelayAddress, control: AddressWorkerControl| {
+                    started
+                        .lock()
+                        .unwrap()
+                        .entry(address)
+                        .or_default()
+                        .push(control.clone());
+                    async move {
+                        wait_for_shutdown(&control).await;
+                        Ok(())
+                    }
+                    .boxed()
+                },
+            ) as AddressWorkerFactory
+        };
+        (factory, started)
+    }
+
+    #[tokio::test]
+    async fn static_relays_apply_adds_keeps_and_retires_addresses() {
+        let (factory, started) = recording_factory();
+        let (a, b, c) = (
+            address("a.example.test"),
+            address("b.example.test"),
+            address("c.example.test"),
+        );
+        let mut controller = AddressController::for_static(factory);
+        let relays = controller
+            .static_relays()
+            .expect("Static controllers apply relays");
+        let shutdown = controller.shutdown_handle();
+        controller.seed_configured([a.clone(), b.clone()]);
+        let runtime = tokio::spawn(async move { controller.run().await });
+        let starts =
+            |address: &RelayAddress| started.lock().unwrap().get(address).map_or(0, Vec::len);
+        let intent = |address: &RelayAddress, worker: usize| {
+            started.lock().unwrap()[address][worker].maintenance_intent()
+        };
+
+        assert!(relays.replace(vec![b.clone(), c.clone()]));
+        wait_until(|| starts(&c) == 1).await;
+        wait_until(|| intent(&a, 0) == MaintenanceIntent::Retire).await;
+        assert_eq!(starts(&b), 1);
+        assert_eq!(intent(&b, 0), MaintenanceIntent::Maintain);
+
+        // A withdrawal cannot be undone: adding the address back starts a fresh worker.
+        assert!(relays.replace(vec![a.clone(), b.clone(), c.clone()]));
+        wait_until(|| starts(&a) == 2).await;
+        assert_eq!(intent(&a, 0), MaintenanceIntent::Retire);
+        assert_eq!(intent(&a, 1), MaintenanceIntent::Maintain);
+        assert_eq!((starts(&b), starts(&c)), (1, 1));
+
+        shutdown.request();
+        runtime
+            .await
+            .expect("runtime join")
+            .expect("static run drains on shutdown");
+        assert!(
+            !relays.replace(vec![a]),
+            "a stopped controller applies nothing"
+        );
+    }
+
     #[tokio::test]
     async fn for_managed_starts_with_no_workers_and_disables_endpoint_ready() {
         let ready_claims = Arc::new(AtomicUsize::new(0));
@@ -1640,7 +1807,8 @@ mod tests {
                 },
             ) as AddressWorkerFactory
         };
-        let mut controller = AddressController::for_static(factory);
+        // Managed retirement leaves the Tunnel open, so it can be re-adopted.
+        let (mut controller, _adapter) = AddressController::for_managed(factory);
         let target = address("tunnel.example.test");
         controller.seed_configured([target.clone()]);
         wait_until(|| starts.load(Ordering::SeqCst) == 1).await;

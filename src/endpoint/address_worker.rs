@@ -2,9 +2,11 @@
 //!
 //! The **Address controller** owns worker slots and maintenance intent. This module owns
 //! the Connected-tunnel policy every production factory must follow: Retire cancels
-//! Establishing / Reconnecting work immediately, leaves a live Connected tunnel until
-//! remote close or process **Infrastructure drain**, re-adopts without a duplicate dial,
-//! and observes connect/disconnect for **Endpoint assignment convergence**. The controller
+//! Establishing / Reconnecting work immediately. In Managed mode it leaves a live Connected
+//! tunnel until remote close or process **Infrastructure drain** and re-adopts without a
+//! duplicate dial; in Static mode it withdraws the tunnel's connections from placement under
+//! the graceful shutdown duration, then closes them. The worker also observes
+//! connect/disconnect for **Endpoint assignment convergence**. The controller
 //! may also abort a Retiring worker to keep within its worker budget; dropping the worker's
 //! connection runs closes them.
 //!
@@ -28,9 +30,9 @@ use super::assignment_convergence::CarryingCredit;
 use super::tunnel_attempt::{
     TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd, TunnelConnectionRun,
 };
-use crate::RelayAddress;
 use crate::reconnect_policy::ReconnectPolicy;
 use crate::tunnel::{RelayRuntimeGeneration, ReplacementHint};
+use crate::{RelayAddress, ShutdownMode};
 use rand::{RngCore, SeedableRng};
 
 /// Dial / connect adapter for [`run_address_worker`].
@@ -213,8 +215,9 @@ where
             return Err(message.to_owned());
         }
 
-        // Retiring connections stay live until remote close or process shutdown, then exit
-        // without reconnecting. Maintained connections reconnect after unexpected closes.
+        // Retiring connections end on remote close, process shutdown or, in Static mode, their
+        // own withdrawal, then exit without reconnecting. Maintained connections reconnect
+        // after unexpected closes.
         if control.shutdown_requested() || control.maintenance_intent() == MaintenanceIntent::Retire
         {
             return Ok(());
@@ -372,7 +375,16 @@ where
         hints: watch::Receiver<ReplacementHint>,
         generation: RelayRuntimeGeneration,
     ) -> Result<(), TunnelConnectionEnd> {
-        let shutdown = self.control.orderly_shutdown();
+        let instance = self.control.orderly_shutdown();
+        // A Static address withdraws on its own when it retires, so its connections run under
+        // a shutdown of their own that also follows the instance's.
+        let withdrawal = self.control.retire_withdraws().then(|| {
+            crate::OrderlyShutdown::new(
+                instance.graceful_shutdown_duration(),
+                instance.quic_close_flush_duration(),
+            )
+        });
+        let shutdown = withdrawal.clone().unwrap_or_else(|| instance.clone());
         let mut primary = Active::start(
             run,
             hints,
@@ -385,11 +397,18 @@ where
         let mut candidate = Candidate::Idle;
         let mut maintenance = self.control.subscribe_maintenance();
         let mut maintenance_live = true;
-        let mut shutdown_started = shutdown.mode().is_some();
+        let mut shutdown_started = instance.mode().is_some();
+        let mut fast_forwarded = false;
+        if let (Some(withdrawal), Some(mode)) = (&withdrawal, instance.mode()) {
+            fast_forwarded = follow(withdrawal, mode);
+        }
         let mut logged_retiring = false;
         if self.control.maintenance_intent() == MaintenanceIntent::Retire {
             crate::runtime_log::endpoint_tunnel_retiring(self.configured_relay_addr);
             logged_retiring = true;
+            if let Some(withdrawal) = &withdrawal {
+                let _ = withdrawal.begin_graceful();
+            }
         }
         self.reconcile(&mut candidate, &primary, joined.is_some(), shutdown_started);
 
@@ -418,9 +437,17 @@ where
                     keep_protocol_failure(&mut protocol_failure, result);
                     self.reconcile(&mut candidate, &primary, false, shutdown_started);
                 }
-                _ = shutdown.wait_started(), if !shutdown_started => {
+                mode = instance.wait_started(), if !shutdown_started => {
                     shutdown_started = true;
                     candidate.abort(self.configured_relay_addr, "shutdown");
+                    if let Some(withdrawal) = &withdrawal {
+                        fast_forwarded = follow(withdrawal, mode);
+                    }
+                }
+                _ = instance.wait_for_fast(), if withdrawal.is_some() && !fast_forwarded => {
+                    if let Some(withdrawal) = &withdrawal {
+                        fast_forwarded = follow(withdrawal, ShutdownMode::Fast);
+                    }
                 }
                 changed = maintenance.changed(), if maintenance_live => {
                     if changed.is_err() {
@@ -433,6 +460,9 @@ where
                             logged_retiring = true;
                         }
                         candidate.abort(self.configured_relay_addr, "retiring");
+                        if let Some(withdrawal) = &withdrawal {
+                            let _ = withdrawal.begin_graceful();
+                        }
                     } else {
                         // Re-adopted: the standing hint may start a candidate again.
                         logged_retiring = false;
@@ -584,6 +614,20 @@ where
                 self.candidate_backoff.reset_after_connected();
                 *candidate = waiting(hint, self.candidate_backoff.next_delay(), false);
             }
+        }
+    }
+}
+
+/// Start `withdrawal` in the instance's shutdown `mode`. Returns whether it is now Fast.
+fn follow(withdrawal: &crate::OrderlyShutdown, mode: ShutdownMode) -> bool {
+    match mode {
+        ShutdownMode::Graceful => {
+            let _ = withdrawal.begin_graceful();
+            false
+        }
+        ShutdownMode::Fast => {
+            let _ = withdrawal.begin_fast();
+            true
         }
     }
 }
@@ -1121,6 +1165,94 @@ mod tests {
             .expect("runtime join")
             .expect("shutdown drain");
         assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_removed_static_address_withdraws_its_connection_and_leaves_the_others() {
+        use crate::ShutdownMode;
+
+        /// Each connection records the shutdown modes its run observes, by hostname.
+        struct ObservedDial {
+            observed: Arc<std::sync::Mutex<Vec<(String, ShutdownMode, Duration)>>>,
+        }
+
+        impl AddressWorkerDial for ObservedDial {
+            fn establish(&self, address: RelayAddress) -> BoxFuture<'static, TunnelAttemptOutcome> {
+                let observed = Arc::clone(&self.observed);
+                let hostname = address.hostname().to_string();
+                Box::pin(async move {
+                    TunnelAttemptOutcome::Connected {
+                        configured_relay_addr: hostname.clone(),
+                        resolved_relay_addr: None,
+                        hints: no_hints(),
+                        generation: RelayRuntimeGeneration::generate(),
+                        run: Box::new(move |shutdown| {
+                            Box::pin(async move {
+                                let mode = shutdown.wait_started().await;
+                                observed.lock().unwrap().push((
+                                    hostname.clone(),
+                                    mode,
+                                    shutdown.graceful_shutdown_duration(),
+                                ));
+                                shutdown.wait_for_fast().await;
+                                observed.lock().unwrap().push((
+                                    hostname,
+                                    ShutdownMode::Fast,
+                                    shutdown.graceful_shutdown_duration(),
+                                ));
+                                Ok(())
+                            })
+                        }),
+                    }
+                })
+            }
+        }
+
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dial = Arc::new(ObservedDial {
+            observed: Arc::clone(&observed),
+        });
+        let factory = production_address_worker_factory(dial, Arc::new(SilentAddressWorkerHooks));
+        let mut controller = AddressController::for_static(factory)
+            .with_graceful_shutdown_duration(Duration::from_secs(60));
+        let relays = controller.static_relays().unwrap();
+        let view = controller.view();
+        let shutdown = controller.shutdown_handle();
+        let (a, b) = (
+            RelayAddress::parse("a.example.test").unwrap(),
+            RelayAddress::parse("b.example.test").unwrap(),
+        );
+        controller.seed_configured([a, b.clone()]);
+        let runtime = tokio::spawn(async move { controller.run().await });
+        let seen = || observed.lock().unwrap().clone();
+        let entry = |hostname: &str, mode| (hostname.to_owned(), mode, Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(relays.replace(vec![b]));
+        wait_until(|| !seen().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(seen(), [entry("a.example.test", ShutdownMode::Graceful)]);
+        assert_eq!(view.worker_count(), 2, "a stays until its withdrawal ends");
+
+        // Process shutdown still reaches both connections, the withdrawing one included.
+        shutdown.begin(ShutdownMode::Graceful);
+        wait_until(|| seen().len() == 2).await;
+        assert_eq!(seen()[1], entry("b.example.test", ShutdownMode::Graceful));
+        shutdown.begin(ShutdownMode::Fast);
+        tokio::time::timeout(Duration::from_secs(2), runtime)
+            .await
+            .expect("runtime finishes")
+            .expect("runtime join")
+            .expect("clean drain");
+        let mut fast: Vec<_> = seen()[2..].to_vec();
+        fast.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            fast,
+            [
+                entry("a.example.test", ShutdownMode::Fast),
+                entry("b.example.test", ShutdownMode::Fast)
+            ]
+        );
     }
 
     #[tokio::test]

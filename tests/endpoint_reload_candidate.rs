@@ -174,7 +174,6 @@ log-format = "json"
     assert_eq!(
         keys,
         [
-            "relays",
             "ca-file",
             "identity-key",
             "max-visitor-streams",
@@ -183,6 +182,32 @@ log-format = "json"
             "log-level",
             "log-format",
         ]
+    );
+}
+
+#[test]
+fn a_static_relays_edit_builds_a_candidate_with_the_new_relays() {
+    let deployment = Deployment::start(
+        &config_toml("", APP_PASSTHROUGH),
+        EndpointRuntimeArgs::default(),
+    );
+
+    let candidate = deployment
+        .reload(&config_toml("", APP_PASSTHROUGH).replace(
+            r#"relays = ["tunnel.example.test"]"#,
+            r#"relays = ["other.example.test:8443", "tunnel.example.test"]"#,
+        ))
+        .expect("Static relays reload");
+
+    let relays: Vec<_> = candidate
+        .config
+        .relay_addresses
+        .iter()
+        .map(|relay| format!("{}:{}", relay.hostname().as_str(), relay.port()))
+        .collect();
+    assert_eq!(
+        relays,
+        ["other.example.test:8443", "tunnel.example.test:443"]
     );
 }
 

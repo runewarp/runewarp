@@ -462,7 +462,7 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage")
     assert_includes(images_workflow, "timeout-minutes: 60\n    environment: release")
     assert_includes(images_workflow, "timeout-minutes: 30\n    environment: release")
-    assert_includes(images_workflow, "username: ${{ secrets.DOCKER_USERNAME }}")
+    assert_includes(images_workflow, "username: ${{ vars.DOCKER_USERNAME }}")
     assert_includes(images_workflow, "password: ${{ secrets.DOCKER_TOKEN }}")
   end
 
@@ -472,8 +472,6 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage")
     assert_includes(images_workflow, "publish-amd64:\n    name: Publish Docker Hub amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04")
     assert_includes(images_workflow, "publish-arm64:\n    name: Publish Docker Hub arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04-arm")
-    assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-amd64")
-    assert_includes(images_workflow, "tags: |\n            ${{ env.COMMIT_IMAGE_REF }}-arm64")
     assert_includes(images_workflow, "smoke-amd64:\n    name: Smoke published amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64")
     assert_includes(images_workflow, "smoke-arm64:\n    name: Smoke published arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-arm64")
     assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64")
@@ -496,6 +494,18 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "printf 'SOURCE_IMAGE_REF<<EOF\\n%s@%s\\n%s@%s\\nEOF\\n' \"$IMAGE_REPOSITORY\" \"$AMD64_DIGEST\" \"$IMAGE_REPOSITORY\" \"$ARM64_DIGEST\"")
     refute_includes(images_workflow, "COMMIT_IMAGE_REF=%s:%s-amd64")
     refute_includes(images_workflow, "SOURCE_IMAGE_REF<<EOF\\n%s-amd64")
+  end
+
+  def test_images_workflow_pushes_per_architecture_images_by_digest_without_tags
+    %w[amd64 arm64].each do |arch|
+      job = images_jobs.fetch("publish-#{arch}")
+      publish = steps_named(job).fetch("Publish trusted #{arch} image lineage").fetch("with")
+
+      assert_equal("type=image,name=docker.io/runewarp/runewarp,push-by-digest=true,name-canonical=true,push=true", publish["outputs"])
+      refute(publish.key?("push"), "publish-#{arch} must push through outputs, not the push input")
+      refute(publish.key?("tags"), "publish-#{arch} must not create per-architecture tags")
+      refute(steps_named(job).key?("Derive main-image refs"), "publish-#{arch} needs no tag refs")
+    end
   end
 
   def test_images_workflow_records_the_trusted_run_as_provenance_builder
@@ -927,40 +937,25 @@ class WorkflowContractTest < Minitest::Test
     end
   end
 
-  def test_prune_docker_tags_workflow_schedule_dispatch_defaults_permissions_and_deletion_gating
+  def test_prune_docker_tags_workflow_runs_on_main_pushes_and_deletes
     workflow = YAML.safe_load(prune_docker_tags_workflow)
     triggers = workflow.fetch(true)
 
     assert_equal("Prune Docker tags", workflow["name"])
-    assert_equal([{ "cron" => "17 3 * * 0" }], triggers["schedule"])
-
-    inputs = triggers.dig("workflow_dispatch", "inputs")
-    assert_equal(["delete"], inputs.keys)
-    assert_equal("boolean", inputs.dig("delete", "type"))
-    assert_equal(true, inputs.dig("delete", "required"))
-    assert_equal(false, inputs.dig("delete", "default"))
+    assert_equal({ "push" => { "branches" => ["main"] } }, triggers)
     assert_equal({ "contents" => "read" }, workflow["permissions"])
+    assert_equal({ "group" => "prune-docker-tags", "cancel-in-progress" => false }, workflow["concurrency"])
+    assert_equal(["prune"], prune_docker_tags_jobs.keys)
 
-    report_job = prune_docker_tags_jobs.fetch("prune-report")
-    delete_job = prune_docker_tags_jobs.fetch("prune-delete")
-
-    assert_equal("(github.event_name == 'workflow_dispatch' && !inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE != 'true')", report_job["if"])
-    assert_nil(report_job["environment"], "report-only job must not attach to the release environment")
-    assert_equal({ "contents" => "write" }, report_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
-    refute_includes(YAML.dump(report_job), "secrets.")
-    report_step = steps_named(report_job).fetch("Report Docker Hub commit tags")
-    assert_equal("./scripts/prune-docker-commit-tags", report_step["run"])
-    assert_equal("refs/heads/main", steps_named(report_job).fetch("Check out the repository").dig("with", "ref"))
-
-    assert_equal("(github.event_name == 'workflow_dispatch' && inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE == 'true')", delete_job["if"])
-    assert_equal("release", delete_job["environment"])
-    assert_equal({ "group" => "prune-docker-tags", "cancel-in-progress" => false }, delete_job["concurrency"])
-    assert_equal({ "contents" => "write" }, delete_job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
-    delete_step = steps_named(delete_job).fetch("Prune Docker Hub commit tags")
-    assert_equal("./scripts/prune-docker-commit-tags --delete", delete_step["run"])
-    assert_equal("${{ secrets.DOCKER_USERNAME }}", delete_step.dig("env", "DOCKER_USERNAME"))
-    assert_equal("${{ secrets.DOCKER_PRUNE_TOKEN }}", delete_step.dig("env", "DOCKER_PRUNE_TOKEN"))
-    assert_equal("refs/heads/main", steps_named(delete_job).fetch("Check out the repository").dig("with", "ref"))
+    job = prune_docker_tags_jobs.fetch("prune")
+    assert_nil(job["if"])
+    assert_equal("release", job["environment"])
+    assert_equal({ "contents" => "write" }, job["permissions"], "contents: write is required for GITHUB_TOKEN to list draft releases")
+    step = steps_named(job).fetch("Prune Docker Hub commit tags")
+    assert_equal("./scripts/prune-docker-commit-tags --delete", step["run"])
+    assert_equal("${{ vars.DOCKER_USERNAME }}", step.dig("env", "DOCKER_USERNAME"))
+    assert_equal("${{ secrets.DOCKER_TOKEN }}", step.dig("env", "DOCKER_TOKEN"))
+    assert_equal("refs/heads/main", steps_named(job).fetch("Check out the repository").dig("with", "ref"))
   end
 
   def test_release_homebrew_candidate_matrix_and_staging_gate

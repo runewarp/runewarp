@@ -6,11 +6,16 @@ require "time"
 require "uri"
 
 module Runewarp
-  # Prunes old Docker Hub commit tags while keeping every digest (and platform
-  # manifest) referenced by :main, version tags, published releases (including
-  # legacy releases without an image record), and live draft release candidates.
+  # Prunes old Docker Hub commit tags and legacy cosign signature tags while
+  # keeping every digest (and platform manifest) referenced by :main, version
+  # tags, published releases (including legacy releases without an image
+  # record), live draft release candidates, and operator --keep-tag pins.
   module DockerPrune
     COMMIT_TAG_PATTERN = /\A[0-9a-f]{12}(?:-amd64|-arm64)?\z/
+    # Legacy cosign signature tags name their subject digest: sha256-<hex>.sig.
+    SIGNATURE_TAG_PATTERN = /\Asha256-(?<hex>[0-9a-f]{64})\.sig\z/
+    # Anything that looks like a signature tag is reported; malformed ones are kept.
+    SIGNATURE_LIKE_TAG_PATTERN = /\Asha256-.*\.sig\z/
     VERSION_TAG_PATTERN = /\A(?:(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,2}|latest)\z/
     IMAGE_RECORD_PATTERN = /\Arunewarp-\d+\.\d+\.\d+-image\.txt\z/
     DEFAULT_RETENTION_DAYS = 90
@@ -119,18 +124,19 @@ module Runewarp
       github_releases:,
       now: Time.now.utc,
       retention_days: DEFAULT_RETENTION_DAYS,
+      keep_tags: [],
       delete: false,
       docker_username: nil,
-      docker_prune_token: nil,
+      docker_token: nil,
       output: $stdout
     )
       if delete
-        require_delete_credentials!(docker_username: docker_username, docker_prune_token: docker_prune_token)
+        require_delete_credentials!(docker_username: docker_username, docker_token: docker_token)
       end
 
       cutoff = now - (retention_days * SECONDS_PER_DAY)
 
-      Core.section(delete ? "Pruning Docker Hub commit tags" : "Reporting Docker Hub commit tags (report-only)")
+      Core.section(delete ? "Pruning Docker Hub commit and signature tags" : "Reporting Docker Hub commit and signature tags (report-only)")
       Core.note("Repository: #{image_repository}")
       Core.note("Cutoff: #{cutoff.utc.iso8601} (#{retention_days} days before #{now.utc.iso8601})")
 
@@ -141,13 +147,14 @@ module Runewarp
         releases: releases,
         image_repository: image_repository,
         docker_hub: docker_hub,
-        github_releases: github_releases
+        github_releases: github_releases,
+        keep_tags: keep_tags
       )
 
       kept = []
       candidates = []
 
-      commit_tags(tags).each do |tag|
+      prune_candidate_tags(tags).each do |tag|
         decision = evaluate_tag(
           tag: tag,
           cutoff: cutoff,
@@ -168,11 +175,12 @@ module Runewarp
           kept: kept,
           cutoff: cutoff,
           retention_days: retention_days,
+          keep_tags: keep_tags,
           image_repository: image_repository,
           docker_hub: docker_hub,
           github_releases: github_releases,
           docker_username: docker_username,
-          docker_prune_token: docker_prune_token
+          docker_token: docker_token
         )
       else
         candidates
@@ -180,24 +188,24 @@ module Runewarp
 
       kept.sort_by! { |entry| entry[:tag] }
       write_report(output: output, kept: kept, pruned: pruned, delete: delete)
-      Core.success("#{delete ? 'pruned' : 'reported'} #{pruned.length} commit tag(s); kept #{kept.length}")
+      Core.success("#{delete ? 'pruned' : 'reported'} #{pruned.length} commit or signature tag(s); kept #{kept.length}")
 
       { kept: kept, pruned: pruned }
     end
 
-    def require_delete_credentials!(docker_username:, docker_prune_token:)
+    def require_delete_credentials!(docker_username:, docker_token:)
       if docker_username.nil? || docker_username.strip.empty?
         Core.die("DOCKER_USERNAME is required when deletion is enabled")
       end
-      if docker_prune_token.nil? || docker_prune_token.strip.empty?
-        Core.die("DOCKER_PRUNE_TOKEN is required when deletion is enabled (create a Docker Hub access token with Read, Write, Delete in the release environment)")
+      if docker_token.nil? || docker_token.strip.empty?
+        Core.die("DOCKER_TOKEN is required when deletion is enabled (the release environment token needs Docker Hub Read, Write, Delete)")
       end
     end
 
-    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_prune_token:)
+    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, keep_tags:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_token:)
       return [] if candidates.empty?
 
-      auth_token = docker_hub.authenticate(username: docker_username, token: docker_prune_token)
+      auth_token = docker_hub.authenticate(username: docker_username, token: docker_token)
       pruned = []
 
       candidates.each do |candidate|
@@ -214,6 +222,7 @@ module Runewarp
           image_repository: image_repository,
           docker_hub: docker_hub,
           github_releases: github_releases,
+          keep_tags: keep_tags,
           preloaded_release_records: fresh_release_records
         )
 
@@ -303,8 +312,8 @@ module Runewarp
       end
     end
 
-    def commit_tags(tags)
-      tags.select { |tag| tag["name"].to_s.match?(COMMIT_TAG_PATTERN) }
+    def prune_candidate_tags(tags)
+      tags.select { |tag| tag["name"].to_s.match?(COMMIT_TAG_PATTERN) || tag["name"].to_s.match?(SIGNATURE_LIKE_TAG_PATTERN) }
         .sort_by { |tag| tag["name"].to_s }
     end
 
@@ -314,10 +323,26 @@ module Runewarp
 
     def evaluate_tag(tag:, cutoff:, retention_days:, protected_digests:, docker_hub:)
       name = tag.fetch("name")
+      if name.match?(SIGNATURE_LIKE_TAG_PATTERN) && !name.match?(SIGNATURE_TAG_PATTERN)
+        return { tag: name, action: :keep, reason: "malformed signature tag (expected sha256-<64 lowercase hex>.sig)" }
+      end
+
       pushed_raw = tag["tag_last_pushed"].to_s
       pushed_at = parse_timestamp(pushed_raw)
       if pushed_at.nil?
         return { tag: name, action: :keep, reason: "missing or invalid tag_last_pushed (#{pushed_raw.inspect})" }
+      end
+
+      if (signature = name.match(SIGNATURE_TAG_PATTERN))
+        return evaluate_signature_tag(
+          name: name,
+          subject_digest: "sha256:#{signature[:hex]}",
+          pushed_at: pushed_at,
+          pushed_raw: pushed_raw,
+          cutoff: cutoff,
+          retention_days: retention_days,
+          protected_digests: protected_digests
+        )
       end
 
       reasons = protection_reasons(tag_digests(tag), protected_digests)
@@ -354,7 +379,22 @@ module Runewarp
       { tag: name, action: :prune, reason: "older than #{retention_days} days (pushed #{pushed_raw})", pushed_at: pushed_raw }
     end
 
-    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:, preloaded_release_records: nil)
+    # A signature tag's own digest is the signature payload, so protection
+    # follows the subject digest named in the tag.
+    def evaluate_signature_tag(name:, subject_digest:, pushed_at:, pushed_raw:, cutoff:, retention_days:, protected_digests:)
+      reasons = protection_reasons([subject_digest], protected_digests)
+      unless reasons.empty?
+        return { tag: name, action: :keep, reason: "signs digest protected by #{reasons.join(', ')}", pushed_at: pushed_raw }
+      end
+
+      if pushed_at >= cutoff
+        return { tag: name, action: :keep, reason: "within #{retention_days}-day retention window (pushed #{pushed_raw})", pushed_at: pushed_raw }
+      end
+
+      { tag: name, action: :prune, reason: "older than #{retention_days} days and signs unprotected #{subject_digest} (pushed #{pushed_raw})", pushed_at: pushed_raw }
+    end
+
+    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:, keep_tags: [], preloaded_release_records: nil)
       protected_map = Hash.new { |hash, key| hash[key] = [] }
       tags_by_name = tags.each_with_object({}) { |tag, map| map[tag["name"]] = tag }
       tags_by_digest = tags.group_by { |tag| tag["digest"] }
@@ -368,6 +408,15 @@ module Runewarp
         next unless version_tag?(name)
 
         protect_tag!(protected_map, tag, "version tag :#{name}", docker_hub: docker_hub)
+      end
+
+      keep_tags.each do |name|
+        keep_tag = tags_by_name[name]
+        if keep_tag.nil? || tag_digests(keep_tag).empty?
+          Core.die("--keep-tag #{name} does not resolve to a tagged image digest; refusing to prune")
+        end
+
+        protect_tag!(protected_map, keep_tag, "--keep-tag :#{name}", docker_hub: docker_hub)
       end
 
       release_records = preloaded_release_records || fetch_release_records(
@@ -515,14 +564,14 @@ module Runewarp
     end
 
     def write_report(output:, kept:, pruned:, delete:)
-      output.puts("==> Kept commit tags (#{kept.length})")
+      output.puts("==> Kept commit and signature tags (#{kept.length})")
       if kept.empty?
         output.puts("  - none")
       else
         kept.each { |entry| output.puts("  - #{entry[:tag]}: #{entry[:reason]}") }
       end
 
-      header = delete ? "Pruned commit tags" : "Would prune commit tags"
+      header = delete ? "Pruned commit and signature tags" : "Would prune commit and signature tags"
       output.puts("")
       output.puts("==> #{header} (#{pruned.length})")
       if pruned.empty?

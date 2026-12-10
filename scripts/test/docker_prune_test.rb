@@ -717,69 +717,6 @@ end
     assert_includes(kept_by_tag.fetch(second_sig["name"]), "draft release v0.6.0")
   end
 
-  def test_keep_tags_protect_their_index_and_platform_digests
-    pinned_idx = digest("a")
-    pinned_amd64 = digest("b")
-    tags = [
-      make_tag(name: "aaaaaaaaaaaa", index_digest: pinned_idx, pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", pinned_amd64]]),
-      make_tag(name: "aaaaaaaaaaaa-amd64", index_digest: pinned_amd64, pushed_at: OLD_PUSH),
-      sig_tag(pinned_idx, pushed_at: OLD_PUSH),
-      make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", digest("d")]])
-    ]
-
-    result, = run_prune(tags: tags, keep_tags: ["aaaaaaaaaaaa"])
-
-    assert_equal(["cccccccccccc"], result[:pruned].map { |entry| entry[:tag] })
-    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
-    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa"), "--keep-tag :aaaaaaaaaaaa")
-    assert_includes(kept_by_tag.fetch("aaaaaaaaaaaa-amd64"), "platform manifest of --keep-tag :aaaaaaaaaaaa")
-    assert_includes(kept_by_tag.fetch("sha256-#{'a' * 64}.sig"), "--keep-tag :aaaaaaaaaaaa")
-  end
-
-  def test_zero_retention_days_makes_every_unprotected_commit_tag_eligible
-    tags = [
-      make_tag(name: "main", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("2")]]),
-      make_tag(name: "111111111111", index_digest: digest("1"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("2")]]),
-      make_tag(name: "aaaaaaaaaaaa", index_digest: digest("a"), pushed_at: RECENT_PUSH, platform_digests: [["linux", "amd64", digest("b")]]),
-      make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: "2026-12-06T11:59:00Z", platform_digests: [["linux", "amd64", digest("d")]])
-    ]
-
-    result, = run_prune(tags: tags, retention_days: 0)
-
-    assert_equal(%w[aaaaaaaaaaaa cccccccccccc], result[:pruned].map { |entry| entry[:tag] })
-    assert_equal(["111111111111"], result[:kept].map { |entry| entry[:tag] })
-  end
-
-  def test_cli_parses_retention_days_and_repeated_keep_tags_and_rejects_invalid_values
-    # An invalid image repository stops the CLI after option parsing and before any network call.
-    parsed = run_command(
-      ruby_script("scripts", "prune-docker-commit-tags"),
-      "--retention-days", "0", "--keep-tag", "aaaaaaaaaaaa", "--keep-tag", "bbbbbbbbbbbb", "--image-repository", "invalid"
-    )
-    refute(parsed.success?)
-    assert_includes(parsed.stderr, "--image-repository must be")
-
-    ["-1", "1.5", "ninety", ""].each do |value|
-      invalid = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--retention-days", value)
-      refute(invalid.success?, "--retention-days #{value.inspect} must be rejected")
-      assert_includes(invalid.stderr, "--retention-days must be a non-negative integer")
-    end
-
-    empty_keep = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--keep-tag", "")
-    refute(empty_keep.success?)
-    assert_includes(empty_keep.stderr, "--keep-tag must not be empty")
-  end
-
-  def test_unresolvable_keep_tag_fails_closed
-    tags = [make_tag(name: "cccccccccccc", index_digest: digest("c"), pushed_at: OLD_PUSH, platform_digests: [["linux", "amd64", digest("d")]])]
-
-    error = assert_raises(Runewarp::Error) do
-      run_prune(tags: tags, keep_tags: ["bbbbbbbbbbbb"])
-    end
-
-    assert_includes(error.message, "--keep-tag bbbbbbbbbbbb")
-  end
-
   def test_malformed_signature_tags_are_kept_and_bare_digest_tags_are_ignored
     tags = [
       make_tag(name: "sha256-#{'e' * 63}.sig", index_digest: digest("a"), pushed_at: OLD_PUSH),
@@ -884,31 +821,5 @@ end
 
     refute(missing_docker.success?)
     assert_includes(missing_docker.stderr, "DOCKER_TOKEN")
-  end
-
-  def test_cli_local_delete_requires_operator_and_still_requires_tokens
-    local_env = {
-      "GITHUB_ACTIONS" => "",
-      "GITHUB_TOKEN" => "gho_example",
-      "DOCKER_USERNAME" => "maintainer",
-      "DOCKER_TOKEN" => "dckr_pat_example"
-    }
-
-    without_operator = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", env: local_env)
-    refute(without_operator.success?)
-    assert_includes(without_operator.stderr, "--operator")
-
-    missing_github = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("GITHUB_TOKEN" => ""))
-    refute(missing_github.success?)
-    assert_includes(missing_github.stderr, "GITHUB_TOKEN is required")
-
-    # With --operator the guard passes and the run reaches the Docker credential checks.
-    missing_user = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("DOCKER_USERNAME" => ""))
-    refute(missing_user.success?)
-    assert_includes(missing_user.stderr, "DOCKER_USERNAME is required")
-
-    missing_docker = run_command(ruby_script("scripts", "prune-docker-commit-tags"), "--delete", "--operator", env: local_env.merge("DOCKER_TOKEN" => ""))
-    refute(missing_docker.success?)
-    assert_includes(missing_docker.stderr, "DOCKER_TOKEN is required")
   end
 end

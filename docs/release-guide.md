@@ -168,17 +168,7 @@ Turn on Docker Hub tag immutability for `runewarp/runewarp` `X.Y.Z` version tags
 
 ## Docker Hub commit-tag pruning
 
-The `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) runs on every push to `main` and deletes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) and cosign signature tags (`^sha256-[0-9a-f]{64}\.sig$`) older than 90 days while keeping every commit tag whose digest or platform manifest, and every signature tag whose signed digest, belongs to `:main`, a version tag, a published release, or a live draft release. It authenticates with the `release` environment's `DOCKER_USERNAME` variable and `DOCKER_TOKEN` secret, so `DOCKER_TOKEN` needs Docker Hub **Read, Write, Delete** permissions. Scheduled deletion runs only from that workflow (which grants `contents: write` so draft releases are visible); run `./scripts/prune-docker-commit-tags` without `--delete` locally to preview the `Kept commit and signature tags` and `Would prune commit and signature tags` lists.
-
-### One-off cleanup
-
-To delete every unneeded commit and signature tag now instead of waiting out the 90-day window:
-
-1. Check which commit tags downstream deployments currently pin. Pass each one as `--keep-tag`; it protects that tag's index and platform digests and their signature tags.
-2. Report: `./scripts/prune-docker-commit-tags --retention-days 0 --keep-tag <pin> [--keep-tag <pin>...]`. Review the kept and would-prune lists.
-3. Delete: run the same command with `--delete --operator`, with `GITHUB_TOKEN=$(gh auth token)` (a maintainer token, so draft releases are visible), `DOCKER_USERNAME`, and a `DOCKER_TOKEN` with Docker Hub **Read, Write, Delete** permissions in the environment.
-
-The operator run applies the same protection rules and per-delete fresh recheck as the workflow. A `--keep-tag` that doesn't resolve stops the run before anything is deleted.
+The `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) runs on every push to `main` and deletes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) and cosign signature tags (`^sha256-[0-9a-f]{64}\.sig$`) older than 90 days while keeping every commit tag whose digest or platform manifest, and every signature tag whose signed digest, belongs to `:main`, a version tag, a published release, or a live draft release. It authenticates with the `release` environment's `DOCKER_USERNAME` variable and `DOCKER_TOKEN` secret, so `DOCKER_TOKEN` needs Docker Hub **Read, Write, Delete** permissions. Deletion runs only from that workflow (which grants `contents: write` so draft releases are visible); run `./scripts/prune-docker-commit-tags` without `--delete` locally to preview the `Kept commit and signature tags` and `Would prune commit and signature tags` lists.
 
 ## Recovery playbooks
 

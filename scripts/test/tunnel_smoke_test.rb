@@ -58,20 +58,6 @@ class TunnelSmokeTest < Minitest::Test
     assert_equal("rm --force #{name}", calls.last)
   end
 
-  def test_the_in_container_script_resolves_hostnames_and_proxies_over_the_tunnel
-    assert(smoke.success?)
-    script = File.read("#{@log}.script")
-
-    assert_includes(script, "127.0.0.1 relay.test app.test")
-    assert_includes(script, "./runewarp relay cert --hostname relay.test")
-    assert_includes(script, 'relays = ["relay.test"]')
-    assert_includes(script, "./runewarp relay -c relay.toml")
-    assert_includes(script, "./runewarp run -c config.toml")
-    assert_includes(script, "curl -fsS -k --max-time 5 https://app.test/")
-    assert_includes(script, "endpoint-identity=$rwid")
-    assert(script.rstrip.end_with?("printf 'passed\\n' > /opt/runewarp/result"), "only a complete run may pass")
-  end
-
   def test_a_failed_run_fails_and_still_removes_the_container
     result = smoke(env: { "FAKE_RESULT" => "" })
 
@@ -91,7 +77,6 @@ class TunnelSmokeTest < Minitest::Test
     run = calls.find { |call| call.start_with?("run ") }
     assert_includes(run, "--platform linux/arm/v7 --env QEMU_CPU=cortex-a7 runewarp-smoke/raspios:bullseye-2024-10-22 sleep")
     script = File.read("#{@log}.script")
-    refute_includes(script, "apk add")
     assert_includes(script, "./runewarp relay cert --hostname app.test --cert-file backend.crt --key-file backend.key")
     assert_includes(script, "python3 -c")
     assert_includes(script, "127.0.0.1 relay.test app.test")

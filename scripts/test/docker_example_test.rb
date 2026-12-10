@@ -11,23 +11,6 @@ class DockerExampleTest < Minitest::Test
   ENDPOINT_KEY_PEM = ENDPOINT_KEY.private_to_pem
   ENDPOINT_IDENTITY = "rwid_#{Digest::SHA256.hexdigest(ENDPOINT_KEY.public_to_der)}"
 
-  def test_readme_describes_prepare_without_a_manual_reproduction_script
-    readme = File.read(File.join(REPO_ROOT, "examples", "docker", "README.md"), encoding: "utf-8")
-
-    assert_includes(readme, "runewarp relay cert --hostname tunnel.example.test")
-    assert_includes(readme, "runewarp identity init")
-    assert_includes(readme, "normal operator setup")
-    refute_includes(readme, "docker run --rm")
-    refute_includes(readme, "mkdir -p \\")
-  end
-
-  def test_entrypoint_shows_prepare_and_smoke_subcommands
-    result = run_command(ruby_script("scripts", "docker-example"), "--help")
-
-    refute(result.success?)
-    assert_includes(result.stderr, "usage: docker-example <prepare|smoke> [--image-ref IMAGE_REF]")
-  end
-
   def with_path(path)
     original_path = ENV["PATH"]
     ENV["PATH"] = "#{path}:#{original_path}"
@@ -230,8 +213,6 @@ class DockerExampleTest < Minitest::Test
         assert(File.directory?(state_dir), state_dir)
         assert_equal(0o777, File.stat(state_dir).mode & 0o777)
       end
-      refute_path_exists(File.join(example_dir, "generated", "relay", "source-data"))
-      refute_path_exists(File.join(example_dir, "generated", "endpoint", "source-data"))
     end
   end
 

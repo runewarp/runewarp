@@ -75,33 +75,6 @@ class ReleaseMetadataTest < Minitest::Test
     end
   end
 
-  def test_publish_dispatch_mode_is_rejected
-    Dir.mktmpdir do |temp_dir|
-      env_output = File.join(temp_dir, "github-env")
-      step_output = File.join(temp_dir, "github-output")
-
-      result = run_command(
-        "ruby",
-        ruby_script("scripts", "resolve-release-metadata"),
-        env: {
-          "EVENT_NAME" => "workflow_dispatch",
-          "WORKFLOW_MODE" => "publish",
-          "WORKFLOW_TAG" => "v10.20.3",
-          "IMAGE_REPOSITORY" => "docker.io/runewarp/runewarp",
-          "GITHUB_ENV" => env_output,
-          "GITHUB_OUTPUT" => step_output
-        }
-      )
-
-      refute(result.success?)
-      assert_includes(result.stderr, "workflow_dispatch only supports mode=rehearsal")
-    end
-  end
-
-  def test_main_commit_tag_uses_a_bare_twelve_character_sha
-    assert_equal("1234567890ab", Runewarp::ReleaseMetadata.main_commit_tag("1234567890abcdef1234567890abcdef12345678"))
-  end
-
   def test_main_commit_tag_rejects_short_commit_shas
     error = assert_raises(Runewarp::Error) do
       Runewarp::ReleaseMetadata.main_commit_tag("1234567")

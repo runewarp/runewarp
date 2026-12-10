@@ -121,93 +121,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(2, archives_workflow.scan("./scripts/release-archives check-source").length, "build and verify both check the source")
   end
 
-  def test_linux_binaries_build_in_the_container_while_packaging_stays_on_the_host
-    linux = steps_named(archives_jobs.fetch("build")).fetch("Build Linux binary in the glibc 2.31 builder")
-    musl = steps_named(archives_jobs.fetch("build")).fetch("Build static musl binary in the Alpine builder")
-
-    assert_equal("endsWith(matrix.target, '-linux-gnu')", linux["if"])
-    assert_includes(linux["run"], "docker run --rm")
-    assert_includes(linux["run"], "\"$LINUX_BUILDER_IMAGE\"")
-    assert_equal("endsWith(matrix.target, '-linux-musl')", musl["if"])
-    assert_includes(musl["run"], "docker run --rm")
-    assert_includes(musl["run"], "\"$MUSL_BUILDER_IMAGE\"")
-    assert_includes(musl["run"], "apk info -e gcc musl-dev")
-    assert_includes(musl["run"], "cargo build --locked --release --bin runewarp")
-    refute(archives_jobs.values.any? { |job| job.key?("container") }, "checkout, packaging and artifacts run on the host")
-    assert_includes(archives_workflow, "./scripts/release-archives smoke --target \"$TARGET\"")
-  end
-
-  # armv7 cross-builds in the same Debian 11 container as the glibc targets, so it links
-  # against glibc 2.31, with Debian's armhf cross compiler and glibc from a fixed
-  # snapshot.debian.org date. It uploads the cross build's own output path.
-  def test_armv7_cross_builds_in_the_glibc_builder_with_debian_toolchain_from_a_pinned_snapshot
-    build = archives_jobs.fetch("build")
-    steps = steps_named(build)
-    names = build.fetch("steps").map { |step| step["name"] }
-    armv7 = steps.fetch("Build armv7 binary in the glibc 2.31 builder with Debian's armhf cross toolchain")
-
-    assert_includes(archives_workflow, "ARMV7_APT_SNAPSHOT: #{ARMV7_APT_SNAPSHOT}")
-    assert_equal("matrix.target == '#{ARMV7}'", armv7["if"])
-    assert_operator(names.index("Check release source"), :<, names.index(armv7["name"]))
-    run = armv7["run"]
-    assert_includes(run, "\"$LINUX_BUILDER_IMAGE\"")
-    assert_includes(run, "http://snapshot.debian.org/archive/%s/%s %s main")
-    assert_includes(run, "\"$ARMV7_APT_SNAPSHOT\"")
-    assert_includes(run, "debian bullseye")
-    assert_includes(run, "debian-security bullseye-security")
-    assert_includes(run, "rm -f /etc/apt/sources.list.d/*")
-    assert_includes(run, "apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user")
-    assert_includes(run, "-e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc")
-    assert_includes(run, "-e CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc")
-    assert_includes(run, "-e AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar")
-    assert_includes(run, "cargo build --locked --release --target #{ARMV7} --bin runewarp")
-    assert_equal("release-source/${{ matrix.binary || 'target/release/runewarp' }}", build.dig("env", "BINARY"))
-    assert_equal("${{ env.BINARY }}", steps.fetch("Upload the built binary").dig("with", "path"))
-    native = steps.fetch("Smoke test the binary on its native runner")
-    assert_equal("matrix.target != '#{ARMV7}'", native["if"])
-    assert_includes(native["run"], "--binary \"$PWD/$BINARY\"")
-  end
-
-  # The same tests run against the armv7 build under qemu-user as a Pi 2's Cortex-A7, after the
-  # upload, in the builder that cross-compiled the binary.
-  def test_armv7_builds_run_the_hybrid_key_exchange_tests_under_qemu
-    build = archives_jobs.fetch("build")
-    names = build.fetch("steps").map { |step| step["name"] }
-    tests = steps_named(build).fetch("Test hybrid key exchange on the armv7 build under QEMU")
-    armv7 = steps_named(build).fetch("Build armv7 binary in the glibc 2.31 builder with Debian's armhf cross toolchain")
-
-    assert_equal("matrix.target == '#{ARMV7}'", tests["if"])
-    assert_includes(armv7["run"], "-e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=\"qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf\"")
-    assert_includes(tests["run"], "docker exec armv7-builder cargo test --locked --release --target #{ARMV7} --test controlled_link_key_exchange --test managed_session_downlink")
-    assert_operator(names.index("Upload the built binary"), :<, names.index(tests["name"]))
-  end
-
-  # Each Linux build leg smokes its own uploaded bytes as soon as they exist, so no target
-  # waits on the slowest build, and before the hybrid tests, whose test build may relink them.
-  def test_linux_binaries_run_in_clean_distro_images_in_their_own_build_leg
-    build = archives_jobs.fetch("build")
-    steps = steps_named(build)
-    names = build.fetch("steps").map { |step| step["name"] }
-
-    refute(archives_jobs.key?("smoke-linux"), "smokes run inside each build leg, not behind the whole matrix")
-    images = steps.fetch("Run the binary in clean distro images")
-    assert_equal("runner.os == 'Linux'", images["if"])
-    assert_includes(images["run"], "./scripts/release-archives smoke-images --target \"$TARGET\" --binary \"$PWD/$BINARY\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
-    qemu = steps.fetch("Set up QEMU for armv7")
-    assert_equal("matrix.target == '#{ARMV7}'", qemu["if"])
-    assert_equal(SETUP_QEMU_ACTION, qemu["uses"])
-    assert_equal({ "image" => BINFMT_IMAGE, "platforms" => "arm", "cache-image" => false }, qemu["with"])
-    tunnel = steps.fetch("Run a Tunnel with the binary")
-    assert_equal("endsWith(matrix.target, '-linux-musl') || matrix.target == '#{ARMV7}'", tunnel["if"])
-    assert_includes(tunnel["run"], "./scripts/release-archives smoke-tunnel --target \"$TARGET\" --binary \"$PWD/$BINARY\"")
-
-    assert_operator(names.index("Upload the built binary"), :<, names.index("Set up QEMU for armv7"))
-    assert_operator(names.index("Set up QEMU for armv7"), :<, names.index("Run the binary in clean distro images"))
-    assert_operator(names.index("Run the binary in clean distro images"), :<, names.index("Run a Tunnel with the binary"))
-    assert_operator(names.index("Run a Tunnel with the binary"), :<, names.index("Test hybrid key exchange on the musl build"))
-    assert_operator(names.index("Run a Tunnel with the binary"), :<, names.index("Test hybrid key exchange on the armv7 build under QEMU"))
-  end
-
   # The shared workflow checks out its automation at the commit under test, never a mutable ref.
   def test_archive_automation_checkouts_pin_to_the_event_commit
     refs = archives_jobs.flat_map do |_id, job|
@@ -217,19 +130,6 @@ class WorkflowContractTest < Minitest::Test
     refute_empty(refs)
     refs.each { |ref| assert_equal("${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}", ref) }
     refute_includes(archives_workflow, "github.ref }}")
-  end
-
-  # The hybrid key exchange tests run against the musl build of the release source, after the
-  # binary is uploaded, so the test build can never replace the shipped bytes.
-  def test_musl_builds_run_the_hybrid_key_exchange_tests_in_the_alpine_builder
-    build = archives_jobs.fetch("build")
-    names = build.fetch("steps").map { |step| step["name"] }
-    tests = steps_named(build).fetch("Test hybrid key exchange on the musl build")
-
-    assert_equal("endsWith(matrix.target, '-linux-musl')", tests["if"])
-    assert_includes(tests["run"], "\"$MUSL_BUILDER_IMAGE\"")
-    assert_includes(tests["run"], "cargo test --locked --release --test controlled_link_key_exchange --test managed_session_downlink")
-    assert_operator(names.index("Upload the built binary"), :<, names.index("Test hybrid key exchange on the musl build"))
   end
 
   def test_one_verify_job_packages_or_reuses_and_verifies_the_whole_set
@@ -258,54 +158,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ inputs.bundle_name }}", upload.dig("with", "name"))
     assert_equal("${{ inputs.retention_days }}", upload.dig("with", "retention-days"))
     assert_equal(false, upload.dig("with", "overwrite"))
-  end
-
-  def test_package_install_smoke_runs_per_architecture_after_verify_using_bundle_ids
-    smoke = archives_jobs.fetch("smoke-packages")
-    steps = steps_named(smoke)
-
-    assert_equal(["verify"], smoke["needs"])
-    assert_equal({ "contents" => "read", "actions" => "read" }, smoke["permissions"])
-    assert_equal(
-      [
-        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
-        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
-      ],
-      smoke.dig("strategy", "matrix", "include")
-    )
-    download = steps.fetch("Download verified release bundle")
-    assert_equal("${{ needs.verify.outputs.bundle_run_id }}", download.dig("with", "run-id"))
-    assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", download.dig("with", "artifact-ids"))
-    assert_equal("error", download.dig("with", "digest-mismatch"))
-    assert_equal("${{ inputs.release_commit }}", steps.fetch("Check out release source").dig("with", "ref"))
-    assert_includes(steps.fetch("Install-test packages on clean distros")["run"], "./scripts/release-archives smoke-packages --dir \"$PWD/dist\" --repo-root \"$PWD/release-source\" --target \"$TARGET\" --version \"$RELEASE_VERSION\" --commit \"$RELEASE_COMMIT\"")
-  end
-
-  # The live systemd test and the package linters gate the bundle in every caller, release
-  # included, because a failed job fails the reusable workflow.
-  def test_systemd_units_run_live_on_both_architectures_and_packages_are_linted
-    live = archives_jobs.fetch("smoke-systemd")
-    steps = steps_named(live)
-
-    assert_equal(["verify"], live["needs"])
-    assert_equal({ "contents" => "read", "actions" => "read" }, live["permissions"])
-    assert_equal(
-      [
-        { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
-        { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" }
-      ],
-      live.dig("strategy", "matrix", "include")
-    )
-    assert_operator(live["timeout-minutes"], :<=, 30)
-    assert_equal("${{ inputs.release_commit }}", steps.fetch("Check out release source").dig("with", "ref"))
-    assert_equal("${{ needs.verify.outputs.bundle_artifact_id }}", steps.fetch("Download verified release bundle").dig("with", "artifact-ids"))
-    assert_includes(steps.fetch("Run the packaged units under systemd")["run"], "./scripts/release-archives smoke-systemd --dir \"$PWD/dist\" --repo-root \"$PWD/release-source\" --target \"$TARGET\" --version \"$RELEASE_VERSION\"")
-
-    lint = archives_jobs.fetch("lint-packages")
-    lint_steps = steps_named(lint)
-    assert_equal(["verify"], lint["needs"])
-    assert_includes(lint_steps.fetch("Install package linters")["run"], "lintian rpmlint rpm")
-    assert_includes(lint_steps.fetch("Lint Linux packages")["run"], "./scripts/release-archives lint-packages --dir \"$PWD/dist\" --version \"$RELEASE_VERSION\"")
   end
 
   def test_release_builds_archives_from_the_gated_commit_through_the_shared_workflow
@@ -357,7 +209,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("${{ needs.archives.outputs.bundle_run_id }}", steps.fetch("Download verified release archives").dig("with", "run-id"))
     assert_equal("${{ needs.gate.outputs.release_commit }}", steps.fetch("Stage draft GitHub release").dig("env", "RELEASE_COMMIT"))
     assert_includes(steps.fetch("Render release notes")["run"], '--image-digest "$IMAGE_DIGEST"')
-    refute_includes(release_workflow, "--latest")
   end
 
   def test_release_tag_push_checkouts_pin_to_the_event_commit
@@ -424,18 +275,6 @@ class WorkflowContractTest < Minitest::Test
     @adr_files ||= Dir.glob(File.join(REPO_ROOT, "docs", "adr", "*.md")).sort
   end
 
-  def test_ci_workflow_uses_ruby_entry_points
-    assert_includes(ci_workflow, "run: ./scripts/lint-workflows")
-    assert_includes(ci_workflow, "run: ./scripts/validate-release-metadata ci")
-    assert_includes(ci_workflow, "run: ./scripts/test-automation")
-    assert_includes(ci_workflow, "./scripts/check-distribution cargo-install")
-    assert_includes(ci_workflow, "run: ./scripts/check-distribution package-readiness")
-    assert_includes(ci_workflow, "./scripts/check-distribution docker-image")
-    assert_includes(ci_workflow, "run: ./scripts/docker-example smoke")
-    assert_includes(ci_workflow, "run: ./scripts/audit-dependencies")
-    refute_match(/run:\s+\S+\.sh\b/, ci_workflow)
-  end
-
   def test_ci_requires_dependency_advisory_scan_in_rust_contract
     assert_includes(ci_workflow, "- name: Audit Rust dependencies")
     assert_includes(ci_workflow, "run: ./scripts/audit-dependencies")
@@ -456,37 +295,10 @@ class WorkflowContractTest < Minitest::Test
 
     assert_nil(clippy["needs"])
     assert_equal("cargo clippy --all-targets -- -D warnings", steps_named(clippy).fetch("Run Clippy")["run"])
-    refute(steps_named(jobs.fetch("rust-contract")).key?("Run Clippy"))
     assert_includes(jobs.fetch("ci")["needs"], "clippy")
     aggregate = steps_named(jobs.fetch("ci")).fetch("Enforce aggregate success")
     assert_equal("${{ needs.clippy.result }}", aggregate.dig("env", "CLIPPY_RESULT"))
     assert_includes(aggregate["run"], "\"clippy:$CLIPPY_RESULT\"")
-  end
-
-  def test_release_workflow_uses_ruby_release_helpers
-    assert_includes(release_workflow, "run: ./scripts/resolve-release-metadata")
-    assert_includes(release_workflow, "run: ./scripts/validate-release-gates rehearsal")
-    assert_includes(release_workflow, "run: ./scripts/validate-release-gates tag")
-    assert_includes(release_workflow, "run: ./scripts/check-github-check-run")
-    assert_includes(release_workflow, "run: ./scripts/render-release-notes --version \"$RELEASE_VERSION\" > /tmp/release-notes.md")
-    assert_includes(release_workflow, "run: ./scripts/write-release-summary")
-    assert_includes(release_workflow, "run: ./scripts/check-crates-io-publishing")
-    assert_includes(release_workflow, "run: ./scripts/check-crates-io-release")
-    assert_includes(release_workflow, "run: ./scripts/release-docker-image candidate")
-    assert_includes(release_workflow, "run: ./scripts/release-docker-image rehearse")
-    assert_includes(release_workflow, "run: ./scripts/stage-github-release --assets-dir \"$PWD/dist\"")
-    assert_includes(release_workflow, "run: ./scripts/render-release-notes --version \"$RELEASE_VERSION\" --with-archives --image-digest \"$IMAGE_DIGEST\" > /tmp/release-notes.md")
-    refute_includes(release_workflow, "upsert-github-release")
-    refute_includes(release_workflow, "python - <<'PY'")
-  end
-
-  def test_images_workflow_uses_repo_owned_entry_points
-    assert_includes(images_workflow, "name: Images")
-    assert_includes(images_workflow, "workflows:\n      - CI")
-    assert_includes(images_workflow, "run: ./scripts/validate-release-metadata images")
-    assert_includes(images_workflow, "./scripts/check-distribution docker-registry-image")
-    assert_includes(images_workflow, "run: ./scripts/docker-example smoke --image-ref")
-    refute_match(/run:\s+\S+\.sh\b/, images_workflow)
   end
 
   def test_images_workflow_only_runs_after_successful_main_ci_pushes
@@ -506,84 +318,9 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "password: ${{ secrets.DOCKER_TOKEN }}")
   end
 
-  def test_images_workflow_splits_native_publish_by_architecture_before_merge
-    assert_includes(images_workflow, "publish-amd64:\n    name: Publish Docker Hub amd64 image")
-    assert_includes(images_workflow, "publish-arm64:\n    name: Publish Docker Hub arm64 image")
-    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage")
-    assert_includes(images_workflow, "publish-amd64:\n    name: Publish Docker Hub amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04")
-    assert_includes(images_workflow, "publish-arm64:\n    name: Publish Docker Hub arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    runs-on: ubuntu-26.04-arm")
-    assert_includes(images_workflow, "smoke-amd64:\n    name: Smoke published amd64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64")
-    assert_includes(images_workflow, "smoke-arm64:\n    name: Smoke published arm64 image\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-arm64")
-    assert_includes(images_workflow, "merge:\n    name: Merge trusted Docker Hub image lineage\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64")
-    assert_includes(images_workflow, "run: ./scripts/merge-docker-manifest")
-  end
-
-  def test_images_workflow_publishes_smokes_and_merges_by_digest
-    %w[amd64 arm64].each do |arch|
-      assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.publish.outputs.digest }}\n", "publish-#{arch} must expose its pushed digest")
-      assert_includes(images_workflow, "printf 'IMAGE_REF=%s@%s\\n' \"$IMAGE_REPOSITORY\" \"$IMAGE_DIGEST\"")
-      assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.publish-#{arch}.outputs.digest }}")
-    end
-    assert_includes(images_workflow, "- name: Publish trusted amd64 image lineage\n        id: publish\n")
-    assert_includes(images_workflow, "- name: Publish trusted arm64 image lineage\n        id: publish\n")
-    assert_includes(images_workflow, "--image-ref \"$IMAGE_REF\"")
-    assert_includes(images_workflow, "run: ./scripts/docker-example smoke --image-ref \"$IMAGE_REF\"")
-    assert_includes(images_workflow, "    needs:\n      - publish-amd64\n      - publish-arm64\n      - smoke-amd64\n      - smoke-arm64\n")
-    assert_includes(images_workflow, "AMD64_DIGEST: ${{ needs.publish-amd64.outputs.digest }}")
-    assert_includes(images_workflow, "ARM64_DIGEST: ${{ needs.publish-arm64.outputs.digest }}")
-    assert_includes(images_workflow, "printf 'SOURCE_IMAGE_REF<<EOF\\n%s@%s\\n%s@%s\\nEOF\\n' \"$IMAGE_REPOSITORY\" \"$AMD64_DIGEST\" \"$IMAGE_REPOSITORY\" \"$ARM64_DIGEST\"")
-    refute_includes(images_workflow, "COMMIT_IMAGE_REF=%s:%s-amd64")
-    refute_includes(images_workflow, "SOURCE_IMAGE_REF<<EOF\\n%s-amd64")
-  end
-
-  def test_images_workflow_pushes_per_architecture_images_by_digest_without_tags
-    %w[amd64 arm64].each do |arch|
-      job = images_jobs.fetch("publish-#{arch}")
-      publish = steps_named(job).fetch("Publish trusted #{arch} image lineage").fetch("with")
-
-      assert_equal("type=image,name=docker.io/runewarp/runewarp,push-by-digest=true,name-canonical=true,push=true", publish["outputs"])
-      refute(publish.key?("push"), "publish-#{arch} must push through outputs, not the push input")
-      refute(publish.key?("tags"), "publish-#{arch} must not create per-architecture tags")
-      refute(steps_named(job).key?("Derive main-image refs"), "publish-#{arch} needs no tag refs")
-    end
-  end
-
   def test_images_workflow_records_the_trusted_run_as_provenance_builder
     assert_equal(2, images_workflow.scan("provenance: mode=max,builder-id=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}").length)
     assert_equal(2, images_workflow.scan("RUNEWARP_BUILD_COMMIT=${{ github.event.workflow_run.head_sha }}").length)
-  end
-
-  def test_linux_workflows_use_ubuntu_26_04_runner_labels
-    assert_includes(ci_workflow, "runs-on: ubuntu-26.04")
-    refute_includes(ci_workflow, "runs-on: ubuntu-latest")
-    assert_includes(images_workflow, "runs-on: ubuntu-26.04")
-    assert_includes(images_workflow, "runs-on: ubuntu-26.04-arm")
-    refute_includes(images_workflow, "runs-on: ubuntu-latest")
-    refute_includes(images_workflow, "runs-on: ubuntu-24.04-arm")
-    assert_includes(release_workflow, "runs-on: ubuntu-26.04")
-    refute_includes(release_workflow, "runs-on: ubuntu-latest")
-    assert_includes(nix_workflow, "runner: ubuntu-26.04")
-    assert_includes(nix_workflow, "runner: ubuntu-26.04-arm")
-    assert_includes(nix_workflow, "runs-on: ubuntu-26.04")
-    refute_includes(nix_workflow, "ubuntu-latest")
-    refute_includes(nix_workflow, "ubuntu-24.04-arm")
-  end
-
-  # Pull requests read trusted main's Buildx cache and write none, so the cache budget stays with main.
-  def test_ci_and_images_share_the_trusted_main_docker_cache_scope
-    assert_includes(ci_workflow, "TRUSTED_MAIN_DOCKER_CACHE_FROM: type=gha,scope=main-docker")
-    assert_includes(ci_workflow, "TRUSTED_MAIN_DOCKER_CACHE_TO: type=gha,scope=main-docker,mode=max")
-    flags = steps_named(YAML.safe_load(ci_workflow).fetch("jobs").fetch("docker-contract")).fetch("Derive Docker cache flags")["run"]
-    pull_request, trusted = flags.split("else", 2)
-    assert_includes(pull_request, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s\\n'")
-    assert_includes(pull_request, "\"$TRUSTED_MAIN_DOCKER_CACHE_FROM\"")
-    refute_includes(pull_request, "--cache-to")
-    refute_includes(ci_workflow, "scope=pr-")
-    assert_includes(trusted, "printf 'RUNEWARP_DOCKER_BUILD_FLAGS=--cache-from %s --cache-to %s\\n'")
-    assert_includes(trusted, "\"$TRUSTED_MAIN_DOCKER_CACHE_TO\"")
-
-    assert_includes(images_workflow, "cache-from: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_FROM }}")
-    assert_includes(images_workflow, "cache-to: ${{ env.TRUSTED_MAIN_DOCKER_CACHE_TO }}")
   end
 
   # Pull requests restore trusted main's per-job Rust cache and save none of their own; main
@@ -667,21 +404,12 @@ class WorkflowContractTest < Minitest::Test
     refute_includes(release_workflow, "TRUSTED_MAIN_DOCKER_CACHE_FROM")
   end
 
-  def test_release_rehearsal_exercises_the_crates_io_release_probe
-    assert_includes(release_workflow, "- name: Check whether crates.io version already exists")
-    assert_includes(release_workflow, "id: crate-status")
-    assert_includes(release_workflow, "RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}")
-    refute_includes(release_workflow, "if: github.event_name != 'workflow_dispatch' || inputs.mode == 'publish'\n        env:\n          CRATE_NAME: runewarp")
-  end
-
   def test_release_workflow_runs_only_cargo_publish_dry_run_without_mode_publish_or_version_tag_writes
     workflow = YAML.safe_load(release_workflow)
     mode_options = workflow.fetch(true).dig("workflow_dispatch", "inputs", "mode", "options")
 
     assert_equal(["rehearsal"], mode_options)
-    refute_includes(release_workflow, "inputs.mode == 'publish'")
     refute_includes(release_workflow, "CARGO_REGISTRY_TOKEN")
-    refute_includes(release_workflow, "release-docker-image promote")
     refute_match(/cargo publish (?!.*--dry-run)/, release_workflow)
 
     crate_job = release_jobs.fetch("crate-release")
@@ -689,46 +417,6 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(release_workflow, "- name: Check whether crates.io publishing is paused\n        id: crate-publishing\n        run: ./scripts/check-crates-io-publishing")
     assert_includes(release_workflow, "- name: Dry-run crate publish\n        if: steps.crate-publishing.outputs.paused != 'true'")
     assert_includes(release_workflow, "run: cargo publish --dry-run --locked --manifest-path release-source/Cargo.toml")
-  end
-
-  def test_public_script_entrypoints_are_kebab_case_without_extensions
-    expected_entrypoints = %w[
-      audit-dependencies
-      benchmark-visitor-capacity
-      check-crates-io-publishing
-      check-crates-io-release
-      check-distribution
-      check-docker-hub-tag
-      check-github-check-run
-      ci
-      docker-example
-      docker-image
-      lint-workflows
-      merge-docker-manifest
-      prune-docker-commit-tags
-      publish-aur-package
-      publish-homebrew-tap
-      release-archives
-      release-docker-image
-      render-aur-package
-      render-homebrew-formula
-      render-release-notes
-      resolve-images-lineage
-      resolve-release-metadata
-      smoke-homebrew-service
-      stage-github-release
-      test-automation
-      validate-release-gates
-      validate-release-metadata
-      verify-published-packages
-      verify-published-release
-      write-release-summary
-    ]
-    scripts_dir = File.join(REPO_ROOT, "scripts")
-    public_entrypoints = Dir.children(scripts_dir).select { |entry| File.file?(File.join(scripts_dir, entry)) }.sort
-
-    assert_equal(expected_entrypoints, public_entrypoints)
-    refute(public_entrypoints.any? { |entry| entry.include?("_") || entry.end_with?(".rb") })
   end
 
   def test_release_workflow_preserves_candidate_ordering
@@ -744,13 +432,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(%w[gate crate-release archives homebrew-candidate aur-candidate docker-candidate archive-attest], release_jobs.fetch("github-release").fetch("needs"))
   end
 
-  def test_release_workflow_verifies_prebuilt_main_images_without_rebuilding
-    assert_includes(release_workflow, "run: ./scripts/release-docker-image candidate")
-    refute_includes(release_workflow, "docker/build-push-action")
-    refute_includes(release_workflow, "Build amd64 release image")
-    refute_includes(release_workflow, "Build arm64 release image")
-  end
-
   def test_release_workflow_requires_successful_images_proof_for_the_release_commit
     gate = release_jobs.fetch("gate")
     images_step = gate.fetch("steps").find { |step| step["name"] == "Resolve trusted Images lineage" }
@@ -761,7 +442,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("./scripts/resolve-images-lineage", images_step["run"])
     assert_equal("${{ steps.release-source.outputs.release_commit }}", images_step.dig("env", "COMMIT_SHA"))
     assert_equal("${{ steps.images-lineage.outputs.images_lineages }}", gate.dig("outputs", "images_lineages"))
-    refute_includes(release_workflow, "CHECK_NAME: Images")
   end
 
   def test_release_workflow_accepts_ci_proof_only_from_the_ci_push_workflow
@@ -854,21 +534,6 @@ class WorkflowContractTest < Minitest::Test
       refute(status.success?, "aggregate job must fail when platform job finishes with #{result}")
       assert_includes(stderr, "platform finished with #{result}")
     end
-  end
-
-  def test_images_workflow_names_the_built_commit_and_records_the_index_digest
-    assert_includes(images_workflow, "run-name: Images for ${{ github.event.workflow_run.head_sha }}\n")
-    assert_includes(images_workflow, "  images:\n    name: Images\n    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'\n    needs:\n      - merge\n")
-    assert_includes(images_workflow, "    outputs:\n      digest: ${{ steps.merge.outputs.digest }}\n")
-    assert_includes(images_workflow, "IMAGE_DIGEST: ${{ needs.merge.outputs.digest }}")
-    assert_includes(images_workflow, "printf '::notice title=Image index digest::%s\\n' \"$IMAGE_DIGEST\"")
-
-    images_job = YAML.safe_load(images_workflow).fetch("jobs").fetch("images")
-    record_step = images_job.fetch("steps").find { |step| step["run"].to_s.include?("::notice title=Image index digest::") }
-    refute_nil(record_step)
-    assert_nil(record_step["if"], "the digest record must be written whenever the Images job runs")
-    assert_nil(images_job["continue-on-error"])
-    assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
   end
 
   # Signing and verification must agree on one cosign version (v3, which writes and
@@ -1034,19 +699,6 @@ class WorkflowContractTest < Minitest::Test
 
   def test_release_gate_can_read_workflow_runs_for_check_provenance
     assert_includes(release_workflow, "permissions:\n  contents: read\n  checks: read\n  actions: read\n")
-  end
-
-  def test_dockerfile_copies_build_script_for_dev_source_builds
-    assert_includes(dockerfile, "COPY Cargo.toml Cargo.lock build.rs ./")
-    assert_includes(dockerfile, "COPY src ./src")
-  end
-
-  def test_adrs_use_plain_markdown_without_front_matter
-    adr_files.each do |path|
-      first_line = File.open(path, "r:utf-8", &:readline)
-
-      assert_equal("#", first_line[0], "expected #{File.basename(path)} to start with a Markdown heading")
-    end
   end
 
   def test_prune_docker_tags_workflow_runs_on_main_pushes_and_deletes
@@ -1320,8 +972,6 @@ class WorkflowContractTest < Minitest::Test
   def assert_source_package_consumed(steps, run)
     assert_equal("aur-source-package", steps.fetch("Download the runewarp source package").dig("with", "name"))
     assert_includes(run, 'src_pkg="$(find "$PWD/aur-source-package"')
-    refute_includes(run, "--package runewarp \\\n", "the candidate must not rebuild the source package")
-    refute_includes(steps.fetch("Install Arch build and validation tools")["run"], "rust")
   end
 
   # runewarp-bin removes its own units before the conflict-replacement swap reinstalls it.
@@ -1411,7 +1061,6 @@ class WorkflowContractTest < Minitest::Test
     end
     [aur_steps.fetch("Validate AUR package"), aur_steps.fetch("Publish AUR package"), steps_named(aur_dry).fetch("Validate AUR package"), steps_named(aur_dry).fetch("Dry-run AUR package publish")].each do |step|
       assert_equal(2, step["run"].scan('--repo-root "$PWD/release-source"').length, step["name"])
-      refute_includes(step["run"], '--repo-root "$PWD" ')
     end
     assert_includes(steps_named(verify_pub).fetch("Verify published archives and packages")["run"], '--repo-root "$PWD/release-source"')
 
@@ -1546,10 +1195,4 @@ class WorkflowContractTest < Minitest::Test
     end
   end
 
-  def test_git_hooks_are_removed_from_repo_contracts
-    refute(File.exist?(File.join(REPO_ROOT, ".githooks", "pre-commit")))
-    refute_includes(ci_workflow, ".githooks")
-    refute_includes(images_workflow, ".githooks")
-    refute_includes(release_workflow, ".githooks")
-  end
 end

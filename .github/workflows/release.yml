@@ -145,7 +145,6 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RELEASE_COMMIT: ${{ steps.release-source.outputs.release_commit }}
           WORKFLOW_MODE: ${{ steps.release-metadata.outputs.workflow_mode }}
-          EVENT_NAME: ${{ github.event_name }}
         run: ./scripts/release-archives resolve-reuse
 
       - name: Render release notes preview

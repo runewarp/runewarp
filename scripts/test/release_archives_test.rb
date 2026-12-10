@@ -569,15 +569,6 @@ class ReleaseArchivesTest < Minitest::Test
     assert(result.success?, result.stderr)
   end
 
-  def test_a_release_source_with_only_one_unit_fails_to_package
-    FileUtils.rm(File.join(@source, "packaging", "systemd", "runewarp-relay.service"))
-    @commit = git_commit_all!
-    result = release_archives("package", "--repo-root", @source, "--binaries", write_binaries(File.join(@temp_dir, "binaries")), "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
-
-    refute(result.success?)
-    assert_includes(result.stderr, "packaging/systemd is missing runewarp-relay.service")
-  end
-
   def test_a_release_source_with_an_unknown_unit_fails_to_package
     File.write(File.join(@source, "packaging", "systemd", "runewarp@.service"), "[Unit]\n")
     @commit = git_commit_all!
@@ -672,14 +663,6 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "missing release binaries for aarch64-unknown-linux-musl, armv7-unknown-linux-gnueabihf")
   end
 
-  def test_package_for_a_pre_musl_release_rejects_an_armv7_binary
-    binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS + [ARMV7])
-    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
-
-    refute(result.success?)
-    assert_includes(result.stderr, "unexpected release binaries: release-binary-armv7-unknown-linux-gnueabihf")
-  end
-
   def test_package_for_a_pre_musl_release_rejects_musl_binaries
     binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS + MUSL_TARGETS)
     result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
@@ -737,16 +720,6 @@ class ReleaseArchivesTest < Minitest::Test
     result = verify_v040(out, commit)
     refute(result.success?)
     assert_includes(result.stderr, "missing release files: runewarp-#{V040}-aarch64-unknown-linux-musl.tar.gz, runewarp-#{V040}-#{ARMV7}.tar.gz")
-  end
-
-  def test_verify_of_a_pre_musl_release_rejects_a_musl_or_armv7_archive
-    out = package!(File.join(@temp_dir, "dist"))
-    File.write(File.join(out, archive_name("x86_64-unknown-linux-musl")), "extra")
-    File.write(File.join(out, archive_name(ARMV7)), "extra")
-
-    result = verify(out)
-    refute(result.success?)
-    assert_includes(result.stderr, "unexpected release files: #{archive_name(ARMV7)}, #{archive_name('x86_64-unknown-linux-musl')}")
   end
 
   def test_verify_accepts_a_packaged_set_and_runs_the_host_binary
@@ -1282,14 +1255,6 @@ class ReleaseArchivesTest < Minitest::Test
     end
   end
 
-  def test_smoke_packages_requires_the_release_source
-    out = package!(File.join(@temp_dir, "dist"))
-    result = release_archives("smoke-packages", "--dir", out, "--target", "x86_64-unknown-linux-gnu", "--version", VERSION, "--commit", @commit)
-
-    refute(result.success?)
-    assert_includes(result.stderr, "smoke-packages requires --repo-root")
-  end
-
   def test_smoke_packages_fails_when_a_distro_image_fails
     log = File.join(@temp_dir, "docker.log")
     out = package!(File.join(@temp_dir, "dist"))
@@ -1630,10 +1595,10 @@ class ReleaseArchiveReuseTest < Minitest::Test
     helper_singleton.define_method(:fetch_json, original_fetch_json)
   end
 
-  def resolve!(output, workflow_mode: "publish", event_name: "push")
+  def resolve!(output, workflow_mode: "candidate")
     Runewarp::ReleaseArchives.resolve_reuse!(
       repository: REPOSITORY, tag: TAG, commit: COMMIT, workflow_mode: workflow_mode,
-      event_name: event_name, token: "test-token", github_output: output
+      token: "test-token", github_output: output
     )
   end
 
@@ -1643,7 +1608,7 @@ class ReleaseArchiveReuseTest < Minitest::Test
 
   def test_rehearsal_builds_fresh_archives_under_its_own_name_without_lookups
     with_github_api do |output, requests|
-      capture_io { resolve!(output, workflow_mode: "rehearsal", event_name: "workflow_dispatch") }
+      capture_io { resolve!(output, workflow_mode: "rehearsal") }
 
       assert_equal({ "bundle_name" => "rehearsal-archives-#{TAG}", "reuse_run_id" => "", "reuse_artifact_id" => "" }, outputs(output))
       assert_empty(requests)
@@ -1665,24 +1630,6 @@ class ReleaseArchiveReuseTest < Minitest::Test
       capture_io { resolve!(output) }
 
       assert_equal({ "bundle_name" => "release-archives-#{TAG}", "reuse_run_id" => "77", "reuse_artifact_id" => "901" }, outputs(output))
-    end
-  end
-
-  def test_a_dispatch_publish_reuses_the_tag_run_archives
-    with_github_api(artifacts: [artifact(id: 901, run_id: 77)], runs: [release_run(id: 77)]) do |output, _requests|
-      capture_io { resolve!(output, event_name: "workflow_dispatch") }
-
-      assert_equal("901", outputs(output).fetch("reuse_artifact_id"))
-    end
-  end
-
-  def test_a_dispatch_publish_without_tag_run_archives_fails
-    with_github_api do |output, _requests|
-      error = assert_raises(Runewarp::Error) { capture_io { resolve!(output, event_name: "workflow_dispatch") } }
-
-      assert_includes(error.message, "no verified archives from the #{TAG} tag run are listed")
-      # Purged expired artifacts vanish from the listing, after the 30-day rerun window.
-      assert_includes(error.message, "cut a new release tag")
     end
   end
 

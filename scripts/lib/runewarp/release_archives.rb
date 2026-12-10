@@ -1099,18 +1099,16 @@ module Runewarp
     # Byte reuse
 
     # Finds the verified archive bundle an earlier attempt or tag run of this release
-    # uploaded, so a rerun or dispatch reuses those exact bytes instead of rebuilding.
+    # uploaded, so a rerun reuses those exact bytes instead of rebuilding.
     # Only bundles from this repository's own release.yml push run for the tag and
-    # commit count. A dispatch publish never builds, and expired bytes always fail.
-    def resolve_reuse!(repository:, tag:, commit:, workflow_mode:, event_name:, token:, github_output:)
+    # commit count. Expired bytes always fail.
+    def resolve_reuse!(repository:, tag:, commit:, workflow_mode:, token:, github_output:)
       Core.section("Resolving release archive bytes")
       name = bundle_name(workflow_mode, tag)
       Core.write_github_output(github_output, "bundle_name", name)
 
       bundle = workflow_mode == "rehearsal" ? nil : trusted_bundle(repository: repository, name: name, tag: tag, commit: commit, token: token)
       if bundle.nil?
-        Core.die("no verified archives from the #{tag} tag run are listed; if the tag run never uploaded them, rerun its failed jobs (GitHub allows reruns for 30 days); if they expired and were purged, cut a new release tag") if event_name == "workflow_dispatch" && workflow_mode == "publish"
-
         Core.write_github_output(github_output, "reuse_run_id", "")
         Core.write_github_output(github_output, "reuse_artifact_id", "")
         Core.note("Building fresh archives as #{name}")

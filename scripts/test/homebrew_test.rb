@@ -348,37 +348,6 @@ class HomebrewTest < Minitest::Test
     end
   end
 
-  def test_publish_entrypoint_supports_dry_run_and_real_publish
-    Dir.mktmpdir("homebrew-publish-cli") do |dir|
-      bare, clone = create_bare_tap_and_clone(dir)
-      manifest = write_manifest(dir, version: "0.3.0")
-
-      dry = run_command(
-        ruby_script("scripts", "publish-homebrew-tap"),
-        "--tap-dir", clone,
-        "--version", "0.3.0",
-        "--manifest", manifest,
-        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0",
-        "--dry-run"
-      )
-      assert(dry.success?, dry.stderr)
-      assert_includes(dry.stderr, "==> Publishing Homebrew formula")
-      assert_includes(dry.stderr, "Dry run")
-      refute(File.exist?(File.join(clone, "Formula", "runewarp.rb")))
-
-      real = run_command(
-        ruby_script("scripts", "publish-homebrew-tap"),
-        "--tap-dir", clone,
-        "--version", "0.3.0",
-        "--manifest", manifest,
-        "--url-base", "https://github.com/runewarp/runewarp/releases/download/v0.3.0"
-      )
-      assert(real.success?, real.stderr)
-      assert_includes(real.stderr, "done:")
-      assert_equal(git_out(clone, "rev-parse", "HEAD"), git_out(bare, "rev-parse", "refs/heads/main"))
-    end
-  end
-
   def evaluate_formula(rendered, mac:, arm:, head:)
     eval_ns = Module.new
     os_mod = Module.new

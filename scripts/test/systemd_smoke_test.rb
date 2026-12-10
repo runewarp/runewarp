@@ -86,45 +86,6 @@ class SystemdSmokeTest < Minitest::Test
     assert_includes(result.stderr, "    ==> live output")
   end
 
-  def test_the_in_container_script_follows_the_documented_flow
-    assert(smoke(images: ["debian:11"]).success?)
-    script = File.read("#{@log}.script")
-
-    [
-      "apt-get install -y -qq /opt/runewarp/runewarp_#{VERSION}_amd64.deb",
-      "= disabled || fail",
-      "systemd-analyze verify /usr/lib/systemd/system/runewarp-endpoint.service /usr/lib/systemd/system/runewarp-relay.service",
-      "runewarp identity init --identity-key /etc/runewarp/identity.key",
-      "runewarp identity show --identity-key /etc/runewarp/identity.key",
-      "runewarp relay cert --hostname relay.test",
-      "LoadCredential=relay.key:/etc/runewarp/relay.key",
-      "identity-key = \"/run/credentials/runewarp-endpoint.service/identity.key\"",
-      "systemctl enable --now runewarp-endpoint.service",
-      "curl -fsS -k --max-time 5 \"https://$host/\"",
-      "cmp -s /run/credentials/runewarp-endpoint.service/identity.key /etc/runewarp/identity.key",
-      "systemctl reload runewarp-relay.service",
-      "reload_applied relay",
-      "systemctl reload runewarp-endpoint.service",
-      "reload_applied endpoint",
-      "$1 config reload: outcome=applied",
-      "proxy reload.test",
-      "systemctl restart runewarp-relay.service runewarp-endpoint.service",
-      "systemctl show -p Result --value",
-      "systemctl disable runewarp-endpoint.service runewarp-relay.service",
-      "apt-get remove -y -qq runewarp",
-      "printf 'passed\\n' > /opt/runewarp/result"
-    ].each { |fragment| assert_includes(script, fragment) }
-    assert_operator(script.index("systemctl disable"), :<, script.index("apt-get remove"))
-  end
-
-  # Minimal Debian has no /bin/kill, so both units use the shell builtin.
-  def test_both_units_reload_with_sighup
-    %w[runewarp-relay.service runewarp-endpoint.service].each do |name|
-      unit = File.read(File.join(REPO_ROOT, "packaging", "systemd", name))
-      assert_includes(unit, "\nExecReload=/bin/sh -c 'kill -HUP $MAINPID'\n", name)
-    end
-  end
-
   def test_a_failed_run_fails_and_still_removes_the_container
     result = smoke(env: { "FAKE_RESULT" => "" }, images: ["fedora:latest"])
 

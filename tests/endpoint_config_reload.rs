@@ -103,10 +103,25 @@ impl EndpointProcess {
     async fn start(services: &str) -> (Self, TestRelay) {
         let identity = generate_endpoint_identity().unwrap();
         let relay = start_relay(&identity.endpoint_identity).await;
+        let process = Self::launch(&identity, &[&relay], &[&relay], services).await;
+        (process, relay)
+    }
+
+    /// Start `runewarp run` dialing `relays` and trusting each of `trusted`, and wait until it
+    /// is ready. `tunnel_port` is the first dialed Relay's.
+    async fn launch(
+        identity: &common::GeneratedEndpointIdentity,
+        relays: &[&TestRelay],
+        trusted: &[&TestRelay],
+        services: &str,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("relay-ca.pem"),
-            &relay.certificate_pem,
+            trusted
+                .iter()
+                .map(|relay| relay.certificate_pem.as_str())
+                .collect::<String>(),
         )
         .unwrap();
         std::fs::write(
@@ -115,9 +130,10 @@ impl EndpointProcess {
         )
         .unwrap();
         restrict(&directory.path().join("identity.key"));
+        let ports: Vec<_> = relays.iter().map(|relay| relay.tunnel_port).collect();
         std::fs::write(
             directory.path().join("config.toml"),
-            config_toml(relay.tunnel_port, services),
+            relays_config_toml(&ports, services),
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_runewarp"))
@@ -139,10 +155,20 @@ impl EndpointProcess {
             child,
             lines,
             directory,
-            tunnel_port: relay.tunnel_port,
+            tunnel_port: ports[0],
         };
         process.line("endpoint ready", 0).await;
-        (process, relay)
+        process
+    }
+
+    /// How many lines contain `needle` so far.
+    fn count(&self, needle: &str) -> usize {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -197,9 +223,18 @@ impl Drop for EndpointProcess {
 }
 
 fn config_toml(tunnel_port: u16, services: &str) -> String {
+    relays_config_toml(&[tunnel_port], services)
+}
+
+fn relays_config_toml(tunnel_ports: &[u16], services: &str) -> String {
+    let relays = tunnel_ports
+        .iter()
+        .map(|port| format!("\"localhost:{port}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"
-relays = ["localhost:{tunnel_port}"]
+relays = [{relays}]
 ca-file = "relay-ca.pem"
 identity-key = "identity.key"
 {services}
@@ -490,4 +525,73 @@ async fn a_sighup_replaces_terminate_mode_certificates_for_new_streams() {
         .await;
     assert_eq!(field(&rejected, "outcome"), "rejected", "{rejected}");
     visitor(&relay, &moved, "secure.example.test").await;
+}
+
+#[tokio::test]
+async fn a_sighup_dials_added_relays_and_withdraws_removed_ones() {
+    let (certificate, acceptor) = backend_tls();
+    let backend = spawn_tagged_backend(b'A', Some(acceptor)).await;
+    let identity = generate_endpoint_identity().unwrap();
+    let kept = start_relay(&identity.endpoint_identity).await;
+    let removed = start_relay(&identity.endpoint_identity).await;
+    let added = start_relay(&identity.endpoint_identity).await;
+    let app = passthrough("app.example.test", backend);
+    let endpoint = EndpointProcess::launch(
+        &identity,
+        &[&kept, &removed],
+        &[&kept, &removed, &added],
+        &app,
+    )
+    .await;
+    let connected = |relay: &TestRelay| {
+        format!(
+            "endpoint tunnel connection connected: relay-address=localhost:{}",
+            relay.tunnel_port
+        )
+    };
+    let withdrawn = format!(
+        "endpoint tunnel withdrawal confirmed: relay-address=localhost:{}",
+        removed.tunnel_port
+    );
+    endpoint.line(&connected(&kept), 0).await;
+    endpoint.line(&connected(&removed), 0).await;
+    let mut on_kept = visitor(&kept, &certificate, "app.example.test").await;
+    let mut on_removed = visitor(&removed, &certificate, "app.example.test").await;
+
+    let applied = endpoint
+        .reload(
+            &relays_config_toml(&[added.tunnel_port, kept.tunnel_port], &app),
+            0,
+        )
+        .await;
+    assert_eq!(field(&applied, "outcome"), "applied", "{applied}");
+    assert_eq!(field(&applied, "relays-added"), "1", "{applied}");
+    assert_eq!(field(&applied, "relays-removed"), "1", "{applied}");
+    assert_eq!(field(&applied, "services-added"), "0", "{applied}");
+
+    // The added Relay gets a Tunnel connection and routes Visitors.
+    endpoint.line(&connected(&added), 0).await;
+    let mut on_added = visitor(&added, &certificate, "app.example.test").await;
+    assert_eq!(exchange(&mut on_added, b"added").await.unwrap(), b'A');
+
+    // The removed Relay places no new Visitors, while the one it already placed finishes.
+    assert!(
+        try_visitor(&removed, &certificate, "app.example.test")
+            .await
+            .is_none(),
+        "a withdrawn connection takes no new Visitors"
+    );
+    assert_eq!(exchange(&mut on_removed, b"finishing").await.unwrap(), b'A');
+    assert_eq!(
+        endpoint.count(&withdrawn),
+        0,
+        "the Visitor holds the drain open"
+    );
+    drop(on_removed);
+    endpoint.line(&withdrawn, 0).await;
+
+    // The kept Relay's connection never dropped.
+    assert_eq!(exchange(&mut on_kept, b"kept").await.unwrap(), b'A');
+    assert_eq!(endpoint.count(&connected(&kept)), 1);
+    assert_eq!(endpoint.count(&connected(&removed)), 1, "no reconnect");
 }

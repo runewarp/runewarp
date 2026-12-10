@@ -943,6 +943,8 @@ pub struct EndpointConfigReloadChanges {
     pub services_removed: usize,
     pub services_changed: usize,
     pub certificates_replaced: usize,
+    pub relays_added: usize,
+    pub relays_removed: usize,
 }
 
 pub fn endpoint_config_reload_applied(changes: &EndpointConfigReloadChanges) {
@@ -960,6 +962,8 @@ pub fn endpoint_config_reload_applied(changes: &EndpointConfigReloadChanges) {
                     "certificates-replaced",
                     count(changes.certificates_replaced),
                 ),
+                ("relays-added", count(changes.relays_added)),
+                ("relays-removed", count(changes.relays_removed)),
             ],
         ),
     );

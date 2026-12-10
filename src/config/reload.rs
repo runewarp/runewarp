@@ -427,8 +427,9 @@ impl EndpointConfigSource {
     }
 }
 
-/// Every Endpoint key except `service[]` needs a restart, and so does the set of hostnames
-/// Endpoint ACME issues for. Keys are named as in `config.toml`.
+/// Every Endpoint key except `service[]` and Static `relays` needs a restart, and so does the
+/// set of hostnames Endpoint ACME issues for. A Managed Endpoint's `relays` come from Control,
+/// and the file may not set them. Keys are named as in `config.toml`.
 fn endpoint_restart_only_keys(
     running: &EndpointConfig,
     candidate: &EndpointConfig,
@@ -436,14 +437,6 @@ fn endpoint_restart_only_keys(
     let mut keys = RestartOnlyKeys::default();
     let control = |config: &EndpointConfig| config.control.as_ref().map(|c| c.address.clone());
     keys.check("control", &control(running), &control(candidate));
-    // A Managed Endpoint takes its Relay addresses from Control.
-    if running.control.is_none() && candidate.control.is_none() {
-        keys.check(
-            "relays",
-            &running.relay_addresses,
-            &candidate.relay_addresses,
-        );
-    }
     keys.check("ca-file", &running.relay_trust, &candidate.relay_trust);
     keys.check(
         "identity-key",

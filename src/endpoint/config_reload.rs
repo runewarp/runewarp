@@ -1,22 +1,26 @@
 //! Endpoint config reload: build a candidate from the pinned config source off the async worker,
-//! then replace the live Services snapshot with its Services and certificates in one swap.
+//! then apply its Services, certificates and Static Relay addresses together, or nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tokio::sync::oneshot;
 
-use super::{LiveServices, ServicesSnapshot, validate_services};
+use super::{LiveServices, ServicesSnapshot, StaticRelays, validate_services};
 use crate::metrics::EndpointMetrics;
 use crate::startup::ServiceTlsSources;
 use crate::tls_material::LeafTlsMaterial;
 use crate::{
     ConfigReloadOutcome, ConfigReloadRequests, EndpointConfig, EndpointConfigSource,
-    OrderlyShutdown, ServiceConfig, runtime_log,
+    OrderlyShutdown, RelayAddress, ServiceConfig, runtime_log,
 };
 
-/// Applies reload requests to one Endpoint instance's Services snapshot.
+/// Applies reload requests to one Endpoint instance's Services snapshot and, in Static mode,
+/// its address controller.
 pub(crate) struct EndpointConfigReloader {
     services: LiveServices,
+    /// The Static address controller's input. `None` in Managed mode, where Control owns the
+    /// Relay addresses.
+    relays: Option<StaticRelays>,
     tls: ServiceTlsSources,
     metrics: EndpointMetrics,
     source: EndpointConfigSource,
@@ -33,11 +37,18 @@ impl EndpointConfigReloader {
     ) -> Self {
         Self {
             services,
+            relays: None,
             tls,
             metrics,
             source,
             running,
         }
+    }
+
+    /// Apply `relays` edits through the Static address controller.
+    pub(crate) fn with_static_relays(mut self, relays: StaticRelays) -> Self {
+        self.relays = Some(relays);
+        self
     }
 
     /// Serve requests until shutdown starts or `stop` fires. A reload that already started
@@ -92,7 +103,14 @@ impl EndpointConfigReloader {
             &candidate.config.services,
             &candidate.certificates,
         );
-        if changes.is_empty() {
+        let relay_changes = match &self.relays {
+            Some(_) => RelayChanges::between(
+                &self.running.relay_addresses,
+                &candidate.config.relay_addresses,
+            ),
+            None => RelayChanges::default(),
+        };
+        if changes.is_empty() && relay_changes.is_empty() {
             // Keep `running` as is: its Services line up by index with `tls.certificates`,
             // and an equivalent candidate may list them in another order.
             runtime_log::endpoint_config_reload_unchanged();
@@ -107,6 +125,14 @@ impl EndpointConfigReloader {
             Ok(configs) => configs,
             Err(error) => return Some(self.reject(&error)),
         };
+        // Nothing fails past this point but a stopped controller, which is checked first so the
+        // Services and Relay addresses apply together.
+        if !relay_changes.is_empty()
+            && let Some(relays) = &self.relays
+            && !relays.replace(candidate.config.relay_addresses.clone())
+        {
+            return Some(self.reject("the Static address controller has stopped"));
+        }
         self.services
             .replace(ServicesSnapshot::new(services, configs));
         self.tls = tls;
@@ -116,6 +142,8 @@ impl EndpointConfigReloader {
             services_removed: changes.removed,
             services_changed: changes.changed,
             certificates_replaced: changes.certificates_replaced,
+            relays_added: relay_changes.added,
+            relays_removed: relay_changes.removed,
         });
         Some(self.count(ConfigReloadOutcome::Applied))
     }
@@ -181,6 +209,28 @@ impl ServiceChanges {
     }
 }
 
+/// How a reload changes the Static Relay address set. Order does not matter.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RelayChanges {
+    added: usize,
+    removed: usize,
+}
+
+impl RelayChanges {
+    fn between(running: &[RelayAddress], candidate: &[RelayAddress]) -> Self {
+        let running: HashSet<_> = running.iter().collect();
+        let candidate: HashSet<_> = candidate.iter().collect();
+        Self {
+            added: candidate.difference(&running).count(),
+            removed: running.difference(&candidate).count(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// A Service's hostnames in a stable order; `None` for the Catch-all Service.
 fn service_key(service: &ServiceConfig) -> Option<Vec<String>> {
     service.public_hostnames.as_ref().map(|hostnames| {
@@ -196,18 +246,26 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use tokio::sync::mpsc;
+
     use super::EndpointConfigReloader;
+    use crate::endpoint::StaticRelays;
     use crate::metrics::EndpointMetrics;
     use crate::metrics::test_support::sample;
     use crate::{
         ConfigReloadOutcome, EndpointConfigSource, EndpointInstancePrep, EndpointRuntimeArgs,
-        OrderlyShutdown, PublicHostname, RelayHostname, generate_self_signed_relay_certificate,
+        OrderlyShutdown, PublicHostname, RelayAddress, RelayHostname,
+        generate_self_signed_relay_certificate,
     };
 
     fn config_toml(services: &str) -> String {
+        relays_toml(r#"["tunnel.example.test"]"#, services)
+    }
+
+    fn relays_toml(relays: &str, services: &str) -> String {
         format!(
             r#"
-relays = ["tunnel.example.test"]
+relays = {relays}
 identity-key = "identity.key"
 {services}
 "#
@@ -238,6 +296,8 @@ key-file = "secure.key"
         metrics: EndpointMetrics,
         reloader: EndpointConfigReloader,
         shutdown: OrderlyShutdown,
+        /// Relay address sets the reloader handed the Static address controller.
+        relays: mpsc::UnboundedReceiver<Vec<RelayAddress>>,
     }
 
     impl Fixture {
@@ -253,22 +313,35 @@ key-file = "secure.key"
             let running = source.resolve().unwrap();
             let instance = EndpointInstancePrep::prepare(&running).await.unwrap();
             let metrics = instance.stream_budget().metrics().clone();
-            let reloader = instance.config_reloader(source, running);
+            let (static_relays, relays) = StaticRelays::channel();
+            let reloader = instance
+                .config_reloader(source, running)
+                .with_static_relays(static_relays);
             Self {
                 directory,
                 instance,
                 metrics,
                 reloader,
                 shutdown: OrderlyShutdown::new(Duration::ZERO, Duration::ZERO),
+                relays,
             }
         }
 
         fn edit(&self, services: &str) {
-            fs::write(
-                self.directory.path().join("config.toml"),
-                config_toml(services),
-            )
-            .unwrap();
+            self.write(&config_toml(services));
+        }
+
+        fn write(&self, config: &str) {
+            fs::write(self.directory.path().join("config.toml"), config).unwrap();
+        }
+
+        fn applied_relays(&mut self) -> Option<Vec<String>> {
+            self.relays.try_recv().ok().map(|relays| {
+                relays
+                    .iter()
+                    .map(|relay| format!("{}:{}", relay.hostname().as_str(), relay.port()))
+                    .collect()
+            })
         }
 
         async fn reload(&mut self) -> Option<ConfigReloadOutcome> {
@@ -409,6 +482,69 @@ key-file = "secure.key"
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
         assert!(!Arc::ptr_eq(&before, &fixture.secure_tls()));
         assert!(fixture.backend("new.example.test").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_relays_edit_applies_with_the_services_beside_it() {
+        let app = passthrough("app.example.test", 8443);
+        let mut fixture = Fixture::new(&app).await;
+        let relays = r#"["other.example.test:8443", "tunnel.example.test"]"#;
+        fixture.write(&relays_toml(
+            relays,
+            &format!("{app}{}", passthrough("new.example.test", 7443)),
+        ));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(
+            fixture.applied_relays(),
+            Some(vec![
+                "other.example.test:8443".to_owned(),
+                "tunnel.example.test:443".to_owned()
+            ])
+        );
+        assert!(fixture.backend("new.example.test").is_some());
+
+        // Reordering the same addresses changes nothing.
+        fixture.write(&relays_toml(
+            r#"["tunnel.example.test", "other.example.test:8443"]"#,
+            &format!("{app}{}", passthrough("new.example.test", 7443)),
+        ));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
+        assert_eq!(fixture.applied_relays(), None);
+
+        // A relays-only edit applies on its own.
+        fixture.write(&relays_toml(
+            r#"["other.example.test:8443"]"#,
+            &format!("{app}{}", passthrough("new.example.test", 7443)),
+        ));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(
+            fixture.applied_relays(),
+            Some(vec!["other.example.test:8443".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_certificate_rejects_the_relays_edit_beside_it() {
+        let mut fixture = Fixture::new(TERMINATE).await;
+        rotate_certificate(fixture.directory.path(), "other.example.test");
+        fixture.write(&relays_toml(r#"["other.example.test"]"#, TERMINATE));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
+        assert_eq!(fixture.applied_relays(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_address_controller_rejects_the_whole_reload() {
+        let mut fixture = Fixture::new(&passthrough("app.example.test", 8443)).await;
+        fixture.relays.close();
+        fixture.write(&relays_toml(
+            r#"["other.example.test"]"#,
+            &passthrough("new.example.test", 7443),
+        ));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
+        assert_eq!(fixture.backend("new.example.test"), None);
     }
 
     #[tokio::test]

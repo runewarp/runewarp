@@ -283,7 +283,7 @@ The externally observable ingress-admission signal for one **Relay instance**. W
 _Avoid_: Graceful shutdown, tunnel coverage, health
 
 **Placement withdrawal**:
-The terminal, Endpoint-initiated removal of one **Tunnel connection** from new **Visitor** placement during graceful Endpoint shutdown. Already-committed **Visitor streams** may finish; it never withdraws the **Endpoint identity** or other connections.
+The terminal, Endpoint-initiated removal of one **Tunnel connection** from new **Visitor** placement during graceful Endpoint shutdown, or when a **Static mode** config reload removes the connection's **Relay address**. Already-committed **Visitor streams** may finish; it never withdraws the **Endpoint identity** or other connections. Unlike **Retiring**, it cannot be undone.
 _Avoid_: drain, DRAIN_ACK, disconnect
 
 **Withdrawal quiescence**:

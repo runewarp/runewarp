@@ -187,7 +187,16 @@ Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and h
 
 - a stream open before the swap finishes on its old Service: its backend, TLS mode, `proxy-protocol` setting and Terminate-mode certificate
 - a stream accepted after the swap selects its Service from the new snapshot, so a removed hostname is rejected as `no_service`
-- Tunnel connections, their Visitor credit and the stream budget are untouched; a reload never closes a Tunnel connection or resets a stream
+- a reload never resets a stream; Tunnel connections, their Visitor credit and the stream budget are untouched, except for Static Relay addresses as below
+
+A Static Endpoint's reload also replaces its configured Relay addresses through the address controller, in the same apply as the Services snapshot. The controller adds and retires workers by address, as a Managed assignment does, but without its convergence acknowledgement:
+
+- a kept address keeps its worker and Tunnel connections
+- an added address starts a worker that dials it
+- a removed address's worker stops dialing and withdraws each live Tunnel connection from placement, as graceful shutdown does, under a deadline of `graceful-shutdown-duration` from the reload: the Relay places no new Visitors on it, Visitors it already placed finish, and the connection closes once they have or the deadline passes. A Fast shutdown during the withdrawal closes it at once
+- adding a removed address back while it is still withdrawing starts a fresh worker beside the withdrawing one, since a withdrawal cannot be undone
+
+A Managed Endpoint takes its Relay addresses from Control, so a reload never changes them.
 
 Once shutdown starts, pending Endpoint reloads are discarded; a reload that has already begun applying finishes.
 

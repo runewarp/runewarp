@@ -18,8 +18,9 @@ use crate::{EndpointInstancePrep, PreparedEndpoint, RelayAddress};
 
 /// Runs one authenticated Tunnel connection until remote close or process shutdown.
 ///
-/// The argument is the Endpoint-instance [`crate::OrderlyShutdown`]: Graceful withdraws the
-/// connection under its shared deadline, and Fast closes it at once.
+/// The argument is the Endpoint-instance [`crate::OrderlyShutdown`], or in Static mode one per
+/// address that also starts when the address retires: Graceful withdraws the connection under
+/// its deadline, and Fast closes it at once.
 pub type TunnelConnectionRun = Box<
     dyn FnOnce(crate::OrderlyShutdown) -> BoxFuture<'static, Result<(), TunnelConnectionEnd>>
         + Send,

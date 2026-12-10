@@ -57,7 +57,7 @@ impl EndpointRuntime {
 
     /// Apply config reloads from `requests` while running. `source` holds the inputs the
     /// runtime's config was resolved from; each reload re-reads them and replaces the Services
-    /// snapshot. Once shutdown starts, waiting requests are discarded and a reload already
+    /// snapshot and, in Static mode, the Relay addresses. Once shutdown starts, waiting requests are discarded and a reload already
     /// applying finishes.
     pub fn with_config_reloads(
         mut self,
@@ -190,6 +190,10 @@ where
                 .with_graceful_shutdown_duration(settings.graceful_shutdown_duration);
             controller.seed_configured(settings.relay_addresses.clone());
             let shutdown = controller.shutdown_handle();
+            let reloads = reloads.map(|(requests, reloader)| match controller.static_relays() {
+                Some(relays) => (requests, reloader.with_static_relays(relays)),
+                None => (requests, reloader),
+            });
             let _reloads = spawn_reloads(reloads, &shutdown);
 
             let runtime = controller.run();

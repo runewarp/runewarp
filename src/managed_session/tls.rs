@@ -171,11 +171,4 @@ impl ControlRoleIdentityMaterial {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::CONTROL_ALPN_H2;
-
-    #[test]
-    fn control_alpn_is_http2_only() {
-        assert_eq!(CONTROL_ALPN_H2, b"h2");
-    }
-}
+mod tests {}

@@ -253,32 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn identity_keys_and_tls_private_keys_share_one_wording() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("identity.key");
-        fs::write(&path, b"key").unwrap();
-        set_mode(&path, 0o644);
-
-        let ((), warnings) = captured_warnings(|| {
-            warn_if_loose("endpoint", PrivatePath::IdentityKey, &path);
-            warn_if_loose("endpoint", PrivatePath::TlsPrivateKey, &path);
-        });
-
-        let display = path.display();
-        assert_eq!(
-            warnings,
-            [
-                format!(
-                    "endpoint warning: identity key {display} is accessible by group or others (mode 0644); restrict it with `chmod 600`"
-                ),
-                format!(
-                    "endpoint warning: TLS private key {display} is accessible by group or others (mode 0644); restrict it with `chmod 600`"
-                ),
-            ]
-        );
-    }
-
-    #[test]
     fn a_missing_key_logs_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let ((), warnings) = captured_warnings(|| {

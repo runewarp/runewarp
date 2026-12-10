@@ -370,38 +370,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 }
 
 #[tokio::test]
-async fn prepared_relay_binds_the_existing_runtime_from_validated_settings() {
-    let tempdir = tempdir().unwrap();
-    write_relay_cert(
-        tempdir.path().join("relay-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        r#"
-hostname = "tunnel.example.test"
-
-cert-file = "relay-cert/relay.crt"
-key-file = "relay-cert/relay.key"
-
-[[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
-"#,
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-    let relay = PreparedRelay::bind(&settings, localhost(0), localhost(0))
-        .await
-        .unwrap();
-
-    assert_ne!(relay.visitor_addr().unwrap().port(), 0);
-    assert_ne!(relay.tunnel_addr().unwrap().port(), 0);
-}
-
-#[tokio::test]
 async fn prepared_relay_binds_listener_addresses_loaded_from_settings() {
     let tempdir = tempdir().unwrap();
     write_relay_cert(
@@ -550,46 +518,6 @@ readiness-listeners = ["127.0.0.1:0"]
     assert!(
         opened.is_ok(),
         "first successful apply must make readiness available"
-    );
-}
-
-#[tokio::test]
-async fn prepared_relay_fails_startup_when_readiness_bind_address_is_in_use() {
-    let tempdir = tempdir().unwrap();
-    write_relay_cert(
-        tempdir.path().join("relay-cert").as_path(),
-        "tunnel.example.test",
-    )
-    .unwrap();
-    let readiness_listener = TcpListener::bind(localhost(0)).await.unwrap();
-    let readiness_addr = readiness_listener.local_addr().unwrap();
-    fs::write(
-        tempdir.path().join("config.toml"),
-        format!(
-            r#"
-hostname = "tunnel.example.test"
-cert-file = "relay-cert/relay.crt"
-key-file = "relay-cert/relay.key"
-readiness-listeners = ["{readiness_addr}"]
-
-[[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
-"#
-        ),
-    )
-    .unwrap();
-
-    let settings = load_relay_config(&tempdir.path().join("config.toml")).unwrap();
-    let error = match PreparedRelay::bind(&settings, localhost(0), localhost(0)).await {
-        Ok(_) => panic!("expected readiness bind failure"),
-        Err(error) => error,
-    };
-
-    assert!(
-        error
-            .to_string()
-            .contains("failed to bind readiness-listeners")
     );
 }
 

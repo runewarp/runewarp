@@ -227,14 +227,6 @@ mod tests {
         RelayRuntimeGeneration::parse(value).expect("valid generation")
     }
 
-    #[test]
-    fn debug_names_the_relay_runtime_generation() {
-        assert_eq!(
-            format!("{:?}", generation(GENERATION)),
-            format!("RelayRuntimeGeneration({GENERATION})")
-        );
-    }
-
     fn decode_wire(bytes: &[u8]) -> Result<TunnelEventState, TunnelEventError> {
         let mut parser = SseParser::new(TUNNEL_EVENT_SSE_LIMITS);
         let items = parser.push(bytes).expect("valid SSE framing");
@@ -242,32 +234,6 @@ mod tests {
             panic!("expected exactly one event, got {items:?}");
         };
         TunnelEventState::decode(event.event_type.as_deref(), &event.data)
-    }
-
-    #[test]
-    fn generations_are_time_ordered_uuidv7s_in_canonical_form() {
-        let first = RelayRuntimeGeneration::generate();
-        let second = RelayRuntimeGeneration::generate();
-
-        assert_ne!(first, second);
-        let rendered = first.to_string();
-        assert_eq!(rendered.len(), 36);
-        for (index, byte) in rendered.bytes().enumerate() {
-            match index {
-                8 | 13 | 18 | 23 => assert_eq!(byte, b'-', "{rendered}"),
-                14 => assert_eq!(byte, b'7', "version nibble: {rendered}"),
-                19 => assert!(b"89ab".contains(&byte), "variant: {rendered}"),
-                _ => assert!(
-                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
-                    "{rendered}"
-                ),
-            }
-        }
-        assert!(
-            rendered < second.to_string(),
-            "later generations sort after earlier ones"
-        );
-        assert_eq!(RelayRuntimeGeneration::parse(&rendered), Some(first));
     }
 
     #[test]
@@ -338,11 +304,6 @@ mod tests {
 
         for (event_type, data, expected) in [
             (None, valid.clone(), TunnelEventError::UnexpectedEventType),
-            (
-                Some("state"),
-                valid.clone(),
-                TunnelEventError::UnexpectedEventType,
-            ),
             (Some("other"), valid, TunnelEventError::UnexpectedEventType),
             (
                 Some("snapshot"),

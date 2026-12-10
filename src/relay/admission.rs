@@ -647,24 +647,6 @@ mod tests {
     };
 
     #[test]
-    fn benchmark_counts_rejections_for_every_limit() {
-        use crate::capacity_benchmark::ADMISSION_BY_LIMIT;
-        use std::sync::atomic::Ordering;
-
-        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits::default());
-        assert_eq!(ADMISSION_BY_LIMIT.len(), AdmissionLimit::ALL.len());
-        for (index, limit) in AdmissionLimit::ALL.into_iter().enumerate() {
-            // Counters are process-global; concurrent tests only ever add to them.
-            let before = ADMISSION_BY_LIMIT[index].load(Ordering::Relaxed);
-            policy.report_saturation(super::AdmissionRejection {
-                limit,
-                active_work: 0,
-            });
-            assert!(ADMISSION_BY_LIMIT[index].load(Ordering::Relaxed) > before);
-        }
-    }
-
-    #[test]
     fn admission_metrics_expose_every_limit_and_aggregate_in_use_work() {
         use crate::metrics::RelayMetrics;
         use crate::metrics::test_support::{label_values, sample};

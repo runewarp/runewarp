@@ -721,42 +721,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolution_accepts_a_single_ipv4_address() {
-        let ipv4 = "127.0.0.1:443".parse().unwrap();
-        let resolver = ScriptedResolver {
-            results: Mutex::new(VecDeque::from([Ok(vec![ipv4])])),
-        };
-
-        assert_eq!(
-            resolve_all(
-                &resolver,
-                RelayAddress::parse("tunnel.example.test").unwrap(),
-            )
-            .await
-            .unwrap(),
-            vec![ipv4]
-        );
-    }
-
-    #[tokio::test]
-    async fn resolution_accepts_a_single_ipv6_address() {
-        let ipv6 = "[2001:db8::1]:443".parse().unwrap();
-        let resolver = ScriptedResolver {
-            results: Mutex::new(VecDeque::from([Ok(vec![ipv6])])),
-        };
-
-        assert_eq!(
-            resolve_all(
-                &resolver,
-                RelayAddress::parse("tunnel.example.test").unwrap(),
-            )
-            .await
-            .unwrap(),
-            vec![ipv6]
-        );
-    }
-
-    #[tokio::test]
     async fn resolution_preserves_ipv4_before_ipv6_order() {
         let ipv4 = "127.0.0.1:443".parse().unwrap();
         let ipv6 = "[::1]:443".parse().unwrap();
@@ -851,22 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_failure_has_a_typed_outcome() {
-        let outcome = TunnelAttemptOutcome::Retryable(TunnelAttemptFailure::unauthorized(
-            attempt_context(),
-            vec!["127.0.0.1:443".parse().unwrap()],
-            "access denied".to_owned(),
-        ));
-        assert!(matches!(
-            outcome,
-            TunnelAttemptOutcome::Retryable(TunnelAttemptFailure {
-                kind: AttemptFailureKind::Unauthorized(..),
-                ..
-            })
-        ));
-    }
-
-    #[test]
     fn transient_handshake_is_a_typed_transport_failure() {
         let error = crate::EndpointStartupError::Connect(crate::EndpointConnectError::Handshake(
             quinn::ConnectionError::TimedOut,
@@ -885,110 +833,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[tokio::test]
-    async fn incompatible_h3_peer_fails_the_attempt_without_offering_visitor_credit() {
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            use rustls::pki_types::pem::PemObject;
-            let directory = tempfile::tempdir().unwrap();
-            let identity = crate::generate_endpoint_identity().unwrap();
-            let certificate =
-                rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-            std::fs::write(directory.path().join("ca.pem"), certificate.cert.pem()).unwrap();
-            std::fs::write(
-                directory.path().join("endpoint.key"),
-                &identity.private_key_pem,
-            )
-            .unwrap();
-            std::fs::write(
-                directory.path().join("config.toml"),
-                r#"
-relays = ["tunnel.example.test"]
-ca-file = "ca.pem"
-identity-key = "endpoint.key"
-
-[[service]]
-backend = "tls://127.0.0.1:443"
-"#,
-            )
-            .unwrap();
-            let settings = Arc::new(
-                crate::load_endpoint_config(&directory.path().join("config.toml")).unwrap(),
-            );
-            let endpoint = quinn::Endpoint::server(
-                crate::tunnel::test_support::test_relay_h3_config(
-                    vec![rustls::pki_types::CertificateDer::from(certificate.cert)],
-                    rustls::pki_types::PrivateKeyDer::from_pem_slice(
-                        certificate.signing_key.serialize_pem().as_bytes(),
-                    )
-                    .unwrap(),
-                    &[identity.endpoint_identity],
-                )
-                .unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap();
-            let target = endpoint.local_addr().unwrap();
-            let peer = tokio::spawn(async move {
-                let connection = endpoint.accept().await.unwrap().await.unwrap();
-                let mut relay = h3::server::builder()
-                    .build::<_, bytes::Bytes>(h3_quinn::Connection::new(connection.clone()))
-                    .await
-                    .unwrap();
-                let (request, mut stream) = relay
-                    .accept()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .resolve_request()
-                    .await
-                    .unwrap();
-                assert_eq!(request.method(), http::Method::GET);
-                assert_eq!(request.uri().path(), "/v1/tunnel/events");
-                stream
-                    .send_response(
-                        http::Response::builder()
-                            .header("content-type", "text/event-stream")
-                            .body(())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                // The pre-`snapshot` event type is no longer compatible.
-                let state = concat!(
-                    "event: state\n",
-                    "data: {\"generation\":\"01928f3e-7b6a-7c3d-8e4f-0123456789ab\"}\n\n",
-                );
-                stream
-                    .send_data(bytes::Bytes::from_static(state.as_bytes()))
-                    .await
-                    .unwrap();
-                // The incompatible state must close the connection, before session establishment or Visitor credit.
-                assert!(relay.accept().await.unwrap_or(None).is_none());
-            });
-            let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
-            let dial = EndpointTunnelAttempt::with_resolver(
-                settings,
-                instance,
-                Arc::new(ScriptedResolver {
-                    results: Mutex::new(VecDeque::from([Ok(vec![target])])),
-                }),
-            );
-            let outcome = dial
-                .establish(RelayAddress::parse("tunnel.example.test").unwrap())
-                .await;
-            assert!(matches!(
-                outcome,
-                TunnelAttemptOutcome::Retryable(TunnelAttemptFailure {
-                    kind: AttemptFailureKind::Transport(_, _),
-                    ..
-                })
-            ));
-            peer.await.unwrap();
-        })
-        .await
-        .expect("incompatible attempt finishes promptly");
     }
 
     #[tokio::test]

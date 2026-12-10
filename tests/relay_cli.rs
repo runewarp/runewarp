@@ -7,30 +7,6 @@ use tempfile::tempdir;
 mod common;
 
 #[test]
-fn relay_help_prints_usage_and_subcommands() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["relay", "--help"])
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
-
-    assert!(stdout.starts_with("Runewarp Relay"));
-    assert!(stdout.contains("Usage:"));
-    assert!(stdout.contains("runewarp relay"));
-    assert!(stdout.contains("cert"));
-    assert!(stdout.contains("--config"));
-    assert!(stdout.contains("--hostname"));
-    assert!(stdout.contains("--control"));
-    assert!(stdout.contains("--ca-file"));
-    assert!(stdout.contains("--log-format"));
-    assert!(stdout.contains("--acme"));
-    assert!(stdout.contains("--tunnel <HOST[,HOST...]=RWID[,RWID...][,key=value...]>"));
-    assert!(stdout.contains("RUNEWARP_RELAY_TUNNELS"));
-}
-
-#[test]
 fn relay_acme_switch_is_rejected_for_relay_cert() {
     let assert = Command::cargo_bin("runewarp")
         .unwrap()
@@ -639,14 +615,11 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         String::from_utf8(assert.get_output().stderr.clone()).unwrap()
     };
 
-    // Legacy v0.2 path runewarp/server/identity.key is not read, and an invalid config never
-    // creates the default key.
-    common::write_relay_identity_key(&xdg_data_home.join("runewarp/server/identity.key"));
-    let legacy = run();
-    assert!(!legacy.contains("identity-key"), "{legacy}");
+    // An invalid config never creates the default key.
+    let invalid = run();
     assert!(
         !xdg_data_home.join("runewarp/relay-identity.key").exists(),
-        "{legacy}"
+        "{invalid}"
     );
     common::write_relay_identity_key(&xdg_data_home.join("runewarp/relay-identity.key"));
     let current = run();

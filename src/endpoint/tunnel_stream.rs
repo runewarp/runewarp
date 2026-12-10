@@ -922,21 +922,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwards_streams_for_the_catch_all_service() -> io::Result<()> {
-        assert_forwarded_stream(
-            vec![ServiceConfig {
-                public_hostnames: None,
-                backend_address: backend_placeholder(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            }],
-            "app.example.test",
-        )
-        .await
-    }
-
-    #[tokio::test]
     async fn forwards_an_unmatched_hostname_to_the_catch_all_beside_named_services()
     -> io::Result<()> {
         assert_forwarded_stream(

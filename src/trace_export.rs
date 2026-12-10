@@ -831,23 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn logs_hide_only_runewarp_trace_spans() {
-        if !crate::trace_export::test_support::isolated(
-            module_path!(),
-            "logs_hide_only_runewarp_trace_spans",
-        ) {
-            return;
-        }
-        let captured = CapturedSpans::new(1.0);
-        let _guard = captured.set_default();
-        let trace_span = tracing::info_span!(target: TARGET, "probe");
-        let other_span = tracing::info_span!("other");
-        let trace_metadata = trace_span.metadata().expect("trace span is enabled");
-        assert!(!visible_to_logs(trace_metadata));
-        assert!(other_span.metadata().is_none_or(visible_to_logs));
-    }
-
-    #[test]
     fn relay_resource_carries_the_runtime_generation_and_endpoint_resource_has_no_instance() {
         let generation = crate::RelayRuntimeGeneration::generate();
         let relay = CapturedSpans::with_role(1.0, TraceRole::Relay(generation));

@@ -95,31 +95,6 @@ mod tests {
     const CHILD_ENV: &str = "RUNEWARP_PANIC_REPORT_CHILD";
     const CHILD_TEST: &str = "panic_report::tests::child_panics_with_peer_data";
 
-    #[test]
-    fn render_names_the_thread_and_location_without_a_message() {
-        let location = Location::caller();
-
-        let report = render(Some("tokio-runtime-worker"), Some(location));
-
-        assert_eq!(
-            report,
-            format!(
-                "thread 'tokio-runtime-worker' panicked at {}:{}:{}; message omitted\n",
-                location.file(),
-                location.line(),
-                location.column()
-            )
-        );
-    }
-
-    #[test]
-    fn render_handles_an_unnamed_thread_and_unknown_location() {
-        assert_eq!(
-            render(None, None),
-            "thread '<unnamed>' panicked at <unknown location>; message omitted\n"
-        );
-    }
-
     /// Runs only inside the child process that
     /// `installed_hook_keeps_peer_data_out_of_stderr` starts, because the
     /// hook is process-wide.

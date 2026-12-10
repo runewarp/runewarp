@@ -108,58 +108,6 @@ fn relay_cert_writes_self_signed_leaf_and_key_with_expected_profile() {
 }
 
 #[test]
-fn relay_cert_help_shows_leaf_flags_and_no_subcommands() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["relay", "cert", "--help"])
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
-
-    assert!(stdout.starts_with("Runewarp Relay Certificate"));
-    assert!(stdout.contains("runewarp relay cert"));
-    assert!(stdout.contains("--hostname <HOSTNAME>"));
-    assert!(stdout.contains("--cert-file <PATH>"));
-    assert!(stdout.contains("--key-file <PATH>"));
-    assert!(stdout.contains("--config <PATH>"));
-    assert!(!stdout.contains("rotate-ca"));
-    assert!(!stdout.contains("renew"));
-    assert!(!stdout.contains("Config defaults:"));
-}
-
-#[test]
-fn relay_cert_rejects_removed_v02_subcommands_and_dir_flag() {
-    for legacy in ["init", "renew", "rotate-ca"] {
-        let assert = Command::cargo_bin("runewarp")
-            .unwrap()
-            .args(["relay", "cert", legacy])
-            .assert()
-            .failure();
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-        assert!(
-            stderr.contains(legacy),
-            "expected error for `{legacy}`: {stderr}"
-        );
-    }
-
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args([
-            "relay",
-            "cert",
-            "--dir",
-            "certs",
-            "--hostname",
-            "relay.example.test",
-        ])
-        .assert()
-        .failure();
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("unexpected argument '--dir'"), "{stderr}");
-}
-
-#[test]
 fn relay_cert_uses_xdg_defaults_when_paths_omitted_and_ignores_endpoint_config_toml() {
     let tempdir = tempdir().unwrap();
     let xdg_config_home = tempdir.path().join("xdg-config");

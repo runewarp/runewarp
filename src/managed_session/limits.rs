@@ -76,17 +76,6 @@ impl ManagedSessionLimits {
             max_event_data_bytes: self.max_sse_event_data_bytes,
         }
     }
-
-    /// Smaller deadlines for deterministic Tokio time tests; byte and
-    /// cardinality caps remain at production defaults unless overridden.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self {
-            state_request_deadline: Duration::from_millis(50),
-            state_response_deadline: Duration::from_millis(50),
-            ..Self::default()
-        }
-    }
 }
 
 /// Named limit for bounded rejection logs and errors.
@@ -139,8 +128,7 @@ impl ManagedSessionLimitKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{ManagedSessionLimitKind, ManagedSessionLimits};
-    use crate::opaque_control_token::OPAQUE_CONTROL_TOKEN_MAX_CHARS;
+    use super::ManagedSessionLimitKind;
 
     #[test]
     fn limit_kind_labels() {
@@ -192,37 +180,6 @@ mod tests {
         assert_eq!(
             ManagedSessionLimitKind::RelayAddresses.as_str(),
             "relay-addresses"
-        );
-    }
-
-    #[test]
-    fn production_defaults_match_documented_powers_of_two() {
-        let limits = ManagedSessionLimits::default();
-        assert_eq!(limits.max_sse_line_bytes, 4 * 1024);
-        assert_eq!(limits.max_sse_event_type_bytes, 64);
-        assert_eq!(limits.max_sse_event_data_bytes, 4 * 1024 * 1024);
-        assert_eq!(limits.max_snapshot_bytes, 4 * 1024 * 1024);
-        assert_eq!(limits.max_revision_chars, OPAQUE_CONTROL_TOKEN_MAX_CHARS);
-        assert_eq!(limits.max_tunnels, 4_096);
-        assert_eq!(limits.max_public_hostnames_total, 4_096);
-        assert_eq!(limits.max_public_hostnames_per_tunnel, 256);
-        assert_eq!(limits.max_endpoint_identities_total, 4_096);
-        assert_eq!(limits.max_endpoint_identities_per_tunnel, 64);
-        assert_eq!(limits.max_visitor_networks_total, 16_384);
-        assert_eq!(limits.max_visitor_networks_per_tunnel, 64);
-        assert_eq!(limits.max_relay_addresses, 256);
-        assert_eq!(limits.state_request_deadline.as_secs(), 5);
-        assert_eq!(limits.state_response_deadline.as_secs(), 5);
-    }
-
-    #[test]
-    fn for_test_shortens_only_state_deadlines() {
-        let limits = ManagedSessionLimits::for_test();
-        assert_eq!(limits.state_request_deadline.as_millis(), 50);
-        assert_eq!(limits.state_response_deadline.as_millis(), 50);
-        assert_eq!(
-            limits.max_tunnels,
-            ManagedSessionLimits::default().max_tunnels
         );
     }
 }

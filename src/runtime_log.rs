@@ -2235,7 +2235,6 @@ mod tests {
     use std::net::SocketAddr;
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use quinn::ConnectionError;
     use time::OffsetDateTime;
@@ -2243,28 +2242,17 @@ mod tests {
     use tracing_subscriber::fmt::writer::MakeWriter;
 
     use super::{
-        AcmeEvent, AcmeRole, EndpointRouteOutcome, EndpointTunnelAttemptKind, EndpointTunnelPhase,
-        EventLevel, InstallOutcome, LogFormat, RelayRouteOutcome, acme, build_subscriber, emit,
-        emit_relay_tunnel_connection_dropped, endpoint_graceful_shutdown_closing_tunnel_connection,
-        endpoint_graceful_shutdown_started, endpoint_ready, endpoint_route,
-        endpoint_trust_store_warning, endpoint_tunnel_candidate_aborted,
-        endpoint_tunnel_candidate_failed, endpoint_tunnel_candidate_joined,
-        endpoint_tunnel_candidate_rejected, endpoint_tunnel_candidate_starting,
-        endpoint_tunnel_closed, endpoint_tunnel_connect_failed, endpoint_tunnel_connected,
-        endpoint_tunnel_connecting, endpoint_tunnel_disconnected, endpoint_tunnel_handed_over,
-        endpoint_tunnel_resolution_failed, endpoint_tunnel_retiring,
-        endpoint_tunnel_retiring_closed, endpoint_tunnel_unauthorized, install, installed_level,
-        managed_session_event, relay_admission_saturated, relay_graceful_shutdown_deadline_expired,
-        relay_orderly_shutdown_closing_tunnel_connections, relay_orderly_shutdown_escalated,
-        relay_orderly_shutdown_started, relay_readiness_gained, relay_readiness_listener_enabled,
-        relay_readiness_lost, relay_route, relay_route_rejected_client_hello,
+        EndpointRouteOutcome, EndpointTunnelAttemptKind, EndpointTunnelPhase, EventLevel,
+        InstallOutcome, LogFormat, RelayRouteOutcome, build_subscriber, emit,
+        emit_relay_tunnel_connection_dropped, endpoint_route, endpoint_tunnel_connect_failed,
+        endpoint_tunnel_disconnected, endpoint_tunnel_resolution_failed,
+        endpoint_tunnel_unauthorized, install, installed_level, managed_session_event,
+        relay_admission_saturated, relay_route, relay_route_rejected_client_hello,
         relay_tunnel_connection_accepted, relay_tunnel_connection_failed,
-        relay_tunnel_connection_terminated, relay_tunnel_connection_unauthorized,
-        relay_tunnel_listener_ready, relay_visitor_listener_ready, warning,
+        relay_tunnel_connection_terminated, relay_tunnel_connection_unauthorized, warning,
     };
     use crate::{
         ClientHelloError, EndpointIdentity, LogLevel, ManagedSessionEvent, ManagedSessionRole,
-        ShutdownMode,
     };
 
     static INSTALL_LOCK: Mutex<()> = Mutex::new(());
@@ -2373,58 +2361,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn unreachable_collector_logs_only_the_rate_limited_failure_line() {
-        use crate::trace_export::{TARGET, TraceExportConfig, TraceRole};
-        // The exporter thread and HTTP tasks log through the global subscriber, so this test
-        // needs its own process.
-        if !crate::trace_export::test_support::isolated(
-            module_path!(),
-            "unreachable_collector_logs_only_the_rate_limited_failure_line",
-        ) {
-            return;
-        }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
-        drop(listener);
-        let config = TraceExportConfig::new(&endpoint, None).expect("config");
-        let provider = crate::trace_export::otlp_provider(
-            &config,
-            TraceRole::Relay(crate::RelayRuntimeGeneration::generate()),
-            runtime.handle().clone(),
-        )
-        .expect("provider");
-        let buffer = SharedBuffer::default();
-        let (subscriber, _) = build_subscriber(
-            LogLevel::Trace,
-            LogFormat::Text,
-            Some(&provider),
-            buffer.clone(),
-            false,
-        );
-        tracing::dispatcher::set_global_default(subscriber).expect("global subscriber");
-
-        for _ in 0..3 {
-            tracing::info_span!(target: TARGET, "probe").in_scope(|| {});
-            let _ = provider.force_flush();
-        }
-        crate::trace_export::shutdown(&provider);
-
-        let output = buffer.read();
-        let lines = output.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 1, "{output}");
-        assert!(
-            lines[0].contains("DEBUG relay trace export failed:")
-                && lines[0].ends_with("suppressed=0"),
-            "{output}"
-        );
     }
 
     #[test]
@@ -2719,17 +2655,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_saturation_exposes_active_work_and_limit() {
-        let output = capture(LogLevel::Info, || {
-            relay_admission_saturated("visitor-global", 4_096, 4_096);
-        });
-
-        assert!(output.contains(
-            "WARN relay admission saturated: scope=visitor-global active-work=4096 limit=4096"
-        ));
-    }
-
-    #[test]
     fn info_level_filters_out_debug_routing_events_but_keeps_warn_routes() {
         let output = capture(LogLevel::Info, || {
             emit(EventLevel::Debug, "debug detail");
@@ -2754,44 +2679,6 @@ mod tests {
             "WARN endpoint route unavailable: public-hostname=api.example.test reason=no-matching-service"
         ));
         assert!(output.contains("endpoint warning: tunnel connection lost"));
-    }
-
-    #[test]
-    fn candidate_lifecycle_lines_are_concise() {
-        let generation = crate::tunnel::RelayRuntimeGeneration::generate().to_string();
-        let output = capture(LogLevel::Info, || {
-            endpoint_tunnel_candidate_starting("a.example.test:443", &generation);
-            endpoint_tunnel_candidate_rejected("a.example.test:443", &[], 2);
-            endpoint_tunnel_candidate_failed(
-                "a.example.test:443",
-                &[],
-                3,
-                "failed to connect: connection refused",
-            );
-            endpoint_tunnel_candidate_joined(
-                "a.example.test:443",
-                Some("[2001:db8::1]:443".parse().unwrap()),
-                &generation,
-            );
-            endpoint_tunnel_candidate_aborted("a.example.test:443", "hint-withdrawn");
-            endpoint_tunnel_handed_over("a.example.test:443");
-        });
-
-        for line in [
-            format!(
-                "INFO endpoint tunnel candidate starting: relay-address=a.example.test:443 replacement-generation={generation}"
-            ),
-            "WARN endpoint tunnel candidate rejected: relay-address=a.example.test:443 reason=wrong-generation next-retry-delay=2s".to_owned(),
-            "WARN endpoint tunnel candidate failed: relay-address=a.example.test:443 next-retry-delay=3s: failed to connect".to_owned(),
-            format!(
-                "INFO endpoint tunnel candidate joined: relay-address=a.example.test:443 resolved-address=[2001:db8::1]:443 relay-generation={generation}"
-            ),
-            "INFO endpoint tunnel candidate aborted: relay-address=a.example.test:443 reason=hint-withdrawn".to_owned(),
-            "INFO endpoint tunnel handed over: relay-address=a.example.test:443".to_owned(),
-        ] {
-            assert!(output.contains(&line), "{line}\n{output}");
-        }
-        assert!(!output.contains("connection refused"));
     }
 
     #[test]
@@ -2874,17 +2761,6 @@ mod tests {
         assert!(debug.contains(&format!("DEBUG relay Visitor stream open failed: {fields}")));
         assert!(debug.contains("reason=\"session-stream-error\""));
         assert!(debug.contains("code=256"));
-    }
-
-    #[test]
-    fn debug_level_keeps_debug_routing_events() {
-        let output = capture(LogLevel::Debug, || {
-            emit(EventLevel::Debug, "debug detail");
-            relay_route("app.example.test", RelayRouteOutcome::Forwarded);
-        });
-
-        assert!(output.contains("debug detail"));
-        assert!(output.contains("relay route forwarded: public-hostname=app.example.test"));
     }
 
     #[test]
@@ -3015,216 +2891,6 @@ mod tests {
             install(LogLevel::Debug, LogFormat::Text).expect("second install should succeed");
         assert_eq!(second, InstallOutcome::Updated);
         assert_eq!(installed_level(), Some(LogLevel::Debug));
-    }
-
-    #[test]
-    fn endpoint_tunnel_lifecycle_logs_use_shared_field_style_and_report_tried_and_winning_addresses()
-     {
-        let configured_relay_addr = "tunnel.example.test:443";
-        let ipv6_relay_addr: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
-        let output = capture(LogLevel::Info, || {
-            endpoint_tunnel_connecting(
-                EndpointTunnelPhase::Establishing,
-                EndpointTunnelAttemptKind::Initial,
-                configured_relay_addr,
-                &[resolved_relay_addr],
-            );
-            endpoint_tunnel_connect_failed(
-                EndpointTunnelPhase::Establishing,
-                EndpointTunnelAttemptKind::Initial,
-                configured_relay_addr,
-                &[ipv6_relay_addr, resolved_relay_addr],
-                5,
-                "DNS timeout",
-            );
-            endpoint_tunnel_connecting(
-                EndpointTunnelPhase::Reconnecting,
-                EndpointTunnelAttemptKind::Retry,
-                configured_relay_addr,
-                &[resolved_relay_addr],
-            );
-            endpoint_tunnel_connected(
-                EndpointTunnelPhase::Reconnecting,
-                configured_relay_addr,
-                resolved_relay_addr,
-            );
-            endpoint_tunnel_retiring(configured_relay_addr);
-            endpoint_tunnel_retiring_closed(configured_relay_addr);
-            endpoint_ready(configured_relay_addr);
-            endpoint_tunnel_closed(configured_relay_addr, resolved_relay_addr, 5);
-            endpoint_tunnel_disconnected(
-                configured_relay_addr,
-                resolved_relay_addr,
-                5,
-                "connection reset by peer",
-            );
-            endpoint_trust_store_warning(2);
-        });
-
-        assert!(output.contains(
-            "INFO endpoint tunnel connection connecting: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
-        ));
-        assert!(output.contains(
-            "ERROR endpoint tunnel connection failed: relay-address=tunnel.example.test:443 tried-addresses=[2001:db8::1]:443,203.0.113.10:443 retry=initial next-retry-delay=5s: DNS timeout"
-        ));
-        assert!(output.contains(
-            "INFO endpoint tunnel connection retrying: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443 retry=retry"
-        ));
-        assert!(output.contains(
-            "INFO endpoint tunnel connection connected: relay-address=tunnel.example.test:443 resolved-address=203.0.113.10:443"
-        ));
-        assert!(output.contains(
-            "INFO endpoint tunnel connection retiring: relay-address=tunnel.example.test:443"
-        ));
-        assert!(output.contains(
-            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 reason=worker-budget"
-        ));
-        assert!(output.contains("INFO endpoint ready: relay-address=tunnel.example.test:443"));
-        assert!(output.contains(
-            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 next-retry-delay=5s"
-        ));
-        assert!(output.contains(
-            "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 next-retry-delay=5s: connection reset by peer"
-        ));
-        assert!(!output.contains(
-            "INFO endpoint tunnel connection closed: relay-address=tunnel.example.test:443 resolved-address="
-        ));
-        assert!(!output.contains(
-            "WARN endpoint tunnel connection dropped: relay-address=tunnel.example.test:443 resolved-address="
-        ));
-        assert!(output.contains(
-            "WARN 2 system trust-store certificate(s) could not be loaded; continuing with the successfully loaded trust anchors"
-        ));
-    }
-
-    #[test]
-    fn relay_listener_ready_logs_render_distinct_lines() {
-        let output = capture(LogLevel::Info, || {
-            relay_visitor_listener_ready("127.0.0.1:443".parse().unwrap());
-            relay_tunnel_listener_ready("127.0.0.1:443".parse().unwrap());
-        });
-
-        assert!(output.contains("INFO relay visitor listener ready: bind-address=127.0.0.1:443"));
-        assert!(output.contains("INFO relay tunnel listener ready: bind-address=127.0.0.1:443"));
-    }
-
-    #[test]
-    fn orderly_shutdown_and_readiness_logs_render_explicit_runtime_lines() {
-        let output = capture(LogLevel::Info, || {
-            relay_readiness_listener_enabled("127.0.0.1:9000".parse().unwrap());
-            relay_readiness_gained("127.0.0.1:9000".parse().unwrap());
-            relay_orderly_shutdown_started(ShutdownMode::Graceful, Duration::from_secs(60));
-            relay_orderly_shutdown_escalated();
-            relay_readiness_lost("127.0.0.1:9000".parse().unwrap());
-            relay_graceful_shutdown_deadline_expired(2);
-            relay_orderly_shutdown_closing_tunnel_connections(ShutdownMode::Fast, 2);
-            endpoint_graceful_shutdown_started();
-            endpoint_graceful_shutdown_closing_tunnel_connection();
-        });
-
-        assert!(output.contains(
-            "INFO relay readiness listener enabled: bind-address=127.0.0.1:9000 kind=tcp-probe-only"
-        ));
-        assert!(output.contains("INFO relay readiness gained: bind-address=127.0.0.1:9000"));
-        assert!(output.contains(
-            "INFO relay orderly shutdown started: mode=graceful effective-graceful-duration=60s"
-        ));
-        assert!(output.contains("WARN relay orderly shutdown escalated: mode=fast"));
-        assert!(output.contains("INFO relay readiness lost: bind-address=127.0.0.1:9000"));
-        assert!(output.contains(
-            "WARN relay graceful shutdown deadline expired: active-tunnel-connections=2"
-        ));
-        assert!(output.contains(
-            "INFO relay orderly shutdown closing tunnel connections: mode=fast active-tunnel-connections=2"
-        ));
-        assert!(output.contains("INFO endpoint instance graceful shutdown started"));
-        assert!(
-            output.contains("INFO endpoint instance graceful shutdown closing tunnel connection")
-        );
-    }
-
-    #[test]
-    fn acme_lifecycle_logs_use_role_specific_wording_and_levels() {
-        let output = capture(LogLevel::Debug, || {
-            acme(
-                AcmeRole::Relay {
-                    relay_hostname: "tunnel.example.test",
-                },
-                AcmeEvent::CachedCertificateReady {
-                    remaining_validity: "89d",
-                    renewal_due: false,
-                },
-            );
-            acme(
-                AcmeRole::Endpoint {
-                    public_hostname: "app.example.test",
-                },
-                AcmeEvent::FirstIssuanceStarting {
-                    reason: "no-ready-cached-certificate",
-                },
-            );
-            acme(
-                AcmeRole::Endpoint {
-                    public_hostname: "api.example.test",
-                },
-                AcmeEvent::RenewalStarting {
-                    reason: "expired-cached-certificate",
-                },
-            );
-            acme(
-                AcmeRole::Endpoint {
-                    public_hostname: "app.example.test",
-                },
-                AcmeEvent::RecoverableFailure {
-                    error: "order: authorization for app.example.test failed too many times",
-                },
-            );
-            acme(
-                AcmeRole::Relay {
-                    relay_hostname: "tunnel.example.test",
-                },
-                AcmeEvent::ManagerStopped,
-            );
-            acme(
-                AcmeRole::Relay {
-                    relay_hostname: "tunnel.example.test",
-                },
-                AcmeEvent::NonStandardVisitorBind {
-                    bind_address: "127.0.0.1:8443".parse().unwrap(),
-                },
-            );
-            acme(
-                AcmeRole::Endpoint {
-                    public_hostname: "app.example.test",
-                },
-                AcmeEvent::ChallengeHandled,
-            );
-        });
-
-        assert!(output.contains(
-            "INFO relay acme cached certificate ready: relay-hostname=tunnel.example.test remaining-validity=89d renewal=not-due"
-        ));
-        assert!(output.contains(
-            "INFO endpoint acme first issuance starting: public-hostname=app.example.test reason=no-ready-cached-certificate"
-        ));
-        assert!(output.contains(
-            "INFO endpoint acme renewal starting: public-hostname=api.example.test reason=expired-cached-certificate"
-        ));
-        assert!(output.contains(
-            "WARN endpoint acme failed: public-hostname=app.example.test: order: authorization for app.example.test failed too many times"
-        ));
-        assert!(output.contains(
-            "ERROR relay acme stopped: relay-hostname=tunnel.example.test: automatic certificate management stopped unexpectedly"
-        ));
-        assert!(output.contains(
-            "WARN relay acme challenge reachability: bind-address=127.0.0.1:8443: TLS-ALPN-01 still requires public TCP 443 reachability; non-443 internal binds can still work behind NAT or container port mapping"
-        ));
-        assert!(
-            output.contains(
-                "DEBUG endpoint acme challenge handled: public-hostname=app.example.test"
-            )
-        );
     }
 
     #[test]

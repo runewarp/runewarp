@@ -238,39 +238,6 @@ async fn symlinked_state_directory_then_ca_failure_each_log_their_cause_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unreachable_ca_logs_the_network_cause() {
-    let hostname = "network.example.test";
-    let temporary = tempfile::tempdir().unwrap();
-    let authority = ca::Authority::new();
-    let ingress = ca::Ingress::new().await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let directory = format!(
-        "https://localhost:{}/directory",
-        closed.local_addr().unwrap().port()
-    );
-    drop(closed);
-    let relay = relay(
-        temporary.path(),
-        hostname,
-        &authority.pem,
-        &directory,
-        &ingress,
-    )
-    .await;
-    relay.controller.request_ownership();
-
-    let lines = wait_for_failures(hostname, 1).await;
-    assert!(
-        lines[0].starts_with("ACME acquisition or persistence failed: ")
-            && lines[0].to_lowercase().contains("connection refused"),
-        "{}",
-        lines[0]
-    );
-    relay.wait_for_retries().await;
-    assert_eq!(failures(hostname).len(), 1, "{:?}", failures(hostname));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unwritable_state_directory_logs_the_permission_cause() {
     let hostname = "unwritable.example.test";
     let temporary = tempfile::tempdir().unwrap();

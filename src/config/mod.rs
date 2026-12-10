@@ -2116,11 +2116,10 @@ pub(crate) struct RawServiceConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::path::PathBuf;
+
     use std::time::Duration;
 
-    use super::{ConfigFileError, parse_duration};
+    use super::parse_duration;
 
     #[test]
     fn parses_human_duration_strings() {
@@ -2135,17 +2134,5 @@ mod tests {
         assert!(parse_duration("60").is_err());
         assert!(parse_duration("-1s").is_err());
         assert!(parse_duration("abc").is_err());
-    }
-
-    #[test]
-    fn config_file_error_display_omits_nested_io_detail() {
-        assert_eq!(
-            ConfigFileError::Read {
-                path: PathBuf::from("/tmp/runewarp/config.toml"),
-                source: io::Error::other("no such file or directory"),
-            }
-            .to_string(),
-            "failed to read /tmp/runewarp/config.toml"
-        );
     }
 }

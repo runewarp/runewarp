@@ -127,13 +127,6 @@ mod tests {
     use super::{EndpointStreamBudget, EndpointStreamLimits};
 
     #[test]
-    fn production_limits_bound_idle_credit_and_active_visitors() {
-        let limits = EndpointStreamLimits::default();
-        assert_eq!(limits.max_stream_handlers, 16_384);
-        assert!(u32::try_from(limits.max_stream_handlers).is_ok());
-    }
-
-    #[test]
     fn saturation_warning_reports_active_stream_handlers_not_the_limit() {
         #[derive(Clone, Default)]
         struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

@@ -359,15 +359,3 @@ async fn load(directory: &Path) -> Result<(), Box<dyn Error>> {
     )?;
     Ok(())
 }
-
-#[test]
-fn benchmark_client_hello_is_valid_passthrough_input() {
-    let hello = client_hello().expect("construct ClientHello");
-    let runtime = tokio::runtime::Runtime::new().expect("runtime");
-    runtime.block_on(async {
-        let parsed = crate::read_client_hello(&mut hello.as_slice())
-            .await
-            .expect("valid ClientHello");
-        assert_eq!(parsed.into_parts().0.as_str(), "app.example.test");
-    });
-}

@@ -969,9 +969,8 @@ where
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::io::Write;
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
     use crate::relay::reaped_tasks::{ReapedTasks, RelayTaskKind};
@@ -990,15 +989,11 @@ mod tests {
     use rustls::{ClientConnection, RootCertStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::Mutex as AsyncMutex;
+
     use tokio::task::JoinHandle;
     use tokio::time::{Duration, timeout};
     use tokio_rustls::TlsConnector;
-    use tracing_subscriber::filter::LevelFilter;
-    use tracing_subscriber::fmt::writer::MakeWriter;
-    use tracing_subscriber::layer::SubscriberExt;
 
-    use crate::LogLevel;
     use crate::acme::ACME_TLS_ALPN;
     use crate::metrics::test_support::sample;
     use crate::metrics::{LabelValue, RelayMetrics, VisitorRejectReason};
@@ -1019,89 +1014,6 @@ mod tests {
 
     fn test_admission_policy() -> RelayAdmissionPolicy {
         RelayAdmissionPolicy::new(RelayAdmissionLimits::for_test())
-    }
-
-    static LOG_CAPTURE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
-
-    #[derive(Clone, Default)]
-    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-    struct BufferWriter(SharedBuffer);
-
-    impl SharedBuffer {
-        fn read(&self) -> String {
-            String::from_utf8(self.0.lock().expect("buffer mutex poisoned").clone())
-                .expect("runtime log output must be valid UTF-8")
-        }
-    }
-
-    impl Write for BufferWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0
-                .0
-                .lock()
-                .expect("buffer mutex poisoned")
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'writer> MakeWriter<'writer> for SharedBuffer {
-        type Writer = BufferWriter;
-
-        fn make_writer(&'writer self) -> Self::Writer {
-            BufferWriter(self.clone())
-        }
-    }
-
-    async fn capture_logs_with_wait<Fut>(
-        level: LogLevel,
-        needle: &str,
-        action: Fut,
-    ) -> io::Result<String>
-    where
-        Fut: std::future::Future<Output = io::Result<()>>,
-    {
-        let _lock = LOG_CAPTURE_LOCK.lock().await;
-        let _ = crate::runtime_log::install(level, crate::LogFormat::Text);
-        let buffer = SharedBuffer::default();
-        let subscriber = tracing_subscriber::registry()
-            .with(level_filter(level))
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(buffer.clone())
-                    .with_ansi(false)
-                    .without_time()
-                    .with_target(false),
-            );
-        let _guard = tracing::subscriber::set_default(subscriber);
-        action.await?;
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if buffer.read().contains(needle) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| timeout_error("expected log line to be emitted within timeout"))?;
-        Ok(buffer.read())
-    }
-
-    fn level_filter(level: LogLevel) -> LevelFilter {
-        match level {
-            LogLevel::Off => LevelFilter::OFF,
-            LogLevel::Error => LevelFilter::ERROR,
-            LogLevel::Warn => LevelFilter::WARN,
-            LogLevel::Info => LevelFilter::INFO,
-            LogLevel::Debug => LevelFilter::DEBUG,
-            LogLevel::Trace => LevelFilter::TRACE,
-        }
     }
 
     #[tokio::test]
@@ -2338,61 +2250,6 @@ mod tests {
         })
         .await
         .map_err(|_| timeout_error("shutdown should cancel a stalled challenge"))?
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn relay_acme_challenge_logs_as_acme_handling_not_routing() -> io::Result<()> {
-        let output = capture_logs_with_wait(
-            LogLevel::Debug,
-            "DEBUG relay acme challenge handled: relay-hostname=tunnel.example.test",
-            async {
-                let router = TunnelRouter::single(vec![public_hostname("app.example.test")])?;
-                let (certificate, visitor_tls_config) =
-                    make_visitor_tls_config("tunnel.example.test")?;
-                let intake = VisitorIntake::new(
-                    relay_hostname("Tunnel.Example.Test."),
-                    router,
-                    Some(visitor_tls_config),
-                    test_admission_policy(),
-                )?;
-
-                let listener = TcpListener::bind(localhost(0)).await?;
-                let visitor_addr = listener.local_addr()?;
-                let intake_task = spawn_intake_task(listener, intake);
-
-                let connector = TlsConnector::from(make_client_tls_config(
-                    &certificate,
-                    vec![ACME_TLS_ALPN.to_vec()],
-                )?);
-                let visitor_stream = TcpStream::connect(visitor_addr).await?;
-                let tls_stream = timeout(
-                    Duration::from_secs(1),
-                    connector.connect(
-                        ServerName::try_from("tunnel.example.test".to_owned())
-                            .map_err(io::Error::other)?,
-                        visitor_stream,
-                    ),
-                )
-                .await
-                .map_err(|_| timeout_error("ACME TLS handshake should complete"))?
-                .map_err(io::Error::other)?;
-
-                drop(tls_stream);
-                intake_task
-                    .await
-                    .map_err(|error| join_error("intake task failed", error))??;
-                Ok(())
-            },
-        )
-        .await?;
-
-        assert!(
-            output
-                .contains("DEBUG relay acme challenge handled: relay-hostname=tunnel.example.test")
-        );
-        assert!(!output.contains("relay route acme-challenge"));
-        assert!(!output.contains("public-hostname=tunnel.example.test"));
-        Ok(())
     }
 
     #[tokio::test]

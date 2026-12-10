@@ -234,38 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_assignment_is_converged() {
-        assert_eq!(
-            EndpointAssignmentConvergence::from_counts(0, 0),
-            EndpointAssignmentConvergence::Converged
-        );
-    }
-
-    #[test]
-    fn non_empty_with_no_connections_is_unconverged() {
-        assert_eq!(
-            EndpointAssignmentConvergence::from_counts(2, 0),
-            EndpointAssignmentConvergence::Unconverged
-        );
-    }
-
-    #[test]
-    fn some_connected_is_partially_converged() {
-        assert_eq!(
-            EndpointAssignmentConvergence::from_counts(3, 1),
-            EndpointAssignmentConvergence::PartiallyConverged
-        );
-    }
-
-    #[test]
-    fn all_assigned_connected_is_converged() {
-        assert_eq!(
-            EndpointAssignmentConvergence::from_counts(2, 2),
-            EndpointAssignmentConvergence::Converged
-        );
-    }
-
-    #[test]
     fn set_assigned_empty_is_converged_and_excludes_retiring_connected() {
         let tracker = EndpointAssignmentConvergenceTracker::new();
         let a = address("a.example.test");

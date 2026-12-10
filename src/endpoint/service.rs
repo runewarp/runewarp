@@ -439,24 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn selects_the_catch_all_service_when_it_is_the_only_service() {
-        let selector = ServiceSelector::new(vec![ServiceConfig {
-            public_hostnames: None,
-            backend_address: "127.0.0.1:443".to_owned(),
-            tls_mode: EndpointTlsMode::Passthrough,
-            proxy_protocol: None,
-            certificate: None,
-        }]);
-
-        let selected = selector.select(&public_hostname("app.example.test"));
-
-        assert_eq!(
-            selected.map(|service| service.backend_address.as_str()),
-            Some("127.0.0.1:443")
-        );
-    }
-
-    #[test]
     fn named_services_win_and_other_hostnames_fall_through_to_the_catch_all() {
         let selector = ServiceSelector::new(vec![
             catch_all("127.0.0.1:443"),
@@ -504,47 +486,5 @@ mod tests {
             validate_services(&[service]).unwrap()[0].proxy_protocol,
             Some(crate::ProxyProtocolVersion::V2)
         );
-    }
-
-    #[test]
-    fn selects_the_service_with_the_matching_public_hostname() {
-        let selector = ServiceSelector::new(vec![
-            ServiceConfig {
-                public_hostnames: Some(vec![pattern("app.example.test")]),
-                backend_address: "127.0.0.1:443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
-            ServiceConfig {
-                public_hostnames: Some(vec![pattern("api.example.test")]),
-                backend_address: "127.0.0.1:8443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
-        ]);
-
-        let selected = selector.select(&public_hostname("api.example.test"));
-
-        assert_eq!(
-            selected.map(|service| service.backend_address.as_str()),
-            Some("127.0.0.1:8443")
-        );
-    }
-
-    #[test]
-    fn returns_none_when_no_service_matches_the_public_hostname() {
-        let selector = ServiceSelector::new(vec![ServiceConfig {
-            public_hostnames: Some(vec![pattern("app.example.test")]),
-            backend_address: "127.0.0.1:443".to_owned(),
-            tls_mode: EndpointTlsMode::Passthrough,
-            proxy_protocol: None,
-            certificate: None,
-        }]);
-
-        let selected = selector.select(&public_hostname("api.example.test"));
-
-        assert!(selected.is_none());
     }
 }

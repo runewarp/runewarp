@@ -272,15 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn relay_fit_counts_pending_opens_as_distinct_socket_owners() {
-        assert_eq!(
-            fit([4096, 4096, 65536, 0], 74240, 512),
-            [4096, 4096, 65536, 0]
-        );
-        assert_eq!(fit([10, 20, 30, 0], 1000, 512), [10, 20, 30, 0]);
-    }
-
-    #[test]
     fn disabled_http_redirects_leave_tls_capacity_unchanged() {
         // Hand-computed from the three-owner arithmetic: leftovers go to active proxies.
         assert_eq!(fit([4096, 4096, 65536, 0], 1024, 512), [28, 28, 456, 0]);

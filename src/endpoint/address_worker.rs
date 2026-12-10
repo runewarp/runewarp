@@ -1174,11 +1174,13 @@ mod tests {
         /// Each connection records the shutdown modes its run observes, by hostname.
         struct ObservedDial {
             observed: Arc<std::sync::Mutex<Vec<(String, ShutdownMode, Duration)>>>,
+            running: Arc<AtomicUsize>,
         }
 
         impl AddressWorkerDial for ObservedDial {
             fn establish(&self, address: RelayAddress) -> BoxFuture<'static, TunnelAttemptOutcome> {
                 let observed = Arc::clone(&self.observed);
+                let running = Arc::clone(&self.running);
                 let hostname = address.hostname().to_string();
                 Box::pin(async move {
                     TunnelAttemptOutcome::Connected {
@@ -1187,6 +1189,7 @@ mod tests {
                         hints: no_hints(),
                         generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |shutdown| {
+                            running.fetch_add(1, Ordering::SeqCst);
                             Box::pin(async move {
                                 let mode = shutdown.wait_started().await;
                                 observed.lock().unwrap().push((
@@ -1209,8 +1212,10 @@ mod tests {
         }
 
         let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicUsize::new(0));
         let dial = Arc::new(ObservedDial {
             observed: Arc::clone(&observed),
+            running: Arc::clone(&running),
         });
         let factory = production_address_worker_factory(dial, Arc::new(SilentAddressWorkerHooks));
         let mut controller = AddressController::for_static(factory)
@@ -1226,7 +1231,7 @@ mod tests {
         let runtime = tokio::spawn(async move { controller.run().await });
         let seen = || observed.lock().unwrap().clone();
         let entry = |hostname: &str, mode| (hostname.to_owned(), mode, Duration::from_secs(60));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_until(|| running.load(Ordering::SeqCst) == 2).await;
 
         assert!(relays.replace(vec![b]));
         wait_until(|| !seen().is_empty()).await;

@@ -195,6 +195,7 @@ class ReleaseDocsTest < Minitest::Test
         - macOS (Apple silicon), macOS 11.0 or newer: `runewarp-0.4.0-aarch64-apple-darwin.tar.gz`
         - Linux ARM64, glibc 2.31 or newer: `runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz`
         - Linux ARM64, static musl for any distribution including Alpine: `runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz`
+        - Linux ARMv7 (Raspberry Pi 2 and later, 32-bit), glibc 2.31 or newer: `runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz`
         - Linux x86-64, glibc 2.31 or newer: `runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz`
         - Linux x86-64, static musl for any distribution including Alpine: `runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz`
         - Debian/Ubuntu, glibc 2.31 or newer: `runewarp_0.4.0_amd64.deb`, `runewarp_0.4.0_arm64.deb`

@@ -51,8 +51,9 @@ Runewarp::Core.run_cli do
     else
       archives::SMOKE_IMAGES
     end
-    platform = options[:platform] || (options[:target] && archives::TARGET_SPECS.fetch(options[:target], {})[:docker_platform])
-    archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images, platform: platform)
+    spec = options[:target] ? archives::TARGET_SPECS.fetch(options[:target], {}) : {}
+    platform = options[:platform] || spec[:docker_platform]
+    archives.smoke_images!(binary: fetch.(:binary), version: fetch.(:version), commit: fetch.(:commit), images: images, platform: platform, qemu_cpu: spec[:qemu_cpu])
   when "smoke-packages"
     archives.smoke_packages!(dir: fetch.(:dir), repo_root: fetch.(:repo_root), target: fetch.(:target), version: fetch.(:version), commit: fetch.(:commit), platform: options[:platform])
   when "smoke-systemd"

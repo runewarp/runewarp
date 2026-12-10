@@ -74,10 +74,30 @@ class ReleaseArchivesTest < Minitest::Test
       #!/usr/bin/env ruby
       path = ARGV.last
       target = File.binread(path)[/TARGET=(\S+)/n, 1]
-      machine = ENV.fetch("FAKE_MACHINE_#{target.tr('-', '_')}", target.start_with?("x86_64") ? "Advanced Micro Devices X86-64" : "AArch64")
+      default_machine = { "x86_64" => "Advanced Micro Devices X86-64", "aarch64" => "AArch64", "armv7" => "ARM" }.fetch(target.split("-").first)
+      machine = ENV.fetch("FAKE_MACHINE_#{target.tr('-', '_')}", default_machine)
       puts "ELF Header:"
-      puts "  Class:                             ELF64"
+      puts "  Class:                             #{target.start_with?('armv7') ? 'ELF32' : 'ELF64'}"
       puts "  Machine:                           #{machine}"
+      # armv7: hard-float EABI flags, and the ARM build attributes only when asked for them.
+      if target.start_with?("armv7")
+        puts "  Flags:                             #{ENV.fetch('FAKE_ARM_FLAGS', '0x5000400, Version5 EABI, hard-float ABI')}"
+        puts "      [Requesting program interpreter: /lib/ld-linux-armhf.so.3]"
+        %w[libgcc_s.so.1 libpthread.so.0 libm.so.6 libdl.so.2 libc.so.6 ld-linux-armhf.so.3].each { |lib| puts " 0x00000001 (NEEDED)                     Shared library: [#{lib}]" }
+        puts "  0x0010:   Name: GLIBC_2.4  Flags: none  Version: 2"
+        puts "  0x0020:   Name: GLIBC_#{ENV.fetch('FAKE_ARMV7_GLIBC', '2.31')}  Flags: none  Version: 3"
+        if ARGV.include?("--arch-specific")
+          puts "Attribute Section: aeabi"
+          puts "File Attributes"
+          puts "  Tag_CPU_name: \"7-A\""
+          cpu_arch = ENV.fetch("FAKE_ARM_CPU_ARCH", "v7")
+          puts "  Tag_CPU_arch: #{cpu_arch}" unless cpu_arch.empty?
+          puts "  Tag_CPU_arch_profile: Application"
+          puts "  Tag_ABI_VFP_args: VFP registers"
+        end
+        exit 0
+      end
+      puts "  Flags:                             0x0"
       # A static musl binary has no interpreter, no DT_NEEDED and no GLIBC versions by default.
       if target.end_with?("-musl")
         puts "      [Requesting program interpreter: #{ENV['FAKE_MUSL_INTERPRETER']}]" if ENV["FAKE_MUSL_INTERPRETER"]
@@ -104,6 +124,16 @@ class ReleaseArchivesTest < Minitest::Test
       # docker run --rm [-v HOST:/opt/runewarp:ro] [--platform P] IMAGE ...
       v_index = ARGV.index("-v")
       host_dir = v_index ? ARGV[v_index + 1].split(":").first : nil
+      # The Raspberry Pi OS import: inspect, the extractor streaming a root filesystem, import.
+      exit(ENV.fetch("FAKE_DOCKER_IMAGES", "").split.include?(ARGV.last) ? 0 : 1) if ARGV[0..1] == %w[image inspect]
+      exit 0 if ARGV[0..1] == %w[image rm]
+      if ARGV[0] == "import"
+        exit($stdin.read == "rootfs tar" ? 0 : 1)
+      end
+      if ARGV.include?("-euc")
+        print "rootfs tar" unless ENV["FAKE_ROOTFS_FAIL"]
+        exit(ENV["FAKE_ROOTFS_FAIL"] ? 1 : 0)
+      end
       if ARGV.include?("sh") && ARGV.include?("-c")
         image = ARGV[ARGV.index("sh") - 1]
         exit 1 if image == ENV["FAKE_DOCKER_FAIL_IMAGE"]
@@ -585,26 +615,28 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "unexpected release binaries: release-binary-x86_64-apple-darwin")
   end
 
-  MUSL_VERSION = "0.4.0"
+  V040 = "0.4.0"
   MUSL_TARGETS = %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl].freeze
+  ARMV7 = "armv7-unknown-linux-gnueabihf"
+  V040_TARGETS = (TARGETS + MUSL_TARGETS + [ARMV7]).freeze
 
-  # Moves the release source to the first musl-generation version and packages its five
-  # binaries, returning the output directory and the new commit.
-  def package_musl_release!(out, targets: TARGETS + MUSL_TARGETS)
-    write_source(MUSL_VERSION)
+  # Moves the release source to 0.4.0, the first version of the musl and armv7 generation, and
+  # packages its six binaries, returning the output directory and the new commit.
+  def package_v040_release!(out, targets: V040_TARGETS)
+    write_source(V040)
     commit = git_commit_all!
-    binaries = write_binaries(File.join(@temp_dir, "musl-binaries"), targets, version_line: "runewarp #{MUSL_VERSION}")
-    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", MUSL_VERSION, "--out", out)
+    binaries = write_binaries(File.join(@temp_dir, "v040-binaries"), targets, version_line: "runewarp #{V040}")
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", V040, "--out", out)
     [result, commit]
   end
 
-  def verify_musl(dir, commit, *extra, env: {})
-    release_archives("verify", "--dir", dir, "--repo-root", @source, "--version", MUSL_VERSION, "--commit", commit, *extra, env: env)
+  def verify_v040(dir, commit, *extra, env: {})
+    release_archives("verify", "--dir", dir, "--repo-root", @source, "--version", V040, "--commit", commit, *extra, env: env)
   end
 
-  def test_package_for_a_musl_release_adds_static_musl_archives_without_packages
+  def test_package_for_a_0_4_release_adds_musl_and_armv7_archives_without_packages
     out = File.join(@temp_dir, "musl-dist")
-    result, = package_musl_release!(out)
+    result, = package_v040_release!(out)
 
     assert(result.success?, result.stderr)
     assert_equal(
@@ -614,6 +646,7 @@ class ReleaseArchivesTest < Minitest::Test
         runewarp-0.4.0-aarch64-apple-darwin.tar.gz
         runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz
         runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz
+        runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz
         runewarp-0.4.0-sha256sums.txt
         runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz
         runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz
@@ -627,13 +660,24 @@ class ReleaseArchivesTest < Minitest::Test
     musl_entries = tar_entries(File.join(out, "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz")).map { |entry| entry[:name] }
     assert_includes(musl_entries, "runewarp-0.4.0-x86_64-unknown-linux-musl/runewarp")
     assert_includes(musl_entries, "runewarp-0.4.0-x86_64-unknown-linux-musl/systemd/runewarp-relay.service")
+    armv7_entries = tar_entries(File.join(out, "runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz")).map { |entry| entry[:name] }
+    assert_includes(armv7_entries, "runewarp-0.4.0-armv7-unknown-linux-gnueabihf/runewarp")
+    assert_includes(armv7_entries, "runewarp-0.4.0-armv7-unknown-linux-gnueabihf/systemd/runewarp-endpoint.service")
   end
 
-  def test_package_for_a_musl_release_rejects_a_missing_musl_binary
-    result, = package_musl_release!(File.join(@temp_dir, "musl-dist"), targets: TARGETS + ["x86_64-unknown-linux-musl"])
+  def test_package_for_a_0_4_release_rejects_a_missing_musl_binary
+    result, = package_v040_release!(File.join(@temp_dir, "musl-dist"), targets: TARGETS + ["x86_64-unknown-linux-musl"])
 
     refute(result.success?)
-    assert_includes(result.stderr, "missing release binaries for aarch64-unknown-linux-musl")
+    assert_includes(result.stderr, "missing release binaries for aarch64-unknown-linux-musl, armv7-unknown-linux-gnueabihf")
+  end
+
+  def test_package_for_a_pre_musl_release_rejects_an_armv7_binary
+    binaries = write_binaries(File.join(@temp_dir, "binaries"), TARGETS + [ARMV7])
+    result = release_archives("package", "--repo-root", @source, "--binaries", binaries, "--version", VERSION, "--out", File.join(@temp_dir, "dist"))
+
+    refute(result.success?)
+    assert_includes(result.stderr, "unexpected release binaries: release-binary-armv7-unknown-linux-gnueabihf")
   end
 
   def test_package_for_a_pre_musl_release_rejects_musl_binaries
@@ -644,40 +688,65 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "unexpected release binaries: release-binary-aarch64-unknown-linux-musl, release-binary-x86_64-unknown-linux-musl")
   end
 
-  def test_verify_accepts_a_musl_release_and_checks_its_static_binaries
+  def test_verify_accepts_a_0_4_release_and_checks_its_static_and_armv7_binaries
     out = File.join(@temp_dir, "musl-dist")
-    _, commit = package_musl_release!(out)
-    result = verify_musl(out, commit, "--run-target", "x86_64-unknown-linux-musl")
+    _, commit = package_v040_release!(out)
+    result = verify_v040(out, commit, "--run-target", "x86_64-unknown-linux-musl")
 
     assert(result.success?, result.stderr)
     assert_includes(result.stderr, "x86_64-unknown-linux-musl: Advanced Micro Devices X86-64, static, no program interpreter or shared libraries")
     assert_includes(result.stderr, "aarch64-unknown-linux-musl: AArch64, static, no program interpreter or shared libraries")
-    assert_includes(result.stderr, "x86_64-unknown-linux-musl --version: runewarp #{MUSL_VERSION}")
+    assert_includes(result.stderr, "x86_64-unknown-linux-musl --version: runewarp #{V040}")
+    assert_includes(result.stderr, "#{ARMV7}: ARM, /lib/ld-linux-armhf.so.3, needs")
+    assert_includes(result.stderr, "#{ARMV7}: hard-float ABI, Tag_CPU_arch v7")
+    assert_includes(result.stderr, "#{ARMV7}: highest GLIBC symbol 2.31")
   end
 
-  def test_verify_of_a_musl_release_rejects_a_missing_or_extra_archive
+  # The armv7 binary must use the hard-float ABI that armhf systems run, carry no instruction
+  # newer than ARMv7 in any linked object (the linker merges Tag_CPU_arch to the newest), and
+  # need no glibc above the floor.
+  def test_verify_rejects_an_armv7_binary_with_soft_float_newer_instructions_or_newer_glibc
+    out = File.join(@temp_dir, "v040-dist")
+    _, commit = package_v040_release!(out)
+    assert(verify_v040(out, commit).success?)
+
+    {
+      { "FAKE_ARM_FLAGS" => "0x5000200, Version5 EABI, soft-float ABI" } => "#{ARMV7}: ELF flags are 0x5000200, Version5 EABI, soft-float ABI, expected the hard-float ABI",
+      { "FAKE_ARM_FLAGS" => "0x5000000, Version5 EABI" } => "#{ARMV7}: ELF flags are 0x5000000, Version5 EABI, expected the hard-float ABI",
+      { "FAKE_ARM_CPU_ARCH" => "v8" } => "#{ARMV7}: Tag_CPU_arch is v8, expected v7 (no instructions newer than ARMv7)",
+      { "FAKE_ARM_CPU_ARCH" => "" } => "#{ARMV7}: Tag_CPU_arch is missing, expected v7 (no instructions newer than ARMv7)",
+      { "FAKE_ARMV7_GLIBC" => "2.32" } => "#{ARMV7}: requires GLIBC_2.32, above the 2.31 floor"
+    }.each do |env, message|
+      result = verify_v040(out, commit, env: env)
+      refute(result.success?, env.inspect)
+      assert_includes(result.stderr, message, env.inspect)
+    end
+  end
+
+  def test_verify_of_a_0_4_release_rejects_a_missing_or_extra_archive
     out = File.join(@temp_dir, "musl-dist")
-    _, commit = package_musl_release!(out)
-    extra = File.join(out, "runewarp-#{MUSL_VERSION}-armv7-unknown-linux-gnueabihf.tar.gz")
+    _, commit = package_v040_release!(out)
+    extra = File.join(out, "runewarp-#{V040}-armv7-unknown-linux-musleabihf.tar.gz")
     File.write(extra, "extra")
 
-    result = verify_musl(out, commit)
+    result = verify_v040(out, commit)
     refute(result.success?)
     assert_includes(result.stderr, "unexpected release files: #{File.basename(extra)}")
 
-    FileUtils.rm([extra, File.join(out, "runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz")])
-    result = verify_musl(out, commit)
+    FileUtils.rm([extra, File.join(out, "runewarp-#{V040}-aarch64-unknown-linux-musl.tar.gz"), File.join(out, "runewarp-#{V040}-#{ARMV7}.tar.gz")])
+    result = verify_v040(out, commit)
     refute(result.success?)
-    assert_includes(result.stderr, "missing release files: runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz")
+    assert_includes(result.stderr, "missing release files: runewarp-#{V040}-aarch64-unknown-linux-musl.tar.gz, runewarp-#{V040}-#{ARMV7}.tar.gz")
   end
 
-  def test_verify_of_a_pre_musl_release_rejects_a_musl_archive
+  def test_verify_of_a_pre_musl_release_rejects_a_musl_or_armv7_archive
     out = package!(File.join(@temp_dir, "dist"))
     File.write(File.join(out, archive_name("x86_64-unknown-linux-musl")), "extra")
+    File.write(File.join(out, archive_name(ARMV7)), "extra")
 
     result = verify(out)
     refute(result.success?)
-    assert_includes(result.stderr, "unexpected release files: #{archive_name('x86_64-unknown-linux-musl')}")
+    assert_includes(result.stderr, "unexpected release files: #{archive_name(ARMV7)}, #{archive_name('x86_64-unknown-linux-musl')}")
   end
 
   def test_verify_accepts_a_packaged_set_and_runs_the_host_binary
@@ -849,8 +918,8 @@ class ReleaseArchivesTest < Minitest::Test
 
     # A static musl target must have no interpreter at all.
     musl_out = File.join(@temp_dir, "musl-dist")
-    _, commit = package_musl_release!(musl_out)
-    result = verify_musl(musl_out, commit, env: { "FAKE_MUSL_INTERPRETER" => "/lib/ld-musl-x86_64.so.1" })
+    _, commit = package_v040_release!(musl_out)
+    result = verify_v040(musl_out, commit, env: { "FAKE_MUSL_INTERPRETER" => "/lib/ld-musl-x86_64.so.1" })
 
     refute(result.success?)
     assert_includes(result.stderr, "aarch64-unknown-linux-musl: has program interpreter /lib/ld-musl-x86_64.so.1, expected a static binary")
@@ -858,8 +927,8 @@ class ReleaseArchivesTest < Minitest::Test
 
   def test_verify_rejects_a_musl_binary_with_a_dynamic_dependency
     out = File.join(@temp_dir, "musl-dist")
-    _, commit = package_musl_release!(out)
-    result = verify_musl(out, commit, env: { "FAKE_MUSL_NEEDED" => "libc.musl-x86_64.so.1" })
+    _, commit = package_v040_release!(out)
+    result = verify_v040(out, commit, env: { "FAKE_MUSL_NEEDED" => "libc.musl-x86_64.so.1" })
 
     refute(result.success?)
     assert_includes(result.stderr, "aarch64-unknown-linux-musl: needs shared libraries libc.musl-x86_64.so.1, expected a static binary")
@@ -1092,6 +1161,53 @@ class ReleaseArchivesTest < Minitest::Test
     assert(runs.all? { |run| run.include?("--platform linux/amd64") }, runs.join("\n"))
   end
 
+  RASPIOS_IMAGE = "runewarp-smoke/raspios:bullseye-2024-10-22"
+
+  # No runner executes AArch32 code, so the armv7 binary runs under qemu-user as a Pi 2's
+  # Cortex-A7, in the Raspberry Pi OS Bullseye root filesystem and in Debian 11 armhf.
+  def test_smoke_images_runs_an_armv7_binary_under_qemu_as_a_pi_2_in_raspberry_pi_os_and_debian_11
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary(ARMV7)
+    result = release_archives("smoke-images", "--target", ARMV7, "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_DOCKER_IMAGES" => RASPIOS_IMAGE })
+
+    assert(result.success?, result.stderr)
+    runs = File.readlines(log, chomp: true).select { |line| line.start_with?("run ") }
+    assert_equal([RASPIOS_IMAGE, RASPIOS_IMAGE, "debian:11", "debian:11"], runs.map { |run| run.split[-3] })
+    assert(runs.all? { |run| run.include?("--platform linux/arm/v7 -e QEMU_CPU=cortex-a7 ") }, runs.join("\n"))
+    refute(File.readlines(log, chomp: true).any? { |line| line.start_with?("import ") }, "a present root filesystem is not imported again")
+  end
+
+  # The root filesystem comes from the official image pinned by SHA-256, extracted in a helper
+  # container without loop mounts, and imported as an armv7 image.
+  def test_smoke_images_imports_the_pinned_raspberry_pi_os_root_filesystem_when_missing
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary(ARMV7)
+    result = release_archives("smoke-images", "--target", ARMV7, "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log })
+
+    assert(result.success?, result.stderr)
+    calls = File.readlines(log, chomp: true)
+    extract = File.read(log)[/^run --rm -i .*?^tar -C rootfs -c \.$/m]
+    refute_nil(extract, "the extractor container runs")
+    assert_includes(extract, "RASPIOS_URL=https://downloads.raspberrypi.com/raspios_oldstable_lite_armhf/images/raspios_oldstable_lite_armhf-2024-10-28/2024-10-22-raspios-bullseye-armhf-lite.img.xz")
+    assert_includes(extract, "RASPIOS_SHA256=45dd65d579ec2b106a1e3181032144406eab61df892fcd2da8d83382fa4f7e51")
+    assert_includes(extract, "sha256sum -c")
+    assert_includes(calls, "import --platform linux/arm/v7 - #{RASPIOS_IMAGE}")
+    assert_operator(calls.index("import --platform linux/arm/v7 - #{RASPIOS_IMAGE}"), :<, calls.index { |call| call.start_with?("run ") && call.end_with?("--version") })
+    assert_includes(result.stderr, "imported #{RASPIOS_IMAGE}")
+  end
+
+  def test_smoke_images_fails_and_drops_a_partial_image_when_the_root_filesystem_import_fails
+    log = File.join(@temp_dir, "docker.log")
+    binary = single_binary(ARMV7)
+    result = release_archives("smoke-images", "--target", ARMV7, "--binary", binary, "--version", VERSION, "--commit", @commit, env: { "FAKE_DOCKER_LOG" => log, "FAKE_ROOTFS_FAIL" => "1" })
+
+    refute(result.success?)
+    assert_includes(result.stderr, "failed to import the Raspberry Pi OS root filesystem")
+    calls = File.readlines(log, chomp: true)
+    assert_equal("image rm --force #{RASPIOS_IMAGE}", calls.last)
+    refute(calls.any? { |call| call.start_with?("run ") && call.end_with?("--version") })
+  end
+
   def test_smoke_images_fails_when_a_distro_cannot_run_the_binary
     log = File.join(@temp_dir, "docker.log")
     binary = single_binary("x86_64-unknown-linux-gnu")
@@ -1307,17 +1423,32 @@ class ReleaseArchivesTest < Minitest::Test
 
   def test_verify_published_packages_runs_a_musl_target_archive_on_its_platform
     out = File.join(@temp_dir, "musl-dist")
-    result, = package_musl_release!(out)
+    result, = package_v040_release!(out)
     assert(result.success?, result.stderr)
     docker_log = File.join(@temp_dir, "pub-musl-docker.log")
 
-    result = verify_published_tag("v#{MUSL_VERSION}", "--target", "aarch64-unknown-linux-musl", env: fake_gh_release(out).merge("FAKE_DOCKER_LOG" => docker_log))
+    result = verify_published_tag("v#{V040}", "--target", "aarch64-unknown-linux-musl", env: fake_gh_release(out).merge("FAKE_DOCKER_LOG" => docker_log))
 
     assert(result.success?, result.stderr)
-    assert_includes(result.stderr, "runewarp-#{MUSL_VERSION}-aarch64-unknown-linux-musl.tar.gz: matches runewarp-#{MUSL_VERSION}-sha256sums.txt")
+    assert_includes(result.stderr, "runewarp-#{V040}-aarch64-unknown-linux-musl.tar.gz: matches runewarp-#{V040}-sha256sums.txt")
     runs = File.readlines(docker_log, chomp: true)
     assert_equal(%w[alpine:3.23 alpine:3.23 debian:11 debian:11], runs.map { |run| run.split[-3] })
     assert(runs.all? { |run| run.include?("--platform linux/arm64") }, runs.join("\n"))
+  end
+
+  def test_verify_published_packages_runs_the_armv7_archive_under_qemu
+    out = File.join(@temp_dir, "v040-dist")
+    result, = package_v040_release!(out)
+    assert(result.success?, result.stderr)
+    docker_log = File.join(@temp_dir, "pub-armv7-docker.log")
+
+    result = verify_published_tag("v#{V040}", "--target", ARMV7, env: fake_gh_release(out).merge("FAKE_DOCKER_LOG" => docker_log, "FAKE_DOCKER_IMAGES" => RASPIOS_IMAGE))
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "runewarp-#{V040}-#{ARMV7}.tar.gz: matches runewarp-#{V040}-sha256sums.txt")
+    runs = File.readlines(docker_log, chomp: true).select { |line| line.start_with?("run ") }
+    assert_equal([RASPIOS_IMAGE, RASPIOS_IMAGE, "debian:11", "debian:11"], runs.map { |run| run.split[-3] })
+    assert(runs.all? { |run| run.include?("--platform linux/arm/v7 -e QEMU_CPU=cortex-a7 ") }, runs.join("\n"))
   end
 
   def test_verify_published_packages_accepts_a_pre_musl_release_on_a_musl_leg
@@ -1332,15 +1463,15 @@ class ReleaseArchivesTest < Minitest::Test
     refute(File.exist?(docker_log), "a release without the target runs no probe")
   end
 
-  def test_verify_published_packages_rejects_a_musl_release_missing_a_musl_archive
+  def test_verify_published_packages_rejects_a_0_4_release_missing_a_musl_archive
     out = File.join(@temp_dir, "musl-dist")
-    package_musl_release!(out)
-    FileUtils.rm(File.join(out, "runewarp-#{MUSL_VERSION}-x86_64-unknown-linux-musl.tar.gz"))
+    package_v040_release!(out)
+    FileUtils.rm(File.join(out, "runewarp-#{V040}-x86_64-unknown-linux-musl.tar.gz"))
 
-    result = verify_published_tag("v#{MUSL_VERSION}", "--target", "x86_64-unknown-linux-gnu", env: fake_gh_release(out))
+    result = verify_published_tag("v#{V040}", "--target", "x86_64-unknown-linux-gnu", env: fake_gh_release(out))
 
     refute(result.success?)
-    assert_includes(result.stderr, "published asset runewarp-#{MUSL_VERSION}-x86_64-unknown-linux-musl.tar.gz was not downloaded")
+    assert_includes(result.stderr, "published asset runewarp-#{V040}-x86_64-unknown-linux-musl.tar.gz was not downloaded")
   end
 
   def test_verify_published_packages_fails_when_a_tarball_digest_mismatches_manifest

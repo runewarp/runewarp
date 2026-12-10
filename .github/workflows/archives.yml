@@ -3,7 +3,9 @@ name: Release archives
 # Builds, smoke tests, packages and verifies the native release archives for one
 # source commit, then install-tests and lints the Linux packages and runs their systemd
 # units live. Static musl binaries also run the hybrid key exchange tests, clean Alpine
-# and Debian 11 images and a live Tunnel. Release calls it for the gated release commit;
+# and Debian 11 images and a live Tunnel. The armv7 binary cross-compiles and runs the same
+# checks under QEMU as a Pi 2's Cortex-A7, in Raspberry Pi OS and Debian 11 armhf. Release
+# calls it for the gated release commit;
 # Archive check calls it read-only for pull requests that change release automation and
 # weekly for main.
 on:
@@ -54,6 +56,9 @@ env:
   RUST_TOOLCHAIN: 1.95.0
   LINUX_BUILDER_IMAGE: rust:1.95.0-bullseye@sha256:28afaeb8445f2a2e7d878bd34ed39ba02bb517efb29986188cbd59b7cf4f2fdf
   MUSL_BUILDER_IMAGE: rust:1.95.0-alpine@sha256:606fd313a0f49743ee2a7bd49a0914bab7deedb12791f3a846a34a4711db7ed2
+  # Debian's armhf cross toolchain comes from this snapshot.debian.org date, since Bullseye
+  # has left the main mirrors.
+  ARMV7_APT_SNAPSHOT: 20260518T000000Z
   NFPM_VERSION: 2.49.0
   NFPM_SHA256: 2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
   RELEASE_COMMIT: ${{ inputs.release_commit }}
@@ -75,6 +80,9 @@ jobs:
             runner: ubuntu-26.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04-arm
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-26.04
+            binary: target/armv7-unknown-linux-gnueabihf/release/runewarp
           - target: aarch64-apple-darwin
             runner: macos-26
     runs-on: ${{ matrix.runner }}
@@ -83,6 +91,7 @@ jobs:
       contents: read
     env:
       TARGET: ${{ matrix.target }}
+      BINARY: release-source/${{ matrix.binary || 'target/release/runewarp' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -125,6 +134,36 @@ jobs:
             "$MUSL_BUILDER_IMAGE" \
             sh -euc 'apk info -e gcc musl-dev >/dev/null && cargo build --locked --release --bin runewarp'
 
+      # armv7 cross-compiles in the same Debian 11 builder, so it links against glibc 2.31,
+      # with Debian's armhf cross compiler and glibc from the pinned snapshot. The builder stays
+      # up so the hybrid tests reuse its toolchain, and qemu-user runs them as a Pi 2's CPU.
+      - name: Build armv7 binary in the glibc 2.31 builder with Debian's armhf cross toolchain
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: |
+          docker run --detach --name armv7-builder \
+            -e RUNEWARP_BUILD_COMMIT="$RELEASE_COMMIT" \
+            -e CARGO_TERM_COLOR=never \
+            -e ARMV7_APT_SNAPSHOT \
+            -e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+            -e CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
+            -e AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar \
+            -e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf" \
+            -v "$PWD/release-source:/src" \
+            -w /src \
+            "$LINUX_BUILDER_IMAGE" \
+            sleep infinity
+          docker exec armv7-builder sh -euc '
+            for suite in "debian bullseye" "debian-security bullseye-security" "debian bullseye-updates"; do
+              set -- $suite
+              printf "deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/%s %s main\n" "$1" "$ARMV7_APT_SNAPSHOT" "$2"
+            done > /etc/apt/sources.list
+            rm -f /etc/apt/sources.list.d/*
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+            rustup target add armv7-unknown-linux-gnueabihf
+          '
+          docker exec armv7-builder cargo build --locked --release --target armv7-unknown-linux-gnueabihf --bin runewarp
+
       - name: Build macOS binary
         if: runner.os == 'macOS'
         env:
@@ -135,14 +174,16 @@ jobs:
           cd release-source
           cargo "+$RUST_TOOLCHAIN" build --locked --release --bin runewarp
 
+      # No runner executes armv7 code; smoke-linux runs it under QEMU.
       - name: Smoke test the binary on its native runner
-        run: ./scripts/release-archives smoke --target "$TARGET" --binary "$PWD/release-source/target/release/runewarp" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+        if: matrix.target != 'armv7-unknown-linux-gnueabihf'
+        run: ./scripts/release-archives smoke --target "$TARGET" --binary "$PWD/$BINARY" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
 
       - name: Upload the built binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-binary-${{ matrix.target }}
-          path: release-source/target/release/runewarp
+          path: ${{ env.BINARY }}
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
           overwrite: true
@@ -159,6 +200,10 @@ jobs:
             "$MUSL_BUILDER_IMAGE" \
             cargo test --locked --release --test controlled_link_key_exchange --test managed_session_downlink
 
+      - name: Test hybrid key exchange on the armv7 build under QEMU
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: docker exec armv7-builder cargo test --locked --release --target armv7-unknown-linux-gnueabihf --test controlled_link_key_exchange --test managed_session_downlink
+
   smoke-linux:
     name: Smoke ${{ matrix.target }} on clean distros
     needs:
@@ -174,8 +219,10 @@ jobs:
             runner: ubuntu-26.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04-arm
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -193,13 +240,23 @@ jobs:
           name: release-binary-${{ matrix.target }}
           path: binary
 
+      # Registers qemu-user for AArch32. The smokes pick the Pi 2's CPU with QEMU_CPU.
+      - name: Set up QEMU for armv7
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm
+          cache-image: false
+
       - name: Run the binary in clean distro images
         run: |
           chmod 0755 binary/runewarp
           ./scripts/release-archives smoke-images --target "$TARGET" --binary "$PWD/binary/runewarp" --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
 
-      - name: Run a Tunnel with the binary on Alpine
-        if: endsWith(matrix.target, '-linux-musl')
+      # In Alpine for musl; in the Raspberry Pi OS root filesystem under QEMU for armv7.
+      - name: Run a Tunnel with the binary
+        if: endsWith(matrix.target, '-linux-musl') || matrix.target == 'armv7-unknown-linux-gnueabihf'
         run: ./scripts/release-archives smoke-tunnel --target "$TARGET" --binary "$PWD/binary/runewarp"
 
   verify:

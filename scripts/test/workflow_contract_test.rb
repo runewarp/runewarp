@@ -626,8 +626,30 @@ class WorkflowContractTest < Minitest::Test
     end
     assert_equal(["ARG RUNEWARP_BUILD_COMMIT"], dockerfile.lines.map(&:strip).grep(/\AARG\b/))
     refute_match(/--mount=type=secret/, dockerfile)
-    ci_jobs = YAML.safe_load(ci_workflow).fetch("jobs")
-    ci_jobs.each { |id, job| refute_includes(YAML.dump(job), "secrets.", "#{id} writes trusted-main caches and must use no secrets") }
+    refute_match(/\bsecrets\b/, ci_workflow, "CI writes trusted-main caches and must use no secrets anywhere, workflow env included")
+  end
+
+  # Release rehearsals and manual Publish runs start from main, so the release-scoped Rust caches
+  # they save are readable by pull requests too. Their jobs hold the crates.io token only in the
+  # publish step's own env, never where the cached build could see it.
+  def test_release_cache_writers_keep_secrets_out_of_the_cached_build
+    writers = { "release.yml" => release_workflow, "publish.yml" => publish_workflow }.flat_map do |name, text|
+      workflow = YAML.safe_load(text)
+      refute_match(/\bsecrets\b/, YAML.dump(workflow["env"]), "#{name} workflow env must hold no secrets")
+      workflow.fetch("jobs").select { |_id, job| Array(job["steps"]).any? { |step| step["uses"].to_s.start_with?("actions/cache") } }
+              .map { |id, job| ["#{name}/#{id}", job] }
+    end
+
+    assert_equal(%w[release.yml/crate-release publish.yml/crates publish.yml/crates-dry-run], writers.map(&:first))
+    writers.each do |id, job|
+      refute_match(/\bsecrets\b/, YAML.dump(job.reject { |key, _| key == "steps" }), "#{id} must hold no secrets at job level")
+      job.fetch("steps").each do |step|
+        next unless YAML.dump(step).match?(/\bsecrets\b/)
+
+        assert_equal("Publish crate to crates.io", step["name"], "#{id}: only the publish step may see a secret")
+        assert_equal("${{ secrets.CARGO_REGISTRY_TOKEN }}", step.dig("env", "CARGO_REGISTRY_TOKEN"))
+      end
+    end
   end
 
   # Documentation builds beside Clippy, off the Rust tests' critical path.

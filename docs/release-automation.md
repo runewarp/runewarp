@@ -346,7 +346,8 @@ The workflow keeps GitHub-specific orchestration and publish-job boundaries in Y
 The repository uses cache scope as part of the automation trust boundary:
 
 - only trusted `main` pushes save Rust CI caches and the trusted-`main` Buildx cache; pull requests restore them read-only and save nothing, and GitHub additionally scopes any cache a pull request run could save to that pull request's ref
-- because pull requests can read every trusted-`main` cache, nothing that writes one builds with a secret: CI jobs use no secrets, and the `Images` builds pass only `RUNEWARP_BUILD_COMMIT` as a build argument, with no build secrets or secret mounts
+- because pull requests can read every cache saved on `main`, nothing that writes one builds with a secret: CI uses no secrets anywhere, and the `Images` builds pass only `RUNEWARP_BUILD_COMMIT` as a build argument, with no build secrets or secret mounts
+- release rehearsals and manual `Publish` runs start from `main`, so the release-scoped Rust caches they save are readable by pull requests too; those jobs hold no secret at job level, and the `Publish` crates job passes `CARGO_REGISTRY_TOKEN` only to its `cargo publish` step's environment, which writes nothing into `target/` or the registry cache
 - the trusted `main` Images publish jobs read and refresh the same trusted-`main` Docker cache namespace that trusted `main` CI warms
 - release rehearsal and release publish share only the release-scoped caches for the selected stable tag
 - release jobs do not consume PR artifacts and do not rebuild Docker images

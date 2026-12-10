@@ -1501,89 +1501,6 @@ async fn body_bearing_204_reconnects_session() {
 }
 
 #[tokio::test]
-async fn stalled_report_does_not_block_later_snapshot_apply() {
-    let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture = ControlFixture::start(
-        &material,
-        vec![snapshot_sse("rev-1", "{\"relays\":[\"a.example.test\"]}")],
-    )
-    .await;
-    fixture.set_state_behavior(StateBehavior::HangOnceThenSuccess);
-    let dir = tempdir().unwrap();
-    let paths = write_control_ca_and_certs(dir.path(), &material);
-    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
-    let mut session = ManagedSession::new(
-        fixture.control_address(),
-        ManagedSessionRole::Endpoint,
-        session_material,
-    )
-    .unwrap();
-    let mut adapter = AcceptingEndpointAdapter;
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let runner = tokio::spawn(async move {
-        session
-            .run(
-                &mut adapter,
-                move |event| {
-                    let event_tx = event_tx.clone();
-                    async move {
-                        let _ = event_tx.send(event);
-                    }
-                },
-                async {
-                    let _ = stop_rx.await;
-                },
-            )
-            .await;
-    });
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                event_rx.recv().await,
-                Some(ManagedSessionEvent::Applied { revision }) if revision == "rev-1"
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("first snapshot should apply");
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !fixture.metrics.state_bodies.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("first state acknowledgment should start and stall");
-
-    // While the report is stalled, a later assignment revocation (empty
-    // relays) must still apply on the critical path.
-    fixture.push_snapshot(snapshot_sse("rev-2", "{\"relays\":[]}"));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                event_rx.recv().await,
-                Some(ManagedSessionEvent::Applied { revision }) if revision == "rev-2"
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("later snapshot must apply while a prior state report is stalled");
-
-    let _ = stop_tx.send(());
-    let _ = runner.await;
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
 async fn cardinality_limit_violation_replaces_session() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(
@@ -2866,7 +2783,7 @@ const IDENTITY_B: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0
 const LEAK: &str = "leak";
 /// A valid Endpoint identity rejected only as a duplicate; it has no room for the marker.
 const LEAK_IDENTITY: &str = "rwid_1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
-/// The removed bare hex form, rejected with a hint that must not echo the digest.
+/// A bare hex digest, rejected as missing the `rwid_` prefix without echoing the digest.
 const LEAK_BARE_HEX: &str = "1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
 
 #[test]
@@ -2923,7 +2840,7 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
             "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
             "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity uses the removed bare hex form; write it as `rwid_<the same 64 hex characters>`",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",

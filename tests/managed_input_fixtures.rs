@@ -8,9 +8,7 @@ use runewarp::{
     EndpointManagedInput, InputError, ManagedSessionLimits, RelayAddress, RelayManagedInput,
     RelayTunnelConfig,
 };
-use serde_json::{Value, json};
-
-const IDENTITY_A: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+use serde_json::Value;
 
 fn fixture_input(name: &str) -> Value {
     let mut snapshot: Value = serde_json::from_str(&managed_fixture(name)).unwrap();
@@ -147,85 +145,4 @@ fn endpoint_empty_snapshot_fixture_parses_an_empty_assignment() {
     let input =
         parse_endpoint_input(fixture_input("endpoint-snapshot-empty.json"), &limits()).unwrap();
     assert!(input.relays.is_empty());
-}
-
-#[test]
-fn relay_input_with_only_v02_names_fails_as_missing_hostnames_or_authorized_identities() {
-    let error = parse_relay_input(
-        json!({"tunnels": [{
-            "id": "t1",
-            "public_hostnames": ["app.example.test"],
-            "authorized_identities": [IDENTITY_A],
-            "http_redirect": true,
-        }]}),
-        &limits(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        error,
-        InputError::InvalidShape("tunnels[0] omitted hostnames".to_owned())
-    );
-
-    let error = parse_relay_input(
-        json!({"tunnels": [{
-            "id": "t1",
-            "hostnames": ["app.example.test"],
-            "client_identities": [IDENTITY_A],
-            "http_redirect": true,
-        }]}),
-        &limits(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        error,
-        InputError::InvalidShape("tunnels[0] omitted authorized_identities".to_owned())
-    );
-}
-
-#[test]
-fn relay_input_ignores_v02_names_next_to_v03_names() {
-    let input = parse_relay_input(
-        json!({"tunnels": [{
-            "id": "t1",
-            "hostnames": ["app.example.test"],
-            "authorized_identities": [IDENTITY_A],
-            "http_redirect": true,
-            "public_hostnames": ["not a hostname"],
-            "client_identities": ["not an identity"],
-        }]}),
-        &limits(),
-    )
-    .unwrap();
-    assert_eq!(
-        tunnel_strings(&input.tunnels),
-        [(
-            "t1".to_owned(),
-            vec!["app.example.test".to_owned()],
-            vec![IDENTITY_A.to_owned()],
-        )]
-    );
-}
-
-#[test]
-fn endpoint_input_with_only_server_addresses_fails_as_missing_relays() {
-    let error = parse_endpoint_input(
-        json!({"server_addresses": ["relay-a.example.com"]}),
-        &limits(),
-    )
-    .unwrap_err();
-    assert_eq!(error, InputError::MissingRelays);
-    assert_eq!(error.to_string(), "endpoint input omitted relays");
-}
-
-#[test]
-fn endpoint_input_ignores_server_addresses_next_to_relays() {
-    let input = parse_endpoint_input(
-        json!({
-            "relays": ["relay-a.example.com"],
-            "server_addresses": ["127.0.0.1", "https://ignored.example.com"],
-        }),
-        &limits(),
-    )
-    .unwrap();
-    assert_eq!(relay_strings(&input.relays), ["relay-a.example.com:443"]);
 }

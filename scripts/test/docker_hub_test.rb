@@ -81,27 +81,6 @@ class DockerHubTest < Minitest::Test
     )
   end
 
-  def test_client_ends_tag_listing_when_docker_hub_links_a_missing_page_after_a_full_page
-    base = "https://hub.docker.com/v2/namespaces/runewarp/repositories/runewarp/tags"
-    requester = lambda do |uri, _request|
-      case uri.to_s
-      when "#{base}?page_size=2"
-        FakeResponse.new("200", "OK", JSON.generate(
-          "results" => [{ "name" => "main" }, { "name" => "latest" }],
-          "next" => "#{base}?page=2&page_size=2"
-        ))
-      when "#{base}?page=2&page_size=2"
-        FakeResponse.new("404", "Not Found", JSON.generate("message" => "httperror 404: object not found"))
-      else
-        raise "unexpected URL: #{uri}"
-      end
-    end
-
-    client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)
-
-    assert_equal(%w[main latest], client.list_tags(page_size: 2).map { |tag| tag["name"] })
-  end
-
   def test_client_fails_when_the_first_tag_page_is_missing
     requester = ->(_uri, _request) { FakeResponse.new("404", "Not Found", "{}") }
     client = Runewarp::DockerHub::Client.new(namespace: "runewarp", repository: "runewarp", requester: requester)

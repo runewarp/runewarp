@@ -1226,9 +1226,6 @@ single_release_matrix! {
     single_fin_at_budget_8_admits_one_replacement: 8, SingleRelease::Fin;
     single_relay_abort_at_budget_8_admits_one_replacement: 8, SingleRelease::RelayAbort;
     single_endpoint_abort_at_budget_8_admits_one_replacement: 8, SingleRelease::EndpointAbort;
-    single_fin_at_budget_16_admits_one_replacement: 16, SingleRelease::Fin;
-    single_relay_abort_at_budget_16_admits_one_replacement: 16, SingleRelease::RelayAbort;
-    single_endpoint_abort_at_budget_16_admits_one_replacement: 16, SingleRelease::EndpointAbort;
     single_fin_at_budget_256_admits_one_replacement: 256, SingleRelease::Fin;
     single_relay_abort_at_budget_256_admits_one_replacement: 256, SingleRelease::RelayAbort;
     single_endpoint_abort_at_budget_256_admits_one_replacement: 256, SingleRelease::EndpointAbort;

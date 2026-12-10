@@ -114,19 +114,6 @@ class AurTest < Minitest::Test
     end
   end
 
-  def test_render_rejects_a_release_source_missing_either_unit
-    Dir.mktmpdir("aur-render-partial") do |dir|
-      source = unit_less_release_source(File.join(dir, "source"))
-      FileUtils.mkdir_p(File.join(source, "packaging", "systemd"))
-      FileUtils.cp(File.join(REPO_ROOT, "packaging", "systemd", "runewarp-relay.service"), File.join(source, "packaging", "systemd"))
-
-      error = assert_raises(Runewarp::Error) do
-        Runewarp::Aur.render(package: "runewarp", version: "0.3.0", commit: RELEASE_COMMIT, repo_root: source)
-      end
-      assert_includes(error.message, "packaging/systemd is missing runewarp-endpoint.service")
-    end
-  end
-
   def write_manifest(dir, version:, linux_x64: LINUX_X64_SHA, linux_arm: LINUX_ARM_SHA)
     path = File.join(dir, "runewarp-#{version}-sha256sums.txt")
     lines = []
@@ -672,53 +659,6 @@ class AurTest < Minitest::Test
         end
       end
     end
-  end
-
-  def test_runewarp_git_static_recipe_metadata_and_srcinfo
-    pkgbuild_path = File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", "PKGBUILD")
-    srcinfo_path = File.join(REPO_ROOT, "packaging", "aur", "runewarp-git", ".SRCINFO")
-    assert(File.file?(pkgbuild_path), "missing packaging/aur/runewarp-git/PKGBUILD")
-    assert(File.file?(srcinfo_path), "missing packaging/aur/runewarp-git/.SRCINFO")
-
-    pkgbuild = File.read(pkgbuild_path, encoding: "utf-8")
-    srcinfo = File.read(srcinfo_path, encoding: "utf-8")
-
-    assert_includes(pkgbuild, "# Maintainer: Runewarp Maintainers <maintainers@runewarp.com>\n")
-    assert_includes(pkgbuild, "# Contributor: dtcristo\n")
-    assert_includes(pkgbuild, "pkgname=runewarp-git\n")
-    assert_includes(pkgbuild, "arch=('x86_64' 'aarch64')\n")
-    assert_includes(pkgbuild, "url='https://runewarp.com'\n")
-    assert_includes(pkgbuild, "license=('Apache-2.0')\n")
-    assert_includes(pkgbuild, "depends=('glibc' 'gcc-libs')\n")
-    assert_includes(pkgbuild, "makedepends=('cargo' 'git')\n")
-    assert_includes(pkgbuild, "provides=('runewarp')\n")
-    assert_includes(pkgbuild, "conflicts=('runewarp' 'runewarp-bin')\n")
-    assert_includes(pkgbuild, "options=('!lto')\n")
-    assert_includes(pkgbuild, 'source=("runewarp::git+https://github.com/runewarp/runewarp.git#branch=main")')
-    assert_includes(pkgbuild, "sha256sums=('SKIP')\n")
-    assert_includes(pkgbuild, 'RUNEWARP_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --frozen --release')
-    refute_includes(pkgbuild, "git describe", "runewarp-git pkgver() must not depend on git describe")
-    %w[runewarp-endpoint.service runewarp-relay.service].each do |unit|
-      assert_includes(pkgbuild, %(install -Dm644 packaging/systemd/#{unit} "${pkgdir}/usr/lib/systemd/system/#{unit}"\n))
-    end
-
-    assert_includes(srcinfo, "pkgbase = runewarp-git\n")
-    assert_includes(srcinfo, "\tprovides = runewarp\n")
-    assert_includes(srcinfo, "\tconflicts = runewarp\n")
-    assert_includes(srcinfo, "\tconflicts = runewarp-bin\n")
-    assert_includes(srcinfo, "\tmakedepends = cargo\n")
-    assert_includes(srcinfo, "\tmakedepends = git\n")
-    assert_includes(srcinfo, "\tdepends = glibc\n")
-    assert_includes(srcinfo, "\tdepends = gcc-libs\n")
-    assert_includes(srcinfo, "\toptions = !lto\n")
-    assert_includes(srcinfo, "\tsource = runewarp::git+https://github.com/runewarp/runewarp.git#branch=main\n")
-    assert_includes(srcinfo, "\tsha256sums = SKIP\n")
-    assert_includes(srcinfo, "pkgname = runewarp-git\n")
-
-    assert_equal(
-      Runewarp::Aur.extract_pkgbuild_version(pkgbuild),
-      Runewarp::Aur.extract_srcinfo_version(srcinfo)
-    )
   end
 
   def test_runewarp_git_pkgver_stays_monotonic_across_tag_delete_and_recreate

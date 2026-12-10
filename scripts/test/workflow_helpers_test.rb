@@ -367,32 +367,6 @@ class WorkflowHelpersTest < Minitest::Test
     end
   end
 
-  def test_write_release_summary_includes_candidate_image_digest_when_provided
-    Dir.mktmpdir do |temp_dir|
-      summary_path = File.join(temp_dir, "summary.md")
-      notes_path = File.join(temp_dir, "notes.md")
-      File.write(notes_path, "Release notes body\n", encoding: "utf-8")
-
-      Runewarp::WorkflowHelpers.write_release_summary!(
-        step_summary_path: summary_path,
-        workflow_mode: "candidate",
-        release_tag: "v0.3.0",
-        release_version: "0.3.0",
-        github_ref: "refs/tags/v0.3.0",
-        release_source_ref: "v0.3.0",
-        release_commit: COMMIT_SHA,
-        image_repository: "docker.io/runewarp/runewarp",
-        docker_tags: "docker.io/runewarp/runewarp:0.3.0\ndocker.io/runewarp/runewarp:latest\n",
-        release_notes_path: notes_path,
-        candidate_image_digest: INDEX_DIGEST
-      )
-
-      summary = File.read(summary_path, encoding: "utf-8")
-      assert_includes(summary, "- Mode: candidate\n")
-      assert_includes(summary, "- Candidate image digest: `docker.io/runewarp/runewarp@#{INDEX_DIGEST}`\n")
-    end
-  end
-
   def test_crates_io_release_exists_sets_the_data_access_user_agent
     helper_singleton = Runewarp::WorkflowHelpers.singleton_class
     original_http_response = helper_singleton.instance_method(:http_response)

@@ -11,7 +11,7 @@
     {
       "name": "bare_hex",
       "value": "6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "legacy_bare_hex"
+      "error": "missing_prefix"
     },
     {
       "name": "uppercase_hex",

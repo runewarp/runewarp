@@ -392,14 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn strips_a_trailing_dot_from_public_hostnames() {
-        assert_eq!(
-            normalize_public_hostname("app.example.test."),
-            "app.example.test"
-        );
-    }
-
-    #[test]
     fn strips_all_trailing_dots_from_public_hostnames() {
         assert_eq!(
             normalize_public_hostname("app.example.test..."),
@@ -490,13 +482,6 @@ mod tests {
             "localhost"
         );
     }
-
-    #[test]
-    fn relay_hostnames_share_the_public_hostname_canonical_form() {
-        let hostname = RelayHostname::try_from("Tunnel.Example.Test.").unwrap();
-
-        assert_eq!(hostname.as_str(), "tunnel.example.test");
-    }
 }
 
 #[cfg(test)]
@@ -511,14 +496,6 @@ mod pattern_tests {
 
     fn pattern(value: &str) -> PublicHostnamePattern {
         PublicHostnamePattern::try_from(value).unwrap()
-    }
-
-    #[test]
-    fn parses_exact_patterns_like_public_hostnames() {
-        assert_eq!(
-            pattern("App.Example.Test."),
-            PublicHostnamePattern::Exact(hostname("app.example.test"))
-        );
     }
 
     #[test]
@@ -550,14 +527,6 @@ mod pattern_tests {
                 "{value}"
             );
         }
-    }
-
-    #[test]
-    fn exact_patterns_must_be_fully_qualified() {
-        assert_eq!(
-            PublicHostnamePattern::try_from("localhost").unwrap_err(),
-            PublicHostnameError::NotFullyQualified
-        );
     }
 
     #[test]

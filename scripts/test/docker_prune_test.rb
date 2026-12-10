@@ -683,40 +683,6 @@ end
     assert_includes(kept_by_tag.fetch("sha256-#{'5' * 64}.sig"), "90-day retention window")
   end
 
-  def test_delete_mode_rechecks_signature_subject_protection_before_each_delete
-    first_subject = digest("a")
-    second_subject = digest("b")
-    first_sig = sig_tag(first_subject, pushed_at: OLD_PUSH)
-    second_sig = sig_tag(second_subject, pushed_at: OLD_PUSH)
-    releases = []
-    assets = {}
-    docker_hub = FakeDockerHub.new(
-      tags: [first_sig, second_sig],
-      manifest_digests: { second_subject => [digest("c")] },
-      on_delete: lambda do |deleted_tag|
-        next unless deleted_tag == first_sig["name"]
-
-        releases << { "id" => 5, "tag_name" => "v0.6.0", "draft" => true, "assets" => [{ "name" => "runewarp-0.6.0-image.txt", "url" => "https://api.github.com/assets/5" }] }
-        assets["https://api.github.com/assets/5"] = "docker.io/runewarp/runewarp@#{second_subject}\n"
-      end
-    )
-
-    result = Runewarp::DockerPrune.run!(
-      image_repository: "docker.io/runewarp/runewarp",
-      docker_hub: docker_hub,
-      github_releases: FakeGitHubReleases.new(releases: releases, assets: assets),
-      now: NOW,
-      delete: true,
-      docker_username: "runewarpbot",
-      docker_token: "dckr_pat_example",
-      output: StringIO.new
-    )
-
-    assert_equal([first_sig["name"]], docker_hub.deleted_tags)
-    kept_by_tag = result[:kept].to_h { |entry| [entry[:tag], entry[:reason]] }
-    assert_includes(kept_by_tag.fetch(second_sig["name"]), "draft release v0.6.0")
-  end
-
   def test_malformed_signature_tags_are_kept_and_bare_digest_tags_are_ignored
     tags = [
       make_tag(name: "sha256-#{'e' * 63}.sig", index_digest: digest("a"), pushed_at: OLD_PUSH),

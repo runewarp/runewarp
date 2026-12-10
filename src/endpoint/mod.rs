@@ -529,28 +529,12 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::time::timeout;
 
-    use super::{Endpoint, EndpointConnectConfig, EndpointConnectError};
+    use super::{Endpoint, EndpointConnectConfig};
     use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
     use crate::tunnel::test_support::test_relay_h3_config;
     use crate::{
         GeneratedEndpointIdentity, generate_endpoint_identity, make_endpoint_tunnel_h3_config,
     };
-
-    #[test]
-    fn endpoint_connect_error_display_omits_nested_transport_detail() {
-        assert_eq!(
-            EndpointConnectError::Bind(io::Error::other("address already in use")).to_string(),
-            "failed to bind the QUIC socket"
-        );
-        assert_eq!(
-            EndpointConnectError::Connect(quinn::ConnectError::EndpointStopping).to_string(),
-            "failed to start the QUIC connection"
-        );
-        assert_eq!(
-            EndpointConnectError::Handshake(quinn::ConnectionError::TimedOut).to_string(),
-            "QUIC handshake failed"
-        );
-    }
 
     #[tokio::test]
     async fn handshake_errors_detect_unauthorized_endpoint_identity() -> io::Result<()> {

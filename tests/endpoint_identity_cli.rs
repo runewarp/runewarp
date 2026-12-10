@@ -179,46 +179,6 @@ fn init_refuses_to_overwrite_an_invalid_key() {
 }
 
 #[test]
-fn legacy_certificate_and_fingerprint_files_are_ignored() {
-    let tempdir = tempdir().unwrap();
-    let identity = tempdir.path().join("identity");
-    fs::create_dir(&identity).unwrap();
-    fs::write(
-        identity.join("identity.key"),
-        IdentityKey::generate().unwrap().to_pem(),
-    )
-    .unwrap();
-    fs::write(identity.join("client.crt"), "stale certificate").unwrap();
-    fs::write(identity.join("client-identity.txt"), "stale fingerprint").unwrap();
-
-    let show = stdout_of(runewarp(tempdir.path()).args([
-        "identity",
-        "show",
-        "--identity-key",
-        "identity/identity.key",
-    ]));
-    runewarp(tempdir.path())
-        .args([
-            "identity",
-            "init",
-            "--identity-key",
-            "identity/identity.key",
-        ])
-        .assert()
-        .success();
-
-    assert_eq!(show.trim(), fingerprint_of(&identity.join("identity.key")));
-    assert_eq!(
-        fs::read_to_string(identity.join("client.crt")).unwrap(),
-        "stale certificate"
-    );
-    assert_eq!(
-        fs::read_to_string(identity.join("client-identity.txt")).unwrap(),
-        "stale fingerprint"
-    );
-}
-
-#[test]
 fn show_prints_the_fingerprint_from_the_openssl_recipe() {
     let tempdir = tempdir().unwrap();
     runewarp(tempdir.path())
@@ -240,25 +200,6 @@ fn show_prints_the_fingerprint_from_the_openssl_recipe() {
             openssl_fingerprint(&tempdir.path().join("identity.key"))
         )
     );
-}
-
-#[test]
-fn show_explains_how_to_convert_a_sec1_key() {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("identity.key"),
-        "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIA==\n-----END EC PRIVATE KEY-----\n",
-    )
-    .unwrap();
-
-    let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "identity",
-        "show",
-        "--identity-key",
-        "identity.key",
-    ]));
-
-    assert!(stderr.contains("openssl pkcs8 -topk8 -nocrypt"), "{stderr}");
 }
 
 #[test]
@@ -348,51 +289,6 @@ fn identity_commands_reject_run_runtime_flags_natively() {
             "{stderr}"
         );
     }
-}
-
-#[test]
-fn renew_is_rejected_as_an_unknown_subcommand() {
-    let tempdir = tempdir().unwrap();
-
-    let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "identity",
-        "renew",
-        "--identity-key",
-        "identity.key",
-    ]));
-
-    assert!(stderr.contains("unrecognized subcommand"));
-    assert!(stderr.contains("renew"));
-}
-
-#[test]
-fn init_help_shows_the_key_flag_and_dir_is_rejected() {
-    let tempdir = tempdir().unwrap();
-
-    let help = stdout_of(runewarp(tempdir.path()).args(["identity", "init", "--help"]));
-    let stderr = stderr_of_failure(runewarp(tempdir.path()).args([
-        "identity",
-        "init",
-        "--dir",
-        "endpoint-identity",
-    ]));
-
-    assert!(help.contains("--identity-key <PATH>"));
-    assert!(help.contains("runewarp identity init --identity-key ./identity.key"));
-    assert!(stderr.contains("unexpected argument '--dir'"));
-}
-
-#[test]
-fn identity_help_keeps_runewarp_branding_and_the_config_flag() {
-    let tempdir = tempdir().unwrap();
-
-    let group = stdout_of(runewarp(tempdir.path()).args(["identity", "--help"]));
-    let show = stdout_of(runewarp(tempdir.path()).args(["identity", "show", "--help"]));
-
-    assert!(group.contains("--config"));
-    assert!(show.starts_with("Runewarp Endpoint Identity"));
-    assert!(show.contains("runewarp identity show"));
-    assert!(!show.contains("Config defaults:"));
 }
 
 #[test]

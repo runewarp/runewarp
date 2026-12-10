@@ -346,12 +346,10 @@ async fn resumed_connections_never_send_application_early_data() {
 #[tokio::test]
 async fn endpoint_rejects_an_incompatible_event_stream_and_closes_the_connection() {
     let generation = RelayRuntimeGeneration::generate();
-    let legacy_state = format!("event: state\ndata: {{\"generation\":\"{generation}\"}}\n\n");
     let null_hint = format!(
         "event: snapshot\ndata: {{\"generation\":\"{generation}\",\"replacement_generation\":null}}\n\n"
     );
     for (body, reason) in [
-        (legacy_state.into_bytes(), "unexpected-event-type"),
         (null_hint.into_bytes(), "malformed-state"),
         (
             b"event: other\ndata: {}\n\n".to_vec(),

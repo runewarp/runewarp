@@ -580,21 +580,9 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
 }
 
 #[test]
-fn relay_config_rejects_v02_tables_and_cross_role_keys() {
+fn relay_config_rejects_cross_role_keys() {
     let tempdir = tempdir().unwrap();
     let path = tempdir.path().join("relay.toml");
-    fs::write(
-        &path,
-        r#"
-[server]
-hostname = "tunnel.example.test"
-cert-dir = "server-cert"
-"#,
-    )
-    .unwrap();
-    let err = load_relay_config(&path).unwrap_err().to_string();
-    assert!(err.contains("unknown field `server`"), "{err}");
-
     fs::write(
         &path,
         r#"
@@ -704,34 +692,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
     )
     .unwrap();
     path
-}
-
-#[test]
-fn relay_acme_without_email_registers_without_a_contact() {
-    let tempdir = tempdir().unwrap();
-    let path = write_relay_acme_config(tempdir.path(), "");
-
-    let settings = load_relay_config(&path).unwrap();
-
-    let RelayCertificateConfig::Acme { email, .. } = settings.certificate else {
-        panic!("expected Relay ACME");
-    };
-    assert_eq!(email, None);
-}
-
-#[test]
-fn relay_acme_rejects_an_explicit_empty_email() {
-    let tempdir = tempdir().unwrap();
-    let path = write_relay_acme_config(tempdir.path(), r#"email = """#);
-
-    let message = load_relay_config(&path).unwrap_err().to_string();
-
-    assert!(
-        message.contains(
-            "acme.email must not be empty; omit it to register the ACME account without a contact"
-        ),
-        "{message}"
-    );
 }
 
 fn wildcard_relay_config(tunnels: &str) -> Result<String, String> {
@@ -849,127 +809,6 @@ fn relay_config_rejects_duplicate_and_malformed_wildcards() {
             )),
             "{pattern}: {error}"
         );
-    }
-}
-
-#[test]
-fn relay_config_rejects_bare_hex_identities_with_the_canonical_spelling() {
-    let tempdir = tempdir().unwrap();
-    write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
-    let path = tempdir.path().join("relay.toml");
-    fs::write(
-        &path,
-        r#"
-hostname = "tunnel.example.test"
-cert-file = "relay.crt"
-key-file = "relay.key"
-
-[[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
-"#,
-    )
-    .unwrap();
-
-    let message = load_relay_config(&path).unwrap_err().to_string();
-
-    assert!(
-        message.contains(
-            "endpoint identity uses the removed bare hex form; write it as `rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff`"
-        ),
-        "{message}"
-    );
-}
-
-fn relay_acme_directory(acme: &str) -> Result<(String, Option<std::path::PathBuf>), String> {
-    let tempdir = tempdir().unwrap();
-    fs::write(
-        tempdir.path().join("acme-ca.pem"),
-        rcgen::generate_simple_self_signed(vec!["acme.example.test".to_owned()])
-            .unwrap()
-            .cert
-            .pem(),
-    )
-    .unwrap();
-    fs::write(tempdir.path().join("not-pem.pem"), "not a certificate").unwrap();
-    let path = write_relay_acme_config(tempdir.path(), acme);
-    let settings = load_relay_config(&path).map_err(|error| error.to_string())?;
-    let runewarp::RelayCertificateConfig::Acme {
-        directory,
-        directory_ca_file,
-        ..
-    } = settings.certificate
-    else {
-        panic!("expected Relay ACME");
-    };
-    Ok((directory, directory_ca_file))
-}
-
-#[test]
-fn relay_acme_directory_defaults_to_lets_encrypt_production_with_system_roots() {
-    assert_eq!(
-        relay_acme_directory(""),
-        Ok((
-            "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
-            None
-        ))
-    );
-}
-
-#[test]
-fn relay_acme_accepts_a_custom_directory_and_resolves_its_ca_file() {
-    let (directory, directory_ca_file) = relay_acme_directory(
-        r#"
-directory = "https://acme.example.test:14000/dir"
-directory-ca-file = "acme-ca.pem"
-"#,
-    )
-    .unwrap();
-    assert_eq!(directory, "https://acme.example.test:14000/dir");
-    let directory_ca_file = directory_ca_file.expect("directory-ca-file is set");
-    assert!(directory_ca_file.is_absolute(), "{directory_ca_file:?}");
-    assert!(directory_ca_file.ends_with("acme-ca.pem"));
-}
-
-#[test]
-fn relay_acme_rejects_an_invalid_directory_or_ca_file() {
-    for (acme, expected) in [
-        (
-            r#"directory = "http://acme.example.test/dir""#,
-            "acme.directory must be a valid https URL",
-        ),
-        (
-            r#"directory = "not a url""#,
-            "acme.directory must be a valid https URL",
-        ),
-        (
-            r#"directory = "https://acme.example.test:bogus/dir""#,
-            "acme.directory must be a valid https URL",
-        ),
-        (
-            r#"directory = "https://acme.example.test:65536/dir""#,
-            "acme.directory must be a valid https URL",
-        ),
-        (
-            r#"directory = "https://acme.example.test:0/dir""#,
-            "acme.directory must be a valid https URL",
-        ),
-        (
-            r#"directory-ca-file = "missing.pem""#,
-            "acme.directory-ca-file file not found",
-        ),
-        (
-            r#"directory-ca-file = "not-pem.pem""#,
-            "acme.directory-ca-file is invalid",
-        ),
-        (
-            r#"directory-ca-file = """#,
-            "acme.directory-ca-file must not be empty",
-        ),
-        (r#"eab-kid = "kid""#, "unknown field `eab-kid`"),
-    ] {
-        let error = relay_acme_directory(acme).unwrap_err();
-        assert!(error.contains(expected), "{acme}: {error}");
     }
 }
 

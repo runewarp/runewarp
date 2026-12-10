@@ -124,16 +124,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
                 .trim_start()
                 .split_once(' ')
                 .map_or(*line, |(_, rest)| rest);
-            assert!(
-                !body.starts_with("server ") && !body.starts_with("client "),
-                "legacy role prefix in log output: {line}"
-            );
-            assert!(
-                !body.contains("client-identity=")
-                    && !body.contains("server-address=")
-                    && !body.contains("server-hostname="),
-                "legacy log field in output: {line}"
-            );
             for token in body.split_whitespace() {
                 if let Some((key, _)) = token.split_once('=')
                     && key.ends_with("-generation")

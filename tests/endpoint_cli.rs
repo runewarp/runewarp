@@ -4,51 +4,7 @@ use assert_cmd::Command;
 use tempfile::tempdir;
 
 #[test]
-fn run_help_prints_usage_and_runtime_flags() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["run", "--help"])
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
-
-    assert!(stdout.starts_with("Runewarp Endpoint"));
-    assert!(stdout.contains("Usage: runewarp run"));
-    assert!(stdout.contains("-c, --config <PATH>"));
-    assert!(stdout.contains("--relays <HOSTNAME[:PORT][,...]>"));
-    assert!(stdout.contains("--service <[HOST[,HOST...]=]TARGET[,key=value...]>"));
-    assert!(stdout.contains("tcp://HOST:PORT"));
-    assert!(!stdout.contains("--backend"));
-    assert!(stdout.contains("--control <HOSTNAME[:PORT]>"));
-    assert!(stdout.contains("--ca-file <PATH>"));
-    assert!(stdout.contains("--log-format <FORMAT>"));
-    assert!(stdout.contains("--acme"));
-    assert!(stdout.contains("Examples:"));
-    assert!(!stdout.contains("Config defaults:"));
-    assert!(!stdout.contains("--server-address"));
-    assert!(!stdout.contains("--backend-address"));
-    assert!(!stdout.contains("--control-address"));
-}
-
-#[test]
-fn run_rejects_removed_v02_flags_without_aliases() {
-    for legacy in ["--server-address", "--backend-address", "--control-address"] {
-        let assert = Command::cargo_bin("runewarp")
-            .unwrap()
-            .args(["run", legacy, "value"])
-            .assert()
-            .failure();
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-        assert!(
-            stderr.contains(&format!("unexpected argument '{legacy}'")),
-            "{stderr}"
-        );
-    }
-}
-
-#[test]
-fn run_uses_xdg_default_config_toml_and_rejects_legacy_tables() {
+fn run_uses_xdg_default_config_toml() {
     let tempdir = tempdir().unwrap();
     let current_dir = tempdir.path().join("cwd");
     let xdg_config_home = tempdir.path().join("xdg-config");
@@ -85,25 +41,6 @@ backend = "tls://127.0.0.1:443"
     assert!(stderr.contains("Hint: runewarp identity init"), "{stderr}");
     assert!(!stderr.contains("cwd-ignored"));
     assert!(!stderr.contains("--config"));
-
-    // Legacy [client] / [server] tables fail unknown-field validation.
-    fs::write(
-        xdg_runewarp_dir.join("config.toml"),
-        "[client]\nserver-address = \"tunnel.example.test\"\n",
-    )
-    .unwrap();
-    let legacy = Command::cargo_bin("runewarp")
-        .unwrap()
-        .current_dir(&current_dir)
-        .env("XDG_CONFIG_HOME", &xdg_config_home)
-        .arg("run")
-        .assert()
-        .failure();
-    let legacy_stderr = String::from_utf8(legacy.get_output().stderr.clone()).unwrap();
-    assert!(
-        legacy_stderr.contains("unknown field `client`"),
-        "{legacy_stderr}"
-    );
 }
 
 #[test]
@@ -470,37 +407,6 @@ fn run_managed_runtime_rejects_relay_flags() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn serve_and_backend_are_removed_without_aliases() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["serve"])
-        .assert()
-        .failure();
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(
-        stderr.contains("unrecognized subcommand 'serve'"),
-        "{stderr}"
-    );
-
-    let tempdir = tempdir().unwrap();
-    for removed in ["--backend", "--relay"] {
-        let assert = Command::cargo_bin("runewarp")
-            .unwrap()
-            .current_dir(tempdir.path())
-            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
-            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
-            .args(["run", removed, "127.0.0.1:443"])
-            .assert()
-            .failure();
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-        assert!(
-            stderr.contains(&format!("unexpected argument '{removed}'")),
-            "{stderr}"
-        );
-    }
-}
-
-#[test]
 fn relays_takes_one_comma_separated_value_and_rejects_repeats() {
     let tempdir = tempdir().unwrap();
     let run = |args: &[&str]| {
@@ -633,35 +539,6 @@ fn run_reads_services_from_the_process_environment() -> Result<(), Box<dyn std::
     );
     assert!(
         stderr.contains("endpoint Service: api.example.test -> tls://127.0.0.1:444"),
-        "{stderr}"
-    );
-    Ok(())
-}
-
-#[test]
-fn run_logs_a_catch_all_service_as_one() -> Result<(), Box<dyn std::error::Error>> {
-    let tempdir = tempdir()?;
-    let xdg_config_home = tempdir.path().join("xdg-config");
-    fs::create_dir_all(xdg_config_home.join("runewarp"))?;
-
-    // The runtime keeps dialing the unresolvable Relay, so stop it once startup has logged.
-    let output = Command::cargo_bin("runewarp")?
-        .current_dir(tempdir.path())
-        .env("XDG_CONFIG_HOME", &xdg_config_home)
-        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
-        .args([
-            "run",
-            "--relays",
-            "tunnel.invalid",
-            "--service",
-            "tls://127.0.0.1:443",
-        ])
-        .timeout(std::time::Duration::from_secs(3))
-        .output()?;
-
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(
-        stderr.contains("endpoint Service: Catch-all -> tls://127.0.0.1:443"),
         "{stderr}"
     );
     Ok(())

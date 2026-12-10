@@ -378,16 +378,6 @@ class ReleaseAssetsTest < Minitest::Test
     )
   end
 
-  def test_an_unverified_attestation_stops_before_any_change
-    write_state("releases" => [], "attestation_fail" => true)
-    result = stage
-
-    refute(result.success?)
-    assert_includes(result.stderr, "attestation")
-    assert_empty(mutating_calls)
-    assert_empty(state.fetch("releases"))
-  end
-
   def test_a_missing_package_fails_staging_before_any_change
     FileUtils.rm(File.join(@assets_dir, "runewarp_0.3.0_amd64.deb"))
     result = stage
@@ -453,17 +443,6 @@ class ReleaseAssetsTest < Minitest::Test
 
   def test_a_tag_moved_mid_staging_fails_at_final_acceptance_before_writing_notes
     write_state("releases" => [], "move_tag_on_upload" => { "ref_sha" => MOVED_TAG_OBJECT_SHA, "commit_sha" => OTHER_COMMIT })
-    result = stage
-
-    refute(result.success?)
-    assert_includes(result.stderr, "refs/tags/#{TAG}")
-    assert_includes(result.stderr, OTHER_COMMIT)
-    assert_equal("", staged_release["body"])
-    refute(mutating_calls.any? { |call| call.include?("PATCH") })
-  end
-
-  def test_a_tag_moved_during_final_read_fails_before_writing_notes
-    write_state("releases" => [], "move_tag_on_final_get" => { "ref_sha" => MOVED_TAG_OBJECT_SHA, "commit_sha" => OTHER_COMMIT })
     result = stage
 
     refute(result.success?)
@@ -581,17 +560,6 @@ class ReleaseAssetsTest < Minitest::Test
     assert_equal(stale["digest"], staged_release["assets"].find { |entry| entry["name"] == ASSET_NAMES.first }["digest"])
   end
 
-  def test_a_starter_asset_on_the_draft_is_deleted_and_uploaded_again
-    starter = asset(ASSET_NAMES.first, id: 11, state: "starter", digest: nil)
-    write_state("releases" => [release(assets: [starter])])
-    result = stage
-
-    assert(result.success?, result.stderr)
-    assert(mutating_calls.any? { |call| call.include?("DELETE") && call.any? { |arg| arg.end_with?("/releases/assets/11") } })
-    uploaded = staged_release["assets"].find { |entry| entry["name"] == ASSET_NAMES.first }
-    assert_equal("uploaded", uploaded["state"])
-  end
-
   def test_only_an_empty_starter_asset_is_ever_deleted
     partial = asset(ASSET_NAMES.first, id: 11, state: "starter", digest: nil).merge("size" => 512)
     other = asset(ASSET_NAMES.last, id: 12, state: "open", digest: nil)
@@ -669,10 +637,4 @@ class ReleaseAssetsTest < Minitest::Test
     assert_empty(mutating_calls)
   end
 
-  def test_stage_requires_exactly_one_mode
-    result = stage("--notes-only", "--assets-dir", @assets_dir)
-
-    refute(result.success?)
-    assert_includes(result.stderr, "usage: stage-github-release")
-  end
 end

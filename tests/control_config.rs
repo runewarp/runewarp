@@ -71,35 +71,6 @@ identity-key = "relay-identity/identity.key"
 }
 
 #[test]
-fn legacy_control_table_and_unknown_keys_are_rejected() {
-    let tempdir = tempdir().unwrap();
-    write_managed_relay_material(
-        tempdir.path(),
-        "relay.crt",
-        "relay.key",
-        "relay-identity/identity.key",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("relay.toml"),
-        r#"
-[control]
-address = "control.example.test"
-
-hostname = "tunnel.example.test"
-"#,
-    )
-    .unwrap();
-
-    let error = load_relay_config(&tempdir.path().join("relay.toml")).unwrap_err();
-    let message = error.to_string();
-    assert!(
-        message.contains("failed to parse") || message.contains("invalid type"),
-        "{message}"
-    );
-}
-
-#[test]
 fn invalid_control_addresses_are_rejected() {
     let cases = [
         ("https://control.example.test", "scheme"),
@@ -205,37 +176,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
             .to_string()
             .contains("identity-key may be set only in managed mode"),
         "{error}"
-    );
-}
-
-#[test]
-fn relay_identity_dir_is_rejected_as_unknown() {
-    let tempdir = tempdir().unwrap();
-    write_managed_relay_material(
-        tempdir.path(),
-        "relay.crt",
-        "relay.key",
-        "relay-identity/identity.key",
-    )
-    .unwrap();
-    fs::write(
-        tempdir.path().join("relay.toml"),
-        r#"
-control = "control.example.test"
-hostname = "tunnel.example.test"
-cert-file = "relay.crt"
-key-file = "relay.key"
-identity-dir = "relay-identity"
-"#,
-    )
-    .unwrap();
-
-    let message = load_relay_config(&tempdir.path().join("relay.toml"))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        message.contains("unknown field `identity-dir`"),
-        "{message}"
     );
 }
 

@@ -73,7 +73,6 @@ Runewarp::Core.run_cli do
       tag: ENV.fetch("RELEASE_TAG"),
       commit: ENV.fetch("RELEASE_COMMIT"),
       workflow_mode: ENV.fetch("WORKFLOW_MODE"),
-      event_name: ENV.fetch("EVENT_NAME"),
       token: ENV.fetch("GITHUB_TOKEN"),
       github_output: ENV.fetch("GITHUB_OUTPUT", nil)
     )

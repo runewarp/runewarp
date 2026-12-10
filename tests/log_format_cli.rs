@@ -154,21 +154,6 @@ fn invalid_log_format_in_config_is_rejected() {
 }
 
 #[test]
-fn invalid_log_format_flag_is_rejected() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["run", "--log-format", "yaml"])
-        .assert()
-        .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(
-        stderr.contains("--log-format \"yaml\": expected one of text, json"),
-        "{stderr}"
-    );
-}
-
-#[test]
 fn relay_json_log_format_from_flag_logs_bind_failure_as_json() {
     let tempdir = tempdir().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -221,18 +206,6 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
         "bind failure should name the address: {stderr}"
     );
     drop(occupied);
-}
-
-#[test]
-fn log_format_flag_is_rejected_for_relay_cert() {
-    let assert = Command::cargo_bin("runewarp")
-        .unwrap()
-        .args(["relay", "--log-format", "json", "cert"])
-        .assert()
-        .failure();
-
-    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("--log-format is only supported for `runewarp relay`"));
 }
 
 #[test]

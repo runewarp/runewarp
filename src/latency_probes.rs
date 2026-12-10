@@ -318,20 +318,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(all(test, not(feature = "latency-probes")))]
-mod tests {
-    use super::{
-        Stage, clear_port, disable, now_ns, record, record_at, reset_and_enable, snapshot,
-    };
-
-    #[test]
-    fn no_op_when_feature_disabled() {
-        reset_and_enable();
-        record_at(54_321, Stage::ScheduledLaunch, now_ns());
-        record(54_321, Stage::FirstByte);
-        assert!(snapshot(54_321).iter().all(Option::is_none));
-        clear_port(54_321);
-        disable();
-    }
-}

@@ -66,9 +66,6 @@ impl FromStr for EndpointIdentity {
         parse_identity_text(value)
             .map(Self)
             .map_err(|error| match error {
-                IdentityTextError::LegacyBareHex(bytes) => {
-                    ParseEndpointIdentityError::LegacyBareHex(Self(bytes))
-                }
                 IdentityTextError::MissingPrefix => ParseEndpointIdentityError::MissingPrefix,
                 IdentityTextError::WrongLength => ParseEndpointIdentityError::WrongLength,
                 IdentityTextError::InvalidHex => ParseEndpointIdentityError::InvalidHex,
@@ -78,9 +75,6 @@ impl FromStr for EndpointIdentity {
 
 #[derive(Debug)]
 pub enum ParseEndpointIdentityError {
-    /// The value is the removed bare hex form. Carries the identity so the error can show its
-    /// canonical spelling.
-    LegacyBareHex(EndpointIdentity),
     MissingPrefix,
     WrongLength,
     InvalidHex,
@@ -89,7 +83,6 @@ pub enum ParseEndpointIdentityError {
 impl fmt::Display for ParseEndpointIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
-            Self::LegacyBareHex(identity) => IdentityTextErrorKind::LegacyBareHex(identity),
             Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
             Self::WrongLength => IdentityTextErrorKind::WrongLength,
             Self::InvalidHex => IdentityTextErrorKind::InvalidHex,
@@ -594,8 +587,6 @@ pub(crate) fn write_identity_text(
 }
 
 pub(crate) enum IdentityTextError {
-    /// The whole value is 64 lowercase hex characters: the removed pre-`rwid_` form.
-    LegacyBareHex([u8; 32]),
     MissingPrefix,
     WrongLength,
     InvalidHex,
@@ -605,10 +596,7 @@ pub(crate) enum IdentityTextError {
 /// trimming, case folding or legacy alias.
 pub(crate) fn parse_identity_text(value: &str) -> Result<[u8; 32], IdentityTextError> {
     let Some(digest) = value.strip_prefix(IDENTITY_TEXT_PREFIX) else {
-        return Err(match parse_lowercase_hex(value) {
-            Some(bytes) => IdentityTextError::LegacyBareHex(bytes),
-            None => IdentityTextError::MissingPrefix,
-        });
+        return Err(IdentityTextError::MissingPrefix);
     };
     if digest.len() != FINGERPRINT_HEX_LEN {
         return Err(IdentityTextError::WrongLength);
@@ -640,8 +628,7 @@ fn lowercase_hex_digit(character: u8) -> Option<u8> {
 }
 
 /// Role-neutral view of a parse error, so both identity roles share one set of messages.
-pub(crate) enum IdentityTextErrorKind<'a> {
-    LegacyBareHex(&'a dyn fmt::Display),
+pub(crate) enum IdentityTextErrorKind {
     MissingPrefix,
     WrongLength,
     InvalidHex,
@@ -650,13 +637,9 @@ pub(crate) enum IdentityTextErrorKind<'a> {
 pub(crate) fn write_identity_text_error(
     formatter: &mut fmt::Formatter<'_>,
     role: &str,
-    kind: IdentityTextErrorKind<'_>,
+    kind: IdentityTextErrorKind,
 ) -> fmt::Result {
     match kind {
-        IdentityTextErrorKind::LegacyBareHex(canonical) => write!(
-            formatter,
-            "{role} identity uses the removed bare hex form; write it as `{canonical}`"
-        ),
         IdentityTextErrorKind::MissingPrefix => write!(
             formatter,
             "{role} identity must start with `{IDENTITY_TEXT_PREFIX}`"

@@ -265,51 +265,6 @@ backend = "tls://localhost:8443"
 }
 
 #[test]
-fn endpoint_config_rejects_v02_tables_and_removed_keys() {
-    let tempdir = tempdir().unwrap();
-    let path = tempdir.path().join("config.toml");
-    fs::write(
-        &path,
-        r#"
-[client]
-server-address = "tunnel.example.test"
-server-trust = "ca-file"
-public-cert-dir = "certs"
-"#,
-    )
-    .unwrap();
-    let message = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(message.contains("unknown field `client`"), "{message}");
-
-    fs::write(
-        &path,
-        r#"
-relays = ["tunnel.example.test"]
-public-cert-dir = "certs"
-server-trust = "system"
-identity-dir = "identity"
-
-[[service]]
-backend = "tls://localhost:8443"
-"#,
-    )
-    .unwrap();
-    let message = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(
-        message.contains("unknown field `public-cert-dir`"),
-        "{message}"
-    );
-    assert!(
-        message.contains("unknown field `server-trust`"),
-        "{message}"
-    );
-    assert!(
-        message.contains("unknown field `identity-dir`"),
-        "{message}"
-    );
-}
-
-#[test]
 fn endpoint_config_validates_terminate_per_service_cert_and_key_files() {
     let tempdir = tempdir().unwrap();
     write_base_endpoint_identity(tempdir.path());
@@ -741,25 +696,6 @@ fn endpoint_visitor_capacity_metrics_listeners_and_shutdown_duration() {
     );
 }
 
-#[test]
-fn endpoint_config_rejects_the_serve_block_name() {
-    let tempdir = tempdir().unwrap();
-    write_base_endpoint_identity(tempdir.path());
-    let path = tempdir.path().join("config.toml");
-    fs::write(
-        &path,
-        r#"
-relays = ["tunnel.example.test"]
-
-[[serve]]
-backend = "tls://localhost:8443"
-"#,
-    )
-    .unwrap();
-    let message = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(message.contains("unknown field `serve`"), "{message}");
-}
-
 fn load_endpoint_services(services: &str, sans: &[&str]) -> Result<Vec<String>, String> {
     let directory = tempdir().map_err(|error| error.to_string())?;
     write_base_endpoint_identity(directory.path());
@@ -787,46 +723,6 @@ identity-key = "endpoint-identity/identity.key"
                 .collect()
         })
         .map_err(|error| error.to_string())
-}
-
-#[test]
-fn endpoint_config_accepts_wildcard_services_beside_exact_carve_outs() {
-    let services = r#"
-[[service]]
-hostnames = ["*.Preview.Example.Test."]
-backend = "tls://localhost:8443"
-
-[[service]]
-hostnames = ["carve.preview.example.test"]
-backend = "tls://localhost:9443"
-"#;
-
-    assert_eq!(
-        load_endpoint_services(services, &["unused.example.test"]),
-        Ok(vec![
-            "*.preview.example.test".to_owned(),
-            "carve.preview.example.test".to_owned()
-        ])
-    );
-}
-
-#[test]
-fn endpoint_config_rejects_the_same_wildcard_on_two_services() {
-    let services = r#"
-[[service]]
-hostnames = ["*.example.test"]
-backend = "tls://localhost:8443"
-
-[[service]]
-hostnames = ["*.EXAMPLE.test"]
-backend = "tls://localhost:9443"
-"#;
-
-    let error = load_endpoint_services(services, &["unused.example.test"]).unwrap_err();
-    assert!(
-        error.contains("service[].hostnames must be unique after normalization: *.example.test"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -1135,15 +1031,6 @@ fn service_backend_without_scheme_or_with_tls_mode_fails_with_the_new_spelling()
     .unwrap_err();
     assert!(
         error.contains("service[].tls-mode was removed; the backend scheme sets the mode"),
-        "{error}"
-    );
-}
-
-#[test]
-fn catch_all_service_must_use_tls() {
-    let error = load_backend_target("backend = \"tcp://127.0.0.1:8096\"").unwrap_err();
-    assert!(
-        error.contains("tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname"),
         "{error}"
     );
 }

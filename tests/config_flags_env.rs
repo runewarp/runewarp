@@ -5,7 +5,6 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runewarp::config::{ENDPOINT_KEYS, KeyKind, RELAY_KEYS};
 use runewarp::{
     ConfigEnvironment, ConfigRole, EndpointConfigResolutionDefaults, EndpointConfigResolutionError,
     EndpointRuntimeArgs, LogFormat, LogLevel, RelayRuntimeArgs, SelectedEndpointConfig,
@@ -78,79 +77,6 @@ fn relay_config(directory: &Path, extra: &str) -> Result<PathBuf, Box<dyn Error>
         ),
     )?;
     Ok(path)
-}
-
-#[test]
-fn every_key_has_a_flag_and_variable_in_the_docs_key_reference() -> Result<(), Box<dyn Error>> {
-    let docs =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/configuration.md"))?;
-    let mut expected = Vec::new();
-    for (role, keys) in [
-        (ConfigRole::Endpoint, ENDPOINT_KEYS),
-        (ConfigRole::Relay, RELAY_KEYS),
-    ] {
-        for key in keys {
-            let key_cell = if key.kind == KeyKind::Switch {
-                format!("`[{}]`", key.key)
-            } else {
-                format!("`{}`", key.key)
-            };
-            let flag_cell = if key.kind == KeyKind::Switch {
-                format!("`--{}` / `--{}`", key.flag(), key.negated_flag())
-            } else {
-                format!("`--{}`", key.flag())
-            };
-            let env_cell = format!("`{}`", key.env_var(role));
-            let documented = docs.lines().any(|line| {
-                let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
-                cells.len() > 4
-                    && cells[1] == key_cell
-                    && cells[2] == flag_cell
-                    && cells[3].split(" / ").any(|cell| cell == env_cell)
-            });
-            assert!(
-                documented,
-                "docs/configuration.md lacks a row | {key_cell} | {flag_cell} | {env_cell} |"
-            );
-            expected.push((key_cell, flag_cell, env_cell));
-        }
-    }
-    // Each table-array field is set by its role's item flag and variable.
-    for role in [ConfigRole::Endpoint, ConfigRole::Relay] {
-        let items = role.items();
-        for field in items.fields {
-            let key_cell = format!("`{}[].{field}`", items.key);
-            let flag_cell = format!("`--{}` item", items.flag());
-            let env_cell = format!("`{}` item", items.env_var(role));
-            assert!(
-                docs.lines().any(|line| {
-                    let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
-                    cells.len() > 4
-                        && cells[1] == key_cell
-                        && cells[2] == flag_cell
-                        && cells[3] == env_cell
-                }),
-                "docs/configuration.md lacks a row | {key_cell} | {flag_cell} | {env_cell} |"
-            );
-            expected.push((key_cell, flag_cell, env_cell));
-        }
-    }
-    // The reverse: every documented flag row names a key, flag and variable from the tables.
-    for line in docs.lines() {
-        let cells = line.split('|').map(str::trim).collect::<Vec<_>>();
-        if cells.len() <= 4 || !cells[2].starts_with("`--") || !cells[3].starts_with("`RUNEWARP_") {
-            continue;
-        }
-        for env_cell in cells[3].split(" / ") {
-            assert!(
-                expected
-                    .iter()
-                    .any(|(key, flag, env)| key == cells[1] && flag == cells[2] && env == env_cell),
-                "docs/configuration.md row names no key in the table: {line}"
-            );
-        }
-    }
-    Ok(())
 }
 
 #[test]

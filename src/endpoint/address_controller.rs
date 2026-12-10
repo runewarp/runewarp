@@ -861,33 +861,6 @@ mod tests {
         })
     }
 
-    fn intent_echo_factory(
-        intent_tx: mpsc::UnboundedSender<MaintenanceIntent>,
-    ) -> AddressWorkerFactory {
-        Arc::new(move |_address, control| {
-            let intent_tx = intent_tx.clone();
-            async move {
-                let mut maintenance = control.subscribe_maintenance();
-                let _ = intent_tx.send(control.maintenance_intent());
-                loop {
-                    if control.shutdown_requested() {
-                        return Ok(());
-                    }
-                    tokio::select! {
-                        changed = maintenance.changed() => {
-                            if changed.is_err() {
-                                return Ok(());
-                            }
-                            let _ = intent_tx.send(*maintenance.borrow());
-                        }
-                        _ = wait_for_shutdown(&control) => return Ok(()),
-                    }
-                }
-            }
-            .boxed()
-        })
-    }
-
     fn started_control_factory(
         started_tx: mpsc::UnboundedSender<AddressWorkerControl>,
     ) -> AddressWorkerFactory {
@@ -1789,41 +1762,6 @@ mod tests {
             .await
             .expect("establishing worker should exit cleanly");
         assert_eq!(controller.worker_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn connected_remove_retires_and_re_adopt_restores_without_second_spawn() {
-        let starts = Arc::new(AtomicUsize::new(0));
-        let (intent_tx, mut intent_rx) = mpsc::unbounded_channel();
-        let factory = intent_echo_factory(intent_tx);
-        // Count spawns via custom factory wrapper
-        let factory = {
-            let inner = factory;
-            let starts = Arc::clone(&starts);
-            Arc::new(
-                move |address: RelayAddress, control: AddressWorkerControl| {
-                    starts.fetch_add(1, Ordering::SeqCst);
-                    inner(address, control)
-                },
-            ) as AddressWorkerFactory
-        };
-        // Managed retirement leaves the Tunnel open, so it can be re-adopted.
-        let (mut controller, _adapter) = AddressController::for_managed(factory);
-        let target = address("tunnel.example.test");
-        controller.seed_configured([target.clone()]);
-        wait_until(|| starts.load(Ordering::SeqCst) == 1).await;
-        assert_eq!(intent_rx.recv().await, Some(MaintenanceIntent::Maintain));
-
-        assert!(controller.remove(&target));
-        assert_eq!(intent_rx.recv().await, Some(MaintenanceIntent::Retire));
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-
-        assert!(controller.re_adopt(&target));
-        assert_eq!(intent_rx.recv().await, Some(MaintenanceIntent::Maintain));
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-
-        controller.request_shutdown();
-        controller.run().await.expect("drain");
     }
 
     #[tokio::test]

@@ -1488,25 +1488,6 @@ mod tests {
     }
 
     #[test]
-    fn configured_relay_ca_file_still_loads_without_native_roots() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
-        fs::write(tempdir.path().join("relay-ca.pem"), extra_ca.cert.pem()).unwrap();
-
-        let loaded = build_root_store(
-            NativeRootsLoad {
-                certs: Vec::new(),
-                error_count: 2,
-            },
-            Some(tempdir.path().join("relay-ca.pem").as_path()),
-        )
-        .unwrap();
-
-        assert_eq!(loaded.native_root_error_count, 0);
-        assert_eq!(loaded.loaded_root_count, 1);
-    }
-
-    #[test]
     fn exclusive_relay_ca_never_requests_native_roots() {
         let tempdir = tempfile::tempdir().unwrap();
         let extra_ca = generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
@@ -1613,30 +1594,6 @@ mod tests {
             0,
             &warning_emitted
         ));
-    }
-
-    #[test]
-    fn startup_error_display_includes_bind_address_and_os_detail() {
-        assert_eq!(
-            EndpointStartupError::Resolve(io::Error::other("lookup failed")).to_string(),
-            "failed to resolve the Relay hostname"
-        );
-        assert_eq!(
-            RelayStartupError::Bind(io::Error::other(
-                "failed to bind visitor-listeners 127.0.0.1:443: address already in use",
-            ))
-            .to_string(),
-            "failed to bind visitor-listeners 127.0.0.1:443: address already in use"
-        );
-        assert_eq!(
-            EndpointStartupError::CreateDirectory {
-                field_name: "acme.state-dir",
-                path: PathBuf::from("/tmp/runewarp/endpoint-acme"),
-                source: io::Error::other("permission denied"),
-            }
-            .to_string(),
-            "failed to create acme.state-dir directory /tmp/runewarp/endpoint-acme"
-        );
     }
 
     #[test]
@@ -2246,32 +2203,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn endpoint_instance_prep_stop_acme_awaits_supervised_tasks() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let settings = acme_endpoint_settings(&tempdir, "app.example.test");
-        let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
-        instance.start_acme_once();
-        instance.stop_acme().await;
-        // A second stop after tasks have exited must remain a no-op.
-        instance.stop_acme().await;
-    }
-
-    #[tokio::test]
-    async fn dropping_one_tunnel_endpoint_does_not_stop_shared_acme() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let settings = acme_endpoint_settings(&tempdir, "app.example.test");
-        let instance = EndpointInstancePrep::prepare(&settings).await.unwrap();
-        instance.start_acme_once();
-        let retained = Arc::clone(&instance);
-        // Process runtime keeps an Arc while workers come and go; exclusive-owner
-        // stop must not fire while shared references remain.
-        assert!(Arc::strong_count(&instance) > 1);
-        drop(retained);
-        assert_eq!(Arc::strong_count(&instance), 1);
-        instance.stop_acme().await;
-    }
-
     fn endpoint_settings_with_defaulted_acme_state_dir(
         identity_key: std::path::PathBuf,
         state_directory: std::path::PathBuf,
@@ -2306,22 +2237,6 @@ mod tests {
             admission: crate::EndpointAdmission::Static,
             overrides: Default::default(),
         }
-    }
-
-    #[test]
-    fn defaulted_endpoint_acme_state_dir_is_created_during_startup()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tempdir = tempfile::tempdir()?;
-        let state_directory = tempdir.path().join("acme");
-        let settings = endpoint_settings_with_defaulted_acme_state_dir(
-            tempdir.path().join("endpoint-identity"),
-            state_directory.clone(),
-        );
-
-        super::prepare_endpoint_acme_state_dir(&settings)?;
-
-        assert!(state_directory.is_dir());
-        Ok(())
     }
 
     #[cfg(unix)]

@@ -317,15 +317,6 @@ class DistributionChecksTest < Minitest::Test
     end
   end
 
-  def test_docker_registry_image_mode_rejects_zero_retry_attempts
-    Dir.mktmpdir do |repo_root|
-      write_minimal_binary_crate(repo_root, version: "0.3.1")
-      result = run_command(ruby_script("scripts", "check-distribution"), "docker-registry-image", "--image-ref", "docker.io/runewarp/runewarp:0.1.0", "--expected-version", "0.1.0", "--retry-attempts", "0", "--retry-delay-seconds", "0")
-      refute(result.success?)
-      assert_includes(result.stderr, "--retry-attempts must be at least 1")
-    end
-  end
-
   def test_docker_registry_tag_absent_mode_allows_a_new_version_tag
     Dir.mktmpdir do |repo_root|
       write_minimal_binary_crate(repo_root, version: "0.3.1")

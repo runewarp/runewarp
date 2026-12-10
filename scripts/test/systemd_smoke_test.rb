@@ -100,10 +100,14 @@ class SystemdSmokeTest < Minitest::Test
       "LoadCredential=relay.key:/etc/runewarp/relay.key",
       "identity-key = \"/run/credentials/runewarp-endpoint.service/identity.key\"",
       "systemctl enable --now runewarp-endpoint.service",
-      "curl -fsS -k --max-time 5 https://app.test/",
+      "curl -fsS -k --max-time 5 \"https://$host/\"",
       "cmp -s /run/credentials/runewarp-endpoint.service/identity.key /etc/runewarp/identity.key",
       "systemctl reload runewarp-relay.service",
-      "relay config reload: outcome=applied",
+      "reload_applied relay",
+      "systemctl reload runewarp-endpoint.service",
+      "reload_applied endpoint",
+      "$1 config reload: outcome=applied",
+      "proxy reload.test",
       "systemctl restart runewarp-relay.service runewarp-endpoint.service",
       "systemctl show -p Result --value",
       "systemctl disable runewarp-endpoint.service runewarp-relay.service",
@@ -113,12 +117,12 @@ class SystemdSmokeTest < Minitest::Test
     assert_operator(script.index("systemctl disable"), :<, script.index("apt-get remove"))
   end
 
-  # SIGHUP's default action would kill an Endpoint, which has no reload handler yet.
-  def test_only_the_relay_unit_reloads_with_sighup
-    unit = ->(name) { File.read(File.join(REPO_ROOT, "packaging", "systemd", name)) }
-
-    assert_includes(unit.call("runewarp-relay.service"), "\nExecReload=/bin/sh -c 'kill -HUP $MAINPID'\n")
-    refute_includes(unit.call("runewarp-endpoint.service"), "ExecReload")
+  # Minimal Debian has no /bin/kill, so both units use the shell builtin.
+  def test_both_units_reload_with_sighup
+    %w[runewarp-relay.service runewarp-endpoint.service].each do |name|
+      unit = File.read(File.join(REPO_ROOT, "packaging", "systemd", name))
+      assert_includes(unit, "\nExecReload=/bin/sh -c 'kill -HUP $MAINPID'\n", name)
+    end
   end
 
   def test_a_failed_run_fails_and_still_removes_the_container

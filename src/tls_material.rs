@@ -308,6 +308,17 @@ impl LeafTlsMaterial {
     pub(crate) fn same_chain(&self, other: &Self) -> bool {
         self.key.cert == other.key.cert
     }
+
+    /// A TLS server config that always serves this certificate.
+    pub(crate) fn server_config(&self) -> Arc<rustls::ServerConfig> {
+        Arc::new(
+            crate::crypto::server_config_builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(Arc::clone(
+                    &self.key,
+                )))),
+        )
+    }
 }
 
 fn leaf_expiry(leaf: &CertificateDer<'_>) -> Option<SystemTime> {

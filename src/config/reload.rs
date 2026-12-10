@@ -8,12 +8,19 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::endpoint::{
+    EndpointConfigResolutionError, EndpointRuntimeArgs, SelectedEndpointConfig,
+    validate_resolved_endpoint_config,
+};
+use super::preparation::endpoint::{
+    PreparedEndpointConfig, prepare_endpoint_config_from_cli, select_endpoint_config_from_cli,
+};
 use super::preparation::relay::{
     PreparedRelayConfig, prepare_relay_config_from_cli, select_relay_config,
 };
 use super::{
-    ConfigFileError, ConfigRole, EnvironmentKey, RelayCertificateConfig, RelayConfig,
-    RelayConfigResolutionError, RelayRuntimeArgs, SelectedRelayConfig,
+    ConfigFileError, ConfigRole, EndpointConfig, EnvironmentKey, RelayCertificateConfig,
+    RelayConfig, RelayConfigResolutionError, RelayRuntimeArgs, SelectedRelayConfig,
     resolve_selected_relay_config, validate_prepared_relay_config,
 };
 use crate::tls_material::{LeafTlsMaterial, TlsMaterialError};
@@ -56,11 +63,25 @@ impl ConfigReloadRejection {
 
 impl From<TlsMaterialError> for ConfigReloadRejection {
     fn from(error: TlsMaterialError) -> Self {
-        let mut message = format!("Relay TLS material is invalid: {error}");
-        if let Some(source) = std::error::Error::source(&error) {
+        Self::tls_material("Relay", &error)
+    }
+}
+
+impl ConfigReloadRejection {
+    /// `subject` names whose files failed to load, such as `Relay` or `service[0]`.
+    fn tls_material(subject: &str, error: &TlsMaterialError) -> Self {
+        let mut message = format!("{subject} TLS material is invalid: {error}");
+        if let Some(source) = std::error::Error::source(error) {
             message.push_str(&format!(": {}", one_line(&source.to_string())));
         }
         Self::Invalid(message)
+    }
+
+    fn endpoint_resolution(error: EndpointConfigResolutionError) -> Self {
+        match error {
+            EndpointConfigResolutionError::ConfigFile(error) => Self::invalid(&error),
+            error => Self::Invalid(error.to_string().replace("\n- ", " ").replace('\n', " ")),
+        }
     }
 }
 
@@ -312,4 +333,177 @@ fn check_certificate(
         // Switching between manual certificates and ACME moves the ACME ownership lock.
         _ => keys.check("acme", &true, &false),
     }
+}
+
+/// A validated Endpoint reload candidate: the config, and the `cert-file`/`key-file` pair of
+/// each Service that names one, read fresh from disk. Apply all of it or none.
+#[derive(Clone, Debug)]
+pub struct EndpointReloadCandidate {
+    pub config: EndpointConfig,
+    /// One entry per `config.services` item, `Some` for each Terminate-mode Service with its own
+    /// certificate files.
+    pub(crate) certificates: Vec<Option<LeafTlsMaterial>>,
+}
+
+impl EndpointReloadCandidate {
+    /// Leaf fingerprints of the Services' manual certificates, in Service order.
+    pub fn certificate_fingerprints(&self) -> impl Iterator<Item = &str> {
+        self.certificates
+            .iter()
+            .flatten()
+            .map(LeafTlsMaterial::fingerprint)
+    }
+}
+
+/// The inputs `runewarp run` resolved its config from, pinned at startup: the selected
+/// `config.toml` path and the flags, `--service` items and environment given then.
+#[derive(Clone, Debug)]
+pub struct EndpointConfigSource {
+    selected: SelectedEndpointConfig,
+    config_from_environment: bool,
+    runtime: EndpointRuntimeArgs,
+}
+
+impl EndpointConfigSource {
+    /// Select `config.toml` once: `config`, else `RUNEWARP_CONFIG`, else the default path.
+    pub fn from_cli(
+        config: Option<PathBuf>,
+        runtime: EndpointRuntimeArgs,
+    ) -> Result<Self, EndpointConfigResolutionError> {
+        let (selected, config_from_environment) =
+            select_endpoint_config_from_cli(config, &runtime.environment)
+                .map_err(EndpointConfigResolutionError::XdgPath)?;
+        Ok(Self {
+            selected,
+            config_from_environment,
+            runtime,
+        })
+    }
+
+    /// Resolve and fully validate the startup config.
+    pub fn resolve(&self) -> Result<EndpointConfig, EndpointConfigResolutionError> {
+        validate_resolved_endpoint_config(self.prepare()?)
+    }
+
+    fn prepare(&self) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
+        prepare_endpoint_config_from_cli(
+            self.selected.clone(),
+            self.config_from_environment,
+            &self.runtime,
+        )
+    }
+
+    /// Re-read the pinned `config.toml` with the startup flags and environment, validate it,
+    /// and compare it with `running`. Blocking: call it off the async worker.
+    ///
+    /// Each Service's `cert-file`/`key-file` is read once, after the config validates, and must
+    /// cover that Service's hostnames. A missing default identity key is never created.
+    pub fn reload_candidate(
+        &self,
+        running: &EndpointConfig,
+    ) -> Result<EndpointReloadCandidate, ConfigReloadRejection> {
+        let mut prepared = self
+            .prepare()
+            .map_err(ConfigReloadRejection::endpoint_resolution)?;
+        prepared.create_missing_identity_key = false;
+        prepared.check_service_tls_material = false;
+        let candidate = validate_resolved_endpoint_config(prepared)
+            .map_err(ConfigReloadRejection::endpoint_resolution)?;
+        endpoint_restart_only_keys(running, &candidate).into_result()?;
+        let certificates = candidate
+            .services
+            .iter()
+            .enumerate()
+            .map(|(index, service)| {
+                crate::endpoint::load_service_certificate(service).map_err(|error| {
+                    ConfigReloadRejection::tls_material(&format!("service[{index}]"), &error)
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(EndpointReloadCandidate {
+            config: candidate,
+            certificates,
+        })
+    }
+}
+
+/// Every Endpoint key except `service[]` needs a restart, and so does the set of hostnames
+/// Endpoint ACME issues for. Keys are named as in `config.toml`.
+fn endpoint_restart_only_keys(
+    running: &EndpointConfig,
+    candidate: &EndpointConfig,
+) -> RestartOnlyKeys {
+    let mut keys = RestartOnlyKeys::default();
+    let control = |config: &EndpointConfig| config.control.as_ref().map(|c| c.address.clone());
+    keys.check("control", &control(running), &control(candidate));
+    // A Managed Endpoint takes its Relay addresses from Control.
+    if running.control.is_none() && candidate.control.is_none() {
+        keys.check(
+            "relays",
+            &running.relay_addresses,
+            &candidate.relay_addresses,
+        );
+    }
+    keys.check("ca-file", &running.relay_trust, &candidate.relay_trust);
+    keys.check(
+        "identity-key",
+        &running.identity_key,
+        &candidate.identity_key,
+    );
+    keys.check(
+        "max-visitor-streams",
+        &running.max_visitor_streams,
+        &candidate.max_visitor_streams,
+    );
+    keys.check(
+        "graceful-shutdown-duration",
+        &running.graceful_shutdown_duration,
+        &candidate.graceful_shutdown_duration,
+    );
+    keys.check(
+        "metrics-listeners",
+        &running.metrics_bind_addresses,
+        &candidate.metrics_bind_addresses,
+    );
+    keys.check("log-level", &running.log_level, &candidate.log_level);
+    keys.check("log-format", &running.log_format, &candidate.log_format);
+    let endpoint =
+        |config: &EndpointConfig| config.trace_export.as_ref().map(|t| t.endpoint().clone());
+    let ratio = |config: &EndpointConfig| config.trace_export.as_ref().map(|t| t.sample_ratio());
+    keys.check(
+        "otlp-traces-endpoint",
+        &endpoint(running),
+        &endpoint(candidate),
+    );
+    keys.check("trace-sample-ratio", &ratio(running), &ratio(candidate));
+    match (&running.acme, &candidate.acme) {
+        (Some(acme), Some(next)) => {
+            keys.check("acme.email", &acme.email, &next.email);
+            keys.check("acme.directory", &acme.directory, &next.directory);
+            keys.check(
+                "acme.directory-ca-file",
+                &acme.directory_ca_file,
+                &next.directory_ca_file,
+            );
+            keys.check(
+                "acme.state-dir",
+                &acme.state_directory,
+                &next.state_directory,
+            );
+        }
+        (None, None) => {}
+        _ => keys.check("acme", &true, &false),
+    }
+    let acme_hostnames = |config: &EndpointConfig| {
+        crate::startup::acme_terminating_hostnames(&config.services)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    keys.check(
+        "acme hostnames",
+        &acme_hostnames(running),
+        &acme_hostnames(candidate),
+    );
+    keys
 }

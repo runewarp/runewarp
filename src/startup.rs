@@ -20,15 +20,16 @@ use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
 use crate::tls_material::{
     LeafTlsMaterial, SwappableCertificate, TlsMaterialError, load_certificate_chain,
-    validate_leaf_tls_material,
 };
 use crate::{
     Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConnectError, EndpointIdentity,
     EndpointIdentityAdmission, EndpointTlsMode, PublicHostname, PublicHostnamePattern,
     QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
     RelayCertificateConfig, RelayConfig, ServiceConfig,
-    endpoint::TerminationTlsConfigs,
-    endpoint::validate_services,
+    endpoint::{
+        LiveServices, ServicesSnapshot, TerminationTlsConfigs, load_service_certificate,
+        validate_services,
+    },
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
     shutdown::{OrderlyShutdown, ShutdownMode},
 };
@@ -445,13 +446,14 @@ where
 
 /// Endpoint-instance preparation shared across independent Tunnel-connection workers.
 ///
-/// Owns validated Services, Terminate-mode TLS resolver state, and Endpoint ACME
-/// managers for the process lifetime. Address workers reload trust and identity
-/// material on each Tunnel connection attempt but consume this shared state
-/// instead of rebuilding it.
+/// Owns the live Services snapshot (validated Services and their Terminate-mode TLS configs)
+/// and Endpoint ACME managers for the process lifetime. Address workers reload trust and
+/// identity material on each Tunnel connection attempt but share this state instead of
+/// rebuilding it; a config reload replaces the Services snapshot for all of them at once.
 pub struct EndpointInstancePrep {
-    services: Vec<ServiceConfig>,
-    termination_tls_configs: TerminationTlsConfigs,
+    services: LiveServices,
+    /// What a config reload rebuilds the Services snapshot from.
+    service_tls: ServiceTlsSources,
     stream_budget: Arc<crate::endpoint::EndpointStreamBudget>,
     acme_manager_count: usize,
     acme: Mutex<EndpointAcmeDrive>,
@@ -491,15 +493,18 @@ impl EndpointInstancePrep {
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         prepare_endpoint_acme_state_dir(config)?;
 
-        let (termination_tls_configs, acme_runtimes) =
-            load_termination_tls_configs(config)
-                .await
-                .map_err(EndpointStartupError::InvalidSettings)?;
+        let LoadedTerminationTls {
+            configs,
+            sources,
+            acme_runtimes,
+        } = load_termination_tls_configs(config)
+            .await
+            .map_err(EndpointStartupError::InvalidSettings)?;
         let acme_manager_count = acme_runtimes.len();
 
         Ok(Arc::new(Self {
-            services,
-            termination_tls_configs,
+            services: LiveServices::new(ServicesSnapshot::new(services, configs)),
+            service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,
                 crate::metrics::EndpointMetrics::new(
@@ -515,12 +520,25 @@ impl EndpointInstancePrep {
         self.acme_manager_count
     }
 
-    pub fn services(&self) -> &[ServiceConfig] {
-        &self.services
+    /// The Services snapshot every Tunnel connection of this instance routes against.
+    pub(crate) fn live_services(&self) -> LiveServices {
+        self.services.clone()
     }
 
-    pub(crate) fn termination_tls_configs(&self) -> TerminationTlsConfigs {
-        self.termination_tls_configs.clone()
+    /// A reloader that replaces this instance's Services snapshot. `running` is the config the
+    /// instance was prepared from.
+    pub(crate) fn config_reloader(
+        &self,
+        source: crate::EndpointConfigSource,
+        running: EndpointConfig,
+    ) -> crate::endpoint::EndpointConfigReloader {
+        crate::endpoint::EndpointConfigReloader::new(
+            self.services.clone(),
+            self.service_tls.clone(),
+            self.stream_budget.metrics().clone(),
+            source,
+            running,
+        )
     }
 
     pub(crate) fn stream_budget(&self) -> Arc<crate::endpoint::EndpointStreamBudget> {
@@ -590,7 +608,66 @@ pub struct PreparedEndpoint {
     instance: Arc<EndpointInstancePrep>,
 }
 
-type LoadedTerminationTls = (TerminationTlsConfigs, Vec<ManagedAcmeRuntime>);
+/// Terminate-mode TLS built at startup: the configs served now, what a reload rebuilds them
+/// from, and the ACME states to drive.
+struct LoadedTerminationTls {
+    configs: TerminationTlsConfigs,
+    sources: ServiceTlsSources,
+    acme_runtimes: Vec<ManagedAcmeRuntime>,
+}
+
+/// What the Terminate-mode TLS configs of a Service list are built from: each Service's own
+/// certificate, read from disk, and the configs Endpoint ACME serves for its hostnames. The
+/// ACME configs stay for the process lifetime; a reload replaces the certificates.
+#[derive(Clone)]
+pub(crate) struct ServiceTlsSources {
+    /// One entry per Service, `Some` for a Terminate-mode Service with its own files.
+    pub(crate) certificates: Vec<Option<LeafTlsMaterial>>,
+    acme_default: Vec<(PublicHostname, Arc<rustls::ServerConfig>)>,
+    acme_challenge: HashMap<String, Arc<rustls::ServerConfig>>,
+}
+
+impl ServiceTlsSources {
+    /// The same ACME configs with `certificates` for a new Service list.
+    pub(crate) fn with_certificates(&self, certificates: Vec<Option<LeafTlsMaterial>>) -> Self {
+        Self {
+            certificates,
+            ..self.clone()
+        }
+    }
+
+    /// Terminate-mode TLS configs for `services`, the list `certificates` was loaded for.
+    pub(crate) fn configs(
+        &self,
+        services: &[ServiceConfig],
+    ) -> Result<TerminationTlsConfigs, String> {
+        let duplicate = |hostname| {
+            format!("service[].hostnames must be unique after normalization: {hostname}")
+        };
+        let mut configs = PublicHostnameMap::default();
+        for (service, certificate) in services.iter().zip(&self.certificates) {
+            let (Some(hostnames), Some(certificate)) = (&service.public_hostnames, certificate)
+            else {
+                continue;
+            };
+            let tls_config = certificate.server_config();
+            for hostname in hostnames {
+                configs
+                    .insert(hostname.clone(), Arc::clone(&tls_config))
+                    .map_err(duplicate)?;
+            }
+        }
+        for (hostname, tls_config) in &self.acme_default {
+            configs
+                .insert(hostname.clone().into(), Arc::clone(tls_config))
+                .map_err(duplicate)?;
+        }
+        Ok(TerminationTlsConfigs::new(
+            configs,
+            self.acme_challenge.clone(),
+        ))
+    }
+}
 
 fn load_endpoint_quic_client_config(
     config: &EndpointConfig,
@@ -761,8 +838,7 @@ impl PreparedEndpoint {
                     quinn_endpoint,
                     connection,
                     &hostname,
-                    instance.services().to_vec(),
-                    instance.termination_tls_configs(),
+                    instance.live_services(),
                     instance.stream_budget(),
                     None,
                 )
@@ -806,8 +882,7 @@ impl PreparedEndpoint {
                                     quinn_endpoint,
                                     connection,
                                     &hostname,
-                                    instance.services().to_vec(),
-                                    instance.termination_tls_configs(),
+                                    instance.live_services(),
                                     instance.stream_budget(),
                                     Some(expected_gen),
                                 )
@@ -848,9 +923,8 @@ impl PreparedEndpoint {
                 local_bind_addr,
                 relay_addr,
                 server_name: relay_address.hostname().to_string(),
-                services: instance.services().to_vec(),
+                services: instance.live_services(),
                 quic_client_config,
-                termination_tls_configs: instance.termination_tls_configs(),
                 stream_budget: instance.stream_budget(),
                 expected_generation,
             })
@@ -1334,29 +1408,39 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Publ
 async fn load_termination_tls_configs(
     settings: &EndpointConfig,
 ) -> Result<LoadedTerminationTls, String> {
-    let mut configs = load_manual_termination_tls_configs(settings)?;
+    let mut sources = ServiceTlsSources {
+        certificates: load_service_certificates(settings)?,
+        acme_default: Vec::new(),
+        acme_challenge: HashMap::new(),
+    };
+    let mut acme_runtimes = Vec::new();
     let acme_hostnames = acme_terminating_hostnames(&settings.services);
-    let Some(acme) = settings.acme.as_ref() else {
-        if !acme_hostnames.is_empty() {
+    match settings.acme.as_ref() {
+        None if !acme_hostnames.is_empty() => {
             return Err(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
         }
-        return Ok((
-            TerminationTlsConfigs::new(configs, HashMap::new()),
-            Vec::new(),
-        ));
-    };
-    if acme_hostnames.is_empty() {
-        runtime_log::endpoint_unused_acme_warning();
-        return Ok((
-            TerminationTlsConfigs::new(configs, HashMap::new()),
-            Vec::new(),
-        ));
+        Some(_) if acme_hostnames.is_empty() => runtime_log::endpoint_unused_acme_warning(),
+        None => {}
+        Some(acme) => {
+            acme_runtimes = load_acme_tls_configs(acme, acme_hostnames, &mut sources).await?;
+        }
     }
+    Ok(LoadedTerminationTls {
+        configs: sources.configs(&settings.services)?,
+        sources,
+        acme_runtimes,
+    })
+}
 
+/// Build the Endpoint ACME state of each hostname and record the configs it serves.
+async fn load_acme_tls_configs(
+    acme: &EndpointAcmeConfig,
+    acme_hostnames: Vec<PublicHostname>,
+    sources: &mut ServiceTlsSources,
+) -> Result<Vec<ManagedAcmeRuntime>, String> {
     let client_config =
         crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
             .map_err(|error| format!("ACME directory trust: {error}"))?;
-    let mut challenge_configs = HashMap::new();
     let mut acme_runtimes = Vec::new();
     for hostname in acme_hostnames {
         let hostname_set = vec![hostname.to_string()];
@@ -1374,66 +1458,39 @@ async fn load_termination_tls_configs(
         let acme_lifecycle =
             AcmeLifecycle::endpoint(hostname.as_str(), &acme.state_directory, &acme.directory)
                 .await;
-        challenge_configs.insert(hostname.to_string(), challenge_tls_config);
-        configs
-            .insert(hostname.into(), tls_config)
-            .map_err(|hostname| {
-                format!("service[].hostnames must be unique after normalization: {hostname}")
-            })?;
+        sources
+            .acme_challenge
+            .insert(hostname.to_string(), challenge_tls_config);
+        sources.acme_default.push((hostname, tls_config));
         acme_runtimes.push(ManagedAcmeRuntime {
             state: acme_state,
             lifecycle: acme_lifecycle,
         });
     }
-    Ok((
-        TerminationTlsConfigs::new(configs, challenge_configs),
-        acme_runtimes,
-    ))
+    Ok(acme_runtimes)
 }
 
-/// Loads the TLS server config of every Terminate-mode Service with its own certificate files.
-fn load_manual_termination_tls_configs(
+/// Load the certificate files of every Terminate-mode Service that has them, one entry per
+/// Service.
+fn load_service_certificates(
     settings: &EndpointConfig,
-) -> Result<PublicHostnameMap<Arc<rustls::ServerConfig>>, String> {
-    let mut configs = PublicHostnameMap::default();
-    for service in &settings.services {
-        if service.tls_mode != EndpointTlsMode::Terminate {
-            continue;
-        }
-        let (Some(hostnames), Some(certificate)) =
-            (&service.public_hostnames, &service.certificate)
-        else {
-            continue;
-        };
-        let (cert_chain, private_key) =
-            validate_leaf_tls_material(&certificate.cert_file, &certificate.key_file, hostnames)
-                .map_err(|error| error.to_string())?;
-        crate::private_permissions::warn_if_loose(
-            "endpoint",
-            crate::private_permissions::PrivatePath::TlsPrivateKey,
-            &certificate.key_file,
-        );
-        let tls_config = Arc::new(
-            crate::crypto::server_config_builder()
-                .with_no_client_auth()
-                .with_single_cert(cert_chain, private_key)
-                .map_err(|error| {
-                    format!(
-                        "invalid TLS material in {} and {}: {error}",
-                        certificate.cert_file.display(),
-                        certificate.key_file.display()
-                    )
-                })?,
-        );
-        for hostname in hostnames {
-            configs
-                .insert(hostname.clone(), Arc::clone(&tls_config))
-                .map_err(|hostname| {
-                    format!("service[].hostnames must be unique after normalization: {hostname}")
-                })?;
-        }
-    }
-    Ok(configs)
+) -> Result<Vec<Option<LeafTlsMaterial>>, String> {
+    settings
+        .services
+        .iter()
+        .map(|service| {
+            let certificate =
+                load_service_certificate(service).map_err(|error| error.to_string())?;
+            if let Some(files) = certificate.as_ref().and(service.certificate.as_ref()) {
+                crate::private_permissions::warn_if_loose(
+                    "endpoint",
+                    crate::private_permissions::PrivatePath::TlsPrivateKey,
+                    &files.key_file,
+                );
+            }
+            Ok(certificate)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1897,7 +1954,11 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+        let super::LoadedTerminationTls {
+            configs,
+            acme_runtimes,
+            ..
+        } = super::load_termination_tls_configs(&settings)
             .await
             .expect("ACME termination configs should build");
 
@@ -1963,7 +2024,11 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+        let super::LoadedTerminationTls {
+            configs,
+            acme_runtimes,
+            ..
+        } = super::load_termination_tls_configs(&settings)
             .await
             .expect("manual termination configs should build");
 
@@ -2129,8 +2194,8 @@ mod tests {
         assert_eq!(instance.acme_manager_count(), 1);
 
         // Shared workers must reuse the same Terminate-mode TLS resolver state.
-        let tls_a = instance.termination_tls_configs();
-        let tls_b = instance.termination_tls_configs();
+        let tls_a = instance.live_services().load().tls().clone();
+        let tls_b = instance.live_services().load().tls().clone();
         assert!(tls_a.default_server_config("app.example.test").is_some());
         assert!(
             tls_b
@@ -2150,7 +2215,10 @@ mod tests {
 
         // Rebuilding termination TLS (the old per-worker / per-reconnect path) yields a
         // separate manager set; Endpoint-instance ownership keeps the live count at one.
-        let (_configs, duplicated) = super::load_termination_tls_configs(&settings)
+        let super::LoadedTerminationTls {
+            acme_runtimes: duplicated,
+            ..
+        } = super::load_termination_tls_configs(&settings)
             .await
             .expect("second load still builds without network");
         assert_eq!(duplicated.len(), 1);
@@ -2215,7 +2283,11 @@ mod tests {
             }),
         });
 
-        let (configs, acme_runtimes) = super::load_termination_tls_configs(&settings)
+        let super::LoadedTerminationTls {
+            configs,
+            acme_runtimes,
+            ..
+        } = super::load_termination_tls_configs(&settings)
             .await
             .unwrap();
 

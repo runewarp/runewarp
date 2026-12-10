@@ -110,6 +110,10 @@ _Avoid_: Public hostname authorization, Endpoint registration
 The sole configured **Service** in an Endpoint configuration when it omits explicit **Public hostnames**. It must pass TLS through (`tls://`) and receives every hostname admitted into its **Tunnel**; terminating TLS needs known hostnames, so a hostname-less `tcp://` Service is rejected.
 _Avoid_: Default service, wildcard service
 
+**Services snapshot**:
+The immutable Endpoint-instance set of **Services** and their **Terminate mode** TLS configs, shared by every **Tunnel connection** and replaced whole by a config reload. Each **Visitor** stream routes against the snapshot it started with.
+_Avoid_: Service registry, routing table
+
 **Hostname mirroring**:
 The operator practice of repeating explicit **Public hostnames** in Relay **Tunnels** and Endpoint **Services** so both sides route the same traffic independently, even when their groupings differ.
 _Avoid_: Duplicate hostname config, registration

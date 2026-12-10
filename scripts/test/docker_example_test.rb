@@ -94,7 +94,8 @@ class DockerExampleTest < Minitest::Test
           when "version", "down", "up", "kill"
             exit 0
           when "logs"
-            $stdout.puts("relay-1  | 2026-01-01T00:00:00Z  INFO relay config reload: outcome=\#{ENV.fetch("TEST_RELOAD_OUTCOME", "unchanged")}") if args.last == "relay"
+            role = args.last
+            $stdout.puts("\#{role}-1  | 2026-01-01T00:00:00Z  INFO \#{role} config reload: outcome=\#{ENV.fetch("TEST_RELOAD_OUTCOME", "unchanged")}") if %w[relay endpoint].include?(role)
             exit 0
           when "exec"
             shell_command = args.last
@@ -172,7 +173,7 @@ class DockerExampleTest < Minitest::Test
   end
 
   # The image runs runewarp as PID 1: the smoke proves SIGHUP reaches its reload handler.
-  def test_smoke_sends_sighup_to_the_relay_and_waits_for_its_reload
+  def test_smoke_sends_sighup_to_each_role_and_waits_for_its_reload
     Dir.mktmpdir do |temp_dir|
       example_dir = File.join(temp_dir, "example")
       bin_dir = File.join(temp_dir, "bin")
@@ -190,9 +191,11 @@ class DockerExampleTest < Minitest::Test
       end
 
       commands = File.readlines(commands_file, chomp: true)
-      kill = commands.index { |command| command.end_with?("kill --signal HUP relay") }
-      refute_nil(kill, commands.join("\n"))
-      assert(commands[kill..].any? { |command| command.end_with?("logs --no-color relay") })
+      %w[relay endpoint].each do |role|
+        kill = commands.index { |command| command.end_with?("kill --signal HUP #{role}") }
+        refute_nil(kill, commands.join("\n"))
+        assert(commands[kill..].any? { |command| command.end_with?("logs --no-color #{role}") })
+      end
     end
   end
 

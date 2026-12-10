@@ -2,8 +2,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use runewarp::{
-    ConfigEnvironment, ConfigRole, EndpointRuntime, EndpointRuntimeArgs,
-    resolve_endpoint_config_from_cli,
+    ConfigEnvironment, ConfigReloadRequests, ConfigRole, EndpointConfigSource, EndpointRuntime,
+    EndpointRuntimeArgs,
 };
 
 use crate::cli;
@@ -14,12 +14,21 @@ use crate::error_handling::logged_runtime_failure;
 pub(crate) mod identity;
 
 pub(crate) async fn run(config: Option<PathBuf>, command: cli::RunArgs) -> CommandResult {
+    // Install the SIGHUP handler before the Endpoint dials, so a reload never kills it.
+    let (reload_trigger, reload_requests) = runewarp::config_reload_channel();
+    #[cfg(unix)]
+    runewarp::forward_sighup(reload_trigger)?;
+    #[cfg(not(unix))]
+    drop(reload_trigger);
     let runtime = EndpointRuntimeArgs {
         flags: command.keys.values,
         services: command.services,
         environment: ConfigEnvironment::from_process(ConfigRole::Endpoint)?,
     };
-    let config = resolve_endpoint_config_from_cli(config, runtime)
+    let source = EndpointConfigSource::from_cli(config, runtime)
+        .map_err(wrap_endpoint_config_resolution_error)?;
+    let config = source
+        .resolve()
         .map_err(wrap_endpoint_config_resolution_error)?;
     runewarp::runtime_log::install_with_trace_export(
         config.log_level,
@@ -29,17 +38,22 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RunArgs) -> Comma
     )?;
     runewarp::runtime_log::config_overrides(ConfigRole::Endpoint, &config.overrides);
     runewarp::runtime_log::endpoint_services(&config.services);
-    let result = serve(config).await;
+    let result = serve(config, source, reload_requests).await;
     runewarp::runtime_log::shutdown_trace_export().await;
     result
 }
 
-async fn serve(config: runewarp::EndpointConfig) -> CommandResult {
+async fn serve(
+    config: runewarp::EndpointConfig,
+    source: EndpointConfigSource,
+    reload_requests: ConfigReloadRequests,
+) -> CommandResult {
     // Like the Relay, only a first Ctrl-C or SIGQUIT arms graceful-to-fast escalation.
     let escalates = std::sync::atomic::AtomicBool::new(false);
     EndpointRuntime::prepare(&config, wildcard(0))
         .await
         .map_err(|error| logged_runtime_failure(Box::new(error)))?
+        .with_config_reloads(reload_requests, source)
         .run_with_escalation(
             async {
                 let signal = super::wait_for_initial_shutdown_signal().await?;

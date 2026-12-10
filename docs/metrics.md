@@ -82,6 +82,7 @@ Per-source, per-Tunnel and per-Endpoint-identity limits have no in-use series. T
 | `runewarp_endpoint_backend_connect_duration_seconds` | histogram | | Time to connect to the Local backend, for successful connects. Same buckets as `runewarp_relay_visitor_stream_open_duration_seconds`. |
 | `runewarp_endpoint_backend_connect_failures_total` | counter | | Local backend connects that failed or hit the connect deadline. |
 | `runewarp_endpoint_backend_bytes_total` | counter | `direction` | Bytes at the Local backend socket. `to_backend`: written to the socket, including any regenerated PROXY v2 header. `from_backend`: read from the socket. TLS records under TLS passthrough, plaintext in Terminate mode. See [Bandwidth](#bandwidth). |
+| `runewarp_endpoint_config_reloads_total` | counter | `outcome` | Config reloads requested by `SIGHUP`, one per reload that ran. `applied`: valid, and its Services or Service certificates changed the live Services snapshot. `unchanged`: valid, with the same Services and certificate chains as the running ones. `rejected`: the file or a Service certificate failed to read, parse or validate, or the file changed a restart-only key; the running Services stay. `ignored`: never counted by the Endpoint, which reloads in both modes; exported so both roles share one outcome set. Requests discarded once shutdown starts are not counted. See [Config reload](configuration.md#endpoint-reload). |
 
 The `endpoint stream handlers saturated` warning reports this active count as `active-work`.
 

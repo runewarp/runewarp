@@ -225,6 +225,11 @@ impl AddressControllerShutdown {
         let _ = self.shutdown_tx.send(true);
         transition
     }
+
+    /// The orderly shutdown this handle starts, for work that must stop once it does.
+    pub(crate) fn orderly(&self) -> &OrderlyShutdown {
+        &self.orderly
+    }
 }
 
 /// Internal stops close at once, but never escalate a shutdown that already started: a failed

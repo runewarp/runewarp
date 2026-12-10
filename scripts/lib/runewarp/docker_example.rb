@@ -55,7 +55,8 @@ module Runewarp
         wait_for_caddy_root_ca(compose_file, caddy_container_root_ca, caddy_root_ca, 30, 1)
         assert_hostname_response(compose_file, caddy_root_ca, "app.example.test", "app.example.test via runewarp")
         assert_hostname_response(compose_file, caddy_root_ca, "api.example.test", "api.example.test via runewarp")
-        assert_relay_reloads_on_sighup(compose_file)
+        assert_reloads_on_sighup(compose_file, "relay")
+        assert_reloads_on_sighup(compose_file, "endpoint")
         assert_hostname_response(compose_file, caddy_root_ca, "app.example.test", "app.example.test via runewarp")
       ensure
         if stack_started
@@ -252,24 +253,25 @@ module Runewarp
     end
 
     # The image runs runewarp as PID 1, which gets only signals it handles: a logged reload
-    # proves SIGHUP reaches the Relay's reload handler. The stack has no config file to edit,
-    # so the reload is unchanged.
-    def assert_relay_reloads_on_sighup(compose_file)
-      Core.section("Reloading the Relay with SIGHUP")
-      Shell.run!("docker", "compose", "-f", compose_file, "kill", "--signal", "HUP", "relay", out: File::NULL)
+    # proves SIGHUP reaches the role's reload handler. The stack has no config file to edit,
+    # so the reload is unchanged. `role` is the compose service: relay or endpoint.
+    def assert_reloads_on_sighup(compose_file, role)
+      name = role.capitalize
+      Core.section("Reloading the #{name} with SIGHUP")
+      Shell.run!("docker", "compose", "-f", compose_file, "kill", "--signal", "HUP", role, out: File::NULL)
 
       30.times do |index|
-        logs = Shell.capture!("docker", "compose", "-f", compose_file, "logs", "--no-color", "relay", allow_failure: true)
-        if logs.include?("relay config reload: outcome=unchanged")
-          Core.note("The Relay logged an unchanged reload")
+        logs = Shell.capture!("docker", "compose", "-f", compose_file, "logs", "--no-color", role, allow_failure: true)
+        if logs.include?("#{role} config reload: outcome=unchanged")
+          Core.note("The #{name} logged an unchanged reload")
           return
         end
 
         sleep(1) unless index + 1 >= 30
       end
 
-      system("docker", "compose", "-f", compose_file, "logs", "--no-color", "relay", exception: false)
-      Core.die("the Relay never logged a config reload after SIGHUP")
+      system("docker", "compose", "-f", compose_file, "logs", "--no-color", role, exception: false)
+      Core.die("the #{name} never logged a config reload after SIGHUP")
     end
 
     def assert_hostname_response(compose_file, caddy_root_ca, hostname, expected_body)

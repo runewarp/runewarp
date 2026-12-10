@@ -50,6 +50,7 @@ struct Inner {
     backend_connect_duration: AtomicHistogram,
     backend_connect_failures: Counter,
     backend_bytes: LabelledCounter<BackendDirection>,
+    config_reloads: LabelledCounter<crate::ConfigReloadOutcome>,
 }
 
 /// Visitor credit state across every Tunnel connection of one Endpoint instance.
@@ -89,7 +90,13 @@ impl EndpointMetrics {
             backend_connect_duration: AtomicHistogram::new(LATENCY_BUCKETS),
             backend_connect_failures: Counter::default(),
             backend_bytes: LabelledCounter::default(),
+            config_reloads: LabelledCounter::default(),
         }))
+    }
+
+    /// One config reload finished with `outcome`.
+    pub(crate) fn config_reload(&self, outcome: crate::ConfigReloadOutcome) {
+        self.0.config_reloads.inc(outcome);
     }
 
     /// Count a Visitor stream handed to a stream handler, active until the guard drops.
@@ -229,6 +236,11 @@ impl Collector for Inner {
             e,
             "runewarp_endpoint_backend_bytes",
             "Bytes moved through the Local backend socket, by direction.",
+        )?;
+        self.config_reloads.encode(
+            e,
+            "runewarp_endpoint_config_reloads",
+            "Config reloads requested by SIGHUP, by outcome.",
         )
     }
 }
@@ -258,6 +270,7 @@ mod tests {
                 "runewarp_endpoint_backend_connect_duration_seconds",
                 "runewarp_endpoint_backend_connect_failures",
                 "runewarp_endpoint_backend_bytes",
+                "runewarp_endpoint_config_reloads",
             ]
         );
         assert_eq!(
@@ -299,6 +312,10 @@ mod tests {
         assert_eq!(
             label_values(&text, "runewarp_endpoint_backend_bytes_total", "direction"),
             ["to_backend", "from_backend"]
+        );
+        assert_eq!(
+            label_values(&text, "runewarp_endpoint_config_reloads_total", "outcome"),
+            ["applied", "unchanged", "rejected", "ignored"]
         );
         assert_eq!(
             label_values(

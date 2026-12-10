@@ -7,7 +7,7 @@ module Runewarp
   # Live test of the packaged systemd units under a real systemd manager in a privileged
   # container: install a package, provision keys and config the way the service-manager
   # guide documents, run a self-signed Relay and an Endpoint, proxy a request over the
-  # Tunnel by hostname, check credentials, reload the Relay, restart, stop and remove.
+  # Tunnel by hostname, check credentials, reload both roles, restart, stop and remove.
   #
   # Docker only sees files through `docker cp`, never a bind mount, so it also works
   # against a remote Docker host.
@@ -150,10 +150,20 @@ module Runewarp
         }
         main_pid() { systemctl show -p MainPID --value "$1"; }
         proxy() {
+          host="${1:-app.test}"
           i=0
-          until curl -fsS -k --max-time 5 https://app.test/ 2>/dev/null | grep -q 's_server'; do
+          until curl -fsS -k --max-time 5 "https://$host/" 2>/dev/null | grep -q 's_server'; do
             i=$((i + 1))
-            [ "$i" -lt 30 ] || fail "no proxied response from https://app.test/ over the Tunnel"
+            [ "$i" -lt 30 ] || fail "no proxied response from https://$host/ over the Tunnel"
+            sleep 1
+          done
+        }
+        # Wait until a reload of runewarp-$1 logs an applied outcome.
+        reload_applied() {
+          i=0
+          until journalctl --no-pager -u "runewarp-$1.service" | grep -q "$1 config reload: outcome=applied"; do
+            i=$((i + 1))
+            [ "$i" -lt 30 ] || fail "runewarp-$1 never applied the reloaded config"
             sleep 1
           done
         }
@@ -168,7 +178,7 @@ module Runewarp
           || fail "systemd-analyze verify rejected the units"
 
         step "Provisioning keys and config as documented"
-        printf '127.0.0.1 relay.test app.test\\n' >> /etc/hosts
+        printf '127.0.0.1 relay.test app.test reload.test\\n' >> /etc/hosts
         install -d -m 0755 /etc/runewarp
         runewarp identity init --identity-key /etc/runewarp/identity.key
         rwid="$(runewarp identity show --identity-key /etc/runewarp/identity.key)"
@@ -229,14 +239,18 @@ module Runewarp
           relay_pid="$(main_pid runewarp-relay.service)"
           sed -i 's/"app.test"]/"app.test", "reload.test"]/' /etc/runewarp/relay.toml
           systemctl reload runewarp-relay.service
-          i=0
-          until journalctl --no-pager -u runewarp-relay.service | grep -q "relay config reload: outcome=applied"; do
-            i=$((i + 1))
-            [ "$i" -lt 30 ] || fail "the Relay never applied the reloaded relay.toml"
-            sleep 1
-          done
+          reload_applied relay
           test "$(main_pid runewarp-relay.service)" = "$relay_pid" || fail "systemctl reload restarted the Relay"
           proxy
+        fi
+        if grep -q '^ExecReload=' #{unit_dir}/runewarp-endpoint.service; then
+          step "Reloading the Endpoint in place"
+          endpoint_pid="$(main_pid runewarp-endpoint.service)"
+          sed -i 's/\\["app.test"\\]/["app.test", "reload.test"]/' /etc/runewarp/config.toml
+          systemctl reload runewarp-endpoint.service
+          reload_applied endpoint
+          test "$(main_pid runewarp-endpoint.service)" = "$endpoint_pid" || fail "systemctl reload restarted the Endpoint"
+          proxy reload.test
         fi
 
         step "Restarting and reusing state directories"

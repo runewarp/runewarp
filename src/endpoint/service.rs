@@ -1,7 +1,9 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
+use super::TerminationTlsConfigs;
 use crate::hostname::PublicHostnameMap;
+use crate::tls_material::{LeafTlsMaterial, TlsMaterialError};
 use crate::{EndpointTlsMode, PublicHostname, PublicHostnamePattern, ServiceConfig};
 
 macro_rules! wildcard_acme_reason {
@@ -70,6 +72,64 @@ impl ServiceSelector {
             .get(public_hostname.as_str())
             .and_then(|&index| self.services.get(index))
     }
+}
+
+/// Services and the Terminate-mode TLS configs that serve them. A Visitor stream routes against
+/// one snapshot from accept to close.
+pub(crate) struct ServicesSnapshot {
+    selector: ServiceSelector,
+    tls: TerminationTlsConfigs,
+}
+
+impl ServicesSnapshot {
+    pub(crate) fn new(services: Vec<ServiceConfig>, tls: TerminationTlsConfigs) -> Self {
+        Self {
+            selector: ServiceSelector::new(services),
+            tls,
+        }
+    }
+
+    pub(crate) fn select(&self, public_hostname: &PublicHostname) -> Option<&ServiceConfig> {
+        self.selector.select(public_hostname)
+    }
+
+    pub(crate) fn tls(&self) -> &TerminationTlsConfigs {
+        &self.tls
+    }
+}
+
+/// The Endpoint's current [`ServicesSnapshot`], shared by every Tunnel connection. A config
+/// reload replaces it whole; streams that already loaded the old one keep it.
+#[derive(Clone)]
+pub(crate) struct LiveServices(Arc<RwLock<Arc<ServicesSnapshot>>>);
+
+impl LiveServices {
+    pub(crate) fn new(snapshot: ServicesSnapshot) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(snapshot))))
+    }
+
+    pub(crate) fn load(&self) -> Arc<ServicesSnapshot> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) fn replace(&self, snapshot: ServicesSnapshot) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+    }
+}
+
+/// Read a Terminate-mode Service's own `cert-file`/`key-file`, checked against its hostnames.
+/// `None` for a Service without them. Blocking: it reads both files.
+pub(crate) fn load_service_certificate(
+    service: &ServiceConfig,
+) -> Result<Option<LeafTlsMaterial>, TlsMaterialError> {
+    let (EndpointTlsMode::Terminate, Some(hostnames), Some(files)) = (
+        &service.tls_mode,
+        &service.public_hostnames,
+        &service.certificate,
+    ) else {
+        return Ok(None);
+    };
+    LeafTlsMaterial::load(&files.cert_file, &files.key_file, hostnames).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

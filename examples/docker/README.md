@@ -101,7 +101,7 @@ The quickest end-to-end verification is:
 ./scripts/docker-example smoke
 ```
 
-`./scripts/docker-example smoke` resets the stack, prepares fresh state, starts the containers, waits for Caddy's local CA, verifies both hostnames over TLS, sends the Relay `SIGHUP` with `docker compose kill -s HUP relay` and waits for its logged config reload, and then shuts the stack back down. Add `--image-ref docker.io/runewarp/runewarp:<tag>` when you want the same end-to-end proof against a published image lineage.
+`./scripts/docker-example smoke` resets the stack, prepares fresh state, starts the containers, waits for Caddy's local CA, verifies both hostnames over TLS, sends the Relay and the Endpoint `SIGHUP` with `docker compose kill -s HUP` and waits for each logged config reload, and then shuts the stack back down. Add `--image-ref docker.io/runewarp/runewarp:<tag>` when you want the same end-to-end proof against a published image lineage.
 
 If you want to keep the stack running and inspect it manually:
 

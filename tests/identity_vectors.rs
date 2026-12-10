@@ -39,7 +39,6 @@ fn hex(bytes: &[u8]) -> String {
 
 fn endpoint_error_kind(error: &ParseEndpointIdentityError) -> &'static str {
     match error {
-        ParseEndpointIdentityError::LegacyBareHex(_) => "legacy_bare_hex",
         ParseEndpointIdentityError::MissingPrefix => "missing_prefix",
         ParseEndpointIdentityError::WrongLength => "wrong_length",
         ParseEndpointIdentityError::InvalidHex => "invalid_hex",
@@ -48,7 +47,6 @@ fn endpoint_error_kind(error: &ParseEndpointIdentityError) -> &'static str {
 
 fn relay_error_kind(error: &ParseRelayIdentityError) -> &'static str {
     match error {
-        ParseRelayIdentityError::LegacyBareHex(_) => "legacy_bare_hex",
         ParseRelayIdentityError::MissingPrefix => "missing_prefix",
         ParseRelayIdentityError::WrongLength => "wrong_length",
         ParseRelayIdentityError::InvalidHex => "invalid_hex",
@@ -109,21 +107,6 @@ fn invalid_values_fail_with_the_vector_error_for_both_roles() {
         );
         assert_eq!(relay_error_kind(&relay), vector.error, "{}", vector.name);
     }
-}
-
-#[test]
-fn legacy_bare_hex_fails_with_a_hint_showing_the_canonical_spelling() {
-    let vectors = vectors();
-    let bare_hex = vectors.identity.strip_prefix("rwid_").unwrap();
-
-    let endpoint = bare_hex.parse::<EndpointIdentity>().unwrap_err();
-    let relay = bare_hex.parse::<RelayIdentity>().unwrap_err();
-
-    assert!(
-        endpoint.to_string().contains(&vectors.identity),
-        "{endpoint}"
-    );
-    assert!(relay.to_string().contains(&vectors.identity), "{relay}");
 }
 
 #[test]

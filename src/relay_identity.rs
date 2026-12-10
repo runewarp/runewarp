@@ -35,9 +35,6 @@ impl FromStr for RelayIdentity {
         parse_identity_text(value)
             .map(Self)
             .map_err(|error| match error {
-                IdentityTextError::LegacyBareHex(bytes) => {
-                    ParseRelayIdentityError::LegacyBareHex(Self(bytes))
-                }
                 IdentityTextError::MissingPrefix => ParseRelayIdentityError::MissingPrefix,
                 IdentityTextError::WrongLength => ParseRelayIdentityError::WrongLength,
                 IdentityTextError::InvalidHex => ParseRelayIdentityError::InvalidHex,
@@ -47,9 +44,6 @@ impl FromStr for RelayIdentity {
 
 #[derive(Debug)]
 pub enum ParseRelayIdentityError {
-    /// The value is the removed bare hex form. Carries the identity so the error can show its
-    /// canonical spelling.
-    LegacyBareHex(RelayIdentity),
     MissingPrefix,
     WrongLength,
     InvalidHex,
@@ -58,7 +52,6 @@ pub enum ParseRelayIdentityError {
 impl fmt::Display for ParseRelayIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
-            Self::LegacyBareHex(identity) => IdentityTextErrorKind::LegacyBareHex(identity),
             Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
             Self::WrongLength => IdentityTextErrorKind::WrongLength,
             Self::InvalidHex => IdentityTextErrorKind::InvalidHex,

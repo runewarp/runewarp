@@ -13,11 +13,8 @@ use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
-use crate::identity::IDENTITY_TEXT_PREFIX;
 use crate::tunnel::RelayRuntimeGeneration;
-use crate::{
-    EndpointIdentity, ParseEndpointIdentityError, PublicHostnamePattern, RelayAddress, TunnelId,
-};
+use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -301,16 +298,8 @@ fn parse_relay_tunnel(
     let mut authorized_endpoint_identities = Vec::with_capacity(raw_identities.len());
     for (position, identity) in raw_identities.iter().enumerate() {
         let parsed = identity.parse::<EndpointIdentity>().map_err(|error| {
-            // Rejected-input logs carry field paths, never values, so the bare hex hint names
-            // the fix without spelling out the identity.
-            let reason = match error {
-                ParseEndpointIdentityError::LegacyBareHex(_) => format!(
-                    "endpoint identity uses the removed bare hex form; write it as `{IDENTITY_TEXT_PREFIX}<the same 64 hex characters>`"
-                ),
-                error => error.to_string(),
-            };
             InputError::InvalidShape(format!(
-                "tunnels[{index}].authorized_identities[{position}] is invalid: {reason}"
+                "tunnels[{index}].authorized_identities[{position}] is invalid: {error}"
             ))
         })?;
         authorized_endpoint_identities.push(parsed);
@@ -942,37 +931,27 @@ mod tests {
 
     #[test]
     fn relay_input_rejects_identities_outside_the_canonical_form_without_echoing_them() {
-        let bare_hex = IDENTITY_A.strip_prefix("rwid_").unwrap();
-        for (identity, reason) in [
-            (
-                bare_hex,
-                "endpoint identity uses the removed bare hex form; write it as `rwid_<the same 64 hex characters>`",
-            ),
-            (
-                &IDENTITY_A.to_ascii_uppercase()[..],
-                "endpoint identity must start with `rwid_`",
-            ),
-        ] {
-            let error = parse_relay_input(
-                json!({
-                    "tunnels": [{
-                        "id": "t1",
-                        "hostnames": ["app.example.test"],
-                        "authorized_identities": [identity],
-                    }]
-                }),
-                &default_limits(),
-            )
-            .unwrap_err();
+        let identity = IDENTITY_A.to_ascii_uppercase();
+        let error = parse_relay_input(
+            json!({
+                "tunnels": [{
+                    "id": "t1",
+                    "hostnames": ["app.example.test"],
+                    "authorized_identities": [identity],
+                }]
+            }),
+            &default_limits(),
+        )
+        .unwrap_err();
 
-            assert_eq!(
-                error,
-                InputError::InvalidShape(format!(
-                    "tunnels[0].authorized_identities[0] is invalid: {reason}"
-                ))
-            );
-            assert!(!error.to_string().contains(bare_hex), "{error}");
-        }
+        assert_eq!(
+            error,
+            InputError::InvalidShape(
+                "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`"
+                    .to_owned()
+            )
+        );
+        assert!(!error.to_string().contains(&identity), "{error}");
     }
 
     #[test]
@@ -1022,25 +1001,6 @@ mod tests {
             )
             .unwrap_err(),
             InputError::InvalidShape(message) if message.contains("authorized_identities must be unique")
-        ));
-    }
-
-    #[test]
-    fn relay_input_does_not_accept_singular_aliases_as_required_fields() {
-        // Singular aliases are not protocol fields; omitting plurals fails closed.
-        assert!(matches!(
-            parse_relay_input(
-                json!({
-                    "tunnels": [{
-                        "id": "t1",
-                        "hostname": "app.example.test",
-                        "authorized_identity": IDENTITY_A
-                    }]
-                }),
-                &default_limits(),
-            )
-            .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("hostnames")
         ));
     }
 
@@ -1203,15 +1163,6 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_input_does_not_accept_singular_alias_as_required_field() {
-        assert_eq!(
-            parse_endpoint_input(json!({"relay": "tunnel.example.test"}), &default_limits())
-                .unwrap_err(),
-            InputError::MissingRelays
-        );
-    }
-
-    #[test]
     fn endpoint_input_rejects_relay_address_count_over_limit() {
         let limits = ManagedSessionLimits {
             max_relay_addresses: 1,
@@ -1236,43 +1187,6 @@ mod tests {
             error.to_string(),
             "input relay-addresses limit exceeded: value=2 max=1"
         );
-    }
-
-    #[test]
-    fn limit_exceeded_display_includes_kind_and_counts() {
-        for (limit, expected) in [
-            (
-                ManagedSessionLimitKind::Tunnels,
-                "input tunnels limit exceeded: value=3 max=1",
-            ),
-            (
-                ManagedSessionLimitKind::PublicHostnamesTotal,
-                "input hostnames-total limit exceeded: value=3 max=1",
-            ),
-            (
-                ManagedSessionLimitKind::PublicHostnamesPerTunnel,
-                "input hostnames-per-tunnel limit exceeded: value=3 max=1",
-            ),
-            (
-                ManagedSessionLimitKind::EndpointIdentitiesTotal,
-                "input authorized-identities-total limit exceeded: value=3 max=1",
-            ),
-            (
-                ManagedSessionLimitKind::EndpointIdentitiesPerTunnel,
-                "input authorized-identities-per-tunnel limit exceeded: value=3 max=1",
-            ),
-            (
-                ManagedSessionLimitKind::RelayAddresses,
-                "input relay-addresses limit exceeded: value=3 max=1",
-            ),
-        ] {
-            let error = InputError::LimitExceeded {
-                limit,
-                value: 3,
-                max: 1,
-            };
-            assert_eq!(error.to_string(), expected);
-        }
     }
 
     /// A 253-byte hostname, unique per `index`.

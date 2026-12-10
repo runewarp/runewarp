@@ -1,3 +1,4 @@
+mod acme_hostnames;
 mod address_controller;
 mod address_worker;
 mod assignment_convergence;
@@ -10,6 +11,9 @@ mod termination_tls;
 mod tunnel_attempt;
 mod tunnel_stream;
 
+pub(crate) use acme_hostnames::{
+    AcmeTlsConfigs, EndpointAcmeRuntimes, acme_directory_client_config, prepare_acme_hostnames,
+};
 pub(crate) use address_controller::StaticRelays;
 pub use address_controller::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerControl,

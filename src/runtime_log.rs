@@ -111,6 +111,8 @@ pub enum AcmeEvent<'a> {
         error: &'a str,
     },
     ManagerStopped,
+    /// A config reload removed the hostname, and its renewal task has ended.
+    Removed,
     NonStandardVisitorBind {
         bind_address: SocketAddr,
     },
@@ -945,6 +947,8 @@ pub struct EndpointConfigReloadChanges {
     pub certificates_replaced: usize,
     pub relays_added: usize,
     pub relays_removed: usize,
+    pub acme_hostnames_added: usize,
+    pub acme_hostnames_removed: usize,
 }
 
 pub fn endpoint_config_reload_applied(changes: &EndpointConfigReloadChanges) {
@@ -964,6 +968,11 @@ pub fn endpoint_config_reload_applied(changes: &EndpointConfigReloadChanges) {
                 ),
                 ("relays-added", count(changes.relays_added)),
                 ("relays-removed", count(changes.relays_removed)),
+                ("acme-hostnames-added", count(changes.acme_hostnames_added)),
+                (
+                    "acme-hostnames-removed",
+                    count(changes.acme_hostnames_removed),
+                ),
             ],
         ),
     );
@@ -1779,6 +1788,13 @@ fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) 
                 &format!("{event_name_prefix} stopped"),
                 [(hostname_field, hostname_value)],
                 "automatic certificate management stopped unexpectedly",
+            ),
+        ),
+        AcmeEvent::Removed => (
+            EventLevel::Info,
+            event_line(
+                &format!("{event_name_prefix} removed"),
+                [(hostname_field, hostname_value)],
             ),
         ),
         AcmeEvent::NonStandardVisitorBind { bind_address } => (

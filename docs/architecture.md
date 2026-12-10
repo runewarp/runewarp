@@ -118,7 +118,7 @@ Both shapes still use Relay-authoritative routing for public ingress.
 
 Steps 1–9 are the same. In step 8, when the matched Service has a `tcp://` backend:
 
-8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path); one Endpoint can mix both. With Endpoint ACME the **Endpoint instance** owns one live ACME manager per **Public hostname** on the ACME path for the process lifetime, shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
+8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path); one Endpoint can mix both. With Endpoint ACME the **Endpoint instance** owns one live ACME manager per **Public hostname** on the ACME path for as long as the config keeps that hostname on it (a config reload adds and removes managers), shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
 8b. The Endpoint connects to the Local backend in plaintext TCP.
 8c. The Endpoint proxies decrypted data between the TLS stream and the plaintext backend connection.
 
@@ -181,7 +181,7 @@ A Visitor that was routed under the previous snapshot but not yet placed when a 
 
 ### Live Service replacement
 
-An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. The ACME-issued TLS configs carry over unchanged, since the set of ACME hostnames is restart-only.
+An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. With `[acme]`, each Endpoint ACME hostname has its own runtime, and its TLS configs, whose resolver picks up each certificate the runtime issues or renews, carry over into the new snapshot while the hostname stays. The reload builds runtimes for added hostnames before it applies anything, starts them beside the swap, and stops the renewal tasks of removed hostnames, waiting for each to end.
 
 Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
 

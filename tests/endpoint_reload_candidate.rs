@@ -302,7 +302,7 @@ state-dir = "acme"
 "#;
 
 #[test]
-fn acme_settings_and_the_acme_hostname_set_need_a_restart() {
+fn acme_settings_need_a_restart_and_acme_hostnames_reload() {
     let acme_service = r#"
 [[service]]
 hostnames = ["app.example.test"]
@@ -319,18 +319,25 @@ backend = "tcp://127.0.0.1:8080"
     )));
     assert_eq!(keys, ["acme.email"]);
 
-    let keys = restart_keys(deployment.reload(&config_toml(
-        "",
-        &format!(
-            "{}{ACME}",
-            acme_service.replace("app.example.test", "new.example.test")
-        ),
-    )));
-    assert_eq!(keys, ["acme hostnames"]);
+    let candidate = deployment
+        .reload(&config_toml(
+            "",
+            &format!(
+                "{}{ACME}",
+                acme_service.replace("app.example.test", "new.example.test")
+            ),
+        ))
+        .unwrap();
+    assert_eq!(backends(&candidate.config), ["127.0.0.1:8080"]);
 
     // A manual certificate for the same hostname moves it out of ACME.
-    let keys = restart_keys(deployment.reload(&config_toml("", &format!("{APP_TERMINATE}{ACME}"))));
-    assert_eq!(keys, ["acme hostnames"]);
+    deployment
+        .reload(&config_toml("", &format!("{APP_TERMINATE}{ACME}")))
+        .unwrap();
+
+    // Removing `[acme]` with it still needs a restart.
+    let keys = restart_keys(deployment.reload(&config_toml("", APP_TERMINATE)));
+    assert_eq!(keys, ["acme"]);
 
     // The backend of an ACME-issued Service reloads.
     let candidate = deployment

@@ -1,20 +1,18 @@
 use crate::RelayRuntimeGeneration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use tokio::net::lookup_host;
-use tokio::task::JoinHandle;
 
-use crate::acme::{AcmeLifecycle, ManagedAcmeRuntime, build_endpoint_acme_state, run_acme_state};
+use crate::acme::ManagedAcmeRuntime;
 use crate::hostname::PublicHostnameMap;
 use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
@@ -27,8 +25,9 @@ use crate::{
     QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
     RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::{
-        LiveServices, ServicesSnapshot, TerminationTlsConfigs, load_service_certificate,
-        validate_services,
+        AcmeTlsConfigs, EndpointAcmeRuntimes, LiveServices, ServicesSnapshot,
+        TerminationTlsConfigs, acme_directory_client_config, load_service_certificate,
+        prepare_acme_hostnames, validate_services,
     },
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
     shutdown::{OrderlyShutdown, ShutdownMode},
@@ -455,14 +454,7 @@ pub struct EndpointInstancePrep {
     /// What a config reload rebuilds the Services snapshot from.
     service_tls: ServiceTlsSources,
     stream_budget: Arc<crate::endpoint::EndpointStreamBudget>,
-    acme_manager_count: usize,
-    acme: Mutex<EndpointAcmeDrive>,
-}
-
-enum EndpointAcmeDrive {
-    Idle(Vec<ManagedAcmeRuntime>),
-    Running(Vec<JoinHandle<()>>),
-    Stopped,
+    acme: EndpointAcmeRuntimes,
 }
 
 impl EndpointInstancePrep {
@@ -500,8 +492,6 @@ impl EndpointInstancePrep {
         } = load_termination_tls_configs(config)
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
-        let acme_manager_count = acme_runtimes.len();
-
         Ok(Arc::new(Self {
             services: LiveServices::new(ServicesSnapshot::new(services, configs)),
             service_tls: sources,
@@ -511,13 +501,13 @@ impl EndpointInstancePrep {
                     config.admission == crate::EndpointAdmission::Managed,
                 ),
             )),
-            acme_manager_count,
-            acme: Mutex::new(EndpointAcmeDrive::Idle(acme_runtimes)),
+            acme: EndpointAcmeRuntimes::new(acme_runtimes),
         }))
     }
 
+    /// How many hostnames Endpoint ACME manages now; a config reload adds and removes them.
     pub fn acme_manager_count(&self) -> usize {
-        self.acme_manager_count
+        self.acme.count()
     }
 
     /// The Services snapshot every Tunnel connection of this instance routes against.
@@ -535,6 +525,7 @@ impl EndpointInstancePrep {
         crate::endpoint::EndpointConfigReloader::new(
             self.services.clone(),
             self.service_tls.clone(),
+            self.acme.clone(),
             self.stream_budget.metrics().clone(),
             source,
             running,
@@ -547,58 +538,18 @@ impl EndpointInstancePrep {
 
     /// Starts Endpoint ACME tasks at most once for this Endpoint instance.
     pub fn start_acme_once(&self) {
-        let mut guard = self
-            .acme
-            .lock()
-            .expect("Endpoint ACME drive lock should not be poisoned");
-        let EndpointAcmeDrive::Idle(_) = &*guard else {
-            return;
-        };
-        let EndpointAcmeDrive::Idle(runtimes) =
-            std::mem::replace(&mut *guard, EndpointAcmeDrive::Stopped)
-        else {
-            return;
-        };
-        let handles = runtimes
-            .into_iter()
-            .map(|acme_runtime| {
-                tokio::spawn(async move {
-                    let _ = run_acme_state(acme_runtime.state, acme_runtime.lifecycle).await;
-                })
-            })
-            .collect();
-        *guard = EndpointAcmeDrive::Running(handles);
+        self.acme.start_once();
     }
 
     /// Stops supervised Endpoint ACME tasks and awaits their exit.
     pub async fn stop_acme(&self) {
-        let handles = {
-            let mut guard = self
-                .acme
-                .lock()
-                .expect("Endpoint ACME drive lock should not be poisoned");
-            match std::mem::replace(&mut *guard, EndpointAcmeDrive::Stopped) {
-                EndpointAcmeDrive::Running(handles) => handles,
-                EndpointAcmeDrive::Idle(_) | EndpointAcmeDrive::Stopped => return,
-            }
-        };
-        for handle in handles {
-            handle.abort();
-            let _ = handle.await;
-        }
+        self.acme.stop().await;
     }
 }
 
 impl Drop for EndpointInstancePrep {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.acme.lock()
-            && let EndpointAcmeDrive::Running(handles) =
-                std::mem::replace(&mut *guard, EndpointAcmeDrive::Stopped)
-        {
-            for handle in handles {
-                handle.abort();
-            }
-        }
+        self.acme.abort();
     }
 }
 
@@ -609,31 +560,45 @@ pub struct PreparedEndpoint {
 }
 
 /// Terminate-mode TLS built at startup: the configs served now, what a reload rebuilds them
-/// from, and the ACME states to drive.
+/// from, and the ACME runtimes to drive, by hostname.
 struct LoadedTerminationTls {
     configs: TerminationTlsConfigs,
     sources: ServiceTlsSources,
-    acme_runtimes: Vec<ManagedAcmeRuntime>,
+    acme_runtimes: BTreeMap<String, ManagedAcmeRuntime>,
 }
 
 /// What the Terminate-mode TLS configs of a Service list are built from: each Service's own
-/// certificate, read from disk, and the configs Endpoint ACME serves for its hostnames. The
-/// ACME configs stay for the process lifetime; a reload replaces the certificates.
+/// certificate, read from disk, and the configs Endpoint ACME serves for its hostnames. A
+/// reload replaces the certificates and adds or removes ACME hostnames.
 #[derive(Clone)]
 pub(crate) struct ServiceTlsSources {
     /// One entry per Service, `Some` for a Terminate-mode Service with its own files.
     pub(crate) certificates: Vec<Option<LeafTlsMaterial>>,
-    acme_default: Vec<(PublicHostname, Arc<rustls::ServerConfig>)>,
-    acme_challenge: HashMap<String, Arc<rustls::ServerConfig>>,
+    acme: BTreeMap<String, AcmeTlsConfigs>,
 }
 
 impl ServiceTlsSources {
-    /// The same ACME configs with `certificates` for a new Service list.
-    pub(crate) fn with_certificates(&self, certificates: Vec<Option<LeafTlsMaterial>>) -> Self {
-        Self {
-            certificates,
-            ..self.clone()
-        }
+    /// The hostnames Endpoint ACME serves configs for.
+    pub(crate) fn acme_hostnames(&self) -> BTreeSet<String> {
+        self.acme.keys().cloned().collect()
+    }
+
+    /// Sources for a new Service list: its `certificates`, without the ACME configs of
+    /// `removed` and with those of `added`.
+    pub(crate) fn replaced(
+        &self,
+        certificates: Vec<Option<LeafTlsMaterial>>,
+        removed: &BTreeSet<String>,
+        added: impl IntoIterator<Item = AcmeTlsConfigs>,
+    ) -> Self {
+        let mut acme = self.acme.clone();
+        acme.retain(|hostname, _| !removed.contains(hostname));
+        acme.extend(
+            added
+                .into_iter()
+                .map(|configs| (configs.hostname.to_string(), configs)),
+        );
+        Self { certificates, acme }
     }
 
     /// Terminate-mode TLS configs for `services`, the list `certificates` was loaded for.
@@ -657,15 +622,14 @@ impl ServiceTlsSources {
                     .map_err(duplicate)?;
             }
         }
-        for (hostname, tls_config) in &self.acme_default {
+        let mut challenges = HashMap::new();
+        for (name, acme) in &self.acme {
             configs
-                .insert(hostname.clone().into(), Arc::clone(tls_config))
+                .insert(acme.hostname.clone().into(), Arc::clone(&acme.default))
                 .map_err(duplicate)?;
+            challenges.insert(name.clone(), Arc::clone(&acme.challenge));
         }
-        Ok(TerminationTlsConfigs::new(
-            configs,
-            self.acme_challenge.clone(),
-        ))
+        Ok(TerminationTlsConfigs::new(configs, challenges))
     }
 }
 
@@ -1236,7 +1200,9 @@ fn prepare_default_relay_acme_state_dir(settings: &RelayConfig) -> Result<(), Re
 /// Create a missing Endpoint ACME state directory owner-only, then warn when the directory
 /// or a cache file inside it is loose. Only a creation failure stops startup. Config
 /// validation already requires an explicit directory to exist.
-fn prepare_endpoint_acme_state_dir(settings: &EndpointConfig) -> Result<(), EndpointStartupError> {
+pub(crate) fn prepare_endpoint_acme_state_dir(
+    settings: &EndpointConfig,
+) -> Result<(), EndpointStartupError> {
     let Some(EndpointAcmeConfig {
         state_directory, ..
     }) = &settings.acme
@@ -1410,10 +1376,9 @@ async fn load_termination_tls_configs(
 ) -> Result<LoadedTerminationTls, String> {
     let mut sources = ServiceTlsSources {
         certificates: load_service_certificates(settings)?,
-        acme_default: Vec::new(),
-        acme_challenge: HashMap::new(),
+        acme: BTreeMap::new(),
     };
-    let mut acme_runtimes = Vec::new();
+    let mut acme_runtimes = BTreeMap::new();
     let acme_hostnames = acme_terminating_hostnames(&settings.services);
     match settings.acme.as_ref() {
         None if !acme_hostnames.is_empty() => {
@@ -1422,7 +1387,12 @@ async fn load_termination_tls_configs(
         Some(_) if acme_hostnames.is_empty() => runtime_log::endpoint_unused_acme_warning(),
         None => {}
         Some(acme) => {
-            acme_runtimes = load_acme_tls_configs(acme, acme_hostnames, &mut sources).await?;
+            let client_config = acme_directory_client_config(acme)?;
+            for prepared in prepare_acme_hostnames(acme, client_config, acme_hostnames).await? {
+                let hostname = prepared.configs.hostname.to_string();
+                sources.acme.insert(hostname.clone(), prepared.configs);
+                acme_runtimes.insert(hostname, prepared.runtime);
+            }
         }
     }
     Ok(LoadedTerminationTls {
@@ -1430,44 +1400,6 @@ async fn load_termination_tls_configs(
         sources,
         acme_runtimes,
     })
-}
-
-/// Build the Endpoint ACME state of each hostname and record the configs it serves.
-async fn load_acme_tls_configs(
-    acme: &EndpointAcmeConfig,
-    acme_hostnames: Vec<PublicHostname>,
-    sources: &mut ServiceTlsSources,
-) -> Result<Vec<ManagedAcmeRuntime>, String> {
-    let client_config =
-        crate::acme::acme_directory_client_config(acme.directory_ca_file.as_deref())
-            .map_err(|error| format!("ACME directory trust: {error}"))?;
-    let mut acme_runtimes = Vec::new();
-    for hostname in acme_hostnames {
-        let hostname_set = vec![hostname.to_string()];
-        let acme_state = build_endpoint_acme_state(
-            &hostname_set,
-            acme.email.as_deref(),
-            &acme.state_directory,
-            &acme.directory,
-            client_config.clone(),
-        );
-        let tls_config: Arc<rustls::ServerConfig> =
-            acme_state.default_rustls_config_with_provider(crate::crypto::provider());
-        let challenge_tls_config: Arc<rustls::ServerConfig> =
-            acme_state.challenge_rustls_config_with_provider(crate::crypto::provider());
-        let acme_lifecycle =
-            AcmeLifecycle::endpoint(hostname.as_str(), &acme.state_directory, &acme.directory)
-                .await;
-        sources
-            .acme_challenge
-            .insert(hostname.to_string(), challenge_tls_config);
-        sources.acme_default.push((hostname, tls_config));
-        acme_runtimes.push(ManagedAcmeRuntime {
-            state: acme_state,
-            lifecycle: acme_lifecycle,
-        });
-    }
-    Ok(acme_runtimes)
 }
 
 /// Load the certificate files of every Terminate-mode Service that has them, one entry per

@@ -109,6 +109,11 @@ class ImageLineageTest < Minitest::Test
       @signed = []
       @interrupt_next_sign = false
       @sign_identity_override = nil
+      @hidden_verifies = 0
+    end
+
+    def hide_new_signatures_for!(verifies)
+      @hidden_verifies = verifies
     end
 
     def interrupt_next_sign!
@@ -124,6 +129,11 @@ class ImageLineageTest < Minitest::Test
     end
 
     def verified?(image_ref, identity_pattern:)
+      if @hidden_verifies.positive? && @signed.include?(image_ref)
+        @hidden_verifies -= 1
+        return false
+      end
+
       @signatures[image_ref].any? { |identity| identity.match?(Regexp.new(identity_pattern)) }
     end
 
@@ -138,7 +148,13 @@ class ImageLineageTest < Minitest::Test
     end
   end
 
+  def teardown
+    ENV["RUNEWARP_POST_SIGN_VERIFY_DELAYS"] = @previous_verify_delays
+  end
+
   def setup
+    @previous_verify_delays = ENV["RUNEWARP_POST_SIGN_VERIFY_DELAYS"]
+    ENV["RUNEWARP_POST_SIGN_VERIFY_DELAYS"] = "0,0"
     @registry = FakeRegistry.new
     @signer = FakeSigner.new
     @source_index = ImageFixtures.image_index("linux/amd64" => AMD64_IMAGE, "linux/arm64" => ARM64_IMAGE)
@@ -637,6 +653,20 @@ class ImageLineageTest < Minitest::Test
     assert_empty(signer.signed)
   end
 
+  def test_sign_main_reverifies_until_a_fresh_signature_is_visible
+    signer = FakeSigner.new(identity: "https://github.com/runewarp/runewarp/.github/workflows/images.yml@refs/heads/main")
+    signer.hide_new_signatures_for!(2)
+
+    Runewarp::ImageLineage.sign_main!(
+      image_repository: REPOSITORY,
+      digest: @source_digest,
+      repository: "runewarp/runewarp",
+      signer: signer
+    )
+
+    assert_equal([release_digest_ref], signer.signed)
+  end
+
   def test_sign_main_fails_when_signature_does_not_verify_after_signing
     signer = FakeSigner.new(identity: "https://github.com/someone/fork/.github/workflows/images.yml@refs/heads/main")
 
@@ -765,7 +795,7 @@ class ImageLineageTest < Minitest::Test
       )
       refute(failed.success?)
       assert_includes(failed.stderr, "did not verify after signing")
-      assert_equal([expected_verify, expected_sign, expected_verify], File.readlines(log_path, chomp: true))
+      assert_equal([expected_verify, expected_sign, expected_verify, expected_verify, expected_verify], File.readlines(log_path, chomp: true))
     end
   end
 end

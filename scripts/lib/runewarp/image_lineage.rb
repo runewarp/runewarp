@@ -346,10 +346,32 @@ module Runewarp
       else
         Core.note("#{label.capitalize} workflow signature not yet verified; signing")
         signer.sign(image_ref)
-        Core.die("signature for #{image_ref} did not verify after signing") unless signer.verified?(image_ref, identity_pattern: identity_pattern)
+        Core.die("signature for #{image_ref} did not verify after signing") unless verified_after_signing?(signer, image_ref, identity_pattern)
       end
 
       Core.success("#{label} signature is verified")
+    end
+
+    POST_SIGN_VERIFY_DELAYS = [5, 10, 20, 30].freeze
+
+    # Docker Hub's referrers index can lag a just-pushed signature bundle, so a
+    # fresh signature is re-verified a few times before it counts as missing.
+    def verified_after_signing?(signer, image_ref, identity_pattern)
+      return true if signer.verified?(image_ref, identity_pattern: identity_pattern)
+
+      post_sign_verify_delays.each do |delay|
+        Core.note("Signature not visible yet; re-verifying in #{delay}s")
+        sleep(delay)
+        return true if signer.verified?(image_ref, identity_pattern: identity_pattern)
+      end
+      false
+    end
+
+    def post_sign_verify_delays
+      raw = ENV["RUNEWARP_POST_SIGN_VERIFY_DELAYS"]
+      return POST_SIGN_VERIFY_DELAYS if raw.nil? || raw.empty?
+
+      raw.split(",").map { |value| Integer(value, 10) }
     end
 
     def verify_release_signature!(release_ref, identity_pattern:, signer:)

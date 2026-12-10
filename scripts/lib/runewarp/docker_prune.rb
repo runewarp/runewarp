@@ -9,7 +9,7 @@ module Runewarp
   # Prunes old Docker Hub commit tags and legacy cosign signature tags while
   # keeping every digest (and platform manifest) referenced by :main, version
   # tags, published releases (including legacy releases without an image
-  # record), live draft release candidates, and operator --keep-tag pins.
+  # record), and live draft release candidates.
   module DockerPrune
     COMMIT_TAG_PATTERN = /\A[0-9a-f]{12}(?:-amd64|-arm64)?\z/
     # Legacy cosign signature tags name their subject digest: sha256-<hex>.sig.
@@ -124,7 +124,6 @@ module Runewarp
       github_releases:,
       now: Time.now.utc,
       retention_days: DEFAULT_RETENTION_DAYS,
-      keep_tags: [],
       delete: false,
       docker_username: nil,
       docker_token: nil,
@@ -147,8 +146,7 @@ module Runewarp
         releases: releases,
         image_repository: image_repository,
         docker_hub: docker_hub,
-        github_releases: github_releases,
-        keep_tags: keep_tags
+        github_releases: github_releases
       )
 
       kept = []
@@ -175,7 +173,6 @@ module Runewarp
           kept: kept,
           cutoff: cutoff,
           retention_days: retention_days,
-          keep_tags: keep_tags,
           image_repository: image_repository,
           docker_hub: docker_hub,
           github_releases: github_releases,
@@ -202,7 +199,7 @@ module Runewarp
       end
     end
 
-    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, keep_tags:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_token:)
+    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_token:)
       return [] if candidates.empty?
 
       auth_token = docker_hub.authenticate(username: docker_username, token: docker_token)
@@ -222,7 +219,6 @@ module Runewarp
           image_repository: image_repository,
           docker_hub: docker_hub,
           github_releases: github_releases,
-          keep_tags: keep_tags,
           preloaded_release_records: fresh_release_records
         )
 
@@ -394,7 +390,7 @@ module Runewarp
       { tag: name, action: :prune, reason: "older than #{retention_days} days and signs unprotected #{subject_digest} (pushed #{pushed_raw})", pushed_at: pushed_raw }
     end
 
-    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:, keep_tags: [], preloaded_release_records: nil)
+    def build_protected_digests(tags:, releases:, image_repository:, docker_hub:, github_releases:, preloaded_release_records: nil)
       protected_map = Hash.new { |hash, key| hash[key] = [] }
       tags_by_name = tags.each_with_object({}) { |tag, map| map[tag["name"]] = tag }
       tags_by_digest = tags.group_by { |tag| tag["digest"] }
@@ -408,15 +404,6 @@ module Runewarp
         next unless version_tag?(name)
 
         protect_tag!(protected_map, tag, "version tag :#{name}", docker_hub: docker_hub)
-      end
-
-      keep_tags.each do |name|
-        keep_tag = tags_by_name[name]
-        if keep_tag.nil? || tag_digests(keep_tag).empty?
-          Core.die("--keep-tag #{name} does not resolve to a tagged image digest; refusing to prune")
-        end
-
-        protect_tag!(protected_map, keep_tag, "--keep-tag :#{name}", docker_hub: docker_hub)
       end
 
       release_records = preloaded_release_records || fetch_release_records(

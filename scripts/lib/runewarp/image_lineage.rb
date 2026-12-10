@@ -54,23 +54,12 @@ module Runewarp
     end
 
     class Cosign
-      # Cosign v2 stores an image's signatures at this tag beside it.
-      def self.signature_tag_ref(image_ref)
-        match = image_ref.match(DIGEST_REF)
-        Core.die("#{image_ref} must be pinned by sha256 digest") if match.nil?
-
-        "#{match[:repository]}:#{match[:digest].sub(':', '-')}.sig"
-      end
-
-      # True or false only on a definite Docker Hub answer; any other answer fails.
-      def signature_present?(image_ref)
-        Registry.new.tag_exists?(self.class.signature_tag_ref(image_ref))
-      end
-
       def verified?(image_ref, identity_pattern:)
         Shell.successful?("cosign", "verify", "--certificate-identity-regexp", identity_pattern, "--certificate-oidc-issuer", SIGNING_ISSUER, image_ref)
       end
 
+      # Cosign v3 attaches a Sigstore bundle as an OCI 1.1 referrer of the digest, so
+      # signing creates no tag.
       def sign(image_ref)
         Shell.run!("cosign", "sign", "--yes", image_ref)
       end
@@ -346,7 +335,7 @@ module Runewarp
     end
 
     # Idempotent per identity: if the expected workflow identity does not yet verify
-    # (whether no .sig exists or another workflow signed the digest), sign and then
+    # (whether the digest is unsigned or another workflow signed it), sign and then
     # require verification for that identity.
     def ensure_signature!(image_ref, identity_pattern:, signer:, label:)
       Core.section("Verifying #{label} signature")
@@ -367,8 +356,7 @@ module Runewarp
       Core.section("Verifying release signature")
       Core.note("Expected identity: #{identity_pattern}")
 
-      Core.die("#{release_ref} has no signature") unless signer.signature_present?(release_ref)
-      Core.die("#{release_ref} signature does not verify for the release workflow identity") unless signer.verified?(release_ref, identity_pattern: identity_pattern)
+      Core.die("#{release_ref} has no signature that verifies for the release workflow identity") unless signer.verified?(release_ref, identity_pattern: identity_pattern)
 
       Core.success("release signature is verified")
     end

@@ -749,6 +749,29 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(images_workflow, "INDEX_IMAGE_REF: ${{ env.COMMIT_IMAGE_REF }}")
   end
 
+  # Signing and verification must agree on one cosign version (v3, which writes and
+  # reads Sigstore bundles as OCI referrers).
+  def test_every_cosign_install_uses_the_same_pinned_installer
+    installs = { "images" => images_jobs, "release" => release_jobs, "publish" => publish_jobs }.flat_map do |workflow, jobs|
+      jobs.flat_map do |job_name, job|
+        job.fetch("steps", []).filter_map do |step|
+          ["#{workflow}/#{job_name}", step["uses"]] if step["uses"].to_s.start_with?("sigstore/cosign-installer@")
+        end
+      end
+    end
+
+    assert_equal(
+      %w[images/merge release/docker-candidate publish/verify-release publish/docker publish/docker-dry-run].sort,
+      installs.map(&:first).sort
+    )
+    installs.each do |site, uses|
+      assert_equal("sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab", uses, site)
+    end
+    [images_workflow, release_workflow, publish_workflow].each do |workflow|
+      workflow.scan(/sigstore\/cosign-installer@\S+ # (\S+)/).each { |(version)| assert_equal("v4.1.4", version) }
+    end
+  end
+
   def test_images_workflow_merge_job_signs_and_verifies_the_merged_index_by_digest
     merge_job = images_jobs.fetch("merge")
     merge_steps = merge_job.fetch("steps")
@@ -758,11 +781,6 @@ class WorkflowContractTest < Minitest::Test
     assert_equal({ "contents" => "read", "id-token" => "write" }, merge_job["permissions"])
     id_token_jobs = images_jobs.select { |_name, job| job.dig("permissions", "id-token") == "write" }.keys
     assert_equal(["merge"], id_token_jobs)
-
-    release_cosign_uses = steps_named(release_jobs.fetch("docker-candidate")).fetch("Install cosign").fetch("uses")
-    install_cosign = steps.fetch("Install cosign")
-    assert_equal("sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac", install_cosign["uses"])
-    assert_equal(release_cosign_uses, install_cosign["uses"])
 
     sign_step = steps.fetch("Sign and verify merged main image")
     assert_operator(step_names.index("Merge trusted main image lineage"), :<, step_names.index("Sign and verify merged main image"))

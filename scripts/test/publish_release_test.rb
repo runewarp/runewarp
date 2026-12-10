@@ -85,13 +85,8 @@ class PublishReleaseTest < Minitest::Test
   RUBY
 
   class FakeCosign
-    def initialize(present: true, verified: true)
-      @present = present
+    def initialize(verified: true)
       @verified = verified
-    end
-
-    def signature_present?(_image_ref)
-      @present
     end
 
     def verified?(_image_ref, identity_pattern:)
@@ -271,7 +266,7 @@ class PublishReleaseTest < Minitest::Test
       release_tag: TAG,
       targets: "homebrew,aur,verify",
       dry_run: true,
-      signer: FakeCosign.new(present: false, verified: false),
+      signer: FakeCosign.new(verified: false),
       github_output: @output_path
     )
 
@@ -298,7 +293,7 @@ class PublishReleaseTest < Minitest::Test
       release_tag: V040_TAG,
       targets: "verify",
       dry_run: true,
-      signer: FakeCosign.new(present: false, verified: false),
+      signer: FakeCosign.new(verified: false),
       github_output: @output_path
     )
   end
@@ -392,7 +387,7 @@ class PublishReleaseTest < Minitest::Test
       release_tag: TAG,
       targets: "crates",
       dry_run: true,
-      signer: FakeCosign.new(present: false, verified: false),
+      signer: FakeCosign.new(verified: false),
       github_output: @output_path
     )
 
@@ -421,8 +416,8 @@ class PublishReleaseTest < Minitest::Test
 
     write_state!(releases: [published_release])
     error = assert_raises(Runewarp::Error) do
-      Runewarp::PublishRelease.verify_release!(event_name: "release", repository: REPOSITORY, image_repository: IMAGE_REPOSITORY, release_id: "500", signer: FakeCosign.new(present: true, verified: false), github_output: @output_path)
+      Runewarp::PublishRelease.verify_release!(event_name: "release", repository: REPOSITORY, image_repository: IMAGE_REPOSITORY, release_id: "500", signer: FakeCosign.new(verified: false), github_output: @output_path)
     end
-    assert_includes(error.message, "does not verify")
+    assert_includes(error.message, "has no signature that verifies for the release workflow identity")
   end
 end

@@ -23,7 +23,7 @@ The `CI` workflow is the required aggregate check for normal changes. It current
 - Linux Cargo install from source through `./scripts/check-distribution cargo-install`
 - macOS Cargo install from source through the same distribution-check script
 - crate packaging readiness through `./scripts/check-distribution package-readiness`, which runs `cargo publish --dry-run` unless [crates.io publishing is paused](#cratesio-publishing-pause)
-- Rust formatting, dependency advisory scanning through `./scripts/audit-dependencies`, tests, and docs, with Clippy in its own job beside them
+- Rust formatting, dependency advisory scanning through `./scripts/audit-dependencies` and tests, with Clippy and the docs build in their own job beside them
 - Docker image build plus `--version` startup through `./scripts/check-distribution docker-image`
 - the end-to-end Docker example smoke test, which also checks that `SIGHUP` reaches the Relay's and the Endpoint's reload handlers as the image's PID 1
 - workflow syntax through `./scripts/lint-workflows`
@@ -34,11 +34,11 @@ The Rust-contract job bootstraps a pinned `cargo-binstall` release so `./scripts
 
 Local workflow edits can run `./scripts/lint-workflows` directly, and `./scripts/test-automation` exercises the repository-owned Ruby workflow helpers against the same public entry points used by CI.
 
-CI cache scope stays intentionally split by trust level:
+CI caches are written only by trusted `main` pushes:
 
-- each Rust job keeps its own cache key, so a fast job never claims a shared key with a near-empty `target/` before the slower jobs can save theirs
-- pull request runs share Rust dependency and Docker Buildx layer caches only with later runs of that same pull request
-- trusted `main` pushes use their own Rust dependency caches and one shared trusted-`main` Docker Buildx cache namespace
+- each Rust job keeps its own trusted-`main` cache key, so a fast job never claims a shared key with a near-empty `target/` before the slower jobs can save theirs
+- `main` pushes restore and save those Rust caches and the one shared trusted-`main` Docker Buildx cache namespace
+- pull request runs restore the same trusted-`main` Rust caches with `actions/cache/restore` and read the trusted-`main` Buildx cache with `--cache-from` only, so a pull request starts warm and writes no cache of its own
 - release jobs do not read from the CI cache namespace
 
 ## Images workflow
@@ -71,7 +71,7 @@ Each run is named `Images for <commit SHA>` after the commit it builds. GitHub a
 
 The recorded index digest is the release handoff artifact. Only the `Images` job of that run can write its annotations, so the digest is bound to the run that smoke tested it. The later stable release does not rebuild Docker images or trust a tag; it promotes that digest only after checking its content and provenance. Nothing here relies on Docker Hub tag immutability; the release guide covers [turning it on](release-guide.md#docker-hub-tag-immutability) as defence in depth.
 
-For warm trusted-`main` repeats, `Images` reads and refreshes the same trusted-`main` GitHub Actions Buildx cache namespace that the x64 `CI` Docker contract job warms first. Pull request Docker caches stay isolated per pull request and never cross into trusted publish jobs.
+For warm trusted-`main` repeats, `Images` reads and refreshes the same trusted-`main` GitHub Actions Buildx cache namespace that the x64 `CI` Docker contract job warms first. Pull requests only read that namespace; nothing a pull request builds is written to a cache that trusted publish jobs read.
 
 ### Signature storage
 
@@ -344,8 +344,9 @@ The workflow keeps GitHub-specific orchestration and publish-job boundaries in Y
 
 The repository uses cache scope as part of the automation trust boundary:
 
-- Rust CI caches are keyed separately for pull requests and trusted `main` pushes
-- CI Docker builds use Buildx GHA cache scopes that are likewise split between pull requests and trusted `main` pushes
+- only trusted `main` pushes save Rust CI caches and the trusted-`main` Buildx cache; pull requests restore them read-only and save nothing, and GitHub additionally scopes any cache a pull request run could save to that pull request's ref
+- because pull requests can read every cache saved on `main`, nothing that writes one builds with a secret: CI uses no secrets anywhere, and the `Images` builds pass only `RUNEWARP_BUILD_COMMIT` as a build argument, with no build secrets or secret mounts
+- release rehearsals and manual `Publish` runs start from `main`, so the release-scoped Rust caches they save are readable by pull requests too; those jobs hold no secret at job level, and the `Publish` crates job passes `CARGO_REGISTRY_TOKEN` only to its `cargo publish` step's environment, which writes nothing into `target/` or the registry cache
 - the trusted `main` Images publish jobs read and refresh the same trusted-`main` Docker cache namespace that trusted `main` CI warms
 - release rehearsal and release publish share only the release-scoped caches for the selected stable tag
 - release jobs do not consume PR artifacts and do not rebuild Docker images

@@ -49,14 +49,14 @@ The `Images` workflow is the trusted mainline publication stage. It:
 3. pushes per-architecture images for that exact commit by digest only (no per-architecture tags) from native `ubuntu-26.04` and `ubuntu-26.04-arm` runners, with max-mode BuildKit provenance that records the commit as the `RUNEWARP_BUILD_COMMIT` build argument and the `Images` run URL as the builder ID, and passes each pushed digest to later jobs
 4. smoke tests each published architecture by that digest, on its native runner, before any manifest merge
 5. builds the merged index from those exact digests into the mutable `main` tag plus the bare 12-character commit tag, then fails unless the commit tag lists exactly the manifests of the smoked sources, image and attestation manifests alike
-6. installs pinned `sigstore/cosign-installer` and runs `./scripts/release-docker-image sign-main` (with `id-token: write` scoped only to the `merge` job) to cosign-sign the merged index by the digest the merge step recorded (keyless, idempotent per identity) and verify the signature against the `Images` workflow identity; if signing or verification fails after the tags moved, the run fails without rolling tags back
+6. installs pinned `sigstore/cosign-installer` and runs `./scripts/release-docker-image sign-main` (with `id-token: write` scoped only to the `merge` job) to cosign-sign the merged index by the digest the merge step recorded (keyless, idempotent per identity, stored as a [referrer](#signature-storage) rather than a tag) and verify the signature against the `Images` workflow identity; if signing or verification fails after the tags moved, the run fails without rolling tags back
 7. once the merge and signing succeed, has its aggregate `Images` job write the merged index digest as a notice annotation titled `Image index digest`
 
 ### Main image signature identity
 
 The expected signer for `main` and commit-tag images is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `^https://github\.com/runewarp/runewarp/\.github/workflows/images\.yml@refs/heads/main$`. Signing is idempotent per identity, and a later `Release` tag run on the same digest still adds and verifies its own `release.yml@refs/tags/<tag>` signature without conflict.
 
-Consumers such as `runewarp-cloud` must verify the digest before deployment and deploy only digests that verify, so an unsigned image left behind by a failed signing step is never deployed:
+Downstream consumers must verify the digest with cosign v3 or later before deployment and deploy only digests that verify, so an unsigned image left behind by a failed signing step is never deployed:
 
 ```sh
 IMAGE_DIGEST="sha256:..."
@@ -72,6 +72,10 @@ The recorded index digest is the release handoff artifact. Only the `Images` job
 
 For warm trusted-`main` repeats, `Images` reads and refreshes the same trusted-`main` GitHub Actions Buildx cache namespace that the x64 `CI` Docker contract job warms first. Pull request Docker caches stay isolated per pull request and never cross into trusted publish jobs.
 
+### Signature storage
+
+Signing uses cosign v3, installed by one pinned `sigstore/cosign-installer` version in every workflow that signs or verifies. Each signature is a Sigstore bundle attached to the image digest as an OCI 1.1 referrer, so signing adds no Docker Hub tags. Verifying images signed this way needs cosign v3 or later; cosign v2 and the podman/skopeo sigstore policy can't see them. Older releases were signed in the legacy format, a `sha256-<digest>.sig` tag beside the image, which cosign v3 still verifies. When a digest carries any bundle, cosign v3 ignores its legacy signatures, so a legacy-signed digest that later gains a bundle verifies only for the bundle's identity.
+
 ## Nix workflow
 
 The first-party Nix flake (`flake.nix` and `flake.lock`) builds Runewarp from source for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux` and exposes `packages`, `apps`, and `checks` (with no devShell, overlay, or NixOS module):
@@ -85,7 +89,7 @@ The `Nix` workflow (`.github/workflows/nix.yml`) runs on every push to `main` an
 
 ## Release workflow
 
-The `Release` workflow stages release candidates and publishes nothing public except the cosign signature on the candidate image digest. Publishing the draft GitHub Release is the single release gate (see [Publish workflow](#publish-workflow)). `Release` has two entry paths:
+The `Release` workflow stages release candidates and publishes nothing public except the cosign signature (a [referrer](#signature-storage)) on the candidate image digest. Publishing the draft GitHub Release is the single release gate (see [Publish workflow](#publish-workflow)). `Release` has two entry paths:
 
 - pushing a stable `vX.Y.Z` tag for the candidate run
 - `workflow_dispatch` with `mode=rehearsal` plus `release_tag` to validate the current `main` candidate without signing, attesting, or staging
@@ -122,7 +126,7 @@ SLSA v0.2 and v1 provenance predicates are both read. A missing platform, a miss
 
 ### Release signature identity
 
-The expected signer is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `^https://github\.com/runewarp/runewarp/\.github/workflows/release\.yml@refs/tags/<escaped tag>$`. Signing is idempotent per identity: if a `.sig` tag already exists from another identity (such as `images.yml`) and does not verify for the release tag identity, `candidate` signs the digest to add the release identity's signature and fails only if verification still fails after signing.
+The expected signer is a keyless Sigstore certificate issued by `https://token.actions.githubusercontent.com` for `^https://github\.com/runewarp/runewarp/\.github/workflows/release\.yml@refs/tags/<escaped tag>$`. Signing is idempotent per identity: if the digest is unsigned, or signed only by another identity (such as `images.yml`), so nothing verifies for the release tag identity, `candidate` signs the digest to add the release identity's signature and fails only if verification still fails after signing.
 
 The GitHub Release title is the bare semantic version string (for example `0.1.0`), not a prefixed product name.
 
@@ -347,7 +351,7 @@ The repository uses cache scope as part of the automation trust boundary:
 
 ## Release environment and secrets
 
-The trusted `Images` publish and merge jobs (including pushing the `main` cosign `.sig` tag with `id-token: write` on `merge`), `Release`'s `docker-candidate` job (for pushing the release cosign `.sig` tag), `Publish`'s real `docker`, `crates`, `homebrew`, and `aur` jobs, `AUR runewarp-git`'s `publish` job, and `Prune Docker tags`'s `prune` job run in the GitHub `release` environment. Dry runs (`Release` rehearsal, `Publish` with `dry_run=true`, and `AUR runewarp-git`'s `validate` job) never attach to the `release` environment and never receive publication credentials. The workflows expect:
+The trusted `Images` publish and merge jobs (including attaching the `main` cosign signature with `id-token: write` on `merge`), `Release`'s `docker-candidate` job (for attaching the release cosign signature), `Publish`'s real `docker`, `crates`, `homebrew`, and `aur` jobs, `AUR runewarp-git`'s `publish` job, and `Prune Docker tags`'s `prune` job run in the GitHub `release` environment. Dry runs (`Release` rehearsal, `Publish` with `dry_run=true`, and `AUR runewarp-git`'s `validate` job) never attach to the `release` environment and never receive publication credentials. The workflows expect:
 
 | Secret / Variable | Purpose |
 | --- | --- |

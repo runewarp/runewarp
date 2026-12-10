@@ -123,18 +123,8 @@ class ImageLineageTest < Minitest::Test
       @signatures[image_ref] << identity
     end
 
-    def fail_signature_lookup!
-      @fail_signature_lookup = true
-    end
-
     def verified?(image_ref, identity_pattern:)
       @signatures[image_ref].any? { |identity| identity.match?(Regexp.new(identity_pattern)) }
-    end
-
-    def signature_present?(image_ref)
-      raise Runewarp::Error, "error: unexpected Docker Hub tag lookup status" if @fail_signature_lookup
-
-      @signatures[image_ref].any?
     end
 
     def sign(image_ref)
@@ -553,14 +543,15 @@ class ImageLineageTest < Minitest::Test
     refute(@registry.tag_exists?(LATEST_REF))
   end
 
-  def test_promote_fails_when_signature_is_missing_or_wrong_identity
+  # The fake signer has no tag lookup, so release verification must rely on cosign verify alone.
+  def test_promote_fails_when_no_signature_verifies_for_the_release_identity
     error = assert_raises(Runewarp::Error) { promote! }
-    assert_includes(error.message, "has no signature")
+    assert_includes(error.message, "#{release_digest_ref} has no signature that verifies for the release workflow identity")
     assert_empty(@registry.created)
 
     @signer.add_signature(release_digest_ref, IMAGES_IDENTITY)
     error = assert_raises(Runewarp::Error) { promote! }
-    assert_includes(error.message, "does not verify for the release workflow identity")
+    assert_includes(error.message, "#{release_digest_ref} has no signature that verifies for the release workflow identity")
     assert_empty(@registry.created)
   end
 
@@ -590,12 +581,6 @@ class ImageLineageTest < Minitest::Test
   end
 
   # Cosign and signing identity
-
-  def test_cosign_finds_signatures_at_the_digest_signature_tag
-    hex = @source_digest.delete_prefix("sha256:")
-
-    assert_equal("#{REPOSITORY}:sha256-#{hex}.sig", Runewarp::ImageLineage::Cosign.signature_tag_ref(release_digest_ref))
-  end
 
   def test_cosign_verifies_only_against_the_release_workflow_tag_identity_and_github_issuer
     shell_singleton = Runewarp::Shell.singleton_class

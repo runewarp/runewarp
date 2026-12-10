@@ -14,6 +14,7 @@ Runewarp is pre-1.0. Minor releases may include breaking CLI or configuration ch
 - [Examples](#examples)
 - [Key reference](#key-reference)
 - [Certificates and trust](#certificates-and-trust)
+- [Config reload](#config-reload)
 - [Validation rules](#validation-rules)
 - [Cross-side hostname coverage](#cross-side-hostname-coverage)
 - [File descriptor capacity](#file-descriptor-capacity)
@@ -373,6 +374,29 @@ Each Terminate-mode `[[service]]` gets its certificate from one of two sources, 
 - **Endpoint ACME (`[acme]`):** a Service without its own files uses [ACME](#acme-acme), which issues a certificate for each of its hostnames through TLS-ALPN-01. Each hostname needs public TCP 443 reachability through the Relay.
 
 A Terminate-mode Service with neither its own files nor `[acme]` fails validation with an error naming both fixes. A wildcard Service always needs its own files, because TLS-ALPN-01 can't issue wildcard certificates. `[acme]` with no Service that uses it only logs a startup warning.
+
+## Config reload
+
+On Unix, a Static Relay reloads its config when it receives `SIGHUP` (`kill -HUP <pid>`, `systemctl reload runewarp-relay`, `docker kill -s HUP <container>`). The handler is installed before readiness opens, so `SIGHUP` never stops a running Relay. On other platforms there is no reload: restart the Relay to apply changes. The Endpoint does not reload; restart it to apply changes to `config.toml`.
+
+A reload re-reads the `relay.toml` selected at startup and re-applies the flags and `RUNEWARP_RELAY_*` variables the Relay started with, so it means the same as a restart with the same command. It does not re-read the process environment, and it reads no other path. The file is validated as a whole, then compared with the running config on effective values: an edit that a startup flag or variable masks changes nothing.
+
+A reload is applied in full or not at all. When the file fails to read, parse or validate, or changes a restart-only key, the reload is rejected and the Relay keeps serving its running config. A rejection that changes restart-only keys names every one of them.
+
+| Reloads live | Needs a restart |
+| --- | --- |
+| `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]`, `cert-file`, `key-file`, `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+
+A reload does not read `cert-file` or `key-file`, so certificate files that are mid-replacement never block a Tunnel edit. A Managed Relay takes its Tunnels from Control: it logs each `SIGHUP` as `ignored` and changes nothing. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
+
+Each reload logs one line and counts one `runewarp_relay_config_reloads_total{outcome}` ([metrics](metrics.md#relay)):
+
+- `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n>` at INFO. Hostname counts are grants, exact or wildcard.
+- `relay config reload: outcome=unchanged` at INFO: the file is valid and equivalent to the running Tunnels, so nothing was touched.
+- `relay config reload: outcome=rejected: <reason>` at WARN.
+- `relay config reload: outcome=ignored: Managed mode takes authorization from Control` at INFO.
+
+Signal delivery only confirms that the signal arrived, so check this line or the metric to confirm an edit applied. What an applied reload does to live Tunnel connections and Visitor streams is described in [architecture](architecture.md#live-authorization-replacement).
 
 ## Validation rules
 

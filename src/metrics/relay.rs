@@ -182,6 +182,7 @@ struct Inner {
     managed_session_events: LabelledCounter<ManagedEventLabel>,
     http_redirects: LabelledCounter<HttpRedirectOutcome>,
     http_redirects_active: Gauge,
+    config_reloads: LabelledCounter<crate::ConfigReloadOutcome>,
     certificate_expiry: AtomicI64,
     acme_events: LabelledCounter<AcmeMetricEvent>,
 }
@@ -222,6 +223,7 @@ impl RelayMetrics {
             managed_session_events: LabelledCounter::default(),
             http_redirects: LabelledCounter::default(),
             http_redirects_active: Gauge::default(),
+            config_reloads: LabelledCounter::default(),
             certificate_expiry: AtomicI64::new(UNKNOWN_EXPIRY),
             acme_events: LabelledCounter::default(),
         }))
@@ -309,6 +311,11 @@ impl RelayMetrics {
             }
             _ => {}
         }
+    }
+
+    /// One config reload finished with `outcome`.
+    pub(crate) fn config_reload(&self, outcome: crate::ConfigReloadOutcome) {
+        self.0.config_reloads.inc(outcome);
     }
 
     /// Count one admitted HTTP redirect connection as active until the guard drops.
@@ -583,6 +590,11 @@ impl Collector for Inner {
             "limit",
             &limits,
         )?;
+        self.config_reloads.encode(
+            e,
+            "runewarp_relay_config_reloads",
+            "Config reloads requested by SIGHUP, by outcome.",
+        )?;
         if self.managed {
             encode_gauge(
                 e,
@@ -656,6 +668,7 @@ mod tests {
                 "runewarp_relay_http_redirects_active",
                 "runewarp_relay_admission_in_use",
                 "runewarp_relay_admission_limit",
+                "runewarp_relay_config_reloads",
                 "runewarp_relay_managed_session_connected",
                 "runewarp_relay_managed_session_events",
                 "runewarp_acme_events",
@@ -714,6 +727,10 @@ mod tests {
                 "superseded",
                 "reconnecting"
             ]
+        );
+        assert_eq!(
+            label_values(&text, "runewarp_relay_config_reloads_total", "outcome"),
+            ["applied", "unchanged", "rejected", "ignored"]
         );
         assert_eq!(
             label_values(&text, "runewarp_acme_events_total", "event"),

@@ -14,6 +14,7 @@ pub mod keys;
 mod overrides;
 mod preparation;
 pub mod relay;
+mod reload;
 mod service_item;
 mod service_target;
 mod tunnel_item;
@@ -43,6 +44,7 @@ pub use self::overrides::{
 };
 pub use self::preparation::material::MaterialDirectoryError;
 pub use self::preparation::relay::{RelayCertHostnameError, RelayRuntimeArgs, SelectedRelayConfig};
+pub use self::reload::{ConfigReloadRejection, RelayConfigSource};
 
 pub use crate::trust::ControlTrust;
 
@@ -374,23 +376,7 @@ pub fn resolve_relay_config_from_cli(
     config: Option<PathBuf>,
     runtime: RelayRuntimeArgs,
 ) -> Result<RelayConfig, RelayConfigResolutionError> {
-    let config_from_environment =
-        config.is_none() && runtime.environment.config_path(ConfigRole::Relay).is_some();
-    let config = config.or_else(|| runtime.environment.config_path(ConfigRole::Relay));
-    let selected = preparation::relay::select_relay_config(config)
-        .map_err(RelayConfigResolutionError::XdgPath)?;
-    let mut config = resolve_selected_relay_config(selected, runtime)?;
-    if config_from_environment {
-        config.overrides.environment_keys.insert(
-            0,
-            EnvironmentKey {
-                key: "config",
-                variable: ConfigRole::Relay.config_env_var().to_owned(),
-                shadows_file: false,
-            },
-        );
-    }
-    Ok(config)
+    RelayConfigSource::from_cli(config, runtime)?.resolve()
 }
 
 /// Resolves `runtime` over the selected `relay.toml`, or over nothing when none is selected.
@@ -561,6 +547,7 @@ fn validate_prepared_relay_config(
         identity_key,
         identity_key_defaulted,
         create_missing_identity_key,
+        check_manual_tls_material,
         extra_messages,
         mut overrides,
         override_sources,
@@ -592,6 +579,9 @@ fn validate_prepared_relay_config(
         let cert_file = manual_cert_file.and_then(|file| file.into_option(&mut messages));
         let key_file = manual_key_file.and_then(|file| file.into_option(&mut messages));
         match (cert_file, key_file) {
+            (Some(cert_file), Some(key_file)) if !check_manual_tls_material => {
+                Some((cert_file, key_file))
+            }
             (Some(cert_file), Some(key_file)) => validate_prepared_relay_manual_cert_settings(
                 cert_file,
                 key_file,

@@ -7,10 +7,11 @@
 //! live work, and open first-success Relay readiness.
 //!
 //! Continuity is first-class at construction: static snapshots have no Tunnel
-//! IDs (startup-only, ordinal pools); managed snapshots carry Tunnel IDs (live
-//! replacement, ID-keyed pools).
+//! IDs (replaced on config reload, pools rebuilt by index); managed snapshots
+//! carry Tunnel IDs (replaced by Control, ID-keyed pools). A replacement never
+//! changes continuity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -90,10 +91,19 @@ impl EndpointIdentityAdmission for RelayAuthorization {
 /// How Tunnel pools continue under an Authorization snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AuthorizationContinuity {
-    /// Static mode: no Tunnel IDs; ordinal pool layout; startup-only authorization.
+    /// Static mode: no Tunnel IDs; ordinal pool layout, rebuilt on each config reload.
     Static,
     /// Managed mode: Tunnel IDs key live pools across Authorization replacement.
     Managed(Vec<TunnelId>),
+}
+
+/// One Tunnel's grants with config order removed, for [`AuthorizationSnapshot::is_equivalent_to`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalTunnel {
+    hostnames: BTreeSet<String>,
+    identities: BTreeSet<String>,
+    http_redirect: bool,
+    visitor_networks: Option<BTreeSet<String>>,
 }
 
 /// Immutable authorization facts consulted by routing and handshake admission.
@@ -187,6 +197,43 @@ impl AuthorizationSnapshot {
             continuity: AuthorizationContinuity::Managed(Vec::new()),
             tunnel_count: 0,
         }
+    }
+
+    /// Whether `other` grants the same access: the same Tunnels, each with the same hostnames,
+    /// identities, `http-redirect` and `visitor-networks`, in any order and with any repeats.
+    /// Derived equality is stricter because Tunnel indices follow config order.
+    pub(crate) fn is_equivalent_to(&self, other: &Self) -> bool {
+        self.relay_hostname == other.relay_hostname
+            && self.continuity == other.continuity
+            && self.trusted_endpoint_identities == other.trusted_endpoint_identities
+            && self.canonical_tunnels() == other.canonical_tunnels()
+    }
+
+    fn canonical_tunnels(&self) -> Vec<CanonicalTunnel> {
+        let mut tunnels = (0..self.tunnel_count)
+            .map(|index| CanonicalTunnel {
+                hostnames: BTreeSet::new(),
+                identities: BTreeSet::new(),
+                http_redirect: self.http_redirects.get(index).copied().unwrap_or_default(),
+                visitor_networks: self
+                    .visitor_networks
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|networks| networks.iter().map(ToString::to_string).collect()),
+            })
+            .collect::<Vec<_>>();
+        for (pattern, &index) in self.public_hostname_to_tunnel.entries() {
+            if let Some(tunnel) = tunnels.get_mut(index) {
+                tunnel.hostnames.insert(pattern.to_string());
+            }
+        }
+        for (identity, &index) in &self.endpoint_identity_to_tunnel {
+            if let Some(tunnel) = tunnels.get_mut(index) {
+                tunnel.identities.insert(identity.to_string());
+            }
+        }
+        tunnels.sort();
+        tunnels
     }
 
     pub fn tunnel_count(&self) -> usize {
@@ -355,7 +402,7 @@ fn build_authorization_maps(
     })
 }
 
-/// Validated managed candidate ready to replace the live authorization snapshot.
+/// Validated candidate ready to replace the live authorization snapshot.
 ///
 /// Not a complete Authorization replacement by itself: callers must still
 /// realign Tunnel pools, revoke live work, and open readiness through the
@@ -363,6 +410,12 @@ fn build_authorization_maps(
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedAuthorization {
     snapshot: Arc<AuthorizationSnapshot>,
+}
+
+impl PreparedAuthorization {
+    pub(crate) fn snapshot(&self) -> &Arc<AuthorizationSnapshot> {
+        &self.snapshot
+    }
 }
 
 /// Live authorization state that readers observe as one coherent snapshot.
@@ -408,7 +461,7 @@ impl AuthorizationState {
 
     /// Validate a managed replacement candidate beside the live snapshot.
     ///
-    /// Rejects when the live snapshot is static (startup-only) or when the
+    /// Rejects when the live snapshot is static (replaced only by config reload) or when the
     /// candidate fails managed Tunnel-ID validation. Does not mutate live state.
     pub(crate) fn prepare_managed_replacement(
         &self,
@@ -419,12 +472,33 @@ impl AuthorizationState {
             AuthorizationContinuity::Static => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "static Relay authorization does not support live replacement",
+                    "static Relay authorization does not support Managed replacement",
                 ));
             }
             AuthorizationContinuity::Managed(_) => {}
         }
         let snapshot = AuthorizationSnapshot::try_from_managed_tunnels(relay_hostname, tunnels)?;
+        Ok(PreparedAuthorization {
+            snapshot: Arc::new(snapshot),
+        })
+    }
+
+    /// Validate a Static replacement candidate (a config reload) beside the live snapshot.
+    ///
+    /// Rejects when the live snapshot is managed, or when the candidate fails Static
+    /// validation. Does not mutate live state.
+    pub(crate) fn prepare_static_replacement(
+        &self,
+        relay_hostname: &RelayHostname,
+        tunnels: &[RelayTunnelConfig],
+    ) -> io::Result<PreparedAuthorization> {
+        if let AuthorizationContinuity::Managed(_) = self.current().continuity() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed Relay authorization comes from Control, not a Static replacement",
+            ));
+        }
+        let snapshot = AuthorizationSnapshot::try_from_static_tunnels(relay_hostname, tunnels)?;
         Ok(PreparedAuthorization {
             snapshot: Arc::new(snapshot),
         })

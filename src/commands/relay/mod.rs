@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
 use runewarp::{
-    ConfigEnvironment, ConfigRole, RelayRuntime, RelayRuntimeArgs, ShutdownMode,
-    resolve_relay_config_from_cli,
+    ConfigEnvironment, ConfigRole, RelayConfigSource, RelayRuntime, RelayRuntimeArgs, ShutdownMode,
 };
 
 use crate::cli;
@@ -28,13 +27,22 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
         }
         return cert::run(config, cert_command, &environment);
     }
+    // Install the SIGHUP handler before readiness can open, so a reload never kills the Relay.
+    let (reload_trigger, reload_requests) = runewarp::config_reload_channel();
+    #[cfg(unix)]
+    runewarp::forward_sighup(reload_trigger)?;
+    #[cfg(not(unix))]
+    drop(reload_trigger);
     let runtime = RelayRuntimeArgs {
         flags: command.keys.values,
         tunnels: command.tunnels,
         environment,
     };
 
-    let config = resolve_relay_config_from_cli(config, runtime)
+    let source =
+        RelayConfigSource::from_cli(config, runtime).map_err(wrap_relay_config_resolution_error)?;
+    let config = source
+        .resolve()
         .map_err(wrap_relay_config_resolution_error)?;
     // Mint the generation first so every exported span carries it.
     let generation = runewarp::RelayRuntimeGeneration::generate();
@@ -45,13 +53,15 @@ pub(crate) async fn run(config: Option<PathBuf>, command: cli::RelayArgs) -> Com
         runewarp::TraceRole::Relay(generation),
     )?;
     runewarp::runtime_log::config_overrides(ConfigRole::Relay, &config.overrides);
-    let result = serve(config, generation).await;
+    let result = serve(config, source, reload_requests, generation).await;
     runewarp::runtime_log::shutdown_trace_export().await;
     result
 }
 
 async fn serve(
     config: runewarp::RelayConfig,
+    source: RelayConfigSource,
+    reload_requests: runewarp::ConfigReloadRequests,
     generation: runewarp::RelayRuntimeGeneration,
 ) -> CommandResult {
     let relay = match RelayRuntime::prepare_configured(&config, generation).await {
@@ -109,7 +119,9 @@ async fn serve(
             }
         }
     });
-    let relay_result = relay.run().await;
+    let relay_result = relay
+        .run_with_reloads(reload_requests, source, config)
+        .await;
     if let Err(error) = relay_result {
         return Err(logged_runtime_failure(Box::new(error)));
     }

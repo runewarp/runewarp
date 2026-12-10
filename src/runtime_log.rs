@@ -852,6 +852,72 @@ pub fn metrics_listener_bind_failed(
     );
 }
 
+/// Change counts for one applied Relay config reload.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RelayConfigReloadChanges {
+    pub identities_added: usize,
+    pub identities_removed: usize,
+    pub hostname_patterns_added: usize,
+    pub hostname_patterns_removed: usize,
+    pub connections_closed: usize,
+    pub streams_reset: usize,
+}
+
+pub fn relay_config_reload_applied(changes: &RelayConfigReloadChanges) {
+    let count = |value: usize| Cow::Owned(value.to_string());
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "relay config reload",
+            [
+                ("outcome", Cow::Borrowed("applied")),
+                ("identities-added", count(changes.identities_added)),
+                ("identities-removed", count(changes.identities_removed)),
+                ("hostnames-added", count(changes.hostname_patterns_added)),
+                (
+                    "hostnames-removed",
+                    count(changes.hostname_patterns_removed),
+                ),
+                ("connections-closed", count(changes.connections_closed)),
+                ("streams-reset", count(changes.streams_reset)),
+            ],
+        ),
+    );
+}
+
+pub fn relay_config_reload_unchanged() {
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "relay config reload",
+            [("outcome", Cow::Borrowed("unchanged"))],
+        ),
+    );
+}
+
+/// The running config keeps serving; `reason` says why the candidate was refused.
+pub fn relay_config_reload_rejected(reason: &str) {
+    emit(
+        EventLevel::Warn,
+        &event_line_with_summary(
+            "relay config reload",
+            [("outcome", Cow::Borrowed("rejected"))],
+            reason,
+        ),
+    );
+}
+
+pub fn relay_config_reload_ignored() {
+    emit(
+        EventLevel::Info,
+        &event_line_with_summary(
+            "relay config reload",
+            [("outcome", Cow::Borrowed("ignored"))],
+            "Managed mode takes authorization from Control",
+        ),
+    );
+}
+
 /// Control requested a Managed drain; the Relay runs its bounded graceful drain and keeps running.
 pub fn relay_drain_started() {
     emit(EventLevel::Info, &event_line("relay drain started", []));

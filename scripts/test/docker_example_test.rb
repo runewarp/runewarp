@@ -91,7 +91,10 @@ class DockerExampleTest < Minitest::Test
         when "compose"
           command = args[1] == "version" ? "version" : args[3]
           case command
-          when "version", "down", "up", "logs"
+          when "version", "down", "up", "kill"
+            exit 0
+          when "logs"
+            $stdout.puts("relay-1  | 2026-01-01T00:00:00Z  INFO relay config reload: outcome=\#{ENV.fetch("TEST_RELOAD_OUTCOME", "unchanged")}") if args.last == "relay"
             exit 0
           when "exec"
             shell_command = args.last
@@ -165,6 +168,31 @@ class DockerExampleTest < Minitest::Test
       ensure
         ENV.delete("TEST_EXAMPLE_DIR")
       end
+    end
+  end
+
+  # The image runs runewarp as PID 1: the smoke proves SIGHUP reaches its reload handler.
+  def test_smoke_sends_sighup_to_the_relay_and_waits_for_its_reload
+    Dir.mktmpdir do |temp_dir|
+      example_dir = File.join(temp_dir, "example")
+      bin_dir = File.join(temp_dir, "bin")
+      commands_file = File.join(temp_dir, "commands.log")
+      FileUtils.mkdir_p(bin_dir)
+      write_example_fixture(example_dir)
+      write_docker_stub(bin_dir, example_dir, commands_file: commands_file)
+      write_curl_stub(bin_dir)
+
+      with_path(bin_dir) do
+        ENV["TEST_EXAMPLE_DIR"] = example_dir
+        Runewarp::DockerExample.smoke(example_dir: example_dir, repo_root: REPO_ROOT)
+      ensure
+        ENV.delete("TEST_EXAMPLE_DIR")
+      end
+
+      commands = File.readlines(commands_file, chomp: true)
+      kill = commands.index { |command| command.end_with?("kill --signal HUP relay") }
+      refute_nil(kill, commands.join("\n"))
+      assert(commands[kill..].any? { |command| command.end_with?("logs --no-color relay") })
     end
   end
 

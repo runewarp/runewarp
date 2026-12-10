@@ -55,6 +55,8 @@ module Runewarp
         wait_for_caddy_root_ca(compose_file, caddy_container_root_ca, caddy_root_ca, 30, 1)
         assert_hostname_response(compose_file, caddy_root_ca, "app.example.test", "app.example.test via runewarp")
         assert_hostname_response(compose_file, caddy_root_ca, "api.example.test", "api.example.test via runewarp")
+        assert_relay_reloads_on_sighup(compose_file)
+        assert_hostname_response(compose_file, caddy_root_ca, "app.example.test", "app.example.test via runewarp")
       ensure
         if stack_started
           Core.section("Stopping Docker example stack")
@@ -247,6 +249,27 @@ module Runewarp
       Core.warn("Timed out waiting for the Caddy root CA; dumping caddy logs")
       system("docker", "compose", "-f", compose_file, "logs", "--no-color", "caddy", exception: false)
       Core.die("timed out waiting for #{container_path} in the caddy container")
+    end
+
+    # The image runs runewarp as PID 1, which gets only signals it handles: a logged reload
+    # proves SIGHUP reaches the Relay's reload handler. The stack has no config file to edit,
+    # so the reload is unchanged.
+    def assert_relay_reloads_on_sighup(compose_file)
+      Core.section("Reloading the Relay with SIGHUP")
+      Shell.run!("docker", "compose", "-f", compose_file, "kill", "--signal", "HUP", "relay", out: File::NULL)
+
+      30.times do |index|
+        logs = Shell.capture!("docker", "compose", "-f", compose_file, "logs", "--no-color", "relay", allow_failure: true)
+        if logs.include?("relay config reload: outcome=unchanged")
+          Core.note("The Relay logged an unchanged reload")
+          return
+        end
+
+        sleep(1) unless index + 1 >= 30
+      end
+
+      system("docker", "compose", "-f", compose_file, "logs", "--no-color", "relay", exception: false)
+      Core.die("the Relay never logged a config reload after SIGHUP")
     end
 
     def assert_hostname_response(compose_file, caddy_root_ca, hostname, expected_body)

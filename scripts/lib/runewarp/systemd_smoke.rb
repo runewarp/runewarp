@@ -7,7 +7,7 @@ module Runewarp
   # Live test of the packaged systemd units under a real systemd manager in a privileged
   # container: install a package, provision keys and config the way the service-manager
   # guide documents, run a self-signed Relay and an Endpoint, proxy a request over the
-  # Tunnel by hostname, check credentials, restart, stop and remove.
+  # Tunnel by hostname, check credentials, reload the Relay, restart, stop and remove.
   #
   # Docker only sees files through `docker cp`, never a bind mount, so it also works
   # against a remote Docker host.
@@ -57,7 +57,7 @@ module Runewarp
         Core.die("package #{path} is missing") unless File.file?(path)
 
         run_image!(image: image, recipe: recipe, package_path: path, platform: platform)
-        Core.note("#{image}: #{package} units start, proxy over the Tunnel, restart, stop and uninstall")
+        Core.note("#{image}: #{package} units start, proxy over the Tunnel, reload, restart, stop and uninstall")
       end
       Core.success("#{target} systemd units pass the live test in #{images.length} distro images")
     end
@@ -222,6 +222,22 @@ module Runewarp
           || fail "the Relay key credential differs from /etc/runewarp/relay.key"
         journalctl --no-pager -u runewarp-relay.service | grep -q "endpoint-identity=$rwid" \\
           || fail "the Relay never accepted the Endpoint identity from its credential"
+
+        # Units from before live reload have no ExecReload.
+        if grep -q '^ExecReload=' #{unit_dir}/runewarp-relay.service; then
+          step "Reloading the Relay in place"
+          relay_pid="$(main_pid runewarp-relay.service)"
+          sed -i 's/"app.test"]/"app.test", "reload.test"]/' /etc/runewarp/relay.toml
+          systemctl reload runewarp-relay.service
+          i=0
+          until journalctl --no-pager -u runewarp-relay.service | grep -q "relay config reload: outcome=applied"; do
+            i=$((i + 1))
+            [ "$i" -lt 30 ] || fail "the Relay never applied the reloaded relay.toml"
+            sleep 1
+          done
+          test "$(main_pid runewarp-relay.service)" = "$relay_pid" || fail "systemctl reload restarted the Relay"
+          proxy
+        fi
 
         step "Restarting and reusing state directories"
         for role in relay endpoint; do

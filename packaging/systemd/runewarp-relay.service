@@ -10,6 +10,9 @@ Wants=network-online.target
 [Service]
 Type=exec
 ExecStart=/usr/bin/runewarp relay -c /etc/runewarp/relay.toml
+# systemctl reload re-reads relay.toml; check the log or metric for the outcome.
+# Uses the shell builtin kill, since minimal Debian systems have no /bin/kill.
+ExecReload=/bin/sh -c 'kill -HUP $MAINPID'
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=90s

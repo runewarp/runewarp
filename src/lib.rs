@@ -3,6 +3,7 @@ mod acme_cache;
 mod cert_file_ops;
 mod client_hello;
 pub mod config;
+mod config_reload;
 mod control_address;
 mod crypto;
 mod endpoint;
@@ -47,17 +48,22 @@ pub use client_hello::{
     CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, read_client_hello,
 };
 pub use config::{
-    ConfigEnvironment, ConfigFileError, ConfigFlags, ConfigOverrideReport, ConfigRole,
-    ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig, EndpointTlsMode, LogFormat,
-    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
-    RelayConfigResolutionError, RelayIdentityConfig, RelayRuntimeArgs, RelayTunnelConfig,
-    SelectedRelayConfig, ServiceCertificateFiles, ServiceConfig,
-    endpoint_identity_key_from_environment, is_managed_endpoint_config,
+    ConfigEnvironment, ConfigFileError, ConfigFlags, ConfigOverrideReport, ConfigReloadRejection,
+    ConfigRole, ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig, EndpointTlsMode,
+    LogFormat, LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig,
+    RelayConfig, RelayConfigResolutionError, RelayConfigSource, RelayIdentityConfig,
+    RelayRuntimeArgs, RelayTunnelConfig, SelectedRelayConfig, ServiceCertificateFiles,
+    ServiceConfig, endpoint_identity_key_from_environment, is_managed_endpoint_config,
     is_managed_selected_endpoint_config, load_endpoint_config, load_relay_config,
     resolve_endpoint_identity_key_path, resolve_endpoint_identity_key_path_from_config,
     resolve_relay_cert_file, resolve_relay_cert_file_from_config, resolve_relay_cert_hostname,
     resolve_relay_config_from_cli, resolve_relay_hostname_from_config, resolve_relay_key_file,
     resolve_relay_key_file_from_config, resolve_selected_relay_config,
+};
+#[cfg(unix)]
+pub use config_reload::forward_sighup;
+pub use config_reload::{
+    ConfigReloadOutcome, ConfigReloadRequests, ConfigReloadTrigger, config_reload_channel,
 };
 pub use control_address::{ControlAddress, ControlAddressError};
 pub use endpoint::{

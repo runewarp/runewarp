@@ -60,6 +60,25 @@ pub(crate) struct LiveWorkDispatch {
     pub streams_reset: usize,
 }
 
+/// What one Static Authorization replacement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaticAuthorizationChange {
+    /// The candidate is equivalent to the live snapshot: nothing was committed or rebuilt.
+    Unchanged,
+    Applied(AuthorizationChangeSummary),
+}
+
+/// Counts for one committed Authorization replacement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AuthorizationChangeSummary {
+    pub identities_added: usize,
+    pub identities_removed: usize,
+    pub hostname_patterns_added: usize,
+    pub hostname_patterns_removed: usize,
+    pub connections_closed: usize,
+    pub streams_reset: usize,
+}
+
 struct ActiveVisitorWorkRecord {
     public_hostname: PublicHostname,
     visitor_source: IpAddr,
@@ -179,9 +198,51 @@ pub(crate) struct TunnelRouter {
     /// count as cancelled rather than as errors.
     closing_all: Arc<AtomicBool>,
     metrics: RelayMetrics,
+    /// Test-only pause between choosing a Tunnel pool and inserting into it.
+    #[cfg(test)]
+    registration_pause: Arc<StdMutex<Option<RegistrationPause>>>,
+}
+
+#[cfg(test)]
+struct RegistrationPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl TunnelRouter {
+    /// Pause the next registration after it chooses its pool. Returns (reached, resume).
+    #[cfg(test)]
+    pub(crate) fn pause_next_registration(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .registration_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RegistrationPause {
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    #[cfg(test)]
+    async fn registration_paused(&self) {
+        let pause = self
+            .registration_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
+
     /// Whether new Visitor placement could still be admitted.
     #[cfg(test)]
     pub(crate) fn admits_new_visitor_work(&self) -> bool {
@@ -253,6 +314,7 @@ impl TunnelRouter {
             first_apply_completed: Arc::new(AtomicBool::new(false)),
             closing_all: Arc::new(AtomicBool::new(false)),
             metrics: RelayMetrics::for_test(),
+            registration_pause: Arc::default(),
         })
     }
 
@@ -325,6 +387,8 @@ impl TunnelRouter {
             first_apply_completed: Arc::new(AtomicBool::new(false)),
             closing_all: Arc::new(AtomicBool::new(false)),
             metrics,
+            #[cfg(test)]
+            registration_pause: Arc::default(),
         })
     }
 
@@ -388,6 +452,28 @@ impl TunnelRouter {
         Ok(dispatch)
     }
 
+    /// One Static Authorization replacement (a config reload): validate beside the live
+    /// snapshot, then run the same commit as Managed replacement. An equivalent candidate
+    /// commits nothing. Readiness is untouched: Static readiness never depends on it.
+    pub(crate) async fn replace_static_authorization(
+        &self,
+        relay_hostname: &RelayHostname,
+        tunnels: &[RelayTunnelConfig],
+    ) -> io::Result<StaticAuthorizationChange> {
+        let prepared = self
+            .authorization
+            .prepare_static_replacement(relay_hostname, tunnels)?;
+        let previous = self.authorization.current();
+        if previous.is_equivalent_to(prepared.snapshot()) {
+            return Ok(StaticAuthorizationChange::Unchanged);
+        }
+        let next = prepared.snapshot().clone();
+        let dispatch = self.commit_authorization(prepared).await;
+        Ok(StaticAuthorizationChange::Applied(
+            AuthorizationChangeSummary::between(&previous, &next, dispatch),
+        ))
+    }
+
     async fn commit_authorization(&self, prepared: PreparedAuthorization) -> LiveWorkDispatch {
         let previous = self.authorization.current();
         // Hold the pools write lock across snapshot commit and realignment so
@@ -428,7 +514,13 @@ impl TunnelRouter {
             taken.extend(pool.take_members().await);
         }
 
-        match (previous.continuity(), next.continuity()) {
+        let new_pool = || {
+            TunnelPool::with_admission(
+                self.tunnel_connection_admission.clone(),
+                self.metrics.clone(),
+            )
+        };
+        let rebuilt = match (previous.continuity(), next.continuity()) {
             (
                 AuthorizationContinuity::Managed(previous_ids),
                 AuthorizationContinuity::Managed(next_ids),
@@ -439,22 +531,16 @@ impl TunnelRouter {
                         pools_by_id.insert(id.clone(), pools[index].clone());
                     }
                 }
-                let mut rebuilt = Vec::with_capacity(next_ids.len());
-                for id in next_ids {
-                    rebuilt.push(pools_by_id.remove(id).unwrap_or_else(|| {
-                        TunnelPool::with_admission(
-                            self.tunnel_connection_admission.clone(),
-                            self.metrics.clone(),
-                        )
-                    }));
-                }
-                *pools = rebuilt;
+                next_ids
+                    .iter()
+                    .map(|id| pools_by_id.remove(id).unwrap_or_else(new_pool))
+                    .collect()
             }
-            _ => {
-                // prepare_managed_replacement only admits managed→managed commits.
-                unreachable!("Authorization replacement requires managed continuity on both sides");
-            }
-        }
+            // Static Tunnels have no ID to match pools by, so every pool is new. Prepare never
+            // mixes continuities; either way members are rehomed by identity below.
+            _ => (0..next.tunnel_count()).map(|_| new_pool()).collect(),
+        };
+        *pools = rebuilt;
 
         for member in taken {
             let Some(tunnel_index) =
@@ -519,22 +605,26 @@ impl TunnelRouter {
             connection.close(b"relay shutting down");
             return TunnelRegistrationOutcome::Closed;
         }
-        // Same pools-before-authorization lock order as route_tunnel_connection.
+        // Same pools-before-authorization lock order as route_tunnel_connection. Hold the
+        // read lock through insertion: a commit takes every member and replaces the pools under
+        // the write lock, so a connection inserted after it would be stranded in a detached pool.
         let pools = self.tunnel_pools.read().await;
         let Some((tunnel_index, endpoint_identity)) = self.tunnel_registration_context(&connection)
         else {
             connection.close(b"unmapped endpoint identity");
             return TunnelRegistrationOutcome::Unmapped;
         };
-        let Some(pool) = pools.get(tunnel_index).cloned() else {
+        let Some(pool) = pools.get(tunnel_index) else {
             connection.close(b"unmapped endpoint identity");
             return TunnelRegistrationOutcome::Unmapped;
         };
-        drop(pools);
-        match pool
+        #[cfg(test)]
+        self.registration_paused().await;
+        let registered = pool
             .try_register(connection.clone(), endpoint_identity)
-            .await
-        {
+            .await;
+        drop(pools);
+        match registered {
             Ok(()) => {
                 let changed = self.visitor_work.reported_state_changed.clone();
                 tokio::spawn(connection.watch_open_session(move || changed.notify_one()));
@@ -849,6 +939,29 @@ impl TunnelRouter {
     }
 }
 
+impl AuthorizationChangeSummary {
+    fn between(
+        previous: &AuthorizationSnapshot,
+        next: &AuthorizationSnapshot,
+        dispatch: LiveWorkDispatch,
+    ) -> Self {
+        let previous_patterns = previous
+            .authorized_public_hostnames()
+            .collect::<HashSet<_>>();
+        let next_patterns = next.authorized_public_hostnames().collect::<HashSet<_>>();
+        let previous_identities = previous.trusted_endpoint_identities();
+        let next_identities = next.trusted_endpoint_identities();
+        Self {
+            identities_added: next_identities.difference(previous_identities).count(),
+            identities_removed: previous_identities.difference(next_identities).count(),
+            hostname_patterns_added: next_patterns.difference(&previous_patterns).count(),
+            hostname_patterns_removed: previous_patterns.difference(&next_patterns).count(),
+            connections_closed: dispatch.connections_closed,
+            streams_reset: dispatch.streams_reset,
+        }
+    }
+}
+
 fn reset_streams_matching(
     streams: &mut HashMap<u64, ActiveVisitorWorkRecord>,
     should_reset: &mut impl FnMut(&ActiveVisitorWorkRecord) -> bool,
@@ -879,6 +992,10 @@ fn stream_remains_authorized(
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "tunnel_router_static_tests.rs"]
+mod static_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2284,7 +2401,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("static Relay authorization does not support live replacement")
+                .contains("static Relay authorization does not support Managed replacement")
         );
         assert!(
             router
@@ -2504,7 +2621,7 @@ mod tests {
         Ok(())
     }
 
-    fn generate_test_endpoint_identity() -> io::Result<GeneratedEndpointIdentity> {
+    pub(super) fn generate_test_endpoint_identity() -> io::Result<GeneratedEndpointIdentity> {
         generate_endpoint_identity().map_err(io::Error::other)
     }
 
@@ -2551,15 +2668,17 @@ mod tests {
         Ok(roots)
     }
 
-    struct TunnelConnectionFixture {
+    pub(super) struct TunnelConnectionFixture {
         _relay_endpoint: Endpoint,
         _endpoint_quic: Endpoint,
         _endpoint_connection: EndpointPeer,
-        relay_connection: Arc<RelayTunnel>,
+        pub(super) relay_connection: Arc<RelayTunnel>,
     }
 
     impl TunnelConnectionFixture {
-        async fn connect(endpoint_identity: &GeneratedEndpointIdentity) -> io::Result<Self> {
+        pub(super) async fn connect(
+            endpoint_identity: &GeneratedEndpointIdentity,
+        ) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let relay_endpoint = Endpoint::server(
                 test_relay_h3_config(

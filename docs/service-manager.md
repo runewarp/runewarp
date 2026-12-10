@@ -149,6 +149,7 @@ On the Relay, add `cert-file = "relay.crt"` and `key-file = "/run/credentials/ru
   sudo systemctl try-restart runewarp-endpoint runewarp-relay
   ```
 
+- **Reload.** After editing `[[tunnel]]` in `relay.toml`, run `sudo systemctl reload runewarp-relay`. The unit sends `SIGHUP` and the Relay applies the change without dropping connections that stay authorized ([Reload the Relay config](usage.md#reload-the-relay-config)). `systemctl reload` returns once the signal is sent, so check `journalctl -u runewarp-relay` for `relay config reload: outcome=...`. Other keys still need a restart. The Endpoint unit has no reload.
 - **Stop.** `systemctl stop` sends `SIGTERM`, which starts a graceful drain ([Shutdown](usage.md#shutdown)). systemd waits `TimeoutStopSec=90s`, longer than the default `graceful-shutdown-duration` of `60s`, then kills the process. If you raise `graceful-shutdown-duration`, raise `TimeoutStopSec=` in an override to match.
 - **Remove.** Stop and disable the units before you remove the package, which runs no scripts and won't stop them:
 

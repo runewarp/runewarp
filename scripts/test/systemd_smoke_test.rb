@@ -102,6 +102,8 @@ class SystemdSmokeTest < Minitest::Test
       "systemctl enable --now runewarp-endpoint.service",
       "curl -fsS -k --max-time 5 https://app.test/",
       "cmp -s /run/credentials/runewarp-endpoint.service/identity.key /etc/runewarp/identity.key",
+      "systemctl reload runewarp-relay.service",
+      "relay config reload: outcome=applied",
       "systemctl restart runewarp-relay.service runewarp-endpoint.service",
       "systemctl show -p Result --value",
       "systemctl disable runewarp-endpoint.service runewarp-relay.service",
@@ -109,6 +111,14 @@ class SystemdSmokeTest < Minitest::Test
       "printf 'passed\\n' > /opt/runewarp/result"
     ].each { |fragment| assert_includes(script, fragment) }
     assert_operator(script.index("systemctl disable"), :<, script.index("apt-get remove"))
+  end
+
+  # SIGHUP's default action would kill an Endpoint, which has no reload handler yet.
+  def test_only_the_relay_unit_reloads_with_sighup
+    unit = ->(name) { File.read(File.join(REPO_ROOT, "packaging", "systemd", name)) }
+
+    assert_includes(unit.call("runewarp-relay.service"), "\nExecReload=/bin/sh -c 'kill -HUP $MAINPID'\n")
+    refute_includes(unit.call("runewarp-endpoint.service"), "ExecReload")
   end
 
   def test_a_failed_run_fails_and_still_removes_the_container

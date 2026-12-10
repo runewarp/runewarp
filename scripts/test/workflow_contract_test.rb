@@ -78,8 +78,13 @@ class WorkflowContractTest < Minitest::Test
     { "target" => "x86_64-unknown-linux-gnu", "runner" => "ubuntu-26.04" },
     { "target" => "aarch64-unknown-linux-gnu", "runner" => "ubuntu-26.04-arm" },
     { "target" => "x86_64-unknown-linux-musl", "runner" => "ubuntu-26.04" },
-    { "target" => "aarch64-unknown-linux-musl", "runner" => "ubuntu-26.04-arm" }
+    { "target" => "aarch64-unknown-linux-musl", "runner" => "ubuntu-26.04-arm" },
+    { "target" => "armv7-unknown-linux-gnueabihf", "runner" => "ubuntu-26.04" }
   ].freeze
+  ARMV7 = "armv7-unknown-linux-gnueabihf"
+  ARMV7_APT_SNAPSHOT = "20260518T000000Z"
+  SETUP_QEMU_ACTION = "docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1"
+  BINFMT_IMAGE = "docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0"
   ARCH_CONTAINER_IMAGE = "archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3"
 
   def steps_named(job)
@@ -90,7 +95,8 @@ class WorkflowContractTest < Minitest::Test
     build = archives_jobs.fetch("build")
     matrix = build.dig("strategy", "matrix", "include")
 
-    assert_equal(LINUX_LEGS + [{ "target" => "aarch64-apple-darwin", "runner" => "macos-26" }], matrix)
+    legs = LINUX_LEGS.map { |leg| leg["target"] == ARMV7 ? leg.merge("binary" => "target/#{ARMV7}/release/runewarp") : leg }
+    assert_equal(legs + [{ "target" => "aarch64-apple-darwin", "runner" => "macos-26" }], matrix)
     assert_equal(Runewarp::ReleaseArchives::GENERATIONS.last.fetch(:targets).sort, matrix.map { |leg| leg["target"] }.sort, "the build matrix ships the newest release generation")
     assert_equal("${{ matrix.runner }}", build["runs-on"])
     assert_equal("inputs.reuse_artifact_id == ''", build["if"])
@@ -131,6 +137,51 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(archives_workflow, "./scripts/release-archives smoke --target \"$TARGET\"")
   end
 
+  # armv7 cross-builds in the same Debian 11 container as the glibc targets, so it links
+  # against glibc 2.31, with Debian's armhf cross compiler and glibc from a fixed
+  # snapshot.debian.org date. It uploads the cross build's own output path.
+  def test_armv7_cross_builds_in_the_glibc_builder_with_debian_toolchain_from_a_pinned_snapshot
+    build = archives_jobs.fetch("build")
+    steps = steps_named(build)
+    names = build.fetch("steps").map { |step| step["name"] }
+    armv7 = steps.fetch("Build armv7 binary in the glibc 2.31 builder with Debian's armhf cross toolchain")
+
+    assert_includes(archives_workflow, "ARMV7_APT_SNAPSHOT: #{ARMV7_APT_SNAPSHOT}")
+    assert_equal("matrix.target == '#{ARMV7}'", armv7["if"])
+    assert_operator(names.index("Check release source"), :<, names.index(armv7["name"]))
+    run = armv7["run"]
+    assert_includes(run, "\"$LINUX_BUILDER_IMAGE\"")
+    assert_includes(run, "http://snapshot.debian.org/archive/%s/%s %s main")
+    assert_includes(run, "\"$ARMV7_APT_SNAPSHOT\"")
+    assert_includes(run, "debian bullseye")
+    assert_includes(run, "debian-security bullseye-security")
+    assert_includes(run, "rm -f /etc/apt/sources.list.d/*")
+    assert_includes(run, "apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user")
+    assert_includes(run, "-e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc")
+    assert_includes(run, "-e CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc")
+    assert_includes(run, "-e AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar")
+    assert_includes(run, "cargo build --locked --release --target #{ARMV7} --bin runewarp")
+    assert_equal("release-source/${{ matrix.binary || 'target/release/runewarp' }}", build.dig("env", "BINARY"))
+    assert_equal("${{ env.BINARY }}", steps.fetch("Upload the built binary").dig("with", "path"))
+    native = steps.fetch("Smoke test the binary on its native runner")
+    assert_equal("matrix.target != '#{ARMV7}'", native["if"])
+    assert_includes(native["run"], "--binary \"$PWD/$BINARY\"")
+  end
+
+  # The same tests run against the armv7 build under qemu-user as a Pi 2's Cortex-A7, after the
+  # upload, in the builder that cross-compiled the binary.
+  def test_armv7_builds_run_the_hybrid_key_exchange_tests_under_qemu
+    build = archives_jobs.fetch("build")
+    names = build.fetch("steps").map { |step| step["name"] }
+    tests = steps_named(build).fetch("Test hybrid key exchange on the armv7 build under QEMU")
+    armv7 = steps_named(build).fetch("Build armv7 binary in the glibc 2.31 builder with Debian's armhf cross toolchain")
+
+    assert_equal("matrix.target == '#{ARMV7}'", tests["if"])
+    assert_includes(armv7["run"], "-e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=\"qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf\"")
+    assert_includes(tests["run"], "docker exec armv7-builder cargo test --locked --release --target #{ARMV7} --test controlled_link_key_exchange --test managed_session_downlink")
+    assert_operator(names.index("Upload the built binary"), :<, names.index(tests["name"]))
+  end
+
   def test_linux_binaries_run_in_clean_distro_images_on_both_architectures
     smoke = archives_jobs.fetch("smoke-linux")
     steps = steps_named(smoke)
@@ -138,8 +189,14 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(["build"], smoke["needs"])
     assert_equal(LINUX_LEGS, smoke.dig("strategy", "matrix", "include"))
     assert_includes(steps.fetch("Run the binary in clean distro images")["run"], "./scripts/release-archives smoke-images --target \"$TARGET\" --binary")
-    tunnel = steps.fetch("Run a Tunnel with the binary on Alpine")
-    assert_equal("endsWith(matrix.target, '-linux-musl')", tunnel["if"])
+    qemu = steps.fetch("Set up QEMU for armv7")
+    assert_equal("matrix.target == '#{ARMV7}'", qemu["if"])
+    assert_equal(SETUP_QEMU_ACTION, qemu["uses"])
+    assert_equal({ "image" => BINFMT_IMAGE, "platforms" => "arm", "cache-image" => false }, qemu["with"])
+    names = smoke.fetch("steps").map { |step| step["name"] }
+    assert_operator(names.index("Set up QEMU for armv7"), :<, names.index("Run the binary in clean distro images"))
+    tunnel = steps.fetch("Run a Tunnel with the binary")
+    assert_equal("endsWith(matrix.target, '-linux-musl') || matrix.target == '#{ARMV7}'", tunnel["if"])
     assert_includes(tunnel["run"], "./scripts/release-archives smoke-tunnel --target \"$TARGET\" --binary \"$PWD/binary/runewarp\"")
   end
 
@@ -321,7 +378,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml .github/workflows/release.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/stage-github-release scripts/render-release-notes scripts/verify-published-packages scripts/lib/runewarp/release_archives.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb Cargo.toml Cargo.lock build.rs].each do |path|
       assert_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -825,6 +882,13 @@ class WorkflowContractTest < Minitest::Test
     assert_equal({ "contents" => "read" }, verify_pub["permissions"])
     assert_equal(LINUX_LEGS, verify_pub.dig("strategy", "matrix", "include"))
     assert_includes(steps_named(verify_pub).fetch("Verify published archives and packages")["run"], "./scripts/verify-published-packages")
+    # No runner executes AArch32 code, so the armv7 leg probes under QEMU on an x86-64 runner.
+    qemu = steps_named(verify_pub).fetch("Set up QEMU for armv7")
+    assert_equal("matrix.target == '#{ARMV7}'", qemu["if"])
+    assert_equal(SETUP_QEMU_ACTION, qemu["uses"])
+    assert_equal({ "image" => BINFMT_IMAGE, "platforms" => "arm", "cache-image" => false }, qemu["with"])
+    names = verify_pub.fetch("steps").map { |step| step["name"] }
+    assert_operator(names.index("Set up QEMU for armv7"), :<, names.index("Verify published archives and packages"))
     assert_includes(steps_named(verify_pub).fetch("Verify published Docker version tags")["run"], "./scripts/release-docker-image verify-published")
   end
 

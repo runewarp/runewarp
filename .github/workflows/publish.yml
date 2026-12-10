@@ -814,6 +814,8 @@ jobs:
             runner: ubuntu-26.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04-arm
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -831,6 +833,15 @@ jobs:
           persist-credentials: false
           path: release-source
           ref: ${{ needs.verify-release.outputs.release_commit }}
+
+      # No runner executes AArch32 code, so the armv7 probe runs under qemu-user.
+      - name: Set up QEMU for armv7
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm
+          cache-image: false
 
       - name: Verify published archives and packages
         env:

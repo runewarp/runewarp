@@ -108,19 +108,20 @@ class HomebrewTest < Minitest::Test
   end
 
   # The formula serves its own three archives whatever else a release ships, so a manifest
-  # with the musl archives renders the same formula as the three-archive HEAD fixture.
-  def test_render_uses_only_the_three_homebrew_archives_of_a_musl_release
+  # with the musl and armv7 archives renders the same formula as the three-archive HEAD fixture.
+  def test_render_uses_only_the_three_homebrew_archives_of_a_0_4_release
     Dir.mktmpdir("homebrew-render-musl") do |dir|
       head_fixture = write_manifest(dir, version: "0.4.0")
       expected = Runewarp::Homebrew.render(version: "0.4.0", manifest_path: head_fixture, url_base: "https://example.test/v0.4.0", repo_root: REPO_ROOT)
 
       full = File.join(dir, "full-sha256sums.txt")
-      musl_lines = %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl].map { |target| "#{'5' * 64}  runewarp-0.4.0-#{target}.tar.gz\n" }
-      File.write(full, File.read(head_fixture) + musl_lines.join)
+      extra_lines = %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl armv7-unknown-linux-gnueabihf].map { |target| "#{'5' * 64}  runewarp-0.4.0-#{target}.tar.gz\n" }
+      File.write(full, File.read(head_fixture) + extra_lines.join)
       rendered = Runewarp::Homebrew.render(version: "0.4.0", manifest_path: full, url_base: "https://example.test/v0.4.0", repo_root: REPO_ROOT)
 
       assert_equal(expected, rendered)
       refute_includes(rendered, "musl")
+      refute_includes(rendered, "armv7")
       assert_equal(3, rendered.scan(/^\s+url "https:\/\/example\.test/).length)
     end
   end

@@ -18,7 +18,8 @@ module Runewarp
     # Every release target with its platform, libc kind and Linux packages. libc is :macos,
     # :glibc (dynamically linked, at most GLIBC_FLOOR) or :musl_static (no program interpreter
     # and no shared libraries). packages holds the .deb and .rpm architectures, or nil for a
-    # target that ships archives only.
+    # target that ships archives only. arm_cpu_arch is the ARM Tag_CPU_arch the whole binary
+    # must carry, and qemu_cpu the CPU model qemu-user runs a target no runner executes.
     TARGET_SPECS = {
       "aarch64-apple-darwin" => { platform: "macOS (Apple silicon)", libc: :macos, packages: nil },
       "aarch64-unknown-linux-gnu" => {
@@ -30,16 +31,26 @@ module Runewarp
         docker_platform: "linux/amd64", packages: { deb_arch: "amd64", rpm_arch: "x86_64", nfpm_arch: "amd64" }
       },
       "aarch64-unknown-linux-musl" => { platform: "Linux ARM64", libc: :musl_static, machine: "AArch64", docker_platform: "linux/arm64", packages: nil },
-      "x86_64-unknown-linux-musl" => { platform: "Linux x86-64", libc: :musl_static, machine: "Advanced Micro Devices X86-64", docker_platform: "linux/amd64", packages: nil }
+      "x86_64-unknown-linux-musl" => { platform: "Linux x86-64", libc: :musl_static, machine: "Advanced Micro Devices X86-64", docker_platform: "linux/amd64", packages: nil },
+      # Raspberry Pi OS uses armhf for ARMv6 boards too, so armv7 ships no .deb that apt
+      # would install on a Pi Zero or Pi 1. cortex-a7 is the Pi 2's CPU.
+      "armv7-unknown-linux-gnueabihf" => {
+        platform: "Linux ARMv7 (Raspberry Pi 2 and later, 32-bit)", libc: :glibc, machine: "ARM", interpreter: "/lib/ld-linux-armhf.so.3",
+        arm_cpu_arch: "v7", qemu_cpu: "cortex-a7", docker_platform: "linux/arm/v7", packages: nil
+      }
     }.freeze
     PRE_MUSL_TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].freeze
     # Release generations: the targets a release ships, keyed by the first version that ships
     # them, oldest first. Packaging, verification, Publish recovery and published-package
     # verification all pick the generation from the release version, so a release cut before
-    # a target was added still checks against its own exact set.
+    # a target was added still checks against its own exact set. The musl and armv7 targets
+    # both first ship in 0.4.0, so they share one generation.
     GENERATIONS = [
       { name: :pre_musl, since: "0.0.0", targets: PRE_MUSL_TARGETS },
-      { name: :musl, since: "0.4.0", targets: (PRE_MUSL_TARGETS + %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl]).freeze }
+      {
+        name: :musl_armv7, since: "0.4.0",
+        targets: (PRE_MUSL_TARGETS + %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl armv7-unknown-linux-gnueabihf]).freeze
+      }
     ].freeze
     PACKAGE_TARGETS = TARGET_SPECS.filter_map do |target, spec|
       [target, spec[:packages].merge(docker_platform: spec.fetch(:docker_platform))] if spec[:packages]
@@ -54,7 +65,7 @@ module Runewarp
     RPM_RELEASE = YAML.safe_load(File.read(DEFAULT_NFPM_CONFIG, encoding: "utf-8")).fetch("rpm_release").to_s.freeze
     ALLOWED_NEEDED = %w[
       libc.so.6 libm.so.6 libgcc_s.so.1 libpthread.so.0 libdl.so.2 librt.so.1
-      ld-linux-x86-64.so.2 ld-linux-aarch64.so.1
+      ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 ld-linux-armhf.so.3
     ].freeze
     # Clean runtime images at the glibc floor (Debian 11) and on current distros.
     DEB_SMOKE_IMAGES = %w[debian:11 debian:13 ubuntu:26.04].freeze
@@ -62,6 +73,8 @@ module Runewarp
     SMOKE_IMAGES = (DEB_SMOKE_IMAGES + RPM_SMOKE_IMAGES).freeze
     # A static musl binary must run on Alpine and on the oldest supported glibc distro.
     MUSL_SMOKE_IMAGES = %w[alpine:3.23 debian:11].freeze
+    # The armv7 binary runs in Raspberry Pi OS Bullseye and Debian 11 armhf, both at the floor.
+    ARMV7_SMOKE_IMAGES = [RaspiosRootfs::IMAGE, "debian:11"].freeze
     RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
 
     def archive_name(version, target)
@@ -773,7 +786,8 @@ module Runewarp
 
     def verify_elf!(target, binary_path)
       expected = TARGET_SPECS.fetch(target)
-      report = Shell.capture!("readelf", "--file-header", "--program-headers", "--dynamic", "--version-info", "--wide", binary_path)
+      arch_specific = expected[:arm_cpu_arch] ? ["--arch-specific"] : []
+      report = Shell.capture!("readelf", "--file-header", "--program-headers", "--dynamic", "--version-info", *arch_specific, "--wide", binary_path)
 
       machine = report[/^\s*Machine:\s*(.+?)\s*$/, 1]
       Core.die("#{target}: ELF machine is #{machine}, expected #{expected[:machine]}") unless machine == expected[:machine]
@@ -790,10 +804,24 @@ module Runewarp
       highest = report.scan(/\bName: GLIBC_(\d+(?:\.\d+)+)\b/).flatten.max_by { |found| Gem::Version.new(found) }
       Core.die("#{target}: no GLIBC symbol versions found") if highest.nil?
       Core.die("#{target}: requires GLIBC_#{highest}, above the #{GLIBC_FLOOR} floor") if Gem::Version.new(highest) > Gem::Version.new(GLIBC_FLOOR)
+      verify_arm_attributes!(target, report, expected.fetch(:arm_cpu_arch)) if expected[:arm_cpu_arch]
 
       Core.note("#{target}: #{machine}, #{interpreter}, needs #{needed.join(' ')}")
       Core.note("#{target}: highest GLIBC symbol #{highest}")
       { machine: machine, interpreter: interpreter, needed: needed, highest_glibc: highest }
+    end
+
+    # An armhf binary must use the hard-float ABI and carry no instruction newer than its
+    # architecture. The linker merges Tag_CPU_arch to the newest of every linked object, Rust
+    # and bundled C alike, so the whole binary's value covers them all.
+    def verify_arm_attributes!(target, report, cpu_arch)
+      flags = report[/^\s*Flags:\s*(.+?)\s*$/, 1]
+      Core.die("#{target}: ELF flags are #{flags}, expected the hard-float ABI") unless flags.to_s.include?("hard-float ABI")
+
+      actual = report[/^\s*Tag_CPU_arch:\s*(\S+)\s*$/, 1]
+      Core.die("#{target}: Tag_CPU_arch is #{actual || 'missing'}, expected #{cpu_arch} (no instructions newer than ARM#{cpu_arch})") unless actual == cpu_arch
+
+      Core.note("#{target}: hard-float ABI, Tag_CPU_arch #{actual}")
     end
 
     # A static musl binary runs on any Linux distribution only if it asks the kernel for no
@@ -831,17 +859,25 @@ module Runewarp
     end
 
     def smoke_images_for(target)
-      TARGET_SPECS.fetch(target) { Core.die("unknown release target #{target}") }[:libc] == :musl_static ? MUSL_SMOKE_IMAGES : SMOKE_IMAGES
+      spec = TARGET_SPECS.fetch(target) { Core.die("unknown release target #{target}") }
+      return MUSL_SMOKE_IMAGES if spec[:libc] == :musl_static
+      return ARMV7_SMOKE_IMAGES if spec[:qemu_cpu]
+
+      SMOKE_IMAGES
     end
 
-    def smoke_images!(binary:, version:, commit:, images: SMOKE_IMAGES, platform: nil)
-      Core.section("Smoke testing in clean distro images")
+    # qemu_cpu runs the binary under qemu-user as that CPU model (QEMU_CPU), for a platform the
+    # runner only emulates.
+    def smoke_images!(binary:, version:, commit:, images: SMOKE_IMAGES, platform: nil, qemu_cpu: nil)
+      RaspiosRootfs.ensure! if images.include?(RaspiosRootfs::IMAGE)
+      Core.section("Smoke testing in clean distro images#{" under QEMU as #{qemu_cpu}" if qemu_cpu}")
       mount = "#{File.dirname(File.expand_path(binary))}:/opt/runewarp:ro"
       inside = "/opt/runewarp/#{File.basename(binary)}"
       platform_args = platform.to_s.empty? ? [] : ["--platform", platform]
+      qemu_args = qemu_cpu ? ["-e", "QEMU_CPU=#{qemu_cpu}"] : []
 
       images.each do |image|
-        docker = ["docker", "run", "--rm", *platform_args, "-v", mount, image, inside]
+        docker = ["docker", "run", "--rm", *platform_args, *qemu_args, "-v", mount, image, inside]
         check_version_output!(image, [*docker, "--version"], version, commit)
         check_help_output!(image, [*docker, "--help"])
         Core.note("#{image}: --version and --help pass")
@@ -1003,6 +1039,7 @@ module Runewarp
 
     def verify_published_target!(dir:, target:, version:, repo_root:)
       platform = TARGET_SPECS.fetch(target).fetch(:docker_platform)
+      qemu_cpu = TARGET_SPECS.fetch(target)[:qemu_cpu]
       if PACKAGE_TARGETS.key?(target)
         smoke_packages!(dir: dir, target: target, version: version, commit: nil, repo_root: repo_root, platform: platform)
         return
@@ -1010,7 +1047,7 @@ module Runewarp
 
       Core.with_temp_dir("verify-published-#{target}") do |scratch|
         binary = verify_extracted_binary!(File.join(dir, archive_name(version, target)), version, target, scratch)
-        smoke_images!(binary: binary, version: version, commit: nil, images: smoke_images_for(target), platform: platform)
+        smoke_images!(binary: binary, version: version, commit: nil, images: smoke_images_for(target), platform: platform, qemu_cpu: qemu_cpu)
       end
     end
 

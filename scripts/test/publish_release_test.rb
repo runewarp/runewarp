@@ -123,13 +123,14 @@ class PublishReleaseTest < Minitest::Test
     FileUtils.rm_rf(@temp_dir)
   end
 
-  MUSL_TAG = "v0.4.0"
-  MUSL_ARCHIVE_ASSETS = [
+  V040_TAG = "v0.4.0"
+  V040_ARCHIVE_ASSETS = [
     "runewarp-0.4.0-1.aarch64.rpm",
     "runewarp-0.4.0-1.x86_64.rpm",
     "runewarp-0.4.0-aarch64-apple-darwin.tar.gz",
     "runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz",
     "runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz",
+    "runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz",
     "runewarp-0.4.0-x86_64-unknown-linux-gnu.tar.gz",
     "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz",
     "runewarp_0.4.0_amd64.deb",
@@ -284,17 +285,17 @@ class PublishReleaseTest < Minitest::Test
     assert_equal("", outputs["image_ref"])
   end
 
-  def dispatch_verify_musl_release!(archive_assets)
+  def dispatch_verify_v040_release!(archive_assets)
     assets = build_release_assets!(version: "0.4.0", archive_assets: archive_assets)
     write_state!(
-      releases: [published_release(tag: MUSL_TAG, assets: assets)],
-      remote_tags: { MUSL_TAG => { "tag" => MUSL_TAG, "ref_sha" => "a" * 40, "commit_sha" => COMMIT } }
+      releases: [published_release(tag: V040_TAG, assets: assets)],
+      remote_tags: { V040_TAG => { "tag" => V040_TAG, "ref_sha" => "a" * 40, "commit_sha" => COMMIT } }
     )
     Runewarp::PublishRelease.verify_release!(
       event_name: "workflow_dispatch",
       repository: REPOSITORY,
       image_repository: IMAGE_REPOSITORY,
-      release_tag: MUSL_TAG,
+      release_tag: V040_TAG,
       targets: "verify",
       dry_run: true,
       signer: FakeCosign.new(present: false, verified: false),
@@ -302,23 +303,26 @@ class PublishReleaseTest < Minitest::Test
     )
   end
 
-  def test_dispatch_verifies_a_musl_release_against_its_own_asset_set
-    dispatch_verify_musl_release!(MUSL_ARCHIVE_ASSETS)
+  def test_dispatch_verifies_a_0_4_release_against_its_own_asset_set
+    dispatch_verify_v040_release!(V040_ARCHIVE_ASSETS)
 
     assert_equal("true", outputs["should_publish"])
     assert_equal("0.4.0", outputs["release_version"])
     attestation_files = gh_calls.select { |call| call[0] == "attestation" }.map { |call| File.basename(call[2]) }
     assert_includes(attestation_files, "runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz")
     assert_includes(attestation_files, "runewarp-0.4.0-x86_64-unknown-linux-musl.tar.gz")
+    assert_includes(attestation_files, "runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz")
   end
 
-  def test_dispatch_rejects_a_musl_release_missing_a_musl_archive
-    error = assert_raises(Runewarp::Error) do
-      dispatch_verify_musl_release!(MUSL_ARCHIVE_ASSETS - ["runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz"])
-    end
+  def test_dispatch_rejects_a_0_4_release_missing_a_musl_or_armv7_archive
+    ["runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz", "runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz"].each do |missing|
+      error = assert_raises(Runewarp::Error) do
+        dispatch_verify_v040_release!(V040_ARCHIVE_ASSETS - [missing])
+      end
 
-    assert_includes(error.message, "release #{MUSL_TAG} has unexpected asset set")
-    assert_includes(error.message, "expected runewarp-0.4.0-1.aarch64.rpm, runewarp-0.4.0-1.x86_64.rpm, runewarp-0.4.0-aarch64-apple-darwin.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz")
+      assert_includes(error.message, "release #{V040_TAG} has unexpected asset set")
+      assert_includes(error.message, "expected runewarp-0.4.0-1.aarch64.rpm, runewarp-0.4.0-1.x86_64.rpm, runewarp-0.4.0-aarch64-apple-darwin.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-gnu.tar.gz, runewarp-0.4.0-aarch64-unknown-linux-musl.tar.gz, runewarp-0.4.0-armv7-unknown-linux-gnueabihf.tar.gz")
+    end
   end
 
   def test_dispatch_rejects_a_pre_musl_release_with_an_extra_musl_archive

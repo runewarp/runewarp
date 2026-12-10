@@ -80,10 +80,29 @@ class TunnelSmokeTest < Minitest::Test
     assert(calls.last.start_with?("rm --force "))
   end
 
-  def test_a_glibc_target_is_refused
+  # No runner executes AArch32 code, so the armv7 Tunnel runs under qemu-user as a Pi 2's
+  # Cortex-A7 in the Raspberry Pi OS root filesystem, which already has curl and Python.
+  def test_runs_an_armv7_binary_under_qemu_as_a_pi_2_in_raspberry_pi_os
+    result = smoke(target: "armv7-unknown-linux-gnueabihf")
+
+    assert(result.success?, result.stderr)
+    assert_includes(result.stderr, "done: armv7-unknown-linux-gnueabihf carries a Tunnel between a Relay and an Endpoint on runewarp-smoke/raspios:bullseye-2024-10-22")
+    assert_includes(calls, "image inspect runewarp-smoke/raspios:bullseye-2024-10-22")
+    run = calls.find { |call| call.start_with?("run ") }
+    assert_includes(run, "--platform linux/arm/v7 --env QEMU_CPU=cortex-a7 runewarp-smoke/raspios:bullseye-2024-10-22 sleep")
+    script = File.read("#{@log}.script")
+    refute_includes(script, "apk add")
+    assert_includes(script, "./runewarp relay cert --hostname app.test --cert-file backend.crt --key-file backend.key")
+    assert_includes(script, "python3 -c")
+    assert_includes(script, "127.0.0.1 relay.test app.test")
+    assert_includes(script, "grep -q 'runewarp tunnel backend'")
+    assert(script.rstrip.end_with?("printf 'passed\\n' > /opt/runewarp/result"), "only a complete run may pass")
+  end
+
+  def test_a_glibc_target_that_runners_execute_is_refused
     result = smoke(target: "x86_64-unknown-linux-gnu")
 
     refute(result.success?)
-    assert_includes(result.stderr, "the Tunnel smoke runs static musl targets only")
+    assert_includes(result.stderr, "x86_64-unknown-linux-gnu: the Tunnel smoke runs static musl and armv7 targets only")
   end
 end

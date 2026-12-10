@@ -4,8 +4,8 @@ name: Archive check
 # --HEAD checks for pull requests that change release automation or build inputs,
 # plus a weekly scheduled archive build of main and --HEAD build, with a read-only token
 # and without any secret. Source-only pull requests don't trigger it, so the weekly run is
-# what builds the static musl targets from main between releases. Nothing is attested or
-# published.
+# what builds the static musl and armv7 targets from main between releases. Nothing is
+# attested or published.
 on:
   pull_request:
     paths:
@@ -32,6 +32,7 @@ on:
       - scripts/lib/runewarp/release_contract.rb
       - scripts/lib/runewarp/systemd_smoke.rb
       - scripts/lib/runewarp/tunnel_smoke.rb
+      - scripts/lib/runewarp/raspios_rootfs.rb
       - scripts/lib/runewarp/package_lint.rb
       - scripts/lib/runewarp/release_assets.rb
       - scripts/lib/runewarp/release_docs.rb

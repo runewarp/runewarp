@@ -627,7 +627,7 @@ Endpoint lines to know:
 - `endpoint tunnel candidate starting|joined|rejected ...` and `endpoint tunnel handed over: relay-address=<addr>`: replacement connections during Relay restarts or upgrades
 - `endpoint stream handlers saturated: active-work=<n> limit=<n>` / `endpoint stream handlers recovered`: the Endpoint is at its concurrent Visitor limit
 - `endpoint metrics listener enabled: bind-address=<addr>` and `endpoint trace export enabled: endpoint=<url> sample-ratio=<ratio>`
-- config reload: `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n> relays-added=<n> relays-removed=<n>` and `outcome=unchanged` at INFO; `outcome=rejected: <reason>` at WARN
+- config reload: `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n> relays-added=<n> relays-removed=<n> acme-hostnames-added=<n> acme-hostnames-removed=<n>` and `outcome=unchanged` at INFO; `outcome=rejected: <reason>` at WARN; `endpoint acme removed: public-hostname=<hostname>` at INFO when a reload stops a hostname's ACME renewal
 
 Relay lines to know:
 
@@ -673,7 +673,7 @@ The Relay process must be able to read both files. A key handed over with `LoadC
 
 ## Reload the Endpoint config
 
-On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors, and a changed `backend`, TLS mode (`tls://` or `tcp://`), `proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so Visitors on them can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors, and a changed `backend`, TLS mode (`tls://` or `tcp://`), `proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. With `[acme]`, a reload also starts issuance for a `tcp://` Service hostname without its own files that it adds, and stops the renewal of one it removes; other hostnames keep their certificates. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so Visitors on them can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <endpoint-pid>                  # any Unix host
@@ -683,7 +683,7 @@ docker kill -s HUP <endpoint-container>   # Docker
 
 Each of these only confirms that the signal was delivered. Check the outcome in the `endpoint config reload: outcome=...` log line or the `runewarp_endpoint_config_reloads_total` metric.
 
-To publish a new app, authorize its hostname on the Relay as well ([reload the Relay](#reload-the-relay-config) or update Control), then add its Service and reload the Endpoint. Adding or removing a hostname that Endpoint ACME issues for still needs a restart.
+To publish a new app, authorize its hostname on the Relay as well ([reload the Relay](#reload-the-relay-config) or update Control), then add its Service and reload the Endpoint. With Endpoint ACME, the new hostname serves HTTPS after `endpoint acme certificate issued: public-hostname=<hostname>`.
 
 An Endpoint in Docker reads a config file only when it is mounted, and Services from `RUNEWARP_SERVICES` are fixed at container start. Mount the config directory, not the file: editors and `mv` replace the file with a new inode, which a single-file bind mount never sees.
 

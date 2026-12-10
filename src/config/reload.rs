@@ -427,9 +427,10 @@ impl EndpointConfigSource {
     }
 }
 
-/// Every Endpoint key except `service[]` and Static `relays` needs a restart, and so does the
-/// set of hostnames Endpoint ACME issues for. A Managed Endpoint's `relays` come from Control,
-/// and the file may not set them. Keys are named as in `config.toml`.
+/// Every Endpoint key except `service[]` and Static `relays` needs a restart. Endpoint ACME
+/// hostnames follow the Terminate-mode Services, while `[acme]` settings need a restart. A
+/// Managed Endpoint's `relays` come from Control, and the file may not set them. Keys are named
+/// as in `config.toml`.
 fn endpoint_restart_only_keys(
     running: &EndpointConfig,
     candidate: &EndpointConfig,
@@ -487,16 +488,5 @@ fn endpoint_restart_only_keys(
         (None, None) => {}
         _ => keys.check("acme", &true, &false),
     }
-    let acme_hostnames = |config: &EndpointConfig| {
-        crate::startup::acme_terminating_hostnames(&config.services)
-            .iter()
-            .map(ToString::to_string)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    keys.check(
-        "acme hostnames",
-        &acme_hostnames(running),
-        &acme_hostnames(candidate),
-    );
     keys
 }

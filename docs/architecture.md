@@ -181,7 +181,7 @@ A Visitor that was routed under the previous snapshot but not yet placed when a 
 
 ### Live Service replacement
 
-An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. The ACME-issued TLS configs carry over unchanged, since the set of ACME hostnames is restart-only.
+An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. With `[acme]`, each Endpoint ACME hostname has its own runtime, and its TLS configs, whose resolver picks up each certificate the runtime issues or renews, carry over into the new snapshot while the hostname stays. The reload builds runtimes for added hostnames before it applies anything, starts them beside the swap, and stops the renewal tasks of removed hostnames, waiting for each to end.
 
 Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
 

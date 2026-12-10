@@ -1,6 +1,9 @@
 //! An Endpoint process reloads `config.toml` on a real SIGHUP.
 #![cfg(unix)]
 
+#[allow(dead_code)]
+#[path = "certificate_support/ca.rs"]
+mod ca;
 mod common;
 
 use std::io::{BufRead, BufReader};
@@ -594,4 +597,92 @@ async fn a_sighup_dials_added_relays_and_withdraws_removed_ones() {
     assert_eq!(exchange(&mut on_kept, b"kept").await.unwrap(), b'A');
     assert_eq!(endpoint.count(&connected(&kept)), 1);
     assert_eq!(endpoint.count(&connected(&removed)), 1, "no reconnect");
+}
+
+/// `[acme]` with the fake directory, trusting `acme-ca.pem` and keeping state in `state/`,
+/// both under `directory`.
+fn acme_toml(fake: &ca::FakeCa, directory: &Path) -> String {
+    format!(
+        "[acme]\ndirectory = \"{}\"\ndirectory-ca-file = \"{}\"\nstate-dir = \"{}\"\n",
+        fake.directory,
+        directory.join("acme-ca.pem").display(),
+        directory.join("state").display()
+    )
+}
+
+/// A Terminate-mode Service without its own files, so Endpoint ACME issues for it.
+fn acme_issued(hostname: &str, backend: SocketAddr) -> String {
+    format!("[[service]]\nhostnames = [\"{hostname}\"]\nbackend = \"tcp://{backend}\"\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sighup_adds_and_removes_acme_hostnames() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let backend = spawn_tagged_backend(b'T', None).await;
+    let identity = generate_endpoint_identity().unwrap();
+    let relay = start_relay(&identity.endpoint_identity).await;
+    // Challenges reach the Endpoint through the Relay, like a public CA's would.
+    let authority = ca::Authority::new();
+    let root = CertificateDer::from_pem_slice(authority.pem.as_bytes()).unwrap();
+    let acme_directory = tempfile::tempdir().unwrap();
+    std::fs::write(acme_directory.path().join("acme-ca.pem"), &authority.pem).unwrap();
+    std::fs::create_dir(acme_directory.path().join("state")).unwrap();
+    std::fs::set_permissions(
+        acme_directory.path().join("state"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let fake = ca::FakeCa::new(authority, relay.visitor_addr).await;
+    fake.stall_first_order(false);
+    let acme = acme_toml(&fake, acme_directory.path());
+    let secure = acme_issued("secure.example.test", backend);
+    let new = acme_issued("new.example.test", backend);
+    let issued =
+        |hostname: &str| format!("endpoint acme certificate issued: public-hostname={hostname}");
+    let endpoint =
+        EndpointProcess::launch(&identity, &[&relay], &[&relay], &format!("{secure}{acme}")).await;
+    endpoint.line(&issued("secure.example.test"), 0).await;
+    let mut held_secure = visitor(&relay, &root, "secure.example.test").await;
+
+    // An added hostname gets its own certificate.
+    let applied = endpoint
+        .reload_services(&format!("{secure}{new}{acme}"), 0)
+        .await;
+    assert_eq!(field(&applied, "outcome"), "applied", "{applied}");
+    assert_eq!(field(&applied, "acme-hostnames-added"), "1", "{applied}");
+    assert_eq!(field(&applied, "acme-hostnames-removed"), "0", "{applied}");
+    endpoint.line(&issued("new.example.test"), 0).await;
+    let mut held_new = visitor(&relay, &root, "new.example.test").await;
+    assert_eq!(exchange(&mut held_new, b"new").await.unwrap(), b'T');
+    assert_eq!(
+        exchange(&mut held_secure, b"untouched").await.unwrap(),
+        b'T'
+    );
+
+    // A removed hostname's renewal task ends before the outcome is logged, its existing
+    // stream finishes, and new streams for it are refused.
+    let applied = endpoint
+        .reload_services(&format!("{secure}{acme}"), 1)
+        .await;
+    assert_eq!(field(&applied, "acme-hostnames-added"), "0", "{applied}");
+    assert_eq!(field(&applied, "acme-hostnames-removed"), "1", "{applied}");
+    assert_eq!(
+        endpoint.count("endpoint acme removed: public-hostname=new.example.test"),
+        1
+    );
+    assert_eq!(exchange(&mut held_new, b"finishing").await.unwrap(), b'T');
+    assert!(
+        try_visitor(&relay, &root, "new.example.test")
+            .await
+            .is_none(),
+        "a removed hostname refuses new streams"
+    );
+
+    // The other hostname kept its certificate and runtime throughout.
+    assert_eq!(exchange(&mut held_secure, b"still").await.unwrap(), b'T');
+    let mut fresh = visitor(&relay, &root, "secure.example.test").await;
+    assert_eq!(exchange(&mut fresh, b"fresh").await.unwrap(), b'T');
+    assert_eq!(endpoint.count(&issued("secure.example.test")), 1);
+    assert_eq!(fake.orders(), 2, "one order per hostname");
 }

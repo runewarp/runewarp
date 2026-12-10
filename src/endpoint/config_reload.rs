@@ -1,11 +1,16 @@
 //! Endpoint config reload: build a candidate from the pinned config source off the async worker,
-//! then apply its Services, certificates and Static Relay addresses together, or nothing.
+//! then apply its Services, certificates, Endpoint ACME hostnames and Static Relay addresses
+//! together, or nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tokio::sync::oneshot;
 
-use super::{LiveServices, ServicesSnapshot, StaticRelays, validate_services};
+use super::acme_hostnames::PreparedAcmeHostname;
+use super::{
+    EndpointAcmeRuntimes, LiveServices, ServicesSnapshot, StaticRelays, prepare_acme_hostnames,
+    validate_services,
+};
 use crate::metrics::EndpointMetrics;
 use crate::startup::ServiceTlsSources;
 use crate::tls_material::LeafTlsMaterial;
@@ -22,6 +27,8 @@ pub(crate) struct EndpointConfigReloader {
     /// Relay addresses.
     relays: Option<StaticRelays>,
     tls: ServiceTlsSources,
+    /// One runtime per hostname in `tls`'s ACME configs.
+    acme: EndpointAcmeRuntimes,
     metrics: EndpointMetrics,
     source: EndpointConfigSource,
     running: EndpointConfig,
@@ -31,6 +38,7 @@ impl EndpointConfigReloader {
     pub(crate) fn new(
         services: LiveServices,
         tls: ServiceTlsSources,
+        acme: EndpointAcmeRuntimes,
         metrics: EndpointMetrics,
         source: EndpointConfigSource,
         running: EndpointConfig,
@@ -39,6 +47,7 @@ impl EndpointConfigReloader {
             services,
             relays: None,
             tls,
+            acme,
             metrics,
             source,
             running,
@@ -110,7 +119,20 @@ impl EndpointConfigReloader {
             ),
             None => RelayChanges::default(),
         };
-        if changes.is_empty() && relay_changes.is_empty() {
+        // ACME hostnames follow the Terminate-mode Services without their own files.
+        let acme_running = self.tls.acme_hostnames();
+        let acme_candidate = crate::startup::acme_terminating_hostnames(&candidate.config.services);
+        let acme_kept: BTreeSet<_> = acme_candidate.iter().map(ToString::to_string).collect();
+        let acme_removed: BTreeSet<_> = acme_running.difference(&acme_kept).cloned().collect();
+        let acme_added: Vec<_> = acme_candidate
+            .into_iter()
+            .filter(|hostname| !acme_running.contains(hostname.as_str()))
+            .collect();
+        if changes.is_empty()
+            && relay_changes.is_empty()
+            && acme_added.is_empty()
+            && acme_removed.is_empty()
+        {
             // Keep `running` as is: its Services line up by index with `tls.certificates`,
             // and an equivalent candidate may list them in another order.
             runtime_log::endpoint_config_reload_unchanged();
@@ -120,7 +142,21 @@ impl EndpointConfigReloader {
             Ok(services) => services,
             Err(error) => return Some(self.reject(&error.to_string())),
         };
-        let tls = self.tls.with_certificates(candidate.certificates);
+        let acme_hostnames_added = acme_added.len();
+        let prepared = match self.prepare_acme(&candidate.config, acme_added).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Some(self.reject(&error)),
+        };
+        let (acme_configs, acme_runtimes): (Vec<_>, Vec<_>) = prepared
+            .into_iter()
+            .map(|prepared| {
+                let hostname = prepared.configs.hostname.to_string();
+                (prepared.configs, (hostname, prepared.runtime))
+            })
+            .unzip();
+        let tls = self
+            .tls
+            .replaced(candidate.certificates, &acme_removed, acme_configs);
         let configs = match tls.configs(&services) {
             Ok(configs) => configs,
             Err(error) => return Some(self.reject(&error)),
@@ -137,6 +173,8 @@ impl EndpointConfigReloader {
             .replace(ServicesSnapshot::new(services, configs));
         self.tls = tls;
         self.running = candidate.config;
+        self.acme.add(acme_runtimes);
+        self.acme.remove(&acme_removed).await;
         runtime_log::endpoint_config_reload_applied(&runtime_log::EndpointConfigReloadChanges {
             services_added: changes.added,
             services_removed: changes.removed,
@@ -144,8 +182,28 @@ impl EndpointConfigReloader {
             certificates_replaced: changes.certificates_replaced,
             relays_added: relay_changes.added,
             relays_removed: relay_changes.removed,
+            acme_hostnames_added,
+            acme_hostnames_removed: acme_removed.len(),
         });
         Some(self.count(ConfigReloadOutcome::Applied))
+    }
+
+    /// Build the ACME runtimes of `hostnames` without starting them.
+    async fn prepare_acme(
+        &self,
+        config: &EndpointConfig,
+        hostnames: Vec<crate::PublicHostname>,
+    ) -> Result<Vec<PreparedAcmeHostname>, String> {
+        if hostnames.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Validation requires `[acme]` for a Terminate-mode Service without its own files.
+        let Some(acme) = &config.acme else {
+            return Err(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
+        };
+        crate::startup::prepare_endpoint_acme_state_dir(config)
+            .map_err(|error| error.to_string())?;
+        prepare_acme_hostnames(acme, hostnames).await
     }
 
     fn reject(&self, reason: &str) -> ConfigReloadOutcome {
@@ -290,6 +348,24 @@ cert-file = "secure.crt"
 key-file = "secure.key"
 "#;
 
+    /// `[acme]` with a directory nothing dials until ACME starts.
+    const ACME: &str = r#"
+[acme]
+directory = "https://acme.example.test/directory"
+state-dir = "acme"
+"#;
+
+    /// A Terminate-mode Service without its own files, so Endpoint ACME issues for it.
+    fn acme_issued(hostname: &str) -> String {
+        format!(
+            r#"
+[[service]]
+hostnames = ["{hostname}"]
+backend = "tcp://127.0.0.1:8080"
+"#
+        )
+    }
+
     struct Fixture {
         directory: tempfile::TempDir,
         instance: Arc<EndpointInstancePrep>,
@@ -306,6 +382,7 @@ key-file = "secure.key"
             crate::init_identity_key(&directory.path().join("identity.key")).unwrap();
             let fixture_directory = directory.path().to_path_buf();
             rotate_certificate(&fixture_directory, "secure.example.test");
+            fs::create_dir(directory.path().join("acme")).unwrap();
             let path = directory.path().join("config.toml");
             fs::write(&path, config_toml(services)).unwrap();
             let source =
@@ -364,6 +441,17 @@ key-file = "secure.key"
                 .default_server_config("secure.example.test")
                 .unwrap()
                 .clone()
+        }
+
+        /// Whether the snapshot serves Endpoint ACME's default and challenge configs for
+        /// `hostname`.
+        fn serves_acme(&self, hostname: &str) -> bool {
+            let snapshot = self.instance.live_services().load();
+            snapshot.tls().default_server_config(hostname).is_some()
+                && snapshot
+                    .tls()
+                    .acme_challenge_server_config(hostname)
+                    .is_some()
         }
 
         fn reloads(&self, outcome: &str) -> f64 {
@@ -545,6 +633,93 @@ key-file = "secure.key"
 
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
         assert_eq!(fixture.backend("new.example.test"), None);
+    }
+
+    #[tokio::test]
+    async fn a_reload_adds_and_removes_acme_hostnames() {
+        let old = acme_issued("old.example.test");
+        let mut fixture = Fixture::new(&format!("{old}{ACME}")).await;
+        assert_eq!(fixture.instance.acme_manager_count(), 1);
+
+        let new = acme_issued("new.example.test");
+        fixture.edit(&format!("{old}{new}{ACME}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.instance.acme_manager_count(), 2);
+        assert!(fixture.serves_acme("new.example.test"));
+        assert!(fixture.serves_acme("old.example.test"));
+
+        fixture.edit(&format!("{new}{ACME}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.instance.acme_manager_count(), 1);
+        assert!(!fixture.serves_acme("old.example.test"));
+        assert!(fixture.serves_acme("new.example.test"));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
+    }
+
+    #[tokio::test]
+    async fn an_acme_hostname_can_switch_to_its_own_certificate_and_back() {
+        let issued = acme_issued("secure.example.test");
+        let mut fixture = Fixture::new(&format!("{issued}{ACME}")).await;
+
+        fixture.edit(&format!("{TERMINATE}{ACME}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.instance.acme_manager_count(), 0);
+        assert!(!fixture.serves_acme("secure.example.test"));
+        let own = fixture.secure_tls();
+
+        fixture.edit(&format!("{issued}{ACME}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.instance.acme_manager_count(), 1);
+        assert!(fixture.serves_acme("secure.example.test"));
+        assert!(!Arc::ptr_eq(&own, &fixture.secure_tls()));
+    }
+
+    #[tokio::test]
+    async fn a_reload_starts_added_acme_runtimes_and_ends_removed_ones() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+
+        // A directory that accepts connections and never answers, so a runtime's dial stays
+        // open for exactly as long as its task runs.
+        let directory = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let acme = format!(
+            "\n[acme]\ndirectory = \"https://127.0.0.1:{}/directory\"\nstate-dir = \"acme\"\n",
+            directory.local_addr().unwrap().port()
+        );
+        let app = passthrough("app.example.test", 8443);
+        let mut fixture = Fixture::new(&format!("{app}{acme}")).await;
+        fixture.instance.start_acme_once();
+
+        fixture.edit(&format!("{app}{}{acme}", acme_issued("new.example.test")));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        let (mut dialed, _) = timeout(Duration::from_secs(5), directory.accept())
+            .await
+            .expect("the added runtime dials the ACME directory")
+            .unwrap();
+        let mut buffer = [0_u8; 4096];
+        assert!(dialed.read(&mut buffer).await.unwrap() > 0, "a ClientHello");
+        assert!(
+            timeout(Duration::from_millis(200), dialed.read(&mut buffer))
+                .await
+                .is_err(),
+            "the runtime waits on the directory"
+        );
+
+        fixture.edit(&format!("{app}{acme}"));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.instance.acme_manager_count(), 0);
+        let closed = timeout(Duration::from_secs(2), async {
+            loop {
+                match dialed.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the removed runtime's task has ended");
+        fixture.instance.stop_acme().await;
     }
 
     #[tokio::test]

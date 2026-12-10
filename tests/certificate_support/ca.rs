@@ -91,6 +91,8 @@ impl Drop for Ingress {
 
 #[derive(Default)]
 struct Order {
+    /// The DNS identifier the order asked for, which its challenge is sent to as SNI.
+    hostname: String,
     authorized: bool,
     certificate: Option<String>,
 }
@@ -220,7 +222,17 @@ async fn handle(
         json!({"status":"valid"}).to_string()
     } else if path == "/orders" {
         let id = state.count.fetch_add(1, Ordering::SeqCst) + 1;
-        state.orders.lock().unwrap().insert(id, Order::default());
+        let hostname = payload["identifiers"][0]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        state.orders.lock().unwrap().insert(
+            id,
+            Order {
+                hostname,
+                ..Order::default()
+            },
+        );
         if state.fail_orders.load(Ordering::SeqCst) {
             return Ok(Response::builder()
                 .status(503)
@@ -241,10 +253,24 @@ async fn handle(
     } else {
         let id: usize = path.rsplit('/').next().unwrap().parse().unwrap();
         if path.starts_with("/auth/") {
-            let authorized = state.orders.lock().unwrap().get(&id).unwrap().authorized;
-            json!({"status":if authorized {"valid"} else {"pending"},"identifier":{"type":"dns","value":"edge.example.test"},"challenges":[{"type":"tls-alpn-01","url":format!("{}/challenge/{id}",state.base),"token":format!("local-token-{id}"),"status":"pending"}]}).to_string()
+            let (authorized, hostname) = {
+                let orders = state.orders.lock().unwrap();
+                let order = orders.get(&id).unwrap();
+                (order.authorized, order.hostname.clone())
+            };
+            json!({"status":if authorized {"valid"} else {"pending"},"identifier":{"type":"dns","value":hostname},"challenges":[{"type":"tls-alpn-01","url":format!("{}/challenge/{id}",state.base),"token":format!("local-token-{id}"),"status":"pending"}]}).to_string()
         } else if path.starts_with("/challenge/") {
-            observe_acme_challenge(state.target).await.unwrap();
+            let hostname = state
+                .orders
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .hostname
+                .clone();
+            observe_acme_challenge_for(state.target, &hostname)
+                .await
+                .unwrap();
             state.challenges.fetch_add(1, Ordering::SeqCst);
             state
                 .orders
@@ -390,6 +416,10 @@ impl rustls::client::danger::ServerCertVerifier for ChallengeVerifier {
     }
 }
 pub async fn observe_acme_challenge(target: SocketAddr) -> io::Result<()> {
+    observe_acme_challenge_for(target, "edge.example.test").await
+}
+/// Complete a TLS-ALPN-01 handshake with `target` for `hostname`.
+pub async fn observe_acme_challenge_for(target: SocketAddr, hostname: &str) -> io::Result<()> {
     let mut config =
         rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .dangerous()
@@ -400,7 +430,7 @@ pub async fn observe_acme_challenge(target: SocketAddr) -> io::Result<()> {
     let stream = TcpStream::connect(target).await?;
     tokio::time::timeout(
         Duration::from_secs(2),
-        tls.connect(ServerName::try_from("edge.example.test").unwrap(), stream),
+        tls.connect(ServerName::try_from(hostname.to_owned()).unwrap(), stream),
     )
     .await
     .map_err(io::Error::other)??;

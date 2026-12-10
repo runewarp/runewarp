@@ -42,35 +42,41 @@ pub(crate) const MISSING_SERVICE_CERTIFICATE_MESSAGE: &str = concat!(
 pub(crate) struct ServiceSelector {
     services: Arc<[ServiceConfig]>,
     by_hostname: Arc<PublicHostnameMap<usize>>,
+    catch_all: Option<usize>,
 }
 
 impl ServiceSelector {
-    /// Expects services that passed [`validate_services`]; a repeated pattern keeps its first
-    /// Service.
+    /// Expects services that passed [`validate_services`]; a repeated pattern or Catch-all keeps
+    /// its first Service.
     pub(crate) fn new(services: Vec<ServiceConfig>) -> Self {
         let mut by_hostname = PublicHostnameMap::default();
+        let mut catch_all = None;
         for (index, service) in services.iter().enumerate() {
-            for pattern in service.public_hostnames.iter().flatten() {
-                let _ = by_hostname.insert(pattern.clone(), index);
+            match &service.public_hostnames {
+                Some(patterns) => {
+                    for pattern in patterns {
+                        let _ = by_hostname.insert(pattern.clone(), index);
+                    }
+                }
+                None => {
+                    catch_all.get_or_insert(index);
+                }
             }
         }
         Self {
             services: services.into(),
             by_hostname: Arc::new(by_hostname),
+            catch_all,
         }
     }
 
-    /// Catch-all Service first, then an exact entry, then a wildcard covering the hostname.
+    /// An exact entry, then a wildcard covering the hostname, then the Catch-all Service.
     pub(crate) fn select(&self, public_hostname: &PublicHostname) -> Option<&ServiceConfig> {
-        if let [service] = &*self.services
-            && service.public_hostnames.is_none()
-        {
-            return Some(service);
-        }
-
         self.by_hostname
             .get(public_hostname.as_str())
-            .and_then(|&index| self.services.get(index))
+            .copied()
+            .or(self.catch_all)
+            .and_then(|index| self.services.get(index))
     }
 }
 
@@ -134,7 +140,8 @@ pub(crate) fn load_service_certificate(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EndpointServiceValidationError {
-    CatchAllRequiresSingleService,
+    MultipleCatchAllServices,
+    TerminatingCatchAll,
     EmptyPublicHostnameList,
     DuplicatePublicHostname(PublicHostnamePattern),
     TerminatingWildcardWithoutCertificate,
@@ -143,8 +150,11 @@ pub(crate) enum EndpointServiceValidationError {
 impl fmt::Display for EndpointServiceValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CatchAllRequiresSingleService => formatter.write_str(
-                "service[].hostnames may be omitted only when there is exactly one service",
+            Self::MultipleCatchAllServices => formatter.write_str(
+                "service[].hostnames may be omitted on at most one service, the Catch-all Service",
+            ),
+            Self::TerminatingCatchAll => formatter.write_str(
+                "service[] tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname",
             ),
             Self::EmptyPublicHostnameList => {
                 formatter.write_str("service[].hostnames must not be empty")
@@ -178,7 +188,7 @@ fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
 pub(crate) fn validate_services(
     services: &[ServiceConfig],
 ) -> Result<Vec<ServiceConfig>, EndpointServiceValidationError> {
-    let multiple_services = services.len() > 1;
+    let mut has_catch_all = false;
     let mut seen_hostnames = PublicHostnameMap::default();
     let mut validated_services = Vec::with_capacity(services.len());
 
@@ -199,8 +209,11 @@ pub(crate) fn validate_services(
                 Some(public_hostnames.clone())
             }
             None => {
-                if multiple_services {
-                    return Err(EndpointServiceValidationError::CatchAllRequiresSingleService);
+                if service.tls_mode == EndpointTlsMode::Terminate {
+                    return Err(EndpointServiceValidationError::TerminatingCatchAll);
+                }
+                if std::mem::replace(&mut has_catch_all, true) {
+                    return Err(EndpointServiceValidationError::MultipleCatchAllServices);
                 }
                 None
             }
@@ -239,6 +252,16 @@ mod tests {
             public_hostnames: Some(hostnames.iter().map(|hostname| pattern(hostname)).collect()),
             backend_address: backend.to_owned(),
             tls_mode,
+            proxy_protocol: None,
+            certificate: None,
+        }
+    }
+
+    fn catch_all(backend: &str) -> ServiceConfig {
+        ServiceConfig {
+            public_hostnames: None,
+            backend_address: backend.to_owned(),
+            tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,
         }
@@ -346,27 +369,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_multi_service_catch_all_shapes() {
+    fn accepts_one_catch_all_alongside_named_services() {
         let services = vec![
-            ServiceConfig {
-                public_hostnames: None,
-                backend_address: "127.0.0.1:443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
-            ServiceConfig {
-                public_hostnames: Some(vec![pattern("app.example.test")]),
-                backend_address: "127.0.0.1:8443".to_owned(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            },
+            catch_all("127.0.0.1:443"),
+            service(
+                &["app.example.test"],
+                "127.0.0.1:8443",
+                EndpointTlsMode::Passthrough,
+            ),
+        ];
+
+        assert_eq!(validate_services(&services).unwrap(), services);
+    }
+
+    #[test]
+    fn rejects_a_second_catch_all_service() {
+        let services = vec![
+            catch_all("127.0.0.1:443"),
+            service(
+                &["app.example.test"],
+                "127.0.0.1:8443",
+                EndpointTlsMode::Passthrough,
+            ),
+            catch_all("127.0.0.1:444"),
         ];
 
         assert_eq!(
             validate_services(&services).unwrap_err(),
-            EndpointServiceValidationError::CatchAllRequiresSingleService
+            EndpointServiceValidationError::MultipleCatchAllServices
+        );
+    }
+
+    #[test]
+    fn rejects_a_terminating_catch_all_service() {
+        let services = vec![ServiceConfig {
+            tls_mode: EndpointTlsMode::Terminate,
+            ..catch_all("127.0.0.1:8080")
+        }];
+
+        assert_eq!(
+            validate_services(&services).unwrap_err(),
+            EndpointServiceValidationError::TerminatingCatchAll
         );
     }
 
@@ -409,6 +452,40 @@ mod tests {
 
         assert_eq!(
             selected.map(|service| service.backend_address.as_str()),
+            Some("127.0.0.1:443")
+        );
+    }
+
+    #[test]
+    fn named_services_win_and_other_hostnames_fall_through_to_the_catch_all() {
+        let selector = ServiceSelector::new(vec![
+            catch_all("127.0.0.1:443"),
+            service(
+                &["media.example.test"],
+                "127.0.0.1:8096",
+                EndpointTlsMode::Terminate,
+            ),
+            service(
+                &["*.preview.example.test"],
+                "127.0.0.1:8443",
+                EndpointTlsMode::Passthrough,
+            ),
+        ]);
+
+        assert_eq!(
+            selected_backend(&selector, "media.example.test"),
+            Some("127.0.0.1:8096")
+        );
+        assert_eq!(
+            selected_backend(&selector, "pr-1.preview.example.test"),
+            Some("127.0.0.1:8443")
+        );
+        assert_eq!(
+            selected_backend(&selector, "app.example.test"),
+            Some("127.0.0.1:443")
+        );
+        assert_eq!(
+            selected_backend(&selector, "a.b.preview.example.test"),
             Some("127.0.0.1:443")
         );
     }

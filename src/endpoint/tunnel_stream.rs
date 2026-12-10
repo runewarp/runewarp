@@ -937,6 +937,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwards_an_unmatched_hostname_to_the_catch_all_beside_named_services()
+    -> io::Result<()> {
+        assert_forwarded_stream(
+            vec![
+                ServiceConfig {
+                    public_hostnames: Some(vec![public_hostname("media.example.test").into()]),
+                    backend_address: "127.0.0.1:9".to_owned(),
+                    tls_mode: EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                },
+                ServiceConfig {
+                    public_hostnames: None,
+                    backend_address: backend_placeholder(),
+                    tls_mode: EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                },
+            ],
+            "app.example.test",
+        )
+        .await
+    }
+
+    #[tokio::test]
     async fn answers_an_unmatched_hostname_with_the_relay_unrecognized_name_alert() -> io::Result<()>
     {
         let stream_handler = TunnelConnectionStreamHandler::for_services(

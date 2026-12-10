@@ -830,6 +830,44 @@ backend = "tls://localhost:9443"
 }
 
 #[test]
+fn endpoint_config_accepts_one_catch_all_beside_named_services() {
+    let services = r#"
+[[service]]
+backend = "tls://localhost:8443"
+
+[[service]]
+hostnames = ["media.example.test"]
+backend = "tcp://localhost:8096"
+cert-file = "service.crt"
+key-file = "service.key"
+"#;
+
+    assert_eq!(
+        load_endpoint_services(services, &["media.example.test"]),
+        Ok(vec!["media.example.test".to_owned()])
+    );
+}
+
+#[test]
+fn endpoint_config_rejects_a_second_catch_all_service_once() {
+    let services = r#"
+[[service]]
+backend = "tls://localhost:8443"
+
+[[service]]
+hostnames = ["app.example.test"]
+backend = "tls://localhost:9443"
+
+[[service]]
+backend = "tls://localhost:7443"
+"#;
+
+    let error = load_endpoint_services(services, &["unused.example.test"]).unwrap_err();
+    let message = "service[].hostnames may be omitted on at most one [[service]] entry, the Catch-all Service";
+    assert_eq!(error.matches(message).count(), 1, "{error}");
+}
+
+#[test]
 fn endpoint_config_checks_wildcard_service_certificates_cover_the_wildcard() {
     let services = r#"
 [[service]]

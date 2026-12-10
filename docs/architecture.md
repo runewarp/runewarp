@@ -96,8 +96,9 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 | --- | --- | --- | --- |
 | **Hostname mirroring** | Explicit `hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
 | **Catch-all Service** | Explicit `hostnames` on each `[[tunnel]]` | One sole `[[service]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
+| **Named Services plus a Catch-all** | Explicit `hostnames` on each `[[tunnel]]` | One `[[service]]` with no `hostnames` beside `[[service]]` blocks that list them | Some hostnames need their own Services, and one passthrough backend should receive the rest |
 
-Both shapes still use Relay-authoritative routing for public ingress.
+Every shape still uses Relay-authoritative routing for public ingress.
 
 ## Data path
 

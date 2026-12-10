@@ -958,6 +958,37 @@ fn an_endpoint_starts_from_the_environment_alone() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn environment_services_allow_one_catch_all_beside_named_services() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = endpoint_config(tempdir.path(), "")?;
+
+    let endpoint = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().env(
+            "RUNEWARP_SERVICES",
+            "tls://127.0.0.1:8443\napp.example.test=tls://127.0.0.1:9443",
+        ),
+    )?;
+    assert_eq!(endpoint.services.len(), 2);
+    assert_eq!(endpoint.services[0].public_hostnames, None);
+
+    let error = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().env(
+            "RUNEWARP_SERVICES",
+            "tls://127.0.0.1:8443\ntls://127.0.0.1:7443",
+        ),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("RUNEWARP_SERVICES item \"tls://127.0.0.1:7443\": without a hostname makes a second Catch-all Service; only one Service may omit hostnames"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn table_array_variables_are_known_to_their_role_only() -> Result<(), Box<dyn Error>> {
     let environment = ConfigEnvironment::from_pairs([
         ("RUNEWARP_SERVICES", "tls://127.0.0.1:8443"),

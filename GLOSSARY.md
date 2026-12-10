@@ -103,11 +103,11 @@ The URL that names a **Service**'s **Local backend**, `tcp://HOST:PORT` or `tls:
 _Avoid_: Backend address, tls-mode
 
 **Service hostname matching**:
-The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, after traffic has already been admitted into a **Tunnel**.
+The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, then the **Catch-all Service** if one is configured, after traffic has already been admitted into a **Tunnel**.
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:
-The sole configured **Service** in an Endpoint configuration when it omits explicit **Public hostnames**. It must pass TLS through (`tls://`) and receives every hostname admitted into its **Tunnel**; terminating TLS needs known hostnames, so a hostname-less `tcp://` Service is rejected.
+The one **Service** in an Endpoint configuration that omits explicit **Public hostnames**; an Endpoint has at most one, alongside any number of named Services. It must pass TLS through (`tls://`) and receives every hostname admitted into its **Tunnel** that no named Service matches; terminating TLS needs known hostnames, so a hostname-less `tcp://` Service is rejected.
 _Avoid_: Default service, wildcard service
 
 **Services snapshot**:
@@ -332,7 +332,7 @@ _Avoid_: Crash, Graceful shutdown
 - Each **Tunnel connection** belongs to exactly one **Tunnel**, one **Endpoint instance**, and one **Relay instance**
 - A **Visitor** reaches a **Local backend** only as a **Visitor stream** carried over a **Tunnel connection**
 - **Relay-authoritative routing** applies **Public hostname authorization** before **Service hostname matching**
-- A **Service** maps traffic from one or more **Public hostnames** (or all admitted hostnames for a sole **Catch-all Service**) to one **Local backend**
+- A **Service** maps traffic from one or more **Public hostnames** (or, for the **Catch-all Service**, every admitted hostname no other Service matches) to one **Local backend**
 - A **Service** has exactly one **TLS mode**: **TLS passthrough** leaves TLS termination to the **Local backend**, while **Terminate mode** terminates TLS at the **Endpoint instance** using a **Service certificate**
 - Only a **Service** in **Terminate mode** has a **Service certificate**, from **Endpoint ACME** or from its own files
 - **Hostname mirroring** repeats one explicit set of **Public hostnames** across **Tunnels** and **Services**, without requiring one-to-one grouping
@@ -377,7 +377,7 @@ _Avoid_: Crash, Graceful shutdown
 > **Domain expert:** "No. **Relay readiness** only controls whether new load-balanced ingress should land there. It drops during **Graceful shutdown**, **Managed drain**, and **Certificate maintenance**."
 >
 > **Dev:** "Why do both sides list `app.example.com`?"
-> **Domain expert:** "That is **Hostname mirroring**. Under **Relay-authoritative routing**, the **Relay** checks **Public hostname authorization** to choose the **Tunnel**, and the **Endpoint** uses **Service hostname matching** to choose the **Service**, unless the Endpoint uses a sole **Catch-all Service**."
+> **Domain expert:** "That is **Hostname mirroring**. Under **Relay-authoritative routing**, the **Relay** checks **Public hostname authorization** to choose the **Tunnel**, and the **Endpoint** uses **Service hostname matching** to choose the **Service**, and a **Catch-all Service**, if configured, takes every admitted hostname no named Service matches."
 
 ## Flagged ambiguities
 
@@ -396,4 +396,4 @@ _Avoid_: Crash, Graceful shutdown
 - Identities, presented certificates, and issuers were easy to blur. Resolved: **Endpoint identity** and **Relay identity** are durable pinned public keys carried by in-memory identity certificates; **Relay certificate** is the Tunnel listener leaf from **Relay ACME**, `runewarp relay cert`, or operator files; **Service certificate** is the Terminate-mode leaf from **Endpoint ACME** or the Service's own files. Core runs no certificate authority.
 - "Readiness", "convergence", and shutdown modes were easy to blur. Resolved: **Relay readiness** is the Relay ingress-admission signal, **Endpoint readiness** is the Static-mode one-shot connect signal, **Endpoint assignment convergence** is Managed connection coverage, and **Graceful shutdown**, **Fast shutdown**, **Managed drain**, and **Infrastructure drain** each name a distinct lifecycle.
 - "Control channel" and "managed service" blurred roles and transports. Resolved: **Control** is the external coordinator, **Managed session** is the live relationship, and **Core** avoids calling itself or Control a "managed service".
-- "Hostname mirroring" and "Catch-all Service" were easy to treat as one cross-side mode. Resolved: Relay **Tunnels** always require explicit **Public hostnames**; Endpoints independently choose **Hostname mirroring** or a sole **Catch-all Service**.
+- "Hostname mirroring" and "Catch-all Service" were easy to treat as one cross-side mode. Resolved: Relay **Tunnels** always require explicit **Public hostnames**; Endpoints independently choose **Hostname mirroring**, a **Catch-all Service**, or named Services plus a **Catch-all Service**.

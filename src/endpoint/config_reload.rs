@@ -535,6 +535,64 @@ backend = "tcp://127.0.0.1:8080"
         assert!(fixture.backend("app.example.test").is_some());
     }
 
+    const CATCH_ALL: &str = r#"
+[[service]]
+backend = "tls://127.0.0.1:6443"
+"#;
+
+    #[tokio::test]
+    async fn a_catch_all_added_beside_named_services_receives_removed_and_unknown_hostnames() {
+        let mut fixture = Fixture::new(&format!(
+            "{}{}",
+            passthrough("app.example.test", 8443),
+            passthrough("old.example.test", 7443)
+        ))
+        .await;
+        fixture.edit(&format!(
+            "{CATCH_ALL}{}",
+            passthrough("app.example.test", 8443)
+        ));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(
+            fixture.backend("app.example.test").as_deref(),
+            Some("127.0.0.1:8443")
+        );
+        assert_eq!(
+            fixture.backend("old.example.test").as_deref(),
+            Some("127.0.0.1:6443")
+        );
+        assert_eq!(
+            fixture.backend("unknown.example.test").as_deref(),
+            Some("127.0.0.1:6443")
+        );
+
+        // Removing the Catch-all again leaves only the named Service.
+        fixture.edit(&passthrough("app.example.test", 8443));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(fixture.backend("unknown.example.test"), None);
+    }
+
+    #[tokio::test]
+    async fn a_second_catch_all_rejects_the_reload() {
+        let mut fixture = Fixture::new(&format!(
+            "{CATCH_ALL}{}",
+            passthrough("app.example.test", 8443)
+        ))
+        .await;
+        fixture.edit(&format!(
+            "{CATCH_ALL}{}{}",
+            passthrough("app.example.test", 8443),
+            CATCH_ALL.replace("6443", "5443")
+        ));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
+        assert_eq!(
+            fixture.backend("unknown.example.test").as_deref(),
+            Some("127.0.0.1:6443")
+        );
+    }
+
     #[tokio::test]
     async fn a_rotated_certificate_is_swapped_in_and_counted() {
         let mut fixture = Fixture::new(TERMINATE).await;

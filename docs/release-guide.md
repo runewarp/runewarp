@@ -26,7 +26,7 @@ Before cutting a stable release, make sure all of these are already true:
 | --- | --- |
 | Signing | Your local Git setup can create an SSH-signed release tag that verifies against `.github/release-allowed-signers`. |
 | Release environment | The GitHub environment is named `release`. |
-| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_USERNAME`, `DOCKER_TOKEN`, `DOCKER_PRUNE_TOKEN` (once commit-tag deletion is enabled), `TAP_APP_PRIVATE_KEY`, `AUR_SSH_PRIVATE_KEY`, and variables `TAP_APP_ID` and `AUR_ACCOUNT` (default `dtcristo`). Those credentials are consumed by the trusted `Images`, `Release`, `Publish`, `AUR runewarp-git`, and `Prune Docker tags` deletion jobs. |
+| Release secrets | The `release` environment contains `CARGO_REGISTRY_TOKEN`, `DOCKER_TOKEN` (Read, Write, Delete), `TAP_APP_PRIVATE_KEY`, `AUR_SSH_PRIVATE_KEY`, and variables `DOCKER_USERNAME`, `TAP_APP_ID` and `AUR_ACCOUNT` (default `dtcristo`). Those credentials are consumed by the trusted `Images`, `Release`, `Publish`, `AUR runewarp-git`, and `Prune Docker tags` jobs. |
 | Registry ownership | The maintainer account can publish `runewarp` on crates.io and `runewarp/runewarp` on Docker Hub. |
 | Tag immutability | Docker Hub tag immutability is on for `X.Y.Z` version tags only; see [Docker Hub tag immutability](#docker-hub-tag-immutability). The workflows don't depend on it. |
 | Candidate commit | The release commit is already reachable from `origin/main`. |
@@ -168,11 +168,7 @@ Turn on Docker Hub tag immutability for `runewarp/runewarp` `X.Y.Z` version tags
 
 ## Docker Hub commit-tag pruning
 
-The weekly `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) prunes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It runs report-only until enabled. Deletion runs only from the `Prune Docker tags` GitHub Actions workflow (which grants `contents: write` so draft releases are visible); `./scripts/prune-docker-commit-tags` without `--delete` remains usable locally for report-only checks.
-
-1. Review the report-only output first: dispatch `Prune Docker tags` manually with `delete` left `false` (or inspect a weekly scheduled report-only run) and verify the `Kept commit tags` and `Would prune commit tags` lists. Report-only runs need no Docker Hub write credentials.
-2. Create a Docker Hub personal access token with **Read, Write, Delete** permissions and store it as `DOCKER_PRUNE_TOKEN` in the GitHub `release` environment. Keep `DOCKER_TOKEN` scoped without delete permissions.
-3. Run one manual `workflow_dispatch` with `delete: true` (or set the repository Actions variable `DOCKER_PRUNE_DELETE` to `true` to enable deletion on weekly scheduled runs). If deletion is enabled without `DOCKER_PRUNE_TOKEN` configured, the workflow fails before making any delete calls.
+The `Prune Docker tags` workflow (`.github/workflows/prune-docker-tags.yml`) runs on every push to `main` and deletes commit tags (`^[0-9a-f]{12}(-amd64|-arm64)?$`) older than 90 days while keeping every tag whose digest or platform manifest belongs to `:main`, a version tag, a published release, or a live draft release. It authenticates with the `release` environment's `DOCKER_USERNAME` variable and `DOCKER_TOKEN` secret, so `DOCKER_TOKEN` needs Docker Hub **Read, Write, Delete** permissions. Deletion runs only from that workflow (which grants `contents: write` so draft releases are visible); run `./scripts/prune-docker-commit-tags` without `--delete` locally to preview the `Kept commit tags` and `Would prune commit tags` lists.
 
 ## Recovery playbooks
 

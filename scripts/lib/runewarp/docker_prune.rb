@@ -121,11 +121,11 @@ module Runewarp
       retention_days: DEFAULT_RETENTION_DAYS,
       delete: false,
       docker_username: nil,
-      docker_prune_token: nil,
+      docker_token: nil,
       output: $stdout
     )
       if delete
-        require_delete_credentials!(docker_username: docker_username, docker_prune_token: docker_prune_token)
+        require_delete_credentials!(docker_username: docker_username, docker_token: docker_token)
       end
 
       cutoff = now - (retention_days * SECONDS_PER_DAY)
@@ -172,7 +172,7 @@ module Runewarp
           docker_hub: docker_hub,
           github_releases: github_releases,
           docker_username: docker_username,
-          docker_prune_token: docker_prune_token
+          docker_token: docker_token
         )
       else
         candidates
@@ -185,19 +185,19 @@ module Runewarp
       { kept: kept, pruned: pruned }
     end
 
-    def require_delete_credentials!(docker_username:, docker_prune_token:)
+    def require_delete_credentials!(docker_username:, docker_token:)
       if docker_username.nil? || docker_username.strip.empty?
         Core.die("DOCKER_USERNAME is required when deletion is enabled")
       end
-      if docker_prune_token.nil? || docker_prune_token.strip.empty?
-        Core.die("DOCKER_PRUNE_TOKEN is required when deletion is enabled (create a Docker Hub access token with Read, Write, Delete in the release environment)")
+      if docker_token.nil? || docker_token.strip.empty?
+        Core.die("DOCKER_TOKEN is required when deletion is enabled (the release environment token needs Docker Hub Read, Write, Delete)")
       end
     end
 
-    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_prune_token:)
+    def prune_candidates!(candidates:, kept:, cutoff:, retention_days:, image_repository:, docker_hub:, github_releases:, docker_username:, docker_token:)
       return [] if candidates.empty?
 
-      auth_token = docker_hub.authenticate(username: docker_username, token: docker_prune_token)
+      auth_token = docker_hub.authenticate(username: docker_username, token: docker_token)
       pruned = []
 
       candidates.each do |candidate|

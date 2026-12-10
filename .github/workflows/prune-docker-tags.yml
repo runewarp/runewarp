@@ -1,52 +1,22 @@
 name: Prune Docker tags
 
 on:
-  schedule:
-    - cron: "17 3 * * 0"
-  workflow_dispatch:
-    inputs:
-      delete:
-        description: Delete eligible commit tags instead of running report-only
-        required: true
-        type: boolean
-        default: false
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: prune-docker-tags
+  cancel-in-progress: false
+
 jobs:
-  prune-report:
-    name: Report Docker Hub commit tags
-    if: (github.event_name == 'workflow_dispatch' && !inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE != 'true')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    # contents: write is required for GITHUB_TOKEN to list draft releases and
-    # read their candidate image digest assets; contents: read silently omits drafts.
-    permissions:
-      contents: write
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          ref: refs/heads/main
-
-      - name: Report Docker Hub commit tags
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-        run: ./scripts/prune-docker-commit-tags
-
-  prune-delete:
+  prune:
     name: Prune Docker Hub commit tags
-    if: (github.event_name == 'workflow_dispatch' && inputs.delete) || (github.event_name == 'schedule' && vars.DOCKER_PRUNE_DELETE == 'true')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment: release
-    concurrency:
-      group: prune-docker-tags
-      cancel-in-progress: false
     # contents: write is required for GITHUB_TOKEN to list draft releases and
     # read their candidate image digest assets; contents: read silently omits drafts.
     permissions:
@@ -63,6 +33,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           IMAGE_REPOSITORY: docker.io/runewarp/runewarp
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-          DOCKER_PRUNE_TOKEN: ${{ secrets.DOCKER_PRUNE_TOKEN }}
+          DOCKER_USERNAME: ${{ vars.DOCKER_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
         run: ./scripts/prune-docker-commit-tags --delete

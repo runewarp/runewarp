@@ -234,8 +234,6 @@ impl EndpointTunnel {
         let (state_sender, state) = watch::channel(initial);
         let (hint_sender, hint) = watch::channel(ReplacementHint {
             generation: initial.hinted_replacement(),
-            interruptions: 0,
-            paused: false,
         });
         let control_task = OwnedTask::spawn(follow_control(
             control_reader,
@@ -454,14 +452,11 @@ struct EstablishOptions {
 /// The replacement hint an Endpoint may act on for one connection.
 ///
 /// `generation` is the latest snapshot's hint. It is `None` when the snapshot carries no hint or
-/// the hint names this connection's own generation. A control stream never resubscribes, so
-/// `interruptions` stays 0 and `paused` stays `false` for the connection's lifetime; replacement
-/// still checks both, and must not join a candidate while paused.
+/// the hint names this connection's own generation. A control stream never resubscribes, so a
+/// control-stream failure closes the connection rather than interrupting the hint.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReplacementHint {
     pub generation: Option<RelayRuntimeGeneration>,
-    pub interruptions: u64,
-    pub paused: bool,
 }
 
 /// How placement withdrawal on one connection ended.

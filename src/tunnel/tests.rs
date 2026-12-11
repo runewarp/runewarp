@@ -552,6 +552,43 @@ async fn resumed_connections_never_send_application_early_data() {
 }
 
 #[tokio::test]
+async fn a_control_stream_ending_before_the_first_snapshot_closes_with_code_one() {
+    for reset in [false, true] {
+        let fixture = Fixture::new().expect("fixture");
+        let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+        let endpoint = tokio::spawn(async move {
+            EndpointTunnel::establish_with_timing(
+                endpoint_connection,
+                &relay_hostname(),
+                no_credit(),
+                fast_timing(),
+            )
+            .await
+        });
+        let mut relay = RawRelay::accept(relay_connection).await;
+        if reset {
+            relay.control.send.reset(0).expect("reset");
+        } else {
+            relay.control.send.finish().expect("FIN");
+        }
+
+        let result = timeout(STEP, endpoint)
+            .await
+            .expect("rejects")
+            .expect("task");
+        assert!(
+            matches!(result, Err(TunnelError::ControlStreamEnded)),
+            "reset={reset}: {:?}",
+            result.err()
+        );
+        let closed = timeout(STEP, relay.session.closed())
+            .await
+            .expect("Relay sees close");
+        assert_eq!(session_code(&closed), Some(1), "reset={reset}");
+    }
+}
+
+#[tokio::test]
 async fn endpoint_rejects_an_incompatible_first_line_and_closes_with_code_one() {
     let null_hint = format!(
         "{{\"type\":\"snapshot\",\"generation\":\"{}\",\"replacement_generation\":null}}\n",

@@ -201,7 +201,9 @@ impl EndpointTunnel {
                         return Err(TunnelError::Transport(error));
                     }
                     let code = match error {
-                        TunnelError::Incompatible(_) => CLOSE_PROTOCOL,
+                        TunnelError::Incompatible(_) | TunnelError::ControlStreamEnded => {
+                            CLOSE_PROTOCOL
+                        }
                         _ => CLOSE_ORDERLY,
                     };
                     close_connection(&connection, code, b"tunnel establishment failed");
@@ -538,24 +540,27 @@ async fn open_control(
         .map_err(|error| TunnelError::Session(Box::new(error)))?;
     let mut recv = BufReader::new(recv);
     let mut line = Vec::new();
-    let protocol_error = loop {
+    let (reason, error) = loop {
         match read_control(&mut recv, &mut line).await {
             ControlRead::Message(ControlMessage::Snapshot(state)) => {
                 return Ok((session, send, recv, state));
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
             ControlRead::Message(ControlMessage::Drain | ControlMessage::Withdraw) => {
-                break "unexpected-control-message";
+                let reason = "unexpected-control-message";
+                break (reason, TunnelError::Incompatible(reason));
             }
-            ControlRead::Invalid(error) => break error.as_str(),
+            ControlRead::Invalid(error) => {
+                break (error.as_str(), TunnelError::Incompatible(error.as_str()));
+            }
             ControlRead::Ended | ControlRead::Failed => {
-                return Err(TunnelError::ControlStreamEnded);
+                break ("control-stream-ended", TunnelError::ControlStreamEnded);
             }
         }
     };
     // Closing here, before the session drops, keeps code 1 instead of the drop's 0.
-    session.close(CLOSE_PROTOCOL, protocol_error.as_bytes());
-    Err(TunnelError::Incompatible(protocol_error))
+    session.close(CLOSE_PROTOCOL, reason.as_bytes());
+    Err(error)
 }
 
 fn connect_error(error: ClientError) -> TunnelError {
@@ -730,6 +735,8 @@ async fn dispatch_kind(
     session: Session,
 ) {
     let kind = tokio::select! {
+        // A kind that is already readable wins over `drain`, so a queued Visitor is delivered.
+        biased;
         kind = read_varint(&mut stream) => kind,
         // A Visitor's kind precedes any Relay `drain`, which waits for the Relay's local work.
         _ = drain.wait_for(|drained| *drained) => return,

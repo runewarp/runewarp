@@ -131,6 +131,10 @@ impl ControlMessage {
 
     /// Decode one line without its LF.
     pub(super) fn decode(line: &[u8]) -> Result<Self, ControlError> {
+        // serde would map a JSON array onto the fields in order, so require an object first.
+        if line.trim_ascii_start().first() != Some(&b'{') {
+            return Err(ControlError::Malformed);
+        }
         let envelope: Envelope<'_> =
             serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
         match envelope.kind.as_ref() {
@@ -296,6 +300,13 @@ mod tests {
         for (line, expected) in [
             ("not json".to_owned(), ControlError::Malformed),
             ("[]".to_owned(), ControlError::Malformed),
+            // serde maps a JSON array onto struct fields in order; a line must be an object.
+            (r#"["withdraw"]"#.to_owned(), ControlError::Malformed),
+            (r#"["drain"]"#.to_owned(), ControlError::Malformed),
+            (
+                format!(r#"["snapshot","{GENERATION}"]"#),
+                ControlError::Malformed,
+            ),
             ("{}".to_owned(), ControlError::Malformed),
             (r#"{"type":7}"#.to_owned(), ControlError::Malformed),
             (r#"{"type":"snapshot"}"#.to_owned(), ControlError::Malformed),

@@ -1,19 +1,13 @@
-//! Placement withdrawal: commit point, quiescence, duplicates, statuses, close and Endpoint retries.
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Placement withdrawal: commit on receipt, quiescence, `drain` confirmation, protocol failures
+//! and the Relay's backstop close.
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::*;
-use crate::tunnel::{
-    OpenTunnelStreamError, ProtocolFailure, TUNNEL_WITHDRAWAL_PATH, UnconfirmedDrain,
-    WithdrawalOutcome,
-};
+use crate::tunnel::{OpenTunnelStreamError, ProtocolFailure, UnconfirmedDrain, WithdrawalOutcome};
 
-fn withdrawal_uri() -> String {
-    format!("https://{RELAY_NAME}{TUNNEL_WITHDRAWAL_PATH}")
-}
+const WITHDRAW: &[u8] = b"{\"type\":\"withdraw\"}\n";
 
 async fn pair(permits: usize) -> (Fixture, RelayTunnel, EndpointTunnel) {
     let fixture = Fixture::new().expect("fixture");
@@ -26,28 +20,30 @@ async fn pair(permits: usize) -> (Fixture, RelayTunnel, EndpointTunnel) {
     (fixture, relay, endpoint)
 }
 
-/// Send a complete bodyless withdrawal request without waiting for its response.
-async fn send_withdrawal(sender: &mut RawSendRequest) -> RawClientStream {
-    let request = Request::put(withdrawal_uri()).body(()).expect("request");
-    let mut stream = sender.send_request(request).await.expect("request opens");
-    stream.finish().await.expect("request ends");
-    stream
+/// A production Relay and a raw Endpoint that has read the first snapshot.
+async fn relay_with_raw_endpoint(fixture: &Fixture) -> (RelayTunnel, RawEndpoint) {
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, (endpoint, _)) = tokio::join!(
+        RelayTunnel::establish_with_timing(
+            relay_connection,
+            relay_hostname(),
+            RelayRuntimeGeneration::generate(),
+            fast_timing(),
+        ),
+        RawEndpoint::joined(endpoint_connection),
+    );
+    (relay.expect("Relay"), endpoint)
 }
 
-/// Wait for a bodyless `204` with response FIN.
-async fn expect_confirmed(stream: &mut RawClientStream) {
-    let response = timeout(STEP, stream.recv_response())
-        .await
-        .expect("204 arrives")
-        .expect("valid response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(
-        timeout(STEP, stream.recv_data())
-            .await
-            .expect("response FIN")
-            .expect("valid response")
-            .is_none()
-    );
+/// A production Endpoint and a raw Relay that sent the first snapshot.
+async fn endpoint_with_raw_relay(fixture: &Fixture) -> (RawRelay, EndpointTunnel) {
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    endpoint_against_raw_relay(
+        relay_connection,
+        endpoint_connection,
+        &current(RelayRuntimeGeneration::generate()),
+    )
+    .await
 }
 
 async fn wait_until_withdrawn(relay: &RelayTunnel) {
@@ -95,60 +91,26 @@ async fn finish_visitor(
 }
 
 #[tokio::test]
-async fn incomplete_requests_do_not_commit_and_a_complete_request_does() {
-    let (_fixture, relay, endpoint) = pair(4).await;
-    let mut sender = endpoint.send_request_for_test();
+async fn a_complete_withdraw_line_commits_on_receipt() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay, mut endpoint) = relay_with_raw_endpoint(&fixture).await;
 
-    // Headers without request FIN time out with 408 and leave placement eligibility intact.
-    let request = Request::put(withdrawal_uri()).body(()).expect("request");
-    let mut incomplete = sender.send_request(request).await.expect("request opens");
-    let response = timeout(STEP, incomplete.recv_response())
-        .await
-        .expect("408 arrives")
-        .expect("valid response");
-    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-    assert!(relay.accepts_visitors());
-    drop(
-        relay
-            .open_tunnel_stream(STEP)
-            .await
-            .expect("still eligible"),
-    );
-
-    // A cancelled request stream does not commit either.
-    let request = Request::put(withdrawal_uri()).body(()).expect("request");
-    let mut cancelled = sender.send_request(request).await.expect("request opens");
-    cancelled.stop_stream(Code::H3_REQUEST_CANCELLED);
-    cancelled.stop_sending(Code::H3_REQUEST_CANCELLED);
+    // A partial line commits nothing.
+    endpoint
+        .control
+        .write(&WITHDRAW[..WITHDRAW.len() - 1])
+        .await;
     sleep(Duration::from_millis(50)).await;
     assert!(relay.accepts_visitors());
 
-    let mut complete = send_withdrawal(&mut sender).await;
-    expect_confirmed(&mut complete).await;
-    assert!(!relay.accepts_visitors());
+    endpoint.control.write(b"\n").await;
+    wait_until_withdrawn(&relay).await;
     assert_eq!(
         relay.open_tunnel_stream(STEP).await.err(),
         Some(OpenTunnelStreamError::Closed)
     );
-}
-
-#[tokio::test]
-async fn cancelling_a_committed_request_never_restores_eligibility() {
-    let (_fixture, relay, mut endpoint) = pair(4).await;
-    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
-    let mut sender = endpoint.send_request_for_test();
-
-    let mut first = send_withdrawal(&mut sender).await;
-    wait_until_withdrawn(&relay).await;
-    first.stop_sending(Code::H3_REQUEST_CANCELLED);
-    drop(first);
-    sleep(Duration::from_millis(50)).await;
-    assert!(!relay.accepts_visitors());
-
-    // A later request joins the same quiescence point.
-    let mut second = send_withdrawal(&mut sender).await;
-    finish_visitor(remote, local).await;
-    expect_confirmed(&mut second).await;
+    // Withdrawal quiescence is immediate with no Visitors: `drain` follows.
+    assert_eq!(endpoint.control.read_message().await, ControlMessage::Drain);
 }
 
 #[tokio::test]
@@ -164,8 +126,7 @@ async fn confirmation_waits_for_an_active_visitor_and_pending_opens_end() {
             .is_err()
     );
 
-    let mut sender = endpoint.send_request_for_test();
-    let mut withdrawal = send_withdrawal(&mut sender).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
     assert_eq!(
         timeout(STEP, pending)
             .await
@@ -173,110 +134,182 @@ async fn confirmation_waits_for_an_active_visitor_and_pending_opens_end() {
             .err(),
         Some(OpenTunnelStreamError::Closed)
     );
+    sleep(Duration::from_millis(100)).await;
     assert!(
-        timeout(Duration::from_millis(100), withdrawal.recv_response())
-            .await
-            .is_err(),
+        !endpoint.withdrawal_confirmed(),
         "an active Visitor keeps the connection from quiescence"
     );
 
     finish_visitor(remote, local).await;
-    expect_confirmed(&mut withdrawal).await;
-}
-
-#[tokio::test]
-async fn duplicates_share_quiescence_and_never_extend_the_close_timeout() {
-    let (_fixture, relay, mut endpoint) = pair(4).await;
-    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
-    let mut sender = endpoint.send_request_for_test();
-    let mut first = send_withdrawal(&mut sender).await;
-    let mut second = send_withdrawal(&mut sender).await;
-    wait_until_withdrawn(&relay).await;
-
-    finish_visitor(remote, local).await;
-    expect_confirmed(&mut first).await;
-    let confirmed_at = Instant::now();
-    expect_confirmed(&mut second).await;
-
-    sleep(fast_timing().post_quiescence_close / 2).await;
-    let mut late = send_withdrawal(&mut sender).await;
-    expect_confirmed(&mut late).await;
-
-    timeout(STEP, relay.closed()).await.expect("Relay closes");
-    let elapsed = confirmed_at.elapsed();
-    assert!(
-        elapsed < fast_timing().post_quiescence_close + Duration::from_millis(150),
-        "a late duplicate extended the close timeout: {elapsed:?}"
+    assert_eq!(
+        timeout(STEP, withdrawal)
+            .await
+            .expect("withdrawal finishes")
+            .expect("task"),
+        WithdrawalOutcome::Confirmed
     );
 }
 
 #[tokio::test]
 async fn relay_closes_a_quiescent_connection_the_endpoint_leaves_open() {
-    let (_fixture, _relay, endpoint) = pair(4).await;
-    let mut sender = endpoint.send_request_for_test();
-    let mut withdrawal = send_withdrawal(&mut sender).await;
-    expect_confirmed(&mut withdrawal).await;
-    let confirmed_at = Instant::now();
+    let fixture = Fixture::new().expect("fixture");
+    let (relay, mut endpoint) = relay_with_raw_endpoint(&fixture).await;
+    endpoint.control.write(WITHDRAW).await;
+    assert_eq!(endpoint.control.read_message().await, ControlMessage::Drain);
+    let drained_at = Instant::now();
 
-    let error = timeout(STEP, endpoint.closed())
+    let closed = timeout(STEP, endpoint.session.closed())
         .await
         .expect("Relay enforces the close");
-    let elapsed = confirmed_at.elapsed();
+    let elapsed = drained_at.elapsed();
     assert!(
-        elapsed >= fast_timing().post_quiescence_close - Duration::from_millis(20),
+        elapsed >= fast_timing().post_quiescence_close - Duration::from_millis(50),
         "closed too early: {elapsed:?}"
     );
+    assert_eq!(session_code(&closed), Some(0), "{closed:?}");
+    drop(relay);
+}
+
+#[tokio::test]
+async fn the_backstop_runs_even_when_the_endpoint_stops_reading() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay, mut endpoint) = relay_with_raw_endpoint(&fixture).await;
+    // Never read `drain`: the backstop starts when it is queued, not when it is written.
+    endpoint.control.write(WITHDRAW).await;
+    let closed = timeout(STEP, relay.closed())
+        .await
+        .expect("Relay closes without the Endpoint reading");
+    assert!(clean_close(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_second_withdraw_is_a_protocol_failure() {
+    let fixture = Fixture::new().expect("fixture");
+    let (_relay, mut endpoint) = relay_with_raw_endpoint(&fixture).await;
+    endpoint.control.write(WITHDRAW).await;
+    endpoint.control.write(WITHDRAW).await;
+    let closed = timeout(STEP, endpoint.session.closed())
+        .await
+        .expect("Relay closes");
+    assert_eq!(session_code(&closed), Some(1), "{closed:?}");
+}
+
+#[tokio::test]
+async fn the_endpoint_sends_exactly_one_withdraw() {
+    let fixture = Fixture::new().expect("fixture");
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let first = tokio::spawn(endpoint.withdrawal());
+    let second = tokio::spawn(endpoint.withdrawal());
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    assert!(
+        timeout(
+            Duration::from_millis(100),
+            read_control(&mut relay.control.recv, &mut relay.control.line)
+        )
+        .await
+        .is_err(),
+        "no second withdraw"
+    );
+    relay.control.send(&ControlMessage::Drain).await;
+    for withdrawal in [first, second] {
+        assert_eq!(
+            timeout(STEP, withdrawal)
+                .await
+                .expect("finishes")
+                .expect("task"),
+            WithdrawalOutcome::Confirmed
+        );
+    }
+    let closed = timeout(STEP, relay.session.closed())
+        .await
+        .expect("Endpoint closes");
+    assert_eq!(session_code(&closed), Some(0), "{closed:?}");
+}
+
+#[tokio::test]
+async fn drain_confirms_a_withdrawal_whenever_it_arrives() {
+    let fixture = Fixture::new().expect("fixture");
+
+    // `drain` before the withdrawal: nothing is sent and the withdrawal confirms at once.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    relay.control.send(&ControlMessage::Drain).await;
+    // A drain with no withdrawal is an ordinary drain: the idle Endpoint closes with code 0.
+    let closed = timeout(STEP, relay.session.closed())
+        .await
+        .expect("drained Endpoint closes");
+    assert_eq!(session_code(&closed), Some(0), "{closed:?}");
+    assert!(
+        !endpoint.withdrawal_confirmed(),
+        "no withdrawal was started"
+    );
     assert_eq!(
-        application_close_code(&error),
-        Some(Code::H3_NO_ERROR.value())
+        timeout(STEP, endpoint.withdrawal())
+            .await
+            .expect("finishes"),
+        WithdrawalOutcome::Confirmed
+    );
+    assert!(
+        matches!(
+            relay.control.read().await,
+            ControlRead::Ended | ControlRead::Failed
+        ),
+        "no withdraw follows drain"
+    );
+
+    // `drain` racing the `withdraw` write.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let (_, withdrawal) = tokio::join!(
+        relay.control.send(&ControlMessage::Drain),
+        endpoint.withdrawal()
+    );
+    assert_eq!(withdrawal, WithdrawalOutcome::Confirmed);
+
+    // `drain` after the `withdraw`.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    relay.control.send(&ControlMessage::Drain).await;
+    assert_eq!(
+        timeout(STEP, withdrawal)
+            .await
+            .expect("finishes")
+            .expect("task"),
+        WithdrawalOutcome::Confirmed
     );
 }
 
 #[tokio::test]
-async fn invalid_withdrawal_requests_get_bodyless_statuses_and_do_not_commit() {
-    let (_fixture, relay, endpoint) = pair(4).await;
-    let mut sender = endpoint.send_request_for_test();
+async fn control_violations_during_withdrawal_are_protocol_failures() {
+    let fixture = Fixture::new().expect("fixture");
 
-    let (response, _) = raw_request(&mut sender, Method::GET, &withdrawal_uri()).await;
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(response.headers()[header::ALLOW], "PUT");
-
-    let (response, _) = raw_request(
-        &mut sender,
-        Method::PUT,
-        &format!("https://other.example.test{TUNNEL_WITHDRAWAL_PATH}"),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-
-    let (response, _) = raw_request(
-        &mut sender,
-        Method::PUT,
-        &format!("https://{RELAY_NAME}/v1/tunnel/withdrawals"),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    let request = Request::put(withdrawal_uri()).body(()).expect("request");
-    let mut with_content = sender.send_request(request).await.expect("request opens");
-    with_content
-        .send_data(Bytes::from_static(b"x"))
-        .await
-        .expect("content sent");
-    with_content.finish().await.expect("request ends");
-    let response = timeout(STEP, with_content.recv_response())
-        .await
-        .expect("400 arrives")
-        .expect("valid response");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    sleep(Duration::from_millis(50)).await;
-    assert!(relay.accepts_visitors());
-    drop(
-        relay
-            .open_tunnel_stream(STEP)
+    // The Relay breaks the protocol: the Endpoint closes with code 1.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    relay.control.send(&ControlMessage::Withdraw).await;
+    assert_eq!(
+        timeout(STEP, withdrawal)
             .await
-            .expect("still eligible"),
+            .expect("finishes")
+            .expect("task"),
+        WithdrawalOutcome::ProtocolFailure(ProtocolFailure::Relay("unexpected-control-message"))
+    );
+    let closed = timeout(STEP, relay.session.closed())
+        .await
+        .expect("Endpoint closes");
+    assert_eq!(session_code(&closed), Some(1), "{closed:?}");
+
+    // No peer acts on a received code: a Relay close with code 1 is connection loss.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    relay.session.close(1, b"protocol error");
+    assert_eq!(
+        timeout(STEP, withdrawal)
+            .await
+            .expect("finishes")
+            .expect("task"),
+        WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::ConnectionLost)
     );
 }
 
@@ -295,9 +328,9 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
     .await
     .expect("credit converges");
 
-    // Withdrawal stops replenishment, but offered credit stays reserved until the Relay
-    // confirms: a Visitor it commits first must still find its permit, even if a sibling is
-    // waiting on the budget and the withdrawal request has not been sent yet.
+    // Withdrawal stops replenishment, but offered credit stays reserved until `drain` confirms:
+    // a Visitor the Relay commits first must still find its permit, even if a sibling is waiting
+    // on the budget and `withdraw` has not been sent yet.
     let withdrawal = endpoint.withdrawal();
     let mut sibling = Box::pin(budget.clone().acquire_owned());
     assert!(
@@ -322,7 +355,7 @@ async fn withdrawal_releases_idle_credit_and_confirms_after_local_visitors_finis
         .expect("withdrawal finishes")
         .expect("task");
     assert_eq!(outcome, WithdrawalOutcome::Confirmed);
-    // The Endpoint closes right after 204, well before the Relay's post-quiescence close.
+    // The Endpoint closes right after `drain`, well before the Relay's backstop close.
     timeout(fast_timing().post_quiescence_close / 2, relay.closed())
         .await
         .expect("the Endpoint closes the connection");
@@ -349,7 +382,7 @@ async fn a_received_confirmation_is_recorded_before_local_visitors_finish() {
         }
     })
     .await
-    .expect("204 is recorded at once");
+    .expect("`drain` is recorded at once");
     assert!(
         !withdrawal.is_finished(),
         "the local lease is still draining"
@@ -385,219 +418,4 @@ async fn revocation_during_withdrawal_leaves_the_drain_unconfirmed() {
         outcome,
         WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::ConnectionLost)
     );
-}
-
-#[tokio::test]
-async fn relay_goaway_leaves_a_later_withdrawal_unconfirmed() {
-    let (_fixture, relay, mut endpoint) = pair(4).await;
-    let (remote, local) = active_visitor(&relay, &mut endpoint).await;
-    let relay = Arc::new(relay);
-    let shutdown = tokio::spawn({
-        let relay = relay.clone();
-        async move { relay.shutdown(STEP).await }
-    });
-    timeout(STEP, async {
-        while relay.open_tunnel_stream(STEP).await.err() != Some(OpenTunnelStreamError::Closed) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("GOAWAY sent");
-    // Give the Endpoint time to process GOAWAY before it withdraws.
-    sleep(Duration::from_millis(50)).await;
-
-    let outcome = timeout(STEP, endpoint.withdrawal())
-        .await
-        .expect("withdrawal finishes");
-    assert_eq!(
-        outcome,
-        WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::RequestsForbidden)
-    );
-    drop((remote, local));
-    timeout(STEP, shutdown)
-        .await
-        .expect("shutdown")
-        .expect("task");
-}
-
-/// Scripted response to one withdrawal request.
-#[derive(Clone, Copy)]
-enum Scripted {
-    Status(StatusCode),
-    /// Cancel the request without any response.
-    Reset,
-    /// A `204` that carries content.
-    ConfirmationWithContent,
-    /// A `204` with a prohibited nonzero `content-length` and no content.
-    ConfirmationWithLength,
-}
-
-/// A raw Relay that passes the gate, accepts the session and answers withdrawals from `script`.
-async fn scripted_endpoint(
-    script: Vec<Scripted>,
-) -> (EndpointTunnel, Arc<AtomicUsize>, JoinHandle<()>) {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let withdrawals = Arc::new(AtomicUsize::new(0));
-    let observed = withdrawals.clone();
-    let task = tokio::spawn(async move {
-        let _fixture = fixture;
-        let core = raw_relay(relay_connection).await;
-        let (mut driver, acceptor) = h3_webtransport::server::new(core, Default::default());
-        let mut retained = Vec::new();
-        let mut sessions = Vec::new();
-        while let Ok(Some(resolver)) = driver.accept().await {
-            let Ok((request, mut stream)) = resolver.resolve_request().await else {
-                continue;
-            };
-            if request.method() == Method::GET {
-                respond_events(
-                    &mut stream,
-                    &TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse(),
-                )
-                .await;
-                retained.push(stream);
-            } else if request.method() == Method::CONNECT {
-                sessions.push(acceptor.accept(request, stream).await.expect("session"));
-            } else {
-                let index = observed.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.recv_data().await;
-                match script[index] {
-                    Scripted::Status(status) => {
-                        let response = Response::builder()
-                            .status(status)
-                            .body(())
-                            .expect("response");
-                        stream.send_response(response).await.expect("response sent");
-                        stream.finish().await.expect("response FIN");
-                    }
-                    Scripted::Reset => stream.stop_stream(Code::H3_REQUEST_CANCELLED),
-                    Scripted::ConfirmationWithContent => {
-                        let response = Response::builder()
-                            .status(StatusCode::NO_CONTENT)
-                            .body(())
-                            .expect("response");
-                        stream.send_response(response).await.expect("response sent");
-                        let _ = stream.send_data(Bytes::from_static(b"x")).await;
-                        let _ = stream.finish().await;
-                    }
-                    Scripted::ConfirmationWithLength => {
-                        let response = Response::builder()
-                            .status(StatusCode::NO_CONTENT)
-                            .header(header::CONTENT_LENGTH, "1")
-                            .body(())
-                            .expect("response");
-                        stream.send_response(response).await.expect("response sent");
-                        let _ = stream.finish().await;
-                    }
-                }
-                retained.push(stream);
-            }
-        }
-    });
-    let endpoint = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
-    )
-    .await
-    .expect("Endpoint establishes");
-    (endpoint, withdrawals, task)
-}
-
-#[tokio::test]
-async fn endpoint_retries_once_after_a_response_less_failure_or_408() {
-    for (script, expected, attempts) in [
-        (
-            vec![Scripted::Reset, Scripted::Status(StatusCode::NO_CONTENT)],
-            WithdrawalOutcome::Confirmed,
-            2,
-        ),
-        (
-            vec![
-                Scripted::Status(StatusCode::REQUEST_TIMEOUT),
-                Scripted::Status(StatusCode::NO_CONTENT),
-            ],
-            WithdrawalOutcome::Confirmed,
-            2,
-        ),
-        (
-            vec![Scripted::Reset, Scripted::Reset],
-            WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::RetryExhausted),
-            2,
-        ),
-        (
-            vec![
-                Scripted::Status(StatusCode::REQUEST_TIMEOUT),
-                Scripted::Status(StatusCode::REQUEST_TIMEOUT),
-            ],
-            WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::RetryExhausted),
-            2,
-        ),
-        (
-            vec![
-                Scripted::Reset,
-                Scripted::Status(StatusCode::REQUEST_TIMEOUT),
-            ],
-            WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::RetryExhausted),
-            2,
-        ),
-    ] {
-        let (endpoint, withdrawals, task) = scripted_endpoint(script).await;
-        let outcome = timeout(STEP, endpoint.withdrawal())
-            .await
-            .expect("withdrawal finishes");
-        assert_eq!(outcome, expected);
-        assert_eq!(withdrawals.load(Ordering::SeqCst), attempts);
-        timeout(STEP, endpoint.closed())
-            .await
-            .expect("Endpoint closes");
-        task.abort();
-    }
-}
-
-#[tokio::test]
-async fn endpoint_maps_explicit_rejections_and_malformed_confirmations_to_protocol_failures() {
-    for (scripted, expected) in [
-        (
-            Scripted::Status(StatusCode::BAD_REQUEST),
-            ProtocolFailure::Status(400),
-        ),
-        (
-            Scripted::Status(StatusCode::NOT_FOUND),
-            ProtocolFailure::Status(404),
-        ),
-        (
-            Scripted::Status(StatusCode::METHOD_NOT_ALLOWED),
-            ProtocolFailure::Status(405),
-        ),
-        (
-            Scripted::Status(StatusCode::MISDIRECTED_REQUEST),
-            ProtocolFailure::Status(421),
-        ),
-        (
-            Scripted::Status(StatusCode::OK),
-            ProtocolFailure::Status(200),
-        ),
-        (
-            Scripted::ConfirmationWithContent,
-            ProtocolFailure::MalformedConfirmation,
-        ),
-        (
-            Scripted::ConfirmationWithLength,
-            ProtocolFailure::MalformedConfirmation,
-        ),
-    ] {
-        let (endpoint, withdrawals, task) = scripted_endpoint(vec![scripted]).await;
-        let outcome = timeout(STEP, endpoint.withdrawal())
-            .await
-            .expect("withdrawal finishes");
-        assert_eq!(outcome, WithdrawalOutcome::ProtocolFailure(expected));
-        assert_eq!(withdrawals.load(Ordering::SeqCst), 1, "never retried");
-        timeout(STEP, endpoint.closed())
-            .await
-            .expect("Endpoint closes");
-        task.abort();
-    }
 }

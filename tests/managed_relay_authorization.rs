@@ -613,7 +613,7 @@ async fn managed_relay_authorization_apply_controls_traffic_and_readiness() {
     harness.shutdown().await;
 }
 
-/// Open a Tunnel connection as `identity` and follow its event-stream snapshots.
+/// Open a Tunnel connection as `identity` and follow its control-stream snapshots.
 async fn connect_event_follower(
     harness: &ManagedRelayHarness,
     identity: &GeneratedEndpointIdentity,

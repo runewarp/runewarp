@@ -1,28 +1,33 @@
-//! Loopback tests for HTTP/3 Tunnel connections.
+//! Loopback tests for WebTransport Tunnel connections.
 //!
-//! Each test runs a real Quinn/rustls connection with required mTLS. Raw `h3` peers stand in for
-//! the other side where a test needs to observe or violate the wire contract.
+//! Each test runs a real Quinn/rustls connection with required mTLS. Raw WebTransport peers built
+//! on `web-transport-quinn` stand in for the other side where a test needs to observe or violate
+//! the wire contract.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
-use futures_util::future::poll_fn;
-use h3::error::Code;
-use http::{Method, Request, Response, StatusCode, header};
 use quinn::{ConnectionError, Endpoint};
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::BufReader;
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use web_transport_quinn::proto::{
+    ConnectError as ProtoConnectError, ConnectRequest, ConnectResponse, Setting, Settings,
+    VarInt as ProtoVarInt,
+};
+use web_transport_quinn::{SessionError, WebTransportError};
 
+use super::control::{
+    ControlMessage, ControlRead, KIND_CONTROL, kind_prefix, read_control, read_varint,
+};
 use super::events::{RelayRuntimeGeneration, TunnelEventState};
 use super::{
-    EndpointTunnel, RelayTunnel, TUNNEL_EVENTS_PATH, TunnelError, TunnelTiming,
+    EndpointTunnel, RelayTunnel, TUNNEL_PATH, TunnelError, TunnelTiming,
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
 };
 use crate::quic::StaticEndpointIdentityAdmission;
@@ -30,6 +35,7 @@ use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
 use crate::{EndpointIdentity, RelayHostname, generate_endpoint_identity};
 
 mod candidates;
+mod control;
 mod sessions;
 mod snapshots;
 mod streams;
@@ -38,19 +44,9 @@ mod withdrawal;
 const RELAY_NAME: &str = "tunnel.example.test";
 const STEP: Duration = Duration::from_secs(2);
 
-type RawServerConnection = h3::server::Connection<h3_quinn::Connection, Bytes>;
-type RawServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type RawSendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type RawClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-
 fn fast_timing() -> TunnelTiming {
     TunnelTiming {
-        request_deadline: Duration::from_secs(1),
-        keepalive_comment_interval: Duration::from_millis(50),
-        blocked_write_deadline: Duration::from_secs(1),
         initial_state_deadline: Duration::from_millis(300),
-        silence_deadline: Duration::from_millis(300),
-        resubscribe_delay: Duration::from_millis(20),
         post_quiescence_close: Duration::from_millis(300),
     }
 }
@@ -66,6 +62,14 @@ fn relay_hostname() -> RelayHostname {
 
 fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+fn tunnel_url(authority: &str, path: &str) -> url::Url {
+    url::Url::parse(&format!("https://{authority}{path}")).expect("valid URL")
+}
+
+fn current(generation: RelayRuntimeGeneration) -> ControlMessage {
+    ControlMessage::Snapshot(TunnelEventState::current(generation))
 }
 
 /// Relay and Endpoint material plus endpoints for authenticated loopback connections.
@@ -205,103 +209,307 @@ async fn establish_pair(
     )
 }
 
-/// HTTP/3 application close code of a closed connection.
-fn application_close_code(error: &ConnectionError) -> Option<u64> {
+/// WebTransport session close code a peer reported, from its capsule or its mapped QUIC close.
+fn session_code(error: &SessionError) -> Option<u32> {
     match error {
-        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        SessionError::WebTransportError(WebTransportError::Closed(code, _)) => Some(*code),
+        SessionError::ConnectionError(error) => connection_code(error),
         _ => None,
     }
 }
 
-async fn raw_endpoint(connection: quinn::Connection) -> (RawSendRequest, JoinHandle<()>) {
-    let (mut driver, send_request) = h3::client::builder()
-        .enable_webtransport(true)
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_webtransport_sessions(1)
-        .webtransport_drafts([h3::ext::WebTransportDraft::Draft07])
-        .build(h3_quinn::Connection::new(connection))
-        .await
-        .expect("raw h3 client");
-    let driver = tokio::spawn(async move {
-        let _ = poll_fn(|context| driver.poll_close(context)).await;
-    });
-    (send_request, driver)
+/// WebTransport session close code carried by a peer's mapped QUIC application close.
+fn connection_code(error: &ConnectionError) -> Option<u32> {
+    match error {
+        ConnectionError::ApplicationClosed(close) => {
+            web_transport_quinn::proto::error_from_http3(close.error_code.into_inner())
+        }
+        _ => None,
+    }
 }
 
-async fn raw_relay(connection: quinn::Connection) -> RawServerConnection {
-    h3::server::builder()
-        .enable_webtransport(true)
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_webtransport_sessions(1)
-        .webtransport_drafts([h3::ext::WebTransportDraft::Draft07])
-        .build(h3_quinn::Connection::new(connection))
-        .await
-        .expect("raw h3 server")
+/// Whether a connection ended as an orderly close: session code 0, or a local close after the
+/// peer's code-0 capsule.
+fn clean_close(error: &ConnectionError) -> bool {
+    matches!(error, ConnectionError::LocallyClosed) || connection_code(error) == Some(0)
 }
 
-async fn raw_request(
-    send_request: &mut RawSendRequest,
-    method: Method,
-    uri: &str,
-) -> (Response<()>, RawClientStream) {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(())
-        .expect("valid request");
-    let mut stream = send_request
-        .send_request(request)
-        .await
-        .expect("request opens");
-    stream.finish().await.expect("request ends");
-    let response = timeout(STEP, stream.recv_response())
-        .await
-        .expect("response arrives")
-        .expect("valid response");
-    (response, stream)
+/// One side of a raw Tunnel control stream with a cancel-safe line buffer.
+struct RawControl {
+    send: web_transport_quinn::SendStream,
+    recv: BufReader<web_transport_quinn::RecvStream>,
+    line: Vec<u8>,
 }
 
-/// Read DATA until the next blank-line event boundary, or `None` at FIN.
-async fn read_event_block(stream: &mut RawClientStream) -> Option<String> {
-    let mut block = String::new();
-    while !block.ends_with("\n\n") {
-        let mut chunk = timeout(STEP, stream.recv_data())
+impl RawControl {
+    fn new(send: web_transport_quinn::SendStream, recv: web_transport_quinn::RecvStream) -> Self {
+        Self {
+            send,
+            recv: BufReader::new(recv),
+            line: Vec::new(),
+        }
+    }
+
+    async fn write(&mut self, bytes: &[u8]) {
+        self.send.write_all(bytes).await.expect("control write");
+    }
+
+    async fn send(&mut self, message: &ControlMessage) {
+        self.write(&message.encode()).await;
+    }
+
+    async fn read(&mut self) -> ControlRead {
+        timeout(STEP, read_control(&mut self.recv, &mut self.line))
             .await
-            .expect("event data arrives")
-            .expect("event stream stays valid")?;
-        block.push_str(
-            std::str::from_utf8(&chunk.copy_to_bytes(chunk.remaining())).expect("UTF-8 events"),
+            .expect("control line arrives")
+    }
+
+    async fn read_message(&mut self) -> ControlMessage {
+        match self.read().await {
+            ControlRead::Message(message) => message,
+            other => panic!("expected a control message, got {other:?}"),
+        }
+    }
+}
+
+/// A raw Relay peer: an accepted CONNECT and the Endpoint's control stream, kind already read.
+struct RawRelay {
+    session: web_transport_quinn::Session,
+    control: RawControl,
+}
+
+impl RawRelay {
+    /// Accept CONNECT and the control stream on `connection`, without sending a snapshot.
+    async fn accept(connection: quinn::Connection) -> Self {
+        let request = timeout(STEP, web_transport_quinn::Request::accept(connection))
+            .await
+            .expect("CONNECT arrives")
+            .expect("valid CONNECT");
+        let session = request.ok().await.expect("session accepted");
+        let (send, mut recv) = timeout(STEP, session.accept_bi())
+            .await
+            .expect("control stream arrives")
+            .expect("control stream");
+        assert_eq!(
+            read_varint(&mut recv).await.expect("kind"),
+            KIND_CONTROL,
+            "the first Endpoint stream is the control stream"
+        );
+        Self {
+            session,
+            control: RawControl::new(send, recv),
+        }
+    }
+}
+
+/// A raw Endpoint peer: an open session and control stream, kind already written.
+struct RawEndpoint {
+    session: web_transport_quinn::Session,
+    control: RawControl,
+}
+
+impl RawEndpoint {
+    async fn connect(connection: quinn::Connection) -> Self {
+        let session = timeout(
+            STEP,
+            web_transport_quinn::Session::connect(connection, tunnel_url(RELAY_NAME, TUNNEL_PATH)),
+        )
+        .await
+        .expect("CONNECT answered")
+        .expect("session accepted");
+        let (mut send, recv) = session.open_bi().await.expect("control stream");
+        send.write_all(&kind_prefix(KIND_CONTROL))
+            .await
+            .expect("control kind");
+        Self {
+            session,
+            control: RawControl::new(send, recv),
+        }
+    }
+
+    /// Connect and read the Relay's first snapshot.
+    async fn joined(connection: quinn::Connection) -> (Self, TunnelEventState) {
+        let mut endpoint = Self::connect(connection).await;
+        let ControlMessage::Snapshot(state) = endpoint.control.read_message().await else {
+            panic!("the first Relay message is a snapshot");
+        };
+        (endpoint, state)
+    }
+}
+
+/// Establish a production Endpoint against `relay`'s raw side, which answers with `first`.
+async fn endpoint_against_raw_relay(
+    relay_connection: quinn::Connection,
+    endpoint_connection: quinn::Connection,
+    first: &ControlMessage,
+) -> (RawRelay, EndpointTunnel) {
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
+            no_credit(),
+            fast_timing(),
+        )
+        .await
+    });
+    let mut relay = RawRelay::accept(relay_connection).await;
+    relay.control.send(first).await;
+    let endpoint = timeout(STEP, endpoint)
+        .await
+        .expect("Endpoint establishes")
+        .expect("task")
+        .expect("Endpoint passes the gate");
+    (relay, endpoint)
+}
+
+/// The WebTransport bidirectional stream header for session 0: signal `0x41`, then the CONNECT
+/// stream ID.
+const SESSION_ZERO_BIDI: [u8; 3] = [0x40, 0x41, 0x00];
+
+/// SETTINGS a `web-transport-quinn` peer sends: draft-07 and earlier, one session, 16 KiB headers.
+fn crate_settings() -> Settings {
+    let mut settings = Settings::default();
+    settings.enable_webtransport(1);
+    settings
+}
+
+/// SETTINGS of a peer that knows only WebTransport draft-02.
+fn draft02_settings() -> Settings {
+    let mut settings = Settings::default();
+    for (id, value) in [(0x06, 16_384), (0x33, 1), (0xff_d277, 1), (0x2b60_3742, 1)] {
+        settings.insert(
+            Setting(ProtoVarInt::from_u32(id)),
+            ProtoVarInt::from_u32(value),
         );
     }
-    Some(block)
+    settings
 }
 
-async fn accept_raw_request(
-    connection: &mut RawServerConnection,
-) -> (Request<()>, RawServerStream) {
-    let resolver = timeout(STEP, connection.accept())
-        .await
-        .expect("request arrives")
-        .expect("connection stays open")
-        .expect("request stream");
-    resolver.resolve_request().await.expect("valid request")
+/// A HEADERS frame carrying a WebTransport CONNECT to `url`.
+fn connect_frame(url: url::Url) -> Vec<u8> {
+    let mut frame = Vec::new();
+    ConnectRequest::new(url)
+        .encode(&mut frame)
+        .expect("valid CONNECT");
+    frame
 }
 
-async fn respond_events(stream: &mut RawServerStream, body: &[u8]) {
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(())
+/// A HEADERS frame carrying a CONNECT response with `status`.
+fn response_frame(status: http::StatusCode) -> Vec<u8> {
+    let mut frame = Vec::new();
+    ConnectResponse::new(status)
+        .encode(&mut frame)
         .expect("valid response");
-    stream.send_response(response).await.expect("response sent");
-    if !body.is_empty() {
-        stream
-            .send_data(Bytes::copy_from_slice(body))
-            .await
-            .expect("event data sent");
+    frame
+}
+
+/// A HEADERS frame whose declared field section is one byte over the 16 KiB bound.
+fn oversized_headers_frame() -> Vec<u8> {
+    let length = 16 * 1024 + 1;
+    let mut frame = vec![0x01];
+    ProtoVarInt::from_u32(length).encode(&mut frame);
+    frame.resize(frame.len() + length as usize, 0);
+    frame
+}
+
+/// A peer outside `web-transport-quinn` that drives HTTP/3 SETTINGS, CONNECT and WebTransport
+/// stream headers by hand.
+struct RawH3 {
+    connection: quinn::Connection,
+    _settings: quinn::SendStream,
+    connect_send: quinn::SendStream,
+    connect_recv: quinn::RecvStream,
+}
+
+impl RawH3 {
+    async fn send_settings(
+        connection: &quinn::Connection,
+        settings: &Settings,
+    ) -> quinn::SendStream {
+        let mut send = connection.open_uni().await.expect("HTTP/3 control stream");
+        settings.write(&mut send).await.expect("SETTINGS");
+        send
     }
+
+    /// As a client: send `settings`, then the CONNECT `frame` on stream 0.
+    async fn connect(connection: quinn::Connection, settings: &Settings, frame: &[u8]) -> Self {
+        let settings = Self::send_settings(&connection, settings).await;
+        let (mut connect_send, connect_recv) = connection.open_bi().await.expect("CONNECT stream");
+        assert_eq!(connect_send.id().index(), 0, "CONNECT is stream 0");
+        connect_send.write_all(frame).await.expect("CONNECT");
+        Self {
+            connection,
+            _settings: settings,
+            connect_send,
+            connect_recv,
+        }
+    }
+
+    /// The peer's CONNECT response.
+    async fn response(&mut self) -> Result<ConnectResponse, ProtoConnectError> {
+        timeout(STEP, ConnectResponse::read(&mut self.connect_recv))
+            .await
+            .expect("CONNECT answered")
+    }
+
+    /// As a server: send `settings`, then read the peer's CONNECT.
+    async fn accept(connection: quinn::Connection, settings: &Settings) -> (Self, ConnectRequest) {
+        let settings = Self::send_settings(&connection, settings).await;
+        let (connect_send, mut connect_recv) = timeout(STEP, connection.accept_bi())
+            .await
+            .expect("CONNECT arrives")
+            .expect("CONNECT stream");
+        let request = ConnectRequest::read(&mut connect_recv)
+            .await
+            .expect("valid CONNECT");
+        (
+            Self {
+                connection,
+                _settings: settings,
+                connect_send,
+                connect_recv,
+            },
+            request,
+        )
+    }
+
+    async fn respond(&mut self, frame: &[u8]) {
+        self.connect_send.write_all(frame).await.expect("response");
+    }
+
+    /// Open a session-0 bidirectional stream that starts with `kind`.
+    async fn open(&self, kind: u64) -> (quinn::SendStream, quinn::RecvStream) {
+        let (mut send, recv) = self.connection.open_bi().await.expect("stream credit");
+        send.write_all(&SESSION_ZERO_BIDI).await.expect("header");
+        send.write_all(&kind_prefix(kind)).await.expect("kind");
+        (send, recv)
+    }
+
+    /// Accept a session-0 bidirectional stream and read its kind.
+    async fn accept_stream(&self) -> (quinn::SendStream, BufReader<quinn::RecvStream>, u64) {
+        let (send, recv) = timeout(STEP, self.connection.accept_bi())
+            .await
+            .expect("stream arrives")
+            .expect("stream");
+        let mut recv = BufReader::new(recv);
+        let mut header = [0; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut recv, &mut header)
+            .await
+            .expect("header");
+        assert_eq!(header, SESSION_ZERO_BIDI);
+        let kind = read_varint(&mut recv).await.expect("kind");
+        (send, recv, kind)
+    }
+}
+
+/// Read one control line from a raw stream.
+async fn raw_control_line(
+    recv: &mut BufReader<quinn::RecvStream>,
+    line: &mut Vec<u8>,
+) -> ControlRead {
+    timeout(STEP, read_control(recv, line))
+        .await
+        .expect("control line arrives")
 }
 
 #[tokio::test]
@@ -344,370 +552,165 @@ async fn resumed_connections_never_send_application_early_data() {
 }
 
 #[tokio::test]
-async fn endpoint_rejects_an_incompatible_event_stream_and_closes_the_connection() {
-    let generation = RelayRuntimeGeneration::generate();
+async fn endpoint_rejects_an_incompatible_first_line_and_closes_with_code_one() {
     let null_hint = format!(
-        "event: snapshot\ndata: {{\"generation\":\"{generation}\",\"replacement_generation\":null}}\n\n"
+        "{{\"type\":\"snapshot\",\"generation\":\"{}\",\"replacement_generation\":null}}\n",
+        RelayRuntimeGeneration::generate()
     );
-    for (body, reason) in [
-        (null_hint.into_bytes(), "malformed-state"),
+    for (line, reason) in [
+        (null_hint.into_bytes(), "malformed-control-message"),
+        (b"not json\n".to_vec(), "malformed-control-message"),
         (
-            b"event: other\ndata: {}\n\n".to_vec(),
-            "unexpected-event-type",
+            // A UUIDv4 is not a Relay runtime generation.
+            b"{\"type\":\"snapshot\",\"generation\":\"0b7e4a52-4c0f-4c9a-9d55-6a6f0e3b1c2d\"}\n"
+                .to_vec(),
+            "invalid-generation",
         ),
-        (b"data: \xff\n\n".to_vec(), "invalid-sse-framing"),
     ] {
         let fixture = Fixture::new().expect("fixture");
         let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-        let fake_relay = tokio::spawn(async move {
-            let mut connection = raw_relay(relay_connection.clone()).await;
-            let (_, mut stream) = accept_raw_request(&mut connection).await;
-            respond_events(&mut stream, &body).await;
-            let closed = relay_connection.closed().await;
-            drop((stream, connection));
-            closed
-        });
-
-        let result = EndpointTunnel::establish_with_timing(
-            endpoint_connection,
-            &relay_hostname(),
-            no_credit(),
-            fast_timing(),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(TunnelError::Incompatible(actual)) if actual == reason),
-            "{reason}: {:?}",
-            result.err()
-        );
-        let closed = timeout(STEP, fake_relay)
+        let endpoint = tokio::spawn(async move {
+            EndpointTunnel::establish_with_timing(
+                endpoint_connection,
+                &relay_hostname(),
+                no_credit(),
+                fast_timing(),
+            )
             .await
-            .expect("relay sees close")
-            .expect("fake relay task");
-        assert_eq!(
-            application_close_code(&closed),
-            Some(Code::H3_GENERAL_PROTOCOL_ERROR.value()),
-            "{reason}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn endpoint_rejects_a_non_event_stream_response() {
-    for (status, content_type, reason) in [
-        (
-            StatusCode::NOT_FOUND,
-            "text/event-stream",
-            "unexpected-status",
-        ),
-        (
-            StatusCode::OK,
-            "application/json",
-            "unexpected-content-type",
-        ),
-    ] {
-        let fixture = Fixture::new().expect("fixture");
-        let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-        let fake_relay = tokio::spawn(async move {
-            let mut connection = raw_relay(relay_connection.clone()).await;
-            let (_, mut stream) = accept_raw_request(&mut connection).await;
-            let response = Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, content_type)
-                .body(())
-                .expect("valid response");
-            stream.send_response(response).await.expect("response sent");
-            let _ = stream.finish().await;
-            let _ = relay_connection.closed().await;
-            drop(connection);
         });
+        let mut relay = RawRelay::accept(relay_connection).await;
+        relay.control.write(&line).await;
 
-        let result = EndpointTunnel::establish_with_timing(
-            endpoint_connection,
-            &relay_hostname(),
-            no_credit(),
-            fast_timing(),
-        )
-        .await;
-
+        let result = timeout(STEP, endpoint)
+            .await
+            .expect("rejects")
+            .expect("task");
         assert!(
             matches!(result, Err(TunnelError::Incompatible(actual)) if actual == reason),
             "{reason}: {:?}",
             result.err()
         );
-        fake_relay.abort();
+        let closed = timeout(STEP, relay.session.closed())
+            .await
+            .expect("Relay sees close");
+        assert_eq!(session_code(&closed), Some(1), "{reason}");
     }
 }
 
 #[tokio::test]
-async fn comment_keepalives_do_not_satisfy_the_gate() {
+async fn only_a_snapshot_passes_the_gate_and_unknown_lines_are_ignored() {
     let fixture = Fixture::new().expect("fixture");
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection.clone()).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, b": keepalive\n\n").await;
-        loop {
-            sleep(Duration::from_millis(50)).await;
-            if stream
-                .send_data(Bytes::from_static(b": keepalive\n\n"))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
+            no_credit(),
+            fast_timing(),
+        )
+        .await
     });
-
-    let result = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
-    )
-    .await;
-
+    let mut relay = RawRelay::accept(relay_connection).await;
+    relay
+        .control
+        .write(b"{\"type\":\"keepalive\",\"extra\":1}\n")
+        .await;
+    let result = timeout(STEP, endpoint)
+        .await
+        .expect("deadline")
+        .expect("task");
     assert!(
         matches!(result, Err(TunnelError::InitialStateTimeout)),
         "{:?}",
         result.err()
     );
-    fake_relay.abort();
-}
-
-#[tokio::test]
-async fn endpoint_resubscribes_after_an_end_or_silence_and_keeps_the_connection() {
-    let fixture = Fixture::new().expect("fixture");
-    let generation = RelayRuntimeGeneration::generate();
-    let state = TunnelEventState::current(generation).encode_sse();
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection).await;
-        // First subscription ends with FIN after its state.
-        let (_, mut first) = accept_raw_request(&mut connection).await;
-        respond_events(&mut first, &state).await;
-        first.finish().await.expect("first subscription ends");
-        let session = accept_raw_session(&mut connection).await;
-        // Second subscription goes silent after its state.
-        let (_, mut second) = accept_raw_request(&mut connection).await;
-        respond_events(&mut second, &state).await;
-        // Third subscription proves the Endpoint resubscribed after silence.
-        let (request, mut third) = accept_raw_request(&mut connection).await;
-        respond_events(&mut third, &state).await;
-        (request, connection, second, third, session)
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
-    )
-    .await
-    .expect("gate passes");
-
-    let (request, _connection, _second, _third, _session) =
-        timeout(Duration::from_secs(3), fake_relay)
-            .await
-            .expect("Endpoint resubscribes twice")
-            .expect("fake relay task");
-    assert_eq!(request.method(), Method::GET);
-    assert_eq!(request.uri().path(), TUNNEL_EVENTS_PATH);
-    assert_eq!(endpoint.relay_generation(), generation);
-    assert!(
-        timeout(Duration::from_millis(100), endpoint.closed())
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
-async fn endpoint_closes_when_the_generation_changes_on_one_connection() {
-    let fixture = Fixture::new().expect("fixture");
-    let first_state = TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse();
-    let second_state = TunnelEventState::current(RelayRuntimeGeneration::generate()).encode_sse();
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection.clone()).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, &first_state).await;
-        let session = accept_raw_session(&mut connection).await;
-        stream
-            .send_data(second_state)
-            .await
-            .expect("changed state sent");
-        let closed = relay_connection.closed().await;
-        drop((stream, session, connection));
-        closed
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
-    )
-    .await
-    .expect("gate passes");
-
-    let closed = timeout(STEP, fake_relay)
-        .await
-        .expect("Endpoint closes")
-        .expect("fake relay task");
     assert_eq!(
-        application_close_code(&closed),
-        Some(Code::H3_GENERAL_PROTOCOL_ERROR.value())
+        session_code(&timeout(STEP, relay.session.closed()).await.expect("closed")),
+        Some(0)
     );
+
+    // The same unknown line followed by a snapshot passes.
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let generation = RelayRuntimeGeneration::generate();
+    let endpoint = tokio::spawn(async move {
+        EndpointTunnel::establish_with_timing(
+            endpoint_connection,
+            &relay_hostname(),
+            no_credit(),
+            fast_timing(),
+        )
+        .await
+    });
+    let mut relay = RawRelay::accept(relay_connection).await;
+    relay
+        .control
+        .write(b"{\"type\":\"keepalive\",\"extra\":1}\n")
+        .await;
+    relay.control.send(&current(generation)).await;
+    let endpoint = timeout(STEP, endpoint)
+        .await
+        .expect("establishes")
+        .expect("task")
+        .expect("gate passes");
+    assert_eq!(endpoint.relay_generation(), generation);
+}
+
+#[tokio::test]
+async fn endpoint_closes_with_code_one_when_the_generation_changes_on_one_connection() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (mut relay, endpoint) = endpoint_against_raw_relay(
+        relay_connection,
+        endpoint_connection,
+        &current(RelayRuntimeGeneration::generate()),
+    )
+    .await;
+
+    relay
+        .control
+        .send(&current(RelayRuntimeGeneration::generate()))
+        .await;
+
+    let closed = timeout(STEP, relay.session.closed())
+        .await
+        .expect("Endpoint closes");
+    assert_eq!(session_code(&closed), Some(1));
     drop(endpoint);
 }
 
 #[tokio::test]
-async fn relay_sends_state_first_then_keepalives_and_supersedes_older_subscriptions() {
-    let fixture = Fixture::new().expect("fixture");
-    let generation = RelayRuntimeGeneration::generate();
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (relay, (mut send_request, _driver)) = tokio::join!(
-        RelayTunnel::establish_with_timing(
-            relay_connection,
-            relay_hostname(),
-            generation,
-            fast_timing(),
-        ),
-        raw_endpoint(endpoint_connection),
-    );
-    let _relay = relay.expect("relay establishes");
-    let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
-
-    let (response, mut first) = raw_request(&mut send_request, Method::GET, &uri).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .map(|value| value.as_bytes()),
-        Some(b"text/event-stream".as_slice())
-    );
-    let expected_state =
-        String::from_utf8(TunnelEventState::current(generation).encode_sse().to_vec())
-            .expect("UTF-8 state");
-    assert_eq!(
-        read_event_block(&mut first).await,
-        Some(expected_state.clone())
-    );
-    assert_eq!(
-        read_event_block(&mut first).await.as_deref(),
-        Some(": keepalive\n\n")
-    );
-
-    let (_, mut second) = raw_request(&mut send_request, Method::GET, &uri).await;
-    assert_eq!(read_event_block(&mut second).await, Some(expected_state));
-    // The superseded subscription ends with FIN after any in-flight keepalive.
-    let mut ended = false;
-    for _ in 0..4 {
-        if read_event_block(&mut first).await.is_none() {
-            ended = true;
-            break;
-        }
-    }
-    assert!(ended, "the older subscription should end");
-}
-
-#[tokio::test]
-async fn relay_answers_other_requests_with_bodyless_statuses() {
+async fn shutdown_seals_placement_sends_drain_and_closes_cleanly() {
     let fixture = Fixture::new().expect("fixture");
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (relay, (mut send_request, _driver)) = tokio::join!(
+    let (relay, (mut endpoint, _)) = tokio::join!(
         RelayTunnel::establish_with_timing(
             relay_connection,
             relay_hostname(),
             RelayRuntimeGeneration::generate(),
             fast_timing(),
         ),
-        raw_endpoint(endpoint_connection),
+        RawEndpoint::joined(endpoint_connection),
     );
-    let _relay = relay.expect("relay establishes");
+    let relay = Arc::new(relay.expect("Relay establishes"));
 
-    for (method, uri, status, allow) in [
-        (
-            Method::GET,
-            "https://other.example.test/v1/tunnel/events",
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-        ),
-        (
-            Method::GET,
-            "https://tunnel.example.test/v1/unknown",
-            StatusCode::NOT_FOUND,
-            None,
-        ),
-        (
-            Method::PUT,
-            "https://tunnel.example.test/v1/tunnel/events",
-            StatusCode::METHOD_NOT_ALLOWED,
-            Some("GET"),
-        ),
-    ] {
-        let (response, mut stream) = raw_request(&mut send_request, method, uri).await;
+    let shutdown = tokio::spawn({
+        let relay = relay.clone();
+        async move { relay.shutdown(STEP).await }
+    });
+    assert!(matches!(
+        endpoint.control.read_message().await,
+        ControlMessage::Drain
+    ));
+    assert!(!relay.accepts_visitors(), "placement is sealed");
+    assert!(relay.open_tunnel_stream(STEP).await.is_err());
 
-        assert_eq!(response.status(), status, "{uri}");
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ALLOW)
-                .and_then(|value| value.to_str().ok()),
-            allow
-        );
-        let body = timeout(STEP, stream.recv_data())
-            .await
-            .expect("response ends")
-            .expect("valid response stream");
-        assert!(body.is_none(), "{uri} must be bodyless");
-    }
-}
-
-#[tokio::test]
-async fn shutdown_sends_goaway_ends_the_event_stream_and_closes_cleanly() {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (relay, (mut send_request, _driver)) = tokio::join!(
-        RelayTunnel::establish_with_timing(
-            relay_connection,
-            relay_hostname(),
-            RelayRuntimeGeneration::generate(),
-            fast_timing(),
-        ),
-        raw_endpoint(endpoint_connection.clone()),
-    );
-    let relay = relay.expect("relay establishes");
-    let uri = format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}");
-    let (_, mut events) = raw_request(&mut send_request, Method::GET, &uri).await;
-    assert!(read_event_block(&mut events).await.is_some());
-
-    let shutdown = tokio::spawn(async move { relay.shutdown(STEP).await });
-    let mut ended = false;
-    for _ in 0..4 {
-        if read_event_block(&mut events).await.is_none() {
-            ended = true;
-            break;
-        }
-    }
-    assert!(ended, "GOAWAY should end the event stream with FIN");
-
-    let after_goaway = Request::get(&uri).body(()).expect("valid request");
-    assert!(send_request.send_request(after_goaway).await.is_err());
-
+    // A drained Endpoint closes the session with code 0, which ends shutdown.
+    endpoint.session.close(0, b"drained");
     timeout(STEP, shutdown)
         .await
         .expect("shutdown finishes")
         .expect("shutdown task");
-    let closed = timeout(STEP, endpoint_connection.closed())
-        .await
-        .expect("connection closes");
-    assert_eq!(
-        application_close_code(&closed),
-        Some(Code::H3_NO_ERROR.value())
-    );
+    assert!(clean_close(&relay.closed().await));
 }
 
 #[tokio::test]
@@ -715,321 +718,17 @@ async fn dropping_either_handle_closes_the_connection_without_error() {
     let fixture = Fixture::new().expect("fixture");
     let (relay, endpoint) =
         establish_pair(&fixture, RelayRuntimeGeneration::generate(), no_credit()).await;
-
     drop(relay);
-
     let closed = timeout(STEP, endpoint.closed())
         .await
         .expect("connection closes");
-    assert_eq!(
-        application_close_code(&closed),
-        Some(Code::H3_NO_ERROR.value())
-    );
-}
+    assert_eq!(connection_code(&closed), Some(0));
 
-/// How a raw client sends one event-stream request after its HEADERS.
-struct RequestShape {
-    content_length: Option<&'static str>,
-    data: Option<&'static [u8]>,
-    trailers: bool,
-    finish: bool,
-}
-
-/// The Relay's answer: a final status, or a stream reset with its H3 code.
-#[derive(Debug, PartialEq)]
-enum RequestOutcome {
-    Status(StatusCode),
-    Reset(Code),
-}
-
-async fn send_shaped_events_request(
-    send_request: &mut RawSendRequest,
-    shape: &RequestShape,
-) -> RequestOutcome {
-    let mut request = Request::get(format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"));
-    if let Some(length) = shape.content_length {
-        request = request.header(header::CONTENT_LENGTH, length);
-    }
-    let mut stream = send_request
-        .send_request(request.body(()).expect("valid request"))
+    let (relay, endpoint) =
+        establish_pair(&fixture, RelayRuntimeGeneration::generate(), no_credit()).await;
+    drop(endpoint);
+    let closed = timeout(STEP, relay.closed())
         .await
-        .expect("request opens");
-    if let Some(data) = shape.data {
-        stream
-            .send_data(Bytes::from_static(data))
-            .await
-            .expect("request data sent");
-    }
-    if shape.trailers {
-        let mut trailers = http::HeaderMap::new();
-        trailers.insert("x-trailer", "1".parse().expect("valid header"));
-        stream.send_trailers(trailers).await.expect("trailers sent");
-    }
-    if shape.finish {
-        stream.finish().await.expect("request ends");
-    }
-    match timeout(Duration::from_secs(3), stream.recv_response())
-        .await
-        .expect("the Relay answers")
-    {
-        Ok(response) => RequestOutcome::Status(response.status()),
-        Err(h3::error::StreamError::RemoteTerminate { code, .. }) => RequestOutcome::Reset(code),
-        Err(error) => panic!("unexpected stream error: {error:?}"),
-    }
-}
-
-#[tokio::test]
-async fn event_stream_requests_must_be_complete_and_bodyless() {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (relay, (mut send_request, _driver)) = tokio::join!(
-        RelayTunnel::establish_with_timing(
-            relay_connection,
-            relay_hostname(),
-            RelayRuntimeGeneration::generate(),
-            fast_timing(),
-        ),
-        raw_endpoint(endpoint_connection),
-    );
-    let _relay = relay.expect("relay establishes");
-    let shape = |content_length, data, trailers, finish| RequestShape {
-        content_length,
-        data,
-        trailers,
-        finish,
-    };
-
-    for (label, request, expected) in [
-        (
-            "zero padded length",
-            shape(Some("00"), None, false, true),
-            RequestOutcome::Status(StatusCode::OK),
-        ),
-        (
-            "content without a length",
-            shape(None, Some(b"body"), false, true),
-            RequestOutcome::Status(StatusCode::BAD_REQUEST),
-        ),
-        (
-            "trailers",
-            shape(None, None, true, true),
-            RequestOutcome::Status(StatusCode::BAD_REQUEST),
-        ),
-        (
-            "positive declared length",
-            shape(Some("4"), Some(b"body"), false, true),
-            RequestOutcome::Status(StatusCode::BAD_REQUEST),
-        ),
-        (
-            "malformed length",
-            shape(Some("abc"), None, false, true),
-            RequestOutcome::Reset(Code::H3_MESSAGE_ERROR),
-        ),
-        (
-            "conflicting length lists",
-            shape(Some("0, 1"), None, false, true),
-            RequestOutcome::Reset(Code::H3_MESSAGE_ERROR),
-        ),
-        (
-            "content beyond a zero length",
-            shape(Some("0"), Some(b"body"), false, true),
-            RequestOutcome::Reset(Code::H3_MESSAGE_ERROR),
-        ),
-        (
-            "request never ends",
-            shape(None, None, false, false),
-            RequestOutcome::Status(StatusCode::REQUEST_TIMEOUT),
-        ),
-    ] {
-        assert_eq!(
-            send_shaped_events_request(&mut send_request, &request).await,
-            expected,
-            "{label}"
-        );
-    }
-}
-
-/// Read a QUIC varint without pulling bytes from the next HTTP/3 field.
-async fn read_varint(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> u64 {
-    use tokio::io::AsyncReadExt;
-    let mut first = [0];
-    stream.read_exact(&mut first).await.expect("varint starts");
-    let width = 1_usize << (first[0] >> 6);
-    let mut value = u64::from(first[0] & 0x3f);
-    for _ in 1..width {
-        let mut byte = [0];
-        stream.read_exact(&mut byte).await.expect("varint ends");
-        value = (value << 8) | u64::from(byte[0]);
-    }
-    value
-}
-
-async fn advertised_settings(
-    connection: &quinn::Connection,
-) -> std::collections::BTreeMap<u64, u64> {
-    timeout(STEP, async {
-        loop {
-            let mut stream = connection.accept_uni().await.expect("H3 uni stream");
-            if read_varint(&mut stream).await != 0 {
-                continue;
-            }
-            assert_eq!(read_varint(&mut stream).await, 4, "SETTINGS is first");
-            let length = read_varint(&mut stream).await;
-            assert!(length <= 1024, "bounded test SETTINGS payload");
-            let mut payload = vec![0; usize::try_from(length).expect("small length")];
-            stream
-                .read_exact(&mut payload)
-                .await
-                .expect("SETTINGS payload");
-            let mut payload = payload.as_slice();
-            let mut settings = std::collections::BTreeMap::new();
-            while !payload.is_empty() {
-                let id = read_varint(&mut payload).await;
-                let value = read_varint(&mut payload).await;
-                assert!(settings.insert(id, value).is_none(), "no duplicate setting");
-            }
-            return settings;
-        }
-    })
-    .await
-    .expect("SETTINGS arrive")
-}
-
-async fn advertised_header_bound(connection: &quinn::Connection) -> u64 {
-    *advertised_settings(connection)
-        .await
-        .get(&6)
-        .expect("header bound")
-}
-
-#[tokio::test]
-async fn both_peers_advertise_a_16_kib_header_section_bound() {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let relay = RelayTunnel::establish(
-        relay_connection,
-        relay_hostname(),
-        RelayRuntimeGeneration::generate(),
-    )
-    .await
-    .expect("Relay establishes");
-    assert_eq!(advertised_header_bound(&endpoint_connection).await, 16_384);
-    drop(relay);
-
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let endpoint = tokio::spawn(async move {
-        EndpointTunnel::establish(endpoint_connection, &relay_hostname(), no_credit()).await
-    });
-    assert_eq!(advertised_header_bound(&relay_connection).await, 16_384);
-    endpoint.abort();
-}
-
-#[tokio::test]
-async fn oversized_request_headers_are_bodyless_rejections_before_handler_spawn_and_allow_reuse() {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let relay = RelayTunnel::establish(
-        relay_connection,
-        relay_hostname(),
-        RelayRuntimeGeneration::generate(),
-    )
-    .await
-    .expect("Relay establishes");
-    // Send before polling the raw Endpoint driver, so its cached SETTINGS cannot prevent this
-    // deliberately over-limit request from reaching the Relay.
-    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(endpoint_connection))
-        .await
-        .expect("raw Endpoint");
-    let request = Request::get(format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"))
-        .header("x-padding", "a".repeat(16_384))
-        .body(())
-        .expect("valid request");
-    let mut stream = timeout(STEP, sender.send_request(request))
-        .await
-        .expect("request opens promptly")
-        .expect("raw Endpoint has not received SETTINGS");
-    stream.finish().await.expect("request FIN");
-    let driver = tokio::spawn(async move {
-        let _ = poll_fn(|context| driver.poll_close(context)).await;
-    });
-    let response = timeout(STEP, stream.recv_response())
-        .await
-        .expect("rejection arrives")
-        .expect("bodyless rejection response");
-    assert_eq!(
-        response.status(),
-        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
-    );
-    assert!(
-        timeout(STEP, stream.recv_data())
-            .await
-            .expect("response ends")
-            .expect("valid body")
-            .is_none()
-    );
-    assert_eq!(relay.handlers_spawned(), 0);
-
-    let (response, mut events) = raw_request(
-        &mut sender,
-        Method::GET,
-        &format!("https://{RELAY_NAME}{TUNNEL_EVENTS_PATH}"),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        read_event_block(&mut events)
-            .await
-            .expect("snapshot event")
-            .contains("event: snapshot")
-    );
-    assert_eq!(relay.handlers_spawned(), 1);
-    driver.abort();
-}
-
-#[tokio::test]
-async fn a_stalled_header_section_does_not_block_other_requests() {
-    let fixture = Fixture::new().expect("fixture");
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let relay = RelayTunnel::establish(
-        relay_connection,
-        relay_hostname(),
-        RelayRuntimeGeneration::generate(),
-    )
-    .await
-    .expect("Relay establishes");
-    let (mut stalled_send, _stalled_recv) =
-        endpoint_connection.open_bi().await.expect("raw stream");
-    // HEADERS type with no length or payload, kept open beyond the valid request's deadline.
-    stalled_send.write_all(&[1]).await.expect("partial HEADERS");
-    let (mut sender, driver) = raw_endpoint(endpoint_connection).await;
-    let (response, _) = timeout(
-        STEP,
-        raw_request(
-            &mut sender,
-            Method::GET,
-            &format!("https://{RELAY_NAME}/unknown"),
-        ),
-    )
-    .await
-    .expect("valid request finishes before the stalled header's five-second deadline");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(relay.handlers_spawned(), 1);
-    driver.abort();
-}
-
-/// Accept the mandatory session while a fake Relay exercises event-stream behavior.
-async fn accept_raw_session(connection: &mut RawServerConnection) -> RawServerStream {
-    let (request, mut stream) = accept_raw_request(connection).await;
-    assert_eq!(request.method(), Method::CONNECT);
-    assert_eq!(request.uri().path(), super::TUNNEL_SESSION_PATH);
-    stream
-        .send_response(
-            Response::builder()
-                .status(StatusCode::OK)
-                .body(())
-                .expect("response"),
-        )
-        .await
-        .expect("session accepted");
-    stream
+        .expect("connection closes");
+    assert_eq!(connection_code(&closed), Some(0));
 }

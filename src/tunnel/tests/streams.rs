@@ -221,7 +221,7 @@ async fn shutdown_seals_placement_and_lets_open_tunnel_streams_finish() {
         }
     })
     .await
-    .expect("GOAWAY seals new Visitor opens");
+    .expect("shutdown seals new Visitor opens");
 
     // The already-placed Visitor still completes in both directions.
     endpoint_stream.write_all(b"still").await.expect("sent");
@@ -354,9 +354,9 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_i
                 let relay = relay.clone();
                 async move { relay.shutdown(STEP).await }
             });
-            // Make the pending refill ready while shutdown and the DRAIN exchange run on other threads.
+            // Make the pending refill ready while shutdown and the drain exchange run on other threads.
             drop(refill);
-            // A retained Endpoint lease keeps the session alive while DRAIN releases only idle credit.
+            // A retained Endpoint lease keeps the session alive while drain releases only idle credit.
             wait_for_credit(&endpoint, 1, 0).await;
             // This exact count also detects an uncancelled refill reserving a released permit.
             assert_eq!(permits.available_permits(), total - 1);
@@ -399,7 +399,7 @@ async fn drain_releases_idle_credit_for_a_sibling_before_the_endpoint_finishes_i
             local
                 .read_to_end(&mut tail)
                 .await
-                .expect("original tail and FIN survive DRAIN");
+                .expect("original tail and FIN survive drain");
             assert_eq!(tail, b"final tail");
             let (read, write) = local.into_split();
             drop(read);
@@ -446,8 +446,14 @@ async fn graceful_shutdown_deadline_still_resets_an_endpoint_retaining_a_visitor
     timeout(STEP, relay.shutdown(Duration::from_millis(20)))
         .await
         .expect("original deadline remains bounded");
-    endpoint.closed().await;
-    assert!(local.read_to_end(&mut Vec::new()).await.is_err());
+    timeout(STEP, endpoint.closed())
+        .await
+        .expect("the deadline closes the retained connection");
+    // Both FINs arrived before the close, so the retained Visitor ends instead of hanging.
+    timeout(STEP, local.read_to_end(&mut Vec::new()))
+        .await
+        .expect("the retained Visitor ends")
+        .expect("its FIN was delivered");
 }
 
 #[tokio::test]
@@ -489,15 +495,15 @@ async fn visitors_use_relay_opened_webtransport_streams_with_permit_backed_credi
     );
     let _relay = relay.expect("Relay");
     let mut endpoint = endpoint.expect("Endpoint");
-    // Stream 4 is the mandatory session. A raw draft07 prefix proves the carrier independently
-    // of the Relay adapter and requires no new Endpoint request for this Visitor.
+    // Session 0 is the Endpoint's CONNECT stream. A raw WebTransport prefix and kind 0x01 prove
+    // the carrier independently of the Relay adapter and need no Endpoint exchange.
     let (mut send, _recv) = timeout(STEP, raw_relay.open_bi())
         .await
         .expect("permit-backed QUIC credit")
         .expect("open");
-    send.write_all(&[0x40, 0x41, 4, b'v'])
+    send.write_all(&[0x40, 0x41, 0, 0x01, b'v'])
         .await
-        .expect("WT prefix and Visitor byte");
+        .expect("WT prefix, kind and Visitor byte");
     let mut visitor = timeout(STEP, endpoint.accept_tunnel_stream())
         .await
         .expect("delivery")
@@ -863,36 +869,58 @@ async fn wrong_stale_and_truncated_prefixes_never_reach_visitor_handlers() {
     let relay = relay.expect("Relay");
     let mut endpoint = endpoint.expect("Endpoint");
     wait_for_credit(&endpoint, 0, 4).await;
-    // GET zero is not a session; twelve is unregistered; the final prefix truncates its ID.
-    for prefix in [&[0x40, 0x41, 0][..], &[0x40, 0x41, 12], &[0x40, 0x41, 0x40]] {
+    // Bad WebTransport headers: the crate drops the stream with STOP_SENDING and FIN, before any
+    // permit or handler.
+    for (prefix, finish) in [
+        (&[0x40, 0x41, 4][..], false),       // session 4 does not exist
+        (&[0x40, 0x41, 0x40, 4][..], false), // session 4, two-byte varint
+        (&[0x40, 0x41][..], true),           // FIN before the session ID
+        (&[0x40, 0x41, 0x40][..], true),     // truncated session ID
+        (&[0x40][..], true),                 // truncated stream type
+    ] {
         let (mut send, mut recv) = timeout(STEP, raw.open_bi())
             .await
             .expect("credit")
             .expect("stream");
         send.write_all(prefix).await.expect("prefix");
-        let truncated = prefix.last() == Some(&0x40);
-        if truncated {
-            send.finish().expect("truncated prefix FIN");
+        if finish {
+            send.finish().expect("FIN");
         }
-        assert!(
-            timeout(STEP, recv.read_chunk(1, false))
-                .await
-                .expect("invalid prefix rejected")
-                .is_err()
-        );
+        let read = timeout(STEP, recv.read_chunk(1, false))
+            .await
+            .expect("invalid prefix rejected");
+        assert!(!matches!(read, Ok(Some(_))), "{prefix:x?}: no data");
         let stopped = timeout(STEP, send.stopped())
             .await
             .expect("send stopped")
             .expect("stop result");
-        // A fully ACKed FIN may win the race with STOP_SENDING on the truncated prefix.
-        assert!(truncated || stopped.is_some());
+        // A fully ACKed FIN may win the race with STOP_SENDING.
+        assert!(finish || stopped.is_some(), "{prefix:x?}: STOP_SENDING");
+    }
+    assert_eq!(endpoint.visitor_credit_counts(), (0, 4));
+    // Valid headers with a kind other than Visitor TCP take a permit, then reset that stream only.
+    for kind in [0x00, 0x02] {
+        let (mut send, mut recv) = timeout(STEP, raw.open_bi())
+            .await
+            .expect("credit")
+            .expect("stream");
+        send.write_all(&[0x40, 0x41, 0, kind, b'x'])
+            .await
+            .expect("prefix and kind");
+        let read = timeout(STEP, recv.read_chunk(1, false))
+            .await
+            .expect("wrong kind rejected");
+        assert!(
+            matches!(read, Err(quinn::ReadError::Reset(_))),
+            "kind {kind}: reset, got {read:?}"
+        );
+        wait_for_credit(&endpoint, 0, 4).await;
     }
     assert!(
         timeout(Duration::from_millis(20), endpoint.accept_tunnel_stream())
             .await
             .is_err()
     );
-    assert_eq!(endpoint.visitor_credit_counts(), (0, 4));
     let _remote = relay
         .open_tunnel_stream(STEP)
         .await
@@ -1342,14 +1370,14 @@ async fn placement_withdrawal_stops_readvertising() {
 async fn drain_stops_readvertising() {
     let (_fixture, relay, endpoint, mut relays, mut endpoints) = readvertising_pair().await;
     wait_for_credit(&endpoint, 7, 1).await;
-    // The Relay asks for DRAIN once its own Visitors finish; Endpoint handlers keep their permits.
+    // The Relay sends drain once its own Visitors finish; Endpoint handlers keep their permits.
     relays.clear();
     let relay = Arc::new(relay);
     let shutdown = tokio::spawn({
         let relay = relay.clone();
         async move { relay.shutdown(STEP).await }
     });
-    // DRAIN releases the replenished idle permit.
+    // drain releases the replenished idle permit.
     wait_for_credit(&endpoint, 7, 0).await;
     assert_no_readvertise(&endpoint, &mut relays, &mut endpoints).await;
     drop((relays, endpoints));

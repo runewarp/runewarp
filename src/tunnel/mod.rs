@@ -29,6 +29,9 @@ mod stream;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+// PROTOTYPE (#518): throwaway WebTransport carrier gates, never merge.
+#[cfg(test)]
+mod wt_prototype;
 
 use std::fmt;
 use std::time::Duration;

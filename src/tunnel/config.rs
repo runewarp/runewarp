@@ -107,7 +107,7 @@ fn client_transport_config() -> TransportConfig {
     transport_config
 }
 
-fn base_transport_config() -> TransportConfig {
+pub(super) fn base_transport_config() -> TransportConfig {
     let mut transport_config = TransportConfig::default();
     transport_config.max_concurrent_uni_streams(MAX_H3_UNI_STREAMS.into());
     transport_config.receive_window(CONNECTION_RECEIVE_WINDOW.into());

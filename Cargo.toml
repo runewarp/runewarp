@@ -22,6 +22,8 @@ rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs",
 h3 = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
 h3-quinn = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
 h3-webtransport = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
+# PROTOTYPE (#518): throwaway carrier gates, never merge.
+web-transport-quinn = "=0.14.0"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8.4"
@@ -54,6 +56,8 @@ async-trait = "0.1.92"
 base64 = "0.22.1"
 
 [dev-dependencies]
+# PROTOTYPE (#518)
+url = "2"
 assert_cmd = "2.2.2"
 bytes = "1.10"
 futures-util = "0.3.32"

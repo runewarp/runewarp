@@ -4,8 +4,10 @@
 - Keep documentation up to date with implementation. If behavior or design changes, update the relevant docs in the same change.
 - When adding or changing a Managed `input` field, follow [Mirroring Static config](docs/managed.md#mirroring-static-config).
 - All documents (except for roadmap) should be evergreen and represent the current state of implementation, not planned state (unless otherwise mentioned).
-- Keep everything in this repository (code, docs, commits, issues, PRs) scoped to Core: the protocol, Control, Managed mode, and Static mode. Refer to hosted offerings built on Control only generically, as "a Control server" or "a managed service"; leave their names, products, and implementation details out entirely, including from this file.
+- Keep everything in this repository, including code, docs, commits, issues, PRs and comments, about Core: the protocol, Control, Managed mode and Static mode. A hosted service appears only as "managed Runewarp" or "a Control server". Product plans, pricing, business model and any named hosted offering stay out entirely, including from this file.
 - Prioritize privacy, speed, security, ease of use, and simple designs.
+- Design with KISS and YAGNI: build the smallest thing that meets today's need. When a request, the operator's included, adds speculative flexibility, extra layers or work beyond the ask, push back before building and propose the smaller version.
+- Name scope creep when you see it. Finish the agreed scope and park the extra as its own issue.
 - Benchmark before adding complexity for performance. Prefer fewer allocations and proven wins.
 - Never use `unsafe` Rust here. Avoid `unwrap` unless failure is impossible by construction.
 - Prefer popular, well-maintained crates. Check current versions before adding dependencies, and do not add a dependency for something trivial.

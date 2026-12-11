@@ -1,6 +1,6 @@
 # Triage labels
 
-Core (`runewarp/runewarp`) and Cloud (`runewarp/runewarp-cloud`) use the same labels, with the same colours and descriptions. Don't create labels outside this set without updating this file in both repos.
+Use only the labels in this file. Change a label on GitHub and in this file together.
 
 ## Triage roles
 

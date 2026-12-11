@@ -20,12 +20,8 @@ fn generation() -> RelayRuntimeGeneration {
     RelayRuntimeGeneration::generate()
 }
 
-fn hint(generation: Option<RelayRuntimeGeneration>, interruptions: u64) -> ReplacementHint {
-    ReplacementHint {
-        generation,
-        interruptions,
-        paused: false,
-    }
+fn hint(generation: Option<RelayRuntimeGeneration>) -> ReplacementHint {
+    ReplacementHint { generation }
 }
 
 /// One scripted Tunnel connection: tests drive its hints and remote close and observe how the
@@ -59,7 +55,8 @@ impl FakeConnection {
         }
     }
 
-    /// Drop the hint sender, as the Endpoint does after GOAWAY.
+    /// Drop the hint sender, as the Endpoint does when control-stream reading stops on
+    /// connection loss.
     fn stop_hints(&self) {
         self.hints.lock().unwrap().take();
     }
@@ -321,7 +318,7 @@ async fn a_validated_candidate_joins_beside_the_primary_and_takes_over_without_r
         .script(CandidateScript::Connect(Arc::clone(&new)));
 
     let hinted_at = Instant::now();
-    old.set_hint(hint(Some(target), 0));
+    old.set_hint(hint(Some(target)));
     wait_until(|| new.started()).await;
 
     let attempts = harness.dial.attempts();
@@ -364,7 +361,7 @@ async fn losing_the_joined_connection_keeps_the_primary_and_rejoins_while_the_hi
         .dial
         .script(CandidateScript::Connect(Arc::clone(&second)));
 
-    old.set_hint(hint(Some(target), 0));
+    old.set_hint(hint(Some(target)));
     wait_until(|| first.started()).await;
     first.close();
     wait_until(|| second.started()).await;
@@ -382,11 +379,11 @@ async fn no_further_candidate_starts_while_a_second_connection_is_active() {
     harness
         .dial
         .script(CandidateScript::Connect(Arc::clone(&new)));
-    old.set_hint(hint(Some(generation()), 0));
+    old.set_hint(hint(Some(generation())));
     wait_until(|| new.started()).await;
 
-    old.set_hint(hint(Some(generation()), 0));
-    old.set_hint(hint(None, 0));
+    old.set_hint(hint(Some(generation())));
+    old.set_hint(hint(None));
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     assert_eq!(harness.dial.attempts().len(), 1);
@@ -403,9 +400,9 @@ async fn a_duplicate_hint_keeps_the_warming_candidate() {
     let harness = Harness::start(&primary).await;
     let target = generation();
 
-    primary.set_hint(hint(Some(target), 0));
+    primary.set_hint(hint(Some(target)));
     harness.wait_for_attempts(1).await;
-    primary.set_hint(hint(Some(target), 0));
+    primary.set_hint(hint(Some(target)));
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     let attempts = harness.dial.attempts();
@@ -421,10 +418,10 @@ async fn a_changed_hint_aborts_the_candidate_and_starts_one_for_the_new_generati
     let first = generation();
     let second = generation();
 
-    primary.set_hint(hint(Some(first), 0));
+    primary.set_hint(hint(Some(first)));
     harness.wait_for_attempts(1).await;
     let changed_at = Instant::now();
-    primary.set_hint(hint(Some(second), 0));
+    primary.set_hint(hint(Some(second)));
     harness.wait_for_attempts(2).await;
 
     let attempts = harness.dial.attempts();
@@ -440,9 +437,9 @@ async fn a_withdrawn_hint_aborts_an_unvalidated_candidate() {
     let primary = FakeConnection::new();
     let harness = Harness::start(&primary).await;
 
-    primary.set_hint(hint(Some(generation()), 0));
+    primary.set_hint(hint(Some(generation())));
     harness.wait_for_attempts(1).await;
-    primary.set_hint(hint(None, 0));
+    primary.set_hint(hint(None));
     settle().await;
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -466,7 +463,7 @@ async fn failed_candidates_retry_while_the_hint_stands_and_keep_the_primary() {
         .dial
         .script(CandidateScript::Fail("tunnel connection limit reached"));
 
-    primary.set_hint(hint(Some(target), 0));
+    primary.set_hint(hint(Some(target)));
     harness.wait_for_attempts(3).await;
 
     let attempts = harness.dial.attempts();
@@ -483,39 +480,11 @@ async fn failed_candidates_retry_while_the_hint_stands_and_keep_the_primary() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_subscription_interruption_aborts_the_candidate_until_the_resubscribed_hint() {
-    let primary = FakeConnection::new();
-    let harness = Harness::start(&primary).await;
-    let target = generation();
-
-    primary.set_hint(hint(Some(target), 0));
-    harness.wait_for_attempts(1).await;
-    primary.set_hint(hint(None, 1));
-    settle().await;
-    assert!(
-        harness.dial.attempts()[0].2,
-        "interruption aborts the candidate"
-    );
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(harness.dial.attempts().len(), 1, "replacement pauses");
-
-    primary.set_hint(hint(Some(target), 1));
-    harness.wait_for_attempts(2).await;
-    assert!(primary.active(), "the primary stays up");
-
-    // A resubscription the worker observes only after its new snapshot still restarts.
-    primary.set_hint(hint(Some(target), 2));
-    harness.wait_for_attempts(3).await;
-    assert!(harness.dial.attempts()[1].2);
-    harness.finish(ShutdownMode::Fast).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn losing_the_primary_without_a_second_connection_aborts_the_candidate_and_reconnects() {
     let primary = FakeConnection::new();
     let harness = Harness::start(&primary).await;
 
-    primary.set_hint(hint(Some(generation()), 0));
+    primary.set_hint(hint(Some(generation())));
     harness.wait_for_attempts(1).await;
     primary.close();
     wait_until(|| harness.dial.primary_dials() == 2).await;
@@ -526,19 +495,19 @@ async fn losing_the_primary_without_a_second_connection_aborts_the_candidate_and
 }
 
 #[tokio::test(start_paused = true)]
-async fn after_goaway_the_last_hint_stands_and_the_candidate_still_joins() {
+async fn after_the_hint_sender_drops_the_last_hint_stands_and_the_candidate_still_joins() {
     let old = FakeConnection::new();
     let new = FakeConnection::new();
     let harness = Harness::start(&old).await;
 
-    old.set_hint(hint(Some(generation()), 0));
+    old.set_hint(hint(Some(generation())));
     old.stop_hints();
     harness
         .dial
         .script(CandidateScript::Connect(Arc::clone(&new)));
     wait_until(|| new.started()).await;
 
-    // The draining connection finishes; the joined one serves on without a reconnect.
+    // The old connection's loss completes; the joined one serves on without a reconnect.
     old.close();
     wait_until(|| old.ended()).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -552,7 +521,7 @@ async fn graceful_shutdown_aborts_a_warming_candidate_at_once() {
     let primary = FakeConnection::new();
     let harness = Harness::start(&primary).await;
 
-    primary.set_hint(hint(Some(generation()), 0));
+    primary.set_hint(hint(Some(generation())));
     harness.wait_for_attempts(1).await;
     harness.shutdown.begin(ShutdownMode::Graceful);
     settle().await;
@@ -571,7 +540,7 @@ async fn shutdown_reaches_both_active_connections_and_waits_for_them() {
         harness
             .dial
             .script(CandidateScript::Connect(Arc::clone(&new)));
-        old.set_hint(hint(Some(generation()), 0));
+        old.set_hint(hint(Some(generation())));
         wait_until(|| new.started()).await;
 
         harness.finish(mode).await;
@@ -589,7 +558,7 @@ async fn a_joined_connections_withdrawal_protocol_failure_fails_the_process() {
     harness
         .dial
         .script(CandidateScript::Connect(Arc::clone(&new)));
-    old.set_hint(hint(Some(generation()), 0));
+    old.set_hint(hint(Some(generation())));
     wait_until(|| new.started()).await;
 
     harness.shutdown.begin(ShutdownMode::Graceful);
@@ -618,7 +587,7 @@ async fn static_readiness_fires_once_across_a_join_and_handover() {
     harness
         .dial
         .script(CandidateScript::Connect(Arc::clone(&new)));
-    old.set_hint(hint(Some(generation()), 0));
+    old.set_hint(hint(Some(generation())));
     wait_until(|| new.started()).await;
     old.close();
     wait_until(|| old.ended()).await;
@@ -648,7 +617,7 @@ async fn convergence_ignores_candidates_and_survives_a_join_and_handover() {
     wait_until(|| view.assignment_convergence() == EndpointAssignmentConvergence::Converged).await;
 
     dial.script(CandidateScript::Connect(Arc::clone(&new)));
-    old.set_hint(hint(Some(generation()), 0));
+    old.set_hint(hint(Some(generation())));
     wait_until(|| !dial.attempts().is_empty()).await;
     assert_eq!(
         view.assignment_convergence(),
@@ -680,7 +649,7 @@ async fn removal_aborts_a_warming_candidate_and_re_adding_restarts_it() {
     wait_until(|| view.assignment_convergence() == EndpointAssignmentConvergence::Converged).await;
     let target = generation();
 
-    primary.set_hint(hint(Some(target), 0));
+    primary.set_hint(hint(Some(target)));
     wait_until(|| dial.attempts().len() == 1).await;
     apply(&mut adapter, Vec::new()).await;
     settle().await;
@@ -700,13 +669,6 @@ async fn removal_aborts_a_warming_candidate_and_re_adding_restarts_it() {
     runtime.abort();
 }
 
-fn paused(generation: Option<RelayRuntimeGeneration>, interruptions: u64) -> ReplacementHint {
-    ReplacementHint {
-        paused: true,
-        ..hint(generation, interruptions)
-    }
-}
-
 /// Start a primary, hint `target`, and leave one gated candidate attempt in flight.
 async fn gated_candidate(
     old: &Arc<FakeConnection>,
@@ -719,7 +681,7 @@ async fn gated_candidate(
         Arc::clone(new),
         Arc::clone(&gate),
     ));
-    old.set_hint(hint(Some(target), 0));
+    old.set_hint(hint(Some(target)));
     harness.wait_for_attempts(1).await;
     settle().await;
     (harness, gate)
@@ -732,7 +694,7 @@ async fn a_hint_withdrawn_as_the_candidate_completes_prevents_the_join() {
     let (harness, gate) = gated_candidate(&old, &new, generation()).await;
 
     // Both become ready before the worker runs again.
-    old.set_hint(hint(None, 0));
+    old.set_hint(hint(None));
     gate.notify_one();
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -760,29 +722,4 @@ async fn losing_the_primary_as_the_candidate_completes_takes_the_ordinary_reconn
     assert!(!new.started(), "no join after primary loss");
     harness.finish(ShutdownMode::Fast).await;
     assert!(next.shutdown_seen());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_paused_hint_blocks_the_join_until_goaway_restores_it() {
-    let old = FakeConnection::new();
-    let first = FakeConnection::new();
-    let target = generation();
-    let (harness, gate) = gated_candidate(&old, &first, target).await;
-
-    // The subscription ended; the Endpoint does not know yet whether GOAWAY caused it.
-    old.set_hint(paused(Some(target), 0));
-    gate.notify_one();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!first.started(), "no join while paused");
-
-    // GOAWAY refused the resubscription: the hint stands and the candidate joins on retry.
-    let second = FakeConnection::new();
-    harness
-        .dial
-        .script(CandidateScript::Connect(Arc::clone(&second)));
-    old.set_hint(hint(Some(target), 0));
-    old.stop_hints();
-    wait_until(|| second.started()).await;
-    assert_eq!(harness.dial.attempts().len(), 2);
-    harness.finish(ShutdownMode::Fast).await;
 }

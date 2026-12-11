@@ -252,7 +252,6 @@ struct Active {
     hints: watch::Receiver<ReplacementHint>,
     /// False once the hint sender dropped, when the control stream ends: the last hint stands.
     hints_live: bool,
-    interruptions: u64,
 }
 
 impl Active {
@@ -262,13 +261,11 @@ impl Active {
         shutdown: crate::OrderlyShutdown,
         carrying_credit: Option<CarryingCredit>,
     ) -> Self {
-        let interruptions = hints.borrow().interruptions;
         Self {
             run: run(shutdown),
             _carrying_credit: carrying_credit,
             hints,
             hints_live: true,
-            interruptions,
         }
     }
 
@@ -276,12 +273,10 @@ impl Active {
         self.hints.borrow().generation
     }
 
-    /// Whether the current hint still names `target` from the subscription the worker last
-    /// observed, unpaused. Checked at join, since the hint may have changed while the candidate
-    /// completed.
+    /// Whether the current hint still names `target`. Checked at join, since the hint may have
+    /// changed while the candidate completed.
     fn still_hints(&self, target: RelayRuntimeGeneration) -> bool {
-        let hint = self.hints.borrow();
-        hint.generation == Some(target) && !hint.paused && hint.interruptions == self.interruptions
+        self.hinted_generation() == Some(target)
     }
 }
 
@@ -474,12 +469,6 @@ where
                         primary.hints_live = false;
                         continue;
                     }
-                    let hint = *primary.hints.borrow_and_update();
-                    if hint.interruptions != primary.interruptions {
-                        // Pause replacement; the resubscribed snapshot decides whether it restarts.
-                        primary.interruptions = hint.interruptions;
-                        candidate.abort(self.configured_relay_addr, "subscription-interrupted");
-                    }
                     self.reconcile(&mut candidate, &primary, has_joined, shutdown_started);
                 }
                 event = candidate.progress(), if is_active => match event {
@@ -527,9 +516,8 @@ where
                 ..
             } => {
                 // Retire, shutdown or a hint change may race the attempt's completion. Then the
-                // candidate is dropped before it runs, so it never offered credit. A paused or
-                // changed hint is handled by the next hint event; until then the candidate
-                // waits to retry.
+                // candidate is dropped before it runs, so it never offered credit. A changed hint
+                // is handled by the next hint event; until then the candidate waits to retry.
                 if !self.allows_candidates(shutdown_started) {
                     return None;
                 }

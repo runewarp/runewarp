@@ -4,10 +4,7 @@ use super::*;
 use crate::tunnel::{RelayTunnelEvents, ReplacementHint};
 
 fn hint(generation: Option<RelayRuntimeGeneration>) -> ReplacementHint {
-    ReplacementHint {
-        generation,
-        ..ReplacementHint::default()
-    }
+    ReplacementHint { generation }
 }
 
 fn hinted(relay: RelayRuntimeGeneration, hint: RelayRuntimeGeneration) -> ControlMessage {

@@ -73,7 +73,7 @@ To smoke a published image instead, pass `--image-ref`:
 ./scripts/docker-example smoke --image-ref docker.io/runewarp/runewarp:<12-char-commit>
 ```
 
-The helper expects an image built from `main` after `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` landed, with `runewarp relay`, `runewarp relay cert`, `runewarp run`, and `runewarp identity init`. For an older image, such as `v0.3.0`, run the example from a checkout of that image's commit or tag.
+The helper expects an image built from `main` after the `rw1` identity form landed ([#537](https://github.com/runewarp/runewarp/pull/537)), since it writes the Endpoint identity in that form, with `runewarp relay`, `runewarp relay cert`, `runewarp run`, and `runewarp identity init`. For an older image, such as `v0.3.0`, run the example from a checkout of that image's commit or tag.
 
 This helper is intentionally example-specific. For a normal operator setup, run `runewarp relay cert --hostname ...` on the machine that will run the Relay and `runewarp identity init` on the machine that will run the Endpoint, then place the resulting material in the usual data locations described in [`docs/usage.md`](../../docs/usage.md) and [`docs/configuration.md`](../../docs/configuration.md). The example helper just stages those same artifacts into `examples/docker/generated` so Compose can mount them read-only.
 

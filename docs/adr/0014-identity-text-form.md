@@ -8,13 +8,7 @@ Bare hex was a coordinated hard break before Core v0.3.0, with no dual parsing, 
 
 The prefix changes spelling only. The digest, its derivation, the key file and the in-memory representation are unchanged, so existing keys keep their identity: rewrite each pin by adding `rwid_`, with no key rotation or re-enrollment. The prefix tells a public key fingerprint apart from artifact digests, revisions and secrets; it is not a logical Relay or Endpoint ID and grants no authorization.
 
-OpenSSL computes the value without Runewarp:
-
-```sh
-openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
-```
-
-[`tests/fixtures/identity/vectors.json`](../../tests/fixtures/identity/vectors.json) publishes a test key, its SPKI, canonical value, two certificates for the key and invalid values with the error each parser must report, so other implementations can check that they agree.
+At the time, an OpenSSL one-liner computed the value and the published identity vectors held `rwid_` values. [ADR 0018](0018-identity-text-form-rw1-bech32m.md) replaced both: use `runewarp identity show` and the current vectors.
 
 ## Considered options
 

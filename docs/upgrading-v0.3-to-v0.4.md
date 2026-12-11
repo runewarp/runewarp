@@ -289,6 +289,7 @@ None of these need changes to a working v0.3 setup:
 1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
 2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
 3. In Managed mode, make sure Control's TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
-4. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
+4. In Managed mode, make sure Control sends v0.3 Relays `rwid_` values in `authorized_identities` again; a v0.3 Relay rejects `rw1` values and keeps its prior authorization.
+5. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
 
 v0.3 reads the same identity keys but accepts only `rwid_` values, which your backed-up `relay.toml` holds. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

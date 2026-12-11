@@ -1,5 +1,7 @@
 # Identity text form
 
+Superseded by [ADR 0018](0018-identity-text-form-rw1-bech32m.md), which replaces `rwid_` and 64 hex characters with the `rw1` Bech32m form in v0.4. This ADR records the earlier decision.
+
 An identity fingerprint is written as `rwid_` followed by the 64 lowercase hex characters of the SHA-256 digest that [ADR 0009](0009-identity-is-a-pinned-public-key.md) derives from the key's DER SubjectPublicKeyInfo. The whole value must match `rwid_[0-9a-f]{64}`: no surrounding whitespace, uppercase, separators, truncation or other prefix. Every external text boundary uses this one form: `runewarp identity` output, `authorized-identities` in `relay.toml`, Managed snapshot `authorized_identities` and log lines. A CLI line ends with one newline, which is not part of the value.
 
 Bare hex was a coordinated hard break before Core v0.3.0, with no dual parsing, legacy alias or compatibility window. A value that is exactly 64 lowercase hex characters fails with a hint that names the `rwid_` spelling. Static config errors already echo the rejected value, so they show the full corrected value; Managed rejection logs carry field paths but no values, so they name only the prefix to add.

@@ -38,6 +38,22 @@ pub const ENDPOINT_STATE_PATH: &str = "/v1/endpoint/state";
 #[allow(dead_code)]
 pub const RELAY_STATE_PATH: &str = "/v1/relay/state";
 
+/// `rw1` identity text of a 32-byte SPKI SHA-256 fingerprint, encoded with the `bech32` crate
+/// directly rather than through Core's identity types.
+#[allow(dead_code)]
+pub fn identity_text(fingerprint: &[u8; 32]) -> String {
+    bech32::encode_lower::<bech32::Bech32m>(bech32::Hrp::parse_unchecked("rw"), fingerprint)
+        .unwrap()
+}
+
+/// A distinct, valid `rw1` identity for each index, for tests that need many identities.
+#[allow(dead_code)]
+pub fn indexed_identity_text(index: usize) -> String {
+    let mut fingerprint = [0_u8; 32];
+    fingerprint[24..].copy_from_slice(&(index as u64).to_be_bytes());
+    identity_text(&fingerprint)
+}
+
 /// Text of one v0.3 Managed wire fixture under `tests/fixtures/v0.3-managed/`.
 #[allow(dead_code)]
 pub fn managed_fixture(name: &str) -> String {

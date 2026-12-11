@@ -105,7 +105,7 @@ module Runewarp
         step "Provisioning keys and config"
         printf '127.0.0.1 relay.test app.test\\n' >> /etc/hosts
         ./runewarp identity init --identity-key identity.key
-        rwid="$(./runewarp identity show --identity-key identity.key)"
+        endpoint_identity="$(./runewarp identity show --identity-key identity.key)"
         ./runewarp relay cert --hostname relay.test --cert-file relay.crt --key-file relay.key
         cat > relay.toml <<TOML
         hostname = "relay.test"
@@ -116,7 +116,7 @@ module Runewarp
 
         [[tunnel]]
         hostnames = ["app.test"]
-        authorized-identities = ["$rwid"]
+        authorized-identities = ["$endpoint_identity"]
         TOML
         cat > config.toml <<TOML
         relays = ["relay.test"]
@@ -140,7 +140,7 @@ module Runewarp
           [ "$i" -lt 60 ] || fail "no proxied response from https://app.test/ over the Tunnel"
           sleep 1
         done
-        grep -q "endpoint-identity=$rwid" relay.log || fail "the Relay never admitted the Endpoint identity"
+        grep -q "endpoint-identity=$endpoint_identity" relay.log || fail "the Relay never admitted the Endpoint identity"
         printf 'passed\\n' > /opt/runewarp/result
       SH
     end

@@ -137,7 +137,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.3.0. The `rwid_` [identity fingerprint](configuration.md#identity-fingerprints) form replaced bare hex in `authorized_identities` before that release, as a coordinated break with no version bump. Fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.4.0. As part of the v0.4 lockstep break, `authorized_identities` values changed in place from `rwid_` to the `rw1` [identity fingerprint](configuration.md#identity-fingerprints) form, with no path version bump, so a Control server must send `rw1` values before its Relays run v0.4. From v0.4.0, fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
 
 ### Relay `input`
 
@@ -147,7 +147,7 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
     {
       "id": "<opaque Tunnel ID>",
       "hostnames": ["app.example.com"],
-      "authorized_identities": ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],
+      "authorized_identities": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],
       "http_redirect": true,
       "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"]
     }
@@ -161,7 +161,7 @@ Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
 - each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
-- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rwid_` and 64 lowercase hex characters, with no other spelling. A bare hex entry makes the input `Rejected` as missing the `rwid_` prefix; its rejection log names the field but not the value
+- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rw1` and 58 lowercase Bech32m characters, with no other spelling. An entry in another form, such as a v0.3 `rwid_` value, or with a bad checksum makes the input `Rejected`; its rejection log names the field and the expected `rw1` form but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `visitor_networks` is optional and mirrors Static `tunnel[].visitor-networks`: omitting it allows every Visitor source, `[]` refuses every Visitor, and a non-empty array restricts the Tunnel to canonical Visitor sources matching those IPv4 or IPv6 CIDRs (bare IPs and IPv4-mapped IPv6 CIDR literals are rejected). `null`, another JSON type, or an invalid CIDR makes the input `Rejected` and keeps the prior authorization. Narrowing a Tunnel's list resets placed Visitor streams whose canonical source no longer matches; widening or unrelated changes leave existing streams and Tunnel connections alone. An older Relay ignores `visitor_networks` and serves every Visitor, so publish restrictions only after every serving Relay understands the field and never roll a Relay back past it while any Tunnel uses it.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
@@ -388,7 +388,7 @@ Before the first successful apply, remote and protocol failures keep the process
 
 ```text
 event: snapshot
-data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 

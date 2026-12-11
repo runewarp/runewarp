@@ -179,8 +179,8 @@ The durable pinned public-key identity used by one or more **Endpoint instances*
 _Avoid_: Client identity, certificate, serial number
 
 **Identity fingerprint**:
-The text form of an **Endpoint identity** or **Relay identity**: `rwid_` followed by 64 lowercase hex characters of the SPKI SHA-256. It names a key, not a logical Relay or Endpoint, and grants nothing by itself.
-_Avoid_: bare hex, key ID, Relay ID, Endpoint ID
+The text form of an **Endpoint identity** or **Relay identity**: `rw1` followed by 58 lowercase Bech32m characters, which carry the SPKI SHA-256 and a checksum. It names a key, not a logical Relay or Endpoint, and grants nothing by itself.
+_Avoid_: `rwid_` value, bare hex, key ID, Relay ID, Endpoint ID
 
 **Endpoint identity certificate**:
 The self-signed certificate an **Endpoint instance** builds in memory from its key on each connection attempt to carry its **Endpoint identity**. It is never stored and has no meaning beyond the public key.

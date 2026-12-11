@@ -103,7 +103,7 @@ Without `identity-key`, the Endpoint creates its own key on first start at `/var
 
    [[tunnel]]
    hostnames = ["app.example.com"]
-   authorized-identities = ["rwid_..."]
+   authorized-identities = ["rw1..."]
    ```
 
    For a Managed Relay, set `control` instead of `[[tunnel]]`, create its identity key, and load it as a credential:

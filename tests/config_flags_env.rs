@@ -15,9 +15,9 @@ use runewarp::{
 };
 use tempfile::tempdir;
 
-const RWID: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-const RWID_B: &str = "rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const RWID_C: &str = "rwid_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const RWID: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+const RWID_B: &str = "rw1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwas85eqv0";
+const RWID_C: &str = "rw1enxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxqjshrs3";
 
 fn write_identity_key(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
@@ -750,11 +750,11 @@ fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn 
     let path = relay_config(tempdir.path(), "")?;
     for (item, expected) in [
         ("app.example.test", "expected HOST[,HOST...]=RWID[,RWID...]"),
-        ("=rwid_x", "empty hostname before `=`"),
+        ("=rw1x", "empty hostname before `=`"),
         ("app.example.test=", "missing identity after `=`"),
         (
-            "app.example.test=rwid_bad",
-            "authorized-identities contains invalid identity `rwid_bad`",
+            "app.example.test=rw1bad",
+            "authorized-identities contains invalid identity `rw1bad`",
         ),
         (
             &format!("app.example.test={RWID},http-redirect=maybe"),

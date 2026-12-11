@@ -29,7 +29,7 @@ class HomebrewServiceSmokeTest < Minitest::Test
       key = ENV["RUNEWARP_IDENTITY_KEY"] || File.join(data, "runewarp", "identity.key")
       FileUtils.mkdir_p(File.dirname(key))
       File.write(key, "key-#{Process.pid}")
-      puts "Endpoint identity initialized: rwid_test"
+      puts "Endpoint identity initialized: rw1test"
     RUBY
 
     # One fake launchd service. FAKE_BREW_MODE picks how the Endpoint behaves:
@@ -52,7 +52,7 @@ class HomebrewServiceSmokeTest < Minitest::Test
         File.open(ENV.fetch("FAKE_BREW_LOG"), "a") { |file| file.puts("config at start: #{File.read(config).lines.first.strip}") }
         File.write(state, "1")
         File.open(log, "a") do |file|
-          file.puts("endpoint identity key created at /elsewhere/identity.key: rwid_other") if mode == "newkey"
+          file.puts("endpoint identity key created at /elsewhere/identity.key: rw1other") if mode == "newkey"
           file.puts("endpoint Service: Catch-all -> tls://127.0.0.1:9")
         end unless mode == "silent"
       in ["services", "stop", _]

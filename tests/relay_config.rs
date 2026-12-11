@@ -63,7 +63,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )?;
@@ -163,7 +163,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
                 ),
             )?;
@@ -205,7 +205,7 @@ http-redirect-listeners = [{addresses}]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )?;
@@ -234,7 +234,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )
@@ -300,7 +300,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 {tunnel_settings}
 "#
         ),
@@ -394,7 +394,7 @@ visitor-proxy-trusted-networks = ["10.0.0.0/8", "2001:db8::/32"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -450,7 +450,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )
@@ -494,8 +494,8 @@ log-format = "json"
 [[tunnel]]
 hostnames = ["App.Example.Test.", "api.example.test"]
 authorized-identities = [
-  "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-  "rwid_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+  "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md",
+  "rw1zygjyg3nxdzyg424ven8waug3zven242hwauenxamhhwalllqqqq0ff973",
 ]
 "#,
     )
@@ -545,7 +545,7 @@ key-file = "wrong.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -567,7 +567,7 @@ key-file = "wrong.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -612,11 +612,11 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["App.Example.Test."]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
 [[tunnel]]
 hostnames = ["app.example.test", "tunnel.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -632,6 +632,35 @@ authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778
     );
     assert!(
         message.contains("authorized Endpoint identities must be unique across all Relay Tunnels"),
+        "{message}"
+    );
+}
+
+#[test]
+fn relay_config_rejects_a_mistyped_identity_with_a_checksum_error_that_echoes_it() {
+    let tempdir = tempdir().unwrap();
+    write_relay_cert(tempdir.path(), "tunnel.example.test").unwrap();
+    let path = tempdir.path().join("relay.toml");
+    // The canonical value ends in `md`; one character changed.
+    fs::write(
+        &path,
+        r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+hostnames = ["app.example.test"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me"]
+"#,
+    )
+    .unwrap();
+
+    let message = load_relay_config(&path).unwrap_err().to_string();
+    assert!(
+        message.contains(
+            "authorized-identities contains invalid identity `rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me`: endpoint identity has a bad `rw1` checksum; check it for typos"
+        ),
         "{message}"
     );
 }
@@ -686,7 +715,7 @@ state-dir = "acme-state"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )
@@ -722,8 +751,8 @@ key-file = "relay.key"
         .map_err(|error| error.to_string())
 }
 
-const IDENTITY_A: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-const IDENTITY_B: &str = "rwid_ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+const IDENTITY_A: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+const IDENTITY_B: &str = "rw1llhdmn9m42vcsamx24zrxgs3qrl7ahwvhw4fnzrhve25gvezzyqq64jkj6";
 
 fn two_tunnels(first: &str, second: &str) -> String {
     format!(
@@ -818,7 +847,7 @@ fn relay_acme_switch_enables_default_acme_and_keeps_a_configured_acme_table() {
     let tunnel = r#"
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#;
     let plain = tempdir.path().join("plain.toml");
     fs::write(
@@ -883,16 +912,16 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["open.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
 [[tunnel]]
 hostnames = ["closed.example.test"]
-authorized-identities = ["rwid_11112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1zygjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsnkl25d"]
 visitor-networks = []
 
 [[tunnel]]
 hostnames = ["scoped.example.test"]
-authorized-identities = ["rwid_22112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1yggjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlswcda9d"]
 visitor-networks = ["203.0.113.0/24", "2001:db8::/32"]
 "#,
     )
@@ -960,7 +989,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 {extra}
 "#
             ),

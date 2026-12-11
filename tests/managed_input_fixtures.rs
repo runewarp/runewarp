@@ -72,19 +72,14 @@ fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redire
                 "550e8400-e29b-41d4-a716-446655440000".to_owned(),
                 vec!["app.example.com".to_owned(), "api.example.com".to_owned()],
                 vec![
-                    "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"
-                        .to_owned(),
-                    "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                        .to_owned(),
+                    "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a".to_owned(),
+                    "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e".to_owned(),
                 ],
             ),
             (
                 "tun-admin".to_owned(),
                 vec!["admin.example.com".to_owned()],
-                vec![
-                    "rwid_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-                        .to_owned()
-                ],
+                vec!["rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw".to_owned()],
             ),
         ]
     );

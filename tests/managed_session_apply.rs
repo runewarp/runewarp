@@ -1856,7 +1856,7 @@ impl RoleAdapter for CountingRelayAdapter {
 
 /// A Relay snapshot at every total cardinality maximum, with every value at its longest:
 /// 4,096 Tunnels with 128-character IDs of four-byte characters, 4,096 253-byte Public hostnames
-/// and 4,096 `rwid_` Endpoint identities, under a 128-character four-byte revision. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
+/// and 4,096 `rw1` Endpoint identities, under a 128-character four-byte revision. Pretty-printed and sent one `data:` line per JSON line, so no line nears the
 /// 4 KiB SSE line limit.
 fn maximum_relay_snapshot_sse() -> String {
     let label = |fill: char, len: usize| fill.to_string().repeat(len);
@@ -1871,7 +1871,7 @@ fn maximum_relay_snapshot_sse() -> String {
                     label('c', 63),
                     label('d', 61),
                 )],
-                "authorized_identities": [format!("rwid_{index:064x}")],
+                "authorized_identities": [common::indexed_identity_text(index)],
                 "http_redirect": true,
             })
         })
@@ -2776,14 +2776,14 @@ async fn endpoint_sessions_use_endpoint_paths_and_send_fixture_state_documents()
 /// Mode of the child process in the rejected-input redaction test.
 const REDACTION_CHILD: &str = "RUNEWARP_REDACTION_TEST_CHILD";
 
-const IDENTITY_A: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-const IDENTITY_B: &str = "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const IDENTITY_A: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+const IDENTITY_B: &str = "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e";
 
 /// Every rejected value carries this marker, so finding it in a log line means a value leaked.
 const LEAK: &str = "leak";
 /// A valid Endpoint identity rejected only as a duplicate; it has no room for the marker.
-const LEAK_IDENTITY: &str = "rwid_1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
-/// A bare hex digest, rejected as missing the `rwid_` prefix without echoing the digest.
+const LEAK_IDENTITY: &str = "rw1r6h3atc74u027840r6h3atc74u027840r6h3atc74u027840r6hsdxpdj0";
+/// A bare hex digest, rejected as the wrong length without echoing the digest.
 const LEAK_BARE_HEX: &str = "1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf";
 
 #[test]
@@ -2839,8 +2839,8 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
         [
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
             "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
+            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
             "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
             "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",

@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "digest"
 require "fileutils"
 require "open3"
 require "openssl"
@@ -200,9 +199,9 @@ module Runewarp
       Core.install_readonly_copy(File.join(paths[:relay_runtime_dir], "relay.crt"), paths[:endpoint_trust_path])
     end
 
-    # `rwid_` and the SHA-256 of the key's DER SubjectPublicKeyInfo, the same value `runewarp identity show` prints.
+    # The `rw1` identity text of the key, the same value `runewarp identity show` prints.
     def endpoint_identity_fingerprint(key_path)
-      "rwid_#{Digest::SHA256.hexdigest(OpenSSL::PKey.read(File.read(key_path)).public_to_der)}"
+      IdentityText.from_spki(OpenSSL::PKey.read(File.read(key_path)).public_to_der)
     end
 
     # Compose reads `.env` to interpolate the image and the Relay's RUNEWARP_RELAY_TUNNELS item.

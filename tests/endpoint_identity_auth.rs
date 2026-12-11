@@ -44,7 +44,7 @@ async fn identity_key_written_before_the_provider_switch_keeps_its_identity_and_
         .map_err(io::Error::other)?;
     assert_eq!(
         key.endpoint_identity().to_string(),
-        "rwid_4acc8b8eb3099cb784dfa1494d20348d0727bc95dd405c7594cf4e1afe4f66ee"
+        "rw1ftxghr4npxwt0pxl59y56gp535rj00y4m4q9cav5ea8p4lj0vmhqqh8l7e"
     );
     let certificate = key
         .tls_credentials(runewarp::IdentityRole::Endpoint)

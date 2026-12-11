@@ -3,8 +3,6 @@
 //! Other implementations copy the same file, so every parser agrees on the canonical form and on
 //! the error kind for each invalid value.
 
-use std::process::{Command, Stdio};
-
 use runewarp::{
     EndpointIdentity, IdentityKey, ParseEndpointIdentityError, ParseRelayIdentityError,
     RelayIdentity, endpoint_identity_from_certificate_der,
@@ -41,7 +39,9 @@ fn endpoint_error_kind(error: &ParseEndpointIdentityError) -> &'static str {
     match error {
         ParseEndpointIdentityError::MissingPrefix => "missing_prefix",
         ParseEndpointIdentityError::WrongLength => "wrong_length",
-        ParseEndpointIdentityError::InvalidHex => "invalid_hex",
+        ParseEndpointIdentityError::InvalidCharacter => "invalid_character",
+        ParseEndpointIdentityError::BadChecksum => "bad_checksum",
+        ParseEndpointIdentityError::NonZeroPadding => "non_zero_padding",
     }
 }
 
@@ -49,7 +49,9 @@ fn relay_error_kind(error: &ParseRelayIdentityError) -> &'static str {
     match error {
         ParseRelayIdentityError::MissingPrefix => "missing_prefix",
         ParseRelayIdentityError::WrongLength => "wrong_length",
-        ParseRelayIdentityError::InvalidHex => "invalid_hex",
+        ParseRelayIdentityError::InvalidCharacter => "invalid_character",
+        ParseRelayIdentityError::BadChecksum => "bad_checksum",
+        ParseRelayIdentityError::NonZeroPadding => "non_zero_padding",
     }
 }
 
@@ -107,56 +109,4 @@ fn invalid_values_fail_with_the_vector_error_for_both_roles() {
         );
         assert_eq!(relay_error_kind(&relay), vector.error, "{}", vector.name);
     }
-}
-
-#[test]
-fn the_documented_openssl_recipe_prints_no_pin_for_an_unreadable_key() {
-    let directory = tempfile::tempdir().unwrap();
-
-    // The documented script form. A bare pipeline would still print `rwid_` and the digest of
-    // empty input, so the script must stop before it uses the value.
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(
-            r#"set -eo pipefail
-pin=$(openssl pkey -in "$1" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}')
-echo "$pin""#,
-        )
-        .arg("bash")
-        .arg(directory.path().join("missing.key"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .expect("bash and openssl must be installed to check the documented fingerprint recipe");
-
-    assert!(!output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
-}
-
-#[test]
-fn the_documented_openssl_recipe_produces_the_vector_identity() {
-    let vectors = vectors();
-    let directory = tempfile::tempdir().unwrap();
-    let key_path = directory.path().join("identity.key");
-    std::fs::write(&key_path, &vectors.private_key_pem).unwrap();
-
-    // The exact one-liner from docs/usage.md and docs/configuration.md.
-    let shell = Command::new("sh")
-        .arg("-c")
-        .arg(
-            r#"openssl pkey -in "$1" -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'"#,
-        )
-        .arg("sh")
-        .arg(&key_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("sh and openssl must be installed to check the documented fingerprint recipe");
-    let output = shell.wait_with_output().unwrap();
-
-    assert!(output.status.success(), "openssl recipe failed");
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("{}\n", vectors.identity)
-    );
 }

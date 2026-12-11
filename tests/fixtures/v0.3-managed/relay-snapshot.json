@@ -9,8 +9,8 @@
           "api.example.com"
         ],
         "authorized_identities": [
-          "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
-          "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a",
+          "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"
         ],
         "http_redirect": true
       },
@@ -20,7 +20,7 @@
           "admin.example.com"
         ],
         "authorized_identities": [
-          "rwid_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+          "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"
         ],
         "http_redirect": false,
         "visitor_networks": [

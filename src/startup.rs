@@ -2604,7 +2604,7 @@ mod tests {
                 public_hostnames: vec![public_hostname("app.example.test").into()],
                 authorized_endpoint_identities: vec![
                     EndpointIdentity::from_str(
-                        "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e",
                     )
                     .unwrap(),
                 ],
@@ -2652,7 +2652,7 @@ key-file = "{RELAY_KEY_FILENAME}"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;
@@ -2755,7 +2755,7 @@ tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;

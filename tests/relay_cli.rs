@@ -49,7 +49,7 @@ key-file = "missing-relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -82,7 +82,7 @@ key-file = "missing-relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -113,7 +113,7 @@ key-file = "missing-hostname-check.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -177,7 +177,7 @@ key-file = "missing.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -223,7 +223,7 @@ fn relay_runtime_flags_before_cert_subcommand_are_rejected() {
         ("--log-format", "json"),
         ("--visitor-listeners", "127.0.0.1:443"),
         ("--acme-email", "ops@example.test"),
-        ("--tunnel", "app.example.test=rwid_00"),
+        ("--tunnel", "app.example.test=rw1qq"),
     ] {
         let assert = Command::cargo_bin("runewarp")
             .unwrap()
@@ -260,7 +260,7 @@ fn relay_uses_default_cert_and_key_paths_when_omitted() {
 hostname = "tunnel.example.test"
 
 [[tunnel]]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -298,7 +298,7 @@ hostname = "tunnel.example.test"
 email = "admin@example.test"
 
 [[tunnel]]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -354,7 +354,7 @@ email = "admin@example.test"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -384,7 +384,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -437,7 +437,7 @@ tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )?;
@@ -477,7 +477,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -557,7 +557,7 @@ key-file = "missing.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -599,7 +599,7 @@ key-file = "relay.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -727,7 +727,7 @@ fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env(
             "RUNEWARP_RELAY_TUNNELS",
-            "api.example.test=rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n",
+            "api.example.test=rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md\n",
         )
         .args([
             "relay",
@@ -742,7 +742,7 @@ fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
             "--tunnel-listeners",
             "127.0.0.1:0",
             "--tunnel",
-            "app.example.test,www.example.test=rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "app.example.test,www.example.test=rw1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwas85eqv0",
         ])
         .timeout(std::time::Duration::from_secs(3))
         .output()
@@ -767,7 +767,7 @@ fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
         .env("RUNEWARP_RELAY_TUNNEL_LISTENERS", "127.0.0.1:0")
         .env(
             "RUNEWARP_RELAY_TUNNELS",
-            "api.example.test=rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "api.example.test=rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md",
         )
         .arg("relay")
         .timeout(std::time::Duration::from_secs(3))
@@ -833,12 +833,11 @@ tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
 hostnames = ["file.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
-    let item =
-        "app.example.test=rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let item = "app.example.test=rw1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwas85eqv0";
 
     for (flag, environment, source) in [
         (true, None, "--tunnel"),

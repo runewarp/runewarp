@@ -2724,7 +2724,7 @@ mod tests {
             connection_id: 42,
         };
         let identity: EndpointIdentity =
-            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"
                 .parse()
                 .unwrap();
         let events = || {
@@ -3009,7 +3009,7 @@ mod tests {
         let configured_relay_addr = "tunnel.example.test:443";
         let resolved_relay_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let endpoint_identity = EndpointIdentity::from_str(
-            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e",
         )
         .unwrap();
         let remote_addr: SocketAddr = "203.0.113.11:443".parse().unwrap();
@@ -3063,7 +3063,7 @@ mod tests {
     #[test]
     fn relay_tunnel_lifecycle_logs_keep_remote_addresses_out_of_info_and_warn_lines() {
         let endpoint_identity = EndpointIdentity::from_str(
-            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e",
         )
         .unwrap();
         let first_remote_addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
@@ -3092,7 +3092,7 @@ mod tests {
     fn unauthorized_tunnel_diagnostics_stay_concise_at_warn_and_keep_debug_detail() {
         let configured_relay_addr = "tunnel.example.test:443";
         let endpoint_identity = EndpointIdentity::from_str(
-            "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e",
         )
         .unwrap();
 
@@ -3247,7 +3247,8 @@ mod tests {
             }],
             created_identity_key: Some(crate::config::CreatedIdentityKey {
                 path: std::path::PathBuf::from("/data/identity.key"),
-                identity: "rwid_00".to_owned(),
+                identity: "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
+                    .to_owned(),
             }),
         };
 
@@ -3259,7 +3260,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "endpoint identity key created at /data/identity.key: rwid_00",
+                "endpoint identity key created at /data/identity.key: rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md",
                 "endpoint config: from environment: relays (RUNEWARP_RELAYS), log-level (RUNEWARP_LOG_LEVEL); overriding config file keys: relays",
                 "endpoint config: RUNEWARP_RELAYS replaces the config file's relays list",
                 "endpoint config warning: ignoring unknown environment variable RUNEWARP_RELAY; did you mean RUNEWARP_RELAYS?",

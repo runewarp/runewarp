@@ -61,7 +61,7 @@ From the repository root:
 - runs `runewarp relay cert --hostname tunnel.example.test` inside a short-lived container with its own writable `XDG_DATA_HOME`
 - runs `runewarp identity init` inside a short-lived container with its own writable `XDG_DATA_HOME`
 - copies the Relay certificate and key (`relay.crt`, `relay.key`), the single Endpoint identity key (`identity.key`), and a copy of `relay.crt` for the Endpoint's `ca-file` into the read-only trees under `examples/docker/generated/relay` and `examples/docker/generated/endpoint`
-- derives the Endpoint identity fingerprint from the key (`rwid_` and the SHA-256 of its DER SubjectPublicKeyInfo) and writes it to `examples/docker/.env` as `ENDPOINT_IDENTITY`, which Compose interpolates into the Relay's `RUNEWARP_RELAY_TUNNELS` item
+- derives the Endpoint identity fingerprint from the key (the SHA-256 of its DER SubjectPublicKeyInfo in the `rw1` Bech32m form) and writes it to `examples/docker/.env` as `ENDPOINT_IDENTITY`, which Compose interpolates into the Relay's `RUNEWARP_RELAY_TUNNELS` item
 - normalizes those runtime files for the distroless `nonroot` containers used by the example, so the stack boots cleanly on Linux CI without keeping extra staging trees in the repository
 - creates persistent, world-writable `state` directories under `examples/docker/generated/relay` and `examples/docker/generated/endpoint` for `XDG_STATE_HOME`, next to the read-only `data` trees mounted as `XDG_DATA_HOME`, so the containers use default material paths
 

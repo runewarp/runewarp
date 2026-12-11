@@ -41,9 +41,9 @@ Runewarp keeps routing split cleanly:
 
 | Shape | Relay (`relay.toml`) | Endpoint (`config.toml`) | When to use it |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Every `[[tunnel]]` lists explicit `hostnames` | Every `[[service]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
-| **Catch-all Service** | Every `[[tunnel]]` lists explicit `hostnames` | The sole `[[service]]` omits `hostnames` | One local backend should receive every admitted hostname |
-| **Named Services plus a Catch-all** | Every `[[tunnel]]` lists explicit `hostnames` | One `[[service]]` omits `hostnames`; the others list them | Specific hostnames get their own Services, and a passthrough backend such as a reverse proxy receives the rest |
+| **Hostname mirroring** | Every `[[tunnel]]` lists explicit `visitor-hostnames` | Every `[[service]]` lists explicit `hostnames` | You want explicit local routing per hostname set |
+| **Catch-all Service** | Every `[[tunnel]]` lists explicit `visitor-hostnames` | The sole `[[service]]` omits `hostnames` | One local backend should receive every admitted hostname |
+| **Named Services plus a Catch-all** | Every `[[tunnel]]` lists explicit `visitor-hostnames` | One `[[service]]` omits `hostnames`; the others list them | Specific hostnames get their own Services, and a passthrough backend such as a reverse proxy receives the rest |
 
 One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
 
@@ -94,7 +94,7 @@ Every scalar and scalar-list key in `config.toml` and `relay.toml` also has a fl
 - **Startup logs** list the keys that came from the environment and the file keys they override, by name only and never by value: `endpoint config: from environment: relays (RUNEWARP_RELAYS), log-level (RUNEWARP_LOG_LEVEL); overriding config file keys: relays`. Editing a file key that a variable shadows otherwise appears to do nothing.
 - **Errors** name the flag or variable and its value, such as `RUNEWARP_MAX_VISITOR_STREAMS="10": expected ...` or `max-visitor-streams must be between 256 and 1048576 (from RUNEWARP_MAX_VISITOR_STREAMS="10")`.
 
-- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rw1bad": authorized-identities contains invalid identity ...`.
+- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rw1bad": allow-hosts contains invalid identity ...`.
 
 The compact grammar mirrors every key of its table. A list-valued option continues with comma-separated pieces; an empty option value (`key=`) is an empty list and an omitted option is unset, so a key whose `[]` differs from its absence stays expressible.
 
@@ -137,9 +137,9 @@ hostname = "relay.example.com"
 email = "admin@example.com"
 
 [[tunnel]]
-hostnames = ["app.example.com", "api.example.com"]
+visitor-hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output.
-authorized-identities = [
+allow-hosts = [
   "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a",
   "rw1j85jezja76jyay0f9j99ma4yf6g7jty2thm2gn53aykg5h0k538qfemzpe",
 ]
@@ -223,7 +223,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 
 | Key | Flag | Environment | Required | Notes |
 | --- | --- | --- | --- | --- |
-| `hostname` | `--hostname` | `RUNEWARP_RELAY_HOSTNAME` | yes | **Relay hostname** identifying this Relay itself. Used for TLS SAN validation and Relay ACME. Must not appear in `tunnel[].hostnames`. |
+| `hostname` | `--hostname` | `RUNEWARP_RELAY_HOSTNAME` | yes | **Relay hostname** identifying this Relay itself. Used for TLS SAN validation and Relay ACME. Must not appear in `tunnel[].visitor-hostnames`. |
 | `cert-file` | `--cert-file` | `RUNEWARP_RELAY_CERT_FILE` | no | Path to the Relay TLS certificate PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay.crt` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
 | `key-file` | `--key-file` | `RUNEWARP_RELAY_KEY_FILE` | no | Path to the Relay TLS private key PEM file. Defaults to `$XDG_DATA_HOME/runewarp/relay.key` when `[acme]` is absent. Mutually exclusive with `[acme]`. |
 | `identity-key` | `--identity-key` | `RUNEWARP_RELAY_IDENTITY_KEY` | managed only | Path to the Relay identity private key used to authenticate to Control. Rejected in Static mode. Defaults to `$XDG_DATA_HOME/runewarp/relay-identity.key` in Managed mode, created on first start when missing. |
@@ -235,8 +235,8 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-protocol` | `--visitor-proxy-protocol` | `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
 | `visitor-proxy-trusted-networks` | `--visitor-proxy-trusted-networks` | `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_RELAY_ACME` | no | Issues the Relay certificate for `hostname` with ACME. Mutually exclusive with `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). |
-| `tunnel[].hostnames` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
-| `tunnel[].authorized-identities` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) of authorized Endpoint identities. Unique across all Tunnels. |
+| `tunnel[].visitor-hostnames` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
+| `tunnel[].allow-hosts` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) of authorized Endpoint identities. Unique across all Tunnels. |
 | `tunnel[].http-redirect` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Boolean. Whether this Tunnel's Public hostnames get a `308` to HTTPS on the [HTTP redirect listener](protocol.md#http-redirect-listener). Defaults to `true`. `false` answers them with the same empty `421` as an unknown hostname. Rejected unless `http-redirect-listeners` is set. |
 | `tunnel[].visitor-networks` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Optional array of IPv4 or IPv6 CIDRs allowed to reach this Tunnel's Public hostnames on both Visitor TLS and HTTP redirect listeners. Omitting it allows every source; `[]` (or `visitor-networks=` in a compact item) refuses every Visitor. Bare IPs (add `/32` or `/128`) and IPv4-mapped IPv6 CIDR literals are rejected. IPv4-mapped IPv6 Visitor sources match IPv4 CIDRs; `::/0` matches native IPv6 only. Network scoping only, not authentication; behind a load balancer without `visitor-proxy-protocol = "v2"`, this matches the balancer's IP. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA is outside the list. |
 
@@ -339,7 +339,7 @@ A loose key logs one warning at startup and still runs (Kubernetes Secret mounts
 
 #### Identity fingerprints
 
-The identity fingerprint (`authorized-identities` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo written as Bech32m with human-readable part `rw`: `rw1` followed by 58 lowercase characters, 61 in all, for example `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`. Print it with `runewarp identity show` on the host that holds the key. Other tools can compute it with any Bech32m (BIP 350) encoder and check the result against [`tests/fixtures/identity/vectors.json`](../tests/fixtures/identity/vectors.json), which publishes a test key, its value and invalid values with the error each parser reports.
+The identity fingerprint (`allow-hosts` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo written as Bech32m with human-readable part `rw`: `rw1` followed by 58 lowercase characters, 61 in all, for example `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`. Print it with `runewarp identity show` on the host that holds the key. Other tools can compute it with any Bech32m (BIP 350) encoder and check the result against [`tests/fixtures/identity/vectors.json`](../tests/fixtures/identity/vectors.json), which publishes a test key, its value and invalid values with the error each parser reports.
 
 Runewarp matches the whole value, with no trimming or case folding, and rejects it as having the wrong length (anything but 61 characters, including a v0.3 `rwid_` value), missing the `rw1` prefix, holding a character outside the lowercase Bech32 alphabet, failing the checksum (a typo) or having non-zero padding bits. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0018](adr/0018-identity-text-form-rw1-bech32m.md).
 
@@ -377,7 +377,7 @@ A reload is applied in full or not at all. When the file fails to read, parse or
 
 | Role | Reloads live | Needs a restart |
 | --- | --- | --- |
-| Relay | `[[tunnel]]`: `hostnames`, `authorized-identities`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+| Relay | `[[tunnel]]`: `visitor-hostnames`, `allow-hosts`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
 | Endpoint | `[[service]]`: `hostnames`, `backend` (including switching between `tls://` and `tcp://`), `proxy-protocol`, `cert-file` and `key-file` (their paths and their contents), and adding, removing or reordering Services; the hostnames Endpoint ACME issues for, which follow the `tcp://` Services without their own files; Static `relays` | `control`, the `identity-key` and `ca-file` paths (their contents are already read again on each connection attempt), `[acme]` and its keys, `max-visitor-streams`, `graceful-shutdown-duration`, `metrics-listeners`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, and the mode (Static or Managed) |
 
 ### Relay reload
@@ -423,7 +423,8 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
 - Whenever `ca-file` or `--ca-file` is set, the PEM bundle is validated at startup (including Static `relay`) and fails closed if missing, unreadable, empty, or invalid.
-- Every `tunnel[].authorized-identities` entry must be an [identity fingerprint](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) and unique across all `[[tunnel]]` blocks.
+- Every `tunnel[].allow-hosts` entry must be an [identity fingerprint](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) and unique across all `[[tunnel]]` blocks. `"*"` is rejected: hosting identities must be explicit.
+- `"*"` in `tunnel[].visitor-hostnames` is rejected with its own error: it grants nothing on the Relay, so list the hostnames the Tunnel serves.
 - `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, and `http-redirect-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.
 - `http-redirect-https-port` must be an integer from `1` to `65535` and requires `http-redirect-listeners`.
 - `tunnel[].http-redirect` must be a boolean and requires `http-redirect-listeners`.
@@ -453,19 +454,19 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 ### Hostname rules
 
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
-- `tunnel[].hostnames` is always required and non-empty.
+- `tunnel[].visitor-hostnames` is always required and non-empty.
 - `service[].hostnames` may be omitted on at most one Service, the Catch-all Service; a second one is an error naming the later item, and `hostnames = []` is always an error.
 - Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected.
-- Public hostnames (`tunnel[].hostnames`, `service[].hostnames`, their `--tunnel`, `--service`, `RUNEWARP_RELAY_TUNNELS` and `RUNEWARP_SERVICES` items, and Managed `tunnels[].hostnames`) must be fully qualified, with at least two labels: `app` and `localhost` are rejected, and Static config errors name the value and its key, flag or variable, while Managed rejections name the field path. Wildcard rules are unchanged. `hostname`, `relays`, and `control` are Relay and Control addresses, not Public hostnames, and still accept a single label such as `localhost`.
-- `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
+- Public hostnames (`tunnel[].visitor-hostnames`, `service[].hostnames`, their `--tunnel`, `--service`, `RUNEWARP_RELAY_TUNNELS` and `RUNEWARP_SERVICES` items, and Managed `tunnels[].visitor_hostnames`) must be fully qualified, with at least two labels: `app` and `localhost` are rejected, and Static config errors name the value and its key, flag or variable, while Managed rejections name the field path. Wildcard rules are unchanged. `hostname`, `relays`, and `control` are Relay and Control addresses, not Public hostnames, and still accept a single label such as `localhost`.
+- `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].visitor-hostnames` and `service[].hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).
 - A `tcp://` Service that lists a wildcard must set its own `cert-file` and `key-file`, because TLS-ALPN-01 cannot issue wildcard certificates.
 - The host portion of `relays[]`, `--relays`, `control`, and `--control` must be a DNS hostname; IP literals are rejected.
-- Duplicate normalized `relays[]` entries, identical `tunnel[].hostnames` entries, and identical `service[].hostnames` entries are rejected; an exact entry under a wildcard is not a duplicate.
-- Relay `hostname` must not appear in `tunnel[].hostnames` as an exact entry; a wildcard may cover it.
+- Duplicate normalized `relays[]` entries, identical `tunnel[].visitor-hostnames` entries, and identical `service[].hostnames` entries are rejected; an exact entry under a wildcard is not a duplicate.
+- Relay `hostname` must not appear in `tunnel[].visitor-hostnames` as an exact entry; a wildcard may cover it.
 
 ## Wildcard Public hostnames
 
-`tunnel[].hostnames`, `service[].hostnames`, and Managed `tunnels[].hostnames` accept `*.parent.domain` beside exact hostnames:
+`tunnel[].visitor-hostnames`, `service[].hostnames`, and Managed `tunnels[].visitor_hostnames` accept `*.parent.domain` beside exact hostnames:
 
 - a wildcard matches exactly one leftmost label: `*.preview.example.com` matches `pr-1.preview.example.com`, not `preview.example.com` or `a.b.preview.example.com`
 - the parent needs at least two labels (`*.com` is rejected) and at most 251 bytes; `*` anywhere else (`a.*.example.com`, `a*.example.com`, `**.example.com`) is rejected
@@ -480,12 +481,12 @@ A Terminate-mode wildcard Service needs `cert-file` and `key-file` holding a wil
 ```toml
 # relay.toml
 [[tunnel]]
-hostnames = ["*.preview.example.com"]
-authorized-identities = ["<preview Endpoint identity>"]
+visitor-hostnames = ["*.preview.example.com"]
+allow-hosts = ["<preview Endpoint identity>"]
 
 [[tunnel]]
-hostnames = ["admin.preview.example.com"]
-authorized-identities = ["<admin Endpoint identity>"]
+visitor-hostnames = ["admin.preview.example.com"]
+allow-hosts = ["<admin Endpoint identity>"]
 ```
 
 ## Cross-side hostname coverage

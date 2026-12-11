@@ -54,11 +54,11 @@ pub fn indexed_identity_text(index: usize) -> String {
     identity_text(&fingerprint)
 }
 
-/// Text of one v0.3 Managed wire fixture under `tests/fixtures/v0.3-managed/`.
+/// Text of one v0.4 Managed wire fixture under `tests/fixtures/v0.4-managed/`.
 #[allow(dead_code)]
 pub fn managed_fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0.3-managed")
+        .join("tests/fixtures/v0.4-managed")
         .join(name);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }

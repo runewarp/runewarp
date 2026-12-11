@@ -65,7 +65,7 @@ The order matters: the unit fails to start until the identity key exists.
    sudo runewarp identity show --identity-key /etc/runewarp/identity.key
    ```
 
-2. Register the fingerprint. In Static mode, add it to the Relay's `authorized-identities`. In Managed mode, register it with your Control operator.
+2. Register the fingerprint. In Static mode, add it to the Relay's `allow-hosts`. In Managed mode, register it with your Control operator.
 
 3. Write `/etc/runewarp/config.toml`. Static:
 
@@ -102,8 +102,8 @@ Without `identity-key`, the Endpoint creates its own key on first start at `/var
    [acme]
 
    [[tunnel]]
-   hostnames = ["app.example.com"]
-   authorized-identities = ["rw1..."]
+   visitor-hostnames = ["app.example.com"]
+   allow-hosts = ["rw1..."]
    ```
 
    For a Managed Relay, set `control` instead of `[[tunnel]]`, create its identity key, and load it as a credential:

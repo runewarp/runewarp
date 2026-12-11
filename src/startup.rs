@@ -2651,8 +2651,8 @@ cert-file = "{RELAY_CERT_FILENAME}"
 key-file = "{RELAY_KEY_FILENAME}"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;
@@ -2754,8 +2754,8 @@ visitor-listeners = ["0.0.0.0:443", "[::]:443"]
 tunnel-listeners = ["0.0.0.0:443", "[::]:443"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;

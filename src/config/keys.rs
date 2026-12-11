@@ -138,8 +138,8 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
 const TUNNEL_ITEMS: ItemTable = ItemTable {
     key: "tunnel",
     fields: &[
-        "hostnames",
-        "authorized-identities",
+        "visitor-hostnames",
+        "allow-hosts",
         "http-redirect",
         "visitor-networks",
     ],
@@ -154,7 +154,7 @@ const TUNNEL_ITEMS: ItemTable = ItemTable {
         },
     ],
     group: KeyGroup::Routing,
-    value_name: "HOST[,HOST...]=RWID[,RWID...][,key=value...]",
+    value_name: "HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]",
     help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
 };
 

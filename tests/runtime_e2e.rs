@@ -106,8 +106,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -197,8 +197,8 @@ visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["127.0.0.0/8"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -286,8 +286,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -374,8 +374,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -723,11 +723,9 @@ async fn relay_bind_rejects_duplicate_configured_tunnel_hostnames() {
     .expect_err("duplicate Public hostnames must be rejected");
 
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(
-        error
-            .to_string()
-            .contains("tunnel[].hostnames must be unique after normalization: app.example.test")
-    );
+    assert!(error.to_string().contains(
+        "tunnel[].visitor-hostnames must be unique after normalization: app.example.test"
+    ));
 }
 
 #[tokio::test]
@@ -1373,8 +1371,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1494,8 +1492,8 @@ visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["127.0.0.0/8"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1606,8 +1604,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test", "api.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test", "api.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1719,8 +1717,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -1880,8 +1878,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -2026,8 +2024,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -2215,8 +2213,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -2348,8 +2346,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -3264,8 +3262,8 @@ impl ReplaceableRelay {
         let mut input = serde_json::json!({
             "tunnels": [{
                 "id": "app",
-                "hostnames": ["app.example.test", "api.example.test"],
-                "authorized_identities": [identity.endpoint_identity.to_string()],
+                "visitor_hostnames": ["app.example.test", "api.example.test"],
+                "allow_hosts": [identity.endpoint_identity.to_string()],
                 "http_redirect": true,
             }],
         });
@@ -3554,8 +3552,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = [{tunnel_hostnames}]
-authorized-identities = ["{}"]
+visitor-hostnames = [{tunnel_hostnames}]
+allow-hosts = ["{}"]
 "#,
                 endpoint_identity.endpoint_identity
             ),
@@ -3977,8 +3975,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -4126,8 +4124,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),

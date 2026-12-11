@@ -127,8 +127,8 @@ email = "admin@example.test"
 state-dir = "acme"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             identity.endpoint_identity
         ),
@@ -325,8 +325,8 @@ email = "admin@example.test"
 state-dir = "acme"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             identity.endpoint_identity
         ),

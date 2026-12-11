@@ -73,7 +73,7 @@ fn relay_config(directory: &Path, extra: &str) -> Result<PathBuf, Box<dyn Error>
     fs::write(
         &path,
         format!(
-            "hostname = \"relay.example.test\"\ncert-file = \"relay.crt\"\nkey-file = \"relay.key\"\nlog-level = \"warn\"\n{extra}\n[[tunnel]]\nhostnames = [\"app.example.test\"]\nauthorized-identities = [\"{RWID}\"]\n"
+            "hostname = \"relay.example.test\"\ncert-file = \"relay.crt\"\nkey-file = \"relay.key\"\nlog-level = \"warn\"\n{extra}\n[[tunnel]]\nvisitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"{RWID}\"]\n"
         ),
     )?;
     Ok(path)
@@ -749,12 +749,15 @@ fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn 
     let tempdir = tempdir()?;
     let path = relay_config(tempdir.path(), "")?;
     for (item, expected) in [
-        ("app.example.test", "expected HOST[,HOST...]=RWID[,RWID...]"),
+        (
+            "app.example.test",
+            "expected HOST[,HOST...]=IDENTITY[,IDENTITY...]",
+        ),
         ("=rw1x", "empty hostname before `=`"),
         ("app.example.test=", "missing identity after `=`"),
         (
             "app.example.test=rw1bad",
-            "authorized-identities contains invalid identity `rw1bad`",
+            "allow-hosts contains invalid identity `rw1bad`",
         ),
         (
             &format!("app.example.test={RWID},http-redirect=maybe"),
@@ -771,6 +774,14 @@ fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn 
         (
             &format!("bad..host.example.test={RWID}"),
             "quote wildcard hostnames in the shell",
+        ),
+        (
+            "app.example.test=*",
+            "allow-hosts must not contain `*`: hosting identities must be explicit",
+        ),
+        (
+            &format!("*={RWID}"),
+            "visitor-hostnames must not contain `*`: `*` grants nothing on the Relay",
         ),
     ] {
         let error = resolve_relay_config_from_cli(
@@ -1022,7 +1033,7 @@ fn single_label_public_hostnames_are_rejected_from_every_source() -> Result<(), 
         .to_string();
     assert!(
         error.contains(&format!(
-            "tunnel[].hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+            "tunnel[].visitor-hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
         )),
         "{error}"
     );
@@ -1043,7 +1054,7 @@ fn single_label_public_hostnames_are_rejected_from_every_source() -> Result<(), 
             .to_string();
         assert!(
             error.contains(&format!(
-                "{label}: hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+                "{label}: visitor-hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
             )),
             "{error}"
         );

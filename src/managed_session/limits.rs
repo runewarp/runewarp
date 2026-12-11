@@ -115,10 +115,10 @@ impl ManagedSessionLimitKind {
             Self::SnapshotBytes => "snapshot-bytes",
             Self::RevisionChars => "revision-chars",
             Self::Tunnels => "tunnels",
-            Self::PublicHostnamesTotal => "hostnames-total",
-            Self::PublicHostnamesPerTunnel => "hostnames-per-tunnel",
-            Self::EndpointIdentitiesTotal => "authorized-identities-total",
-            Self::EndpointIdentitiesPerTunnel => "authorized-identities-per-tunnel",
+            Self::PublicHostnamesTotal => "visitor-hostnames-total",
+            Self::PublicHostnamesPerTunnel => "visitor-hostnames-per-tunnel",
+            Self::EndpointIdentitiesTotal => "allow-hosts-total",
+            Self::EndpointIdentitiesPerTunnel => "allow-hosts-per-tunnel",
             Self::VisitorNetworksTotal => "visitor-networks-total",
             Self::VisitorNetworksPerTunnel => "visitor-networks-per-tunnel",
             Self::RelayAddresses => "relay-addresses",
@@ -155,19 +155,19 @@ mod tests {
         assert_eq!(ManagedSessionLimitKind::Tunnels.as_str(), "tunnels");
         assert_eq!(
             ManagedSessionLimitKind::PublicHostnamesTotal.as_str(),
-            "hostnames-total"
+            "visitor-hostnames-total"
         );
         assert_eq!(
             ManagedSessionLimitKind::PublicHostnamesPerTunnel.as_str(),
-            "hostnames-per-tunnel"
+            "visitor-hostnames-per-tunnel"
         );
         assert_eq!(
             ManagedSessionLimitKind::EndpointIdentitiesTotal.as_str(),
-            "authorized-identities-total"
+            "allow-hosts-total"
         );
         assert_eq!(
             ManagedSessionLimitKind::EndpointIdentitiesPerTunnel.as_str(),
-            "authorized-identities-per-tunnel"
+            "allow-hosts-per-tunnel"
         );
         assert_eq!(
             ManagedSessionLimitKind::VisitorNetworksTotal.as_str(),

@@ -65,8 +65,8 @@ fn one_tunnel(hostnames: &str) -> String {
     format!(
         r#"
 [[tunnel]]
-hostnames = [{hostnames}]
-authorized-identities = ["{IDENTITY_A}"]
+visitor-hostnames = [{hostnames}]
+allow-hosts = ["{IDENTITY_A}"]
 "#
     )
 }
@@ -99,8 +99,8 @@ fn a_tunnel_edit_builds_a_candidate_with_the_new_tunnels() {
             &format!(
                 r#"{}
 [[tunnel]]
-hostnames = ["api.example.test"]
-authorized-identities = ["{IDENTITY_B}"]
+visitor-hostnames = ["api.example.test"]
+allow-hosts = ["{IDENTITY_B}"]
 visitor-networks = ["10.0.0.0/8"]
 "#,
                 one_tunnel(r#""app.example.test", "new.example.test""#)

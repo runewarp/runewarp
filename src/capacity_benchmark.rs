@@ -125,7 +125,7 @@ pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::write(
         directory.join("relay.toml"),
         format!(
-            "hostname = \"localhost\"\ncert-file = \"cert/relay.crt\"\nkey-file = \"cert/relay.key\"\n{metrics}\n[[tunnel]]\nhostnames = [\"app.example.test\"]\nauthorized-identities = [\"{}\"]\n",
+            "hostname = \"localhost\"\ncert-file = \"cert/relay.crt\"\nkey-file = \"cert/relay.key\"\n{metrics}\n[[tunnel]]\nvisitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"{}\"]\n",
             key.endpoint_identity()
         ),
     )?;

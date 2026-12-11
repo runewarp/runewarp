@@ -195,8 +195,8 @@ tunnel-listeners = ["127.0.0.1:0"]
 http-redirect-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
-hostnames = [{hostnames}]
-authorized-identities = ["{IDENTITY}"]
+visitor-hostnames = [{hostnames}]
+allow-hosts = ["{IDENTITY}"]
 "#
         )
     }

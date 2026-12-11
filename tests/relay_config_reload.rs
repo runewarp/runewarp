@@ -152,7 +152,7 @@ fn tunnel(hostnames: &[&str], identities: &[&GeneratedEndpointIdentity]) -> Stri
             .join(", ")
     };
     format!(
-        "[[tunnel]]\nhostnames = [{}]\nauthorized-identities = [{}]\n",
+        "[[tunnel]]\nvisitor-hostnames = [{}]\nallow-hosts = [{}]\n",
         quote(hostnames.iter().map(ToString::to_string).collect()),
         quote(
             identities

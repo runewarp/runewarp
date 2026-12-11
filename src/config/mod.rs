@@ -1220,8 +1220,8 @@ fn validate_prepared_relay_tunnel(
     messages: &mut Vec<String>,
 ) -> ValidatedRelayTunnel {
     let PreparedRelayTunnelConfig {
-        hostnames,
-        authorized_identities,
+        visitor_hostnames,
+        allow_hosts,
         http_redirect,
         visitor_networks,
         item_label,
@@ -1236,13 +1236,41 @@ fn validate_prepared_relay_tunnel(
             fields.field("http-redirect")
         ));
     }
+    // `*` is checked before the hostname parser, which would call it a malformed wildcard.
+    let hostnames_field = fields.field("visitor-hostnames");
+    let (visitor_hostnames, star_hostname) = take_star(
+        &hostnames_field,
+        visitor_hostnames,
+        "`*` grants nothing on the Relay; list the hostnames this Tunnel serves",
+        messages,
+    );
     let hostname_messages_start = messages.len();
-    let public_hostnames =
-        validate_required_public_hostnames(&fields.field("hostnames"), hostnames, messages);
+    let mut public_hostnames = match visitor_hostnames {
+        Some(hostnames) if star_hostname && hostnames.is_empty() => {
+            ValidatedRequiredPublicHostnames {
+                values: Vec::new(),
+                is_valid: false,
+            }
+        }
+        hostnames => validate_required_public_hostnames(&hostnames_field, hostnames, messages),
+    };
+    public_hostnames.is_valid &= !star_hostname;
     fields.hint_quoting(&mut messages[hostname_messages_start..]);
 
-    let identities_field = fields.field("authorized-identities");
-    let authorized_endpoint_identities = match authorized_identities {
+    let identities_field = fields.field("allow-hosts");
+    let (allow_hosts, star_identity) = take_star(
+        &identities_field,
+        allow_hosts,
+        "hosting identities must be explicit",
+        messages,
+    );
+    let authorized_endpoint_identities = match allow_hosts {
+        Some(identities) if star_identity => {
+            if !identities.is_empty() {
+                validate_endpoint_identity_list(&identities_field, identities, messages);
+            }
+            Vec::new()
+        }
         Some(identities) => {
             validate_endpoint_identity_list(&identities_field, identities, messages)
         }
@@ -1291,6 +1319,27 @@ fn validate_prepared_relay_tunnel(
         authorized_endpoint_identities,
         item_label,
     }
+}
+
+/// Removes every `*` entry from a Relay Tunnel list and reports it once with `reason`. A
+/// Tunnel grants only what it names, so `*` is never a valid entry there. Returns the rest of
+/// the list and whether `*` was found, which keeps the Tunnel invalid.
+fn take_star(
+    field_name: &str,
+    entries: Option<Vec<String>>,
+    reason: &str,
+    messages: &mut Vec<String>,
+) -> (Option<Vec<String>>, bool) {
+    let Some(mut entries) = entries else {
+        return (None, false);
+    };
+    let before = entries.len();
+    entries.retain(|entry| entry != "*");
+    let found = entries.len() != before;
+    if found {
+        messages.push(format!("{field_name} must not contain `*`: {reason}"));
+    }
+    (Some(entries), found)
 }
 
 fn validate_endpoint_identity_list(
@@ -1802,7 +1851,7 @@ fn validate_unique_relay_hostnames(
             if hostname.is_exactly(relay_hostname.as_str()) {
                 messages.push(format!(
                     "{} must not include hostname `{relay_hostname}`",
-                    fields.field("hostnames")
+                    fields.field("visitor-hostnames")
                 ));
             }
             if seen.insert(hostname.clone(), ()).is_err() {
@@ -1811,7 +1860,7 @@ fn validate_unique_relay_hostnames(
                         format!("{label}: hostname {hostname} is already used by another Tunnel")
                     }
                     None => {
-                        format!("tunnel[].hostnames must be unique after normalization: {hostname}")
+                        format!("tunnel[].visitor-hostnames must be unique after normalization: {hostname}")
                     }
                 });
             }
@@ -2077,8 +2126,8 @@ pub(crate) struct RawRelayConfig {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct RawRelayTunnelConfig {
-    pub(crate) hostnames: Option<Vec<String>>,
-    pub(crate) authorized_identities: Option<Vec<String>>,
+    pub(crate) visitor_hostnames: Option<Vec<String>>,
+    pub(crate) allow_hosts: Option<Vec<String>>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
 }

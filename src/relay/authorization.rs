@@ -358,7 +358,7 @@ fn build_authorization_maps(
         if tunnel.public_hostnames.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "tunnel[].hostnames must not be empty",
+                "tunnel[].visitor-hostnames must not be empty",
             ));
         }
         for endpoint_identity in &tunnel.authorized_endpoint_identities {
@@ -379,7 +379,7 @@ fn build_authorization_maps(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "tunnels[{index}].hostnames[{position}] must not be the Relay hostname"
+                        "tunnels[{index}].visitor_hostnames[{position}] must not be the Relay hostname"
                     ),
                 ));
             }
@@ -389,7 +389,7 @@ fn build_authorization_maps(
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "tunnel[].hostnames must be unique after normalization: {hostname}"
+                            "tunnel[].visitor-hostnames must be unique after normalization: {hostname}"
                         ),
                     )
                 })?;
@@ -689,7 +689,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("tunnel[].hostnames must be unique after normalization")
+                .contains("tunnel[].visitor-hostnames must be unique after normalization")
         );
     }
 }
@@ -825,7 +825,7 @@ mod wildcard_tests {
 
         assert_eq!(
             error.to_string(),
-            "tunnel[].hostnames must be unique after normalization: *.example.test"
+            "tunnel[].visitor-hostnames must be unique after normalization: *.example.test"
         );
     }
 
@@ -845,7 +845,7 @@ mod wildcard_tests {
 
         assert_eq!(
             error.to_string(),
-            "tunnels[0].hostnames[1] must not be the Relay hostname"
+            "tunnels[0].visitor_hostnames[1] must not be the Relay hostname"
         );
     }
 

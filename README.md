@@ -59,8 +59,8 @@ You need:
    email = "admin@example.com"  # optional
 
    [[tunnel]]
-   hostnames = ["app.example.com"]
-   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
+   visitor-hostnames = ["app.example.com"]
+   allow-hosts = ["<your rw1 Endpoint fingerprint>"]
    ```
 
    Then start it. The Relay gets its certificate from Let's Encrypt on first boot and binds port 443, which needs root or `CAP_NET_BIND_SERVICE` on Linux (see the [operator guide](docs/usage.md#1-prepare-dns-and-the-network)):

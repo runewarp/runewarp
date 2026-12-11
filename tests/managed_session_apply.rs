@@ -1864,14 +1864,14 @@ fn maximum_relay_snapshot_sse() -> String {
         .map(|index| {
             json!({
                 "id": format!("{index:05}{}", label('🦀', 123)),
-                "hostnames": [format!(
+                "visitor_hostnames": [format!(
                     "{index:05}{}.{}.{}.{}",
                     label('a', 58),
                     label('b', 63),
                     label('c', 63),
                     label('d', 61),
                 )],
-                "authorized_identities": [common::indexed_identity_text(index)],
+                "allow_hosts": [common::indexed_identity_text(index)],
                 "http_redirect": true,
             })
         })
@@ -2656,7 +2656,7 @@ impl RoleAdapter for FixedStateAdapter<EndpointManagedInput> {
     }
 }
 
-/// Fixture JSON without insignificant whitespace, keeping its field order. The v0.3 fixtures hold
+/// Fixture JSON without insignificant whitespace, keeping its field order. The v0.4 fixtures hold
 /// no whitespace inside strings.
 fn compact_fixture(name: &str) -> String {
     managed_fixture(name).split_whitespace().collect()
@@ -2838,12 +2838,12 @@ fn rejected_input_logs_carry_field_paths_but_no_values_or_control_characters() {
         errors("managed session role input invalid"),
         [
             "tunnels[0].id is invalid: opaque Control token contains ASCII whitespace or control characters",
-            "tunnels[0].hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
-            "tunnels[0].authorized_identities[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
+            "tunnels[0].visitor_hostnames[1] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
+            "tunnels[0].allow_hosts[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
+            "tunnels[0].allow_hosts[0] is invalid: endpoint identity must be `rw1` followed by 58 lowercase Bech32m characters, 61 in all",
             "tunnel ids must be unique across all tunnels: tunnels[1].id",
-            "hostnames must be unique after normalization: tunnels[1].hostnames[0]",
-            "authorized_identities must be unique across all tunnels: tunnels[1].authorized_identities[0]",
+            "visitor_hostnames must be unique after normalization: tunnels[1].visitor_hostnames[0]",
+            "allow_hosts must be unique across all tunnels: tunnels[1].allow_hosts[0]",
             "relay input was not a JSON object with tunnel entries",
             "relays[0] is invalid: hostname must contain only lowercase ASCII letters, digits, dots, and hyphens",
             "relays contains a duplicate Relay address: relays[1]",
@@ -2880,8 +2880,8 @@ async fn reject_inputs_with_logs(json: bool) {
     let tunnel = |id: &str, hostnames: &[&str], identities: &[&str]| {
         json!({
             "id": id,
-            "hostnames": hostnames,
-            "authorized_identities": identities,
+            "visitor_hostnames": hostnames,
+            "allow_hosts": identities,
         })
     };
     let relay_inputs = [

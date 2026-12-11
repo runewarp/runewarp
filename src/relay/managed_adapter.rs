@@ -179,7 +179,7 @@ mod tests {
             RelayDrain::new(),
         );
         let input = RelayAuthorizationAdapter::parse_input(
-            r#"{"tunnels":[{"id":"t1","hostnames":["app.example.test","Tunnel.Example.Test."],"authorized_identities":["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]}]}"#,
+            r#"{"tunnels":[{"id":"t1","visitor_hostnames":["app.example.test","Tunnel.Example.Test."],"allow_hosts":["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]}]}"#,
             &crate::ManagedSessionLimits::default(),
         )
         .expect("valid input");
@@ -188,7 +188,7 @@ mod tests {
         let error = adapter.apply(input).await.expect_err("Relay hostname");
         assert_eq!(
             error.to_string(),
-            "tunnels[0].hostnames[1] must not be the Relay hostname"
+            "tunnels[0].visitor_hostnames[1] must not be the Relay hostname"
         );
     }
 }

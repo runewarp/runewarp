@@ -160,8 +160,8 @@ pub(crate) struct PreparedRelayConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedRelayTunnelConfig {
-    pub(crate) hostnames: Option<Vec<String>>,
-    pub(crate) authorized_identities: Option<Vec<String>>,
+    pub(crate) visitor_hostnames: Option<Vec<String>>,
+    pub(crate) allow_hosts: Option<Vec<String>>,
     /// `None` defaults to `true` during validation.
     pub(crate) http_redirect: Option<bool>,
     /// `None` allows every Visitor source; `Some(vec![])` refuses every Visitor.
@@ -234,8 +234,8 @@ fn apply_tunnel_items(prepared: &mut PreparedRelayConfig, items: Vec<LabeledItem
         .filter_map(
             |LabeledItem { item, label }| match parse_tunnel_item(&item) {
                 Ok(tunnel) => Some(PreparedRelayTunnelConfig {
-                    hostnames: Some(tunnel.hostnames),
-                    authorized_identities: Some(tunnel.authorized_identities),
+                    visitor_hostnames: Some(tunnel.visitor_hostnames),
+                    allow_hosts: Some(tunnel.allow_hosts),
                     http_redirect: tunnel.http_redirect,
                     visitor_networks: tunnel.visitor_networks,
                     item_label: Some(label),
@@ -386,8 +386,8 @@ fn prepare_relay_identity_key(
 
 fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig {
     PreparedRelayTunnelConfig {
-        hostnames: raw.hostnames,
-        authorized_identities: raw.authorized_identities,
+        visitor_hostnames: raw.visitor_hostnames,
+        allow_hosts: raw.allow_hosts,
         http_redirect: raw.http_redirect,
         visitor_networks: raw.visitor_networks,
         item_label: None,
@@ -630,8 +630,8 @@ cert-file = "certs/relay.crt"
 key-file = "certs/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
         )?;
 
@@ -667,7 +667,7 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
             Some(PreparedValue::Ready(tempdir.path().join("certs/relay.key")))
         );
         assert_eq!(
-            prepared.tunnels[0].hostnames,
+            prepared.tunnels[0].visitor_hostnames,
             Some(vec!["app.example.test".to_owned()])
         );
         Ok(())
@@ -684,8 +684,8 @@ hostname = "configured.example.test"
 ca-file = "config-ca.crt"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
         )?;
 
@@ -714,8 +714,8 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
 hostname = "relay.example.test"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#;
         let runtime = |log_format: Option<LogFormat>| match log_format {
             None => RelayRuntimeArgs::default(),
@@ -758,8 +758,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#;
         fs::write(&path, body)?;
         assert_eq!(crate::load_relay_config(&path)?.trace_export, None);
@@ -848,8 +848,8 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
-                    hostnames: Some(vec!["app.example.test".to_owned()]),
-                    authorized_identities: Some(vec![
+                    visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
+                    allow_hosts: Some(vec![
                         "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md".to_owned(),
                     ]),
                     http_redirect: None,
@@ -919,8 +919,8 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
-                    hostnames: Some(vec!["app.example.test".to_owned()]),
-                    authorized_identities: Some(vec![
+                    visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
+                    allow_hosts: Some(vec![
                         "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md".to_owned(),
                     ]),
                     http_redirect: None,
@@ -980,8 +980,8 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
-                    hostnames: Some(vec!["app.example.test".to_owned()]),
-                    authorized_identities: Some(vec![
+                    visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
+                    allow_hosts: Some(vec![
                         "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md".to_owned(),
                     ]),
                     http_redirect: None,

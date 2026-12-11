@@ -97,7 +97,7 @@ key=~/.local/share/runewarp/identity.key
 runewarp identity init --identity-key "$key.new"   # prints the new fingerprint
 ```
 
-- Static: add the new fingerprint to the Relay's `authorized-identities` beside the old one and [reload the Relay](#reload-the-relay-config).
+- Static: add the new fingerprint to the Relay's `allow-hosts` beside the old one and [reload the Relay](#reload-the-relay-config).
 - Managed: ask your Control operator to enroll the new fingerprint beside the old one.
 
 Then install the new key. Once the Endpoint has reconnected, remove the old fingerprint (in Static mode, edit `relay.toml` and reload again):
@@ -132,8 +132,8 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
 
    ```toml
    [[tunnel]]
-   hostnames = ["jellyfin.example.com"]
-   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
+   visitor-hostnames = ["jellyfin.example.com"]
+   allow-hosts = ["<your rw1 Endpoint fingerprint>"]
    ```
 
    A Relay without `relay.toml` takes the same Tunnel as `--tunnel "jellyfin.example.com=$ENDPOINT"`, with `ENDPOINT` set to the fingerprint (see [Tunnels from flags](#tunnels-from-flags)).
@@ -207,9 +207,9 @@ hostname = "relay.example.com"
 email = "admin@example.com"
 
 [[tunnel]]
-hostnames = ["app.example.com", "api.example.com"]
+visitor-hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output from the Endpoint host.
-authorized-identities = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
+allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 ```
 
 Endpoint, `~/.config/runewarp/config.toml`:
@@ -221,7 +221,7 @@ relays = ["relay.example.com"]
 backend = "tls://127.0.0.1:8443"
 ```
 
-That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. You can keep the Catch-all beside them: named Services win, and the Catch-all receives every other admitted hostname, for example a reverse proxy behind `tls://` while `media.example.com` goes to its own `tcp://` Service. A Catch-all Service must use `tls://`, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `hostnames`.
+That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `hostnames`. You can keep the Catch-all beside them: named Services win, and the Catch-all receives every other admitted hostname, for example a reverse proxy behind `tls://` while `media.example.com` goes to its own `tcp://` Service. A Catch-all Service must use `tls://`, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `visitor-hostnames`.
 
 If the Relay uses `runewarp relay cert` or a private CA, copy its certificate to the Endpoint host and add `ca-file` at the top of the Endpoint config, above any `[[service]]`:
 
@@ -391,8 +391,8 @@ On an IPv6-only host at `2001:db8::10`:
    [acme]
 
    [[tunnel]]
-   hostnames = ["app.example.com"]
-   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
+   visitor-hostnames = ["app.example.com"]
+   allow-hosts = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 4. Start the Relay with `runewarp relay`, then start the Endpoint on an IPv6-capable host:
@@ -419,8 +419,8 @@ Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`
    [acme]
 
    [[tunnel]]
-   hostnames = ["app.myhome.dedyn.io"]
-   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
+   visitor-hostnames = ["app.myhome.dedyn.io"]
+   allow-hosts = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 5. Start the Relay with `runewarp relay`, then start the Endpoint:
@@ -455,8 +455,8 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
    tunnel-listeners = ["[::]:443"]
 
    [[tunnel]]
-   hostnames = ["app.2001-db8--10.sslip.io"]
-   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
+   visitor-hostnames = ["app.2001-db8--10.sslip.io"]
+   allow-hosts = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 3. Start the Relay with `runewarp relay`. On the Endpoint host, pass `--ca-file relay.crt` so the Endpoint trusts the self-signed Relay certificate. For the Service itself, use TLS passthrough with `tls://` or private Service certificate files from [Private Service certificates](#private-service-certificates) to avoid public ACME on `sslip.io`:
@@ -520,9 +520,9 @@ runewarp relay --hostname relay.example.com --acme \
   --tunnel "*.preview.example.com=$CI_A,$CI_B,http-redirect=false"
 ```
 
-Each value is `HOST[,HOST...]=RWID[,RWID...][,key=value...]`, in the same comma-only grammar as `--service`:
+Each value is `HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]`, in the same comma-only grammar as `--service`:
 
-- Public hostnames come before `=`, and the authorized Endpoint identities (`runewarp identity show`) after it. A piece without `=` continues the list before it.
+- Public hostnames (`visitor-hostnames`) come before `=`, and the authorized Endpoint identities (`allow-hosts`, from `runewarp identity show`) after it. A piece without `=` continues the list before it. Neither side accepts `*`: a Tunnel names every hostname and identity it grants.
 - Options follow as `,key=value`, named after `[[tunnel]]` keys: `http-redirect=true` or `false`, and `visitor-networks=CIDR[,CIDR...]` (omitted allows every source; `visitor-networks=` with an empty value means `[]` and refuses every Visitor). A piece after `http-redirect` or after an empty `visitor-networks=` is an error.
 - Quote wildcard hostnames so the shell doesn't expand them; double quotes also let the shell fill in fingerprints from variables, as above. Values cannot contain `,`, `=`, whitespace, or shell metacharacters.
 
@@ -703,10 +703,10 @@ An Endpoint in Docker reads a config file only when it is mounted, and Services 
 | `identity init` fails with "not supported in managed mode without --identity-key or RUNEWARP_IDENTITY_KEY" | `config.toml` sets `control`, or `RUNEWARP_CONTROL` is set | Pass `--identity-key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
 | A setting in `config.toml` or `relay.toml` seems ignored | A flag or `RUNEWARP_*` variable overrides it | Check the startup line `config: from environment: ...; overriding config file keys: ...` and unset the variable |
 | Startup warns `ignoring unknown environment variable` | A misspelt `RUNEWARP_*` variable, or one for the other role | Use the suggested name; Relay variables start with `RUNEWARP_RELAY_` |
-| Relay logs `unauthorized` with `endpoint-identity=rw1...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
+| Relay logs `unauthorized` with `endpoint-identity=rw1...` | That fingerprint is not in the Tunnel's `allow-hosts`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
 | No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |
-| Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |
+| Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `visitor-hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |
 | Visitor sees a TLS `unrecognized_name` alert for an authorized hostname | The canonical Visitor source IP is outside the Tunnel's `visitor-networks`, or no `[[service]]` matches on the Endpoint | Check the Tunnel's `visitor-networks` (and `visitor-proxy-protocol` if behind a load balancer, since the Relay checks the canonical source), or check `hostnames` on each `[[service]]` / add a Catch-all Service |
 | Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or change that Service's backend to `tcp://` |
 | Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Change that Service's backend to `tls://`, or point it at a plaintext backend |

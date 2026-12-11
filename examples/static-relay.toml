@@ -1,6 +1,6 @@
 # Runewarp Relay (Static mode with ACME)
 # Copy to ~/.config/runewarp/relay.toml or pass with: runewarp relay -c static-relay.toml
-# Replace the authorized-identities value with the output of `runewarp identity show` from your Endpoint.
+# Replace the allow-hosts value with the output of `runewarp identity show` from your Endpoint.
 
 hostname = "relay.example.com"
 
@@ -23,7 +23,7 @@ email = "admin@example.com"
 # state-dir = "/var/lib/runewarp/acme"
 
 [[tunnel]]
-hostnames = ["app.example.com", "api.example.com", "admin.example.com"]
-authorized-identities = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
+visitor-hostnames = ["app.example.com", "api.example.com", "admin.example.com"]
+allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 # With http-redirect-listeners set, false answers this Tunnel's hostnames on port 80 like unknown ones:
 # http-redirect = true

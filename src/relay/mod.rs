@@ -1207,30 +1207,34 @@ async fn register_tunnel_connection(
             return TunnelRejectReason::HandshakeFailed.as_str();
         }
     };
-    let handshake = with_handshake_timeout(
-        async {
-            let connection = connecting.await.map_err(|error| {
-                // The pinned-identity verifier refuses unknown Endpoints with access_denied.
-                let reason = if crate::quic::is_tls_access_denied(&error) {
-                    TunnelRejectReason::Unauthorized
-                } else {
-                    TunnelRejectReason::HandshakeFailed
-                };
-                (reason, tunnel_handshake_failure(&error))
-            })?;
-            RelayTunnel::establish(connection, relay_hostname, tunnel_events)
-                .await
-                .map(Arc::new)
-                .map_err(|error| (TunnelRejectReason::HandshakeFailed, error.to_string()))
-        },
-        HANDSHAKE_TIMEOUT,
-        || {
-            (
-                TunnelRejectReason::HandshakeFailed,
-                "tunnel handshake timed out".to_owned(),
-            )
-        },
-    )
+    let handshake = async {
+        let connection = with_handshake_timeout(
+            async {
+                connecting.await.map_err(|error| {
+                    // The pinned-identity verifier refuses unknown Endpoints with access_denied.
+                    let reason = if crate::quic::is_tls_access_denied(&error) {
+                        TunnelRejectReason::Unauthorized
+                    } else {
+                        TunnelRejectReason::HandshakeFailed
+                    };
+                    (reason, tunnel_handshake_failure(&error))
+                })
+            },
+            HANDSHAKE_TIMEOUT,
+            || {
+                (
+                    TunnelRejectReason::HandshakeFailed,
+                    "tunnel handshake timed out".to_owned(),
+                )
+            },
+        )
+        .await?;
+        // Establishment through the Endpoint's control stream has its own deadline.
+        RelayTunnel::establish(connection, relay_hostname, tunnel_events)
+            .await
+            .map(Arc::new)
+            .map_err(|error| (TunnelRejectReason::HandshakeFailed, error.to_string()))
+    }
     .await;
     drop(handshake_permit);
     match handshake {
@@ -1411,7 +1415,7 @@ mod tests {
         let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
         let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
         let relay_endpoint = quinn::Endpoint::server(
-            crate::tunnel::test_support::test_relay_h3_config(
+            crate::tunnel::test_support::test_relay_tunnel_config(
                 vec![cert.cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
                     .into(),
@@ -1485,7 +1489,7 @@ mod tests {
         let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
         let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
         let relay_endpoint = quinn::Endpoint::server(
-            crate::tunnel::test_support::test_relay_h3_config(
+            crate::tunnel::test_support::test_relay_tunnel_config(
                 vec![cert.cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
                     .into(),
@@ -1540,7 +1544,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let cert = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])?;
         let config = super::tunnel_server_config(
-            crate::tunnel::test_support::test_relay_h3_config(
+            crate::tunnel::test_support::test_relay_tunnel_config(
                 vec![cert.cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
                     .into(),

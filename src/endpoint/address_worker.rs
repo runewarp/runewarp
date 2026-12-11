@@ -250,7 +250,7 @@ struct Active {
     /// Reports this connection in the Managed state document while it runs and offers credit.
     _carrying_credit: Option<CarryingCredit>,
     hints: watch::Receiver<ReplacementHint>,
-    /// False once the hint sender dropped, as after GOAWAY: the last hint stands.
+    /// False once the hint sender dropped, when the control stream ends: the last hint stands.
     hints_live: bool,
     interruptions: u64,
 }

@@ -1,25 +1,26 @@
-//! Ordinary-HTTP/3 Tunnel connections.
+//! WebTransport Tunnel connections.
 //!
-//! This module owns HTTP/3 on one authenticated Tunnel connection, built on the git-pinned
-//! `runewarp/h3` fork's HTTP/3 and WebTransport drivers over Quinn and rustls:
+//! This module owns one authenticated Tunnel connection: one WebTransport session over HTTP/3,
+//! built on `web-transport-quinn` over Quinn and rustls:
 //!
 //! - ALPN `h3` with a required, pinned Endpoint identity certificate and no application 0-RTT;
-//! - the Tunnel event stream, an Endpoint-opened `GET /v1/tunnel/events` whose first valid `snapshot`
-//!   event is the compatibility gate (there is no Runewarp-specific SETTINGS marker);
-//! - one draft07 WebTransport session after that gate, carrying Relay-opened Visitor streams;
-//! - Endpoint placement withdrawal, a bodyless `PUT /v1/tunnel/withdrawal` answered with a delayed
-//!   bodyless `204` once the connection is quiescent;
-//! - Relay orderly shutdown through GOAWAY, with Runewarp enforcing the first-unprocessed
-//!   request-stream boundary;
-//! - bodyless status mapping for misdirected, unknown, or malformed signaling requests.
+//! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0); no other
+//!   HTTP/3 request is served;
+//! - every WebTransport stream starts with a QUIC varint kind: the one Endpoint-opened Tunnel
+//!   control stream carries JSON Lines `snapshot`, `drain` and `withdraw` messages, and
+//!   Relay-opened Visitor TCP streams carry one Visitor each;
+//! - the first valid snapshot is the compatibility gate: the Endpoint offers no Visitor credit
+//!   before it;
+//! - Relay drain and Endpoint placement withdrawal are control messages inside the session.
 //!
-//! Callers see Tunnel-level operations and never handle `h3` types. No Runewarp peer depends on a
-//! received STOP_SENDING or RESET_STREAM error code: `h3-quinn` can deliver STOP_SENDING with code
-//! 0 (hyperium/h3#361), so any stop or reset only ends that direction or stream.
+//! Callers see Tunnel-level operations and never handle WebTransport types. No Runewarp peer acts
+//! on a received session-close, STOP_SENDING or RESET_STREAM code: any stop or reset only ends
+//! that direction or stream.
 //!
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
 mod config;
+mod control;
 mod credit;
 mod endpoint;
 mod events;
@@ -33,7 +34,6 @@ mod tests;
 use std::fmt;
 use std::time::Duration;
 
-use h3::error::{Code, ConnectionError, StreamError};
 use tokio::task::JoinHandle;
 
 pub use config::{
@@ -58,71 +58,54 @@ pub const TUNNEL_H3_ALPN: &[u8] = b"h3";
 /// streams keep their permits separately, so concurrency can exceed this burst allowance.
 pub const MAX_IDLE_VISITOR_CREDIT: usize = 256;
 
-/// Tunnel event-stream resource on the Relay hostname's HTTPS origin.
-pub const TUNNEL_EVENTS_PATH: &str = "/v1/tunnel/events";
-
-/// Placement-withdrawal resource on the Relay hostname's HTTPS origin.
-pub const TUNNEL_WITHDRAWAL_PATH: &str = "/v1/tunnel/withdrawal";
-
 /// WebTransport session resource on the Relay hostname's HTTPS origin.
-pub const TUNNEL_SESSION_PATH: &str = "/v1/tunnel/session";
+pub const TUNNEL_PATH: &str = "/v1/tunnel";
 
-/// Fixed runtime-owned deadlines for Tunnel HTTP/3 signaling.
+/// Session close code for every orderly close.
+const CLOSE_ORDERLY: u32 = 0;
+
+/// Session close code for a protocol error.
+const CLOSE_PROTOCOL: u32 = 1;
+
+/// Fixed runtime-owned deadlines for Tunnel signaling.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TunnelTiming {
-    /// Relay bound for receiving a complete signaling request: HEADERS through request FIN.
-    pub request_deadline: Duration,
-    /// Relay interval between comment keepalives on a quiet event stream.
-    pub keepalive_comment_interval: Duration,
-    /// Relay bound for one event-stream write blocked by flow control.
-    pub blocked_write_deadline: Duration,
-    /// Endpoint bound for receiving the first valid snapshot of a subscription.
+    /// Each peer's one absolute bound from the start of Tunnel establishment through the first
+    /// snapshot: WebTransport CONNECT, the control stream and its kind, and the snapshot itself.
     pub initial_state_deadline: Duration,
-    /// Endpoint bound for silence on an established subscription.
-    pub silence_deadline: Duration,
-    /// Endpoint pause before resubscribing after a subscription ends or fails.
-    pub resubscribe_delay: Duration,
-    /// Relay wait for the Endpoint to close a withdrawn, quiescent connection, measured from the
-    /// first locally completed `204`.
+    /// Relay wait for the Endpoint to close a withdrawn connection, measured from Withdrawal
+    /// quiescence, when `drain` is queued.
     pub post_quiescence_close: Duration,
 }
 
 impl Default for TunnelTiming {
     fn default() -> Self {
         Self {
-            request_deadline: Duration::from_secs(5),
-            keepalive_comment_interval: Duration::from_secs(20),
-            blocked_write_deadline: Duration::from_secs(60),
             initial_state_deadline: Duration::from_secs(60),
-            silence_deadline: Duration::from_secs(60),
-            resubscribe_delay: Duration::from_secs(1),
             post_quiescence_close: Duration::from_secs(5),
         }
     }
 }
 
-/// Why an HTTP/3 Tunnel connection could not be established.
+/// Why a Tunnel connection could not be established.
 #[derive(Debug)]
 pub enum TunnelError {
     /// The authenticated connection exposed no pinned Endpoint identity.
     MissingEndpointIdentity,
-    /// QUIC connection ended during HTTP/3 establishment.
+    /// The QUIC connection ended during establishment.
     Transport(quinn::ConnectionError),
-    /// HTTP/3 connection setup failed.
-    Setup(ConnectionError),
-    /// HTTP/3 connection setup did not finish within the handshake timeout.
-    SetupTimeout,
-    /// The event-stream request or response stream failed.
-    EventStream(StreamError),
-    /// WebTransport negotiation or CONNECT failed after the event-stream gate.
-    SessionConnect(h3_webtransport::client::ConnectError),
-    /// The WebTransport session CONNECT did not finish within the establishment deadline.
-    SessionConnectTimeout,
-    /// The event stream ended before delivering its first state.
-    EventStreamEnded,
-    /// No valid first state arrived within the initial-state deadline.
+    /// HTTP/3 SETTINGS or the WebTransport CONNECT exchange failed.
+    Session(Box<dyn std::error::Error + Send + Sync>),
+    /// The Relay answered CONNECT with a status other than `200`, such as `404` from a Relay that
+    /// does not speak this protocol.
+    Rejected(u16),
+    /// The Endpoint's CONNECT named another host or path; the Relay answered `404`.
+    WrongResource,
+    /// The control stream ended or failed before the first snapshot.
+    ControlStreamEnded,
+    /// Establishment did not reach the first snapshot before the deadline.
     InitialStateTimeout,
-    /// The Relay's event stream does not speak this Runewarp protocol.
+    /// The peer broke the Tunnel control protocol.
     Incompatible(&'static str),
     /// A candidate's first snapshot named a Relay runtime generation other than the hinted one.
     WrongGeneration,
@@ -146,23 +129,26 @@ impl fmt::Display for TunnelError {
                 formatter.write_str("tunnel connection has no pinned endpoint identity")
             }
             Self::Transport(_) => {
-                formatter.write_str("tunnel connection closed during HTTP/3 establishment")
+                formatter.write_str("tunnel connection closed during establishment")
             }
-            Self::Setup(_) => formatter.write_str("HTTP/3 tunnel connection setup failed"),
-            Self::SetupTimeout => formatter.write_str("HTTP/3 tunnel connection setup timed out"),
-            Self::EventStream(_) => formatter.write_str("tunnel event stream failed"),
-            Self::SessionConnect(_) => formatter.write_str("tunnel WebTransport session failed"),
-            Self::SessionConnectTimeout => {
-                formatter.write_str("tunnel WebTransport session timed out")
+            Self::Session(_) => formatter.write_str("tunnel WebTransport session failed"),
+            Self::Rejected(status) => {
+                write!(
+                    formatter,
+                    "relay rejected the tunnel session with status {status}"
+                )
             }
-            Self::EventStreamEnded => {
-                formatter.write_str("tunnel event stream ended before its first state")
+            Self::WrongResource => {
+                formatter.write_str("tunnel session requested another host or path")
+            }
+            Self::ControlStreamEnded => {
+                formatter.write_str("tunnel control stream ended before its first state")
             }
             Self::InitialStateTimeout => {
-                formatter.write_str("tunnel event stream sent no state before its deadline")
+                formatter.write_str("tunnel sent no state before its deadline")
             }
             Self::Incompatible(reason) => {
-                write!(formatter, "incompatible tunnel event stream: {reason}")
+                write!(formatter, "incompatible tunnel control stream: {reason}")
             }
             Self::WrongGeneration => {
                 formatter.write_str("tunnel candidate reached an unexpected relay generation")
@@ -175,9 +161,7 @@ impl std::error::Error for TunnelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(error) => Some(error),
-            Self::Setup(error) => Some(error),
-            Self::EventStream(error) => Some(error),
-            Self::SessionConnect(error) => Some(error),
+            Self::Session(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -198,9 +182,14 @@ impl Drop for OwnedTask {
     }
 }
 
-/// Close the QUIC connection with an HTTP/3 application error code.
-fn close_connection(connection: &quinn::Connection, code: Code) {
-    let code = quinn::VarInt::from_u64(code.value())
-        .expect("HTTP/3 error codes are QUIC variable-length integers");
-    connection.close(code, b"");
+/// Close the QUIC connection at once with a WebTransport session close code, as the crate does
+/// after a session close: the code mapped into the HTTP/3 application error space.
+fn close_connection(connection: &quinn::Connection, code: u32, reason: &[u8]) {
+    connection.close(session_close_code(code), reason);
+}
+
+/// QUIC application error code carrying WebTransport session close code `code`.
+pub(crate) fn session_close_code(code: u32) -> quinn::VarInt {
+    quinn::VarInt::from_u64(web_transport_quinn::proto::error_to_http3(code))
+        .expect("mapped WebTransport codes are QUIC variable-length integers")
 }

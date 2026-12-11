@@ -1,4 +1,4 @@
-//! QUIC and TLS configuration for HTTP/3 Tunnel connections.
+//! QUIC and TLS configuration for WebTransport Tunnel connections.
 
 use std::sync::Arc;
 
@@ -14,9 +14,6 @@ use crate::quic::{
 
 use super::TUNNEL_H3_ALPN;
 
-/// Maximum decoded HTTP/3 field-section size on either peer, limiting QPACK expansion.
-pub(super) const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
-
 /// Shared unread transport-byte bound, not a whole-process memory bound. More credit permits
 /// more buffering without isolating stalled Visitors. See docs/research/visitor-capacity-benchmark.md.
 const CONNECTION_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
@@ -25,18 +22,15 @@ const CONNECTION_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
 /// shared-window starvation remains. See docs/research/visitor-capacity-benchmark.md.
 const STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 
-/// Request streams for the event-stream subscription, its replacement during resubscription, and
-/// other bodyless signaling requests.
-const SIGNALING_REQUEST_STREAMS: u32 = 8;
-
-/// Endpoint-initiated request streams the Relay admits concurrently on one Tunnel connection.
-pub(crate) const MAX_TUNNEL_REQUEST_STREAMS: u32 = SIGNALING_REQUEST_STREAMS;
+/// Bidirectional streams the Relay lets the Endpoint open: WebTransport CONNECT and the Tunnel
+/// control stream. Visitor streams are Relay-opened against the Endpoint's own limit.
+pub(crate) const MAX_ENDPOINT_BIDI_STREAMS: u32 = 2;
 
 /// Unidirectional streams each peer admits: the HTTP/3 control stream, both QPACK streams, and
 /// headroom for reserved stream types that peers may send and receivers must ignore.
 const MAX_H3_UNI_STREAMS: u32 = 8;
 
-/// Relay QUIC configuration for HTTP/3 Tunnel connections.
+/// Relay QUIC configuration for Tunnel connections.
 ///
 /// Requires an Endpoint identity certificate whose pinned identity `admission` authorizes, negotiates ALPN
 /// `h3`, and never accepts application early data.
@@ -49,7 +43,7 @@ pub fn make_relay_tunnel_h3_config(
     relay_config(server_crypto)
 }
 
-/// Relay HTTP/3 configuration with a live certificate resolver, including ACME.
+/// Relay Tunnel configuration with a live certificate resolver, including ACME.
 pub fn make_relay_tunnel_h3_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     admission: Arc<dyn EndpointIdentityAdmission>,
@@ -69,7 +63,7 @@ fn relay_config(
     Ok(relay_config)
 }
 
-/// Endpoint QUIC configuration for HTTP/3 Tunnel connections.
+/// Endpoint QUIC configuration for Tunnel connections.
 ///
 /// Presents the Endpoint identity certificate, negotiates ALPN `h3`, and never sends application
 /// early data. Session resumption may remain; every connection still waits for a fresh handshake.
@@ -93,7 +87,7 @@ pub fn make_endpoint_tunnel_h3_config(
 
 fn server_transport_config() -> TransportConfig {
     let mut transport_config = base_transport_config();
-    transport_config.max_concurrent_bidi_streams(MAX_TUNNEL_REQUEST_STREAMS.into());
+    transport_config.max_concurrent_bidi_streams(MAX_ENDPOINT_BIDI_STREAMS.into());
     // Only the Endpoint sends keepalives; the Relay relies on received traffic and idle timeout.
     transport_config.keep_alive_interval(None);
     transport_config
@@ -137,11 +131,11 @@ mod tests {
     }
 
     #[test]
-    fn transport_admits_endpoint_requests_only_and_keeps_alive_from_the_endpoint() {
+    fn relay_admits_connect_and_control_only_and_keeps_alive_from_the_endpoint() {
         let relay = format!("{:?}", server_transport_config());
         let endpoint = format!("{:?}", client_transport_config());
 
-        assert!(relay.contains("max_concurrent_bidi_streams: 8"), "{relay}");
+        assert!(relay.contains("max_concurrent_bidi_streams: 2"), "{relay}");
         assert!(relay.contains("keep_alive_interval: None"), "{relay}");
         assert!(
             endpoint.contains("max_concurrent_bidi_streams: 0"),

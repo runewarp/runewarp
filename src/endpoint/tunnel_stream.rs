@@ -695,7 +695,7 @@ mod tests {
         RelayTunnel,
         test_support::{
             EndpointPeer, RelayRead as RecvStream, RelayStreams, RelayWrite as SendStream,
-            endpoint_stream, establish_peers, read_to_end, test_relay_h3_config,
+            endpoint_stream, establish_peers, read_to_end, test_relay_tunnel_config,
         },
     };
     use quinn::Endpoint;
@@ -1694,7 +1694,7 @@ mod tests {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let identity = generate_endpoint_identity().map_err(io::Error::other)?;
             let relay_endpoint = Endpoint::server(
-                test_relay_h3_config(
+                test_relay_tunnel_config(
                     vec![certificate.clone()],
                     private_key_from_der(&private_key),
                     std::slice::from_ref(&identity.endpoint_identity),

@@ -48,10 +48,6 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
-            # Refresh this hash in the same change whenever the runewarp/h3 fork commit bumps.
-            outputHashes = {
-              "h3-0.0.8" = "sha256-TVSpZEK4zivbPegMC0/5FawgQDDHsNLa4yG0XwYMvZI=";
-            };
           };
 
           cargoBuildFlags = [

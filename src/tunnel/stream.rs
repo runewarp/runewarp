@@ -20,17 +20,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes};
-use h3::error::{Code, StreamError};
-use h3::quic::{RecvStream, SendStream};
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Largest single byte chunk written from one `poll_write` call.
 const MAX_WRITE_CHUNK: usize = 64 * 1024;
 
-/// Raw WebTransport halves retain the fork's session-termination guards.
-pub type VisitorRecv = h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>;
-pub type VisitorSend = h3_webtransport::stream::SendStream<h3_quinn::SendStream<Bytes>, Bytes>;
+/// The crate's WebTransport stream halves; its session-close guards stay in place.
+pub type VisitorRecv = web_transport_quinn::RecvStream;
+pub type VisitorSend = web_transport_quinn::SendStream;
 pub type RelayTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
 pub type EndpointTunnelStream = TunnelStream<VisitorRecv, VisitorSend>;
 
@@ -62,40 +60,41 @@ impl StreamLease {
 
 /// Send half of a Visitor stream.
 pub trait SendHalf: Send + Sized + Unpin + 'static {
-    fn send_data(&mut self, data: Bytes) -> impl Future<Output = Result<(), StreamError>> + Send;
-    fn finish(&mut self) -> impl Future<Output = Result<(), StreamError>> + Send;
+    fn send_data(&mut self, data: Bytes) -> impl Future<Output = io::Result<()>> + Send;
+    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send;
     fn reset(&mut self);
 }
 
-/// Receive half of a Visitor stream.
+/// Receive half of a Visitor stream: bytes until FIN, then end-of-file.
 pub trait RecvHalf: Send + Unpin + 'static {
-    fn poll_recv(&mut self, context: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>>;
+    fn poll_read(
+        &mut self,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>>;
 }
 
 impl SendHalf for VisitorSend {
-    async fn send_data(&mut self, mut data: Bytes) -> Result<(), StreamError> {
-        use h3::quic::SendStreamUnframed;
-        while data.has_remaining() {
-            std::future::poll_fn(|cx| self.poll_send(cx, &mut data))
-                .await
-                .map_err(|error| StreamError::Undefined(Box::new(error)))?;
-        }
-        Ok(())
+    async fn send_data(&mut self, data: Bytes) -> io::Result<()> {
+        // The write future owns this half and resets it if dropped, so the chunk's cancellation
+        // never leaves a silent hole in the stream.
+        self.write_chunk(data).await.map_err(stream_io_error)
     }
-    async fn finish(&mut self) -> Result<(), StreamError> {
-        std::future::poll_fn(|cx| self.poll_finish(cx))
-            .await
-            .map_err(|error| StreamError::Undefined(Box::new(error)))
+    async fn finish(&mut self) -> io::Result<()> {
+        web_transport_quinn::SendStream::finish(self).map_err(|_| closed_stream())
     }
     fn reset(&mut self) {
-        SendStream::reset(self, Code::H3_REQUEST_CANCELLED.value());
+        let _ = web_transport_quinn::SendStream::reset(self, 0);
     }
 }
 
 impl RecvHalf for VisitorRecv {
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>> {
-        self.poll_data(cx)
-            .map_err(|error| StreamError::Undefined(Box::new(error)))
+    fn poll_read(
+        &mut self,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(self), context, buffer).map_err(stream_io_error)
     }
 }
 
@@ -124,8 +123,7 @@ impl<S: SendHalf> Drop for ResetOnDrop<S> {
     }
 }
 
-type PendingWrite<S> =
-    Pin<Box<dyn Future<Output = (ResetOnDrop<S>, Result<(), StreamError>)> + Send>>;
+type PendingWrite<S> = Pin<Box<dyn Future<Output = (ResetOnDrop<S>, io::Result<()>)> + Send>>;
 
 enum WriteState<S: SendHalf> {
     Idle(ResetOnDrop<S>),
@@ -165,7 +163,7 @@ impl<S: SendHalf> TunnelWriteHalf<S> {
             }
             Err(error) => {
                 self.state = WriteState::Failed(Some(half));
-                Poll::Ready(Err(stream_io_error(error)))
+                Poll::Ready(Err(error))
             }
         }
     }
@@ -231,7 +229,7 @@ impl<S: SendHalf> AsyncWrite for TunnelWriteHalf<S> {
                         }
                         Poll::Ready((half, Err(error))) => {
                             this.state = WriteState::Failed(Some(half));
-                            Poll::Ready(Err(stream_io_error(error)))
+                            Poll::Ready(Err(error))
                         }
                     };
                 }
@@ -251,19 +249,12 @@ impl<S: SendHalf> AsyncWrite for TunnelWriteHalf<S> {
 /// `AsyncRead` over the receive half of one Visitor stream.
 pub struct TunnelReadHalf<R: RecvHalf> {
     half: R,
-    buffered: Bytes,
-    ended: bool,
     lease: Arc<StreamLease>,
 }
 
 impl<R: RecvHalf> TunnelReadHalf<R> {
     fn new(half: R, lease: Arc<StreamLease>) -> Self {
-        Self {
-            half,
-            buffered: Bytes::new(),
-            ended: false,
-            lease,
-        }
+        Self { half, lease }
     }
 }
 
@@ -273,17 +264,7 @@ impl<R: RecvHalf> AsyncRead for TunnelReadHalf<R> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        while this.buffered.is_empty() && !this.ended {
-            match ready!(this.half.poll_recv(context)) {
-                Ok(Some(chunk)) => this.buffered = chunk,
-                Ok(None) => this.ended = true,
-                Err(error) => return Poll::Ready(Err(stream_io_error(error))),
-            }
-        }
-        let length = this.buffered.len().min(buffer.remaining());
-        buffer.put_slice(&this.buffered.split_to(length));
-        Poll::Ready(Ok(()))
+        self.get_mut().half.poll_read(context, buffer)
     }
 }
 
@@ -344,8 +325,13 @@ impl<R: RecvHalf, S: SendHalf> AsyncWrite for TunnelStream<R, S> {
     }
 }
 
-fn stream_io_error(error: StreamError) -> io::Error {
+/// Every stream failure reads as a reset to Visitor code, whatever its transport cause.
+fn stream_io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, error)
+}
+
+fn closed_stream() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "stream already closed")
 }
 
 impl<S: SendHalf> Drop for TunnelWriteHalf<S> {

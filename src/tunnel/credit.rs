@@ -283,9 +283,9 @@ impl VisitorCredits {
             .await;
     }
 
-    /// DRAIN or placement withdrawal ends idle maintenance while retaining intake and
-    /// active/queued Visitor leases. GOAWAY alone cannot do this: a committed stream can still
-    /// need its reserved permit.
+    /// `drain` ends idle maintenance while retaining intake and active/queued Visitor leases.
+    /// Sealed placement alone cannot do this: a committed stream can still need its reserved
+    /// permit.
     pub(super) fn stop_idle(&self) {
         self.release_idle(&mut self.state());
     }

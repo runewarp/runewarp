@@ -2980,10 +2980,14 @@ async fn relay_shutdown_seals_placement_while_a_placed_visitor_finishes() {
         assert_eq!(tail, b"tail");
         drop(stream);
         relay_task.await.unwrap().unwrap();
+        // After `drain` the Endpoint closes its session with code 0, or sees the Relay's.
         assert!(matches!(
             endpoint.closed().await,
+            quinn::ConnectionError::LocallyClosed
+        ) || matches!(
+            endpoint.closed().await,
             quinn::ConnectionError::ApplicationClosed(close)
-                if close.error_code.into_inner() == 0x100
+                if close.error_code.into_inner() == web_transport_quinn::proto::error_to_http3(0)
         ));
     })
     .await
@@ -3286,7 +3290,7 @@ impl ReplaceableRelay {
 /// How the old runtime leaves after the candidate joined.
 #[derive(Clone, Copy, Debug)]
 enum OldRuntimeLeaves {
-    /// Graceful Relay shutdown: GOAWAY, then drain.
+    /// Graceful Relay shutdown: sealed placement, then `drain`.
     Drain,
     /// Fast Relay shutdown closes the old connection at once.
     Abruptly,
@@ -3435,7 +3439,7 @@ backend = "tls://{api_addr}"
 
         match leaves {
             OldRuntimeLeaves::Drain => {
-                // GOAWAY seals the old runtime while its in-flight Visitor finishes there.
+                // Shutdown seals the old runtime while its in-flight Visitor finishes there.
                 let _ = old.shutdown.begin_graceful();
                 wait_for_tls_failure(old.visitor_addr, &api_cert, "api.example.test")
                     .await

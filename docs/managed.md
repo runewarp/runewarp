@@ -24,7 +24,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | --- | --- |
 | [`architecture.md`](architecture.md) | System shape, data paths, and trust model |
 | [`protocol.md`](protocol.md) | Tunnel/QUIC wire behavior and stream lifecycle |
-| [`sse.md`](sse.md) | SSE profile shared by the downlink and the Tunnel event stream |
+| [`sse.md`](sse.md) | SSE profile of the downlink |
 | [`security.md`](security.md) | Authentication and revocation boundaries |
 | [`configuration.md`](configuration.md) | Root `control`, `ca-file`, identity keys, and validation |
 | [`usage.md`](usage.md) | Operator workflows for Static and Managed setup |
@@ -171,9 +171,9 @@ Rules (as implemented):
 - hostname limits count each wildcard entry once
 - cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, 4,096 Endpoint identities total / 64 per Tunnel, and 16,384 Visitor networks total / 64 per Tunnel
 - unknown per-tunnel JSON fields are ignored
-- `replacement_generation` is optional. It is a **Replacement hint** naming another **Relay runtime generation** behind the same Relay address, in the same canonical UUIDv7 form as the Tunnel event stream (see [`protocol.md`](protocol.md#tunnel-events)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.
+- `replacement_generation` is optional. It is a **Replacement hint** naming another **Relay runtime generation** behind the same Relay address, in the same canonical UUIDv7 form as Tunnel control-stream snapshots (see [`protocol.md`](protocol.md#tunnel-control-stream)). `null`, another JSON type, or an invalid encoding makes the input `Rejected` and keeps the prior authorization and hint.
 - `drain` is optional and must be a boolean. `true` starts a [Managed drain](#managed-drain). Drain is one-way: a later input with `false` or without `drain` is applied as usual but does not resume serving. Any other JSON type makes the input `Rejected`.
-- a `replacement_generation` equal to the Relay's own generation means no hint on that runtime, so Control can publish the same input to the old and new runtime. Any other value is advertised on every live Tunnel event stream of that runtime (see [`protocol.md`](protocol.md#tunnel-events)). Omitting or changing the value advertises a new full snapshot.
+- a `replacement_generation` equal to the Relay's own generation means no hint on that runtime, so Control can publish the same input to the old and new runtime. Any other value is advertised on every live Tunnel control stream of that runtime (see [`protocol.md`](protocol.md#tunnel-control-stream)). Omitting or changing the value advertises a new full snapshot.
 
 ### Endpoint `input`
 
@@ -238,7 +238,7 @@ Runtime reconciliation events (no status API):
 | `Superseded` | A queued snapshot was discarded for a newer candidate |
 | `Reconnecting` | The Managed session is replacing the HTTP/2 connection |
 
-A Relay state document reports a revision only after the atomic authorization swap, dispatch of required local revocation work, publication of the input's replacement hint to Tunnel event streams, and the start of any requested drain, without awaiting peer closure, event writes, or drain completion. An Endpoint state document reports a revision after Address-controller maintenance intent is replaced, without awaiting DNS, handshake, or connection success.
+A Relay state document reports a revision only after the atomic authorization swap, dispatch of required local revocation work, publication of the input's replacement hint to Tunnel control streams, and the start of any requested drain, without awaiting peer closure, snapshot writes, or drain completion. An Endpoint state document reports a revision after Address-controller maintenance intent is replaced, without awaiting DNS, handshake, or connection success.
 
 ## Managed state documents
 
@@ -252,7 +252,7 @@ Relay document:
 
 - `generation` is the **Relay runtime generation** as a canonical lowercase hyphenated UUIDv7.
 - `draining` is `true` from the start of a [Managed drain](#managed-drain) until the process ends.
-- `tunnels` maps every authorized **Tunnel ID** to the number of its open Tunnel connections that have established their WebTransport session, which is when an Endpoint offers Visitor credit. A Tunnel with no such connection reports `0`. Connections leave the count when they close, not at GOAWAY or withdrawal.
+- `tunnels` maps every authorized **Tunnel ID** to the number of its open Tunnel connections that have opened their Tunnel control stream, after which an Endpoint offers Visitor credit on the first snapshot. A Tunnel with no such connection reports `0`. Connections leave the count when they close, not at `drain` or withdrawal.
 - `visitors` counts in-flight Visitors placed on this Relay instance.
 - **Reported quiescence** is `draining` with `visitors` equal to `0`.
 
@@ -314,7 +314,7 @@ Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event
 | Control keepalive cadence | Less than **60 s** between SSE bytes | Per the [SSE profile](sse.md#timing); **20 s** is recommended, not required |
 | Reconnect backoff | `1, 2, 3, 5, 8, 12, 18, 27, 41, 60` s | Full jitter over `0..window`; same policy as Tunnel reconnect |
 
-Any downlink or state-document failure closes the whole connection. That connection carries only the downlink and its state documents, so replacing it costs no traffic. A Tunnel event-stream failure only resubscribes, because the Tunnel connection carries live Visitors. Reconnect backoff resets after a valid snapshot envelope establishes the new session, even when its role input is later rejected. On reconnection, the first fresh full snapshot must confirm currency: an equal already-applied revision is acknowledged without reconciliation churn.
+Any downlink or state-document failure closes the whole connection. That connection carries only the downlink and its state documents, so replacing it costs no traffic. A Tunnel control-stream failure instead closes its Tunnel connection: the control stream is the connection's protocol boundary. Reconnect backoff resets after a valid snapshot envelope establishes the new session, even when its role input is later rejected. On reconnection, the first fresh full snapshot must confirm currency: an equal already-applied revision is acknowledged without reconciliation churn.
 
 ## Managed Relay behavior
 
@@ -339,7 +339,7 @@ Control drains a Managed Relay by publishing an input with `drain: true`. The dr
 
 1. stops admitting new Tunnel connections and new Visitor placement, before any state document reports `draining: true`, so `draining` with zero `visitors` always means no Visitor can still land;
 2. drops **Relay readiness** and closes its public and Tunnel listeners, as graceful shutdown does;
-3. sends GOAWAY on every Tunnel connection, so Endpoints leave it under the Relay-drain rules in [`protocol.md`](protocol.md);
+3. seals placement on every Tunnel connection and sends `drain` once its Visitor work ends, so Endpoints leave it under the Relay-drain rules in [`protocol.md`](protocol.md#stream-lifecycle);
 4. lets in-flight Visitors finish within `graceful-shutdown-duration` (from `relay.toml`), measured from the start of the drain, then closes the remaining Tunnel connections;
 5. keeps running, applying input, and sending Managed state documents until the process is terminated. `tunnels` falls to `0` per Tunnel as connections close, and `visitors` reaching `0` marks **Reported quiescence**.
 
@@ -512,7 +512,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Keep the Managed session active through Relay graceful shutdown until final process exit, and after a Managed drain until the process is terminated
 - [ ] Finish a Managed drain within `graceful-shutdown-duration` (from `relay.toml`) of its start
 - [ ] Leave desired-versus-applied drift comparison and health classification to Control; report only the applied revision and the documented role facts
-- [ ] Suppress a Relay `replacement_generation` equal to the Relay's own generation; publish any other hint to Tunnel event streams before reporting the revision
+- [ ] Suppress a Relay `replacement_generation` equal to the Relay's own generation; publish any other hint to Tunnel control streams before reporting the revision
 
 ## Outside the Core contract
 

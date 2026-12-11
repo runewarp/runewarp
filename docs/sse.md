@@ -1,11 +1,8 @@
 # SSE profile
 
-Runewarp uses one Server-Sent Events profile on both of its event links:
+Runewarp uses one Server-Sent Events profile, on the Managed-session downlink: `GET /v1/relay/events` or `GET /v1/endpoint/events` over HTTP/2 to Control ([`managed.md`](managed.md#sse-framing)). Tunnel connections carry no SSE; their snapshots travel on the [Tunnel control stream](protocol.md#tunnel-control-stream).
 
-- the Tunnel event stream, `GET /v1/tunnel/events` over HTTP/3 on each **Tunnel connection** ([`protocol.md`](protocol.md#tunnel-events));
-- the Managed-session downlink, `GET /v1/relay/events` or `GET /v1/endpoint/events` over HTTP/2 to Control ([`managed.md`](managed.md#sse-framing)).
-
-This document owns the rules the two links share. Each link document states only its own data cap, payload, deadline start points, and failure handling. The profile uses standard SSE framing. It does not follow the browser EventSource connection lifecycle.
+This document owns the profile's rules. [`managed.md`](managed.md) states the downlink's payload, deadline start points, and failure handling. The profile uses standard SSE framing. It does not follow the browser EventSource connection lifecycle.
 
 ## Requests and responses
 
@@ -18,7 +15,7 @@ The subscriber sends a bodyless `GET` with `Accept: text/event-stream`. The publ
 - A line starting with `:` is a comment. Comments count as stream activity for the silence timeout but are never events, so they never satisfy a first-event deadline.
 - `id` and `retry` are ignored. They cannot steer state, revision, or reconnect timing.
 - Unknown fields are ignored, as the SSE grammar requires.
-- Unknown event types fail the subscription. Each link defines exactly one data event type, `snapshot`.
+- Unknown event types fail the subscription. The only data event type is `snapshot`.
 - Invalid UTF-8 or malformed framing fails the subscription.
 - LF, CR, and CRLF line endings are accepted. The parser enforces size limits incrementally across fragmented chunks, so an oversized line fails before it completes.
 
@@ -28,7 +25,7 @@ The subscriber sends a bodyless `GET` with `Accept: text/event-stream`. The publ
 | --- | --- |
 | Unfinished line | **4 KiB** |
 | Event type | **64 B** |
-| Accumulated event data | Per link: Tunnel **4 KiB**, Managed **4 MiB** |
+| Accumulated event data | **4 MiB** |
 
 Exceeding a limit fails the subscription.
 
@@ -36,9 +33,9 @@ Exceeding a limit fails the subscription.
 
 | Window | Value | Notes |
 | --- | --- | --- |
-| First-event deadline | **60 s** | Ends when the first valid `snapshot` arrives. Each link defines when it starts. |
+| First-event deadline | **60 s** | Ends when the first valid `snapshot` arrives. [`managed.md`](managed.md) defines when it starts. |
 | Silence timeout | **60 s** | Any received bytes reset it, including comments |
-| Keepalive comments | Every **20 s** on a quiet stream | A Relay sends `: keepalive` on each Tunnel event stream at this cadence. Control must keep silence under 60 s; 20 s is recommended. |
+| Keepalive comments | Every **20 s** on a quiet stream | Control must keep silence under 60 s; 20 s is recommended. |
 
 ## Delivery
 

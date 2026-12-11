@@ -4,7 +4,7 @@
 //! and observes success or failure. Prepare, commit, pool realignment,
 //! selective revocation, and first-success readiness live behind that seam.
 //! A successful apply then publishes the input's replacement hint to every
-//! Tunnel event stream, and acknowledgments report this runtime's generation.
+//! Tunnel control stream, and acknowledgments report this runtime's generation.
 
 use serde_json::Value;
 

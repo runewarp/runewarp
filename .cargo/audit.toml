@@ -15,6 +15,12 @@ ignore = [
     # Runewarp code never uses chrono directly.
     # Owner: dtcristo. Remove when rustls-acme drops chrono or Runewarp replaces rustls-acme.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0173: proc-macro-error2 is unmaintained (an informational finding, not a
+    # vulnerability). It is a build-time proc-macro dependency of hax-lib-macros, reached through
+    # rind's libcrux crates, which web-transport-quinn 0.14 requires for its own Retry and endpoint
+    # keys (ADR 0017). It never runs in the Runewarp binary.
+    # Owner: dtcristo. Remove when web-transport-quinn, rind or libcrux drop it.
+    "RUSTSEC-2026-0173",
 ]
 
 [output]

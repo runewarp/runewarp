@@ -1447,12 +1447,18 @@ where
     }
 }
 
-/// Log-layer filter: the runtime log level, minus Runewarp trace spans.
+/// Log-layer filter: the runtime log level, minus Runewarp trace spans and dependency events
+/// that would log HTTP headers.
 struct LogFilter(LevelFilter);
+
+/// web-transport-quinn logs each Tunnel CONNECT request and response whole, headers included.
+const WEB_TRANSPORT_CONNECT_TARGET: &str = "web_transport_quinn::connect";
 
 impl LogFilter {
     fn allows(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        self.0 >= *metadata.level() && crate::trace_export::visible_to_logs(metadata)
+        self.0 >= *metadata.level()
+            && crate::trace_export::visible_to_logs(metadata)
+            && metadata.target() != WEB_TRANSPORT_CONNECT_TARGET
     }
 }
 
@@ -2520,6 +2526,32 @@ mod tests {
                 "visitor"
             ))
             .is_never()
+        );
+    }
+
+    #[test]
+    fn log_filter_hides_web_transport_connect_headers_at_every_level() {
+        use tracing_subscriber::layer::Filter;
+        let filter = super::LogFilter(super::level_filter(LogLevel::Trace));
+        let interest = |span: tracing::Span| {
+            let metadata = span.metadata().expect("spans keep metadata when disabled");
+            Filter::<tracing_subscriber::Registry>::callsite_enabled(&filter, metadata)
+        };
+
+        // web-transport-quinn logs whole CONNECT requests and responses, headers included.
+        assert!(
+            interest(tracing::debug_span!(
+                target: "web_transport_quinn::connect",
+                "received CONNECT request"
+            ))
+            .is_never()
+        );
+        assert!(
+            interest(tracing::debug_span!(
+                target: "web_transport_quinn::session",
+                "stream closed before its header"
+            ))
+            .is_always()
         );
     }
 

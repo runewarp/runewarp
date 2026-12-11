@@ -627,6 +627,8 @@ impl TunnelRouter {
         match registered {
             Ok(()) => {
                 let changed = self.visitor_work.reported_state_changed.clone();
+                // Establishment already opened the session, so registration is the change.
+                changed.notify_one();
                 tokio::spawn(connection.watch_open_session(move || changed.notify_one()));
                 TunnelRegistrationOutcome::Registered
             }
@@ -1008,7 +1010,7 @@ mod tests {
 
     use crate::tunnel::{
         RelayTunnel,
-        test_support::{EndpointPeer, establish_peers, test_relay_h3_config},
+        test_support::{EndpointPeer, establish_peers, test_relay_tunnel_config},
     };
     use quinn::Endpoint;
     use rcgen::generate_simple_self_signed;
@@ -2681,7 +2683,7 @@ mod tests {
         ) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let relay_endpoint = Endpoint::server(
-                test_relay_h3_config(
+                test_relay_tunnel_config(
                     vec![certificate.clone()],
                     private_key_from_der(&private_key),
                     std::slice::from_ref(&endpoint_identity.endpoint_identity),

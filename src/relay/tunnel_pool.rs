@@ -66,14 +66,12 @@ impl MemberLifecycle {
     }
 }
 
-/// HTTP/3 `H3_NO_ERROR`, which both peers use for every orderly Tunnel close.
-const H3_NO_ERROR: u32 = 0x100;
-
-/// A close the Relay did not cause: clean only without an error code.
+/// A close the Relay did not cause: clean only with session close code 0, which both peers use
+/// for every orderly Tunnel close, or with no error.
 fn classify_close(error: &quinn::ConnectionError) -> TunnelCloseReason {
     match error {
         quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == quinn::VarInt::from_u32(H3_NO_ERROR) =>
+            if close.error_code == crate::tunnel::session_close_code(0) =>
         {
             TunnelCloseReason::Closed
         }
@@ -82,7 +80,7 @@ fn classify_close(error: &quinn::ConnectionError) -> TunnelCloseReason {
         {
             TunnelCloseReason::Closed
         }
-        // The local session driver closes with H3_NO_ERROR after the WebTransport session ends.
+        // The Relay closes locally when the Endpoint's session close capsule arrives.
         quinn::ConnectionError::LocallyClosed => TunnelCloseReason::Closed,
         _ => TunnelCloseReason::Dropped,
     }
@@ -460,12 +458,13 @@ mod tests {
     use crate::metrics::RelayMetrics;
 
     #[test]
-    fn peer_closes_count_as_clean_only_without_an_error_code() {
+    fn peer_closes_count_as_clean_only_with_session_code_zero_or_no_error() {
         use super::{TunnelCloseReason, classify_close};
+        use crate::tunnel::session_close_code;
 
-        let application = |code: u32| {
+        let application = |code: quinn::VarInt| {
             quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(code),
+                error_code: code,
                 reason: bytes::Bytes::new(),
             })
         };
@@ -477,13 +476,21 @@ mod tests {
             })
         };
         assert_eq!(
-            classify_close(&application(0x100)),
+            classify_close(&application(session_close_code(0))),
             TunnelCloseReason::Closed
         );
-        assert_eq!(
-            classify_close(&application(0x102)),
-            TunnelCloseReason::Dropped
-        );
+        for dropped in [
+            session_close_code(1),
+            quinn::VarInt::from_u32(0),
+            // HTTP/3 H3_NO_ERROR, the code before the WebTransport cutover.
+            quinn::VarInt::from_u32(0x100),
+        ] {
+            assert_eq!(
+                classify_close(&application(dropped)),
+                TunnelCloseReason::Dropped,
+                "{dropped}"
+            );
+        }
         assert_eq!(
             classify_close(&transport(quinn::TransportErrorCode::NO_ERROR)),
             TunnelCloseReason::Closed
@@ -511,7 +518,7 @@ mod tests {
 
     use crate::tunnel::{
         RelayTunnel,
-        test_support::{EndpointPeer, establish_peers, test_relay_h3_config},
+        test_support::{EndpointPeer, establish_peers, test_relay_tunnel_config},
     };
     use quinn::Endpoint;
     use rcgen::generate_simple_self_signed;
@@ -770,7 +777,7 @@ mod tests {
             .await;
         }
 
-        let _withdrawal = withdrawn.endpoint_connection.send_withdrawal().await?;
+        withdrawn.endpoint_connection.send_withdrawal().await?;
         timeout(Duration::from_secs(1), async {
             while withdrawn.relay_connection.accepts_visitors() {
                 tokio::task::yield_now().await;
@@ -926,7 +933,7 @@ mod tests {
         async fn connect(endpoint_identity: &GeneratedEndpointIdentity) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let relay_endpoint = Endpoint::server(
-                test_relay_h3_config(
+                test_relay_tunnel_config(
                     vec![certificate.clone()],
                     private_key_from_der(&private_key),
                     std::slice::from_ref(&endpoint_identity.endpoint_identity),

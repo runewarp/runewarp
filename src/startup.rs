@@ -744,7 +744,7 @@ impl PreparedEndpoint {
     /// identity material once for the entire attempt.
     ///
     /// Primary attempts (`expected_generation == None`) race QUIC handshakes across candidates
-    /// and run HTTP/3, event-stream gate, and WebTransport setup on the winner only. Managed
+    /// and run WebTransport session and control-stream setup on the winner only. Managed
     /// replacement candidates (`expected_generation == Some(_)`) walk `candidates` in order
     /// through the generation check without racing.
     pub(crate) async fn connect_candidates<BindSocket>(

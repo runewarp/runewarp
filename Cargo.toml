@@ -17,11 +17,13 @@ rand = "0.9.2"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tokio", "tls12"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
-# Layered runewarp/h3 fork, pinned to one integration commit (runewarp/runewarp#253).
-# Add other h3 crates only when used, at the same revision.
-h3 = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
-h3-quinn = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
-h3-webtransport = { git = "https://github.com/runewarp/h3", rev = "dda21b2b4a085343840724976c75ef7ec9e83058" }
+# WebTransport over HTTP/3 for Tunnel connections, pinned exactly: upgrades get reviewed.
+web-transport-quinn = "=0.14.0"
+# Not used directly. web-transport-quinn 0.14.0 fails to build with rind-rustls 0.23.4 and later,
+# whose default_provider() no longer returns a Result. Remove this pin once a web-transport-quinn
+# release builds against them.
+rind-rustls = "=0.23.3"
+url = "2.5.9"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8.4"

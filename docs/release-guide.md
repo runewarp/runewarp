@@ -43,7 +43,7 @@ The release-prep PR is where the release candidate becomes reviewable.
 1. Update `Cargo.toml` and `Cargo.lock` to the target stable version.
 2. Move curated, user-facing notes out of `Unreleased` into the versioned `CHANGELOG.md` entry, keeping "Keep a Changelog" categories and the PR references on each retained bullet.
 3. Review the release-facing docs and examples so they match the release claims.
-4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` and `MUSL_BUILDER_IMAGE` digests, the `ARMV7_APT_SNAPSHOT` date and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, the QEMU action and `tonistiigi/binfmt` pins in `.github/workflows/archives.yml` and `.github/workflows/publish.yml`, the Raspberry Pi OS image pin in `scripts/lib/runewarp/raspios_rootfs.rb`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`, and the armv7 snapshot must serve Bullseye's `gcc-arm-linux-gnueabihf` and `libc6-dev-armhf-cross` (glibc 2.31). Whenever a change bumps the `runewarp/h3` fork commit in `Cargo.toml`/`Cargo.lock`, refresh the `cargoLock.outputHashes` hash in `flake.nix` in the same change.
+4. Review `Dockerfile` base-image digests, the `LINUX_BUILDER_IMAGE` and `MUSL_BUILDER_IMAGE` digests, the `ARMV7_APT_SNAPSHOT` date and `NFPM_VERSION`/`NFPM_SHA256` pin in `.github/workflows/archives.yml`, the QEMU action and `tonistiigi/binfmt` pins in `.github/workflows/archives.yml` and `.github/workflows/publish.yml`, the Raspberry Pi OS image pin in `scripts/lib/runewarp/raspios_rootfs.rb`, and `flake.lock` deliberately. Refresh them only when you intend to ship the newer base image, builder, packager, or `nixpkgs` pin in this release. The archive builder must stay on a glibc 2.31 image (`rust:<version>-bullseye`) and on the same Rust version as the `Dockerfile`, and the armv7 snapshot must serve Bullseye's `gcc-arm-linux-gnueabihf` and `libc6-dev-armhf-cross` (glibc 2.31).
 5. Merge the PR to `main` only after the aggregate `CI` check is green.
 
 If the repo is already on a stable version because the post-release rollover has not happened yet, do the rollover first and then prepare the next stable release from the resulting `-dev` state.
@@ -144,17 +144,16 @@ Runewarp publishes three AUR packages: two release-driven packages, `runewarp-bi
 
 ## crates.io publishing pause
 
-crates.io publishing is currently paused. Core depends on `h3`, `h3-quinn` and `h3-webtransport` through an exact git pin to the [`runewarp/h3` fork](https://github.com/runewarp/h3), following [#253](https://github.com/runewarp/runewarp/issues/253), and crates.io rejects git dependencies. Stable releases still publish Docker tags and the GitHub Release; the crate is not published. The mechanics are in [crates.io publishing pause](release-automation.md#cratesio-publishing-pause).
+crates.io publishing is currently paused. It began while Core depended on a git-pinned `h3` fork, which crates.io rejects. Core now uses only crates.io dependencies ([ADR 0017](adr/0017-web-transport-quinn-stack.md)), so resuming is a deliberate maintainer step. Stable releases still publish Docker tags and the GitHub Release; the crate is not published. The mechanics are in [crates.io publishing pause](release-automation.md#cratesio-publishing-pause).
 
-While paused, CI package readiness still fails on any git dependency other than `h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`. Do not add other git dependencies to get around it.
+While paused, CI package readiness still fails on any git dependency other than the legacy allowlist (`h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`), which Core no longer uses. Do not add git dependencies.
 
 To resume publishing:
 
-1. Once published h3 crates include all fork behavior Core uses, switch every h3 dependency in `Cargo.toml` from the git pin to those crates.io versions and update `Cargo.lock`.
-2. In the same PR, set `PUBLISHING_PAUSE_REASON` in `scripts/lib/runewarp/crates_io.rb` to `nil`.
-3. Remove the README note about crates.io being behind, and record the resumed crates.io releases in `CHANGELOG.md`.
-4. Merge only after `CI` is green; package readiness then runs `cargo publish --dry-run` again.
-5. The next stable release publishes the crate. To catch crates.io up for an existing published release whose source has no git dependencies, use [post-publish recovery](#post-publish-recovery) with `targets: crates`; tags whose source still uses the git pin cannot be published to crates.io.
+1. Set `PUBLISHING_PAUSE_REASON` in `scripts/lib/runewarp/crates_io.rb` to `nil`, and remove the legacy git-dependency allowlist.
+2. Remove the README note about crates.io being behind, and record the resumed crates.io releases in `CHANGELOG.md`.
+3. Merge only after `CI` is green; package readiness then runs `cargo publish --dry-run` again.
+4. The next stable release publishes the crate. To catch crates.io up for an existing published release whose source has no git dependencies, use [post-publish recovery](#post-publish-recovery) with `targets: crates`; tags whose source still uses the h3 git pin cannot be published to crates.io.
 
 ## Docker Hub tag immutability
 

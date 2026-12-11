@@ -1,4 +1,5 @@
-//! Shared H3 peers for runtime tests. Every fixture uses the production gate and WebTransport Visitor carrier.
+//! Shared Tunnel peers for runtime tests. Every fixture uses the production gate and WebTransport
+//! Visitor carrier.
 
 use super::{
     EndpointTunnel, EndpointTunnelStream, RelayRuntimeGeneration, RelayTunnel, TunnelReadHalf,
@@ -12,7 +13,7 @@ pub(crate) type RelayWrite = TunnelWriteHalf<super::stream::VisitorSend>;
 pub(crate) type EndpointRead = RelayRead;
 pub(crate) type EndpointWrite = RelayWrite;
 
-pub(crate) fn test_relay_h3_config(
+pub(crate) fn test_relay_tunnel_config(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     identities: &[crate::EndpointIdentity],
@@ -57,22 +58,13 @@ impl EndpointPeer {
         self.endpoint.lock().await.close();
     }
 
-    /// Send one bodyless placement withdrawal without waiting for its delayed `204`. Hold the
-    /// returned request stream to keep waiting for that response.
-    pub(crate) async fn send_withdrawal(&self) -> io::Result<impl Sized + use<>> {
-        let mut sender = self.endpoint.lock().await.send_request_for_test();
-        let request = http::Request::put(format!(
-            "https://tunnel.example.test{}",
-            super::TUNNEL_WITHDRAWAL_PATH
-        ))
-        .body(())
-        .map_err(io::Error::other)?;
-        let mut stream = sender
-            .send_request(request)
+    /// Send one `withdraw` without waiting for the Relay's `drain`.
+    pub(crate) async fn send_withdrawal(&self) -> io::Result<()> {
+        self.endpoint
+            .lock()
             .await
-            .map_err(io::Error::other)?;
-        stream.finish().await.map_err(io::Error::other)?;
-        Ok(stream)
+            .write_control_for_test(&super::control::ControlMessage::Withdraw.encode())
+            .await
     }
 }
 
@@ -89,7 +81,7 @@ pub(crate) async fn establish_peers(
         )
     })
     .await
-    .map_err(|_| io::Error::other("H3 peers timed out"))?;
+    .map_err(|_| io::Error::other("Tunnel peers timed out"))?;
     let relay = Arc::new(relay.map_err(io::Error::other)?);
     let endpoint = endpoint.map_err(io::Error::other)?;
     Ok((

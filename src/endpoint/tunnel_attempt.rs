@@ -353,7 +353,7 @@ impl AddressWorkerDial for EndpointTunnelAttempt {
 impl EndpointTunnelAttempt {
     /// One attempt for `address`: a primary, or a candidate when `expected_generation` is set.
     ///
-    /// Candidates share resolution, material reload, QUIC/H3, mTLS and the event-stream gate, but
+    /// Candidates share resolution, material reload, QUIC/H3, mTLS and the control-stream gate, but
     /// leave primary reconnect reporting and phase tracking alone; the address worker logs them.
     fn attempt(
         &self,

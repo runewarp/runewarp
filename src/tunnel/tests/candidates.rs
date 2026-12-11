@@ -1,28 +1,20 @@
 //! Candidate attempts and the replacement hint an Endpoint follows on its primary connection.
 
-use tokio::sync::oneshot;
-
 use super::*;
 use crate::tunnel::{RelayTunnelEvents, ReplacementHint};
 
-fn hint_state(
-    generation: Option<RelayRuntimeGeneration>,
-    interruptions: u64,
-    paused: bool,
-) -> ReplacementHint {
+fn hint(generation: Option<RelayRuntimeGeneration>) -> ReplacementHint {
     ReplacementHint {
         generation,
-        interruptions,
-        paused,
+        ..ReplacementHint::default()
     }
 }
 
-fn hinted(relay: RelayRuntimeGeneration, hint: RelayRuntimeGeneration) -> Bytes {
-    TunnelEventState {
+fn hinted(relay: RelayRuntimeGeneration, hint: RelayRuntimeGeneration) -> ControlMessage {
+    ControlMessage::Snapshot(TunnelEventState {
         relay_generation: relay,
         replacement_generation: Some(hint),
-    }
-    .encode_sse()
+    })
 }
 
 async fn establish_candidate(
@@ -41,13 +33,13 @@ async fn establish_candidate(
 }
 
 async fn wait_for_hint(
-    hint: &mut tokio::sync::watch::Receiver<ReplacementHint>,
+    current: &mut tokio::sync::watch::Receiver<ReplacementHint>,
     expected: ReplacementHint,
 ) {
-    timeout(STEP, hint.wait_for(|current| *current == expected))
+    timeout(STEP, current.wait_for(|current| *current == expected))
         .await
         .expect("hint arrives")
-        .expect("endpoint follows events");
+        .expect("Endpoint follows control");
 }
 
 #[tokio::test]
@@ -87,36 +79,33 @@ async fn a_candidate_offers_credit_only_once_released() {
 }
 
 #[tokio::test]
-async fn a_candidate_on_another_generation_closes_with_h3_no_error_before_the_session() {
+async fn a_candidate_on_another_generation_closes_with_code_zero_before_any_credit() {
     let fixture = Fixture::new().expect("fixture");
     let reached = RelayRuntimeGeneration::generate();
     let expected = RelayRuntimeGeneration::generate();
-    let snapshot = TunnelEventState::current(reached).encode_sse();
     let budget = Arc::new(Semaphore::new(4));
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection.clone()).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, &snapshot).await;
-        // The Endpoint must close instead of opening the WebTransport session.
-        let next_request = connection.accept().await.unwrap_or(None).is_some();
-        (next_request, relay_connection.closed().await)
+    let endpoint = tokio::spawn({
+        let budget = budget.clone();
+        async move { establish_candidate(endpoint_connection, budget, expected).await }
     });
+    let mut relay = RawRelay::accept(relay_connection.clone()).await;
+    relay.control.send(&current(reached)).await;
 
-    let error = establish_candidate(endpoint_connection, budget.clone(), expected)
+    let error = timeout(STEP, endpoint)
         .await
+        .expect("candidate ends")
+        .expect("task")
         .err()
         .expect("wrong generation fails the candidate");
-
     assert!(error.is_wrong_generation(), "{error:?}");
-    let (next_request, closed) = timeout(STEP, fake_relay)
+    let closed = timeout(STEP, relay.session.closed())
         .await
-        .expect("Endpoint closes")
-        .expect("fake relay task");
-    assert!(!next_request, "no request may follow a wrong generation");
-    assert_eq!(
-        application_close_code(&closed),
-        Some(Code::H3_NO_ERROR.value())
+        .expect("Endpoint closes");
+    assert_eq!(session_code(&closed), Some(0), "{closed:?}");
+    assert!(
+        relay_connection.open_bi().await.is_err(),
+        "no Visitor credit"
     );
     assert_eq!(budget.available_permits(), 4, "no credit was reserved");
 }
@@ -127,116 +116,41 @@ async fn the_replacement_hint_follows_snapshots_and_ignores_the_own_generation()
     let generation = RelayRuntimeGeneration::generate();
     let replacement = RelayRuntimeGeneration::generate();
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, &hinted(generation, generation)).await;
-        let session = accept_raw_session(&mut connection).await;
-        let _ = release_rx.await;
-        stream
-            .send_data(hinted(generation, replacement))
-            .await
-            .expect("hint sent");
-        (connection, stream, session)
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
+    let (mut relay, endpoint) = endpoint_against_raw_relay(
+        relay_connection,
         endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
+        &hinted(generation, generation),
     )
-    .await
-    .expect("gate passes");
-    let mut hint = endpoint.replacement_hint();
-    assert_eq!(*hint.borrow(), ReplacementHint::default());
+    .await;
+    let mut current = endpoint.replacement_hint();
+    assert_eq!(*current.borrow(), ReplacementHint::default());
 
-    release_tx.send(()).expect("fake relay waits");
-    wait_for_hint(&mut hint, hint_state(Some(replacement), 0, false)).await;
-    let _relay = fake_relay.await.expect("fake relay task");
+    relay.control.send(&hinted(generation, replacement)).await;
+    wait_for_hint(&mut current, hint(Some(replacement))).await;
+    relay.control.send(&self::current(generation)).await;
+    wait_for_hint(&mut current, hint(None)).await;
 }
 
 #[tokio::test]
-async fn an_interrupted_subscription_pauses_the_hint_until_resubscribed() {
+async fn drain_keeps_the_last_replacement_hint() {
     let fixture = Fixture::new().expect("fixture");
     let generation = RelayRuntimeGeneration::generate();
     let replacement = RelayRuntimeGeneration::generate();
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection).await;
-        let (_, mut first) = accept_raw_request(&mut connection).await;
-        respond_events(&mut first, &hinted(generation, replacement)).await;
-        let session = accept_raw_session(&mut connection).await;
-        first.finish().await.expect("first subscription ends");
-        // Hold the resubscription until the test has observed the pause.
-        let (_, mut second) = accept_raw_request(&mut connection).await;
-        let _ = release_rx.await;
-        respond_events(&mut second, &hinted(generation, replacement)).await;
-        (connection, second, session)
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
+    let (mut relay, endpoint) = endpoint_against_raw_relay(
+        relay_connection,
         endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
+        &hinted(generation, replacement),
     )
-    .await
-    .expect("gate passes");
-    let mut hint = endpoint.replacement_hint();
-    wait_for_hint(&mut hint, hint_state(Some(replacement), 0, false)).await;
-
-    wait_for_hint(&mut hint, hint_state(None, 1, true)).await;
-    release_tx.send(()).expect("fake relay waits");
-    wait_for_hint(&mut hint, hint_state(Some(replacement), 1, false)).await;
-    let _relay = fake_relay.await.expect("fake relay task");
-    assert!(
-        timeout(Duration::from_millis(100), endpoint.closed())
-            .await
-            .is_err(),
-        "an interrupted subscription keeps the connection"
-    );
-}
-
-#[tokio::test]
-async fn goaway_keeps_the_last_hint_without_resubscribing() {
-    let fixture = Fixture::new().expect("fixture");
-    let generation = RelayRuntimeGeneration::generate();
-    let replacement = RelayRuntimeGeneration::generate();
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, &hinted(generation, replacement)).await;
-        let session = accept_raw_session(&mut connection).await;
-        connection.shutdown(0).await.expect("GOAWAY sent");
-        // Let GOAWAY arrive before the subscription ends.
-        sleep(Duration::from_millis(50)).await;
-        stream.finish().await.expect("subscription ends");
-        let resubscribed = timeout(Duration::from_millis(300), connection.accept())
-            .await
-            .is_ok_and(|request| request.is_ok_and(|request| request.is_some()));
-        (resubscribed, connection, session)
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        fast_timing(),
-    )
-    .await
-    .expect("gate passes");
-    let hint = endpoint.replacement_hint();
-
-    let (resubscribed, _connection, _session) = timeout(STEP, fake_relay)
+    .await;
+    let current = endpoint.replacement_hint();
+    relay.control.send(&ControlMessage::Drain).await;
+    // The drained Endpoint closes with code 0 once it holds no Visitors.
+    let closed = timeout(STEP, relay.session.closed())
         .await
-        .expect("fake relay finishes")
-        .expect("fake relay task");
-    assert!(!resubscribed, "GOAWAY forbids resubscription");
-    assert_eq!(*hint.borrow(), hint_state(Some(replacement), 0, false));
+        .expect("drained Endpoint closes");
+    assert_eq!(session_code(&closed), Some(0), "{closed:?}");
+    assert_eq!(*current.borrow(), hint(Some(replacement)));
 }
 
 #[tokio::test]
@@ -246,43 +160,10 @@ async fn a_published_hint_reaches_the_endpoint_and_a_cleared_one_withdraws_it() 
     let replacement = RelayRuntimeGeneration::generate();
     let events = RelayTunnelEvents::new(generation);
     let (_relay, endpoint) = establish_pair(&fixture, events.clone(), no_credit()).await;
-    let mut hint = endpoint.replacement_hint();
+    let mut current = endpoint.replacement_hint();
 
     events.set_replacement_generation(Some(replacement));
-    wait_for_hint(&mut hint, hint_state(Some(replacement), 0, false)).await;
+    wait_for_hint(&mut current, hint(Some(replacement))).await;
     events.set_replacement_generation(None);
-    wait_for_hint(&mut hint, ReplacementHint::default()).await;
-}
-
-#[tokio::test]
-async fn a_failed_subscription_pauses_replacement_before_the_resubscribe_delay() {
-    let fixture = Fixture::new().expect("fixture");
-    let generation = RelayRuntimeGeneration::generate();
-    let replacement = RelayRuntimeGeneration::generate();
-    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let fake_relay = tokio::spawn(async move {
-        let mut connection = raw_relay(relay_connection).await;
-        let (_, mut stream) = accept_raw_request(&mut connection).await;
-        respond_events(&mut stream, &hinted(generation, replacement)).await;
-        let session = accept_raw_session(&mut connection).await;
-        stream.finish().await.expect("subscription ends");
-        (connection, stream, session)
-    });
-
-    let endpoint = EndpointTunnel::establish_with_timing(
-        endpoint_connection,
-        &relay_hostname(),
-        no_credit(),
-        TunnelTiming {
-            resubscribe_delay: Duration::from_secs(30),
-            ..fast_timing()
-        },
-    )
-    .await
-    .expect("gate passes");
-    let mut hint = endpoint.replacement_hint();
-
-    // The hint stands, in case GOAWAY ended the subscription, but replacement pauses at once.
-    wait_for_hint(&mut hint, hint_state(Some(replacement), 0, true)).await;
-    let _relay = fake_relay.await.expect("fake relay task");
+    wait_for_hint(&mut current, ReplacementHint::default()).await;
 }

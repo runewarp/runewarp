@@ -252,7 +252,7 @@ impl Endpoint {
         Ok((endpoint, connection))
     }
 
-    /// Run HTTP/3 setup, the Tunnel event-stream gate, and WebTransport session on an
+    /// Run the WebTransport session and the Tunnel control-stream gate on an
     /// already-handshaked QUIC connection.
     pub(crate) async fn establish_routed_tunnel(
         endpoint: quinn::Endpoint,
@@ -531,7 +531,7 @@ mod tests {
 
     use super::{Endpoint, EndpointConnectConfig};
     use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
-    use crate::tunnel::test_support::test_relay_h3_config;
+    use crate::tunnel::test_support::test_relay_tunnel_config;
     use crate::{
         GeneratedEndpointIdentity, generate_endpoint_identity, make_endpoint_tunnel_h3_config,
     };
@@ -542,7 +542,7 @@ mod tests {
         let unauthorized_endpoint_identity = generate_test_endpoint_identity()?;
         let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
         let relay_endpoint = quinn::Endpoint::server(
-            test_relay_h3_config(
+            test_relay_tunnel_config(
                 vec![certificate.clone()],
                 private_key_from_der(&private_key),
                 std::slice::from_ref(&authorized_endpoint_identity.endpoint_identity),
@@ -623,7 +623,7 @@ mod tests {
         let identity = generate_test_endpoint_identity().unwrap();
         let (certificate, private_key) = make_self_signed_cert("tunnel.example.test").unwrap();
         let endpoint = quinn::Endpoint::server(
-            test_relay_h3_config(
+            test_relay_tunnel_config(
                 vec![certificate.clone()],
                 private_key_from_der(&private_key),
                 std::slice::from_ref(&identity.endpoint_identity),

@@ -153,7 +153,7 @@ struct QuicRelayInstance {
 }
 
 impl QuicRelayInstance {
-    /// Advertise `replacement` on every Tunnel event stream, as a Control input would.
+    /// Advertise `replacement` on every Tunnel control stream, as a Control input would.
     async fn publish_hint(&self, replacement: Option<runewarp::RelayRuntimeGeneration>) {
         use runewarp::RoleAdapter;
         let mut adapter = self.adapter.clone();

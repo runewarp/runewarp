@@ -124,16 +124,16 @@ _Avoid_: Duplicate hostname config, registration
 A live authenticated session opened by one **Endpoint instance** to one **Relay instance** and accepted under one **Tunnel**.
 _Avoid_: Tunnel, route
 
-**Tunnel event stream**:
-The Endpoint-opened event subscription on one **Tunnel connection** through which a **Relay instance** sends full state snapshots containing its **Relay runtime generation** and any **Replacement hint**. It never carries configuration.
-_Avoid_: control channel, association SSE, Managed session
+**Tunnel control stream**:
+The one stream inside a **Tunnel connection**'s WebTransport session that carries all Tunnel signaling: full state snapshots with the **Relay runtime generation** and any **Replacement hint**, and `drain`, from the **Relay instance**; **Placement withdrawal** from the **Endpoint instance**. The Endpoint opens it first, and the connection lives and dies with it. It never carries configuration.
+_Avoid_: Tunnel event stream, event subscription, association SSE, Managed session
 
 **Relay runtime generation**:
 An opaque identifier minted at every start of one **Relay instance** to distinguish one running incarnation from another behind the same **Relay address**. It is not a credential, certificate, or enrollment identity.
 _Avoid_: Relay version, instance ID, Blue/Green
 
 **Replacement hint**:
-An optional **Relay runtime generation** that a **Relay instance** advertises on its **Tunnel event stream** to name another **Relay instance** behind the same **Relay address**. It carries no address, credential, or configuration.
+An optional **Relay runtime generation** that a **Relay instance** advertises on its **Tunnel control stream** to name another **Relay instance** behind the same **Relay address**. It carries no address, credential, or configuration.
 _Avoid_: redirect, migration target, failover address
 
 **Candidate Tunnel connection**:

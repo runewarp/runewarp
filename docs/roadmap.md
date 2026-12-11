@@ -15,7 +15,7 @@ See [architecture](architecture.md), [protocol](protocol.md), and [configuration
 
 ## Protocol evolution — Active
 
-The [HTTP/3 reverse-tunnel issue map](https://github.com/runewarp/runewarp/issues/167) tracks the remaining HTTP/3 reverse-tunnel work. Endpoint and Relay runtimes now use ordinary HTTP/3 on the git-pinned `runewarp/h3` fork's `h3`, `h3-quinn` and `h3-webtransport`, with ALPN `h3`, required mTLS, no application 0-RTT, the Tunnel event-stream gate and Relay-opened WebTransport Visitor streams. Permit-backed credit shares the Endpoint-instance budget across connections. Graceful Relay shutdown uses GOAWAY followed by WebTransport DRAIN/CLOSE and Endpoint Visitor completion. Endpoints and Relays require a lockstep upgrade from the earlier receive-slot carrier and `runewarp/1`, without fallback.
+The [HTTP/3 reverse-tunnel issue map](https://github.com/runewarp/runewarp/issues/167) tracks the remaining HTTP/3 reverse-tunnel work. Endpoint and Relay runtimes now run one WebTransport session per Tunnel connection on the published `web-transport-quinn` crate ([ADR 0017](adr/0017-web-transport-quinn-stack.md)), with ALPN `h3`, required mTLS, no application 0-RTT, the Tunnel control-stream gate and Relay-opened Visitor streams. Permit-backed credit shares the Endpoint-instance budget across connections. Graceful Relay shutdown seals placement, sends `drain` and lets Endpoint Visitors complete. Each Tunnel wire change requires a lockstep upgrade of Endpoints and Relays, without fallback.
 
 Graceful Endpoint shutdown withdraws every Tunnel connection from placement and lets committed Visitors finish under one Endpoint deadline. Managed configuration stays on the separate Managed session.
 

@@ -82,7 +82,7 @@ Signing uses cosign v3, installed by one pinned `sigstore/cosign-installer` vers
 The first-party Nix flake (`flake.nix` and `flake.lock`) builds Runewarp from source for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux` and exposes `packages`, `apps`, and `checks` (with no devShell, overlay, or NixOS module):
 
 - `nixpkgs` follows the current stable branch (`nixos-26.11`), with no Rust overlay; `flake.lock` updates are manual and reviewed during release prep.
-- `buildRustPackage` builds from the checked-in `Cargo.lock` with one fixed output hash in `cargoLock.outputHashes` (`"h3-0.0.8"`) covering the single `runewarp/h3` fork commit. Refresh that hash in the same change whenever the `runewarp/h3` fork commit is bumped.
+- `buildRustPackage` builds from the checked-in `Cargo.lock`. Every dependency comes from crates.io, so no `cargoLock.outputHashes` are needed.
 - `RUNEWARP_BUILD_COMMIT` comes from `self.rev` on clean Git and GitHub inputs, so `-dev` builds report the exact flake revision (`runewarp X.Y.Z-dev (<12-char rev>)`) and stable versions print `runewarp X.Y.Z`. A dirty local tree falls back to its parent commit (`self.dirtyRev` without the `-dirty` suffix); that fallback is local-only.
 - The package derivation sets `doCheck = false` because `CI` already runs `cargo test`. The flake `checks` are the package build (`package`) and a `--version` smoke check (`version`).
 
@@ -291,11 +291,11 @@ Pull requests that change only `src/**` or `tests/**` don't trigger `Archive che
 
 ### crates.io publishing pause
 
-`PUBLISHING_PAUSE_REASON` in `scripts/lib/runewarp/crates_io.rb` is the single crates.io pause switch. Publishing is currently paused because Core depends on `h3`, `h3-quinn` and `h3-webtransport` through an exact git pin to the [`runewarp/h3` fork](https://github.com/runewarp/h3), following [#253](https://github.com/runewarp/runewarp/issues/253); `cargo publish` rejects git dependencies.
+`PUBLISHING_PAUSE_REASON` in `scripts/lib/runewarp/crates_io.rb` is the single crates.io pause switch. Publishing is currently paused. The pause began while Core depended on a git-pinned `h3` fork, which `cargo publish` rejects; Core now has no git dependencies, and resuming is a separate maintainer step.
 
 While the switch holds a reason string:
 
-- `./scripts/check-distribution package-readiness` prints a one-line `skipped:` reason instead of running `cargo publish --dry-run`, then runs `cargo metadata --format-version 1 --locked` and fails if any package has a git source other than the allowlisted `h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`; upstream `hyperium/h3` and every other git repository are rejected, even for those crate names
+- `./scripts/check-distribution package-readiness` prints a one-line `skipped:` reason instead of running `cargo publish --dry-run`, then runs `cargo metadata --format-version 1 --locked` and fails if any package has a git source other than the legacy allowlist, `h3`, `h3-quinn`, `h3-webtransport`, and `h3-datagram` from `https://github.com/runewarp/h3`, which Core no longer uses; upstream `hyperium/h3` and every other git repository are rejected, even for those crate names
 - the `crate-release` job runs `./scripts/check-crates-io-publishing`, which prints the same reason and writes `paused=true`; the `Publish crate to crates.io` and `Rehearse crate publish` steps are skipped on that output
 - release-notes rendering omits `cargo install --version <version> runewarp` while paused, keeping Nix, `cargo install --git`, and Docker commands
 - the crates.io existence probe, release metadata, release summary, Docker promotion, and GitHub Release steps run unchanged

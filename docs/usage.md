@@ -637,7 +637,7 @@ Relay lines to know:
 - config reload: `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n> certificate=<unchanged|replaced>` (plus both leaf fingerprints when replaced), `outcome=unchanged`, and `outcome=ignored` at INFO; `outcome=rejected: <reason>` at WARN
 - task failures: ERROR `relay task panicked: task=<visitor-intake|tunnel-handshake>`, with that task's `relay-generation` and `connection-id` but never the panic message; the Relay keeps serving (see [security](security.md#panic-reports))
 
-Each Relay runtime logs `relay runtime started` once, before any listener or readiness event. Its `relay-generation` is a UUIDv7 that also appears in Tunnel event snapshots. Visitor routing outcomes and Tunnel connection events carry `relay-generation=<uuid>` and `connection-id=<n>`, from one increasing per-process sequence. Successful routes and routing rejections log at DEBUG; unavailable routes at WARN.
+Each Relay runtime logs `relay runtime started` once, before any listener or readiness event. Its `relay-generation` is a UUIDv7 that also appears in Tunnel control-stream snapshots. Visitor routing outcomes and Tunnel connection events carry `relay-generation=<uuid>` and `connection-id=<n>`, from one increasing per-process sequence. Successful routes and routing rejections log at DEBUG; unavailable routes at WARN.
 
 If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for ingress readiness instead of the Visitor TLS port.
 

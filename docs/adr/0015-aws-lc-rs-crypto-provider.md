@@ -26,3 +26,9 @@ Existing P-256 PKCS#8 identity keys load unchanged and keep their `rwid_` value.
 - The macOS release binary grows by about 1.3 MB (9%).
 - Restricting groups and TLS versions on controlled links builds on the same explicit provider ([ADR 0016](0016-controlled-links-require-hybrid-key-exchange.md)).
 - Embedders who relied on their installed default provider to configure Runewarp must stop relying on it. No setting replaces it.
+
+## Amendment (11 December 2026): rind from web-transport-quinn
+
+[ADR 0017](0017-web-transport-quinn-stack.md) adds `web-transport-quinn`, which compiles `rind`, a pure-Rust cryptography library, and `rind-rustls`, a rustls provider built on it, for its own Retry and endpoint keys. The rule is now: aws-lc-rs is the only provider Core uses; ring is never compiled. Core passes its aws-lc-rs provider to every rustls and Quinn configuration as before, never `rind-rustls`, and `rind-rustls` is not a rustls feature, so rustls's implicit provider choice is unchanged. The no-ring dependency-graph test stays.
+
+Considered: **using `rind` as Core's provider.** Rejected: aws-lc-rs ships the hybrid X25519MLKEM768 group that [ADR 0016](0016-controlled-links-require-hybrid-key-exchange.md) requires and is the provider every other link already uses, and one provider keeps a single cryptographic implementation to audit.

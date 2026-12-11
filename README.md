@@ -204,7 +204,7 @@ gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo rune
 - **Linux:** the glibc binaries and `.deb`/`.rpm` packages need glibc 2.31 or newer: Debian 11+, Ubuntu 20.04+, RHEL or Rocky Linux 9+, Amazon Linux 2023, and Fedora 33+. On Alpine, including Alpine LXC containers and Alpine on a 64-bit Raspberry Pi, use a `*-unknown-linux-musl` archive from v0.4.0 on: it's statically linked, so it also runs on any other Linux distribution. v0.3.0 has no musl build; use the Docker image on Alpine for it.
 - **32-bit Raspberry Pi OS:** from v0.4.0, the `armv7-unknown-linux-gnueabihf` archive runs on Raspberry Pi OS Bullseye or newer and Debian 11+ armhf on a Pi 2 or later, including a Pi 3 or Zero 2 W on the 32-bit image. It's an archive only, with no `.deb`, `.rpm` or Docker image. ARMv6 boards (Pi Zero, Zero W and Pi 1) aren't supported: the binary needs ARMv7 instructions and stops with an illegal instruction there. 64-bit Raspberry Pi OS uses the `aarch64` builds.
 - **macOS:** the binary is ad hoc signed, not notarized, and needs macOS 11 or newer. Downloads with `curl` run as is. If you download the archive in a browser, Gatekeeper blocks the quarantined binary; clear the attribute after checking the download: `xattr -d com.apple.quarantine runewarp`.
-- **crates.io:** publishing is paused while Runewarp depends on a pinned fork of `h3`, so `cargo install runewarp` still installs v0.2.
+- **crates.io:** publishing is paused, so `cargo install runewarp` still installs v0.2.
 
 </details>
 
@@ -305,7 +305,7 @@ A simple, open-source client/server tunneling tool whose config model and simple
 
 - [Tunnel protocol](docs/protocol.md): Tunnel wire behavior and runtime invariants
 - [Managed-session protocol](docs/managed.md): normative contract for Control implementers
-- [SSE profile](docs/sse.md): event-stream rules shared by the Tunnel and Managed-session links
+- [SSE profile](docs/sse.md): event-stream rules for the Managed-session downlink
 
 ### Contributors and maintainers
 

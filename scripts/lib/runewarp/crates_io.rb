@@ -5,11 +5,12 @@ require "json"
 module Runewarp
   module CratesIo
     # The crates.io pause switch. While this is a reason string, CI package readiness and the
-    # Release workflow skip `cargo publish`. To resume, switch every h3 crate to crates.io
-    # versions in `Cargo.toml`, then set this to nil.
-    PUBLISHING_PAUSE_REASON = "Core depends on the git-pinned https://github.com/runewarp/h3 fork (https://github.com/runewarp/runewarp/issues/253)"
+    # Release workflow skip `cargo publish`. Core has no git dependencies, so resuming is a
+    # deliberate maintainer step: set this to nil.
+    PUBLISHING_PAUSE_REASON = "resuming is a separate maintainer step after the h3 fork removal (https://github.com/runewarp/runewarp/issues/526)"
 
-    # Git dependencies tolerated while publishing is paused, keyed by package name.
+    # Git dependencies tolerated while publishing is paused, keyed by package name. Core no
+    # longer uses them; the allowlist goes when the pause is lifted.
     ALLOWED_GIT_DEPENDENCIES = {
       "h3" => "https://github.com/runewarp/h3",
       "h3-quinn" => "https://github.com/runewarp/h3",

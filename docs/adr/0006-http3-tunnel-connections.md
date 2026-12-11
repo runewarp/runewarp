@@ -13,3 +13,13 @@ The [#261 WebTransport session integration](https://github.com/runewarp/runewarp
 The [#253 decision](https://github.com/runewarp/runewarp/issues/253) selects the `runewarp/h3` fork while retaining receive slots and the wire behavior above.
 
 The settled decisions are recorded in [#225](https://github.com/runewarp/runewarp/issues/225), [#226](https://github.com/runewarp/runewarp/issues/226), [#239](https://github.com/runewarp/runewarp/issues/239), and the [#246 amendment](https://github.com/runewarp/runewarp/issues/246).
+
+## Amendment (11 December 2026): in-session signaling on web-transport-quinn
+
+Under [WebTransport - Spec: WebTransport foundation](https://github.com/runewarp/runewarp/issues/526), the WebTransport session becomes the whole Tunnel protocol boundary, and [ADR 0017](0017-web-transport-quinn-stack.md) replaces the `runewarp/h3` fork with `web-transport-quinn`. ALPN `h3`, required pinned-identity mTLS, no application 0-RTT, the lockstep upgrade rule and the generation-only snapshot remain in force. The rest of this decision changes:
+
+- The Endpoint sends one CONNECT to `/v1/tunnel` on stream 0, so the session ID is 0. `/v1/tunnel/events`, `/v1/tunnel/withdrawal` and `/v1/tunnel/session` are gone, with no ordinary HTTP/3 requests and no HTTP/3 GOAWAY. An older Relay answers the new path with `404` at once, and an older Endpoint's first `GET` fails establishment.
+- The compatibility gate is the first valid `snapshot` on the Tunnel control stream: kind `0x00`, opened by the Endpoint as its first stream after CONNECT, carrying JSON Lines `snapshot` and `drain` from the Relay and `withdraw` from the Endpoint. The Relay admits two Endpoint-initiated bidirectional streams, CONNECT and control.
+- A control stream that ends, resets or carries a malformed or unexpected line closes the whole connection with session code 1. There is no resubscribe, keepalive or silence timeout. Orderly closes use session code 0, every stream reset uses code 0, and no peer acts on a received code.
+- Graceful Relay shutdown seals placement locally and then sends `drain`, replacing GOAWAY and the DRAIN capsule.
+- Both peers accept draft-02 and draft-07 WebTransport peers.

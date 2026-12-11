@@ -28,7 +28,7 @@ Issues are tracked in this repo's GitHub Issues via the `gh` CLI; external PRs a
 
 ### Triage labels
 
-Use the canonical triage labels `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+Use the shared label set: triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), `deferred`, `exploration`, `bug`, `security` and `wayfinder:*`. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 

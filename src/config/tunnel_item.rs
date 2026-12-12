@@ -1,5 +1,7 @@
-//! One `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item: `HOST[,HOST...]=RWID[,RWID...][,key=value...]`
-//! in the [compact grammar](super::compact_item). Options are `[[tunnel]]` keys.
+//! One `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item:
+//! `HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]` in the
+//! [compact grammar](super::compact_item). The names are `visitor-hostnames`, the values
+//! `allow-hosts`, and options are other `[[tunnel]]` keys.
 
 use super::compact_item::{ItemShape, Names, OptionValue, parse_compact_item};
 use super::keys::ConfigRole;
@@ -7,14 +9,14 @@ use super::keys::ConfigRole;
 /// One item split into `[[tunnel]]` keys, before validation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TunnelItem {
-    pub(crate) hostnames: Vec<String>,
-    pub(crate) authorized_identities: Vec<String>,
+    pub(crate) visitor_hostnames: Vec<String>,
+    pub(crate) allow_hosts: Vec<String>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
 }
 
 const SHAPE: ItemShape = ItemShape {
-    usage: "HOST[,HOST...]=RWID[,RWID...]",
+    usage: "HOST[,HOST...]=IDENTITY[,IDENTITY...]",
     name: "hostname",
     value: "identity",
 };
@@ -36,7 +38,7 @@ pub(crate) fn parse_tunnel_item(item: &str) -> Result<TunnelItem, String> {
             Some(OptionValue::List(values)) => Some(values.clone()),
             _ => None,
         },
-        hostnames: parsed.names.unwrap_or_default(),
-        authorized_identities: parsed.values,
+        visitor_hostnames: parsed.names.unwrap_or_default(),
+        allow_hosts: parsed.values,
     })
 }

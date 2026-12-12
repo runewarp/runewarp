@@ -4,11 +4,11 @@
     "tunnels": [
       {
         "id": "550e8400-e29b-41d4-a716-446655440000",
-        "hostnames": [
+        "visitor_hostnames": [
           "app.example.com",
           "api.example.com"
         ],
-        "authorized_identities": [
+        "allow_hosts": [
           "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a",
           "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"
         ],
@@ -16,10 +16,10 @@
       },
       {
         "id": "tun-admin",
-        "hostnames": [
+        "visitor_hostnames": [
           "admin.example.com"
         ],
-        "authorized_identities": [
+        "allow_hosts": [
           "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"
         ],
         "http_redirect": false,

@@ -79,8 +79,8 @@ directory-ca-file = "acme-ca.pem"
 state-dir = "state"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
             fake.directory
         ),
@@ -346,8 +346,8 @@ backend = "tcp://127.0.0.1:8080"
 hostname = "relay.pebble.test"
 {acme}
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )

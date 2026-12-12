@@ -104,7 +104,7 @@ Core does not follow redirects, honor `Retry-After`, or attach runtime-instance 
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
 
-Core uses no other paths, including the pre-release `/v1/server/*` and `/v1/client/*`. The pre-release input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `hostnames`, `authorized_identities`, or `relays` fails validation as missing those fields. Core never emits the pre-release Endpoint state field `servers`.
+Core uses no other paths, including the pre-release `/v1/server/*` and `/v1/client/*`. The pre-release input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `visitor_hostnames`, `allow_hosts`, or `relays` fails validation as missing those fields. Core never emits the pre-release Endpoint state field `servers`.
 
 SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, and wrong media types all fail the session and trigger reconnect. A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
 
@@ -137,7 +137,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 `revision` uses the same opaque-string rules as **Tunnel ID**: non-empty, at most 128 Unicode scalars, no ASCII whitespace or control characters. Core compares equality only.
 
-Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.4.0. As part of the v0.4 lockstep break, `authorized_identities` values changed in place from `rwid_` to the `rw1` [identity fingerprint](configuration.md#identity-fingerprints) form, with no path version bump, so a Control server must send `rw1` values before its Relays run v0.4. From v0.4.0, fields Core adds follow [Mirroring Static config](#mirroring-static-config), so Relays and Endpoints can upgrade before Control.
+Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Within `/v1/`, Control may add only fields an older Core can safely ignore; any other change needs a new path version. This guarantee starts with Core v0.4.0. As part of the v0.4 lockstep break, with no path version bump, Relay input fields were renamed in place (`hostnames` to `visitor_hostnames`, `authorized_identities` to `allow_hosts`) and identity values changed from `rwid_` to the `rw1` [identity fingerprint](configuration.md#identity-fingerprints) form. So for v0.4 itself, Control changes first: it must send the new fields with `rw1` values before its Relays run v0.4. During that rollout a Control may send both spellings side by side, the v0.3 fields with `rwid_` values and the v0.4 fields with `rw1` values, since each Core ignores the fields it doesn't know, as long as the whole snapshot stays within the 4 MiB [snapshot limit](#input-and-reporting-limits), which Core checks before it skips any field. From v0.4.0 on, fields Core adds follow [Mirroring Static config](#mirroring-static-config), so later Relay and Endpoint upgrades can go before Control.
 
 ### Relay `input`
 
@@ -146,8 +146,8 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
   "tunnels": [
     {
       "id": "<opaque Tunnel ID>",
-      "hostnames": ["app.example.com"],
-      "authorized_identities": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],
+      "visitor_hostnames": ["app.example.com"],
+      "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],
       "http_redirect": true,
       "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"]
     }
@@ -160,13 +160,13 @@ Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated i
 Rules (as implemented):
 
 - `tunnels` is required and may be `[]`
-- each entry requires non-empty `id`, plural `hostnames`, `authorized_identities` (no singular aliases)
-- `authorized_identities` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rw1` and 58 lowercase Bech32m characters, with no other spelling. An entry in another form, such as a v0.3 `rwid_` value, or with a bad checksum makes the input `Rejected`; its rejection log names the field and the expected `rw1` form but not the value
+- each entry requires non-empty `id`, plural `visitor_hostnames`, `allow_hosts` (no singular aliases); the v0.3 names `hostnames` and `authorized_identities` are unknown fields that Core skips
+- `allow_hosts` entries are [identity fingerprints](configuration.md#identity-fingerprints): `rw1` and 58 lowercase Bech32m characters, with no other spelling. An entry in another form, such as a v0.3 `rwid_` value, or with a bad checksum makes the input `Rejected`; its rejection log names the field and the expected `rw1` form but not the value
 - `http_redirect` decides what the Tunnel's Public hostnames get on the Relay's [HTTP redirect listener](protocol.md#http-redirect-listener): `true` a `308` to HTTPS, `false` the same empty `421` as an unknown hostname. It has no effect on a Relay without `http-redirect-listeners`. It is optional and defaults to `true`, like Static `tunnel[].http-redirect`. `null` or another JSON type makes the input `Rejected` and keeps the prior authorization. A later input that changes only `http_redirect` applies with the rest of the snapshot and leaves Tunnel connections and Visitor streams alone.
 - `visitor_networks` is optional and mirrors Static `tunnel[].visitor-networks`: omitting it allows every Visitor source, `[]` refuses every Visitor, and a non-empty array restricts the Tunnel to canonical Visitor sources matching those IPv4 or IPv6 CIDRs (bare IPs and IPv4-mapped IPv6 CIDR literals are rejected). `null`, another JSON type, or an invalid CIDR makes the input `Rejected` and keeps the prior authorization. Narrowing a Tunnel's list resets placed Visitor streams whose canonical source no longer matches; widening or unrelated changes leave existing streams and Tunnel connections alone. An older Relay ignores `visitor_networks` and serves every Visitor, so publish restrictions only after every serving Relay understands the field and never roll a Relay back past it while any Tunnel uses it.
 - `id` is a **Tunnel ID**: non-empty opaque string, at most 128 Unicode scalars, no ASCII whitespace or control characters; unique across the whole set
-- `hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
-- `hostnames` entries must be fully qualified, with at least two labels, like [static config](configuration.md#hostname-rules); a single-label entry such as `app` makes the input `Rejected` and keeps the prior authorization
+- `visitor_hostnames` entries are exact or single-label wildcards (`*.preview.example.com`) with the same rules as [static config](configuration.md#wildcard-public-hostnames); an exact entry wins over a wildcard, including on another Tunnel
+- `visitor_hostnames` entries must be fully qualified, with at least two labels, like [static config](configuration.md#hostname-rules); a single-label entry such as `app` makes the input `Rejected` and keeps the prior authorization
 - normalized Public hostname entries and Endpoint identities must be unique across the whole set; an exact entry under a wildcard is not a duplicate
 - hostname limits count each wildcard entry once
 - cardinality is bounded (see [Input and reporting limits](#input-and-reporting-limits)): at most 4,096 tunnels, 4,096 Public hostnames total / 256 per Tunnel, 4,096 Endpoint identities total / 64 per Tunnel, and 16,384 Visitor networks total / 64 per Tunnel
@@ -197,8 +197,8 @@ Managed `input` mirrors the Static config it replaces. A field that has a Static
 | Static key | Managed field | Required | Default |
 |---|---|---|---|
 | `relay.toml` `[[tunnel]]` | `tunnels` | Static: at least one block; Managed: key required, may be `[]` | — |
-| `tunnel[].hostnames` | `tunnels[].hostnames` | yes, non-empty | — |
-| `tunnel[].authorized-identities` | `tunnels[].authorized_identities` | yes, non-empty | — |
+| `tunnel[].visitor-hostnames` | `tunnels[].visitor_hostnames` | yes, non-empty | — |
+| `tunnel[].allow-hosts` | `tunnels[].allow_hosts` | yes, non-empty | — |
 | `tunnel[].http-redirect` | `tunnels[].http_redirect` | no | `true` |
 | `tunnel[].visitor-networks` | `tunnels[].visitor_networks` | no | unset (every source) |
 | `config.toml` `relays` | `relays` | Static: at least one entry; Managed: key required, may be `[]`; both at most 256 | port `443` per entry |
@@ -298,9 +298,9 @@ Static Endpoint configuration uses the same production ceiling of 256 Relay addr
 
 The snapshot byte limit is checked before any parsing. Core then decodes `input` straight into its known fields with serde and skips unknown fields without keeping them, so the byte limit also bounds decoding. Unknown fields get only the syntax checks serde_json applies when skipping a value, at any nesting depth within the snapshot byte limit. Every schema and count check runs before apply, but which one names a rejection is not part of the contract: a field of the wrong type can fail decoding before a count limit is checked, with the reason `relay input was not a JSON object with tunnel entries` or `endpoint input was not a JSON object with relays`. A snapshot at every count limit with ASCII values at their longest, such as 4,096 Tunnels each with a 128-character ASCII ID, a 253-byte hostname and an identity, comes to about 2.1 MB, or 2.5 MB pretty-printed. IDs and revisions count Unicode scalars, so non-ASCII or `\u`-escaped IDs take more bytes and can exceed the byte limit before the count limits.
 
-Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
+Limit violations fail the entire Managed session and reconnect; Core never partially applies an oversized snapshot. Limit logs include only bounded metadata (limit name and counts), never full snapshots or attacker-sized payloads. Logs for rejected input name the field and its position, such as `tunnels[3].visitor_hostnames[7] is invalid: hostname labels must not be empty`, with a fixed reason. They never include the rejected value, so a hostname, Relay address, Tunnel ID or identity from a rejected input never reaches a log line.
 
-Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event-type-bytes`, `sse-event-data-bytes`, `snapshot-bytes`, `revision-chars`, `tunnels`, `hostnames-total`, `hostnames-per-tunnel`, `authorized-identities-total`, `authorized-identities-per-tunnel`, `visitor-networks-total`, `visitor-networks-per-tunnel`, and `relay-addresses`.
+Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event-type-bytes`, `sse-event-data-bytes`, `snapshot-bytes`, `revision-chars`, `tunnels`, `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total`, `allow-hosts-per-tunnel`, `visitor-networks-total`, `visitor-networks-per-tunnel`, and `relay-addresses`.
 
 ## Timing and reconnect
 
@@ -388,7 +388,7 @@ Before the first successful apply, remote and protocol failures keep the process
 
 ```text
 event: snapshot
-data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","hostnames":["app.example.com"],"authorized_identities":["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
+data: {"revision":"rly-42","input":{"tunnels":[{"id":"550e8400-e29b-41d4-a716-446655440000","visitor_hostnames":["app.example.com"],"allow_hosts":["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],"http_redirect":true}],"replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}}
 
 ```
 
@@ -448,7 +448,7 @@ Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_auth
 
 ### Wire fixtures
 
-Canonical JSON for each role and direction lives in [`tests/fixtures/v0.3-managed/`](../tests/fixtures/v0.3-managed/), and Core's parsing and serialization tests run against it. Control implementers can use the same files as conformance fixtures:
+Canonical JSON for each role and direction lives in [`tests/fixtures/v0.4-managed/`](../tests/fixtures/v0.4-managed/), and Core's parsing and serialization tests run against it. Control implementers can use the same files as conformance fixtures:
 
 | Fixture | Direction | Covers |
 | --- | --- | --- |
@@ -480,7 +480,8 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Send a current full snapshot as the first data event on every connection
 - [ ] Use non-empty opaque `revision` values that identify immutable complete inputs (max 128 Unicode scalars; no ASCII whitespace or controls)
 - [ ] Require unique opaque `tunnels[].id` (**Tunnel ID**) on every managed Relay tunnel (same opaque-string rules as revision)
-- [ ] Use plural-only Relay fields `tunnels[].hostnames` / `tunnels[].authorized_identities` and Endpoint field `relays`
+- [ ] Use plural-only Relay fields `tunnels[].visitor_hostnames` / `tunnels[].allow_hosts` and Endpoint field `relays`
+- [ ] Before any Relay runs v0.4, send `visitor_hostnames` and `allow_hosts` with `rw1` values; while v0.3 Relays remain, also send their `hostnames` and `authorized_identities` with `rwid_` values in the same Tunnel entries, keeping the whole snapshot within 4 MiB
 - [ ] Allow empty overall `tunnels` / `relays` collections
 - [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
 - [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again

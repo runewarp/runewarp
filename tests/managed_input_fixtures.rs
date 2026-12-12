@@ -1,5 +1,5 @@
-//! Managed snapshot `input` parsing against the v0.3 wire fixtures, and the hard break from the
-//! v0.2 field names.
+//! Managed snapshot `input` parsing against the v0.4 wire fixtures, and the hard break from the
+//! v0.3 Tunnel field names.
 
 mod common;
 
@@ -63,7 +63,7 @@ fn relay_strings(relays: &[RelayAddress]) -> Vec<String> {
 }
 
 #[test]
-fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redirect() {
+fn relay_snapshot_fixture_parses_visitor_hostnames_allow_hosts_and_http_redirect() {
     let input = parse_relay_input(fixture_input("relay-snapshot.json"), &limits()).unwrap();
     assert_eq!(
         tunnel_strings(&input.tunnels),
@@ -112,6 +112,30 @@ fn relay_snapshot_fixture_parses_hostnames_authorized_identities_and_http_redire
         ]
     );
     assert!(!input.drain);
+}
+
+/// The relay snapshot fixture with one Tunnel field renamed back to its v0.3 spelling.
+fn relay_input_with_v0_3_field(new: &str, old: &str) -> Value {
+    let mut input = fixture_input("relay-snapshot.json");
+    for tunnel in input["tunnels"].as_array_mut().unwrap() {
+        let tunnel = tunnel.as_object_mut().unwrap();
+        let value = tunnel.remove(new).unwrap();
+        tunnel.insert(old.to_owned(), value);
+    }
+    input
+}
+
+#[test]
+fn relay_snapshot_with_v0_3_tunnel_field_names_is_rejected_by_field_path() {
+    for (new, old) in [
+        ("visitor_hostnames", "hostnames"),
+        ("allow_hosts", "authorized_identities"),
+    ] {
+        assert_eq!(
+            parse_relay_input(relay_input_with_v0_3_field(new, old), &limits()).unwrap_err(),
+            InputError::InvalidShape(format!("tunnels[0] omitted {new}")),
+        );
+    }
 }
 
 #[test]

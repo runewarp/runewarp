@@ -55,9 +55,10 @@ Examples:
     --tunnel \"*.preview.example.com=$ENDPOINT_A,$ENDPOINT_B,http-redirect=false\"
   runewarp relay cert --hostname tunnel.example.com
 
---tunnel takes HOST[,HOST...]=RWID[,RWID...][,key=value...]: the Public hostnames, then the
-authorized Endpoint identities (runewarp identity show). Options are [[tunnel]] keys:
-http-redirect, visitor-networks. Quote wildcard hostnames, e.g. '*.example.com'.
+--tunnel takes HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]: the Public hostnames
+(visitor-hostnames), then the authorized Endpoint identities (allow-hosts, from runewarp identity
+show). Options are [[tunnel]] keys: http-redirect, visitor-networks. Quote wildcard hostnames,
+e.g. '*.example.com'.
 RUNEWARP_RELAY_TUNNELS takes the same items separated by spaces or newlines.
 
 Every other flag is a relay.toml key: nested keys join with -, lists take one comma-separated

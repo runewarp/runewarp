@@ -135,7 +135,7 @@ The tunnel-connection trust model is:
 1. the Relay presents a certificate for `hostname` (from `[acme]` or `cert-file`/`key-file`)
 2. the Endpoint validates that certificate through system trust (default) or through root `ca-file` / `--ca-file` with an exclusive PEM trust bundle; exclusive mode never loads or combines system roots, and treats every certificate in the bundle as a trust anchor (including a self-signed certificate from `runewarp relay cert`)
 3. the Endpoint presents an in-memory certificate derived from its `identity-key`
-4. the Relay verifies one of the Tunnel's pinned `authorized-identities` values from the Endpoint public key
+4. the Relay verifies one of the Tunnel's pinned `allow-hosts` values from the Endpoint public key
 
 The pinned value is the Endpoint public key, not the certificate lifetime or serial number. Handshake admission and Public-hostname routing consult one shared **Authorization snapshot**, so identity additions and removals can replace admission without rebinding the tunnel listener. Live Tunnel connections retain their authenticated Endpoint identity, and admitted Visitor streams retain their Public hostname and serving connection, so the runtime can dispatch targeted connection closes and stream resets without disturbing unrelated work.
 
@@ -209,7 +209,7 @@ Both roles follow one symlink rule. Runewarp writes ACME state privately, warns 
 
 One limit remains. Runewarp checks a path and then opens it, so a link swapped in between those two steps is still followed when it reads state or opens an existing `owner.lock`, and the Relay opens its certificate exports for syncing without a check.
 
-Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `authorized-identities`, and replace TLS keys together with their certificates.
+Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `allow-hosts`, and replace TLS keys together with their certificates.
 
 ### Relay certificate
 

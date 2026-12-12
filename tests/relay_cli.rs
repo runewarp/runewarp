@@ -48,8 +48,8 @@ cert-file = "missing-relay.crt"
 key-file = "missing-relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -81,8 +81,8 @@ cert-file = "missing-relay.crt"
 key-file = "missing-relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -112,8 +112,8 @@ cert-file = "missing-hostname-check.crt"
 key-file = "missing-hostname-check.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -176,8 +176,8 @@ cert-file = "missing.crt"
 key-file = "missing.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -260,7 +260,7 @@ fn relay_uses_default_cert_and_key_paths_when_omitted() {
 hostname = "tunnel.example.test"
 
 [[tunnel]]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -276,7 +276,7 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].hostnames is required"),
+        stderr.contains("tunnel[].visitor-hostnames is required"),
         "{stderr}"
     );
     assert!(!stderr.contains("cert-file"));
@@ -298,7 +298,7 @@ hostname = "tunnel.example.test"
 email = "admin@example.test"
 
 [[tunnel]]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -313,7 +313,7 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].hostnames is required"),
+        stderr.contains("tunnel[].visitor-hostnames is required"),
         "{stderr}"
     );
     assert!(!stderr.contains("acme.state-dir"));
@@ -353,8 +353,8 @@ key-file = "relay.key"
 email = "admin@example.test"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -383,8 +383,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -436,8 +436,8 @@ visitor-listeners = ["{visitor_bind_address}"]
 tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )?;
@@ -476,8 +476,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -556,8 +556,8 @@ cert-file = "missing.crt"
 key-file = "missing.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -598,8 +598,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -832,8 +832,8 @@ visitor-listeners = ["127.0.0.1:0"]
 tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
-hostnames = ["file.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["file.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();

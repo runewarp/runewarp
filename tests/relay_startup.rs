@@ -49,8 +49,8 @@ hostname = "tunnel.example.test"
 cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -114,8 +114,8 @@ tunnel-listeners = ["127.0.0.1:0"]
 http-redirect-listeners = ["127.0.0.1:0"]
 http-redirect-https-port = 8443
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -170,8 +170,8 @@ key-file = "relay-cert/relay.key"
 visitor-listeners = ["127.0.0.1:0", "[::1]:0"]
 tunnel-listeners = ["127.0.0.1:0", "[::1]:0"]
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             identity.endpoint_identity
         ),
@@ -269,8 +269,8 @@ key-file = "relay-cert/relay.key"
 visitor-listeners = ["127.0.0.1:0", "[::1]:0"]
 tunnel-listeners = ["127.0.0.1:0", "[::1]:0"]
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -328,8 +328,8 @@ key-file = "relay-cert/relay.key"
 visitor-listeners = ["127.0.0.1:0"]
 tunnel-listeners = ["127.0.0.1:0"]
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )?;
     let settings = load_relay_config(&path)?;
@@ -387,8 +387,8 @@ visitor-listeners = ["127.0.0.1:0"]
 tunnel-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -425,8 +425,8 @@ tunnel-listeners = ["127.0.0.1:0"]
 readiness-listeners = ["127.0.0.1:0"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -643,8 +643,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{endpoint_identity}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{endpoint_identity}"]
 "#
         ),
     )
@@ -723,8 +723,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -814,8 +814,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -908,8 +908,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test", "api.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test", "api.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1003,8 +1003,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test", "api.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test", "api.example.test"]
+allow-hosts = ["{}"]
 "#,
             endpoint_identity.endpoint_identity
         ),
@@ -1100,12 +1100,12 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 
 [[tunnel]]
-hostnames = ["api.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["api.example.test"]
+allow-hosts = ["{}"]
 "#,
             app_endpoint_identity.endpoint_identity, api_endpoint_identity.endpoint_identity
         ),
@@ -1228,12 +1228,12 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 
 [[tunnel]]
-hostnames = ["api.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["api.example.test"]
+allow-hosts = ["{}"]
 "#,
             app_endpoint_identity.endpoint_identity, api_endpoint_identity.endpoint_identity
         ),
@@ -1406,8 +1406,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}", "{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}", "{}"]
 "#,
             first_endpoint_identity.endpoint_identity, second_endpoint_identity.endpoint_identity
         ),
@@ -1531,8 +1531,8 @@ cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["{}"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["{}"]
 "#,
             trusted_endpoint_identity.endpoint_identity
         ),
@@ -1602,8 +1602,8 @@ email = "admin@example.test"
 state-dir = "acme-state"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();

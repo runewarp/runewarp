@@ -62,8 +62,8 @@ key-file = "relay.key"
 {bindings}
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )?;
@@ -162,8 +162,8 @@ key-file = "relay.key"
 {key} = {value}
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
                 ),
             )?;
@@ -204,8 +204,8 @@ metrics-listeners = [{addresses}]
 http-redirect-listeners = [{addresses}]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )?;
@@ -233,8 +233,8 @@ key-file = "relay.key"
 {settings}
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )
@@ -299,8 +299,8 @@ key-file = "relay.key"
 {settings}
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 {tunnel_settings}
 "#
         ),
@@ -393,8 +393,8 @@ visitor-proxy-protocol = "v2"
 visitor-proxy-trusted-networks = ["10.0.0.0/8", "2001:db8::/32"]
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -449,8 +449,8 @@ key-file = "relay.key"
 {proxy_config}
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
             ),
         )
@@ -492,8 +492,8 @@ log-level = "debug"
 log-format = "json"
 
 [[tunnel]]
-hostnames = ["App.Example.Test.", "api.example.test"]
-authorized-identities = [
+visitor-hostnames = ["App.Example.Test.", "api.example.test"]
+allow-hosts = [
   "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md",
   "rw1zygjyg3nxdzyg424ven8waug3zven242hwauenxamhhwalllqqqq0ff973",
 ]
@@ -544,8 +544,8 @@ cert-file = "relay.crt"
 key-file = "wrong.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -566,8 +566,8 @@ cert-file = "other.crt"
 key-file = "wrong.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -611,23 +611,26 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["App.Example.Test."]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["App.Example.Test."]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
 [[tunnel]]
-hostnames = ["app.example.test", "tunnel.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test", "tunnel.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
 
     let message = load_relay_config(&path).unwrap_err().to_string();
     assert!(
-        message.contains("tunnel[].hostnames must be unique after normalization: app.example.test"),
+        message.contains(
+            "tunnel[].visitor-hostnames must be unique after normalization: app.example.test"
+        ),
         "{message}"
     );
     assert!(
-        message.contains("tunnel[].hostnames must not include hostname `tunnel.example.test`"),
+        message
+            .contains("tunnel[].visitor-hostnames must not include hostname `tunnel.example.test`"),
         "{message}"
     );
     assert!(
@@ -650,8 +653,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me"]
 "#,
     )
     .unwrap();
@@ -659,7 +662,7 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
     let message = load_relay_config(&path).unwrap_err().to_string();
     assert!(
         message.contains(
-            "authorized-identities contains invalid identity `rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me`: endpoint identity has a bad `rw1` checksum; check it for typos"
+            "allow-hosts contains invalid identity `rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me`: endpoint identity has a bad `rw1` checksum; check it for typos"
         ),
         "{message}"
     );
@@ -679,8 +682,8 @@ email = "admin@example.test"
 state-dir = "missing-acme-state"
 
 [[tunnel]]
-hostnames = []
-authorized-identities = []
+visitor-hostnames = []
+allow-hosts = []
 "#,
     )
     .unwrap();
@@ -691,11 +694,11 @@ authorized-identities = []
         "{message}"
     );
     assert!(
-        message.contains("tunnel[].hostnames must not be empty"),
+        message.contains("tunnel[].visitor-hostnames must not be empty"),
         "{message}"
     );
     assert!(
-        message.contains("tunnel[].authorized-identities must not be empty"),
+        message.contains("tunnel[].allow-hosts must not be empty"),
         "{message}"
     );
 }
@@ -714,8 +717,8 @@ hostname = "tunnel.example.test"
 state-dir = "acme-state"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )
@@ -758,12 +761,12 @@ fn two_tunnels(first: &str, second: &str) -> String {
     format!(
         r#"
 [[tunnel]]
-hostnames = [{first}]
-authorized-identities = ["{IDENTITY_A}"]
+visitor-hostnames = [{first}]
+allow-hosts = ["{IDENTITY_A}"]
 
 [[tunnel]]
-hostnames = [{second}]
-authorized-identities = ["{IDENTITY_B}"]
+visitor-hostnames = [{second}]
+allow-hosts = ["{IDENTITY_B}"]
 "#
     )
 }
@@ -794,7 +797,7 @@ fn relay_config_allows_a_wildcard_covering_the_relay_hostname_but_not_an_exact_e
     ))
     .unwrap_err();
     assert!(
-        error.contains("tunnel[].hostnames must not include hostname `relay.example.test`"),
+        error.contains("tunnel[].visitor-hostnames must not include hostname `relay.example.test`"),
         "{error}"
     );
 }
@@ -805,7 +808,9 @@ fn relay_config_rejects_duplicate_and_malformed_wildcards() {
         wildcard_relay_config(&two_tunnels(r#""*.example.test""#, r#""*.EXAMPLE.test""#))
             .unwrap_err();
     assert!(
-        duplicate.contains("tunnel[].hostnames must be unique after normalization: *.example.test"),
+        duplicate.contains(
+            "tunnel[].visitor-hostnames must be unique after normalization: *.example.test"
+        ),
         "{duplicate}"
     );
 
@@ -834,7 +839,7 @@ fn relay_config_rejects_duplicate_and_malformed_wildcards() {
         .unwrap_err();
         assert!(
             error.contains(&format!(
-                "tunnel[].hostnames contains invalid hostname `{pattern}`: {message}"
+                "tunnel[].visitor-hostnames contains invalid hostname `{pattern}`: {message}"
             )),
             "{pattern}: {error}"
         );
@@ -846,8 +851,8 @@ fn relay_acme_switch_enables_default_acme_and_keeps_a_configured_acme_table() {
     let tempdir = tempdir().unwrap();
     let tunnel = r#"
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#;
     let plain = tempdir.path().join("plain.toml");
     fs::write(
@@ -911,17 +916,17 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["open.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["open.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
 [[tunnel]]
-hostnames = ["closed.example.test"]
-authorized-identities = ["rw1zygjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsnkl25d"]
+visitor-hostnames = ["closed.example.test"]
+allow-hosts = ["rw1zygjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsnkl25d"]
 visitor-networks = []
 
 [[tunnel]]
-hostnames = ["scoped.example.test"]
-authorized-identities = ["rw1yggjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlswcda9d"]
+visitor-hostnames = ["scoped.example.test"]
+allow-hosts = ["rw1yggjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlswcda9d"]
 visitor-networks = ["203.0.113.0/24", "2001:db8::/32"]
 "#,
     )
@@ -988,8 +993,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 {extra}
 "#
             ),
@@ -1003,4 +1008,91 @@ authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaaml
             );
         }
     }
+}
+
+/// Loads a Relay config whose only `[[tunnel]]` is `tunnel` verbatim.
+fn relay_config_with_tunnel_body(tunnel: &str) -> Result<runewarp::RelayConfig, String> {
+    let directory = tempdir().map_err(|error| error.to_string())?;
+    write_relay_cert(directory.path(), "tunnel.example.test").map_err(|error| error.to_string())?;
+    let path = directory.path().join("relay.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+hostname = "tunnel.example.test"
+cert-file = "relay.crt"
+key-file = "relay.key"
+
+[[tunnel]]
+{tunnel}
+"#
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    load_relay_config(&path).map_err(|error| error.to_string())
+}
+
+#[test]
+fn relay_config_reads_visitor_hostnames_and_allow_hosts() {
+    let config = relay_config_with_tunnel_body(&format!(
+        "visitor-hostnames = [\"App.Example.Test.\"]\nallow-hosts = [\"{IDENTITY_A}\"]"
+    ))
+    .unwrap();
+    assert_eq!(
+        hostname_strings(&config.tunnels[0].public_hostnames),
+        vec!["app.example.test"]
+    );
+    assert_eq!(
+        config.tunnels[0].authorized_endpoint_identities[0].to_string(),
+        IDENTITY_A
+    );
+}
+
+#[test]
+fn relay_config_rejects_the_v0_3_tunnel_keys_as_unknown_fields() {
+    for (tunnel, unknown) in [
+        (
+            format!("hostnames = [\"app.example.test\"]\nallow-hosts = [\"{IDENTITY_A}\"]"),
+            "hostnames",
+        ),
+        (
+            format!(
+                "visitor-hostnames = [\"app.example.test\"]\nauthorized-identities = [\"{IDENTITY_A}\"]"
+            ),
+            "authorized-identities",
+        ),
+    ] {
+        let error = relay_config_with_tunnel_body(&tunnel).unwrap_err();
+        assert!(
+            error.contains(&format!("unknown field `{unknown}`")),
+            "{tunnel}: {error}"
+        );
+    }
+}
+
+#[test]
+fn relay_config_rejects_star_in_allow_hosts_and_visitor_hostnames() {
+    let error = relay_config_with_tunnel_body(&format!(
+        "visitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"*\", \"{IDENTITY_A}\"]"
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains(
+            "tunnel[].allow-hosts must not contain `*`: hosting identities must be explicit"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("invalid identity `*`"), "{error}");
+
+    let error = relay_config_with_tunnel_body(&format!(
+        "visitor-hostnames = [\"*\", \"app.example.test\"]\nallow-hosts = [\"{IDENTITY_A}\"]"
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains(
+            "tunnel[].visitor-hostnames must not contain `*`: `*` grants nothing on the Relay; list the hostnames this Tunnel serves"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("invalid hostname `*`"), "{error}");
 }

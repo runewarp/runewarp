@@ -70,8 +70,8 @@ cert-file = "relay.crt"
 key-file = "relay.key"
 
 [[tunnel]]
-hostnames = ["app.example.test"]
-authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+visitor-hostnames = ["app.example.test"]
+allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();

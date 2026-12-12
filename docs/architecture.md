@@ -46,7 +46,7 @@ For each transport, the Relay accepts an array of 1 to 8 distinct literal socket
 Runewarp turns hostname input into opaque canonical domain values at the first validation seam:
 
 - `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relays`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
-- `tunnel[].hostnames`, `service[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
+- `tunnel[].visitor-hostnames`, `service[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
 - lowercase normalization and trailing-dot stripping happen before duplicate detection and route lookup
 
 After a hostname crosses that seam, routing and service-selection code carries the typed value instead of raw strings. That keeps normalization, equality, and hashing rules in one place while preserving the domain distinction between the public routed hostname and the Runewarp edge hostname.
@@ -83,7 +83,7 @@ In passthrough mode, the forwarded byte stream stays encrypted until the local b
 
 Runewarp keeps public routing authority on the Relay:
 
-- every static Relay `[[tunnel]]` entry lists explicit `hostnames`, each exact or a single-label wildcard such as `*.preview.example.com`; Managed mode receives the same authorization from Control
+- every static Relay `[[tunnel]]` entry lists explicit `visitor-hostnames`, each exact or a single-label wildcard such as `*.preview.example.com`; Managed mode receives the same authorization from Control
 - the Relay routes only those hostnames into a **Tunnel**
 - the Endpoint does not register hostnames with the Relay
 - identical hostname entries are rejected within Relay **Tunnels** and within Endpoint **Services**; an exact entry under a wildcard is allowed and always wins, so every hostname still routes through exactly one Tunnel ([ADR 0012](adr/0012-single-label-wildcard-public-hostname-authorization.md))
@@ -94,9 +94,9 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Explicit `hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
-| **Catch-all Service** | Explicit `hostnames` on each `[[tunnel]]` | One sole `[[service]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
-| **Named Services plus a Catch-all** | Explicit `hostnames` on each `[[tunnel]]` | One `[[service]]` with no `hostnames` beside `[[service]]` blocks that list them | Some hostnames need their own Services, and one passthrough backend should receive the rest |
+| **Hostname mirroring** | Explicit `visitor-hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
+| **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
+| **Named Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with no `hostnames` beside `[[service]]` blocks that list them | Some hostnames need their own Services, and one passthrough backend should receive the rest |
 
 Every shape still uses Relay-authoritative routing for public ingress.
 
@@ -155,7 +155,7 @@ Every Relay-opened stream holds QUIC stream credit, so held permits bound the st
 | **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`); operator files are re-read on each [config reload](configuration.md#config-reload) and served to new handshakes through a swappable certificate resolver, while established Tunnel connections keep theirs |
 | **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `run`; Control on `relay`); every cert in the bundle acts as a trust anchor |
 | **Endpoint identity** | Pinned public-key identity (`identity-key`) used to authenticate the Endpoint to the Relay and Control; each Tunnel may authorize one or more of them |
-| **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].hostnames`, loaded at startup and on each [config reload](configuration.md#config-reload), or Control-published snapshots in **Managed mode** |
+| **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].visitor-hostnames`, loaded at startup and on each [config reload](configuration.md#config-reload), or Control-published snapshots in **Managed mode** |
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
 | **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
 | **Service certificate** (file-based) | Operator-supplied `service[].cert-file` and `service[].key-file` on a Terminate-mode `[[service]]` block; re-read on each [config reload](configuration.md#endpoint-reload) and served to new Visitor streams, while open streams keep theirs |

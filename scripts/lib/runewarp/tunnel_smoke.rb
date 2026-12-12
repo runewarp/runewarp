@@ -115,8 +115,8 @@ module Runewarp
         tunnel-listeners = ["127.0.0.1:443"]
 
         [[tunnel]]
-        hostnames = ["app.test"]
-        authorized-identities = ["$endpoint_identity"]
+        visitor-hostnames = ["app.test"]
+        allow-hosts = ["$endpoint_identity"]
         TOML
         cat > config.toml <<TOML
         relays = ["relay.test"]

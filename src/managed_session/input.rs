@@ -36,7 +36,7 @@ pub struct EndpointManagedInput {
 pub enum InputError {
     MissingTunnels,
     MissingRelays,
-    /// Names the field path, such as `tunnels[3].hostnames[7]`, and a fixed reason. It never
+    /// Names the field path, such as `tunnels[3].visitor_hostnames[7]`, and a fixed reason. It never
     /// carries an input value, because rejection reasons are logged.
     InvalidShape(String),
     LimitExceeded {
@@ -76,8 +76,8 @@ struct RawRelayInput {
 #[derive(Debug, Deserialize)]
 struct RawRelayTunnel {
     id: Option<String>,
-    hostnames: Option<Vec<String>>,
-    authorized_identities: Option<Vec<String>>,
+    visitor_hostnames: Option<Vec<String>>,
+    allow_hosts: Option<Vec<String>>,
     /// Absent keeps the behaviour from before the field existed, like the Static default.
     #[serde(default = "http_redirect_default")]
     http_redirect: bool,
@@ -230,25 +230,25 @@ fn parse_relay_tunnel(
         InputError::InvalidShape(format!("tunnels[{index}].id is invalid: {error}"))
     })?;
 
-    let Some(raw_hostnames) = tunnel.hostnames else {
+    let Some(raw_hostnames) = tunnel.visitor_hostnames else {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}] omitted hostnames"
+            "tunnels[{index}] omitted visitor_hostnames"
         )));
     };
     if raw_hostnames.is_empty() {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}].hostnames must not be empty"
+            "tunnels[{index}].visitor_hostnames must not be empty"
         )));
     }
 
-    let Some(raw_identities) = tunnel.authorized_identities else {
+    let Some(raw_identities) = tunnel.allow_hosts else {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}] omitted authorized_identities"
+            "tunnels[{index}] omitted allow_hosts"
         )));
     };
     if raw_identities.is_empty() {
         return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}].authorized_identities must not be empty"
+            "tunnels[{index}].allow_hosts must not be empty"
         )));
     }
 
@@ -289,7 +289,7 @@ fn parse_relay_tunnel(
     for (position, hostname) in raw_hostnames.iter().enumerate() {
         let parsed = PublicHostnamePattern::try_from(hostname.as_str()).map_err(|error| {
             InputError::InvalidShape(format!(
-                "tunnels[{index}].hostnames[{position}] is invalid: {error}"
+                "tunnels[{index}].visitor_hostnames[{position}] is invalid: {error}"
             ))
         })?;
         public_hostnames.push(parsed);
@@ -299,7 +299,7 @@ fn parse_relay_tunnel(
     for (position, identity) in raw_identities.iter().enumerate() {
         let parsed = identity.parse::<EndpointIdentity>().map_err(|error| {
             InputError::InvalidShape(format!(
-                "tunnels[{index}].authorized_identities[{position}] is invalid: {error}"
+                "tunnels[{index}].allow_hosts[{position}] is invalid: {error}"
             ))
         })?;
         authorized_endpoint_identities.push(parsed);
@@ -379,8 +379,8 @@ fn validate_unique_public_hostnames(tunnels: &[RelayTunnelConfig]) -> Result<(),
         for (position, hostname) in tunnel.public_hostnames.iter().enumerate() {
             if seen.insert(hostname.clone(), ()).is_err() {
                 return Err(InputError::InvalidShape(format!(
-                    "hostnames must be unique after normalization: \
-                     tunnels[{index}].hostnames[{position}]"
+                    "visitor_hostnames must be unique after normalization: \
+                     tunnels[{index}].visitor_hostnames[{position}]"
                 )));
             }
         }
@@ -394,8 +394,8 @@ fn validate_unique_endpoint_identities(tunnels: &[RelayTunnelConfig]) -> Result<
         for (position, identity) in tunnel.authorized_endpoint_identities.iter().enumerate() {
             if !seen.insert(identity) {
                 return Err(InputError::InvalidShape(format!(
-                    "authorized_identities must be unique across all tunnels: \
-                     tunnels[{index}].authorized_identities[{position}]"
+                    "allow_hosts must be unique across all tunnels: \
+                     tunnels[{index}].allow_hosts[{position}]"
                 )));
             }
         }
@@ -457,14 +457,14 @@ mod tests {
             "tunnels": [
                 {
                     "id": "t1",
-                    "hostnames": ["app.example.test"],
-                    "authorized_identities": [IDENTITY_A],
+                    "visitor_hostnames": ["app.example.test"],
+                    "allow_hosts": [IDENTITY_A],
                     "http_redirect": true,
                 },
                 {
                     "id": "t2",
-                    "hostnames": ["api.example.test"],
-                    "authorized_identities": [IDENTITY_B],
+                    "visitor_hostnames": ["api.example.test"],
+                    "allow_hosts": [IDENTITY_B],
                     "http_redirect": true,
                 },
             ]
@@ -520,8 +520,8 @@ mod tests {
     fn one_tunnel_with(http_redirect: Option<serde_json::Value>) -> serde_json::Value {
         let mut tunnel = json!({
             "id": "t1",
-            "hostnames": ["app.example.test"],
-            "authorized_identities": [IDENTITY_A],
+            "visitor_hostnames": ["app.example.test"],
+            "allow_hosts": [IDENTITY_A],
         });
         if let Some(value) = http_redirect {
             tunnel["http_redirect"] = value;
@@ -569,8 +569,8 @@ mod tests {
         let with_networks = |value: serde_json::Value| {
             json!({"tunnels": [{
                 "id": "t1",
-                "hostnames": ["app.example.test"],
-                "authorized_identities": [IDENTITY_A],
+                "visitor_hostnames": ["app.example.test"],
+                "allow_hosts": [IDENTITY_A],
                 "visitor_networks": value,
             }]})
         };
@@ -640,8 +640,8 @@ mod tests {
         let over_per_tunnel = parse_relay_input(
             json!({"tunnels": [{
                 "id": "t1",
-                "hostnames": ["app.example.test"],
-                "authorized_identities": [IDENTITY_A],
+                "visitor_hostnames": ["app.example.test"],
+                "allow_hosts": [IDENTITY_A],
                 "visitor_networks": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
             }]}),
             &limits,
@@ -660,14 +660,14 @@ mod tests {
             json!({"tunnels": [
                 {
                     "id": "t1",
-                    "hostnames": ["a.example.test"],
-                    "authorized_identities": [IDENTITY_A],
+                    "visitor_hostnames": ["a.example.test"],
+                    "allow_hosts": [IDENTITY_A],
                     "visitor_networks": ["192.0.2.0/24", "198.51.100.0/24"],
                 },
                 {
                     "id": "t2",
-                    "hostnames": ["b.example.test"],
-                    "authorized_identities": [IDENTITY_B],
+                    "visitor_hostnames": ["b.example.test"],
+                    "allow_hosts": [IDENTITY_B],
                     "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"],
                 }
             ]}),
@@ -710,8 +710,8 @@ mod tests {
             json!({
                 "tunnels": [{
                     "id": "tunnel-a",
-                    "hostnames": ["App.Example.Test."],
-                    "authorized_identities": [IDENTITY_A],
+                    "visitor_hostnames": ["App.Example.Test."],
+                    "allow_hosts": [IDENTITY_A],
                     "http_redirect": true,
                     "ignored": true
                 }]
@@ -758,8 +758,8 @@ mod tests {
         let input = parse_relay_input(
             json!({
                 "tunnels": [
-                    {"id": "t1", "hostnames": ["*.Preview.Example.Test.", "a.preview.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true},
-                    {"id": "t2", "hostnames": ["b.preview.example.test"], "authorized_identities": [IDENTITY_B], "http_redirect": true}
+                    {"id": "t1", "visitor_hostnames": ["*.Preview.Example.Test.", "a.preview.example.test"], "allow_hosts": [IDENTITY_A], "http_redirect": true},
+                    {"id": "t2", "visitor_hostnames": ["b.preview.example.test"], "allow_hosts": [IDENTITY_B], "http_redirect": true}
                 ]
             }),
             &default_limits(),
@@ -780,8 +780,8 @@ mod tests {
         let duplicate = parse_relay_input(
             json!({
                 "tunnels": [
-                    {"id": "t1", "hostnames": ["*.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true},
-                    {"id": "t2", "hostnames": ["*.EXAMPLE.test"], "authorized_identities": [IDENTITY_B], "http_redirect": true}
+                    {"id": "t1", "visitor_hostnames": ["*.example.test"], "allow_hosts": [IDENTITY_A], "http_redirect": true},
+                    {"id": "t2", "visitor_hostnames": ["*.EXAMPLE.test"], "allow_hosts": [IDENTITY_B], "http_redirect": true}
                 ]
             }),
             &default_limits(),
@@ -790,12 +790,12 @@ mod tests {
         assert_eq!(
             duplicate,
             InputError::InvalidShape(
-                "hostnames must be unique after normalization: tunnels[1].hostnames[0]".to_owned()
+                "visitor_hostnames must be unique after normalization: tunnels[1].visitor_hostnames[0]".to_owned()
             )
         );
 
         let malformed = parse_relay_input(
-            json!({"tunnels": [{"id": "t1", "hostnames": ["*.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]}),
+            json!({"tunnels": [{"id": "t1", "visitor_hostnames": ["*.test"], "allow_hosts": [IDENTITY_A], "http_redirect": true}]}),
             &default_limits(),
         )
         .unwrap_err();
@@ -808,14 +808,14 @@ mod tests {
     #[test]
     fn relay_input_rejects_single_label_tunnel_hostnames() {
         let error = parse_relay_input(
-            json!({"tunnels": [{"id": "t1", "hostnames": ["app.example.test", "app"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]}),
+            json!({"tunnels": [{"id": "t1", "visitor_hostnames": ["app.example.test", "app"], "allow_hosts": [IDENTITY_A], "http_redirect": true}]}),
             &default_limits(),
         )
         .unwrap_err();
         assert_eq!(
             error,
             InputError::InvalidShape(
-                "tunnels[0].hostnames[1] is invalid: Public hostnames must be fully qualified (at least two labels)"
+                "tunnels[0].visitor_hostnames[1] is invalid: Public hostnames must be fully qualified (at least two labels)"
                     .to_owned()
             )
         );
@@ -829,7 +829,7 @@ mod tests {
             ..default_limits()
         };
         let input = json!({
-            "tunnels": [{"id": "t1", "hostnames": ["*.example.test", "app.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
+            "tunnels": [{"id": "t1", "visitor_hostnames": ["*.example.test", "app.example.test"], "allow_hosts": [IDENTITY_A], "http_redirect": true}]
         });
 
         assert!(parse_relay_input(input, &limits).is_ok());
@@ -844,7 +844,7 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"hostnames": ["app.example.test"], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
+                    "tunnels": [{"visitor_hostnames": ["app.example.test"], "allow_hosts": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -854,27 +854,27 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "authorized_identities": [IDENTITY_A], "http_redirect": true}]
+                    "tunnels": [{"id": "t1", "allow_hosts": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("hostnames")
+            InputError::InvalidShape(message) if message.contains("visitor_hostnames")
         ));
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"]}]
+                    "tunnels": [{"id": "t1", "visitor_hostnames": ["app.example.test"]}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("authorized_identities")
+            InputError::InvalidShape(message) if message.contains("allow_hosts")
         ));
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "hostnames": [], "authorized_identities": [IDENTITY_A], "http_redirect": true}]
+                    "tunnels": [{"id": "t1", "visitor_hostnames": [], "allow_hosts": [IDENTITY_A], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
@@ -884,13 +884,53 @@ mod tests {
         assert!(matches!(
             parse_relay_input(
                 json!({
-                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"], "authorized_identities": [], "http_redirect": true}]
+                    "tunnels": [{"id": "t1", "visitor_hostnames": ["app.example.test"], "allow_hosts": [], "http_redirect": true}]
                 }),
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("authorized_identities must not be empty")
+            InputError::InvalidShape(message) if message.contains("allow_hosts must not be empty")
         ));
+    }
+
+    #[test]
+    fn relay_input_ignores_the_v0_3_tunnel_field_names() {
+        assert_eq!(
+            parse_relay_input(
+                json!({
+                    "tunnels": [{"id": "t1", "hostnames": ["app.example.test"], "allow_hosts": [IDENTITY_A]}]
+                }),
+                &default_limits(),
+            )
+            .unwrap_err(),
+            InputError::InvalidShape("tunnels[0] omitted visitor_hostnames".to_owned())
+        );
+        assert_eq!(
+            parse_relay_input(
+                json!({
+                    "tunnels": [{"id": "t1", "visitor_hostnames": ["app.example.test"], "authorized_identities": [IDENTITY_A]}]
+                }),
+                &default_limits(),
+            )
+            .unwrap_err(),
+            InputError::InvalidShape("tunnels[0] omitted allow_hosts".to_owned())
+        );
+        // A Control may send both spellings during rollout; Core reads only the new one.
+        assert!(
+            parse_relay_input(
+                json!({
+                    "tunnels": [{
+                        "id": "t1",
+                        "visitor_hostnames": ["app.example.test"],
+                        "allow_hosts": [IDENTITY_A],
+                        "hostnames": ["ignored.example.test"],
+                        "authorized_identities": ["ignored"]
+                    }]
+                }),
+                &default_limits(),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -900,8 +940,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "bad id",
-                        "hostnames": ["app.example.test"],
-                        "authorized_identities": [IDENTITY_A],
+                        "visitor_hostnames": ["app.example.test"],
+                        "allow_hosts": [IDENTITY_A],
                         "http_redirect": true
                     }]
                 }),
@@ -916,14 +956,14 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "same",
-                            "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A],
+                            "visitor_hostnames": ["app.example.test"],
+                            "allow_hosts": [IDENTITY_A],
                             "http_redirect": true
                         },
                         {
                             "id": "same",
-                            "hostnames": ["api.example.test"],
-                            "authorized_identities": [IDENTITY_B],
+                            "visitor_hostnames": ["api.example.test"],
+                            "allow_hosts": [IDENTITY_B],
                             "http_redirect": true
                         }
                     ]
@@ -942,8 +982,8 @@ mod tests {
             json!({
                 "tunnels": [{
                     "id": "t1",
-                    "hostnames": ["app.example.test"],
-                    "authorized_identities": [identity],
+                    "visitor_hostnames": ["app.example.test"],
+                    "allow_hosts": [identity],
                 }]
             }),
             &default_limits(),
@@ -953,7 +993,7 @@ mod tests {
         assert_eq!(
             error,
             InputError::InvalidShape(
-                "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rw1`"
+                "tunnels[0].allow_hosts[0] is invalid: endpoint identity must start with `rw1`"
                     .to_owned()
             )
         );
@@ -968,14 +1008,14 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "t1",
-                            "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A],
+                            "visitor_hostnames": ["app.example.test"],
+                            "allow_hosts": [IDENTITY_A],
                             "http_redirect": true
                         },
                         {
                             "id": "t2",
-                            "hostnames": ["App.Example.Test."],
-                            "authorized_identities": [IDENTITY_B],
+                            "visitor_hostnames": ["App.Example.Test."],
+                            "allow_hosts": [IDENTITY_B],
                             "http_redirect": true
                         }
                     ]
@@ -991,14 +1031,14 @@ mod tests {
                     "tunnels": [
                         {
                             "id": "t1",
-                            "hostnames": ["app.example.test"],
-                            "authorized_identities": [IDENTITY_A],
+                            "visitor_hostnames": ["app.example.test"],
+                            "allow_hosts": [IDENTITY_A],
                             "http_redirect": true
                         },
                         {
                             "id": "t2",
-                            "hostnames": ["api.example.test"],
-                            "authorized_identities": [IDENTITY_A],
+                            "visitor_hostnames": ["api.example.test"],
+                            "allow_hosts": [IDENTITY_A],
                             "http_redirect": true
                         }
                     ]
@@ -1006,7 +1046,7 @@ mod tests {
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape(message) if message.contains("authorized_identities must be unique")
+            InputError::InvalidShape(message) if message.contains("allow_hosts must be unique")
         ));
     }
 
@@ -1037,8 +1077,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "t1",
-                        "hostnames": ["app.example.test", "api.example.test"],
-                        "authorized_identities": [IDENTITY_A],
+                        "visitor_hostnames": ["app.example.test", "api.example.test"],
+                        "allow_hosts": [IDENTITY_A],
                         "http_redirect": true,
                     }]
                 }),
@@ -1064,8 +1104,8 @@ mod tests {
                 json!({
                     "tunnels": [{
                         "id": "t1",
-                        "hostnames": ["app.example.test"],
-                        "authorized_identities": [IDENTITY_A, IDENTITY_B],
+                        "visitor_hostnames": ["app.example.test"],
+                        "allow_hosts": [IDENTITY_A, IDENTITY_B],
                         "http_redirect": true,
                     }]
                 }),
@@ -1213,8 +1253,8 @@ mod tests {
             .map(|tunnel| {
                 json!({
                     "id": format!("{tunnel:05}{}", "t".repeat(123)),
-                    "hostnames": (0..256).map(|host| longest_hostname(tunnel * 256 + host)).collect::<Vec<_>>(),
-                    "authorized_identities": (0..64).map(|identity| indexed_identity_text(tunnel * 64 + identity)).collect::<Vec<_>>(),
+                    "visitor_hostnames": (0..256).map(|host| longest_hostname(tunnel * 256 + host)).collect::<Vec<_>>(),
+                    "allow_hosts": (0..64).map(|identity| indexed_identity_text(tunnel * 64 + identity)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();
@@ -1247,7 +1287,7 @@ mod tests {
         assert_eq!(
             super::parse_relay_input(
                 &format!(
-                    r#"{{"tunnels":[{{"id":"t1","id":"t2","hostnames":["app.example.test"],"authorized_identities":["{IDENTITY_A}"]}}]}}"#
+                    r#"{{"tunnels":[{{"id":"t1","id":"t2","visitor_hostnames":["app.example.test"],"allow_hosts":["{IDENTITY_A}"]}}]}}"#
                 ),
                 &default_limits(),
             )
@@ -1268,7 +1308,7 @@ mod tests {
     fn unknown_fields_are_ignored_at_every_level() {
         let input = super::parse_relay_input(
             &format!(
-                r#"{{"x":{{"y":[1,null,"z"]}},"tunnels":[{{"id":"t1","hostnames":["app.example.test"],"authorized_identities":["{IDENTITY_A}"],"x":[{{}}]}}]}}"#
+                r#"{{"x":{{"y":[1,null,"z"]}},"tunnels":[{{"id":"t1","visitor_hostnames":["app.example.test"],"allow_hosts":["{IDENTITY_A}"],"x":[{{}}]}}]}}"#
             ),
             &default_limits(),
         )

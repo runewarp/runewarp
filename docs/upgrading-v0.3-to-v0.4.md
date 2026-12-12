@@ -1,8 +1,8 @@
 # Upgrading from v0.3 to v0.4
 
-Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
+Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
 
-This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, `relay.toml` keys, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
+This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
 
 > [!IMPORTANT]
 > v0.4 Relays and Endpoints can't connect to v0.3 peers. Upgrade a Control server's TLS terminator first, then every Relay and Endpoint that talk to each other together. Keep the v0.3 binary and your v0.3 config files until v0.4 is verified, so you can roll back both peers.
@@ -43,11 +43,20 @@ See [Crypto provider and key exchange](security.md#crypto-provider-and-key-excha
 
 A config that still sets `tls-mode`, or a `backend` without a scheme, fails with the new spelling. `http://` and `https://` are rejected with a hint to use `tcp://` or `tls://`. `quic://`, `udp://`, and `dtls://` are reserved and rejected. A Catch-all Service (no `hostnames`) must use `tls://`, as it had to use passthrough before.
 
-`relay.toml` keeps every v0.3 key.
+### Tunnels (`relay.toml`)
+
+Two `[[tunnel]]` keys are renamed:
+
+| v0.3 `[[tunnel]]` | v0.4 `[[tunnel]]` |
+| --- | --- |
+| `hostnames` | `visitor-hostnames` |
+| `authorized-identities` | `allow-hosts` |
+
+The old keys fail as unknown keys. Requiredness, validation, uniqueness across Tunnels, and live `SIGHUP` reload are unchanged, as are `http-redirect`, `visitor-networks`, and every other `relay.toml` key. `--tunnel` items and `RUNEWARP_RELAY_TUNNELS` keep their `HOST[,HOST...]=IDENTITY[,IDENTITY...]` shape: the hostnames are `visitor-hostnames` and the identities `allow-hosts`. `"*"` is rejected in both keys: `allow-hosts` must name each hosting identity, and `*` grants nothing on the Relay.
 
 ### Fully qualified Public hostnames
 
-Public hostnames need at least two labels in `[[service]]` and `[[tunnel]]` `hostnames`, in `--service` and `--tunnel` items, and in Managed `tunnels[].hostnames`. v0.3 accepted single-label names such as `app`, which could never be real Public hostnames. Replace each with a fully qualified name like `app.example.com`. The error names the value and where it came from.
+Public hostnames need at least two labels in `[[service]]` `hostnames` and `[[tunnel]]` `visitor-hostnames`, in `--service` and `--tunnel` items, and in Managed `tunnels[].visitor_hostnames`. v0.3 accepted single-label names such as `app`, which could never be real Public hostnames. Replace each with a fully qualified name like `app.example.com`. The error names the value and where it came from.
 
 Relay addresses are not Public hostnames: Relay `hostname`, `relays`, and `control` still accept `localhost`.
 
@@ -73,12 +82,12 @@ See [Flags and environment variables](configuration.md#flags-and-environment-var
 
 ### Identity fingerprints
 
-Every [identity fingerprint](configuration.md#identity-fingerprints), Endpoint or Relay, is now `rw1` followed by 58 lowercase Bech32m characters (61 in all), such as `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`, instead of `rwid_` and 64 hex characters. The value carries a checksum, so a typo fails instead of pinning the wrong key. The key and its SHA-256 digest don't change: nothing is rotated or re-enrolled. Config keys keep their names (`authorized-identities` in `relay.toml`, `authorized_identities` in Managed input); only their values change.
+Every [identity fingerprint](configuration.md#identity-fingerprints), Endpoint or Relay, is now `rw1` followed by 58 lowercase Bech32m characters (61 in all), such as `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`, instead of `rwid_` and 64 hex characters. The value carries a checksum, so a typo fails instead of pinning the wrong key. The key and its SHA-256 digest don't change: nothing is rotated or re-enrolled. The values go in `allow-hosts` in `relay.toml` and `allow_hosts` in Managed input, which replace `authorized-identities` and `authorized_identities` (see [Tunnels](#tunnels-relaytoml) and [Managed mode](#managed-mode)).
 
 - An `rwid_` value is rejected with the ordinary `rw1` error. There is no converter.
 - Get each new value by running `runewarp identity show` with v0.4 on each Endpoint host (add `--identity-key <path>` for a key at another path). For an Endpoint you don't run, ask its operator for its `rw1` value.
-- Replace every `rwid_` value in each Relay's `authorized-identities`, `--tunnel` items and `RUNEWARP_RELAY_TUNNELS`.
-- A Control server must send `rw1` values in Relay input `authorized_identities` from the same rollout, or every v0.4 Relay rejects its input.
+- Replace every `rwid_` value in each Relay's `allow-hosts`, `--tunnel` items and `RUNEWARP_RELAY_TUNNELS`.
+- A Control server must send `rw1` values in Relay input `allow_hosts` from the same rollout, or every v0.4 Relay rejects its input.
 
 See [ADR 0018](adr/0018-identity-text-form-rw1-bech32m.md).
 
@@ -95,8 +104,10 @@ Keys and default paths are unchanged. What changed is first start:
 ### Managed mode
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
-- Relay input `tunnels[].hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
-- Relay input `authorized_identities` entries must be `rw1` values. An `rwid_` entry makes the input `Rejected`. See [Identity fingerprints](#identity-fingerprints).
+- Relay input fields are renamed in place within `/v1/`: `tunnels[].hostnames` to `tunnels[].visitor_hostnames` and `tunnels[].authorized_identities` to `tunnels[].allow_hosts`, with the same requiredness and caps. A v0.4 Relay skips the old names like any unknown field, so a snapshot with only them is `Rejected` as missing the new ones. Managed limit labels in logs follow: `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total`, and `allow-hosts-per-tunnel`, with the same numbers.
+- A Control server must send the new fields before any Relay runs v0.4. While v0.3 Relays remain, it can send both spellings in each Tunnel entry: the v0.3 fields with `rwid_` values and the v0.4 fields with `rw1` values. Each Relay reads the fields it knows and skips the others. The whole snapshot must still fit the 4 MiB [snapshot limit](managed.md#input-and-reporting-limits), which Core checks before skipping any field.
+- Relay input `visitor_hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
+- Relay input `allow_hosts` entries must be `rw1` values. An `rwid_` entry makes the input `Rejected`. See [Identity fingerprints](#identity-fingerprints).
 - The `/v1` paths and every other field are unchanged. See [`managed.md`](managed.md).
 
 ### Library embedders
@@ -158,9 +169,9 @@ hostnames = ["grafana.example.com"]
 backend = "tcp://127.0.0.1:3000"
 ```
 
-Check every `hostnames` entry in `config.toml` and `relay.toml` has at least two labels.
+Check every `hostnames` entry in `config.toml` and every `visitor-hostnames` entry in `relay.toml` has at least two labels.
 
-On each Relay host, replace every `rwid_` value in `authorized-identities` with the Endpoint's `rw1` value from `runewarp identity show` (see [Identity fingerprints](#identity-fingerprints)):
+On each Relay host, rename `hostnames` to `visitor-hostnames` and `authorized-identities` to `allow-hosts` in every `[[tunnel]]`, and replace each `rwid_` value with the Endpoint's `rw1` value from `runewarp identity show` (see [Identity fingerprints](#identity-fingerprints)):
 
 ```toml
 # v0.3 relay.toml
@@ -170,8 +181,8 @@ authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0
 
 # v0.4 relay.toml
 [[tunnel]]
-hostnames = ["app.example.com"]
-authorized-identities = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
+visitor-hostnames = ["app.example.com"]
+allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 ```
 
 ### 3. Update commands, units, and containers
@@ -265,6 +276,7 @@ services:
 - [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service tls://X`
 - [ ] `identity ... --key` replaced with `--identity-key`
 - [ ] Every `[[service]]` `backend` has a `tcp://` or `tls://` scheme, and no `tls-mode` remains
+- [ ] Every `[[tunnel]]` uses `visitor-hostnames` and `allow-hosts`, and Control sends `tunnels[].visitor_hostnames` and `tunnels[].allow_hosts` (Managed mode)
 - [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels
 - [ ] Every `rwid_` identity, in `relay.toml`, `--tunnel` items, `RUNEWARP_RELAY_TUNNELS`, and Control's Relay input, is replaced with its `rw1` value from `runewarp identity show`
 - [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME
@@ -289,7 +301,7 @@ None of these need changes to a working v0.3 setup:
 1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
 2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
 3. In Managed mode, make sure Control's TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
-4. In Managed mode, make sure Control sends v0.3 Relays `rwid_` values in `authorized_identities` again; a v0.3 Relay rejects `rw1` values and keeps its prior authorization.
+4. In Managed mode, make sure Control sends v0.3 Relays `hostnames` and `authorized_identities` with `rwid_` values again; a v0.3 Relay skips `visitor_hostnames` and `allow_hosts`, rejects `rw1` values, and keeps its prior authorization.
 5. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
 
 v0.3 reads the same identity keys but accepts only `rwid_` values, which your backed-up `relay.toml` holds. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

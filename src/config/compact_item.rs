@@ -56,7 +56,7 @@ pub(crate) enum Names {
 /// How errors describe an item: its whole shape and what its names and values are.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ItemShape {
-    /// Such as `HOST[,HOST...]=RWID[,RWID...]`.
+    /// Such as `HOST[,HOST...]=IDENTITY[,IDENTITY...]`.
     pub(crate) usage: &'static str,
     /// One name, such as `hostname`.
     pub(crate) name: &'static str,

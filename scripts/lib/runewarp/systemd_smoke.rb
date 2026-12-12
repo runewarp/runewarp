@@ -191,8 +191,8 @@ module Runewarp
         tunnel-listeners = ["127.0.0.1:443"]
 
         [[tunnel]]
-        hostnames = ["app.test"]
-        authorized-identities = ["$endpoint_identity"]
+        visitor-hostnames = ["app.test"]
+        allow-hosts = ["$endpoint_identity"]
         TOML
         mkdir -p /etc/systemd/system/runewarp-relay.service.d
         printf '[Service]\\nLoadCredential=relay.key:/etc/runewarp/relay.key\\n' > /etc/systemd/system/runewarp-relay.service.d/credentials.conf

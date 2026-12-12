@@ -2416,7 +2416,7 @@ async fn managed_relay_wildcard_carve_outs_move_hostnames_and_reset_only_moved_s
 
 /// Marks the child process of the Relay-hostname redaction test.
 const RELAY_HOSTNAME_LOG_CHILD: &str = "RUNEWARP_RELAY_HOSTNAME_LOG_TEST_CHILD";
-const IDENTITY: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
 
 #[test]
 fn a_tunnel_claiming_the_relay_hostname_logs_its_position_not_the_hostname() {

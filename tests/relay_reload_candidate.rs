@@ -8,8 +8,8 @@ use runewarp::{
 };
 use tempfile::{TempDir, tempdir};
 
-const IDENTITY_A: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-const IDENTITY_B: &str = "rwid_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const IDENTITY_A: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+const IDENTITY_B: &str = "rw1hwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwas85eqv0";
 
 struct Deployment {
     directory: TempDir,

@@ -1,7 +1,7 @@
 # Runewarp Endpoint (Static mode)
 # Copy to ~/.config/runewarp/config.toml or pass with: runewarp run -c static-endpoint.toml
 # Create the Endpoint identity once with: runewarp identity init
-# Add the printed rwid_ fingerprint to the Relay's [[tunnel]] authorized-identities.
+# Add the printed rw1 fingerprint to the Relay's [[tunnel]] authorized-identities.
 # Guide: docs/usage.md#static-mode-run-your-own-relay
 
 relays = ["relay.example.com"]

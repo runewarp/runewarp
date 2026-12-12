@@ -11,11 +11,7 @@ mod common;
 use common::assert_generated_endpoint_identity_certificate_profile;
 
 fn fingerprint_of(key: &KeyPair) -> String {
-    let digest = Sha256::digest(key.subject_public_key_info())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("rwid_{digest}")
+    common::identity_text(&Sha256::digest(key.subject_public_key_info()).into())
 }
 
 fn error_message(pem: &str) -> String {
@@ -25,8 +21,9 @@ fn error_message(pem: &str) -> String {
 }
 
 /// Test-only P-256 PKCS#8 key in the layout released Core wrote (with the public key embedded).
-/// The expected fingerprint was computed independently with
-/// `openssl pkey -pubout -outform DER | openssl dgst -sha256`.
+/// The expected fingerprint was computed independently: the digest with
+/// `openssl pkey -pubout -outform DER | openssl dgst -sha256`, then the `rw1` Bech32m text with a
+/// separate BIP 350 reference implementation.
 const FIXED_P256_PKCS8_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgh6W4KbH+b4rDzjgs
 thxqiLc4VFEWjKfArxwES0/72vShRANCAASJSfuZrgOtXKUnbZgR6jIatxg+Fiz/
@@ -34,7 +31,7 @@ GO9Bnqm+bk4dvgshzS5AkA9+EExssRcbywLMHQ45bYS26jitCrFB5nV5
 -----END PRIVATE KEY-----
 ";
 const FIXED_P256_FINGERPRINT: &str =
-    "rwid_49e358eeca58e6867ba91169aefa31f4c9d38115b88a9a294d3e2995e9c178c0";
+    "rw1f8343mk2trngv7afz956a7337nya8qg4hz9f522d8c5et6wp0rqqrm8dqc";
 
 #[test]
 fn a_fixed_pkcs8_p256_key_keeps_its_independently_computed_fingerprint() {

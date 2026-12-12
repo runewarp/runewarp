@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "digest"
 require "openssl"
 
 require_relative "support/test_helper"
@@ -9,7 +8,7 @@ require_relative "../lib/runewarp"
 class DockerExampleTest < Minitest::Test
   ENDPOINT_KEY = OpenSSL::PKey::EC.generate("prime256v1")
   ENDPOINT_KEY_PEM = ENDPOINT_KEY.private_to_pem
-  ENDPOINT_IDENTITY = "rwid_#{Digest::SHA256.hexdigest(ENDPOINT_KEY.public_to_der)}"
+  ENDPOINT_IDENTITY = Runewarp::IdentityText.from_spki(ENDPOINT_KEY.public_to_der)
 
   def with_path(path)
     original_path = ENV["PATH"]

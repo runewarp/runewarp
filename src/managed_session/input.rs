@@ -423,10 +423,16 @@ mod tests {
     use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
     use crate::{EndpointIdentity, PublicHostname, RelayAddress, RelayTunnelConfig, TunnelId};
 
-    const IDENTITY_A: &str =
-        "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    const IDENTITY_B: &str =
-        "rwid_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const IDENTITY_A: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+    const IDENTITY_B: &str = "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e";
+
+    /// A distinct, valid `rw1` Endpoint identity for each index.
+    fn indexed_identity_text(index: usize) -> String {
+        let mut fingerprint = [0_u8; 32];
+        fingerprint[24..].copy_from_slice(&(index as u64).to_be_bytes());
+        bech32::encode_lower::<bech32::Bech32m>(bech32::Hrp::parse_unchecked("rw"), &fingerprint)
+            .unwrap()
+    }
 
     fn default_limits() -> ManagedSessionLimits {
         ManagedSessionLimits::default()
@@ -947,7 +953,7 @@ mod tests {
         assert_eq!(
             error,
             InputError::InvalidShape(
-                "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rwid_`"
+                "tunnels[0].authorized_identities[0] is invalid: endpoint identity must start with `rw1`"
                     .to_owned()
             )
         );
@@ -1208,7 +1214,7 @@ mod tests {
                 json!({
                     "id": format!("{tunnel:05}{}", "t".repeat(123)),
                     "hostnames": (0..256).map(|host| longest_hostname(tunnel * 256 + host)).collect::<Vec<_>>(),
-                    "authorized_identities": (0..64).map(|identity| format!("rwid_{:064x}", tunnel * 64 + identity)).collect::<Vec<_>>(),
+                    "authorized_identities": (0..64).map(|identity| indexed_identity_text(tunnel * 64 + identity)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();

@@ -80,7 +80,7 @@ state-dir = "state"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
             fake.directory
         ),
@@ -347,7 +347,7 @@ hostname = "relay.pebble.test"
 {acme}
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#
         ),
     )

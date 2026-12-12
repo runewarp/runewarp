@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const RELAY: &str = "tunnel.example.test";
-const IDENTITY: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const IDENTITY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
 
 struct Fixture {
     redirect: SocketAddr,
@@ -797,7 +797,7 @@ async fn visitor_networks_refused_source_gets_byte_identical_421_and_source_not_
     };
     let allowed = RelayTunnelConfig {
         authorized_endpoint_identities: vec![
-            "rwid_11112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".parse()?,
+            "rw1zygjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsnkl25d".parse()?,
         ],
         visitor_networks: Some(vec!["127.0.0.0/8".parse()?]),
         ..tunnel(Some("t-allowed"), &["allowed.example.test"])

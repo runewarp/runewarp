@@ -181,7 +181,7 @@ module Runewarp
         printf '127.0.0.1 relay.test app.test reload.test\\n' >> /etc/hosts
         install -d -m 0755 /etc/runewarp
         runewarp identity init --identity-key /etc/runewarp/identity.key
-        rwid="$(runewarp identity show --identity-key /etc/runewarp/identity.key)"
+        endpoint_identity="$(runewarp identity show --identity-key /etc/runewarp/identity.key)"
         runewarp relay cert --hostname relay.test --cert-file /etc/runewarp/relay.crt --key-file /etc/runewarp/relay.key
         cat > /etc/runewarp/relay.toml <<TOML
         hostname = "relay.test"
@@ -192,7 +192,7 @@ module Runewarp
 
         [[tunnel]]
         hostnames = ["app.test"]
-        authorized-identities = ["$rwid"]
+        authorized-identities = ["$endpoint_identity"]
         TOML
         mkdir -p /etc/systemd/system/runewarp-relay.service.d
         printf '[Service]\\nLoadCredential=relay.key:/etc/runewarp/relay.key\\n' > /etc/systemd/system/runewarp-relay.service.d/credentials.conf
@@ -230,7 +230,7 @@ module Runewarp
           || fail "the Endpoint identity credential differs from /etc/runewarp/identity.key"
         cmp -s /run/credentials/runewarp-relay.service/relay.key /etc/runewarp/relay.key \\
           || fail "the Relay key credential differs from /etc/runewarp/relay.key"
-        journalctl --no-pager -u runewarp-relay.service | grep -q "endpoint-identity=$rwid" \\
+        journalctl --no-pager -u runewarp-relay.service | grep -q "endpoint-identity=$endpoint_identity" \\
           || fail "the Relay never accepted the Endpoint identity from its credential"
 
         # Units from before live reload have no ExecReload.

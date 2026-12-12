@@ -1,107 +1,107 @@
 {
-  "description": "Runewarp identity text vectors. The key is a published test key with no other use. identity is rwid_ followed by the lowercase hex SHA-256 of spki_der_hex. Both certificates carry the same key, so both have the same identity. Each invalid value names the error kind that every parser must report.",
+  "description": "Runewarp identity text vectors. The key is a published test key with no other use. identity is the SHA-256 of spki_der_hex written as Bech32m (BIP 350) with human-readable part rw: rw1 followed by 58 lowercase characters, 61 in all. Both certificates carry the same key, so both have the same identity. A parser checks, in order: exactly 61 characters (Unicode scalar values), the rw1 prefix, the lowercase Bech32 charset, the Bech32m checksum, zero padding bits, then a 32-byte payload. Each invalid value names the error kind that every parser must report.",
   "private_key_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgISiByQUlod5RF6Mi\nQj83rZzVmlwiEylRADHorERTKMehRANCAAQ1eT0GtCJgHjK2GSEkua8ewC7zU92/\nvqp0gVrn7hHi0rZNZWeSAWKOcIeK52EPYXinRuGnG4Y6p1IScwhE26Bd\n-----END PRIVATE KEY-----\n",
   "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d0301070342000435793d06b422601e32b6192124b9af1ec02ef353ddbfbeaa74815ae7ee11e2d2b64d65679201628e70878ae7610f6178a746e1a71b863aa75212730844dba05d",
-  "identity": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
+  "identity": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
   "certificates_pem": [
     "-----BEGIN CERTIFICATE-----\nMIIBWjCCAQCgAwIBAgIUYU51Ual7B8CinGqIjgPwIky3MEswCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIdmVjdG9yLWEwHhcNMjYxMjA1MDU1ODU4WhcNMzYxMjAyMDU1\nODU4WjATMREwDwYDVQQDDAh2ZWN0b3ItYTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABDV5PQa0ImAeMrYZISS5rx7ALvNT3b++qnSBWufuEeLStk1lZ5IBYo5wh4rn\nYQ9heKdG4acbhjqnUhJzCETboF2jMjAwMB0GA1UdDgQWBBRGdNSXU+41/ukPbe0N\nARlWZ2lFJjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQDcUVZ3\nq8LBbjsu7+e5HVBy4Qmz9ADNxc/31+f2bd6QkAIgSy9CrwvysMl3wpSElEtuXwki\npkWpJUKLw8lp+AwmmQU=\n-----END CERTIFICATE-----\n",
     "-----BEGIN CERTIFICATE-----\nMIIBWzCCAQCgAwIBAgIUFK0EoyNIYc86iqhgDjKJEQ5i208wCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIdmVjdG9yLWIwHhcNMjYxMjA1MDU1ODU4WhcNNDYxMTMwMDU1\nODU4WjATMREwDwYDVQQDDAh2ZWN0b3ItYjBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABDV5PQa0ImAeMrYZISS5rx7ALvNT3b++qnSBWufuEeLStk1lZ5IBYo5wh4rn\nYQ9heKdG4acbhjqnUhJzCETboF2jMjAwMB0GA1UdDgQWBBRGdNSXU+41/ukPbe0N\nARlWZ2lFJjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCHtePn\nY1Dmt6A7xyn9lpiZzu4t6xEt9nb7nKIxt1ohJQIhAI6H7tDcJ5QeAIOmV5juUEN4\nhBqI64GJnhXw7LHIahID\n-----END CERTIFICATE-----\n"
   ],
   "invalid": [
     {
+      "name": "rwid_legacy",
+      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
+      "error": "wrong_length"
+    },
+    {
       "name": "bare_hex",
       "value": "6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "uppercase_hex",
-      "value": "rwid_6FB8E023207B4248AFEE66429431A3FF04F7DA15D44BE158738A967C905BC8A3",
-      "error": "invalid_hex"
-    },
-    {
-      "name": "uppercase_prefix",
-      "value": "RWID_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "uppercase_bare_hex",
-      "value": "6FB8E023207B4248AFEE66429431A3FF04F7DA15D44BE158738A967C905BC8A3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "leading_space",
-      "value": " rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "trailing_space",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3 ",
-      "error": "wrong_length"
-    },
-    {
-      "name": "trailing_newline",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3\n",
-      "error": "wrong_length"
-    },
-    {
-      "name": "truncated",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a",
-      "error": "wrong_length"
-    },
-    {
-      "name": "extended",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a30",
-      "error": "wrong_length"
-    },
-    {
-      "name": "prefix_only",
-      "value": "rwid_",
       "error": "wrong_length"
     },
     {
       "name": "empty",
       "value": "",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "hyphen_prefix",
-      "value": "rwid-6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "colon_prefix",
-      "value": "rwid:6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "unknown_prefix",
-      "value": "rwkey_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "oci_digest",
-      "value": "sha256:6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
-      "error": "missing_prefix"
-    },
-    {
-      "name": "double_prefix",
-      "value": "rwid_rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8a3",
       "error": "wrong_length"
     },
     {
-      "name": "non_hex_character",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8ag",
-      "error": "invalid_hex"
+      "name": "prefix_only",
+      "value": "rw1",
+      "error": "wrong_length"
     },
     {
-      "name": "colon_separated_hex",
-      "value": "rwid_6f:b8:e0:23:20:7b:42:48:af:ee:66:42:94:31:a3:ff:04:f7:da:15:d4:4",
-      "error": "invalid_hex"
+      "name": "truncated",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny",
+      "error": "wrong_length"
+    },
+    {
+      "name": "extended",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4q",
+      "error": "wrong_length"
+    },
+    {
+      "name": "leading_space",
+      "value": " rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "wrong_length"
+    },
+    {
+      "name": "trailing_newline",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4\n",
+      "error": "wrong_length"
+    },
+    {
+      "name": "uppercase",
+      "value": "RW1D7UWQGEQ0DPY3TLWVEPFGVDRLUZ00KS46397ZKRN32T8EYZMEZ3SZEHNY4",
+      "error": "missing_prefix"
+    },
+    {
+      "name": "other_prefix",
+      "value": "bc1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "missing_prefix"
+    },
+    {
+      "name": "missing_separator",
+      "value": "rwqd7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "missing_prefix"
+    },
+    {
+      "name": "uppercase_data",
+      "value": "rw1D7UWQGEQ0DPY3TLWVEPFGVDRLUZ00KS46397ZKRN32T8EYZMEZ3SZEHNY4",
+      "error": "invalid_character"
+    },
+    {
+      "name": "excluded_character_b",
+      "value": "rw1d7uwqgeq0dpy3tlwvbpfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "invalid_character"
+    },
+    {
+      "name": "excluded_character_1",
+      "value": "rw1d7uwqgeq0dpy3tlwv1pfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "invalid_character"
     },
     {
       "name": "non_ascii",
-      "value": "rwid_6fb8e023207b4248afee66429431a3ff04f7da15d44be158738a967c905bc8é",
-      "error": "invalid_hex"
+      "value": "rw1d7uwqgeq0dpy3tlwvépfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "invalid_character"
+    },
+    {
+      "name": "one_character_substitution",
+      "value": "rw1d7uwqgep0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3szehny4",
+      "error": "bad_checksum"
+    },
+    {
+      "name": "swapped_characters",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00sk46397zkrn32t8eyzmez3szehny4",
+      "error": "bad_checksum"
+    },
+    {
+      "name": "bech32_classic_checksum",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez3sh98lph",
+      "error": "bad_checksum"
+    },
+    {
+      "name": "non_zero_padding",
+      "value": "rw1d7uwqgeq0dpy3tlwvepfgvdrluz00ks46397zkrn32t8eyzmez33l0rxe8",
+      "error": "non_zero_padding"
     }
   ]
 }

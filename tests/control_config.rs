@@ -131,7 +131,7 @@ identity-key = "relay-identity/identity.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();
@@ -165,7 +165,7 @@ identity-key = "relay-identity/identity.key"
 
 [[tunnel]]
 hostnames = ["app.example.test"]
-authorized-identities = ["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+authorized-identities = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 "#,
     )
     .unwrap();

@@ -3,9 +3,12 @@ use std::path::Path;
 use std::process::Command as ProcessCommand;
 
 use assert_cmd::Command;
-use rcgen::{KeyPair, PKCS_ED25519};
+use rcgen::{KeyPair, PKCS_ED25519, PublicKeyData};
 use runewarp::IdentityKey;
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+
+mod common;
 
 fn runewarp(directory: &Path) -> Command {
     let mut command = Command::cargo_bin("runewarp").unwrap();
@@ -30,30 +33,11 @@ fn fingerprint_of(path: &Path) -> String {
         .to_string()
 }
 
-/// The documented operator recipe: `rwid_` and the SHA-256 over the DER SubjectPublicKeyInfo.
-fn openssl_fingerprint(path: &Path) -> String {
-    let public_key = ProcessCommand::new("openssl")
-        .args(["pkey", "-in"])
-        .arg(path)
-        .args(["-pubout", "-outform", "DER"])
-        .output()
-        .expect("openssl must be installed to check the documented fingerprint recipe");
-    assert!(public_key.status.success(), "openssl pkey failed");
-    let mut digest = ProcessCommand::new("openssl")
-        .args(["dgst", "-sha256", "-r"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(digest.stdin.as_mut().unwrap(), &public_key.stdout).unwrap();
-    let output = digest.wait_with_output().unwrap();
-    let digest = String::from_utf8(output.stdout)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_owned();
-    format!("rwid_{digest}")
+/// The fingerprint derived outside Core: SHA-256 over the DER SubjectPublicKeyInfo of the key as
+/// rcgen reads it, written as `rw1` Bech32m by the `bech32` crate.
+fn independent_fingerprint(path: &Path) -> String {
+    let key = KeyPair::from_pem(&fs::read_to_string(path).unwrap()).unwrap();
+    common::identity_text(&Sha256::digest(key.subject_public_key_info()).into())
 }
 
 #[cfg(unix)]
@@ -179,7 +163,7 @@ fn init_refuses_to_overwrite_an_invalid_key() {
 }
 
 #[test]
-fn show_prints_the_fingerprint_from_the_openssl_recipe() {
+fn show_prints_the_independently_derived_fingerprint() {
     let tempdir = tempdir().unwrap();
     runewarp(tempdir.path())
         .args(["identity", "init", "--identity-key", "identity.key"])
@@ -197,7 +181,7 @@ fn show_prints_the_fingerprint_from_the_openssl_recipe() {
         stdout,
         format!(
             "{}\n",
-            openssl_fingerprint(&tempdir.path().join("identity.key"))
+            independent_fingerprint(&tempdir.path().join("identity.key"))
         )
     );
 }

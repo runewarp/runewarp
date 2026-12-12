@@ -179,7 +179,7 @@ mod tests {
             RelayDrain::new(),
         );
         let input = RelayAuthorizationAdapter::parse_input(
-            r#"{"tunnels":[{"id":"t1","hostnames":["app.example.test","Tunnel.Example.Test."],"authorized_identities":["rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}]}"#,
+            r#"{"tunnels":[{"id":"t1","hostnames":["app.example.test","Tunnel.Example.Test."],"authorized_identities":["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]}]}"#,
             &crate::ManagedSessionLimits::default(),
         )
         .expect("valid input");

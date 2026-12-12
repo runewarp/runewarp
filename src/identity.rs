@@ -11,6 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use bech32::primitives::decode::CheckedHrpstring;
+use bech32::{Bech32m, Hrp};
 use rcgen::{
     CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     PKCS_ED25519, PublicKeyData,
@@ -52,7 +54,7 @@ impl EndpointIdentity {
 }
 
 impl fmt::Display for EndpointIdentity {
-    /// Writes the canonical identity text form, `rwid_` and 64 lowercase hex characters.
+    /// Writes the canonical identity text form, `rw1` and 58 lowercase Bech32m characters.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_identity_text(formatter, &self.0)
     }
@@ -61,33 +63,46 @@ impl fmt::Display for EndpointIdentity {
 impl FromStr for EndpointIdentity {
     type Err = ParseEndpointIdentityError;
 
-    /// Parses only the canonical identity text form: `rwid_` and 64 lowercase hex characters.
+    /// Parses only the canonical identity text form: `rw1` and 58 lowercase Bech32m characters.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_identity_text(value)
             .map(Self)
-            .map_err(|error| match error {
-                IdentityTextError::MissingPrefix => ParseEndpointIdentityError::MissingPrefix,
-                IdentityTextError::WrongLength => ParseEndpointIdentityError::WrongLength,
-                IdentityTextError::InvalidHex => ParseEndpointIdentityError::InvalidHex,
-            })
+            .map_err(ParseEndpointIdentityError::from)
     }
 }
 
+/// Why a value is not the canonical `rw1` identity text form.
 #[derive(Debug)]
 pub enum ParseEndpointIdentityError {
     MissingPrefix,
     WrongLength,
-    InvalidHex,
+    InvalidCharacter,
+    BadChecksum,
+    NonZeroPadding,
+}
+
+impl From<IdentityTextError> for ParseEndpointIdentityError {
+    fn from(error: IdentityTextError) -> Self {
+        match error {
+            IdentityTextError::MissingPrefix => Self::MissingPrefix,
+            IdentityTextError::WrongLength => Self::WrongLength,
+            IdentityTextError::InvalidCharacter => Self::InvalidCharacter,
+            IdentityTextError::BadChecksum => Self::BadChecksum,
+            IdentityTextError::NonZeroPadding => Self::NonZeroPadding,
+        }
+    }
 }
 
 impl fmt::Display for ParseEndpointIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self {
-            Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
-            Self::WrongLength => IdentityTextErrorKind::WrongLength,
-            Self::InvalidHex => IdentityTextErrorKind::InvalidHex,
+        let error = match self {
+            Self::MissingPrefix => IdentityTextError::MissingPrefix,
+            Self::WrongLength => IdentityTextError::WrongLength,
+            Self::InvalidCharacter => IdentityTextError::InvalidCharacter,
+            Self::BadChecksum => IdentityTextError::BadChecksum,
+            Self::NonZeroPadding => IdentityTextError::NonZeroPadding,
         };
-        write_identity_text_error(formatter, "endpoint", kind)
+        write_identity_text_error(formatter, "endpoint", error)
     }
 }
 
@@ -565,92 +580,106 @@ pub(crate) fn spki_fingerprint(subject_public_key_info: &[u8]) -> [u8; 32] {
     bytes
 }
 
-/// Prefix of the canonical identity text form: `rwid_` followed by the 64 lowercase hex
-/// characters of the SPKI SHA-256 fingerprint, with nothing before or after.
+/// Prefix of the canonical identity text form: human-readable part `rw` and the Bech32 separator.
 ///
-/// The prefix tells a public key fingerprint apart from other SHA-256 values, such as artifact
-/// digests or secrets. It names a key; it is not a logical Relay or Endpoint ID and grants no
-/// authorization. Underscore keeps the whole value selectable with one double-click.
-pub(crate) const IDENTITY_TEXT_PREFIX: &str = "rwid_";
+/// The whole value is `rw1` followed by 58 lowercase Bech32m characters (52 data characters for
+/// the 32-byte SPKI SHA-256 fingerprint, then a 6-character checksum), 61 in all. The prefix tells
+/// a public key fingerprint apart from other values. It names a key; it is not a logical Relay or
+/// Endpoint ID and grants no authorization. The value fits in a DNS label and selects whole with
+/// one double-click, and the checksum catches typos. See ADR 0018.
+pub(crate) const IDENTITY_TEXT_PREFIX: &str = "rw1";
 
-const FINGERPRINT_HEX_LEN: usize = 64;
+const IDENTITY_TEXT_LEN: usize = 61;
+
+const IDENTITY_TEXT_HRP: Hrp = Hrp::parse_unchecked("rw");
+
+/// Lowercase Bech32 alphabet, from BIP 173.
+const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 pub(crate) fn write_identity_text(
     formatter: &mut fmt::Formatter<'_>,
     bytes: &[u8; 32],
 ) -> fmt::Result {
-    formatter.write_str(IDENTITY_TEXT_PREFIX)?;
-    for byte in bytes {
-        write!(formatter, "{byte:02x}")?;
-    }
-    Ok(())
+    // Encoding only fails for values longer than Bech32m allows, which 32 bytes never are.
+    bech32::encode_lower_to_fmt::<Bech32m, _>(formatter, IDENTITY_TEXT_HRP, bytes)
+        .map_err(|_| fmt::Error)
 }
 
+/// Why a value is not the canonical identity text form. Both identity roles share these kinds
+/// and their messages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IdentityTextError {
     MissingPrefix,
     WrongLength,
-    InvalidHex,
+    InvalidCharacter,
+    BadChecksum,
+    NonZeroPadding,
 }
 
 /// Parses the canonical identity text form, matched against the entire value. There is no
 /// trimming, case folding or legacy alias.
+///
+/// The checks run in a fixed order so every implementation reports the same error kind (see
+/// `tests/fixtures/identity/vectors.json`): exactly 61 characters, then the `rw1` prefix, then the
+/// lowercase Bech32 charset, then the Bech32m checksum, then zero padding bits, then a 32-byte
+/// payload. Every kind but the checksum is settled before the `bech32` crate runs, since the crate
+/// accepts uppercase and splits on the last `1`.
 pub(crate) fn parse_identity_text(value: &str) -> Result<[u8; 32], IdentityTextError> {
-    let Some(digest) = value.strip_prefix(IDENTITY_TEXT_PREFIX) else {
-        return Err(IdentityTextError::MissingPrefix);
-    };
-    if digest.len() != FINGERPRINT_HEX_LEN {
+    if value.chars().count() != IDENTITY_TEXT_LEN {
         return Err(IdentityTextError::WrongLength);
     }
-    parse_lowercase_hex(digest).ok_or(IdentityTextError::InvalidHex)
-}
-
-/// Decodes exactly 64 lowercase hex characters.
-fn parse_lowercase_hex(value: &str) -> Option<[u8; 32]> {
-    let (pairs, []) = value.as_bytes().as_chunks::<2>() else {
-        return None;
+    let Some(data) = value.strip_prefix(IDENTITY_TEXT_PREFIX) else {
+        return Err(IdentityTextError::MissingPrefix);
     };
-    if pairs.len() != 32 {
-        return None;
+    if !data
+        .bytes()
+        .all(|character| BECH32_CHARSET.contains(&character))
+    {
+        return Err(IdentityTextError::InvalidCharacter);
     }
+    let checked =
+        CheckedHrpstring::new::<Bech32m>(value).map_err(|_| IdentityTextError::BadChecksum)?;
+    // 52 data characters carry 260 bits: 32 bytes and 4 padding bits, which must be zero. The
+    // crate names this BIP 173 rule after segwit, but the rule itself is generic.
+    checked
+        .validate_segwit_padding()
+        .map_err(|_| IdentityTextError::NonZeroPadding)?;
+    let mut payload = checked.byte_iter();
     let mut bytes = [0_u8; 32];
-    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
-        *byte = (lowercase_hex_digit(*high)? << 4) | lowercase_hex_digit(*low)?;
+    for byte in &mut bytes {
+        *byte = payload.next().ok_or(IdentityTextError::WrongLength)?;
     }
-    Some(bytes)
-}
-
-fn lowercase_hex_digit(character: u8) -> Option<u8> {
-    match character {
-        b'0'..=b'9' => Some(character - b'0'),
-        b'a'..=b'f' => Some(character - b'a' + 10),
-        _ => None,
+    if payload.next().is_some() {
+        return Err(IdentityTextError::WrongLength);
     }
-}
-
-/// Role-neutral view of a parse error, so both identity roles share one set of messages.
-pub(crate) enum IdentityTextErrorKind {
-    MissingPrefix,
-    WrongLength,
-    InvalidHex,
+    Ok(bytes)
 }
 
 pub(crate) fn write_identity_text_error(
     formatter: &mut fmt::Formatter<'_>,
     role: &str,
-    kind: IdentityTextErrorKind,
+    error: IdentityTextError,
 ) -> fmt::Result {
-    match kind {
-        IdentityTextErrorKind::MissingPrefix => write!(
+    match error {
+        IdentityTextError::MissingPrefix => write!(
             formatter,
             "{role} identity must start with `{IDENTITY_TEXT_PREFIX}`"
         ),
-        IdentityTextErrorKind::WrongLength => write!(
+        IdentityTextError::WrongLength => write!(
             formatter,
-            "{role} identity must be `{IDENTITY_TEXT_PREFIX}` followed by 64 lowercase hex characters"
+            "{role} identity must be `{IDENTITY_TEXT_PREFIX}` followed by 58 lowercase Bech32m characters, 61 in all"
         ),
-        IdentityTextErrorKind::InvalidHex => write!(
+        IdentityTextError::InvalidCharacter => write!(
             formatter,
-            "{role} identity must use lowercase hex without separators after `{IDENTITY_TEXT_PREFIX}`"
+            "{role} identity must use only lowercase Bech32 characters after `{IDENTITY_TEXT_PREFIX}`"
+        ),
+        IdentityTextError::BadChecksum => write!(
+            formatter,
+            "{role} identity has a bad `{IDENTITY_TEXT_PREFIX}` checksum; check it for typos"
+        ),
+        IdentityTextError::NonZeroPadding => write!(
+            formatter,
+            "{role} identity is not a canonical `{IDENTITY_TEXT_PREFIX}` value: its padding bits are not zero"
         ),
     }
 }
@@ -678,28 +707,26 @@ mod tests {
 
     #[test]
     fn parses_canonical_endpoint_identities() {
-        let identity = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let identity = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
             .parse::<EndpointIdentity>()
             .unwrap();
 
         assert_eq!(
             identity.to_string(),
-            "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
         );
     }
 
     #[test]
     fn rejects_non_canonical_endpoint_identities() {
-        assert!(
-            "rwid_00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
-                .parse::<EndpointIdentity>()
-                .is_err()
-        );
-        assert!(
-            "rwid_00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff0011223344556677"
-                .parse::<EndpointIdentity>()
-                .is_err()
-        );
+        for value in [
+            // v0.3 form, uppercase and one changed character.
+            "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "RW1QQGJYV6Y24N80ZYE42AUEH0WLUQPZG3NG32KVAUGNX4THNXAAMLSCT38MD",
+            "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38me",
+        ] {
+            assert!(value.parse::<EndpointIdentity>().is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -834,15 +861,11 @@ mod tests {
         fn endpoint_identities_round_trip_through_the_canonical_form(
             bytes in proptest::array::uniform32(any::<u8>()),
         ) {
-            let digest = bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            let encoded = format!("rwid_{digest}");
+            let encoded = EndpointIdentity(bytes).to_string();
 
-            let parsed = encoded.parse::<EndpointIdentity>().unwrap();
-
-            prop_assert_eq!(parsed.to_string(), encoded);
+            prop_assert_eq!(encoded.len(), 61);
+            prop_assert!(encoded.starts_with("rw1"));
+            prop_assert_eq!(encoded.parse::<EndpointIdentity>().unwrap(), EndpointIdentity(bytes));
         }
     }
 }

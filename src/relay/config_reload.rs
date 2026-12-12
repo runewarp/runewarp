@@ -182,7 +182,7 @@ mod tests {
         RelayRuntimeArgs, generate_self_signed_relay_certificate,
     };
 
-    const IDENTITY: &str = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const IDENTITY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
 
     fn relay_toml(hostnames: &str) -> String {
         format!(

@@ -3,8 +3,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::identity::{
-    IdentityKey, IdentityKeyFileError, IdentityTextError, IdentityTextErrorKind,
-    parse_identity_text, spki_fingerprint, write_identity_text, write_identity_text_error,
+    IdentityKey, IdentityKeyFileError, IdentityTextError, parse_identity_text, spki_fingerprint,
+    write_identity_text, write_identity_text_error,
 };
 
 /// Stable pinned-public-key Relay identity used to authenticate to Control.
@@ -30,33 +30,46 @@ impl fmt::Display for RelayIdentity {
 impl FromStr for RelayIdentity {
     type Err = ParseRelayIdentityError;
 
-    /// Parses only the canonical identity text form: `rwid_` and 64 lowercase hex characters.
+    /// Parses only the canonical identity text form: `rw1` and 58 lowercase Bech32m characters.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         parse_identity_text(value)
             .map(Self)
-            .map_err(|error| match error {
-                IdentityTextError::MissingPrefix => ParseRelayIdentityError::MissingPrefix,
-                IdentityTextError::WrongLength => ParseRelayIdentityError::WrongLength,
-                IdentityTextError::InvalidHex => ParseRelayIdentityError::InvalidHex,
-            })
+            .map_err(ParseRelayIdentityError::from)
     }
 }
 
+/// Why a value is not the canonical `rw1` identity text form.
 #[derive(Debug)]
 pub enum ParseRelayIdentityError {
     MissingPrefix,
     WrongLength,
-    InvalidHex,
+    InvalidCharacter,
+    BadChecksum,
+    NonZeroPadding,
+}
+
+impl From<IdentityTextError> for ParseRelayIdentityError {
+    fn from(error: IdentityTextError) -> Self {
+        match error {
+            IdentityTextError::MissingPrefix => Self::MissingPrefix,
+            IdentityTextError::WrongLength => Self::WrongLength,
+            IdentityTextError::InvalidCharacter => Self::InvalidCharacter,
+            IdentityTextError::BadChecksum => Self::BadChecksum,
+            IdentityTextError::NonZeroPadding => Self::NonZeroPadding,
+        }
+    }
 }
 
 impl fmt::Display for ParseRelayIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self {
-            Self::MissingPrefix => IdentityTextErrorKind::MissingPrefix,
-            Self::WrongLength => IdentityTextErrorKind::WrongLength,
-            Self::InvalidHex => IdentityTextErrorKind::InvalidHex,
+        let error = match self {
+            Self::MissingPrefix => IdentityTextError::MissingPrefix,
+            Self::WrongLength => IdentityTextError::WrongLength,
+            Self::InvalidCharacter => IdentityTextError::InvalidCharacter,
+            Self::BadChecksum => IdentityTextError::BadChecksum,
+            Self::NonZeroPadding => IdentityTextError::NonZeroPadding,
         };
-        write_identity_text_error(formatter, "relay", kind)
+        write_identity_text_error(formatter, "relay", error)
     }
 }
 
@@ -73,20 +86,20 @@ mod tests {
 
     #[test]
     fn parses_canonical_relay_identities() {
-        let identity = "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let identity = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
             .parse::<RelayIdentity>()
             .unwrap();
 
         assert_eq!(
             identity.to_string(),
-            "rwid_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
         );
     }
 
     #[test]
     fn rejects_non_canonical_relay_identities() {
         assert!(
-            "rwid_00112233445566778899AAbbccddeeff00112233445566778899aabbccddeeff"
+            "RW1QQGJYV6Y24N80ZYE42AUEH0WLUQPZG3NG32KVAUGNX4THNXAAMLSCT38MD"
                 .parse::<RelayIdentity>()
                 .is_err()
         );

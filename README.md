@@ -44,7 +44,7 @@ You need:
 - an A record for the Relay (`relay.example.com`) pointing at the host
 - a CNAME for each Public hostname (`app.example.com`) pointing at `relay.example.com`
 
-1. On the Endpoint host, create its identity. This prints a fingerprint such as `rwid_4f7b…`. (`runewarp run` also creates it on first start, but the Relay needs the fingerprint first.)
+1. On the Endpoint host, create its identity. This prints a fingerprint such as `rw1faak…`. (`runewarp run` also creates it on first start, but the Relay needs the fingerprint first.)
 
    ```bash
    runewarp identity init
@@ -60,7 +60,7 @@ You need:
 
    [[tunnel]]
    hostnames = ["app.example.com"]
-   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
    ```
 
    Then start it. The Relay gets its certificate from Let's Encrypt on first boot and binds port 443, which needs root or `CAP_NET_BIND_SERVICE` on Linux (see the [operator guide](docs/usage.md#1-prepare-dns-and-the-network)):
@@ -72,7 +72,7 @@ You need:
    Or skip the file and pass the same settings as flags:
 
    ```bash
-   ENDPOINT=rwid_4f7b...  # your Endpoint fingerprint
+   ENDPOINT=rw1faak...  # your Endpoint fingerprint
    runewarp relay --hostname relay.example.com --acme \
      --tunnel "app.example.com=$ENDPOINT"
    ```
@@ -96,7 +96,7 @@ You need:
 
 Your Control operator enrolls your Endpoint, assigns it Relays, and points Public hostnames at those Relays. You keep your Services and backends in your own `config.toml`.
 
-1. Create the Endpoint identity and send the printed `rwid_` fingerprint to your Control operator. It is a public key fingerprint, so it is safe to share. (`runewarp run` also creates it on first start and logs the fingerprint.)
+1. Create the Endpoint identity and send the printed `rw1` fingerprint to your Control operator. It is a public key fingerprint, so it is safe to share. (`runewarp run` also creates it on first start and logs the fingerprint.)
 
    ```bash
    runewarp identity init

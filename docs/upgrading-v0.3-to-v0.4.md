@@ -1,8 +1,8 @@
 # Upgrading from v0.3 to v0.4
 
-Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
+Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
 
-This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, and keys are rejected, most with a hint naming the new spelling. Identity keys, fingerprints, default paths, `relay.toml` keys, and ACME state carry over unchanged.
+This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, `relay.toml` keys, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
 
 > [!IMPORTANT]
 > v0.4 Relays and Endpoints can't connect to v0.3 peers. Upgrade a Control server's TLS terminator first, then every Relay and Endpoint that talk to each other together. Keep the v0.3 binary and your v0.3 config files until v0.4 is verified, so you can roll back both peers.
@@ -17,7 +17,6 @@ Tunnel connections (Endpoint to Relay) and Managed sessions (Relay or Endpoint t
 
 - Upgrade order: Control's TLS terminator, then Relays and Endpoints together. Rolling back means downgrading both peers.
 - Visitor TLS termination, ACME, OTLP export, and Relay certificate checks prefer X25519MLKEM768 but still fall back to classical groups, so Visitors and ACME CAs need no change.
-- Identity keys and their `rwid_` fingerprints are unchanged.
 
 See [Crypto provider and key exchange](security.md#crypto-provider-and-key-exchange) and [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 
@@ -72,9 +71,20 @@ v0.3 read one variable, `RUNEWARP_RELAY_HOSTNAME`. v0.4 reads one per key: `RUNE
 
 See [Flags and environment variables](configuration.md#flags-and-environment-variables).
 
+### Identity fingerprints
+
+Every [identity fingerprint](configuration.md#identity-fingerprints), Endpoint or Relay, is now `rw1` followed by 58 lowercase Bech32m characters (61 in all), such as `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`, instead of `rwid_` and 64 hex characters. The value carries a checksum, so a typo fails instead of pinning the wrong key. The key and its SHA-256 digest don't change: nothing is rotated or re-enrolled. Config keys keep their names (`authorized-identities` in `relay.toml`, `authorized_identities` in Managed input); only their values change.
+
+- An `rwid_` value is rejected with the ordinary `rw1` error. There is no converter.
+- Get each new value by running `runewarp identity show` with v0.4 on each Endpoint host (add `--identity-key <path>` for a key at another path). For an Endpoint you don't run, ask its operator for its `rw1` value.
+- Replace every `rwid_` value in each Relay's `authorized-identities`, `--tunnel` items and `RUNEWARP_RELAY_TUNNELS`.
+- A Control server must send `rw1` values in Relay input `authorized_identities` from the same rollout, or every v0.4 Relay rejects its input.
+
+See [ADR 0018](adr/0018-identity-text-form-rw1-bech32m.md).
+
 ### Identity keys
 
-Keys, fingerprints, and default paths are unchanged. What changed is first start:
+Keys and default paths are unchanged. What changed is first start:
 
 - `runewarp run`, and `runewarp relay` in Managed mode, create a missing key at its default path and log its fingerprint, where v0.3 exited with `identity-key file not found`. A key at an explicitly configured path is still never created.
 - `runewarp identity init` is now optional. Run it only to get the fingerprint before the first start, for example so a Relay can authorize it.
@@ -86,6 +96,7 @@ Keys, fingerprints, and default paths are unchanged. What changed is first start
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
 - Relay input `tunnels[].hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
+- Relay input `authorized_identities` entries must be `rw1` values. An `rwid_` entry makes the input `Rejected`. See [Identity fingerprints](#identity-fingerprints).
 - The `/v1` paths and every other field are unchanged. See [`managed.md`](managed.md).
 
 ### Library embedders
@@ -148,6 +159,20 @@ backend = "tcp://127.0.0.1:3000"
 ```
 
 Check every `hostnames` entry in `config.toml` and `relay.toml` has at least two labels.
+
+On each Relay host, replace every `rwid_` value in `authorized-identities` with the Endpoint's `rw1` value from `runewarp identity show` (see [Identity fingerprints](#identity-fingerprints)):
+
+```toml
+# v0.3 relay.toml
+[[tunnel]]
+hostnames = ["app.example.com"]
+authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+
+# v0.4 relay.toml
+[[tunnel]]
+hostnames = ["app.example.com"]
+authorized-identities = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
+```
 
 ### 3. Update commands, units, and containers
 
@@ -241,6 +266,7 @@ services:
 - [ ] `identity ... --key` replaced with `--identity-key`
 - [ ] Every `[[service]]` `backend` has a `tcp://` or `tls://` scheme, and no `tls-mode` remains
 - [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels
+- [ ] Every `rwid_` identity, in `relay.toml`, `--tunnel` items, `RUNEWARP_RELAY_TUNNELS`, and Control's Relay input, is replaced with its `rw1` value from `runewarp identity show`
 - [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME
 - [ ] No unintended `RUNEWARP_*` variables in the environment
 - [ ] Identity key files are present at their paths, or mounted into containers
@@ -263,6 +289,7 @@ None of these need changes to a working v0.3 setup:
 1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
 2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
 3. In Managed mode, make sure Control's TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
-4. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
+4. In Managed mode, make sure Control sends v0.3 Relays `rwid_` values in `authorized_identities` again; a v0.3 Relay rejects `rw1` values and keeps its prior authorization.
+5. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
 
-v0.3 reads the same identity keys. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.
+v0.3 reads the same identity keys but accepts only `rwid_` values, which your backed-up `relay.toml` holds. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

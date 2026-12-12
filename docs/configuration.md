@@ -94,7 +94,7 @@ Every scalar and scalar-list key in `config.toml` and `relay.toml` also has a fl
 - **Startup logs** list the keys that came from the environment and the file keys they override, by name only and never by value: `endpoint config: from environment: relays (RUNEWARP_RELAYS), log-level (RUNEWARP_LOG_LEVEL); overriding config file keys: relays`. Editing a file key that a variable shadows otherwise appears to do nothing.
 - **Errors** name the flag or variable and its value, such as `RUNEWARP_MAX_VISITOR_STREAMS="10": expected ...` or `max-visitor-streams must be between 256 and 1048576 (from RUNEWARP_MAX_VISITOR_STREAMS="10")`.
 
-- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rwid_bad": authorized-identities contains invalid identity ...`.
+- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rw1bad": authorized-identities contains invalid identity ...`.
 
 The compact grammar mirrors every key of its table. A list-valued option continues with comma-separated pieces; an empty option value (`key=`) is an empty list and an omitted option is unset, so a key whose `[]` differs from its absence stays expressible.
 
@@ -102,7 +102,7 @@ The compact grammar mirrors every key of its table. A list-valued option continu
 
 Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-file`, `key-file`, `acme.directory-ca-file`, `acme.state-dir`) resolve relative to that file's parent directory. Paths from flags and environment variables (such as `--ca-file`, `--identity-key`, `RUNEWARP_RELAY_CERT_FILE`, and the `cert-file` and `key-file` options of `--service` and `RUNEWARP_SERVICES` items) resolve relative to the current working directory. Omitted paths use the XDG defaults below.
 
-`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rwid_...`). An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
+`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rw1...`). An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
 
 | Purpose | Default location |
 | --- | --- |
@@ -140,8 +140,8 @@ email = "admin@example.com"
 hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output.
 authorized-identities = [
-  "rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef",
-  "rwid_91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e91e92c8a5df6a44e",
+  "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a",
+  "rw1j85jezja76jyay0f9j99ma4yf6g7jty2thm2gn53aykg5h0k538qfemzpe",
 ]
 ```
 
@@ -236,7 +236,7 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `visitor-proxy-trusted-networks` | `--visitor-proxy-trusted-networks` | `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_RELAY_ACME` | no | Issues the Relay certificate for `hostname` with ACME. Mutually exclusive with `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). |
 | `tunnel[].hostnames` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
-| `tunnel[].authorized-identities` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rwid_` and 64 lowercase hex characters) of authorized Endpoint identities. Unique across all Tunnels. |
+| `tunnel[].authorized-identities` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) of authorized Endpoint identities. Unique across all Tunnels. |
 | `tunnel[].http-redirect` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Boolean. Whether this Tunnel's Public hostnames get a `308` to HTTPS on the [HTTP redirect listener](protocol.md#http-redirect-listener). Defaults to `true`. `false` answers them with the same empty `421` as an unknown hostname. Rejected unless `http-redirect-listeners` is set. |
 | `tunnel[].visitor-networks` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Optional array of IPv4 or IPv6 CIDRs allowed to reach this Tunnel's Public hostnames on both Visitor TLS and HTTP redirect listeners. Omitting it allows every source; `[]` (or `visitor-networks=` in a compact item) refuses every Visitor. Bare IPs (add `/32` or `/128`) and IPv4-mapped IPv6 CIDR literals are rejected. IPv4-mapped IPv6 Visitor sources match IPv4 CIDRs; `::/0` matches native IPv6 only. Network scoping only, not authentication; behind a load balancer without `visitor-proxy-protocol = "v2"`, this matches the balancer's IP. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA is outside the list. |
 
@@ -339,20 +339,9 @@ A loose key logs one warning at startup and still runs (Kubernetes Secret mounts
 
 #### Identity fingerprints
 
-The identity fingerprint (`authorized-identities` entry) is `rwid_` followed by the SHA-256 of the key's DER SubjectPublicKeyInfo as 64 lowercase hex characters, for example `rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef`. Compute it without Runewarp:
+The identity fingerprint (`authorized-identities` entry) is the SHA-256 of the key's DER SubjectPublicKeyInfo written as Bech32m with human-readable part `rw`: `rw1` followed by 58 lowercase characters, 61 in all, for example `rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a`. Print it with `runewarp identity show` on the host that holds the key. Other tools can compute it with any Bech32m (BIP 350) encoder and check the result against [`tests/fixtures/identity/vectors.json`](../tests/fixtures/identity/vectors.json), which publishes a test key, its value and invalid values with the error each parser reports.
 
-```sh
-openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}'
-```
-
-In a script, capture the value under `set -eo pipefail`. A bare pipeline still prints `rwid_e3b0c442…b855`, the digest of empty input, when OpenSSL can't read the key:
-
-```bash
-set -eo pipefail
-pin=$(openssl pkey -in identity.key -pubout -outform DER | openssl dgst -sha256 -r | awk '{print "rwid_" $1}')
-```
-
-The whole value must match `rwid_[0-9a-f]{64}`. Runewarp rejects surrounding whitespace, uppercase, separators, truncated values and other prefixes. A bare 64-character hex value, the form before v0.3, fails with a hint showing its `rwid_` spelling: add the prefix; the key and its identity stay the same. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0014](adr/0014-identity-text-form.md).
+Runewarp matches the whole value, with no trimming or case folding, and rejects it as having the wrong length (anything but 61 characters, including a v0.3 `rwid_` value), missing the `rw1` prefix, holding a character outside the lowercase Bech32 alphabet, failing the checksum (a typo) or having non-zero padding bits. The prefix marks the value as a public key fingerprint; it grants nothing by itself. See [ADR 0018](adr/0018-identity-text-form-rw1-bech32m.md).
 
 Runewarp builds a self-signed certificate in memory from the key on each connection attempt, with SAN `runewarp-endpoint` or `runewarp-relay`. The certificate carries no meaning beyond the public key; peers check only its fingerprint, so there is nothing to renew. `runewarp identity rotate` replaces the Endpoint key atomically; a running Endpoint picks up the new key on its next reconnect.
 
@@ -434,7 +423,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
 - Whenever `ca-file` or `--ca-file` is set, the PEM bundle is validated at startup (including Static `relay`) and fails closed if missing, unreadable, empty, or invalid.
-- Every `tunnel[].authorized-identities` entry must be an [identity fingerprint](#identity-fingerprints) (`rwid_` and 64 lowercase hex characters) and unique across all `[[tunnel]]` blocks.
+- Every `tunnel[].authorized-identities` entry must be an [identity fingerprint](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) and unique across all `[[tunnel]]` blocks.
 - `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, and `http-redirect-listeners` accept only non-empty arrays of 1 to 8 distinct literal `ip:port` addresses.
 - `http-redirect-https-port` must be an integer from `1` to `65535` and requires `http-redirect-listeners`.
 - `tunnel[].http-redirect` must be a boolean and requires `http-redirect-listeners`.

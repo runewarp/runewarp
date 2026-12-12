@@ -32,7 +32,7 @@ This guide takes an operator from install to verified traffic. It starts with th
 - An **Endpoint** (`runewarp run`) runs next to your **Local backend** and keeps outbound QUIC **Tunnel connections** to one or more Relays. It needs no inbound ports.
 - A **Relay** (`runewarp relay`) runs on a public host. It accepts **Visitor** TLS on TCP 443, reads the SNI, and forwards the still-encrypted stream to an Endpoint authorized for that **Public hostname**.
 - A **Service** (`--service`, or `[[service]]` in `config.toml`) maps Public hostnames to a backend target whose scheme sets the mode. `tls://HOST:PORT` passes the Visitor's TLS through to a backend that serves its own (**TLS passthrough**). `tcp://HOST:PORT` makes the Endpoint terminate TLS and forward plaintext TCP (**Terminate mode**), for apps that speak plain HTTP.
-- An **Endpoint identity** is the fingerprint of the Endpoint's public key, `rwid_` followed by 64 hex characters. The matching private key stays on the Endpoint host in `identity.key`; the fingerprint is safe to share.
+- An **Endpoint identity** is the fingerprint of the Endpoint's public key, `rw1` followed by 58 Bech32m characters. The matching private key stays on the Endpoint host in `identity.key`; the fingerprint is safe to share.
 
 | Mode | Who tells the Endpoint which Relays to dial | Who authorizes Public hostnames | Use it when |
 | --- | --- | --- | --- |
@@ -64,9 +64,9 @@ Runewarp reads config from the XDG config directory by default, so most commands
 
 ## Create the Endpoint identity
 
-Upgrading from v0.3 keeps your existing key: its path and fingerprint are unchanged. From v0.2, follow [Migrate identity keys](upgrading-v0.2-to-v0.3.md#2-migrate-identity-keys) instead, so the Endpoint keeps the identity your Relay or Control already trusts.
+Upgrading from v0.3 keeps your existing key and its path; only the fingerprint's text form changes from `rwid_` to `rw1` (see [Identity fingerprints](upgrading-v0.3-to-v0.4.md#identity-fingerprints)). From v0.2, follow [Migrate identity keys](upgrading-v0.2-to-v0.3.md#2-migrate-identity-keys) instead, so the Endpoint keeps the identity your Relay or Control already trusts.
 
-`runewarp run` creates the key at its default path on first start and logs its fingerprint (`endpoint identity key created at ...: rwid_...`). To get the fingerprint before the first start, for example to authorize it on a Relay first, create the key yourself:
+`runewarp run` creates the key at its default path on first start and logs its fingerprint (`endpoint identity key created at ...: rw1...`). To get the fingerprint before the first start, for example to authorize it on a Relay first, create the key yourself:
 
 ```bash
 runewarp identity init
@@ -127,13 +127,13 @@ Two kinds of readiness show in the Endpoint's log, and they are independent. Tun
 
 You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), then:
 
-1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rwid_` fingerprint. The Relay must authorize it before the Endpoint connects, so create it now rather than on first start.
+1. **Identity.** On the Endpoint host, run `runewarp identity init` and copy the printed `rw1` fingerprint. The Relay must authorize it before the Endpoint connects, so create it now rather than on first start.
 2. **Authorization.** In the Relay's `relay.toml`, authorize the hostname for that fingerprint, then [reload the Relay](#reload-the-relay-config):
 
    ```toml
    [[tunnel]]
    hostnames = ["jellyfin.example.com"]
-   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
    ```
 
    A Relay without `relay.toml` takes the same Tunnel as `--tunnel "jellyfin.example.com=$ENDPOINT"`, with `ENDPOINT` set to the fingerprint (see [Tunnels from flags](#tunnels-from-flags)).
@@ -150,7 +150,7 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
 
 ### Managed: a Control assigns your Relays
 
-1. **Identity.** Run `runewarp identity init` and send the printed `rwid_` fingerprint to your Control operator. (`runewarp run` would also create it on first start and log the fingerprint.)
+1. **Identity.** Run `runewarp identity init` and send the printed `rw1` fingerprint to your Control operator. (`runewarp run` would also create it on first start and log the fingerprint.)
 2. **Authorization.** Your Control operator enrolls the fingerprint, assigns `jellyfin.example.com` to you, and points it at their Relays. Ask for the Control address and, only if Control uses a private CA, its CA certificate.
 3. **DNS and network.** The Control operator handles public DNS and the Relays' TCP 443. Your Endpoint needs only outbound TCP to Control and outbound UDP to the assigned Relays.
 4. **Start the Endpoint.** Add `--ca-file control-ca.crt` when Control uses a private CA, after reading [Trust for Control and Relays](#trust-for-control-and-relays):
@@ -209,7 +209,7 @@ email = "admin@example.com"
 [[tunnel]]
 hostnames = ["app.example.com", "api.example.com"]
 # Replace with `runewarp identity show` output from the Endpoint host.
-authorized-identities = ["rwid_4f7b6f7a9b0f0d2b91e92c8a5df6a44e0123456789abcdef0123456789abcdef"]
+authorized-identities = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 ```
 
 Endpoint, `~/.config/runewarp/config.toml`:
@@ -392,7 +392,7 @@ On an IPv6-only host at `2001:db8::10`:
 
    [[tunnel]]
    hostnames = ["app.example.com"]
-   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 4. Start the Relay with `runewarp relay`, then start the Endpoint on an IPv6-capable host:
@@ -420,7 +420,7 @@ Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`
 
    [[tunnel]]
    hostnames = ["app.myhome.dedyn.io"]
-   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 5. Start the Relay with `runewarp relay`, then start the Endpoint:
@@ -456,7 +456,7 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
 
    [[tunnel]]
    hostnames = ["app.2001-db8--10.sslip.io"]
-   authorized-identities = ["rwid_<your Endpoint fingerprint>"]
+   authorized-identities = ["<your rw1 Endpoint fingerprint>"]
    ```
 
 3. Start the Relay with `runewarp relay`. On the Endpoint host, pass `--ca-file relay.crt` so the Endpoint trusts the self-signed Relay certificate. For the Service itself, use TLS passthrough with `tls://` or private Service certificate files from [Private Service certificates](#private-service-certificates) to avoid public ACME on `sslip.io`:
@@ -511,9 +511,9 @@ RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
 
 ```bash
 # Endpoint fingerprints from `runewarp identity show`
-HOME_LAB=rwid_4f7b...
-CI_A=rwid_9c01...
-CI_B=rwid_e25d...
+HOME_LAB=rw1faak...
+CI_A=rw1nsqs...
+CI_B=rw1ufxa...
 runewarp relay --hostname relay.example.com --acme \
   --http-redirect-listeners 0.0.0.0:80 \
   --tunnel "jellyfin.example.com,nas.example.com=$HOME_LAB,visitor-networks=203.0.113.0/24,2001:db8::/32" \
@@ -582,7 +582,7 @@ The `.deb`, `.rpm` and AUR packages install `runewarp-endpoint.service` and `run
 
 Most operators of a Managed Endpoint never run a Relay. This section is for running Relays under your own Control.
 
-A Managed Relay sets root `control` in `relay.toml` instead of `[[tunnel]]` (starter: [`examples/managed-relay.toml`](../examples/managed-relay.toml)) and authenticates to Control with its own identity key, separate from any Endpoint key on the same host. It reads `identity-key` from `relay.toml` (or `--identity-key`, or `RUNEWARP_RELAY_IDENTITY_KEY`), or `$XDG_DATA_HOME/runewarp/relay-identity.key` when none sets it. A missing default key is created on first start, and its fingerprint logged as `relay identity key created at ...: rwid_...`; a missing explicit path is an error.
+A Managed Relay sets root `control` in `relay.toml` instead of `[[tunnel]]` (starter: [`examples/managed-relay.toml`](../examples/managed-relay.toml)) and authenticates to Control with its own identity key, separate from any Endpoint key on the same host. It reads `identity-key` from `relay.toml` (or `--identity-key`, or `RUNEWARP_RELAY_IDENTITY_KEY`), or `$XDG_DATA_HOME/runewarp/relay-identity.key` when none sets it. A missing default key is created on first start, and its fingerprint logged as `relay identity key created at ...: rw1...`; a missing explicit path is an error.
 
 There is no `relay identity` command. `runewarp identity` without `--identity-key` manages the Endpoint key, so pass the Relay key path explicitly to print or create it before the first start:
 
@@ -703,7 +703,7 @@ An Endpoint in Docker reads a config file only when it is mounted, and Services 
 | `identity init` fails with "not supported in managed mode without --identity-key or RUNEWARP_IDENTITY_KEY" | `config.toml` sets `control`, or `RUNEWARP_CONTROL` is set | Pass `--identity-key ~/.local/share/runewarp/identity.key` (or your `identity-key` path) |
 | A setting in `config.toml` or `relay.toml` seems ignored | A flag or `RUNEWARP_*` variable overrides it | Check the startup line `config: from environment: ...; overriding config file keys: ...` and unset the variable |
 | Startup warns `ignoring unknown environment variable` | A misspelt `RUNEWARP_*` variable, or one for the other role | Use the suggested name; Relay variables start with `RUNEWARP_RELAY_` |
-| Relay logs `unauthorized` with `endpoint-identity=rwid_...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
+| Relay logs `unauthorized` with `endpoint-identity=rw1...` | That fingerprint is not in the Tunnel's `authorized-identities`, or not enrolled with Control | Compare with `runewarp identity show` on the Endpoint host; update the Relay or ask the Control operator |
 | No traffic reaches the backend | No active Tunnel connection | Confirm `runewarp run` is running and can reach the Relay's `tunnel-listeners` over UDP |
 | Endpoint cannot connect to a Relay or Control | Trust mismatch | With `ca-file` set, confirm the bundle holds the CA of every Relay and of Control; without it, confirm their certificates chain to system roots |
 | Relay drops a Public hostname | No `[[tunnel]]` authorizes it | Check `hostnames` in `relay.toml`, or in Managed mode confirm Control assigned that hostname |

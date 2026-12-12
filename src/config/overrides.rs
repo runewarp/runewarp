@@ -60,7 +60,7 @@ pub struct EnvironmentKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedIdentityKey {
     pub path: PathBuf,
-    /// The new identity's fingerprint (`rwid_...`).
+    /// The new identity's fingerprint (`rw1...`).
     pub identity: String,
 }
 

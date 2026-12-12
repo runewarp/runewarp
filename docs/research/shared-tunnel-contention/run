@@ -2,7 +2,8 @@
 # Reproduce docs/research/shared-tunnel-contention.md. Run from a clone with both commits present:
 #   docs/research/shared-tunnel-contention/run <empty work directory>
 # It builds two source archives there, adds the fixtures to the copies and writes results/*.txt
-# beside this script. Nothing in the checkout's own source changes. About 20 minutes.
+# beside this script. Nothing in the checkout's own source changes. About 25 minutes.
+# The parked commit is the head of PR #550: git fetch origin pull/550/head
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,6 +28,7 @@ prepare() { # <name> <commit>
     s/datagram_send_buffer_size\(DATAGRAM_SEND_BUFFER\)/datagram_send_buffer_size(research552_limit("RW552_DGBUF", DATAGRAM_SEND_BUFFER as u32) as usize)/;
     $_ .= "\nfn research552_limit(name: &str, default: u32) -> u32 {\n    std::env::var(name).map_or(default, |value| value.parse().expect(\"limit\"))\n}\n";
   ' src/tunnel/config.rs
+  if grep -q 'DATAGRAM_SEND_BUFFER:' src/tunnel/config.rs; then grep -q 'research552_limit("RW552_DGBUF"' src/tunnel/config.rs; fi
   [ "$(grep -c 'research552_limit("RW552_\(CONN\|STREAM\)"' src/tunnel/config.rs)" = 2 ]
   cp "$here/fixtures/research552_streams.rs" src/tunnel/tests/
   echo 'mod research552_streams;' >> src/tunnel/tests.rs
@@ -44,10 +46,11 @@ record() { # <result> <tree> <cargo test arguments...> with RW552_* in the envir
   local result=$1 tree=$2 status=0
   shift 2
   cd "$work/$tree"
-  cargo test --locked "$@" -- --nocapture --test-threads=1 >"$work/$result.log" 2>&1 || status=$?
+  cargo test --locked "$@" -- --nocapture --test-threads=1 >"$work/last.log" 2>&1 || status=$?
+  cat "$work/last.log" >>"$work/$result.log"
   {
     echo "# $(env | grep '^RW552_' | sort | tr '\n' ' ')cargo test $* (exit $status)"
-    grep -oE '(LIMITS|STREAMS|DRAIN|PATH|SIZE|CREDIT|SLOW-READER|ASSOC-REVOKE|TCP-REVOKE) .*|^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed' "$work/$result.log" || true
+    grep -oE '(LIMITS|STREAMS|DRAIN|PATH|SIZE|CREDIT|SLOW-READER|ASSOC-REVOKE|TCP-REVOKE) .*|^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed' "$work/last.log" || true
   } >>"$here/results/$result.txt"
   echo "$result: exit $status"
 }

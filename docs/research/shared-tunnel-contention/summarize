@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Print one row per path configuration in results/: the range over its trials."""
+import glob, os, re
+
+here = os.path.dirname(os.path.abspath(__file__))
+rows = {}
+for name in sorted(glob.glob(os.path.join(here, "results", "*.txt"))):
+    setup = ""
+    for line in open(name):
+        if line.startswith("#"):
+            setup = re.sub(r"cargo test.*|RW552_", "", line[2:]).strip()
+        if not line.startswith("PATH trial"):
+            continue
+        def field(pattern):
+            found = re.search(pattern, line)
+            return found[1] if found else None
+        key = (os.path.basename(name)[:-4], setup, field(r"load=(\S+)"), field(r"dir=(\S+)"))
+        rows.setdefault(key, []).append({
+            "load_mbps": field(r"load_goodput_mbps=(\S+)"),
+            "visitor_n": field(r"visitor n=(\d+)"),
+            "visitor_p95": field(r"visitor n=[1-9].*?p95_ms=Some\((\d+)"),
+            "visitor_max": field(r"visitor n=[1-9].*?max_ms=Some\((\d+)"),
+            "control_n": field(r"control n=(\d+)"),
+            "control_max": field(r"control n=[1-9].*?max_ms=Some\((\d+)"),
+            "control_5s_stall": str(int("stalled=Some" in line)),
+            "link_p95": field(r"link_echo n=[1-9].*?p95_ms=Some\((\d+)"),
+            "sealed_3s": str(int(" sealed=true" in line)),
+            "sealed_ms": field(r"sealed_ms=(\d+)"),
+            "confirmed": str(int(" confirmed=true" in line)),
+            "black_holes": field(r"black_holes=(\d+)"),
+            "loss_mismatch": str(abs(int(field(r"quic_lost=(\d+)"))
+                - int(field(r"total_dropped=(\d+)")) - int(field(r"random_lost=(\d+)")))),
+        })
+for key, trials in rows.items():
+    print("\n" + " | ".join(part for part in key if part))
+    print("  " + "  ".join(
+        f"{column}=" + ",".join(trial[column] or "-" for trial in trials) for column in trials[0]))

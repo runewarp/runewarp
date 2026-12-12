@@ -1,0 +1,8 @@
+# RW552_CONN=32768 RW552_STREAM=16384 cargo test --lib research552_credit (exit 0)
+CREDIT stalled_dir=R>E credit_spent=true datagrams_to_endpoint=100/100 datagrams_to_relay=100/100 open_reached_endpoint_1s=false close_reached_relay_1s=true after_release open=true close=true released_us=694
+CREDIT stalled_dir=E>R credit_spent=true datagrams_to_endpoint=100/100 datagrams_to_relay=100/100 open_reached_endpoint_1s=true close_reached_relay_1s=false after_release open=true close=true released_us=1548
+test result: ok. 1 passed; 0 failed
+# cargo test --lib research552_credit (exit 0)
+CREDIT stalled_dir=R>E credit_spent=true datagrams_to_endpoint=100/100 datagrams_to_relay=100/100 open_reached_endpoint_1s=false close_reached_relay_1s=true after_release open=true close=true released_us=21589
+CREDIT stalled_dir=E>R credit_spent=true datagrams_to_endpoint=100/100 datagrams_to_relay=100/100 open_reached_endpoint_1s=true close_reached_relay_1s=false after_release open=true close=true released_us=7078
+test result: ok. 1 passed; 0 failed

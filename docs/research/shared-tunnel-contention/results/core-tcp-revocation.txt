@@ -1,0 +1,8 @@
+# RW552_CONN=32768 RW552_STREAM=16384 cargo test --test managed_relay_authorization research552 (exit 0)
+TCP-REVOKE trial=0 api=busy unaffected_quiet_ms=Some(0.38733399999999996) unaffected_loaded_ms=Some(0.47524999999999995) applied_us=292 unaffected_after_ms=Some(0.377541) then_ms=Some(0.235167) affected_closed_by_us=Some(295) fresh_unaffected=true
+TCP-REVOKE trial=1 api=busy unaffected_quiet_ms=Some(0.41395800000000005) unaffected_loaded_ms=Some(0.639958) applied_us=364 unaffected_after_ms=Some(0.340291) then_ms=Some(0.24179099999999998) affected_closed_by_us=Some(371) fresh_unaffected=true
+TCP-REVOKE trial=2 api=busy unaffected_quiet_ms=Some(0.426166) unaffected_loaded_ms=Some(0.933208) applied_us=307 unaffected_after_ms=Some(0.399792) then_ms=Some(0.221208) affected_closed_by_us=Some(439) fresh_unaffected=true
+TCP-REVOKE trial=0 api=stalled unaffected_quiet_ms=Some(0.36025) unaffected_loaded_ms=None applied_us=1162 unaffected_after_ms=Some(2.3609999999999998) then_ms=Some(0.370666) affected_closed_by_us=Some(4615) fresh_unaffected=true
+TCP-REVOKE trial=1 api=stalled unaffected_quiet_ms=Some(0.39175) unaffected_loaded_ms=None applied_us=1405 unaffected_after_ms=Some(4.084207999999999) then_ms=Some(1.068208) affected_closed_by_us=Some(10827) fresh_unaffected=true
+TCP-REVOKE trial=2 api=stalled unaffected_quiet_ms=Some(1.153) unaffected_loaded_ms=None applied_us=1454 unaffected_after_ms=Some(3.673292) then_ms=Some(1.096209) affected_closed_by_us=Some(10482) fresh_unaffected=true
+test result: ok. 1 passed; 0 failed

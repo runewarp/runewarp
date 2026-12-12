@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Reproduce docs/research/shared-tunnel-contention.md. Run from a clone with both commits present:
+#   docs/research/shared-tunnel-contention/run <empty work directory>
+# It builds two source archives there, adds the fixtures to the copies and writes results/*.txt
+# beside this script. Nothing in the checkout's own source changes. About 20 minutes.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+work=${1:?usage: run <empty work directory>}
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+[ -z "$(ls -A "$work")" ] || { echo "$work is not empty" >&2; exit 1; }
+
+core=c9d7448e43965a53ebbf405d9c7ab15e25cd51b3
+parked=e25527fa5eaca6ba5aef6059fb43c7732ed61ddb
+export CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+
+prepare() { # <name> <commit>
+  mkdir "$work/$1"
+  git -C "$root" archive "$2" | tar -x -C "$work/$1"
+  cd "$work/$1"
+  # Three transport limits become environment overrides. Unset means the production value.
+  perl -0pi -e '
+    s/stream_receive_window\(STREAM_RECEIVE_WINDOW\.into\(\)\)/stream_receive_window(research552_limit("RW552_STREAM", STREAM_RECEIVE_WINDOW).into())/;
+    s/([. ])receive_window\(CONNECTION_RECEIVE_WINDOW\.into\(\)\)/$1receive_window(research552_limit("RW552_CONN", CONNECTION_RECEIVE_WINDOW).into())/;
+    s/datagram_send_buffer_size\(DATAGRAM_SEND_BUFFER\)/datagram_send_buffer_size(research552_limit("RW552_DGBUF", DATAGRAM_SEND_BUFFER as u32) as usize)/;
+    $_ .= "\nfn research552_limit(name: &str, default: u32) -> u32 {\n    std::env::var(name).map_or(default, |value| value.parse().expect(\"limit\"))\n}\n";
+  ' src/tunnel/config.rs
+  [ "$(grep -c 'research552_limit("RW552_\(CONN\|STREAM\)"' src/tunnel/config.rs)" = 2 ]
+  cp "$here/fixtures/research552_streams.rs" src/tunnel/tests/
+  echo 'mod research552_streams;' >> src/tunnel/tests.rs
+}
+
+prepare core "$core"
+cat "$here/fixtures/research552_tcp_revocation.rs" >> tests/managed_relay_authorization.rs
+prepare parked "$parked"
+cp "$here/fixtures/research552_path.rs" src/tunnel/tests/
+echo 'mod research552_path;' >> src/tunnel/tests.rs
+cat "$here/fixtures/research552_association_revocation.rs" >> src/relay/visitor_quic_runtime_tests.rs
+
+# Keep only the fixtures' own lines: no paths, timings from Cargo or host details.
+record() { # <result> <tree> <cargo test arguments...> with RW552_* in the environment
+  local result=$1 tree=$2 status=0
+  shift 2
+  cd "$work/$tree"
+  cargo test --locked "$@" -- --nocapture --test-threads=1 >"$work/$result.log" 2>&1 || status=$?
+  {
+    echo "# $(env | grep '^RW552_' | sort | tr '\n' ' ')cargo test $* (exit $status)"
+    grep -oE '(LIMITS|STREAMS|DRAIN|PATH|SIZE|CREDIT|SLOW-READER|ASSOC-REVOKE|TCP-REVOKE) .*|^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed' "$work/$result.log" || true
+  } >>"$here/results/$result.txt"
+  echo "$result: exit $status"
+}
+
+mkdir -p "$here/results"
+[ -z "$(ls -A "$here/results")" ] || { echo "move the previous results away first" >&2; exit 1; }
+with() { # <VAR=value...> -- <command...>
+  local -a vars=()
+  while [ "$1" != -- ]; do vars+=("$1"); shift; done
+  shift
+  (export "${vars[@]}"; "$@")
+}
+reduced=(RW552_CONN=32768 RW552_STREAM=16384)
+
+with "${reduced[@]}" -- record core-streams-reduced core --lib research552_streams::research552_streams
+record core-streams-production core --lib research552_streams::
+with "${reduced[@]}" -- record core-tcp-revocation core --test managed_relay_authorization research552
+with "${reduced[@]}" -- record parked-credit parked --lib research552_credit
+record parked-credit parked --lib research552_credit
+record parked-slow-reader parked --lib research552_slow
+record parked-association-revocation parked --lib research552_association
+path=(parked --lib research552_path::research552_path)
+record parked-path "${path[@]}"
+for size in 1200 0; do
+  for inner in cubic bbr; do
+    for loss in 0 10; do
+      with RW552_LOAD=Nested RW552_INNER_UDP=$size RW552_INNER=$inner RW552_LOSS=$loss -- record simulated-link "${path[@]}"
+    done
+  done
+done
+flood='RW552_LOAD=Paced(150)'
+for pair in 0 1; do
+  for loss in 0 10; do
+    with "$flood" RW552_PAIR=$pair RW552_LOSS=$loss -- record flood "${path[@]}"
+    with "$flood" RW552_PAIR=$pair RW552_LOSS=$loss RW552_PACE=80 -- record flood-paced "${path[@]}"
+  done
+done
+# Pairs of half-size datagrams stay under any such ceiling, so `flood` already shows their result.
+for spare in 32 128; do
+  with "$flood" RW552_RESERVE=$spare -- record flood-reserve "${path[@]}"
+done
+with "$flood" RW552_DGBUF=4096 -- record flood-small-buffer "${path[@]}"
+for loss in 0 10; do
+  with RW552_LOAD=Nested RW552_INNER_UDP=0 RW552_INNER=bbr RW552_LOSS=$loss RW552_PACE=80 -- record simulated-link-paced "${path[@]}"
+done

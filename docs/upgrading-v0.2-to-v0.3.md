@@ -1,7 +1,7 @@
 # Upgrading from v0.2 to v0.3
 
 > [!NOTE]
-> This guide describes the v0.3 CLI and config. v0.4 changed them again: `runewarp serve` is now `runewarp run`, and `tls-mode` gave way to `tcp://` and `tls://` backends. Once on v0.3, continue with [Upgrading from v0.3 to v0.4](upgrading-v0.3-to-v0.4.md).
+> This guide describes the v0.3 CLI and config. v0.4 changed them again: `runewarp serve` is now `runewarp run`, and `tls-mode` gave way to `tcp://` backends with `visitor-tls`. Once on v0.3, continue with [Upgrading from v0.3 to v0.4](upgrading-v0.3-to-v0.4.md).
 
 Runewarp v0.3 renames **Server** to **Relay** and **Client** to **Endpoint**, splits configuration into two flat files (`config.toml` for the Endpoint and `relay.toml` for the Relay), removes the built-in certificate authorities, and flattens default XDG paths so data and state files sit directly under `runewarp/`.
 

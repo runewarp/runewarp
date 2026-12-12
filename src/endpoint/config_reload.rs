@@ -598,14 +598,19 @@ backend = "tcp://127.0.0.1:6443"
 
     #[tokio::test]
     async fn a_visitor_tls_edit_switches_the_tls_mode_live() {
+        // New Visitor streams select their Service and TLS config from this snapshot.
         let terminates = |fixture: &Fixture| {
-            fixture
-                .instance
-                .live_services()
-                .load()
+            let snapshot = fixture.instance.live_services().load();
+            let hostname = PublicHostname::try_from("secure.example.test").unwrap();
+            let mode = snapshot
+                .select(&hostname)
+                .map(|service| service.tls_mode.clone());
+            let has_tls = snapshot
                 .tls()
                 .default_server_config("secure.example.test")
-                .is_some()
+                .is_some();
+            assert_eq!(mode == Some(crate::EndpointTlsMode::Terminate), has_tls);
+            has_tls
         };
         let passthrough_secure = TERMINATE
             .replace("visitor-tls = \"terminate\"\n", "")

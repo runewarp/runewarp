@@ -172,7 +172,7 @@ backend = "tcp://127.0.0.1:3000"
 visitor-tls = "terminate"
 ```
 
-Check every `visitor-hostnames` entry in `config.toml` and every `visitor-hostnames` entry in `relay.toml` has at least two labels.
+Check that every `visitor-hostnames` entry in `config.toml`, except the Catch-all `"*"`, and every `visitor-hostnames` entry in `relay.toml` has at least two labels.
 
 On each Relay host, rename `hostnames` to `visitor-hostnames` and `authorized-identities` to `allow-hosts` in every `[[tunnel]]`, and replace each `rwid_` value with the Endpoint's `rw1` value from `runewarp identity show` (see [Identity fingerprints](#identity-fingerprints)):
 
@@ -280,7 +280,7 @@ services:
 - [ ] `identity ... --key` replaced with `--identity-key`
 - [ ] Every `[[service]]` uses `visitor-hostnames` (`["*"]` for the Catch-all), its `backend` starts with `tcp://`, and `tls-mode = X` became `visitor-tls = X`; every `--service` item starts with hostnames or `*=`
 - [ ] Every `[[tunnel]]` uses `visitor-hostnames` and `allow-hosts`, and Control sends `tunnels[].visitor_hostnames` and `tunnels[].allow_hosts` (Managed mode)
-- [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels
+- [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels (the Catch-all `"*"` is not a Public hostname)
 - [ ] Every `rwid_` identity, in `relay.toml`, `--tunnel` items, `RUNEWARP_RELAY_TUNNELS`, and Control's Relay input, is replaced with its `rw1` value from `runewarp identity show`
 - [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME
 - [ ] No unintended `RUNEWARP_*` variables in the environment

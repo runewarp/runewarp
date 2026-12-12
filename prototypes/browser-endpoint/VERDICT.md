@@ -9,10 +9,10 @@ This is one browser, on loopback, against a lab Relay. It says nothing about Fir
 ### Setup
 
 - **Browser:** Google Chrome 159.0.8154.58, stock, headless, sandbox on, macOS 27.2.1 arm64.
-- **Code:** branch [`dtcristo/browser-webtransport-prototype`](https://github.com/runewarp/runewarp/tree/dtcristo/browser-webtransport-prototype/prototypes/browser-endpoint), prototype commit `PROTOTYPE_SHA`, on Core `c9d7448`. Throwaway, no PR. Run it with `./run`.
+- **Code:** branch [`dtcristo/browser-webtransport-prototype`](https://github.com/runewarp/runewarp/tree/dtcristo/browser-webtransport-prototype/prototypes/browser-endpoint), prototype commit `893e961`, on Core `c9d7448`. Throwaway, no PR. Run it with `./run`.
 - **Lab Relay and peer:** Rust on Core's pinned `web-transport-quinn` 0.14.0, Quinn 0.11.12 and quinn-proto 0.11.19. Core has no destination link listener yet, so the peer uses Core's unmodified Relay Tunnel config (`make_relay_tunnel_h3_config`) as a stand-in. Its mTLS, pin check and X25519MLKEM768-only policy are the native ones.
 - **Inner caller:** quic-go 0.66.0 compiled to WASM with Go 1.27.3, on the page's main thread.
-- **Evidence:** [`result.json`](https://github.com/runewarp/runewarp/blob/PROTOTYPE_SHA/prototypes/browser-endpoint/evidence/result.json). All 44 checks passed on [five consecutive runs](https://github.com/runewarp/runewarp/blob/PROTOTYPE_SHA/prototypes/browser-endpoint/evidence/runs.txt). [Three deliberate breakages](https://github.com/runewarp/runewarp/blob/PROTOTYPE_SHA/prototypes/browser-endpoint/evidence/mutations.txt) of the admission logic each failed a matching check.
+- **Evidence:** [`result.json`](https://github.com/runewarp/runewarp/blob/893e961df1d029e35094299055e70f3e6992d258/prototypes/browser-endpoint/evidence/result.json). All 44 checks passed on [five consecutive runs](https://github.com/runewarp/runewarp/blob/893e961df1d029e35094299055e70f3e6992d258/prototypes/browser-endpoint/evidence/runs.txt). [Three deliberate breakages](https://github.com/runewarp/runewarp/blob/893e961df1d029e35094299055e70f3e6992d258/prototypes/browser-endpoint/evidence/mutations.txt) of the admission logic each failed a matching check.
 
 ### Verdict per layer
 

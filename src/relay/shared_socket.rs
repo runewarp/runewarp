@@ -367,7 +367,6 @@ impl Classifier {
             Err(error @ (InitialError::Undecryptable | InitialError::Malformed)) => {
                 self.reassembly_bytes += reassembly.charge();
                 self.reassemblies.insert(key, reassembly);
-                self.enforce_reassembly_bytes();
                 Verdict::Drop(initial_drop_reason(&error))
             }
             Err(error) => {

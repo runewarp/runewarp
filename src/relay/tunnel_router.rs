@@ -2721,15 +2721,28 @@ pub(crate) mod tests {
         pub(crate) async fn connect(
             endpoint_identity: &GeneratedEndpointIdentity,
         ) -> io::Result<Self> {
+            Self::connect_with(endpoint_identity, quinn::EndpointConfig::default()).await
+        }
+
+        /// `relay_config` sets what the Relay's QUIC endpoint accepts, such as its largest UDP
+        /// payload, which bounds what the Endpoint sends.
+        pub(crate) async fn connect_with(
+            endpoint_identity: &GeneratedEndpointIdentity,
+            relay_config: quinn::EndpointConfig,
+        ) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
-            let relay_endpoint = Endpoint::server(
-                test_relay_tunnel_config(
-                    vec![certificate.clone()],
-                    private_key_from_der(&private_key),
-                    std::slice::from_ref(&endpoint_identity.endpoint_identity),
-                )
-                .map_err(io::Error::other)?,
-                localhost(0),
+            let relay_endpoint = Endpoint::new(
+                relay_config,
+                Some(
+                    test_relay_tunnel_config(
+                        vec![certificate.clone()],
+                        private_key_from_der(&private_key),
+                        std::slice::from_ref(&endpoint_identity.endpoint_identity),
+                    )
+                    .map_err(io::Error::other)?,
+                ),
+                std::net::UdpSocket::bind(localhost(0))?,
+                Arc::new(quinn::TokioRuntime),
             )
             .map_err(io::Error::other)?;
             let relay_addr = relay_endpoint.local_addr()?;

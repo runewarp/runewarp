@@ -1448,17 +1448,22 @@ where
 }
 
 /// Log-layer filter: the runtime log level, minus Runewarp trace spans and dependency events
-/// that would log HTTP headers.
+/// that would log HTTP headers or Visitor addresses.
 struct LogFilter(LevelFilter);
 
 /// web-transport-quinn logs each Tunnel CONNECT request and response whole, headers included.
 const WEB_TRANSPORT_CONNECT_TARGET: &str = "web_transport_quinn::connect";
+
+/// quinn-udp logs the destination and source address of a datagram the kernel refuses to send, and
+/// the Relay sends to Visitors on its sockets.
+const QUINN_UDP_SEND_ERROR_TARGET: &str = "quinn_udp";
 
 impl LogFilter {
     fn allows(&self, metadata: &tracing::Metadata<'_>) -> bool {
         self.0 >= *metadata.level()
             && crate::trace_export::visible_to_logs(metadata)
             && metadata.target() != WEB_TRANSPORT_CONNECT_TARGET
+            && metadata.target() != QUINN_UDP_SEND_ERROR_TARGET
     }
 }
 
@@ -2591,6 +2596,20 @@ mod tests {
             ))
             .is_always()
         );
+    }
+
+    #[test]
+    fn log_filter_hides_quinn_udp_send_errors_at_every_level() {
+        use tracing_subscriber::layer::Filter;
+        let filter = super::LogFilter(super::level_filter(LogLevel::Trace));
+        let interest = |span: tracing::Span| {
+            let metadata = span.metadata().expect("spans keep metadata when disabled");
+            Filter::<tracing_subscriber::Registry>::callsite_enabled(&filter, metadata)
+        };
+
+        // A failed send names the Visitor's address. Socket setup lines carry none.
+        assert!(interest(tracing::warn_span!(target: "quinn_udp", "sendmsg error")).is_never());
+        assert!(interest(tracing::info_span!(target: "quinn_udp::imp", "setup")).is_always());
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //! jittered delay; the candidate must reach the hinted generation before it offers credit. Once
 //! validated, it joins as a second active connection and both carry Visitors. When the primary
 //! ends, the joined connection takes over without a reconnect. Candidates never count toward
-//! convergence or readiness, and an unvalidated one never carries a Visitor.
+//! convergence or readiness, and the Endpoint serves no Visitor on an unvalidated one.
 //!
 //! A connection whose Visitor-association context IDs ran out withdraws itself. The worker then
 //! opens another one at once, without backoff and toward any Relay runtime, and joins it the same
@@ -347,8 +347,9 @@ impl Candidate {
         }
     }
 
-    /// Drop any candidate work. An unvalidated candidate holds no credit and carried no Visitor,
-    /// so closing it affects no traffic.
+    /// Drop any candidate work. An unvalidated candidate holds no credit and carried no Visitor
+    /// stream. Visitor associations the Relay placed on it were never served, so those Visitors
+    /// are placed again when they retransmit.
     fn abort(&mut self, configured_relay_addr: &str, reason: &str) {
         let started = match self {
             Self::Idle => false,
@@ -548,7 +549,7 @@ where
                 ..
             } => {
                 // Retire, shutdown or a hint change may race the attempt's completion. Then the
-                // candidate is dropped before it runs, so it never offered credit. A changed hint
+                // candidate is dropped before it runs, so it never served a Visitor. A changed hint
                 // is handled by the next hint event; until then the candidate waits to retry.
                 if !self.allows_candidates(shutdown_started) {
                     return None;

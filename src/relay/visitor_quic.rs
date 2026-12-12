@@ -52,9 +52,9 @@ impl Default for AssociationTableLimits {
     }
 }
 
-/// One Visitor flow: the full local and remote tuple.
+/// The full local and remote address of one Visitor's UDP flow.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct FlowKey {
+pub(crate) struct VisitorTuple {
     pub(crate) local: SocketAddr,
     pub(crate) remote: SocketAddr,
 }
@@ -92,9 +92,9 @@ pub(crate) struct VisitorAssociations {
 
 #[derive(Default)]
 struct Table {
-    entries: HashMap<FlowKey, Entry>,
+    entries: HashMap<VisitorTuple, Entry>,
     /// When to look at each entry next, earliest first. Every entry has exactly one.
-    deadlines: BTreeMap<(Instant, u64), FlowKey>,
+    deadlines: BTreeMap<(Instant, u64), VisitorTuple>,
     /// Unconfirmed associations by source address.
     unconfirmed: HashMap<IpAddr, usize>,
     unconfirmed_total: usize,
@@ -102,7 +102,7 @@ struct Table {
 }
 
 struct Entry {
-    flow: Arc<Flow>,
+    state: Arc<AssociationState>,
     deadline: Instant,
     /// The connection ID the Visitor's last ClientHello was sent to.
     initial_dcid: ConnectionId,
@@ -111,15 +111,15 @@ struct Entry {
 }
 
 /// One association's forwarding state, shared with its Tunnel connection.
-struct Flow {
+struct AssociationState {
     /// Tells this association from a later one on the same tuple.
     id: u64,
-    key: FlowKey,
+    key: VisitorTuple,
     hostname: PublicHostname,
     /// The real UDP socket the Visitor reached, and the local IP replies leave from.
     socket: Arc<dyn AsyncUdpSocket>,
     reply_from: Option<IpAddr>,
-    /// Set once, right after the table admits the flow.
+    /// Set once, right after the table admits the association.
     association: OnceLock<RelayAssociation>,
     last_active: AtomicU64,
     table: Weak<VisitorAssociations>,
@@ -134,7 +134,7 @@ pub(crate) struct LiveVisitor {
 
 /// A new Visitor whose ClientHello named a Public hostname.
 pub(crate) struct NewVisitor<'a> {
-    pub(crate) key: FlowKey,
+    pub(crate) key: VisitorTuple,
     pub(crate) hostname: &'a PublicHostname,
     pub(crate) socket: &'a Arc<dyn AsyncUdpSocket>,
     pub(crate) reply_from: Option<IpAddr>,
@@ -170,15 +170,15 @@ impl VisitorAssociations {
     }
 
     /// The live association on `key`.
-    pub(crate) fn live(&self, key: &FlowKey) -> Option<LiveVisitor> {
+    pub(crate) fn live(&self, key: &VisitorTuple) -> Option<LiveVisitor> {
         self.table().entries.get(key).map(|entry| LiveVisitor {
-            hostname: entry.flow.hostname.clone(),
+            hostname: entry.state.hostname.clone(),
             initial_dcid: entry.initial_dcid,
         })
     }
 
     /// Notes that the Visitor on `key` sent a new ClientHello for the same hostname.
-    pub(crate) fn restart(&self, key: &FlowKey, reply: InitialReply) {
+    pub(crate) fn restart(&self, key: &VisitorTuple, reply: InitialReply) {
         if let Some(entry) = self.table().entries.get_mut(key) {
             entry.initial_dcid = reply.original_dcid;
             if entry.reply.is_some() {
@@ -206,8 +206,9 @@ impl VisitorAssociations {
                 QuicPlacementError::NotAuthorized => CarryError::NotAuthorized,
                 QuicPlacementError::NoConnection => CarryError::NoConnection,
             })?;
-        // Admit the flow before opening, so an end that races the open finds it.
-        let flow = {
+        // Admit the association before opening it on the connection, so an end that races the open
+        // finds it.
+        let state = {
             let mut table = self.table();
             let source = key.remote.ip().to_canonical();
             if table.unconfirmed_total >= self.limits.max_unconfirmed
@@ -218,7 +219,7 @@ impl VisitorAssociations {
             }
             let id = table.next_id;
             table.next_id += 1;
-            let flow = Arc::new(Flow {
+            let state = Arc::new(AssociationState {
                 id,
                 key,
                 hostname: visitor.hostname.clone(),
@@ -229,20 +230,20 @@ impl VisitorAssociations {
                 table: Arc::downgrade(self),
             });
             table.insert(Entry {
-                flow: Arc::clone(&flow),
+                state: Arc::clone(&state),
                 deadline: now + self.limits.unconfirmed_timeout,
                 initial_dcid: visitor.reply.original_dcid,
                 reply: Some(visitor.reply),
             });
-            flow
+            state
         };
-        match connection.open_association(visitor.hostname.clone(), flow.clone()) {
+        match connection.open_association(visitor.hostname.clone(), state.clone()) {
             Ok(association) => {
-                let _ = flow.association.set(association);
+                let _ = state.association.set(association);
                 Ok(())
             }
             Err(_) => {
-                self.remove(&flow);
+                self.remove(&state);
                 Err(CarryError::NoConnection)
             }
         }
@@ -253,28 +254,32 @@ impl VisitorAssociations {
     pub(crate) fn carry(
         &self,
         now: Instant,
-        key: &FlowKey,
+        key: &VisitorTuple,
         short_header: bool,
         datagram: &[u8],
     ) -> Option<Result<(), CarryError>> {
-        let (flow, full) = {
+        let (state, full) = {
             let mut table = self.table();
             let entry = table.entries.get(key)?;
-            let flow = Arc::clone(&entry.flow);
+            let state = Arc::clone(&entry.state);
             let confirms = short_header && entry.reply.is_some();
             let full = confirms
                 && table.entries.len() - table.unconfirmed_total >= self.limits.max_confirmed;
             if confirms && !full {
                 table.confirm(key);
             }
-            (flow, full)
+            (state, full)
         };
         if full {
-            self.retire(&flow, AssociationCloseReason::Unconfirmed);
+            self.retire(&state, AssociationCloseReason::Unconfirmed);
             return Some(Err(CarryError::TableFull));
         }
-        flow.touch(self.millis(now));
-        let sent = match flow.association.get().map(|carrier| carrier.send(datagram)) {
+        state.touch(self.millis(now));
+        let sent = match state
+            .association
+            .get()
+            .map(|carrier| carrier.send(datagram))
+        {
             Some(Ok(())) => Ok(()),
             Some(Err(AssociationSendError::TooLarge)) => Err(CarryError::TooLarge),
             Some(Err(AssociationSendError::Closed)) | None => Err(CarryError::NoConnection),
@@ -296,22 +301,22 @@ impl VisitorAssociations {
                     continue;
                 };
                 let idle_at = self.epoch
-                    + Duration::from_millis(entry.flow.last_active.load(Ordering::Relaxed))
+                    + Duration::from_millis(entry.state.last_active.load(Ordering::Relaxed))
                     + self.limits.idle_timeout;
-                let flow = Arc::clone(&entry.flow);
+                let state = Arc::clone(&entry.state);
                 if entry.reply.is_some() {
                     table.remove(&key);
-                    expired.push((flow, AssociationCloseReason::Unconfirmed));
+                    expired.push((state, AssociationCloseReason::Unconfirmed));
                 } else if idle_at > now {
                     table.reschedule(&key, idle_at);
                 } else {
                     table.remove(&key);
-                    expired.push((flow, AssociationCloseReason::Idle));
+                    expired.push((state, AssociationCloseReason::Idle));
                 }
             }
         }
-        for (flow, reason) in expired {
-            flow.close(reason);
+        for (state, reason) in expired {
+            state.close(reason);
         }
     }
 
@@ -351,25 +356,25 @@ impl VisitorAssociations {
     }
 
     #[cfg(test)]
-    pub(crate) fn reply(&self, key: &FlowKey) -> Option<InitialReply> {
+    pub(crate) fn reply(&self, key: &VisitorTuple) -> Option<InitialReply> {
         self.table().entries.get(key).and_then(|entry| entry.reply)
     }
 
-    fn retire(&self, flow: &Flow, reason: AssociationCloseReason) {
-        if self.remove(flow) {
-            flow.close(reason);
+    fn retire(&self, state: &AssociationState, reason: AssociationCloseReason) {
+        if self.remove(state) {
+            state.close(reason);
         }
     }
 
-    /// Forgets `flow`, unless a later association already took its tuple.
-    fn remove(&self, flow: &Flow) -> bool {
+    /// Forgets the association, unless a later association already took its tuple.
+    fn remove(&self, state: &AssociationState) -> bool {
         let mut table = self.table();
         let current = table
             .entries
-            .get(&flow.key)
-            .is_some_and(|entry| entry.flow.id == flow.id);
+            .get(&state.key)
+            .is_some_and(|entry| entry.state.id == state.id);
         if current {
-            table.remove(&flow.key);
+            table.remove(&state.key);
         }
         current
     }
@@ -381,19 +386,19 @@ impl VisitorAssociations {
 
 impl Table {
     fn insert(&mut self, entry: Entry) {
-        let key = entry.flow.key;
+        let key = entry.state.key;
         *self
             .unconfirmed
             .entry(key.remote.ip().to_canonical())
             .or_default() += 1;
         self.unconfirmed_total += 1;
-        self.deadlines.insert((entry.deadline, entry.flow.id), key);
+        self.deadlines.insert((entry.deadline, entry.state.id), key);
         self.entries.insert(key, entry);
     }
 
     /// Moves the entry to the confirmed state and drops its reply metadata. Its deadline stays:
     /// [`VisitorAssociations::expire`] then finds it confirmed and moves it to the idle one.
-    fn confirm(&mut self, key: &FlowKey) {
+    fn confirm(&mut self, key: &VisitorTuple) {
         if self
             .entries
             .get_mut(key)
@@ -404,24 +409,24 @@ impl Table {
         }
     }
 
-    fn reschedule(&mut self, key: &FlowKey, deadline: Instant) {
+    fn reschedule(&mut self, key: &VisitorTuple, deadline: Instant) {
         if let Some(entry) = self.entries.get_mut(key) {
-            self.deadlines.remove(&(entry.deadline, entry.flow.id));
+            self.deadlines.remove(&(entry.deadline, entry.state.id));
             entry.deadline = deadline;
-            self.deadlines.insert((deadline, entry.flow.id), *key);
+            self.deadlines.insert((deadline, entry.state.id), *key);
         }
     }
 
-    fn remove(&mut self, key: &FlowKey) {
+    fn remove(&mut self, key: &VisitorTuple) {
         if let Some(entry) = self.entries.remove(key) {
-            self.deadlines.remove(&(entry.deadline, entry.flow.id));
+            self.deadlines.remove(&(entry.deadline, entry.state.id));
             if entry.reply.is_some() {
                 self.release_unconfirmed(key);
             }
         }
     }
 
-    fn release_unconfirmed(&mut self, key: &FlowKey) {
+    fn release_unconfirmed(&mut self, key: &VisitorTuple) {
         self.unconfirmed_total -= 1;
         let source = key.remote.ip().to_canonical();
         if let Some(count) = self.unconfirmed.get_mut(&source) {
@@ -433,7 +438,7 @@ impl Table {
     }
 }
 
-impl Flow {
+impl AssociationState {
     fn touch(&self, millis: u64) {
         self.last_active.fetch_max(millis, Ordering::Relaxed);
     }
@@ -445,7 +450,7 @@ impl Flow {
     }
 }
 
-impl RelayAssociationEvents for Flow {
+impl RelayAssociationEvents for AssociationState {
     fn datagram(&self, payload: Bytes) {
         let Some(table) = self.table.upgrade() else {
             return;

@@ -216,11 +216,21 @@ mod tests {
         services: Vec<(ServiceConfig, Option<String>)>,
         limits: VisitorQuicLimits,
     ) -> (Arc<RelayTunnel>, Arc<EndpointStreamBudget>) {
+        start_against(services, limits, quinn::EndpointConfig::default()).await
+    }
+
+    async fn start_against(
+        services: Vec<(ServiceConfig, Option<String>)>,
+        limits: VisitorQuicLimits,
+        relay_config: quinn::EndpointConfig,
+    ) -> (Arc<RelayTunnel>, Arc<EndpointStreamBudget>) {
         let identity = crate::generate_endpoint_identity().unwrap();
-        let fixture =
-            crate::relay::tunnel_router::tests::TunnelConnectionFixture::connect(&identity)
-                .await
-                .unwrap();
+        let fixture = crate::relay::tunnel_router::tests::TunnelConnectionFixture::connect_with(
+            &identity,
+            relay_config,
+        )
+        .await
+        .unwrap();
         let relay = fixture.relay_connection.clone();
         timeout(STEP, async {
             while relay.max_association_payload() < 1_400 {
@@ -349,6 +359,31 @@ mod tests {
         let mut refused = Visitor::open(&relay, "app.example.test");
         assert_eq!(refused.end().await, unavailable);
         held.association.close(AssociationCloseReason::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_cannot_return_a_full_initial_is_unavailable() {
+        let (backend, address) = backend().await;
+        // The Relay takes 1,200-byte packets, so a datagram toward it carries less than that.
+        let mut relay_config = quinn::EndpointConfig::default();
+        relay_config.max_udp_payload_size(1_200).unwrap();
+        let (relay, _) = start_against(
+            vec![(service(None), Some(address))],
+            VisitorQuicLimits::default(),
+            relay_config,
+        )
+        .await;
+
+        let mut visitor = Visitor::open(&relay, "app.example.test");
+        visitor.association.send(b"hello").unwrap();
+        assert_eq!(
+            visitor.end().await,
+            AssociationEnd::Rejected(AssociationRejectReason::Unavailable)
+        );
+        assert!(
+            backend.try_recv(&mut [0; 16]).is_err(),
+            "the backend hears nothing"
+        );
     }
 
     #[tokio::test]

@@ -31,7 +31,9 @@ use aws_lc_rs::{constant_time, hmac};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
 
-use super::visitor_quic::{CarryError, FlowKey, InitialReply, NewVisitor, VisitorAssociations};
+use super::visitor_quic::{
+    CarryError, InitialReply, NewVisitor, VisitorAssociations, VisitorTuple,
+};
 use crate::quic_initial::{
     Header, HeaderError, InitialError, InitialReader, LongHeader, MIN_INITIAL_DATAGRAM, PacketType,
     Version, parse_header,
@@ -255,8 +257,8 @@ pub(crate) struct VisitorSide {
 
 impl VisitorSide {
     /// The datagram's full tuple. On a wildcard bind the local IP comes with the datagram.
-    fn flow(&self, meta: &RecvMeta) -> FlowKey {
-        FlowKey {
+    fn tuple(&self, meta: &RecvMeta) -> VisitorTuple {
+        VisitorTuple {
             local: SocketAddr::new(
                 meta.dst_ip.unwrap_or_else(|| self.local.ip()),
                 self.local.port(),
@@ -343,11 +345,11 @@ impl Classifier {
                     return Verdict::Quinn;
                 }
                 // Step 4, then 6.
-                let flow = self.visitors.flow(&meta);
+                let tuple = self.visitors.tuple(&meta);
                 return self
                     .visitors
                     .associations
-                    .carry(now, &flow, true, datagram)
+                    .carry(now, &tuple, true, datagram)
                     .map_or(Verdict::Drop(DropReason::Unroutable), carried);
             }
             Err(HeaderError::UnsupportedVersion) => {
@@ -388,8 +390,8 @@ impl Classifier {
         header: &LongHeader<'_>,
         datagram: &[u8],
     ) -> Option<Verdict> {
-        let flow = self.visitors.flow(&meta);
-        let live = self.visitors.associations.live(&flow)?;
+        let tuple = self.visitors.tuple(&meta);
+        let live = self.visitors.associations.live(&tuple)?;
         if header.packet_type == PacketType::Initial {
             if datagram.len() < MIN_INITIAL_DATAGRAM {
                 return Some(Verdict::Drop(DropReason::UndersizedInitial));
@@ -405,7 +407,7 @@ impl Classifier {
         }
         self.visitors
             .associations
-            .carry(now, &flow, false, datagram)
+            .carry(now, &tuple, false, datagram)
             .map(carried)
     }
 
@@ -421,7 +423,7 @@ impl Classifier {
         datagram: &[u8],
     ) -> Verdict {
         let associations = &self.visitors.associations;
-        let key = self.visitors.flow(meta);
+        let key = self.visitors.tuple(meta);
         let reply = InitialReply {
             version: header.version,
             original_dcid: ConnectionId::new(header.dcid),
@@ -533,7 +535,7 @@ impl Classifier {
         datagram: &[u8],
     ) -> Verdict {
         let hostname = hello.public_hostname();
-        let live = self.visitors.associations.live(&self.visitors.flow(&meta));
+        let live = self.visitors.associations.live(&self.visitors.tuple(&meta));
         if live.is_some_and(|live| live.hostname != *hostname) {
             self.count(DropReason::ServerNameChanged, held.len() as u64);
             return Verdict::Drop(DropReason::ServerNameChanged);

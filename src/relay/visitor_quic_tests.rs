@@ -18,7 +18,9 @@ use super::shared_socket::{
 };
 use super::tunnel_router::TunnelRouter;
 use super::tunnel_router::tests::TunnelConnectionFixture;
-use super::visitor_quic::{AssociationTableLimits, FlowKey, InitialReply, VisitorAssociations};
+use super::visitor_quic::{
+    AssociationTableLimits, InitialReply, VisitorAssociations, VisitorTuple,
+};
 use crate::quic_initial::Version;
 use crate::quic_initial::test_support::{ClientPacket, crypto_frame, padded, quic_client_hello};
 use crate::tunnel::{
@@ -249,8 +251,8 @@ fn visitor(port: u16) -> SocketAddr {
     SocketAddr::from(([192, 0, 2, 1], port))
 }
 
-fn key(from: SocketAddr) -> FlowKey {
-    FlowKey {
+fn key(from: SocketAddr) -> VisitorTuple {
+    VisitorTuple {
         local: SocketAddr::new(LOCAL_IP, 443),
         remote: from,
     }

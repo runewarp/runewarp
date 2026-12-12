@@ -325,3 +325,43 @@ impl std::fmt::Debug for EndpointAssociation {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_datagrams_are_capped_by_context_count() {
+        let now = Instant::now();
+        let mut early = EarlyDatagrams::default();
+        for context in 1..=300 {
+            early.hold(now, context, Bytes::from_static(b"early"));
+        }
+        assert_eq!(early.datagrams, 256);
+        assert!(early.take(257).is_empty());
+
+        // An open makes room for another context.
+        assert_eq!(early.take(1), ["early"]);
+        early.hold(now, 257, Bytes::from_static(b"next"));
+        assert_eq!(early.take(257), ["next"]);
+    }
+
+    #[test]
+    fn early_datagrams_are_capped_by_bytes() {
+        let now = Instant::now();
+        let mut early = EarlyDatagrams::default();
+        let payload = Bytes::from(vec![0; 1_024]);
+        // 8 KiB per context, so 1 MiB is full after 128 of the 256 contexts.
+        for context in 1..=200 {
+            for _ in 0..8 {
+                early.hold(now, context, payload.clone());
+            }
+        }
+        assert_eq!((early.datagrams, early.bytes), (1_024, 1024 * 1024));
+        assert_eq!(early.take(128).len(), 8);
+        assert!(early.take(129).is_empty());
+
+        early.hold(now, 129, payload);
+        assert_eq!(early.take(129).len(), 1);
+    }
+}

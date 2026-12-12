@@ -69,6 +69,9 @@ async fn a_candidate_offers_credit_only_once_released() {
             .is_err()
     );
     assert_eq!(budget.available_permits(), 4);
+    // Credit does not gate Visitor associations: a candidate can be given one at once, and it
+    // waits for the join.
+    assert!(relay.accepts_associations());
 
     endpoint.release_credit();
     let _visitor = relay

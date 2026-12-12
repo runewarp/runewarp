@@ -13,6 +13,7 @@ use rustls::pki_types::CertificateDer;
 use tokio::net::lookup_host;
 
 use crate::acme::ManagedAcmeRuntime;
+use crate::endpoint::VisitorQuicLimits;
 use crate::hostname::PublicHostnameMap;
 use crate::relay_certificate::{RelayAcmeOptions, RelayCertificateController};
 use crate::runtime_log::{self, AcmeEvent, AcmeRole};
@@ -460,22 +461,35 @@ pub struct EndpointInstancePrep {
 impl EndpointInstancePrep {
     /// Validates Services and builds Terminate-mode TLS / Endpoint ACME state once.
     pub async fn prepare(config: &EndpointConfig) -> Result<Arc<Self>, EndpointStartupError> {
-        let effective = crate::fd_capacity::endpoint(config);
-        crate::runtime_log::endpoint_visitor_capacity(config.max_visitor_streams, effective);
-        Self::prepare_with_stream_limits(
-            config,
-            crate::endpoint::EndpointStreamLimits {
-                max_stream_handlers: effective,
-                ..crate::endpoint::EndpointStreamLimits::default()
-            },
-        )
-        .await
+        Self::prepare_with_visitor_quic(config, Vec::new(), VisitorQuicLimits::default()).await
     }
 
-    pub(crate) async fn prepare_with_stream_limits(
+    /// Like [`Self::prepare`] with a QUIC backend for each Service that has one, by Service
+    /// index. Config keys will supply them; until then only tests do. Associations get a share of
+    /// the file descriptors only when some Service has a QUIC backend.
+    pub(crate) async fn prepare_with_visitor_quic(
         config: &EndpointConfig,
-        stream_limits: crate::endpoint::EndpointStreamLimits,
+        quic_backends: Vec<Option<String>>,
+        visitor_quic: VisitorQuicLimits,
     ) -> Result<Arc<Self>, EndpointStartupError> {
+        let associations = if quic_backends.iter().any(Option::is_some) {
+            visitor_quic.max_associations
+        } else {
+            0
+        };
+        let effective = crate::fd_capacity::endpoint(config, associations);
+        crate::runtime_log::endpoint_visitor_capacity(
+            config.max_visitor_streams,
+            effective.visitor_streams,
+        );
+        let stream_limits = crate::endpoint::EndpointStreamLimits {
+            max_stream_handlers: effective.visitor_streams,
+            visitor_quic: VisitorQuicLimits {
+                max_associations: effective.visitor_associations,
+                ..visitor_quic
+            },
+            ..crate::endpoint::EndpointStreamLimits::default()
+        };
         if config.services.is_empty() {
             return Err(EndpointStartupError::InvalidSettings(
                 "endpoint config must include at least one Service".to_owned(),
@@ -493,7 +507,9 @@ impl EndpointInstancePrep {
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
         Ok(Arc::new(Self {
-            services: LiveServices::new(ServicesSnapshot::new(services, configs)),
+            services: LiveServices::new(
+                ServicesSnapshot::new(services, configs).with_quic_backends(quic_backends),
+            ),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,
@@ -2068,6 +2084,29 @@ mod tests {
             control: None,
             admission: crate::EndpointAdmission::Static,
             overrides: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_endpoint_with_a_quic_backend_budgets_for_associations() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let settings = acme_endpoint_settings(&tempdir, "app.example.test");
+        let limits = crate::endpoint::VisitorQuicLimits {
+            max_associations: 8,
+            ..crate::endpoint::VisitorQuicLimits::default()
+        };
+        for (quic_backend, associations) in [(None, 0), (Some("127.0.0.1:9".to_owned()), 8)] {
+            let instance = EndpointInstancePrep::prepare_with_visitor_quic(
+                &settings,
+                vec![quic_backend],
+                limits,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                instance.stream_budget().associations().available_permits(),
+                associations
+            );
         }
     }
 

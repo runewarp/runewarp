@@ -31,10 +31,15 @@ fn meta(from: SocketAddr, datagram: &[u8]) -> RecvMeta {
 }
 
 fn classifier(ids: &RelayConnectionIds) -> Classifier {
+    limited_classifier(ids, ClassifierLimits::default())
+}
+
+fn limited_classifier(ids: &RelayConnectionIds, limits: ClassifierLimits) -> Classifier {
     Classifier::new(
         ids.clone(),
         RelayHostname::try_from(RELAY).unwrap(),
-        ClassifierLimits::default(),
+        limits,
+        crate::fuzzing::refusing_visitors(),
     )
 }
 
@@ -247,12 +252,12 @@ fn step_5_drops_and_counts_visitor_initials() {
         );
         assert_eq!(
             classify(&mut classifier, now, source(1), &datagrams[1]),
-            Verdict::Drop(DropReason::VisitorNotCarried)
+            Verdict::Drop(DropReason::VisitorNotAuthorized)
         );
     }
 
     // Both datagrams of each Visitor's ClientHello are dropped.
-    assert_eq!(classifier.dropped(DropReason::VisitorNotCarried), 4);
+    assert_eq!(classifier.dropped(DropReason::VisitorNotAuthorized), 4);
 }
 
 #[test]
@@ -434,7 +439,7 @@ fn expiring_a_finished_flow_leaves_younger_flows_alone() {
     let later = now + Duration::from_millis(1010);
     assert_eq!(
         classify(&mut classifier, later, source(2), &younger[1]),
-        Verdict::Drop(DropReason::VisitorNotCarried)
+        Verdict::Drop(DropReason::VisitorNotAuthorized)
     );
     assert_eq!(classifier.dropped(DropReason::ReassemblyExpired), 0);
 }
@@ -442,9 +447,8 @@ fn expiring_a_finished_flow_leaves_younger_flows_alone() {
 #[test]
 fn charges_buffered_crypto_data_to_the_reassembly_byte_cap() {
     let ids = RelayConnectionIds::generate();
-    let mut classifier = Classifier::new(
-        ids,
-        RelayHostname::try_from(RELAY).unwrap(),
+    let mut classifier = limited_classifier(
+        &ids,
         ClassifierLimits {
             max_reassemblies: 16,
             max_reassembly_bytes: 20 * 1024,
@@ -471,9 +475,8 @@ fn charges_buffered_crypto_data_to_the_reassembly_byte_cap() {
 #[test]
 fn finished_flows_do_not_pile_up_outside_the_entry_cap() {
     let ids = RelayConnectionIds::generate();
-    let mut classifier = Classifier::new(
-        ids,
-        RelayHostname::try_from(RELAY).unwrap(),
+    let mut classifier = limited_classifier(
+        &ids,
         ClassifierLimits {
             max_reassemblies: 2,
             max_reassembly_bytes: 64 * 1024,
@@ -490,7 +493,7 @@ fn finished_flows_do_not_pile_up_outside_the_entry_cap() {
         );
         assert_eq!(
             classify(&mut classifier, now, source(port), &hello[1]),
-            Verdict::Drop(DropReason::VisitorNotCarried)
+            Verdict::Drop(DropReason::VisitorNotAuthorized)
         );
     }
 
@@ -500,9 +503,8 @@ fn finished_flows_do_not_pile_up_outside_the_entry_cap() {
 #[test]
 fn bounds_reassembly_across_flows_by_evicting_the_oldest() {
     let ids = RelayConnectionIds::generate();
-    let mut classifier = Classifier::new(
-        ids,
-        RelayHostname::try_from(RELAY).unwrap(),
+    let mut classifier = limited_classifier(
+        &ids,
         ClassifierLimits {
             max_reassemblies: 2,
             max_reassembly_bytes: 64 * 1024,
@@ -526,7 +528,7 @@ fn bounds_reassembly_across_flows_by_evicting_the_oldest() {
     for flow in &flows[1..] {
         assert_eq!(
             classify(&mut classifier, now, source(1), &flow[1]),
-            Verdict::Drop(DropReason::VisitorNotCarried)
+            Verdict::Drop(DropReason::VisitorNotAuthorized)
         );
     }
     assert_eq!(
@@ -538,9 +540,8 @@ fn bounds_reassembly_across_flows_by_evicting_the_oldest() {
 #[test]
 fn bounds_reassembly_across_flows_by_bytes() {
     let ids = RelayConnectionIds::generate();
-    let mut classifier = Classifier::new(
-        ids,
-        RelayHostname::try_from(RELAY).unwrap(),
+    let mut classifier = limited_classifier(
+        &ids,
         ClassifierLimits {
             max_reassemblies: 16,
             max_reassembly_bytes: 4500,
@@ -567,9 +568,8 @@ fn bounds_reassembly_across_flows_by_bytes() {
 #[test]
 fn bounds_tunnel_routes_by_evicting_the_oldest() {
     let ids = RelayConnectionIds::generate();
-    let mut classifier = Classifier::new(
-        ids,
-        RelayHostname::try_from(RELAY).unwrap(),
+    let mut classifier = limited_classifier(
+        &ids,
         ClassifierLimits {
             max_tunnel_routes: 1,
             ..ClassifierLimits::default()
@@ -964,6 +964,7 @@ async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_ge
         socket,
         &ids,
         &RelayHostname::try_from(RELAY).unwrap(),
+        &crate::fuzzing::refusing_visitors().associations,
         peers.relay_config,
     )
     .unwrap();
@@ -982,7 +983,7 @@ async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_ge
         visitor.send_to(datagram, address).await.unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while shared.dropped(DropReason::VisitorNotCarried) < 4
+        while shared.dropped(DropReason::VisitorNotAuthorized) < 4
             || shared.dropped(DropReason::Unroutable) < 2
             || shared.dropped(DropReason::UnsupportedVersion) < 1
         {
@@ -1011,6 +1012,7 @@ async fn a_tunnel_only_socket_keeps_direct_quinn_ownership() {
         super::shared_socket::SocketRole::TunnelOnly,
         &ids,
         &RelayHostname::try_from(RELAY).unwrap(),
+        &crate::fuzzing::refusing_visitors().associations,
         peers.relay_config,
     )
     .unwrap();

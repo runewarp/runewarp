@@ -11,10 +11,12 @@ use web_transport_quinn::{ClientError, Session};
 
 use crate::RelayHostname;
 
+use super::association::AssociationLimits;
 use super::control::{
     ControlMessage, ControlRead, KIND_CONTROL, KIND_VISITOR_TCP, kind_prefix, read_control,
     read_varint,
 };
+use super::endpoint_association::{EndpointAssociation, EndpointAssociations, receive_datagrams};
 use super::events::{RelayRuntimeGeneration, TunnelEventState};
 use super::stream::{EndpointTunnelStream, TunnelStream, VisitorRecv, VisitorSend};
 use super::{
@@ -59,6 +61,10 @@ pub struct EndpointTunnel {
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
     credit_release: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    associations: Arc<EndpointAssociations>,
+    assigned_associations: mpsc::Receiver<EndpointAssociation>,
+    _association_writer: OwnedTask,
 }
 
 /// Control-stream state the handle, its tasks and withdrawal share.
@@ -124,6 +130,7 @@ impl EndpointTunnel {
         stream_budget: Arc<Semaphore>,
         observer: Arc<dyn Fn(bool) + Send + Sync>,
         credit_gauges: crate::metrics::CreditGauges,
+        association_limits: AssociationLimits,
         expected_generation: Option<RelayRuntimeGeneration>,
     ) -> Result<Self, TunnelError> {
         Self::establish_internal(
@@ -134,6 +141,7 @@ impl EndpointTunnel {
                 budget_observer: Some(observer),
                 credit_gauges,
                 expected_generation,
+                association_limits,
                 ..EstablishOptions::default()
             },
         )
@@ -152,6 +160,28 @@ impl EndpointTunnel {
             stream_budget,
             EstablishOptions {
                 timing,
+                ..EstablishOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::establish_with_timing`] with explicit context-ID bounds.
+    #[cfg(test)]
+    pub(crate) async fn establish_with_association_limits(
+        connection: quinn::Connection,
+        relay_hostname: &RelayHostname,
+        stream_budget: Arc<Semaphore>,
+        timing: TunnelTiming,
+        association_limits: AssociationLimits,
+    ) -> Result<Self, TunnelError> {
+        Self::establish_internal(
+            connection,
+            relay_hostname,
+            stream_budget,
+            EstablishOptions {
+                timing,
+                association_limits,
                 ..EstablishOptions::default()
             },
         )
@@ -190,6 +220,7 @@ impl EndpointTunnel {
             budget_observer,
             credit_gauges,
             expected_generation,
+            association_limits,
         } = options;
         // One absolute window covers CONNECT, the control stream and the first snapshot.
         let deadline = Instant::now() + timing.initial_state_deadline;
@@ -234,13 +265,24 @@ impl EndpointTunnel {
         let (state_sender, state) = watch::channel(initial);
         let (hint_sender, hint) = watch::channel(ReplacementHint {
             generation: initial.hinted_replacement(),
+            exhausted: false,
         });
+        let (associations, association_lines, assigned_associations) =
+            EndpointAssociations::new(session.clone(), association_limits);
+        // Not owned: it must see the connection end to release every association.
+        tokio::spawn(receive_datagrams(associations.clone()));
         let control_task = OwnedTask::spawn(follow_control(
             control_reader,
             session.clone(),
             state_sender,
             hint_sender,
             signals.clone(),
+            associations.clone(),
+        ));
+        let control = Arc::new(Mutex::new(control));
+        let association_writer = OwnedTask::spawn(write_association_control(
+            control.clone(),
+            association_lines,
         ));
 
         // Intake never waits for handlers. Every queued stream owns a budget permit, which
@@ -278,11 +320,15 @@ impl EndpointTunnel {
             hint,
             assigned,
             signals,
-            control: Arc::new(Mutex::new(control)),
+            control,
             _control_reader: control_task,
             credits,
             _session: session_task,
             credit_release,
+            #[cfg(test)]
+            associations,
+            assigned_associations,
+            _association_writer: association_writer,
         })
     }
 
@@ -303,6 +349,23 @@ impl EndpointTunnel {
             stream = self.assigned.recv() => stream,
             _ = self.connection.closed() => None,
         }
+    }
+
+    /// Wait for the next Visitor the Relay assigned to this connection, over either transport.
+    /// Returns `None` once the connection closes.
+    pub(crate) async fn accept_visitor(&mut self) -> Option<EndpointVisitor> {
+        tokio::select! {
+            stream = self.assigned.recv() => stream.map(EndpointVisitor::Stream),
+            association = self.assigned_associations.recv() => {
+                association.map(EndpointVisitor::Association)
+            }
+            _ = self.connection.closed() => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_early_datagrams(&self) -> usize {
+        self.associations.held_early()
     }
 
     /// Withdraw this connection from placement and close it.
@@ -447,6 +510,15 @@ struct EstablishOptions {
     credit_gauges: crate::metrics::CreditGauges,
     /// Candidate attempts require the first snapshot to name this generation.
     expected_generation: Option<RelayRuntimeGeneration>,
+    association_limits: AssociationLimits,
+}
+
+/// One Visitor the Relay assigned to an Endpoint connection.
+pub(crate) enum EndpointVisitor {
+    /// A TCP Visitor's Tunnel stream.
+    Stream(EndpointTunnelStream),
+    /// A QUIC Visitor's association.
+    Association(EndpointAssociation),
 }
 
 /// The replacement hint an Endpoint may act on for one connection.
@@ -457,6 +529,9 @@ struct EstablishOptions {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReplacementHint {
     pub generation: Option<RelayRuntimeGeneration>,
+    /// The Relay has used this connection's last Visitor-association context ID. The Endpoint
+    /// withdraws the connection and opens another, while its existing associations keep running.
+    pub exhausted: bool,
 }
 
 /// How placement withdrawal on one connection ended.
@@ -541,7 +616,13 @@ async fn open_control(
                 return Ok((session, send, recv, state));
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
-            ControlRead::Message(ControlMessage::Drain | ControlMessage::Withdraw) => {
+            ControlRead::Message(
+                ControlMessage::Drain
+                | ControlMessage::Withdraw
+                | ControlMessage::AssociationOpen { .. }
+                | ControlMessage::AssociationReject { .. }
+                | ControlMessage::AssociationClose { .. },
+            ) => {
                 let reason = "unexpected-control-message";
                 break (reason, TunnelError::Incompatible(reason));
             }
@@ -576,6 +657,7 @@ async fn follow_control(
     state: watch::Sender<TunnelEventState>,
     hint: watch::Sender<ReplacementHint>,
     signals: Arc<Signals>,
+    associations: Arc<EndpointAssociations>,
 ) {
     let mut line = Vec::new();
     let reason = loop {
@@ -593,7 +675,24 @@ async fn follow_control(
             ControlRead::Message(ControlMessage::Drain) => {
                 signals.drain.send_replace(true);
             }
-            ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
+            ControlRead::Message(
+                ControlMessage::Withdraw | ControlMessage::AssociationReject { .. },
+            ) => break "unexpected-control-message",
+            ControlRead::Message(ControlMessage::AssociationOpen { context, hostname }) => {
+                match associations.open(context, hostname) {
+                    Ok(last) => {
+                        if last {
+                            hint.send_modify(|hint| hint.exhausted = true);
+                        }
+                    }
+                    Err(_) => break "association-out-of-order",
+                }
+            }
+            ControlRead::Message(ControlMessage::AssociationClose { context, .. }) => {
+                if associations.close(context).is_err() {
+                    break "association-out-of-order";
+                }
+            }
             ControlRead::Message(ControlMessage::Unknown) => {}
             ControlRead::Invalid(error) => break error.as_str(),
             ControlRead::Ended | ControlRead::Failed => {
@@ -607,6 +706,21 @@ async fn follow_control(
     };
     let _ = signals.protocol_error.set(reason);
     session.close(CLOSE_PROTOCOL, reason.as_bytes());
+}
+
+/// Write the association lines the Endpoint queues, one whole line at a time under the control
+/// stream's lock.
+async fn write_association_control(
+    control: Arc<Mutex<VisitorSend>>,
+    mut lines: mpsc::Receiver<ControlMessage>,
+) {
+    while let Some(message) = lines.recv().await {
+        let line = message.encode();
+        if control.lock().await.write_all(&line).await.is_err() {
+            // The control stream failed: the reader closes the connection.
+            return;
+        }
+    }
 }
 
 /// Offer credit and accept Relay-opened streams until the session ends, then close it.

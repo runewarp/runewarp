@@ -16,6 +16,10 @@
 //! validated, it joins as a second active connection and both carry Visitors. When the primary
 //! ends, the joined connection takes over without a reconnect. Candidates never count toward
 //! convergence or readiness, and an unvalidated one never carries a Visitor.
+//!
+//! A connection whose Visitor-association context IDs ran out withdraws itself. The worker then
+//! opens another one at once, without backoff and toward any Relay runtime, and joins it the same
+//! way while the exhausted connection finishes its Visitors.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -225,6 +229,7 @@ where
 
         match run_result {
             Ok(()) => return Ok(()),
+            Err(end) if end.is_exhausted() => continue,
             Err(end) => {
                 let delay = backoff.next_delay();
                 let delay_secs = display_delay_secs(delay);
@@ -252,6 +257,17 @@ struct Active {
     hints: watch::Receiver<ReplacementHint>,
     /// False once the hint sender dropped, when the control stream ends: the last hint stands.
     hints_live: bool,
+    /// Whether exhaustion already started one immediate dial. Later ones back off.
+    redialed: bool,
+}
+
+/// What the primary wants a further connection to reach.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Target {
+    /// The Relay runtime its replacement hint names.
+    Generation(RelayRuntimeGeneration),
+    /// Any Relay runtime: the primary ran out of context IDs.
+    Any,
 }
 
 impl Active {
@@ -266,17 +282,18 @@ impl Active {
             _carrying_credit: carrying_credit,
             hints,
             hints_live: true,
+            redialed: false,
         }
     }
 
-    fn hinted_generation(&self) -> Option<RelayRuntimeGeneration> {
-        self.hints.borrow().generation
-    }
-
-    /// Whether the current hint still names `target`. Checked at join, since the hint may have
+    /// The further connection this one wants now. Checked again at join, since the hint may have
     /// changed while the candidate completed.
-    fn still_hints(&self, target: RelayRuntimeGeneration) -> bool {
-        self.hinted_generation() == Some(target)
+    fn wants(&self) -> Option<Target> {
+        let hint = self.hints.borrow();
+        if hint.exhausted {
+            return Some(Target::Any);
+        }
+        hint.generation.map(Target::Generation)
     }
 }
 
@@ -293,14 +310,14 @@ enum Candidate {
     Idle,
     /// Waiting out the jittered delay before the next attempt toward `target`.
     Waiting {
-        target: RelayRuntimeGeneration,
+        target: Target,
         delay: Pin<Box<tokio::time::Sleep>>,
         /// Whether an attempt toward `target` has already started and been logged.
         started: bool,
     },
     /// An attempt toward `target` is in flight.
     Warming {
-        target: RelayRuntimeGeneration,
+        target: Target,
         attempt: BoxFuture<'static, TunnelAttemptOutcome>,
     },
 }
@@ -323,7 +340,7 @@ impl Candidate {
         }
     }
 
-    fn target(&self) -> Option<RelayRuntimeGeneration> {
+    fn target(&self) -> Option<Target> {
         match self {
             Self::Idle => None,
             Self::Waiting { target, .. } | Self::Warming { target, .. } => Some(*target),
@@ -405,7 +422,12 @@ where
                 let _ = withdrawal.begin_graceful();
             }
         }
-        self.reconcile(&mut candidate, &primary, joined.is_some(), shutdown_started);
+        self.reconcile(
+            &mut candidate,
+            &mut primary,
+            joined.is_some(),
+            shutdown_started,
+        );
 
         loop {
             let is_active = !matches!(candidate, Candidate::Idle);
@@ -416,8 +438,15 @@ where
                 biased;
                 result = &mut primary.run => {
                     let Some(next) = joined.take() else {
-                        // No other active connection: the ordinary reconnect runs.
+                        // No other active connection: the ordinary reconnect runs, at once when
+                        // the connection ended only because its context IDs ran out.
                         candidate.abort(self.configured_relay_addr, "primary-lost");
+                        let result = match primary.wants() {
+                            Some(Target::Any) if !shutdown_started => {
+                                Err(TunnelConnectionEnd::exhausted())
+                            }
+                            _ => result,
+                        };
                         return protocol_failure.map_or(result, Err);
                     };
                     keep_protocol_failure(&mut protocol_failure, result);
@@ -425,12 +454,12 @@ where
                         crate::runtime_log::endpoint_tunnel_handed_over(self.configured_relay_addr);
                     }
                     primary = next;
-                    self.reconcile(&mut candidate, &primary, false, shutdown_started);
+                    self.reconcile(&mut candidate, &mut primary, false, shutdown_started);
                 }
                 result = finished(&mut joined), if has_joined => {
                     joined = None;
                     keep_protocol_failure(&mut protocol_failure, result);
-                    self.reconcile(&mut candidate, &primary, false, shutdown_started);
+                    self.reconcile(&mut candidate, &mut primary, false, shutdown_started);
                 }
                 mode = instance.wait_started(), if !shutdown_started => {
                     shutdown_started = true;
@@ -461,7 +490,7 @@ where
                     } else {
                         // Re-adopted: the standing hint may start a candidate again.
                         logged_retiring = false;
-                        self.reconcile(&mut candidate, &primary, has_joined, shutdown_started);
+                        self.reconcile(&mut candidate, &mut primary, has_joined, shutdown_started);
                     }
                 }
                 changed = primary.hints.changed(), if primary.hints_live => {
@@ -469,19 +498,22 @@ where
                         primary.hints_live = false;
                         continue;
                     }
-                    self.reconcile(&mut candidate, &primary, has_joined, shutdown_started);
+                    self.reconcile(&mut candidate, &mut primary, has_joined, shutdown_started);
                 }
                 event = candidate.progress(), if is_active => match event {
                     CandidateEvent::DelayElapsed => {
                         if let Some(target) = candidate.target() {
-                            crate::runtime_log::endpoint_tunnel_candidate_starting(
-                                self.configured_relay_addr,
-                                &target.to_string(),
-                            );
-                            candidate = Candidate::Warming {
-                                target,
-                                attempt: self.dial.establish_candidate(self.address.clone(), target),
+                            let attempt = match target {
+                                Target::Generation(generation) => {
+                                    crate::runtime_log::endpoint_tunnel_candidate_starting(
+                                        self.configured_relay_addr,
+                                        &generation.to_string(),
+                                    );
+                                    self.dial.establish_candidate(self.address.clone(), generation)
+                                }
+                                Target::Any => self.dial.establish(self.address.clone()),
                             };
+                            candidate = Candidate::Warming { target, attempt };
                         }
                     }
                     CandidateEvent::Attempted(outcome) => {
@@ -521,14 +553,14 @@ where
                 if !self.allows_candidates(shutdown_started) {
                     return None;
                 }
-                if !primary.still_hints(target) {
+                if primary.wants() != Some(target) {
                     *candidate = waiting(target, self.candidate_backoff.next_delay(), true);
                     return None;
                 }
                 crate::runtime_log::endpoint_tunnel_candidate_joined(
                     self.configured_relay_addr,
                     resolved_relay_addr,
-                    &target.to_string(),
+                    &generation.to_string(),
                 );
                 self.candidate_backoff.reset_after_connected();
                 // Starting the run releases the candidate's credit.
@@ -576,31 +608,36 @@ where
             && self.control.maintenance_intent() == MaintenanceIntent::Maintain
     }
 
-    /// Make the candidate follow the primary's hint: none, the same target (a no-op), or a new
-    /// target. No candidate starts while a second connection is already active.
+    /// Make the candidate follow what the primary wants: nothing, the same target (a no-op), or a
+    /// new target. No candidate starts while a second connection is already active, so one that
+    /// exhausts its own context IDs beside an exhausted primary waits for that primary to end.
     fn reconcile(
         &mut self,
         candidate: &mut Candidate,
-        primary: &Active,
+        primary: &mut Active,
         has_joined: bool,
         shutdown_started: bool,
     ) {
         let allowed = self.allows_candidates(shutdown_started);
-        let hint = primary.hinted_generation();
-        match (candidate.target(), hint.filter(|_| allowed)) {
+        let wanted = primary.wants();
+        match (candidate.target(), wanted.filter(|_| allowed)) {
             (None, None) => {}
             (Some(_), None) => candidate.abort(self.configured_relay_addr, "hint-withdrawn"),
-            (Some(current), Some(hint)) if current == hint => {}
-            (current, Some(hint)) => {
+            (Some(current), Some(target)) if current == target => {}
+            (current, Some(target)) => {
                 if current.is_some() {
                     candidate.abort(self.configured_relay_addr, "hint-changed");
                 }
                 if has_joined {
                     return;
                 }
+                if target == Target::Any && !std::mem::replace(&mut primary.redialed, true) {
+                    *candidate = waiting(target, Duration::ZERO, false);
+                    return;
+                }
                 // A new hint restarts the retry sequence from its first jittered window.
                 self.candidate_backoff.reset_after_connected();
-                *candidate = waiting(hint, self.candidate_backoff.next_delay(), false);
+                *candidate = waiting(target, self.candidate_backoff.next_delay(), false);
             }
         }
     }
@@ -633,7 +670,7 @@ fn keep_protocol_failure(
     }
 }
 
-fn waiting(target: RelayRuntimeGeneration, delay: Duration, started: bool) -> Candidate {
+fn waiting(target: Target, delay: Duration, started: bool) -> Candidate {
     Candidate::Waiting {
         target,
         delay: Box::pin(tokio::time::sleep(delay)),

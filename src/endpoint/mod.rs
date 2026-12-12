@@ -10,6 +10,7 @@ mod stream_limits;
 mod termination_tls;
 mod tunnel_attempt;
 mod tunnel_stream;
+mod visitor_association;
 
 pub(crate) use acme_hostnames::{
     AcmeTlsConfigs, EndpointAcmeRuntimes, acme_directory_client_config, prepare_acme_hostnames,
@@ -41,14 +42,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::tunnel::{
-    EndpointTunnel, EndpointTunnelStream, RelayRuntimeGeneration, ReplacementHint, TunnelError,
-    UnconfirmedDrain, WithdrawalOutcome,
+    EndpointTunnel, EndpointTunnelStream, EndpointVisitor, RelayRuntimeGeneration, ReplacementHint,
+    TunnelError, UnconfirmedDrain, WithdrawalOutcome,
 };
 use tokio::sync::watch;
 
-pub(crate) use self::stream_limits::{EndpointStreamBudget, EndpointStreamLimits};
+pub(crate) use self::stream_limits::{
+    EndpointStreamBudget, EndpointStreamLimits, VisitorQuicLimits,
+};
 pub(crate) use self::termination_tls::TerminationTlsConfigs;
 use self::tunnel_stream::TunnelConnectionStreamHandler;
+use self::visitor_association::VisitorAssociationHandler;
 use crate::{
     EndpointTlsMode, HANDSHAKE_TIMEOUT, ServiceConfig,
     quic::with_handshake_timeout,
@@ -101,6 +105,7 @@ pub struct Endpoint {
     endpoint: quinn::Endpoint,
     connection: EndpointTunnel,
     tunnel_stream_handler: TunnelConnectionStreamHandler,
+    association_handler: VisitorAssociationHandler,
 }
 
 #[derive(Debug)]
@@ -278,13 +283,15 @@ impl Endpoint {
                 })
             },
             stream_budget.metrics().credit_gauges(),
+            stream_budget.limits().visitor_quic.contexts,
             expected_generation,
         )
         .await
         .map_err(EndpointConnectError::Tunnel)?;
         let tunnel_stream_handler =
-            TunnelConnectionStreamHandler::new(services, stream_budget.limits())
+            TunnelConnectionStreamHandler::new(services.clone(), stream_budget.limits())
                 .with_metrics(stream_budget.metrics().clone());
+        let association_handler = VisitorAssociationHandler::new(services, stream_budget);
 
         let endpoint = endpoint_guard
             .disarm()
@@ -293,6 +300,7 @@ impl Endpoint {
             endpoint,
             connection,
             tunnel_stream_handler,
+            association_handler,
         })
     }
 
@@ -350,8 +358,8 @@ impl Endpoint {
     }
 
     pub async fn run(mut self) -> Result<(), quinn::ConnectionError> {
-        while let Some(stream) = self.connection.accept_tunnel_stream().await {
-            self.spawn_stream_handler(stream);
+        while let Some(visitor) = self.connection.accept_visitor().await {
+            self.spawn_visitor_handler(visitor);
         }
         Err(self.connection.closed().await)
     }
@@ -389,6 +397,9 @@ impl Endpoint {
     /// Graceful withdraws this connection from placement while continuing to accept Visitors the
     /// Relay committed first, and returns the withdrawal outcome. The shared graceful deadline
     /// or a later Fast escalation closes the connection with an unconfirmed drain.
+    ///
+    /// Running out of context IDs withdraws the connection the same way, without a deadline until
+    /// `shutdown` starts: its Visitors finish here while the address worker runs a fresh one.
     pub async fn run_with_shutdown(
         mut self,
         shutdown: &OrderlyShutdown,
@@ -397,7 +408,9 @@ impl Endpoint {
         self.connection.release_credit();
         let closed = self.connection.closed();
         tokio::pin!(closed);
+        let mut hint = self.connection.replacement_hint();
         let mut accepting = true;
+        let mut shutting_down = false;
         let mut withdrawal = None;
         loop {
             let withdrawing = withdrawal.is_some();
@@ -407,7 +420,7 @@ impl Endpoint {
                 outcome = async {
                     withdrawal.as_mut().expect("withdrawal started").await
                 }, if withdrawing => outcome,
-                _ = shutdown.wait_for_fast(), if withdrawing => {
+                _ = shutdown.wait_for_fast(), if shutting_down => {
                     WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::FastShutdown)
                 }
                 _ = async {
@@ -415,12 +428,13 @@ impl Endpoint {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                }, if withdrawing => WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::Deadline),
-                mode = shutdown.wait_started(), if !withdrawing => {
+                }, if shutting_down => WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::Deadline),
+                mode = shutdown.wait_started(), if !shutting_down => {
                     if mode == ShutdownMode::Graceful
                         && !shutdown.graceful_shutdown_duration().is_zero()
                     {
-                        withdrawal = Some(Box::pin(self.connection.withdrawal()));
+                        shutting_down = true;
+                        withdrawal.get_or_insert_with(|| Box::pin(self.connection.withdrawal()));
                         continue;
                     }
                     crate::runtime_log::endpoint_graceful_shutdown_closing_tunnel_connection();
@@ -429,9 +443,13 @@ impl Endpoint {
                     return Ok(None);
                 }
                 error = &mut closed, if !withdrawing => return Err(error),
-                stream = self.connection.accept_tunnel_stream(), if accepting => {
-                    match stream {
-                        Some(stream) => self.spawn_stream_handler(stream),
+                true = async { hint.wait_for(|hint| hint.exhausted).await.is_ok() }, if !withdrawing => {
+                    withdrawal = Some(Box::pin(self.connection.withdrawal()));
+                    continue;
+                }
+                visitor = self.connection.accept_visitor(), if accepting => {
+                    match visitor {
+                        Some(visitor) => self.spawn_visitor_handler(visitor),
                         None => accepting = false,
                     }
                     continue;
@@ -447,6 +465,16 @@ impl Endpoint {
             self.connection.close();
             tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
             return Ok(Some(outcome));
+        }
+    }
+
+    fn spawn_visitor_handler(&self, visitor: EndpointVisitor) {
+        match visitor {
+            EndpointVisitor::Stream(stream) => self.spawn_stream_handler(stream),
+            // The association ends with its Tunnel connection, and the task with it.
+            EndpointVisitor::Association(association) => {
+                tokio::spawn(self.association_handler.clone().handle(association));
+            }
         }
     }
 

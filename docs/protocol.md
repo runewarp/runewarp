@@ -9,7 +9,7 @@ This document describes Runewarp's wire behavior and runtime invariants.
 | `visitor-listeners` (default `["0.0.0.0:443", "[::]:443"]`/tcp) | Visitor TLS | Read ClientHello, extract SNI, and route raw bytes without terminating customer TLS |
 | `visitor-listeners` (same TCP listeners) | Relay ACME for `hostname` | Terminate only when SNI matches `hostname` and ALPN is `acme-tls/1` |
 | `tunnel-listeners` (default `["0.0.0.0:443", "[::]:443"]`/udp) | Endpoint **Tunnel connections** | HTTP/3 over QUIC/TLS with ALPN `h3` |
-| `tunnel-listeners` (same UDP sockets) | Visitor QUIC | Read the Initial's SNI without decrypting past it, then drop until Visitor QUIC is carried ([Tunnel socket demux](#tunnel-socket-demux)) |
+| `tunnel-listeners` (same UDP sockets) | Visitor QUIC | Read the Initial's SNI without decrypting past it, then carry the Visitor's UDP payloads through a Tunnel that takes Visitor QUIC ([Visitor associations](#visitor-associations)). No configuration key lets a Tunnel take it yet, so every Visitor Initial drops |
 | `http-redirect-listeners` (opt-in)/tcp | Plaintext HTTP/1.x | Answer locally with a redirect to HTTPS; never forward through a Tunnel ([HTTP redirect listener](#http-redirect-listener)) |
 
 `visitor-listeners` and `tunnel-listeners` are array-only keys accepting 1 to 8 distinct literal socket addresses (empty arrays are rejected; omitting either defaults to `["0.0.0.0:443", "[::]:443"]`). Optional `readiness-listeners`, `metrics-listeners` and `http-redirect-listeners` follow the same 1 to 8 address array rule. Every IPv6 listener sets `IPV6_V6ONLY` on every OS, so IPv4 and IPv6 wildcard listeners bind side by side without conflict and a lone IPv6 listener never accepts IPv4 or IPv4-mapped peer addresses. Each address owns a listener; every listener shares the same Relay authorization, Tunnel pools, runtime generation, and admission limits. Startup binds all mandatory addresses (Visitor, Tunnel, readiness, HTTP redirect) before accepting work. Only the implicit default `[::]:443` entry is skipped, with a warning, when the host has no usable IPv6 (address family unsupported or address unavailable); any other bind failure, including any explicit IPv6 bind failure or an address-in-use or permission error on the default IPv6 entry, releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
@@ -171,8 +171,8 @@ Every Tunnel listener socket is shared with Visitor QUIC. A demux classifies eac
 1. **Unsupported version.** A long header that is neither QUIC v1 nor v2 drops. A Tunnel connection is QUIC v1 only, so a v2 packet never reaches Quinn.
 2. **Relay-issued connection ID.** The Relay issues 16-byte connection IDs: 8 random bytes, then the first 8 bytes of HMAC-SHA256 over them under a key made fresh on every start. A short header whose first 16 DCID bytes validate, or a v1 long header whose DCID validates, goes to Quinn.
 3. **Tunnel handshake route.** A long header from a source address and original DCID that recently classified as Tunnel goes to Quinn. This covers retransmits of the client's first Initial and anything else it sends before it learns a Relay-issued connection ID. A route lasts 10 seconds, the handshake timeout. Each socket holds at most 4,096 routes, and a new one evicts the oldest.
-4. **Live Visitor association.** Not present yet: nothing carries Visitor QUIC.
-5. **Fresh Initial.** A datagram under 1,200 bytes drops. Otherwise its Initial packets are decrypted with the version's Initial keys and their CRYPTO frames reassembled until the ClientHello is complete, per source address and original DCID, for at most 4 datagrams, 16 KiB, 64 separate CRYPTO ranges and 1 second. Going past a limit drops every datagram held for it. A datagram that fails to decrypt or parse anywhere drops alone and leaves its flow as it was. The open reassemblies on one socket share caps of 4,096 entries and 8 MiB of held datagrams and buffered CRYPTO data, and the oldest is evicted first. Each Tunnel listener socket has its own caps. When the ClientHello SNI equals the Relay hostname and the version is v1, the buffered datagrams replay to Quinn in arrival order and create the route in step 3. Any other SNI is Visitor QUIC and drops. A 0-RTT, Handshake or Retry packet with no route drops.
+4. **Live Visitor association.** A packet on the full local and remote address of a live [Visitor association](#visitor-associations) goes to the Endpoint on it. An Initial datagram under 1,200 bytes drops, and so does a new ClientHello for another hostname. Both are covered under [Relay states](#relay-states).
+5. **Fresh Initial.** A datagram under 1,200 bytes drops. Otherwise its Initial packets are decrypted with the version's Initial keys and their CRYPTO frames reassembled until the ClientHello is complete, per source address and original DCID, for at most 4 datagrams, 16 KiB, 64 separate CRYPTO ranges and 1 second. Going past a limit drops every datagram held for it. A datagram that fails to decrypt or parse anywhere drops alone and leaves its flow as it was. The open reassemblies on one socket share caps of 4,096 entries and 8 MiB of held datagrams and buffered CRYPTO data, and the oldest is evicted first. Each Tunnel listener socket has its own caps. When the ClientHello SNI equals the Relay hostname and the version is v1, the buffered datagrams replay to Quinn in arrival order and create the route in step 3. Any other SNI is a new QUIC Visitor: the Relay [opens an association](#visitor-associations) and sends the buffered datagrams on it in arrival order, or drops them. A 0-RTT, Handshake or Retry packet with no route drops.
 6. **Everything else** drops, including a short header without a Relay-issued connection ID.
 
 Every drop is silent. The Relay sends no version negotiation, Retry or stateless reset toward a Visitor. Quinn can still send a stateless reset for a short header that carries a Relay-issued connection ID it no longer knows. An Endpoint that dials a Relay address under another hostname is classified as a Visitor and its handshake times out.
@@ -195,7 +195,7 @@ Every bidirectional stream after CONNECT starts with the WebTransport header (`0
 - a stream with a wrong or truncated WebTransport header is stopped with STOP_SENDING and finished, and is never delivered
 - the Relay opens bidirectional streams only for kinds that consume Visitor credit; every other Relay signal goes on the control stream
 
-Runewarp sends no datagrams. H3 Datagram SETTINGS reserve the capability for later Public QUIC work. When datagrams are used, the payload after the quarter stream ID starts with one varint context ID. Each Tunnel connection has one context namespace, the Relay allocates every ID and announces it on the control stream before use, ID `0` is reserved, and datagrams with an unknown or retired ID are dropped silently.
+H3 Datagrams carry [Visitor associations](#visitor-associations). Each datagram is the session ID `0`, one varint context ID and one Visitor UDP payload. `web-transport-quinn` writes the CONNECT stream ID where RFC 9297 has the Quarter Stream ID, which is the same value for stream `0`, and hands every datagram on the connection to its one session. Both need revisiting before a second HTTP/3 session shares a Tunnel connection.
 
 Session close codes are `0` for every orderly close and `1` for a protocol error, each with a short ASCII reason for logs. Every stream reset uses code `0`. The crate carries a session close in a CLOSE_WEBTRANSPORT_SESSION capsule and in the QUIC application close, mapped into the HTTP/3 error space (`0` maps to `0x52e4a40fa8db`). A failed establishment closes QUIC at once, so its code can arrive in the mapped QUIC close alone; peers read the same code from either. No peer acts on a received code. A close capsule or CONNECT stream end observed by either peer closes the whole Tunnel connection; the Endpoint's address worker reconnects, and no session is reopened on an existing connection. Connection loss ends the session, and Authorization revocation closes the connection at once with code `0`.
 
@@ -223,6 +223,65 @@ The Endpoint therefore re-advertises. After each Visitor permit release (both ha
 
 This is a bounded best-effort mitigation, not a transport fix. A transport free that lands after the window's last repeat, about 60 seconds after the connection's last permit release, can still strand one replacement credit until the next release. The window is removed once Quinn advertises single replacements itself ([#362](https://github.com/runewarp/runewarp/issues/362)).
 
+## Visitor associations
+
+A **Visitor association** carries one QUIC Visitor: one UDP flow between a Visitor address and a Relay address, on one Tunnel connection, to one UDP socket at the Endpoint ([ADR 0021](adr/0021-visitor-associations-over-tunnel-datagrams.md)). The Relay and the Endpoint forward UDP payloads whole, in both directions, and the Service's backend terminates QUIC and TLS. ECN marks are not carried, and the backend does not learn the Visitor's address.
+
+### Datagram format
+
+```text
+session ID 0 (varint) | context ID (varint) | Visitor UDP payload
+```
+
+Context IDs name associations within one Tunnel connection. The Relay allocates them from `1` upward and never reuses one, up to `2^30 - 1`, so a context ID takes at most 4 bytes. ID `0` is reserved.
+
+### Opening
+
+The Relay opens an association for a complete Visitor ClientHello in one step, without waiting:
+
+1. The Public hostname must map to a Tunnel that takes Visitor QUIC and whose `visitor-networks` admit the Visitor's UDP source.
+2. A Tunnel connection of that Tunnel is a candidate when it is not sealed, withdrawn or out of context IDs, and its session carries a datagram of the largest buffered Initial datagram plus 4 bytes. The candidate with the fewest live associations wins, with a round-robin tie-break.
+3. The association table must have room.
+4. The Relay queues `association_open` for its control writer, at most 1,024 association lines per connection, and sends the Visitor's datagrams after it. There is no accept.
+
+A Visitor that fails any step is dropped silently, and its next Initial tries again. This includes the first round trips after a Tunnel connection is established, until path MTU discovery raises the ceiling far enough, and the short moments when a Tunnel's set of connections is changing.
+
+The Endpoint accepts `association_open` only for the next context ID, and records it as its high-water mark. Any other ID is a protocol error. Datagrams can overtake their open on the wire, so the Endpoint holds datagrams above the mark: at most 8 for one context, 256 contexts and 1 MiB per connection, each for up to 1 second. Datagrams for any other context without a live association drop.
+
+The Endpoint then picks the Service that wins the hostname, as for [a Visitor stream](#endpoint-side-service-selection), and refuses with:
+
+| Reason | When |
+| --- | --- |
+| `no_service` | No Service matches, or the one that wins has no QUIC backend. There is no fallback to a Catch-all Service that has one |
+| `unavailable` | The session toward the Relay carries less than 1,204 bytes per datagram, the Endpoint is at its association budget, or no backend socket could be connected within 5 seconds |
+
+Otherwise it connects one UDP socket to the backend for this association alone. The budget is **16,384** associations per Endpoint instance, less when file descriptors are short. An Endpoint with no QUIC backend sets no descriptors aside.
+
+### Relay states
+
+| State | Ends | Caps |
+| --- | --- | --- |
+| **Unconfirmed**, from the open | 10 seconds after the open, whatever the traffic | 4,096 in total, 256 per source address |
+| **Confirmed**, from the Visitor's first short-header packet | After 60 seconds without a datagram in either direction | 65,536 in total |
+
+Confirmation is accounting only: the Relay cannot authenticate the packet. Traffic flows both ways in either state. Until confirmation the Relay keeps the QUIC version and the connection IDs of the Visitor's last ClientHello.
+
+The table is keyed by the full local and remote address and shared by every Tunnel listener socket. A packet on the tuple of a live association goes to it. The exception is the start of another connection: an Initial that decrypts under a connection ID the association has not seen is reassembled like any fresh Initial. The same SNI keeps the association, as after a backend's Retry. Another SNI, the Relay hostname included, drops.
+
+### Ending
+
+An association ends when either peer sends `association_close`, when the Endpoint rejects it, or when its Tunnel connection ends, and is then gone on both sides. Nothing tells the Visitor. The Endpoint closes an association after **60 seconds** without a datagram in either direction, and when its backend socket fails. A port-unreachable from the backend's host does not count as a failure, so a restarting backend keeps its Visitors.
+
+`association_reject` and `association_close` apply only to a live association of the connection that carries them. The Relay ignores any other, such as a reject that arrives after it retired the association. An `association_close` from the Relay for a context it never opened is a protocol error.
+
+A payload that does not fit the session's datagram ceiling drops alone and is counted on the side that dropped it. So does a datagram the Relay's UDP socket does not take at once.
+
+Associations count as Visitor work: the Relay sends `drain` on a connection only after its Visitor streams and associations ended.
+
+### Context-ID exhaustion
+
+After the last context ID the Relay places no new association on the connection. The Endpoint sees the same limit, opens a new Tunnel connection to the Relay address at once, without backoff, and [withdraws](#placement-withdrawal) the old one. Live associations and Visitor streams finish on the old connection.
+
 ## Tunnel control stream
 
 All Tunnel signaling runs on one **Tunnel control stream** inside the WebTransport session: kind `0x00`, opened by the Endpoint as its first stream after CONNECT. The Endpoint sends nothing first. The Relay admits the connection as soon as the control stream opens, then writes its first snapshot. There are no ordinary HTTP/3 requests and no HTTP/3 GOAWAY.
@@ -233,6 +292,9 @@ Messages are JSON Lines: one compact JSON object with a `type` field on each LF-
 {"type":"snapshot","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}
 {"type":"withdraw"}
 {"type":"drain"}
+{"type":"association_open","context":1,"hostname":"app.example.com"}
+{"type":"association_reject","context":1,"reason":"no_service"}
+{"type":"association_close","context":1,"reason":"idle"}
 ```
 
 | Message | Sender | Meaning |
@@ -240,6 +302,9 @@ Messages are JSON Lines: one compact JSON object with a `type` field on each LF-
 | `snapshot` | Relay | The Relay's full current state |
 | `drain` | Relay | Local Visitor work on this connection is done: [Relay drain](#stream-lifecycle) or [withdrawal](#placement-withdrawal) confirmation |
 | `withdraw` | Endpoint | [Placement withdrawal](#placement-withdrawal) |
+| `association_open` | Relay | A [Visitor association](#visitor-associations) for `hostname` uses `context` from now on |
+| `association_reject` | Endpoint | The Endpoint refuses the association: `no_service` or `unavailable` |
+| `association_close` | Either | The association ended; `reason` is informational |
 
 `generation` is required. The Relay mints a fresh UUIDv7 at every start and sends it in canonical form: 36 lowercase characters with hyphens (`8-4-4-4-12`), version 7, and the RFC 9562 variant. Uppercase, unhyphenated, braced, URN, and other-version forms are invalid. Endpoints compare generations for equality only. A UUIDv7 embeds its mint time, so a generation reveals when that Relay runtime started. `replacement_generation` is an optional **Replacement hint** with the same encoding. When present, it names another Relay runtime generation behind the same Relay address; absent means no hint. `null`, another JSON type, or an invalid encoding makes the snapshot malformed. Snapshots carry no configuration, addresses, or credentials.
 
@@ -251,11 +316,11 @@ The Endpoint offers zero Visitor credit until it receives a valid first snapshot
 
 ## Placement withdrawal
 
-An Endpoint withdraws one Tunnel connection from Visitor placement by sending `withdraw` on its control stream. Withdrawal is terminal and connection-scoped: it neither withdraws the Endpoint identity nor affects other Tunnel connections. It has two triggers: graceful Endpoint shutdown, and a Static Endpoint [config reload](configuration.md#endpoint-reload) that removes the connection's Relay address.
+An Endpoint withdraws one Tunnel connection from Visitor placement by sending `withdraw` on its control stream. Withdrawal is terminal and connection-scoped: it neither withdraws the Endpoint identity nor affects other Tunnel connections. It has three triggers: graceful Endpoint shutdown, a Static Endpoint [config reload](configuration.md#endpoint-reload) that removes the connection's Relay address, and the connection's last [context ID](#context-id-exhaustion).
 
 - **Commit:** the Relay commits the withdrawal when it reads the complete `withdraw` line. A partial line commits nothing.
-- **Placement commitment:** a Visitor commits to a connection when its WebTransport stream opens. That commitment and the withdrawal commit are serialized, so a Visitor either committed first and may finish, or is never placed there. After commit the Relay opens no new Visitor stream on the connection, even on credit it already holds; pending opens still waiting for credit end, and those Visitors are dropped without re-placement. Pool placement skips withdrawn members. Later Authorization changes or pool realignment never restore eligibility.
-- **Withdrawal quiescence:** the connection reaches **Withdrawal quiescence** when it is withdrawn with no committed Visitor stream left on the Relay. The Relay then sends `drain`. A withdrawal before any Visitor is immediately quiescent.
+- **Placement commitment:** a Visitor commits to a connection when its WebTransport stream opens, or its association is opened. That commitment and the withdrawal commit are serialized, so a Visitor either committed first and may finish, or is never placed there. After commit the Relay opens no new Visitor stream on the connection, even on credit it already holds; pending opens still waiting for credit end, and those Visitors are dropped without re-placement. Pool placement skips withdrawn members. Later Authorization changes or pool realignment never restore eligibility.
+- **Withdrawal quiescence:** the connection reaches **Withdrawal quiescence** when it is withdrawn with no committed Visitor stream and no live Visitor association left on the Relay. The Relay then sends `drain`. A withdrawal before any Visitor is immediately quiescent.
 - **Exactly once:** the Endpoint sends one `withdraw` per connection. A second one is a protocol error, and the Relay closes with session code `1`.
 - **Close:** the Relay closes the connection when it sees the Endpoint's session close, or with session code `0` a fixed **5 seconds** after it queued `drain` as a backstop, so an Endpoint that stops reading cannot hold the connection open. While the Relay itself shuts down, its graceful deadline bounds the close instead. Fast escalation still closes earlier.
 

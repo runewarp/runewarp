@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod listener_tests;
 
-mod admission;
+pub(crate) mod admission;
 mod authorization;
 mod config_reload;
 mod drain;
@@ -15,8 +15,13 @@ pub(crate) mod shared_socket;
 #[cfg(test)]
 mod shared_socket_tests;
 mod tunnel_pool;
-mod tunnel_router;
+pub(crate) mod tunnel_router;
 mod visitor_listener;
+pub(crate) mod visitor_quic;
+#[cfg(test)]
+mod visitor_quic_runtime_tests;
+#[cfg(test)]
+mod visitor_quic_tests;
 mod visitor_stream;
 
 pub use self::authorization::{AuthorizationSnapshot, RelayAuthorization};
@@ -37,7 +42,7 @@ use std::time::Duration;
 use self::drain::RelayDrain;
 use crate::metrics::{LabelValue as _, MetricsListener, RelayMetrics, TunnelRejectReason};
 use crate::trace_export::TracedStage;
-use crate::tunnel::{RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents};
+use crate::tunnel::{RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents, TunnelTiming};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
@@ -128,6 +133,9 @@ pub struct Relay {
     metrics_listeners: Vec<MetricsListener>,
     readiness_metric: AbortOnDrop,
     http_redirect: Option<HttpRedirectListeners>,
+    _association_expiry: AbortOnDrop,
+    #[cfg(test)]
+    visitor_associations: Arc<visitor_quic::VisitorAssociations>,
 }
 
 /// Owns a background task that must not outlive its Relay, even when `run` never starts or
@@ -603,6 +611,11 @@ impl Relay {
             tunnel_server_config(config.quic_server_config, &admission_policy.limits());
         // One key per start, shared by every socket's demux and Quinn.
         let connection_ids = shared_socket::RelayConnectionIds::generate();
+        // One association table, shared by every socket that carries Visitor QUIC.
+        let visitor_associations = visitor_quic::VisitorAssociations::new(
+            tunnel_router.clone(),
+            admission_policy.limits().visitor_associations,
+        );
         let mut tunnel_endpoints = Vec::new();
         for socket in tunnel_sockets {
             // Every Tunnel listener carries Visitor QUIC too until Visitor QUIC can listen
@@ -612,6 +625,7 @@ impl Relay {
                 shared_socket::SocketRole::Shared,
                 &connection_ids,
                 &config.relay_hostname,
+                &visitor_associations,
                 quic_server_config.clone(),
             ) {
                 Ok(endpoint) => tunnel_endpoints.push(endpoint),
@@ -652,6 +666,9 @@ impl Relay {
                 metrics_listeners.push(listener);
             }
         }
+        let association_expiry = AbortOnDrop(Some(tokio::spawn(
+            Arc::clone(&visitor_associations).run_expiry(),
+        )));
         let drain = RelayDrain::new();
         let authorization_adapter = RelayAuthorizationAdapter::new(
             config.relay_hostname.clone(),
@@ -676,6 +693,9 @@ impl Relay {
             metrics_listeners,
             readiness_metric,
             http_redirect,
+            _association_expiry: association_expiry,
+            #[cfg(test)]
+            visitor_associations,
         })
     }
 
@@ -853,6 +873,9 @@ impl Relay {
             metrics_listeners,
             readiness_metric,
             http_redirect,
+            _association_expiry,
+            #[cfg(test)]
+                visitor_associations: _,
         } = self;
         // Redirects never gate drain: the task stops accepting as soon as shutdown or drain
         // starts, and anything still running is aborted when the Relay stops.
@@ -1238,10 +1261,16 @@ async fn register_tunnel_connection(
         )
         .await?;
         // Establishment through the Endpoint's control stream has its own deadline.
-        RelayTunnel::establish(connection, relay_hostname, tunnel_events)
-            .await
-            .map(Arc::new)
-            .map_err(|error| (TunnelRejectReason::HandshakeFailed, error.to_string()))
+        RelayTunnel::establish_with(
+            connection,
+            relay_hostname,
+            tunnel_events,
+            TunnelTiming::default(),
+            admission_policy.limits().association_contexts,
+        )
+        .await
+        .map(Arc::new)
+        .map_err(|error| (TunnelRejectReason::HandshakeFailed, error.to_string()))
     }
     .await;
     drop(handshake_permit);

@@ -2,8 +2,8 @@
 //!
 //! A Tunnel listener socket can carry both Endpoint Tunnel connections and Visitor QUIC. Quinn
 //! runs on [`SharedSocket`], an abstract socket that reads the real UDP socket and passes Quinn
-//! only the datagrams [`Classifier`] assigns to it. Everything else is held for reassembly or
-//! dropped and counted. The Relay never sends version negotiation, Retry or stateless resets
+//! only the datagrams [`Classifier`] assigns to it. Everything else is carried on a Visitor
+//! association, held for reassembly, or dropped and counted. The Relay never sends version negotiation, Retry or stateless resets
 //! toward a Visitor, because Quinn never sees a Visitor's packets.
 //!
 //! Classification, first match wins (see ADR 0020):
@@ -11,9 +11,11 @@
 //! 1. A long header with a version other than QUIC v1 or v2 drops.
 //! 2. A Destination Connection ID the Relay issued goes to Quinn.
 //! 3. A long header on a Tunnel handshake route goes to Quinn.
-//! 4. Visitor associations are not carried yet.
+//! 4. A datagram on the tuple of a live Visitor association goes to that association, unless it is
+//!    the start of another connection whose ClientHello names another hostname, which drops.
 //! 5. A fresh Initial is reassembled until its ClientHello is complete. The Relay hostname as SNI
-//!    sends it to Quinn and opens a Tunnel handshake route; any other SNI is a Visitor.
+//!    sends it to Quinn and opens a Tunnel handshake route; any other SNI opens a Visitor
+//!    association.
 //! 6. Everything else drops.
 
 use std::collections::{HashMap, VecDeque};
@@ -29,11 +31,12 @@ use aws_lc_rs::{constant_time, hmac};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
 
-use crate::RelayHostname;
+use super::visitor_quic::{CarryError, FlowKey, InitialReply, NewVisitor, VisitorAssociations};
 use crate::quic_initial::{
     Header, HeaderError, InitialError, InitialReader, LongHeader, MIN_INITIAL_DATAGRAM, PacketType,
     Version, parse_header,
 };
+use crate::{PublicHostname, RelayHostname};
 
 /// Length of every connection ID the Relay issues: a random body followed by a keyed tag.
 pub(crate) const RELAY_CONNECTION_ID_LENGTH: usize = 16;
@@ -135,7 +138,7 @@ pub(crate) enum DropReason {
     Unroutable,
     /// A 0-RTT packet without an admitted Initial.
     ZeroRtt,
-    /// A fresh Initial in a datagram under 1,200 bytes.
+    /// A Visitor Initial, or a fresh one, in a datagram under 1,200 bytes.
     UndersizedInitial,
     /// A fresh Initial that does not decrypt, or whose frames are invalid.
     Undecryptable,
@@ -145,12 +148,31 @@ pub(crate) enum DropReason {
     ReassemblyLimit,
     /// Reassembly waited longer than a second.
     ReassemblyExpired,
-    /// A Visitor Initial. Nothing carries Visitor QUIC yet.
-    VisitorNotCarried,
+    /// Step 4: a ClientHello for another hostname on a live association's tuple.
+    ServerNameChanged,
+    /// A Visitor for a hostname that takes no Visitor QUIC from this source.
+    VisitorNotAuthorized,
+    /// No Tunnel connection can carry the Visitor.
+    NoTunnelConnection,
+    /// The association table is full, globally or for this source.
+    AssociationLimit,
+    /// A Visitor datagram over its Tunnel connection's datagram ceiling.
+    OversizedVisitorDatagram,
+}
+
+impl From<CarryError> for DropReason {
+    fn from(error: CarryError) -> Self {
+        match error {
+            CarryError::NotAuthorized => Self::VisitorNotAuthorized,
+            CarryError::NoConnection => Self::NoTunnelConnection,
+            CarryError::TableFull => Self::AssociationLimit,
+            CarryError::TooLarge => Self::OversizedVisitorDatagram,
+        }
+    }
 }
 
 impl DropReason {
-    const COUNT: usize = 10;
+    const COUNT: usize = 14;
 
     fn index(self) -> usize {
         self as usize
@@ -177,6 +199,8 @@ impl PartialEq for HeldDatagram {
 pub(crate) enum Verdict {
     /// Pass the datagram to Quinn.
     Quinn,
+    /// Sent on a Visitor association.
+    Carried,
     /// Held until the rest of its ClientHello arrives.
     Held,
     /// A Tunnel ClientHello is complete: pass these datagrams to Quinn, in order, in place of the
@@ -204,7 +228,7 @@ impl Default for ClassifierLimits {
 }
 
 /// A client's flow before it is routed: its source address and original Destination Connection ID.
-type FlowKey = (SocketAddr, ConnectionId);
+type HandshakeKey = (SocketAddr, ConnectionId);
 
 struct Reassembly {
     reader: InitialReader,
@@ -221,17 +245,39 @@ impl Reassembly {
     }
 }
 
+/// The Visitor side of one shared socket.
+pub(crate) struct VisitorSide {
+    pub(crate) associations: Arc<VisitorAssociations>,
+    /// The real socket, which sends what Endpoints return.
+    pub(crate) socket: Arc<dyn AsyncUdpSocket>,
+    pub(crate) local: SocketAddr,
+}
+
+impl VisitorSide {
+    /// The datagram's full tuple. On a wildcard bind the local IP comes with the datagram.
+    fn flow(&self, meta: &RecvMeta) -> FlowKey {
+        FlowKey {
+            local: SocketAddr::new(
+                meta.dst_ip.unwrap_or_else(|| self.local.ip()),
+                self.local.port(),
+            ),
+            remote: meta.addr,
+        }
+    }
+}
+
 /// Decides where each datagram on a shared socket goes. One classifier serves one socket.
 pub(crate) struct Classifier {
+    visitors: VisitorSide,
     ids: RelayConnectionIds,
     relay_hostname: RelayHostname,
     limits: ClassifierLimits,
-    reassemblies: HashMap<FlowKey, Reassembly>,
+    reassemblies: HashMap<HandshakeKey, Reassembly>,
     /// Reassembly start order, oldest first. Entries may be stale; the map is authoritative.
-    reassembly_order: VecDeque<(Instant, FlowKey)>,
+    reassembly_order: VecDeque<(Instant, HandshakeKey)>,
     reassembly_bytes: usize,
-    tunnel_routes: HashMap<FlowKey, Instant>,
-    tunnel_route_order: VecDeque<(Instant, FlowKey)>,
+    tunnel_routes: HashMap<HandshakeKey, Instant>,
+    tunnel_route_order: VecDeque<(Instant, HandshakeKey)>,
     dropped: [u64; DropReason::COUNT],
 }
 
@@ -251,8 +297,10 @@ impl Classifier {
         ids: RelayConnectionIds,
         relay_hostname: RelayHostname,
         limits: ClassifierLimits,
+        visitors: VisitorSide,
     ) -> Self {
         Self {
+            visitors,
             ids,
             relay_hostname,
             limits,
@@ -291,11 +339,16 @@ impl Classifier {
             Ok(Header::Long(header)) => header,
             Ok(Header::Short) => {
                 // Step 2. Short headers carry no connection ID length; the Relay's are 16 bytes.
-                return if self.ids.issued(&datagram[1..]) {
-                    Verdict::Quinn
-                } else {
-                    Verdict::Drop(DropReason::Unroutable)
-                };
+                if self.ids.issued(&datagram[1..]) {
+                    return Verdict::Quinn;
+                }
+                // Step 4, then 6.
+                let flow = self.visitors.flow(&meta);
+                return self
+                    .visitors
+                    .associations
+                    .carry(now, &flow, true, datagram)
+                    .map_or(Verdict::Drop(DropReason::Unroutable), carried);
             }
             Err(HeaderError::UnsupportedVersion) => {
                 return Verdict::Drop(DropReason::UnsupportedVersion);
@@ -310,12 +363,102 @@ impl Classifier {
         {
             return to_quinn(&header);
         }
+        if let Some(verdict) = self.live_association(now, meta, &header, datagram) {
+            return verdict;
+        }
         // Step 5, then 6.
         match header.packet_type {
             PacketType::Initial => self.fresh_initial(now, meta, &header, datagram),
             PacketType::ZeroRtt => Verdict::Drop(DropReason::ZeroRtt),
             PacketType::Handshake | PacketType::Retry => Verdict::Drop(DropReason::Unroutable),
         }
+    }
+
+    /// Step 4 for a long header.
+    ///
+    /// An Initial that decrypts under a connection ID the association has not seen starts another
+    /// connection, or follows a backend's Retry. Its ClientHello decides, so it goes through
+    /// reassembly. Every other Initial is carried: retransmissions reuse the first connection ID,
+    /// and after the backend's first reply a client addresses the backend's, whose Initials only
+    /// the first connection ID decrypts.
+    fn live_association(
+        &mut self,
+        now: Instant,
+        meta: RecvMeta,
+        header: &LongHeader<'_>,
+        datagram: &[u8],
+    ) -> Option<Verdict> {
+        let flow = self.visitors.flow(&meta);
+        let live = self.visitors.associations.live(&flow)?;
+        if header.packet_type == PacketType::Initial {
+            if datagram.len() < MIN_INITIAL_DATAGRAM {
+                return Some(Verdict::Drop(DropReason::UndersizedInitial));
+            }
+            let dcid = ConnectionId::new(header.dcid);
+            if dcid != live.initial_dcid
+                && (self.reassemblies.contains_key(&(meta.addr, dcid))
+                    || InitialReader::new(header)
+                        .is_some_and(|mut reader| reader.read(datagram).is_ok()))
+            {
+                return Some(self.fresh_initial(now, meta, header, datagram));
+            }
+        }
+        self.visitors
+            .associations
+            .carry(now, &flow, false, datagram)
+            .map(carried)
+    }
+
+    /// Opens an association for a complete Visitor ClientHello, or keeps the live one for the same
+    /// hostname, and sends its datagrams.
+    fn visitor_client_hello(
+        &mut self,
+        now: Instant,
+        header: &LongHeader<'_>,
+        hostname: &PublicHostname,
+        held: &[HeldDatagram],
+        meta: &RecvMeta,
+        datagram: &[u8],
+    ) -> Verdict {
+        let associations = &self.visitors.associations;
+        let key = self.visitors.flow(meta);
+        let reply = InitialReply {
+            version: header.version,
+            original_dcid: ConnectionId::new(header.dcid),
+            client_scid: ConnectionId::new(header.scid),
+        };
+        let datagrams = || {
+            held.iter()
+                .map(|held| held.datagram.as_slice())
+                .chain([datagram])
+        };
+        let opened = if associations.live(&key).is_some() {
+            associations.restart(&key, reply);
+            Ok(())
+        } else {
+            associations.open(
+                now,
+                NewVisitor {
+                    key,
+                    hostname,
+                    socket: &self.visitors.socket,
+                    reply_from: meta.dst_ip,
+                    reply,
+                    largest_datagram: datagrams().map(<[u8]>::len).max().unwrap_or_default(),
+                },
+            )
+        };
+        if let Err(error) = opened {
+            self.count(error.into(), held.len() as u64);
+            return Verdict::Drop(error.into());
+        }
+        let mut verdict = Verdict::Carried;
+        for datagram in datagrams() {
+            verdict = associations
+                .carry(now, &key, false, datagram)
+                .map_or(Verdict::Drop(DropReason::NoTunnelConnection), carried);
+        }
+        verdict
     }
 
     fn fresh_initial(
@@ -382,16 +525,21 @@ impl Classifier {
     fn route_client_hello(
         &mut self,
         now: Instant,
-        key: FlowKey,
+        key: HandshakeKey,
         header: &LongHeader<'_>,
         hello: &crate::ParsedClientHello,
         mut held: Vec<HeldDatagram>,
         meta: RecvMeta,
         datagram: &[u8],
     ) -> Verdict {
-        if hello.public_hostname().as_str() != self.relay_hostname.as_str() {
-            self.count(DropReason::VisitorNotCarried, held.len() as u64);
-            return Verdict::Drop(DropReason::VisitorNotCarried);
+        let hostname = hello.public_hostname();
+        let live = self.visitors.associations.live(&self.visitors.flow(&meta));
+        if live.is_some_and(|live| live.hostname != *hostname) {
+            self.count(DropReason::ServerNameChanged, held.len() as u64);
+            return Verdict::Drop(DropReason::ServerNameChanged);
+        }
+        if hostname.as_str() != self.relay_hostname.as_str() {
+            return self.visitor_client_hello(now, header, hostname, &held, &meta, datagram);
         }
         if header.version != Version::V1 {
             self.count(DropReason::UnsupportedVersion, held.len() as u64);
@@ -409,7 +557,7 @@ impl Classifier {
     fn start_reassembly(
         &mut self,
         now: Instant,
-        key: FlowKey,
+        key: HandshakeKey,
         reader: InitialReader,
         meta: RecvMeta,
         datagram: &[u8],
@@ -455,7 +603,12 @@ impl Classifier {
     }
 
     /// Removes the reassembly for `key` if it is the one that began at `started`.
-    fn remove_reassembly(&mut self, started: Instant, key: FlowKey, reason: DropReason) -> bool {
+    fn remove_reassembly(
+        &mut self,
+        started: Instant,
+        key: HandshakeKey,
+        reason: DropReason,
+    ) -> bool {
         if self
             .reassemblies
             .get(&key)
@@ -469,7 +622,7 @@ impl Classifier {
         false
     }
 
-    fn add_tunnel_route(&mut self, now: Instant, key: FlowKey) {
+    fn add_tunnel_route(&mut self, now: Instant, key: HandshakeKey) {
         self.tunnel_routes.insert(key, now);
         self.tunnel_route_order.push_back((now, key));
         while self.tunnel_routes.len() > self.limits.max_tunnel_routes {
@@ -503,6 +656,13 @@ impl Classifier {
 
     fn count(&mut self, reason: DropReason, datagrams: u64) {
         self.dropped[reason.index()] += datagrams;
+    }
+}
+
+fn carried(sent: Result<(), CarryError>) -> Verdict {
+    match sent {
+        Ok(()) => Verdict::Carried,
+        Err(error) => Verdict::Drop(error.into()),
     }
 }
 
@@ -544,17 +704,19 @@ pub(crate) enum SocketRole {
 /// A Quinn endpoint for one bound Tunnel listener socket.
 ///
 /// Every endpoint issues connection IDs under `ids`, so the demux on any shared socket can tell
-/// them apart from a Visitor's.
+/// them apart from a Visitor's. Visitors on a shared socket are carried in `associations`.
 pub(crate) fn tunnel_endpoint(
     socket: std::net::UdpSocket,
     role: SocketRole,
     ids: &RelayConnectionIds,
     relay_hostname: &RelayHostname,
+    associations: &Arc<VisitorAssociations>,
     server_config: quinn::ServerConfig,
 ) -> io::Result<quinn::Endpoint> {
     match role {
         SocketRole::Shared => {
-            shared_tunnel_endpoint(socket, ids, relay_hostname, server_config).map(|(e, _)| e)
+            shared_tunnel_endpoint(socket, ids, relay_hostname, associations, server_config)
+                .map(|(endpoint, _)| endpoint)
         }
         SocketRole::TunnelOnly => quinn::Endpoint::new(
             endpoint_config(ids),
@@ -570,6 +732,7 @@ pub(crate) fn shared_tunnel_endpoint(
     socket: std::net::UdpSocket,
     ids: &RelayConnectionIds,
     relay_hostname: &RelayHostname,
+    associations: &Arc<VisitorAssociations>,
     server_config: quinn::ServerConfig,
 ) -> io::Result<(quinn::Endpoint, Arc<SharedSocket>)> {
     let runtime = Arc::new(crate::relay_connection_log::RelayQuicRuntime);
@@ -578,6 +741,11 @@ pub(crate) fn shared_tunnel_endpoint(
         ids.clone(),
         relay_hostname.clone(),
         ClassifierLimits::default(),
+        VisitorSide {
+            associations: Arc::clone(associations),
+            socket: Arc::clone(&inner),
+            local: inner.local_addr()?,
+        },
     );
     let shared = Arc::new(SharedSocket::new(inner, classifier));
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -678,7 +846,7 @@ impl Demux {
                         write += end - read;
                     }
                     Verdict::Replay(datagrams) => self.replay.extend(datagrams),
-                    Verdict::Held | Verdict::Drop(_) => {}
+                    Verdict::Carried | Verdict::Held | Verdict::Drop(_) => {}
                 }
                 read = end;
             }

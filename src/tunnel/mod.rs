@@ -19,12 +19,15 @@
 //!
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
+mod association;
 mod config;
 mod control;
 mod credit;
 mod endpoint;
+mod endpoint_association;
 mod events;
 mod relay;
+mod relay_association;
 mod stream;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -36,15 +39,22 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
+pub(crate) use association::AssociationLimits;
 pub use config::{
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
     make_relay_tunnel_h3_config_with_resolver,
 };
+pub(crate) use control::{AssociationCloseReason, AssociationRejectReason};
+pub(crate) use endpoint::EndpointVisitor;
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };
+pub(crate) use endpoint_association::EndpointAssociation;
 pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
 pub use relay::{OpenTunnelStreamError, RelayTunnel};
+pub(crate) use relay_association::{
+    AssociationEnd, AssociationSendError, RelayAssociation, RelayAssociationEvents,
+};
 pub use stream::{
     EndpointTunnelStream, RelayTunnelStream, TunnelReadHalf, TunnelStream, TunnelWriteHalf,
 };

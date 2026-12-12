@@ -34,6 +34,7 @@ use crate::quic::StaticEndpointIdentityAdmission;
 use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
 use crate::{EndpointIdentity, RelayHostname, generate_endpoint_identity};
 
+mod associations;
 mod candidates;
 mod control;
 mod sessions;

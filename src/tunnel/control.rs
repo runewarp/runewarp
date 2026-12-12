@@ -10,7 +10,9 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt};
 
+use super::association::{FIRST_CONTEXT, MAX_CONTEXT};
 use super::events::{RelayRuntimeGeneration, TunnelEventState};
+use crate::PublicHostname;
 
 /// Stream kind of the one Endpoint-opened Tunnel control stream.
 pub(super) const KIND_CONTROL: u64 = 0x00;
@@ -22,7 +24,7 @@ pub(super) const KIND_VISITOR_TCP: u64 = 0x01;
 pub(super) const MAX_CONTROL_LINE: usize = 4 * 1024;
 
 /// One control-stream message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ControlMessage {
     /// Relay to Endpoint: the full current Relay state.
     Snapshot(TunnelEventState),
@@ -30,8 +32,87 @@ pub(super) enum ControlMessage {
     Drain,
     /// Endpoint to Relay: withdraw this connection from placement.
     Withdraw,
+    /// Relay to Endpoint: a Visitor association for `hostname` uses `context` from now on. There
+    /// is no accept: its datagrams follow at once.
+    AssociationOpen {
+        context: u64,
+        hostname: PublicHostname,
+    },
+    /// Endpoint to Relay: the Endpoint refused the association.
+    AssociationReject {
+        context: u64,
+        reason: AssociationRejectReason,
+    },
+    /// Either direction: the association has ended. Idempotent.
+    AssociationClose {
+        context: u64,
+        reason: AssociationCloseReason,
+    },
     /// A message type this build does not know; ignored.
     Unknown,
+}
+
+/// Why the Endpoint refused an association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AssociationRejectReason {
+    /// No Service carries QUIC for the hostname.
+    NoService,
+    /// The Endpoint cannot take the association now: size gate, budget or backend socket.
+    Unavailable,
+}
+
+impl AssociationRejectReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoService => "no_service",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no_service" => Some(Self::NoService),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Why an association ended. Informational: no peer acts on it, and an unknown reason reads as
+/// [`Self::Other`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AssociationCloseReason {
+    /// No datagram in either direction for the idle timeout.
+    Idle,
+    /// The Relay saw no confirmation from the Visitor in time, or had no room to confirm it.
+    Unconfirmed,
+    /// The Endpoint's backend socket failed.
+    Backend,
+    /// The local side is closing the association for its own reasons.
+    Closed,
+    /// A reason this build does not know.
+    Other,
+}
+
+impl AssociationCloseReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Backend => "backend",
+            Self::Closed | Self::Other => "closed",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "idle" => Self::Idle,
+            "unconfirmed" => Self::Unconfirmed,
+            "backend" => Self::Backend,
+            "closed" => Self::Closed,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Why a control line broke the protocol. Each closes the Tunnel connection with code 1.
@@ -71,6 +152,31 @@ pub(super) enum ControlRead {
 }
 
 #[derive(Serialize)]
+struct WireAssociation<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    context: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct WireOpen<'a> {
+    context: u64,
+    #[serde(borrow)]
+    hostname: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct WireEnded<'a> {
+    context: u64,
+    #[serde(borrow)]
+    reason: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
 struct WireOut<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -104,6 +210,40 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 impl ControlMessage {
     /// One complete control line, LF included.
     pub(super) fn encode(&self) -> Vec<u8> {
+        let association = |kind, context: &u64, hostname: Option<&PublicHostname>, reason| {
+            serde_json::to_vec(&WireAssociation {
+                kind,
+                context: *context,
+                hostname: hostname.map(PublicHostname::as_str),
+                reason,
+            })
+        };
+        let association = match self {
+            Self::AssociationOpen { context, hostname } => Some(association(
+                "association_open",
+                context,
+                Some(hostname),
+                None,
+            )),
+            Self::AssociationReject { context, reason } => Some(association(
+                "association_reject",
+                context,
+                None,
+                Some(reason.as_str()),
+            )),
+            Self::AssociationClose { context, reason } => Some(association(
+                "association_close",
+                context,
+                None,
+                Some(reason.as_str()),
+            )),
+            _ => None,
+        };
+        if let Some(line) = association {
+            let mut line = line.expect("control messages serialize");
+            line.push(b'\n');
+            return line;
+        }
         let wire = match self {
             Self::Snapshot(state) => WireOut {
                 kind: "snapshot",
@@ -122,6 +262,9 @@ impl ControlMessage {
                 generation: None,
                 replacement_generation: None,
             },
+            Self::AssociationOpen { .. }
+            | Self::AssociationReject { .. }
+            | Self::AssociationClose { .. } => unreachable!("encoded above"),
             Self::Unknown => unreachable!("unknown messages are never sent"),
         };
         let mut line = serde_json::to_vec(&wire).expect("control messages serialize");
@@ -141,8 +284,43 @@ impl ControlMessage {
             "snapshot" => decode_snapshot(line).map(Self::Snapshot),
             "drain" => Ok(Self::Drain),
             "withdraw" => Ok(Self::Withdraw),
+            "association_open" => {
+                let wire: WireOpen<'_> =
+                    serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
+                let hostname = PublicHostname::try_from(wire.hostname.as_ref())
+                    .map_err(|_| ControlError::Malformed)?;
+                Ok(Self::AssociationOpen {
+                    context: context(wire.context)?,
+                    hostname,
+                })
+            }
+            "association_reject" => {
+                let wire: WireEnded<'_> =
+                    serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
+                Ok(Self::AssociationReject {
+                    context: context(wire.context)?,
+                    reason: AssociationRejectReason::parse(&wire.reason)
+                        .ok_or(ControlError::Malformed)?,
+                })
+            }
+            "association_close" => {
+                let wire: WireEnded<'_> =
+                    serde_json::from_slice(line).map_err(|_| ControlError::Malformed)?;
+                Ok(Self::AssociationClose {
+                    context: context(wire.context)?,
+                    reason: AssociationCloseReason::parse(&wire.reason),
+                })
+            }
             _ => Ok(Self::Unknown),
         }
+    }
+}
+
+fn context(value: u64) -> Result<u64, ControlError> {
+    if (FIRST_CONTEXT..=MAX_CONTEXT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(ControlError::Malformed)
     }
 }
 
@@ -212,8 +390,10 @@ mod tests {
     use tokio::io::BufReader;
 
     use super::{
-        ControlError, ControlMessage, ControlRead, MAX_CONTROL_LINE, read_control, read_varint,
+        AssociationCloseReason, AssociationRejectReason, ControlError, ControlMessage, ControlRead,
+        MAX_CONTROL_LINE, read_control, read_varint,
     };
+    use crate::PublicHostname;
     use crate::tunnel::events::{RelayRuntimeGeneration, TunnelEventState};
 
     const GENERATION: &str = "01928f3e-7b6a-7c3d-8e4f-0123456789ab";
@@ -268,6 +448,77 @@ mod tests {
         ] {
             let line = message.encode();
             assert_eq!(ControlMessage::decode(&line[..line.len() - 1]), Ok(message));
+        }
+    }
+
+    #[test]
+    fn association_messages_have_the_documented_wire_lines() {
+        let hostname = PublicHostname::try_from("photos.example.com").expect("hostname");
+        for (message, line) in [
+            (
+                ControlMessage::AssociationOpen {
+                    context: 1,
+                    hostname,
+                },
+                r#"{"type":"association_open","context":1,"hostname":"photos.example.com"}"#,
+            ),
+            (
+                ControlMessage::AssociationReject {
+                    context: 2,
+                    reason: AssociationRejectReason::NoService,
+                },
+                r#"{"type":"association_reject","context":2,"reason":"no_service"}"#,
+            ),
+            (
+                ControlMessage::AssociationReject {
+                    context: 3,
+                    reason: AssociationRejectReason::Unavailable,
+                },
+                r#"{"type":"association_reject","context":3,"reason":"unavailable"}"#,
+            ),
+            (
+                ControlMessage::AssociationClose {
+                    context: 1_073_741_823,
+                    reason: AssociationCloseReason::Idle,
+                },
+                r#"{"type":"association_close","context":1073741823,"reason":"idle"}"#,
+            ),
+        ] {
+            assert_eq!(message.encode(), format!("{line}\n").into_bytes());
+            assert_eq!(ControlMessage::decode(line.as_bytes()), Ok(message));
+        }
+        assert_eq!(
+            ControlMessage::decode(
+                br#"{"type":"association_close","context":4,"reason":"later","x":1}"#
+            ),
+            Ok(ControlMessage::AssociationClose {
+                context: 4,
+                reason: AssociationCloseReason::Other,
+            })
+        );
+    }
+
+    #[test]
+    fn association_messages_need_a_valid_context_hostname_and_reason() {
+        for line in [
+            r#"{"type":"association_open","context":0,"hostname":"a.example"}"#,
+            r#"{"type":"association_open","context":1073741824,"hostname":"a.example"}"#,
+            r#"{"type":"association_open","context":-1,"hostname":"a.example"}"#,
+            r#"{"type":"association_open","context":"1","hostname":"a.example"}"#,
+            r#"{"type":"association_open","context":1}"#,
+            r#"{"type":"association_open","context":1,"hostname":"*.example"}"#,
+            r#"{"type":"association_open","context":1,"hostname":"not a host"}"#,
+            r#"{"type":"association_reject","context":1,"reason":"busy"}"#,
+            r#"{"type":"association_reject","context":1}"#,
+            r#"{"type":"association_close","context":1}"#,
+            r#"{"type":"association_close","context":1,"reason":7}"#,
+            r#"{"type":"association_close","reason":"idle"}"#,
+        ] {
+            assert_eq!(
+                ControlMessage::decode(line.as_bytes()),
+                Err(ControlError::Malformed),
+                "{line}"
+            );
         }
     }
 

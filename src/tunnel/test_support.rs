@@ -45,6 +45,13 @@ impl EndpointPeer {
         Ok((send, recv))
     }
 
+    pub(crate) async fn accept_association(&self) -> io::Result<super::EndpointAssociation> {
+        match self.endpoint.lock().await.accept_visitor().await {
+            Some(super::EndpointVisitor::Association(association)) => Ok(association),
+            _ => Err(io::Error::other("no association arrived")),
+        }
+    }
+
     /// Resolves when the Endpoint's Tunnel connection ends.
     pub(crate) async fn closed(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
         let closed = self.endpoint.lock().await.closed();

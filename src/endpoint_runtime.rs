@@ -25,13 +25,35 @@ impl EndpointRuntime {
         settings: &crate::EndpointConfig,
         local_bind_addr: SocketAddr,
     ) -> Result<Self, crate::EndpointStartupError> {
+        Self::prepare_with_visitor_quic(
+            settings,
+            local_bind_addr,
+            Vec::new(),
+            crate::endpoint::VisitorQuicLimits::default(),
+        )
+        .await
+    }
+
+    /// Like [`Self::prepare`] with QUIC backends, as in
+    /// [`EndpointInstancePrep::prepare_with_visitor_quic`].
+    pub(crate) async fn prepare_with_visitor_quic(
+        settings: &crate::EndpointConfig,
+        local_bind_addr: SocketAddr,
+        quic_backends: Vec<Option<String>>,
+        visitor_quic: crate::endpoint::VisitorQuicLimits,
+    ) -> Result<Self, crate::EndpointStartupError> {
         let settings = Arc::new(settings.clone());
         crate::private_permissions::warn_if_loose(
             "endpoint",
             crate::private_permissions::PrivatePath::IdentityKey,
             &settings.identity_key,
         );
-        let instance = EndpointInstancePrep::prepare(settings.as_ref()).await?;
+        let instance = EndpointInstancePrep::prepare_with_visitor_quic(
+            settings.as_ref(),
+            quic_backends,
+            visitor_quic,
+        )
+        .await?;
         // Never fatal: each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for &bind_addr in &settings.metrics_bind_addresses {
@@ -66,6 +88,11 @@ impl EndpointRuntime {
     ) -> Self {
         self.reloads = Some((requests, source));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_budget_for_test(&self) -> Arc<crate::endpoint::EndpointStreamBudget> {
+        self.instance.stream_budget()
     }
 
     /// First bound metrics scrape address, if `metrics-listeners` bound at least one listener.

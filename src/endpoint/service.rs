@@ -72,11 +72,15 @@ impl ServiceSelector {
 
     /// An exact entry, then a wildcard covering the hostname, then the Catch-all Service.
     pub(crate) fn select(&self, public_hostname: &PublicHostname) -> Option<&ServiceConfig> {
+        self.select_index(public_hostname)
+            .and_then(|index| self.services.get(index))
+    }
+
+    fn select_index(&self, public_hostname: &PublicHostname) -> Option<usize> {
         self.by_hostname
             .get(public_hostname.as_str())
             .copied()
             .or(self.catch_all)
-            .and_then(|index| self.services.get(index))
     }
 }
 
@@ -85,6 +89,8 @@ impl ServiceSelector {
 pub(crate) struct ServicesSnapshot {
     selector: ServiceSelector,
     tls: TerminationTlsConfigs,
+    /// Each Service's QUIC backend as `host:port`, by Service index. No config key sets it yet.
+    quic_backends: Vec<Option<String>>,
 }
 
 impl ServicesSnapshot {
@@ -92,7 +98,21 @@ impl ServicesSnapshot {
         Self {
             selector: ServiceSelector::new(services),
             tls,
+            quic_backends: Vec::new(),
         }
+    }
+
+    /// Gives Services a QUIC backend, by Service index.
+    pub(crate) fn with_quic_backends(mut self, quic_backends: Vec<Option<String>>) -> Self {
+        self.quic_backends = quic_backends;
+        self
+    }
+
+    /// The QUIC backend of the Service that wins `public_hostname`. `None` when no Service does,
+    /// and when the winner has none.
+    pub(crate) fn quic_backend(&self, public_hostname: &PublicHostname) -> Option<&str> {
+        let index = self.selector.select_index(public_hostname)?;
+        self.quic_backends.get(index)?.as_deref()
     }
 
     pub(crate) fn select(&self, public_hostname: &PublicHostname) -> Option<&ServiceConfig> {

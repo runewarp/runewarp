@@ -69,6 +69,8 @@ enum ConnectionEndKind {
     Transport(ConnectionContext),
     /// The Relay violated the withdrawal contract during graceful shutdown.
     WithdrawalProtocolFailure,
+    /// The connection ran out of Visitor-association context IDs and withdrew itself.
+    Exhausted,
     Unclassified,
 }
 
@@ -212,6 +214,18 @@ impl TunnelConnectionEnd {
             .flatten()
     }
 
+    /// The end of a connection that ran out of context IDs: the worker reconnects at once.
+    pub(crate) fn exhausted() -> Self {
+        Self {
+            kind: ConnectionEndKind::Exhausted,
+            message: None,
+        }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        matches!(self.kind, ConnectionEndKind::Exhausted)
+    }
+
     /// A withdrawal protocol failure, which becomes the process error after teardown.
     pub fn withdrawal_protocol_failure(message: impl Into<String>) -> Self {
         Self {
@@ -252,7 +266,9 @@ impl TunnelConnectionEnd {
                     self.message.as_deref().unwrap_or_default(),
                 );
             }
-            ConnectionEndKind::WithdrawalProtocolFailure | ConnectionEndKind::Unclassified => {}
+            ConnectionEndKind::WithdrawalProtocolFailure
+            | ConnectionEndKind::Exhausted
+            | ConnectionEndKind::Unclassified => {}
         }
     }
 }
@@ -452,7 +468,15 @@ impl EndpointTunnelAttempt {
                 run: Box::new(move |shutdown| {
                     Box::pin(async move {
                         match endpoint.run_with_shutdown(&shutdown).await {
-                            Ok(withdrawal) => report_withdrawal(withdrawal, &connection_context),
+                            Ok(withdrawal) => {
+                                let result = report_withdrawal(withdrawal, &connection_context);
+                                if shutdown.mode().is_none() {
+                                    // Context-ID exhaustion withdrew the connection, not
+                                    // shutdown, so even a failed withdrawal only reconnects.
+                                    return Err(TunnelConnectionEnd::exhausted());
+                                }
+                                result
+                            }
                             Err(error) => {
                                 let message = error.to_string();
                                 Err(classify_connection_end(error, connection_context, message))

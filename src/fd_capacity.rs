@@ -1,8 +1,48 @@
-//! Startup sizing for Visitor-owned TCP sockets.
+//! Startup sizing for Visitor-owned sockets.
+
+/// Endpoint socket owners sized against the fd limit. A Visitor stream retains one backend TCP
+/// socket and a Visitor association one backend UDP socket. `visitor_associations` is zero when
+/// no Service takes Visitor QUIC, which leaves every descriptor to streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EndpointSockets {
+    pub(crate) visitor_streams: usize,
+    pub(crate) visitor_associations: usize,
+}
 
 #[cfg(any(unix, test))]
-pub(crate) fn endpoint_capacity(configured: usize, nofile: u64, reserve: u64) -> usize {
-    configured.min(usize::try_from(nofile.saturating_sub(reserve)).unwrap_or(usize::MAX))
+fn endpoint_capacity(configured: EndpointSockets, nofile: u64, reserve: u64) -> EndpointSockets {
+    let [visitor_streams, visitor_associations] = fit_descriptors(
+        [configured.visitor_streams, configured.visitor_associations],
+        [0, 1],
+        nofile.saturating_sub(reserve),
+    );
+    EndpointSockets {
+        visitor_streams,
+        visitor_associations,
+    }
+}
+
+/// Scales `configured` down in proportion until it fits `available` descriptors. Owners listed
+/// first in `leftovers` get what integer rounding leaves, never above their configured limit.
+#[cfg(any(unix, test))]
+fn fit_descriptors<const N: usize>(
+    configured: [usize; N],
+    leftovers: [usize; N],
+    available: u64,
+) -> [usize; N] {
+    let available = u128::from(available);
+    let total = configured.into_iter().map(|v| v as u128).sum::<u128>();
+    if total <= available {
+        return configured;
+    }
+    let mut result = configured.map(|v| ((v as u128 * available) / total) as usize);
+    let mut remaining = available - result.into_iter().map(|v| v as u128).sum::<u128>();
+    for index in leftovers {
+        let extra = remaining.min((configured[index] - result[index]) as u128) as usize;
+        result[index] += extra;
+        remaining -= extra as u128;
+    }
+    result
 }
 
 /// Relay socket owners sized against the fd limit. Pending ClientHellos, pending opens, active
@@ -46,21 +86,12 @@ impl RelaySockets {
 
 #[cfg(any(unix, test))]
 pub(crate) fn relay_capacity(configured: RelaySockets, nofile: u64, reserve: u64) -> RelaySockets {
-    let available = u128::from(nofile.saturating_sub(reserve));
-    let configured = configured.to_array();
-    let total = configured.into_iter().map(|v| v as u128).sum::<u128>();
-    if total <= available {
-        return RelaySockets::from_array(configured);
-    }
-    let mut result = configured.map(|v| ((v as u128 * available) / total) as usize);
-    // Give integer-rounding leftovers to active proxies first, never above configured limits.
-    let mut remaining = available - result.into_iter().map(|v| v as u128).sum::<u128>();
-    for index in [2, 0, 1, 3] {
-        let extra = remaining.min((configured[index] - result[index]) as u128) as usize;
-        result[index] += extra;
-        remaining -= extra as u128;
-    }
-    RelaySockets::from_array(result)
+    // Active proxies get the rounding leftovers first.
+    RelaySockets::from_array(fit_descriptors(
+        configured.to_array(),
+        [2, 0, 1, 3],
+        nofile.saturating_sub(reserve),
+    ))
 }
 
 /// Fixed descriptor headroom for runtime polling, QUIC, configuration/certificates, logs and ACME.
@@ -77,17 +108,26 @@ fn relay_reserve(base: u64, http_redirect_listeners: usize) -> u64 {
 
 #[cfg(any(unix, test))]
 fn apply_endpoint(
-    configured: usize,
+    configured: EndpointSockets,
     nofile: Nofile,
     reserve: u64,
     warn: impl FnOnce(String),
-) -> usize {
+) -> EndpointSockets {
     let mut clamp = None;
     let effective = nofile.soft.map_or(configured, |nofile| {
         let effective = endpoint_capacity(configured, nofile, reserve);
         if effective != configured {
+            let associations = if configured.visitor_associations == 0 {
+                String::new()
+            } else {
+                format!(
+                    ", visitor-associations configured={} effective={}",
+                    configured.visitor_associations, effective.visitor_associations
+                )
+            };
             clamp = Some(format!(
-                "RLIMIT_NOFILE={nofile} reserve={reserve}: max-visitor-streams configured={configured} effective={effective}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart"
+                "RLIMIT_NOFILE={nofile} reserve={reserve}: max-visitor-streams configured={} effective={}{associations}; raise the hard fd limit with systemd LimitNOFILE or container --ulimit nofile and restart",
+                configured.visitor_streams, effective.visitor_streams
             ));
         }
         effective
@@ -156,7 +196,16 @@ fn raise_nofile() -> Nofile {
     }
 }
 
-pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
+/// Fit the configured Visitor streams, and `visitor_associations` when a Service takes Visitor
+/// QUIC, to the fd limit.
+pub(crate) fn endpoint(
+    config: &crate::EndpointConfig,
+    visitor_associations: usize,
+) -> EndpointSockets {
+    let configured = EndpointSockets {
+        visitor_streams: config.max_visitor_streams,
+        visitor_associations,
+    };
     #[cfg(unix)]
     {
         let addresses = if config.admission == crate::EndpointAdmission::Managed {
@@ -165,16 +214,13 @@ pub(crate) fn endpoint(config: &crate::EndpointConfig) -> usize {
             config.relay_addresses.len()
         };
         let reserve = FD_RESERVE.saturating_add(addresses as u64);
-        apply_endpoint(
-            config.max_visitor_streams,
-            raise_nofile(),
-            reserve,
-            |message| crate::runtime_log::warning("endpoint", &message),
-        )
+        apply_endpoint(configured, raise_nofile(), reserve, |message| {
+            crate::runtime_log::warning("endpoint", &message)
+        })
     }
     #[cfg(not(unix))]
     {
-        config.max_visitor_streams
+        configured
     }
 }
 
@@ -205,6 +251,14 @@ mod tests {
         }
     }
 
+    /// An Endpoint without Visitor QUIC.
+    fn streams(visitor_streams: usize) -> EndpointSockets {
+        EndpointSockets {
+            visitor_streams,
+            visitor_associations: 0,
+        }
+    }
+
     /// Tabular form for arithmetic cases: owners in `RelaySockets` field order.
     fn fit(configured: [usize; 4], nofile: u64, reserve: u64) -> [usize; 4] {
         relay_capacity(RelaySockets::from_array(configured), nofile, reserve).to_array()
@@ -212,11 +266,11 @@ mod tests {
 
     #[test]
     fn endpoint_clamps_even_below_idle_credit_and_reserve() {
-        assert_eq!(endpoint_capacity(16_384, 1_024, 512), 512);
-        assert_eq!(endpoint_capacity(256, 600, 512), 88);
-        assert_eq!(endpoint_capacity(256, 512, 512), 0);
-        assert_eq!(endpoint_capacity(256, 1, 512), 0);
-        assert_eq!(endpoint_capacity(256, u64::MAX, 512), 256);
+        assert_eq!(endpoint_capacity(streams(16_384), 1_024, 512), streams(512));
+        assert_eq!(endpoint_capacity(streams(256), 600, 512), streams(88));
+        assert_eq!(endpoint_capacity(streams(256), 512, 512), streams(0));
+        assert_eq!(endpoint_capacity(streams(256), 1, 512), streams(0));
+        assert_eq!(endpoint_capacity(streams(256), u64::MAX, 512), streams(256));
     }
 
     #[test]
@@ -260,15 +314,64 @@ mod tests {
         }
         warnings.clear();
         assert_eq!(
-            apply_endpoint(512, raised(1024), 512, |message| warnings.push(message)),
-            512
+            apply_endpoint(streams(512), raised(1024), 512, |message| warnings
+                .push(message)),
+            streams(512)
         );
         assert!(warnings.is_empty());
         assert_eq!(
-            apply_endpoint(256, raised(600), 512, |message| warnings.push(message)),
-            88
+            apply_endpoint(streams(256), raised(600), 512, |message| warnings
+                .push(message)),
+            streams(88)
         );
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn endpoint_splits_tight_descriptors_between_streams_and_associations() {
+        let fit = |streams, associations, nofile| {
+            let sockets = endpoint_capacity(
+                EndpointSockets {
+                    visitor_streams: streams,
+                    visitor_associations: associations,
+                },
+                nofile,
+                512,
+            );
+            (sockets.visitor_streams, sockets.visitor_associations)
+        };
+        assert_eq!(fit(16_384, 16_384, u64::MAX), (16_384, 16_384));
+        assert_eq!(fit(16_384, 16_384, 512 + 32_768), (16_384, 16_384));
+        assert_eq!(fit(16_384, 16_384, 1_024), (256, 256));
+        // Rounding leftovers go to streams.
+        assert_eq!(fit(100, 200, 512 + 100), (34, 66));
+        assert_eq!(fit(16_384, 16_384, 512), (0, 0));
+        // An Endpoint without Visitor QUIC sets nothing aside for it.
+        assert_eq!(fit(16_384, 0, 1_024), (512, 0));
+    }
+
+    #[test]
+    fn a_clamped_association_budget_is_named_only_when_visitor_quic_is_on() {
+        let warning = |associations| {
+            let mut warnings = Vec::new();
+            apply_endpoint(
+                EndpointSockets {
+                    visitor_streams: 16_384,
+                    visitor_associations: associations,
+                },
+                raised(1024),
+                512,
+                |message| warnings.push(message),
+            );
+            assert_eq!(warnings.len(), 1);
+            warnings.remove(0)
+        };
+        assert!(!warning(0).contains("associations"));
+        let both = warning(16_384);
+        assert!(
+            both.contains("visitor-associations configured=16384 effective=256"),
+            "{both}"
+        );
     }
 
     #[test]
@@ -327,9 +430,9 @@ mod tests {
         };
         let mut warnings = Vec::new();
         assert_eq!(
-            apply_endpoint(256, failed(Some(600)), 512, |message| warnings
+            apply_endpoint(streams(256), failed(Some(600)), 512, |message| warnings
                 .push(message)),
-            88
+            streams(88)
         );
         let relay = apply_relay(
             RelaySockets::from_array([10, 20, 30, 0]),
@@ -351,8 +454,9 @@ mod tests {
         for soft in [Some(u64::MAX), None] {
             warnings.clear();
             assert_eq!(
-                apply_endpoint(256, failed(soft), 512, |message| warnings.push(message)),
-                256
+                apply_endpoint(streams(256), failed(soft), 512, |message| warnings
+                    .push(message)),
+                streams(256)
             );
             apply_relay(RelaySockets::default(), failed(soft), 512, |message| {
                 warnings.push(message)
@@ -366,7 +470,10 @@ mod tests {
 
     #[test]
     fn endpoint_fit_keeps_a_smaller_configured_budget() {
-        assert_eq!(endpoint_capacity(256, 10_000, 512), 256);
-        assert_eq!(endpoint_capacity(16_384, 16_896, 512), 16_384);
+        assert_eq!(endpoint_capacity(streams(256), 10_000, 512), streams(256));
+        assert_eq!(
+            endpoint_capacity(streams(16_384), 16_896, 512),
+            streams(16_384)
+        );
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::tunnel::control::{KIND_VISITOR_TCP, MAX_CONTROL_LINE};
 
 /// How a test peer breaks the control stream it writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Violation {
     Fin,
     Reset,
@@ -15,7 +15,7 @@ enum Violation {
     Message(ControlMessage),
 }
 
-async fn violate(control: &mut RawControl, violation: Violation) {
+async fn violate(control: &mut RawControl, violation: &Violation) {
     match violation {
         Violation::Fin => control.send.finish().expect("FIN"),
         Violation::Reset => control.send.reset(0).expect("reset"),
@@ -25,7 +25,7 @@ async fn violate(control: &mut RawControl, violation: Violation) {
             control.send.finish().expect("FIN");
         }
         Violation::TooLong => control.write(&vec![b' '; MAX_CONTROL_LINE]).await,
-        Violation::Message(message) => control.send(&message).await,
+        Violation::Message(message) => control.send(message).await,
     }
 }
 
@@ -44,6 +44,11 @@ async fn relay_closes_with_code_one_when_the_endpoint_breaks_the_control_stream(
     for violation in SHARED_VIOLATIONS.into_iter().chain([
         Violation::Message(snapshot),
         Violation::Message(ControlMessage::Drain),
+        // Only the Relay opens associations.
+        Violation::Message(ControlMessage::AssociationOpen {
+            context: 1,
+            hostname: crate::PublicHostname::try_from("app.example.test").expect("hostname"),
+        }),
     ]) {
         let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
         let (relay, (mut endpoint, _)) = tokio::join!(
@@ -56,7 +61,7 @@ async fn relay_closes_with_code_one_when_the_endpoint_breaks_the_control_stream(
             RawEndpoint::joined(endpoint_connection),
         );
         let relay = relay.expect("Relay");
-        violate(&mut endpoint.control, violation).await;
+        violate(&mut endpoint.control, &violation).await;
         let closed = timeout(STEP, endpoint.session.closed())
             .await
             .expect("Relay closes");
@@ -68,10 +73,14 @@ async fn relay_closes_with_code_one_when_the_endpoint_breaks_the_control_stream(
 #[tokio::test]
 async fn endpoint_closes_with_code_one_when_the_relay_breaks_the_control_stream() {
     let fixture = Fixture::new().expect("fixture");
-    for violation in SHARED_VIOLATIONS
-        .into_iter()
-        .chain([Violation::Message(ControlMessage::Withdraw)])
-    {
+    for violation in SHARED_VIOLATIONS.into_iter().chain([
+        Violation::Message(ControlMessage::Withdraw),
+        // Only the Endpoint rejects associations.
+        Violation::Message(ControlMessage::AssociationReject {
+            context: 1,
+            reason: crate::tunnel::control::AssociationRejectReason::NoService,
+        }),
+    ]) {
         let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
         let (mut relay, endpoint) = endpoint_against_raw_relay(
             relay_connection,
@@ -79,7 +88,7 @@ async fn endpoint_closes_with_code_one_when_the_relay_breaks_the_control_stream(
             &current(RelayRuntimeGeneration::generate()),
         )
         .await;
-        violate(&mut relay.control, violation).await;
+        violate(&mut relay.control, &violation).await;
         let closed = timeout(STEP, relay.session.closed())
             .await
             .expect("Endpoint closes");

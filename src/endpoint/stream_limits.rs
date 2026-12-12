@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -5,8 +6,29 @@ use tokio::sync::Semaphore;
 
 use crate::metrics::EndpointMetrics;
 use crate::runtime_log;
+use crate::tunnel::AssociationLimits;
 
 const SATURATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Bounds on the Visitor associations of one Endpoint instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VisitorQuicLimits {
+    /// Associations, each with a backend UDP socket, across every Tunnel connection.
+    pub(crate) max_associations: usize,
+    /// How long an association lasts without a datagram in either direction.
+    pub(crate) idle_timeout: Duration,
+    pub(crate) contexts: AssociationLimits,
+}
+
+impl Default for VisitorQuicLimits {
+    fn default() -> Self {
+        Self {
+            max_associations: 16_384,
+            idle_timeout: Duration::from_secs(60),
+            contexts: AssociationLimits::default(),
+        }
+    }
+}
 
 /// Endpoint routed-stream setup policy; the instance budget is operator-configurable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +39,7 @@ pub(crate) struct EndpointStreamLimits {
     pub(crate) initial_backend_write_timeout: Duration,
     pub(crate) terminate_handshake_timeout: Duration,
     pub(crate) acme_challenge_handshake_timeout: Duration,
+    pub(crate) visitor_quic: VisitorQuicLimits,
 }
 
 impl Default for EndpointStreamLimits {
@@ -29,6 +52,7 @@ impl Default for EndpointStreamLimits {
             initial_backend_write_timeout: Duration::from_secs(5),
             terminate_handshake_timeout: Duration::from_secs(5),
             acme_challenge_handshake_timeout: Duration::from_secs(5),
+            visitor_quic: VisitorQuicLimits::default(),
         }
     }
 }
@@ -43,6 +67,7 @@ impl EndpointStreamLimits {
             initial_backend_write_timeout: Duration::from_millis(50),
             terminate_handshake_timeout: Duration::from_millis(50),
             acme_challenge_handshake_timeout: Duration::from_millis(50),
+            visitor_quic: VisitorQuicLimits::default(),
         }
     }
 }
@@ -53,6 +78,8 @@ pub(crate) struct EndpointStreamBudget {
     limits: EndpointStreamLimits,
     metrics: EndpointMetrics,
     handlers: Arc<Semaphore>,
+    associations: Arc<Semaphore>,
+    oversized: Arc<AtomicU64>,
     last_saturation_log: Arc<Mutex<Option<Instant>>>,
     saturated: Arc<Mutex<bool>>,
 }
@@ -67,6 +94,8 @@ impl EndpointStreamBudget {
         Self {
             metrics,
             handlers: Arc::new(Semaphore::new(limits.max_stream_handlers)),
+            associations: Arc::new(Semaphore::new(limits.visitor_quic.max_associations)),
+            oversized: Arc::default(),
             last_saturation_log: Arc::new(Mutex::new(None)),
             saturated: Arc::new(Mutex::new(false)),
             limits,
@@ -83,6 +112,21 @@ impl EndpointStreamBudget {
 
     pub(crate) fn semaphore(&self) -> Arc<Semaphore> {
         self.handlers.clone()
+    }
+
+    /// One permit per live Visitor association.
+    pub(crate) fn associations(&self) -> Arc<Semaphore> {
+        self.associations.clone()
+    }
+
+    /// Counts a backend datagram over the Tunnel's datagram ceiling. It was dropped.
+    pub(crate) fn note_oversized(&self) {
+        self.oversized.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn oversized(&self) -> u64 {
+        self.oversized.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_saturation(&self) {

@@ -144,6 +144,10 @@ _Avoid_: standby connection, failover connection, migration
 The bidirectional stream carrying exactly one **Visitor** through one **Tunnel connection**. Its two directions can finish independently.
 _Avoid_: Receive slot, application stream, reverse stream, proxy
 
+**Visitor association**:
+The pairing of one QUIC **Visitor**'s UDP flow with one **Tunnel connection** and one **Local backend** socket, for as long as datagrams pass. The **Relay instance** opens it and names it with a context ID that is never reused on that connection. It is *unconfirmed* until the Visitor sends its first short-header packet, then *confirmed*.
+_Avoid_: UDP session, QUIC connection, flow, datagram stream
+
 **Visitor credit**:
 An **Endpoint**-offered opportunity for a **Relay instance** to open a **Visitor stream**, backed by reserved Endpoint-instance handler capacity. Idle credit is unassigned capacity; an active Visitor retains its capacity until its stream ends.
 _Avoid_: Receive slot, backend capacity, request slot

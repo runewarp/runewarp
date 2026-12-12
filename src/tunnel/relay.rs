@@ -6,18 +6,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use web_transport_quinn::{Request, Session, SessionError, WebTransportError};
 
 use crate::quic::peer_endpoint_identity;
-use crate::{EndpointIdentity, RelayHostname};
+use crate::{EndpointIdentity, PublicHostname, RelayHostname};
 
+use super::association::{AssociationLimits, CONTEXT_OVERHEAD};
 use super::control::{
     ControlMessage, ControlRead, KIND_CONTROL, KIND_VISITOR_TCP, kind_prefix, read_control,
     read_varint,
 };
 use super::events::RelayTunnelEvents;
+use super::relay_association::{
+    AssociationEnd, OpenAssociationError, RelayAssociation, RelayAssociationEvents,
+    RelayAssociations, receive_datagrams,
+};
 use super::stream::{RelayTunnelStream, TunnelStream, VisitorRecv, VisitorSend};
 use super::{
     CLOSE_ORDERLY, CLOSE_PROTOCOL, OwnedTask, TUNNEL_PATH, TunnelError, TunnelTiming,
@@ -40,6 +45,7 @@ pub struct RelayTunnel {
     log_context: Option<crate::relay_connection_log::ConnectionLogContext>,
     session: Session,
     shared: Arc<Shared>,
+    associations: Arc<RelayAssociations>,
     begin_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     _task: OwnedTask,
 }
@@ -129,6 +135,24 @@ impl RelayTunnel {
         events: impl Into<RelayTunnelEvents>,
         timing: TunnelTiming,
     ) -> Result<Self, TunnelError> {
+        Self::establish_with(
+            connection,
+            relay_hostname,
+            events,
+            timing,
+            AssociationLimits::default(),
+        )
+        .await
+    }
+
+    /// Like [`Self::establish`], with explicit deadlines and context-ID bounds.
+    pub(crate) async fn establish_with(
+        connection: quinn::Connection,
+        relay_hostname: RelayHostname,
+        events: impl Into<RelayTunnelEvents>,
+        timing: TunnelTiming,
+        association_limits: AssociationLimits,
+    ) -> Result<Self, TunnelError> {
         let endpoint_identity =
             peer_endpoint_identity(&connection).ok_or(TunnelError::MissingEndpointIdentity)?;
         // One absolute window covers SETTINGS, CONNECT, the control stream and its kind. The
@@ -165,6 +189,7 @@ impl RelayTunnel {
             #[cfg(test)]
             control_writes: std::sync::atomic::AtomicUsize::new(0),
         });
+        let (associations, association_queue) = RelayAssociations::new(association_limits);
         let (begin_shutdown, shutdown_requested) = oneshot::channel();
         let task = OwnedTask::spawn(serve_connection(
             session.clone(),
@@ -174,9 +199,12 @@ impl RelayTunnel {
             },
             events.into(),
             shared.clone(),
+            associations.clone(),
+            association_queue,
             timing,
             shutdown_requested,
         ));
+        tokio::spawn(receive_datagrams(session.clone(), associations.clone()));
 
         Ok(Self {
             connection,
@@ -184,6 +212,7 @@ impl RelayTunnel {
             log_context: crate::relay_connection_log::current(),
             session,
             shared,
+            associations,
             begin_shutdown: Mutex::new(Some(begin_shutdown)),
             _task: task,
         })
@@ -226,6 +255,52 @@ impl RelayTunnel {
         !*self.shared.withdrawn.borrow()
             && !*self.shared.sealed.borrow()
             && self.connection.close_reason().is_none()
+    }
+
+    /// Whether new Visitor associations may be placed here: the connection accepts Visitors and
+    /// has context IDs left.
+    pub(crate) fn accepts_associations(&self) -> bool {
+        self.accepts_visitors() && !self.associations.exhausted()
+    }
+
+    /// Live Visitor associations on this connection.
+    pub(crate) fn association_count(&self) -> usize {
+        self.associations.live_count()
+    }
+
+    /// The largest Visitor payload one datagram can carry now: the session's datagram ceiling
+    /// less the context ID. Zero when the connection carries no datagrams.
+    pub(crate) fn max_association_payload(&self) -> usize {
+        self.session
+            .max_datagram_size()
+            .saturating_sub(CONTEXT_OVERHEAD)
+    }
+
+    /// Open a Visitor association for `hostname`: allocate the next context ID and queue its
+    /// `association_open` for the control writer. Datagrams may follow at once. `events` hears
+    /// the Endpoint's datagrams and how the association ended from the Tunnel side.
+    pub(crate) fn open_association(
+        &self,
+        hostname: PublicHostname,
+        events: Arc<dyn RelayAssociationEvents>,
+    ) -> Result<RelayAssociation, OpenAssociationError> {
+        if *self.shared.sealed.borrow() || self.connection.close_reason().is_some() {
+            return Err(OpenAssociationError::Closed);
+        }
+        // Placement commitment, as for Visitor streams: holding this read lock excludes the
+        // withdrawal commit.
+        let withdrawn = self.shared.withdrawn.borrow();
+        if *withdrawn {
+            return Err(OpenAssociationError::Closed);
+        }
+        let work = VisitorWork::start(&self.shared.visitor_work);
+        let context = self.associations.open(hostname, events, work)?;
+        drop(withdrawn);
+        Ok(RelayAssociation::new(
+            context,
+            self.session.clone(),
+            self.associations.clone(),
+        ))
     }
 
     /// Open one Relay-assigned Visitor stream, waiting for permit-backed QUIC credit until
@@ -406,17 +481,20 @@ struct ControlStream {
 
 /// Run the connection after establishment: the control stream in both directions, placement
 /// sealing and withdrawal, `drain`, and the withdrawal backstop close.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     session: Session,
     control: ControlStream,
     events: RelayTunnelEvents,
     shared: Arc<Shared>,
+    associations: Arc<RelayAssociations>,
+    association_queue: mpsc::Receiver<ControlMessage>,
     timing: TunnelTiming,
     mut shutdown_requested: oneshot::Receiver<()>,
 ) {
     let ControlStream { send, mut recv } = control;
     let (drain, drain_queued) = watch::channel(false);
-    let writer = write_control(send, events, drain_queued, &shared);
+    let writer = write_control(send, events, drain_queued, association_queue, &shared);
     tokio::pin!(writer);
     let mut writing = true;
     let mut line = Vec::new();
@@ -446,8 +524,18 @@ async fn serve_connection(
                     shared.withdrawn.send_replace(true);
                 }
                 ControlRead::Message(ControlMessage::Withdraw) => break Some(&b"duplicate withdraw"[..]),
-                ControlRead::Message(ControlMessage::Snapshot(_) | ControlMessage::Drain) => {
+                ControlRead::Message(
+                    ControlMessage::Snapshot(_)
+                    | ControlMessage::Drain
+                    | ControlMessage::AssociationOpen { .. },
+                ) => {
                     break Some(&b"unexpected control message"[..]);
+                }
+                ControlRead::Message(ControlMessage::AssociationReject { context, reason }) => {
+                    associations.end(context, AssociationEnd::Rejected(reason));
+                }
+                ControlRead::Message(ControlMessage::AssociationClose { context, .. }) => {
+                    associations.end(context, AssociationEnd::Closed);
                 }
                 ControlRead::Message(ControlMessage::Unknown) => {}
                 ControlRead::Ended | ControlRead::Failed => break Some(&b"control stream ended"[..]),
@@ -486,6 +574,7 @@ async fn write_control(
     mut send: VisitorSend,
     events: RelayTunnelEvents,
     mut drain: watch::Receiver<bool>,
+    mut associations: mpsc::Receiver<ControlMessage>,
     #[cfg_attr(not(test), allow(unused_variables))] shared: &Shared,
 ) -> Result<(), web_transport_quinn::WriteError> {
     let mut snapshots = events.subscribe();
@@ -500,8 +589,16 @@ async fn write_control(
                 Ok(()) = snapshots.changed() => {
                     ControlMessage::Snapshot(*snapshots.borrow_and_update())
                 }
+                // The connection holds the sender, so this never ends while the writer runs.
+                Some(message) = associations.recv() => message,
             },
         };
+        if message == ControlMessage::Drain {
+            // Nothing follows `drain`, so association ends still queued go out first.
+            while let Ok(message) = associations.try_recv() {
+                send.write_all(&message.encode()).await?;
+            }
+        }
         send.write_all(&message.encode()).await?;
         #[cfg(test)]
         shared
@@ -515,8 +612,8 @@ async fn write_control(
 }
 
 /// Accounting for one pending or committed Visitor, retained through both active Tunnel stream
-/// halves.
-struct VisitorWork {
+/// halves, or for one live Visitor association.
+pub(super) struct VisitorWork {
     count: Arc<watch::Sender<usize>>,
 }
 

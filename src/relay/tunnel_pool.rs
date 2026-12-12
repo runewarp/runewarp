@@ -263,6 +263,24 @@ impl TunnelPool {
         })
     }
 
+    /// The connection with the fewest live Visitor associations among those that take new ones
+    /// and whose datagrams fit a `payload`-byte Visitor datagram. `None` also while the pool is
+    /// changing.
+    pub(crate) fn select_for_association(&self, payload: usize) -> Option<Arc<RelayTunnel>> {
+        let members = self.members.try_read().ok()?;
+        if members.is_empty() {
+            return None;
+        }
+        let start =
+            (self.next_round_robin_offset.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
+        let index = least_active_index(members.len(), start, |index| {
+            let connection = &members[index].connection;
+            (connection.accepts_associations() && connection.max_association_payload() >= payload)
+                .then(|| connection.association_count())
+        })?;
+        Some(members[index].connection.clone())
+    }
+
     pub(crate) async fn try_register(
         &self,
         connection: Arc<RelayTunnel>,

@@ -21,7 +21,10 @@ fn generation() -> RelayRuntimeGeneration {
 }
 
 fn hint(generation: Option<RelayRuntimeGeneration>) -> ReplacementHint {
-    ReplacementHint { generation }
+    ReplacementHint {
+        generation,
+        exhausted: false,
+    }
 }
 
 /// One scripted Tunnel connection: tests drive its hints and remote close and observe how the
@@ -722,4 +725,74 @@ async fn losing_the_primary_as_the_candidate_completes_takes_the_ordinary_reconn
     assert!(!new.started(), "no join after primary loss");
     harness.finish(ShutdownMode::Fast).await;
     assert!(next.shutdown_seen());
+}
+
+fn exhausted() -> ReplacementHint {
+    ReplacementHint {
+        generation: None,
+        exhausted: true,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_primary_gets_a_fresh_connection_at_once_and_keeps_running() {
+    let old = FakeConnection::new();
+    let new = FakeConnection::new();
+    let harness = Harness::start(&old).await;
+    harness.dial.add_primary(&new);
+
+    let exhausted_at = Instant::now();
+    old.set_hint(exhausted());
+    settle().await;
+
+    assert_eq!(Instant::now(), exhausted_at, "no backoff before the dial");
+    assert!(new.active());
+    assert!(old.active());
+    assert_eq!(harness.dial.primary_dials(), 2);
+    assert!(harness.dial.attempts().is_empty(), "any Relay runtime does");
+
+    old.close();
+    wait_until(|| old.ended()).await;
+    tokio::time::sleep(CANDIDATE_DELAY * 4).await;
+    assert!(new.active());
+    assert_eq!(harness.dial.primary_dials(), 2);
+    harness.finish(ShutdownMode::Fast).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_primary_that_ends_first_is_replaced_without_backoff() {
+    let old = FakeConnection::new();
+    let new = FakeConnection::new();
+    let harness = Harness::start(&old).await;
+
+    old.set_hint(exhausted());
+    wait_until(|| harness.dial.primary_dials() == 2).await;
+    harness.dial.add_primary(&new);
+    let ended_at = Instant::now();
+    old.close();
+    settle().await;
+
+    assert_eq!(Instant::now(), ended_at, "no backoff before the dial");
+    assert!(new.active());
+    harness.finish(ShutdownMode::Fast).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_fresh_connection_of_an_exhausted_primary_backs_off() {
+    let old = FakeConnection::new();
+    let first = FakeConnection::new();
+    let second = FakeConnection::new();
+    let harness = Harness::start(&old).await;
+    harness.dial.add_primary(&first);
+    harness.dial.add_primary(&second);
+
+    old.set_hint(exhausted());
+    wait_until(|| first.active()).await;
+    let lost_at = Instant::now();
+    first.close();
+    wait_until(|| second.active()).await;
+
+    assert!(Instant::now() - lost_at >= CANDIDATE_DELAY);
+    assert!(old.active());
+    harness.finish(ShutdownMode::Fast).await;
 }

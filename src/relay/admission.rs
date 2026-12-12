@@ -30,6 +30,9 @@ pub(crate) struct RelayAdmissionLimits {
     pub(crate) max_tunnel_connections_per_identity: usize,
     pub(crate) max_active_acme_challenges: usize,
     pub(crate) acme_challenge_timeout: Duration,
+    pub(crate) visitor_associations: super::visitor_quic::AssociationTableLimits,
+    /// Context IDs each Tunnel connection may issue to Visitor associations.
+    pub(crate) association_contexts: crate::tunnel::AssociationLimits,
 }
 
 impl Default for RelayAdmissionLimits {
@@ -47,6 +50,8 @@ impl Default for RelayAdmissionLimits {
             max_tunnel_connections_per_identity: 64,
             max_active_acme_challenges: MAX_ACTIVE_ACME_CHALLENGES,
             acme_challenge_timeout: ACME_CHALLENGE_TIMEOUT,
+            visitor_associations: super::visitor_quic::AssociationTableLimits::default(),
+            association_contexts: crate::tunnel::AssociationLimits::default(),
         }
     }
 }

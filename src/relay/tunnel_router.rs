@@ -121,6 +121,15 @@ impl Drop for ActiveVisitorAdmission {
     }
 }
 
+/// Why a QUIC Visitor was not placed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuicPlacementError {
+    /// No Tunnel takes Visitor QUIC for the hostname from this source.
+    NotAuthorized,
+    /// No Tunnel connection can carry it now.
+    NoConnection,
+}
+
 pub(crate) struct VisitorRoute {
     connection: SelectedTunnelConnection,
     authorization: Arc<AuthorizationSnapshot>,
@@ -600,6 +609,37 @@ impl TunnelRouter {
         })
     }
 
+    /// Choose the Tunnel connection for a new QUIC Visitor whose largest Initial datagram is
+    /// `payload` bytes. Never waits, because the shared socket's demux calls it: while a pool is
+    /// changing it places nothing, and the Visitor's retransmitted Initial tries again.
+    pub(crate) fn place_visitor_quic(
+        &self,
+        public_hostname: &PublicHostname,
+        visitor_source: IpAddr,
+        payload: usize,
+    ) -> Result<Arc<RelayTunnel>, QuicPlacementError> {
+        // Pools before authorization, as in route_tunnel_connection.
+        let pools = self
+            .tunnel_pools
+            .try_read()
+            .map_err(|_| QuicPlacementError::NoConnection)?;
+        let snapshot = self.authorization.current();
+        let tunnel_index = snapshot
+            .tunnel_index_for_public_hostname(public_hostname)
+            .filter(|&index| {
+                snapshot.allows_visitor_quic(index)
+                    && snapshot.allows_visitor_source(index, visitor_source)
+            })
+            .ok_or(QuicPlacementError::NotAuthorized)?;
+        if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
+            return Err(QuicPlacementError::NoConnection);
+        }
+        pools
+            .get(tunnel_index)
+            .and_then(|pool| pool.select_for_association(payload))
+            .ok_or(QuicPlacementError::NoConnection)
+    }
+
     pub(crate) async fn register(&self, connection: Arc<RelayTunnel>) -> TunnelRegistrationOutcome {
         if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
             connection.close(b"relay shutting down");
@@ -1000,7 +1040,7 @@ fn stream_remains_authorized(
 mod static_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::metrics::RelayMetrics;
     use std::collections::HashSet;
     use std::io;
@@ -2670,15 +2710,15 @@ mod tests {
         Ok(roots)
     }
 
-    pub(super) struct TunnelConnectionFixture {
+    pub(crate) struct TunnelConnectionFixture {
         _relay_endpoint: Endpoint,
         _endpoint_quic: Endpoint,
-        _endpoint_connection: EndpointPeer,
-        pub(super) relay_connection: Arc<RelayTunnel>,
+        pub(crate) endpoint_connection: EndpointPeer,
+        pub(crate) relay_connection: Arc<RelayTunnel>,
     }
 
     impl TunnelConnectionFixture {
-        pub(super) async fn connect(
+        pub(crate) async fn connect(
             endpoint_identity: &GeneratedEndpointIdentity,
         ) -> io::Result<Self> {
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
@@ -2731,7 +2771,7 @@ mod tests {
             Ok(Self {
                 _relay_endpoint: relay_endpoint,
                 _endpoint_quic: endpoint_quic,
-                _endpoint_connection: endpoint_connection,
+                endpoint_connection,
                 relay_connection,
             })
         }

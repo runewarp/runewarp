@@ -10,7 +10,9 @@ use super::shared_socket::{
 };
 use crate::RelayHostname;
 use crate::quic_initial::Version;
-use crate::quic_initial::test_support::{ClientPacket, crypto_frame, padded, quic_client_hello};
+use crate::quic_initial::test_support::{
+    ClientPacket, crypto_frame, open_server_initial, padded, quic_client_hello,
+};
 
 const RELAY: &str = "relay.example.test";
 const VISITOR: &str = "app.example.test";
@@ -252,12 +254,12 @@ fn step_5_drops_and_counts_visitor_initials() {
         );
         assert_eq!(
             classify(&mut classifier, now, source(1), &datagrams[1]),
-            Verdict::Drop(DropReason::VisitorNotAuthorized)
+            Verdict::Drop(DropReason::UnauthorizedHostname)
         );
     }
 
     // Both datagrams of each Visitor's ClientHello are dropped.
-    assert_eq!(classifier.dropped(DropReason::VisitorNotAuthorized), 4);
+    assert_eq!(classifier.dropped(DropReason::UnauthorizedHostname), 4);
 }
 
 #[test]
@@ -439,7 +441,7 @@ fn expiring_a_finished_flow_leaves_younger_flows_alone() {
     let later = now + Duration::from_millis(1010);
     assert_eq!(
         classify(&mut classifier, later, source(2), &younger[1]),
-        Verdict::Drop(DropReason::VisitorNotAuthorized)
+        Verdict::Drop(DropReason::UnauthorizedHostname)
     );
     assert_eq!(classifier.dropped(DropReason::ReassemblyExpired), 0);
 }
@@ -493,7 +495,7 @@ fn finished_flows_do_not_pile_up_outside_the_entry_cap() {
         );
         assert_eq!(
             classify(&mut classifier, now, source(port), &hello[1]),
-            Verdict::Drop(DropReason::VisitorNotAuthorized)
+            Verdict::Drop(DropReason::UnauthorizedHostname)
         );
     }
 
@@ -528,7 +530,7 @@ fn bounds_reassembly_across_flows_by_evicting_the_oldest() {
     for flow in &flows[1..] {
         assert_eq!(
             classify(&mut classifier, now, source(1), &flow[1]),
-            Verdict::Drop(DropReason::VisitorNotAuthorized)
+            Verdict::Drop(DropReason::UnauthorizedHostname)
         );
     }
     assert_eq!(
@@ -955,7 +957,7 @@ async fn tunnel_handshake(
 }
 
 #[tokio::test]
-async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_get_nothing() {
+async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_get_only_the_close() {
     let ids = RelayConnectionIds::generate();
     let peers = tunnel_peers();
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -983,7 +985,7 @@ async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_ge
         visitor.send_to(datagram, address).await.unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while shared.dropped(DropReason::VisitorNotAuthorized) < 4
+        while shared.dropped(DropReason::UnauthorizedHostname) < 4
             || shared.dropped(DropReason::Unroutable) < 2
             || shared.dropped(DropReason::UnsupportedVersion) < 1
         {
@@ -992,12 +994,22 @@ async fn a_tunnel_connection_works_over_a_shared_wildcard_socket_and_visitors_ge
     })
     .await
     .unwrap_or_else(|_| panic!("the demux drops every Visitor datagram: {shared:?}"));
+    // Each refused ClientHello gets one close, in its own version. Nothing else is answered.
     let mut reply = [0_u8; 1500];
+    for (version, dcid) in [(Version::V1, [0x71; 8]), (Version::V2, [0x72; 8])] {
+        let length = tokio::time::timeout(Duration::from_secs(5), visitor.recv(&mut reply))
+            .await
+            .expect("the refused Visitor hears at once")
+            .unwrap();
+        let (scid, frames) = open_server_initial(version, &dcid, &reply[..length]);
+        assert_eq!(scid, CLIENT_SCID);
+        assert_eq!(&frames[..3], &[0x1c, 0x41, 0x70]);
+    }
     assert!(
         tokio::time::timeout(Duration::from_millis(300), visitor.recv(&mut reply))
             .await
             .is_err(),
-        "the Relay sent a Visitor a packet"
+        "the Relay sent a Visitor another packet"
     );
 }
 

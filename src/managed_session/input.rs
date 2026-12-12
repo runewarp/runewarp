@@ -14,7 +14,7 @@ use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
 use crate::tunnel::RelayRuntimeGeneration;
-use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
+use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId, VisitorProtocols};
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +84,9 @@ struct RawRelayTunnel {
     /// Absent allows every Visitor source; explicit `null` is rejected by `present`.
     #[serde(default, deserialize_with = "present")]
     visitor_networks: Option<Vec<String>>,
+    /// Absent takes TLS over TCP only, like the Static default.
+    #[serde(default, deserialize_with = "present")]
+    visitor_protocols: Option<Vec<String>>,
 }
 
 fn http_redirect_default() -> bool {
@@ -343,6 +346,17 @@ fn parse_relay_tunnel(
         None => None,
     };
 
+    let visitor_protocols = match &tunnel.visitor_protocols {
+        None => VisitorProtocols::default(),
+        Some(protocols) => VisitorProtocols::parse(protocols).map_err(|error| {
+            let field = format!("tunnels[{index}].visitor_protocols");
+            InputError::InvalidShape(match error.position() {
+                Some(position) => format!("{field}[{position}] is invalid: {error}"),
+                None => format!("{field} {error}"),
+            })
+        })?,
+    };
+
     *total_public_hostnames = new_public_hostnames_total;
     *total_endpoint_identities = new_endpoint_identities_total;
     *total_visitor_networks = new_visitor_networks_total;
@@ -353,6 +367,7 @@ fn parse_relay_tunnel(
         authorized_endpoint_identities,
         http_redirect: tunnel.http_redirect,
         visitor_networks,
+        visitor_protocols,
     })
 }
 
@@ -632,6 +647,65 @@ mod tests {
     }
 
     #[test]
+    fn relay_input_visitor_protocols_mirror_static_and_reject_null_and_bad_lists() {
+        let omitted = parse_relay_input(one_tunnel_with(None), &default_limits()).unwrap();
+        assert_eq!(
+            omitted.tunnels[0].visitor_protocols,
+            crate::VisitorProtocols::Tls
+        );
+
+        let with_protocols = |value: serde_json::Value| {
+            json!({"tunnels": [{
+                "id": "t1",
+                "visitor_hostnames": ["app.example.test"],
+                "allow_hosts": [IDENTITY_A],
+                "visitor_protocols": value,
+            }]})
+        };
+        for (value, expected) in [
+            (json!(["tls"]), crate::VisitorProtocols::Tls),
+            (json!(["quic"]), crate::VisitorProtocols::Quic),
+            (json!(["quic", "tls"]), crate::VisitorProtocols::TlsAndQuic),
+        ] {
+            let input = parse_relay_input(with_protocols(value.clone()), &default_limits());
+            assert_eq!(
+                input.unwrap().tunnels[0].visitor_protocols,
+                expected,
+                "{value}"
+            );
+        }
+
+        for bad_type in [json!(null), json!("tls"), json!([1]), json!({})] {
+            assert_eq!(
+                parse_relay_input(with_protocols(bad_type.clone()), &default_limits()).unwrap_err(),
+                InputError::InvalidShape(
+                    "relay input was not a JSON object with tunnel entries".into()
+                ),
+                "{bad_type}"
+            );
+        }
+        for (bad_list, expected) in [
+            (json!([]), "tunnels[0].visitor_protocols must not be empty"),
+            (
+                json!(["tls", "h3"]),
+                "tunnels[0].visitor_protocols[1] is invalid: must be \"tls\" or \"quic\"",
+            ),
+            (
+                json!(["quic", "quic"]),
+                "tunnels[0].visitor_protocols[1] is invalid: must not repeat an earlier entry",
+            ),
+        ] {
+            assert_eq!(
+                parse_relay_input(with_protocols(bad_list.clone()), &default_limits())
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{bad_list}"
+            );
+        }
+    }
+
+    #[test]
     fn relay_input_enforces_visitor_networks_per_tunnel_and_total_caps() {
         let mut limits = default_limits();
         limits.max_visitor_networks_per_tunnel = 2;
@@ -732,6 +806,7 @@ mod tests {
                     ],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
                 replacement_generation: None,
                 drain: false,

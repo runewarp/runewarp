@@ -187,3 +187,47 @@ pub(crate) fn padded(mut frames: Vec<u8>, length: usize) -> Vec<u8> {
     }
     frames
 }
+
+/// Opens a server Initial the way the client that sent `original_dcid` would.
+pub(crate) fn open_server_initial(
+    version: super::Version,
+    original_dcid: &[u8],
+    datagram: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let keys = client_keys(version, original_dcid);
+    let super::Header::Long(header) = super::parse_header(datagram).unwrap() else {
+        panic!("long header");
+    };
+    assert_eq!(header.version, version);
+    assert_eq!(header.packet_type, super::PacketType::Initial);
+    let dcid = header.dcid.to_vec();
+    let mut position = 1 + 4 + 1 + header.dcid.len() + 1 + header.scid.len();
+    let token_length = super::read_varint(datagram, &mut position).unwrap();
+    position += token_length as usize;
+    let length = super::read_varint(datagram, &mut position).unwrap() as usize;
+    assert_eq!(
+        position + length,
+        datagram.len(),
+        "one packet fills the datagram"
+    );
+    let mut packet = datagram.to_vec();
+    let sample = packet[position + 4..position + 20].to_vec();
+    let (head, rest) = packet.split_at_mut(position);
+    keys.remote
+        .header
+        .decrypt_in_place(&sample, &mut head[0], &mut rest[..4])
+        .unwrap();
+    let pn_length = usize::from(packet[0] & 0x03) + 1;
+    let mut packet_number = 0;
+    for byte in &packet[position..position + pn_length] {
+        packet_number = (packet_number << 8) | u64::from(*byte);
+    }
+    let (header_bytes, payload) = packet.split_at_mut(position + pn_length);
+    let frames = keys
+        .remote
+        .packet
+        .decrypt_in_place(packet_number, header_bytes, payload)
+        .expect("the client decrypts the Initial close")
+        .to_vec();
+    (dcid, frames)
+}

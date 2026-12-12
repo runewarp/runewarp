@@ -13,6 +13,7 @@ pub(crate) struct TunnelItem {
     pub(crate) allow_hosts: Vec<String>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
+    pub(crate) visitor_protocols: Option<Vec<String>>,
 }
 
 const SHAPE: ItemShape = ItemShape {
@@ -24,15 +25,17 @@ const SHAPE: ItemShape = ItemShape {
 /// Splits one item. The error is the reason alone; callers name the flag or variable and item.
 pub(crate) fn parse_tunnel_item(item: &str) -> Result<TunnelItem, String> {
     let parsed = parse_compact_item(item, ConfigRole::Relay.items().options, SHAPE)?;
+    let list = |key| match parsed.option(key) {
+        Some(OptionValue::List(values)) => Some(values.clone()),
+        _ => None,
+    };
     Ok(TunnelItem {
         http_redirect: match parsed.option("http-redirect") {
             Some(OptionValue::Bool(value)) => Some(*value),
             _ => None,
         },
-        visitor_networks: match parsed.option("visitor-networks") {
-            Some(OptionValue::List(values)) => Some(values.clone()),
-            _ => None,
-        },
+        visitor_networks: list("visitor-networks"),
+        visitor_protocols: list("visitor-protocols"),
         visitor_hostnames: parsed.names,
         allow_hosts: parsed.values,
     })

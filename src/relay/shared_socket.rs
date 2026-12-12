@@ -3,8 +3,9 @@
 //! A Tunnel listener socket can carry both Endpoint Tunnel connections and Visitor QUIC. Quinn
 //! runs on [`SharedSocket`], an abstract socket that reads the real UDP socket and passes Quinn
 //! only the datagrams [`Classifier`] assigns to it. Everything else is carried on a Visitor
-//! association, held for reassembly, or dropped and counted. The Relay never sends version negotiation, Retry or stateless resets
-//! toward a Visitor, because Quinn never sees a Visitor's packets.
+//! association, held for reassembly, or dropped and counted. The Relay never sends version
+//! negotiation, Retry or stateless resets toward a Visitor, because Quinn never sees a Visitor's
+//! packets. The only packet it makes for one is the Initial close that answers a refusal.
 //!
 //! Classification, first match wins (see ADR 0020):
 //!
@@ -31,9 +32,12 @@ use aws_lc_rs::{constant_time, hmac};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
 
+use super::authorization::VisitorRefusal;
 use super::visitor_quic::{
     CarryError, InitialReply, NewVisitor, VisitorAssociations, VisitorTuple,
 };
+use crate::metrics::RelayMetrics;
+pub(crate) use crate::metrics::VisitorDatagramDropReason as DropReason;
 use crate::quic_initial::{
     Header, HeaderError, InitialError, InitialReader, LongHeader, MIN_INITIAL_DATAGRAM, PacketType,
     Version, parse_header,
@@ -128,56 +132,16 @@ impl ConnectionIdGenerator for RelayConnectionIdGenerator {
     }
 }
 
-/// Why the demux dropped a datagram. Each reason counts datagrams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DropReason {
-    /// Step 1: a long header with a version other than QUIC v1 or v2, or a version other than v1
-    /// on its way to Quinn.
-    UnsupportedVersion,
-    /// Too short to hold a QUIC header.
-    Malformed,
-    /// Step 6: nothing routes it.
-    Unroutable,
-    /// A 0-RTT packet without an admitted Initial.
-    ZeroRtt,
-    /// A Visitor Initial, or a fresh one, in a datagram under 1,200 bytes.
-    UndersizedInitial,
-    /// A fresh Initial that does not decrypt, or whose frames are invalid.
-    Undecryptable,
-    /// A complete ClientHello without a usable SNI.
-    InvalidClientHello,
-    /// Reassembly ran past its per-flow or global bounds.
-    ReassemblyLimit,
-    /// Reassembly waited longer than a second.
-    ReassemblyExpired,
-    /// Step 4: a ClientHello for another hostname on a live association's tuple.
-    ServerNameChanged,
-    /// A Visitor for a hostname that takes no Visitor QUIC from this source.
-    VisitorNotAuthorized,
-    /// No Tunnel connection can carry the Visitor.
-    NoTunnelConnection,
-    /// The association table is full, globally or for this source.
-    AssociationLimit,
-    /// A Visitor datagram over its Tunnel connection's datagram ceiling.
-    OversizedVisitorDatagram,
-}
-
 impl From<CarryError> for DropReason {
     fn from(error: CarryError) -> Self {
         match error {
-            CarryError::NotAuthorized => Self::VisitorNotAuthorized,
+            CarryError::Refused(VisitorRefusal::UnauthorizedHostname) => Self::UnauthorizedHostname,
+            CarryError::Refused(VisitorRefusal::ProtocolNotAllowed) => Self::ProtocolNotAllowed,
+            CarryError::Refused(VisitorRefusal::SourceNotAllowed) => Self::SourceNotAllowed,
             CarryError::NoConnection => Self::NoTunnelConnection,
             CarryError::TableFull => Self::AssociationLimit,
-            CarryError::TooLarge => Self::OversizedVisitorDatagram,
+            CarryError::TooLarge => Self::Oversized,
         }
-    }
-}
-
-impl DropReason {
-    const COUNT: usize = 14;
-
-    fn index(self) -> usize {
-        self as usize
     }
 }
 
@@ -280,7 +244,7 @@ pub(crate) struct Classifier {
     reassembly_bytes: usize,
     tunnel_routes: HashMap<HandshakeKey, Instant>,
     tunnel_route_order: VecDeque<(Instant, HandshakeKey)>,
-    dropped: [u64; DropReason::COUNT],
+    metrics: RelayMetrics,
 }
 
 impl fmt::Debug for Classifier {
@@ -289,7 +253,6 @@ impl fmt::Debug for Classifier {
             .debug_struct("Classifier")
             .field("reassemblies", &self.reassemblies.len())
             .field("tunnel_routes", &self.tunnel_routes.len())
-            .field("dropped", &self.dropped)
             .finish_non_exhaustive()
     }
 }
@@ -302,6 +265,7 @@ impl Classifier {
         visitors: VisitorSide,
     ) -> Self {
         Self {
+            metrics: visitors.associations.metrics().clone(),
             visitors,
             ids,
             relay_hostname,
@@ -311,14 +275,13 @@ impl Classifier {
             reassembly_bytes: 0,
             tunnel_routes: HashMap::new(),
             tunnel_route_order: VecDeque::new(),
-            dropped: [0; DropReason::COUNT],
         }
     }
 
     /// Datagrams dropped for `reason` so far.
-    #[allow(dead_code)] // Read by tests until Visitor QUIC metrics expose the counts.
+    #[cfg(test)]
     pub(crate) fn dropped(&self, reason: DropReason) -> u64 {
-        self.dropped[reason.index()]
+        self.metrics.visitor_datagrams_dropped_for_test(reason)
     }
 
     /// Reassemblies the classifier still tracks, including order entries of flows that ended.
@@ -656,8 +619,8 @@ impl Classifier {
         }
     }
 
-    fn count(&mut self, reason: DropReason, datagrams: u64) {
-        self.dropped[reason.index()] += datagrams;
+    fn count(&self, reason: DropReason, datagrams: u64) {
+        self.metrics.visitor_datagrams_dropped(reason, datagrams);
     }
 }
 

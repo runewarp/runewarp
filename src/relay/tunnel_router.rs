@@ -12,23 +12,20 @@ use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Aborted};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock};
 
 use crate::metrics::RelayMetrics;
-use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig};
+use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig, VisitorProtocol};
 
 #[cfg(test)]
 use super::admission::RelayAdmissionLimits;
 use super::admission::{AdmissionRejection, TunnelConnectionAdmission};
 use super::authorization::{
     AuthorizationContinuity, AuthorizationSnapshot, AuthorizationState, PreparedAuthorization,
-    RelayAuthorization,
+    RelayAuthorization, VisitorRefusal,
 };
 use super::readiness::ReadinessGate;
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
 
 pub(crate) enum TunnelRouteOutcome {
-    Unauthorized,
-    /// The Public hostname is authorized, but the canonical Visitor source IP is outside the
-    /// winning Tunnel's `visitor-networks` allowlist.
-    SourceNotAllowed,
+    Refused(VisitorRefusal),
     NoActiveTunnelConnection,
     /// Shutdown or drain sealed new Visitor placement.
     ShuttingDown,
@@ -124,8 +121,7 @@ impl Drop for ActiveVisitorAdmission {
 /// Why a QUIC Visitor was not placed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QuicPlacementError {
-    /// No Tunnel takes Visitor QUIC for the hostname from this source.
-    NotAuthorized,
+    Refused(VisitorRefusal),
     /// No Tunnel connection can carry it now.
     NoConnection,
 }
@@ -568,8 +564,14 @@ impl TunnelRouter {
         }
         drop(pools);
 
-        let streams_reset =
-            self.reset_streams_matching(|stream| !stream_remains_authorized(stream, &next));
+        let streams_reset = self.reset_streams_matching(|stream| {
+            !visitor_stream_authorized(
+                &next,
+                &stream.public_hostname,
+                &stream.endpoint_identity,
+                stream.visitor_source,
+            )
+        });
 
         LiveWorkDispatch {
             connections_closed,
@@ -589,12 +591,12 @@ impl TunnelRouter {
         // coherent with replace_authorization's write-locked swap+realign.
         let pools = self.tunnel_pools.read().await;
         let snapshot = self.authorization.current();
-        let Some(tunnel_index) = snapshot.tunnel_index_for_public_hostname(public_hostname) else {
-            return TunnelRouteOutcome::Unauthorized;
-        };
-        if !snapshot.allows_visitor_source(tunnel_index, visitor_source) {
-            return TunnelRouteOutcome::SourceNotAllowed;
-        }
+        let tunnel_index =
+            match snapshot.authorize_visitor(public_hostname, VisitorProtocol::Tls, visitor_source)
+            {
+                Ok(index) => index,
+                Err(refusal) => return TunnelRouteOutcome::Refused(refusal),
+            };
         let Some(pool) = pools.get(tunnel_index).cloned() else {
             return TunnelRouteOutcome::NoActiveTunnelConnection;
         };
@@ -625,12 +627,8 @@ impl TunnelRouter {
             .map_err(|_| QuicPlacementError::NoConnection)?;
         let snapshot = self.authorization.current();
         let tunnel_index = snapshot
-            .tunnel_index_for_public_hostname(public_hostname)
-            .filter(|&index| {
-                snapshot.allows_visitor_quic(index)
-                    && snapshot.allows_visitor_source(index, visitor_source)
-            })
-            .ok_or(QuicPlacementError::NotAuthorized)?;
+            .authorize_visitor(public_hostname, VisitorProtocol::Quic, visitor_source)
+            .map_err(QuicPlacementError::Refused)?;
         if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
             return Err(QuicPlacementError::NoConnection);
         }
@@ -726,16 +724,12 @@ impl TunnelRouter {
         admission.pending = false;
         let snapshot = self.authorization.current();
         let remains_current_and_authorized = Arc::ptr_eq(&authorization, &snapshot)
-            && match (
-                snapshot.tunnel_index_for_public_hostname(public_hostname),
-                snapshot.tunnel_index_for_endpoint_identity(connection.endpoint_identity()),
-            ) {
-                (Some(hostname_tunnel), Some(identity_tunnel)) => {
-                    hostname_tunnel == identity_tunnel
-                        && snapshot.allows_visitor_source(hostname_tunnel, visitor_source)
-                }
-                _ => false,
-            };
+            && visitor_stream_authorized(
+                &snapshot,
+                public_hostname,
+                connection.endpoint_identity(),
+                visitor_source,
+            );
         if inner.sealed || !remains_current_and_authorized {
             let rejection = if inner.sealed {
                 VisitorWorkRejection::ShuttingDown
@@ -1019,20 +1013,18 @@ fn reset_streams_matching(
     reset
 }
 
-fn stream_remains_authorized(
-    stream: &ActiveVisitorWorkRecord,
+/// Whether the Tunnel that takes this TCP Visitor still hosts `endpoint_identity`.
+fn visitor_stream_authorized(
     snapshot: &AuthorizationSnapshot,
+    public_hostname: &PublicHostname,
+    endpoint_identity: &EndpointIdentity,
+    visitor_source: IpAddr,
 ) -> bool {
-    match (
-        snapshot.tunnel_index_for_public_hostname(&stream.public_hostname),
-        snapshot.tunnel_index_for_endpoint_identity(&stream.endpoint_identity),
-    ) {
-        (Some(hostname_tunnel), Some(identity_tunnel)) => {
-            hostname_tunnel == identity_tunnel
-                && snapshot.allows_visitor_source(hostname_tunnel, stream.visitor_source)
-        }
-        _ => false,
-    }
+    snapshot
+        .authorize_visitor(public_hostname, VisitorProtocol::Tls, visitor_source)
+        .is_ok_and(|tunnel| {
+            snapshot.tunnel_index_for_endpoint_identity(endpoint_identity) == Some(tunnel)
+        })
 }
 
 #[cfg(test)]
@@ -1059,7 +1051,7 @@ pub(crate) mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::time::timeout;
 
-    use super::{TunnelRegistrationOutcome, TunnelRouteOutcome, TunnelRouter};
+    use super::{TunnelRegistrationOutcome, TunnelRouteOutcome, TunnelRouter, VisitorRefusal};
     use crate::relay::admission::{
         AdmissionLimit, AdmissionRejection, RelayAdmissionLimits, TunnelConnectionAdmission,
     };
@@ -1131,7 +1123,7 @@ pub(crate) mod tests {
                     std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
                 )
                 .await,
-            TunnelRouteOutcome::Unauthorized
+            TunnelRouteOutcome::Refused(VisitorRefusal::UnauthorizedHostname)
         ));
         Ok(())
     }
@@ -1166,6 +1158,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1192,6 +1185,7 @@ pub(crate) mod tests {
             authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
             http_redirect,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         };
         let router = TunnelRouter::configured_managed(
             &relay_hostname("tunnel.example.test"),
@@ -1257,6 +1251,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1315,6 +1310,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&old_identity).await?;
@@ -1336,6 +1332,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -1381,6 +1378,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1442,6 +1440,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         router.register(fixture.relay_connection).await;
@@ -1530,6 +1529,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
 
@@ -1562,6 +1562,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-2").unwrap()),
@@ -1569,6 +1570,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -1598,6 +1600,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -1628,7 +1631,7 @@ pub(crate) mod tests {
                     std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
                 )
                 .await,
-            TunnelRouteOutcome::Unauthorized
+            TunnelRouteOutcome::Refused(VisitorRefusal::UnauthorizedHostname)
         ));
         Ok(())
     }
@@ -1645,6 +1648,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             },
             RelayTunnelConfig {
                 id: Some(TunnelId::parse("tunnel-2").unwrap()),
@@ -1652,6 +1656,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             },
         ];
         let authorization = RelayAuthorization::from_managed_tunnels(
@@ -1700,6 +1705,7 @@ pub(crate) mod tests {
                     ],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -1754,6 +1760,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
@@ -1761,6 +1768,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -1785,6 +1793,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(id_a.clone()),
@@ -1794,6 +1803,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -1836,6 +1846,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: Some(id_b.clone()),
@@ -1843,6 +1854,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -1870,6 +1882,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(id_b.clone()),
@@ -1877,6 +1890,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -1918,6 +1932,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         assert_eq!(router.pool_count().await, 1);
@@ -1939,6 +1954,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -1948,6 +1964,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -1971,6 +1988,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2012,6 +2030,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             };
         let router = TunnelRouter::configured_managed(
             &relay_hostname("tunnel.example.test"),
@@ -2152,6 +2171,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![first_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
 
@@ -2192,6 +2212,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-3").unwrap()),
@@ -2201,6 +2222,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -2240,6 +2262,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-5").unwrap()),
@@ -2249,6 +2272,7 @@ pub(crate) mod tests {
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -2286,6 +2310,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
 
@@ -2322,6 +2347,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2357,6 +2383,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
 
@@ -2369,6 +2396,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![second.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2388,6 +2416,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await;
@@ -2422,6 +2451,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
 
@@ -2434,6 +2464,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await
@@ -2471,6 +2502,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await;
@@ -2489,6 +2521,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2507,6 +2540,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2552,6 +2586,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2601,6 +2636,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![new_identity.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -2804,6 +2840,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: Some(TunnelId::parse("tunnel-b").unwrap()),
@@ -2811,6 +2848,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -2865,6 +2903,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),
@@ -2872,6 +2911,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -2893,6 +2933,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),
@@ -2903,6 +2944,7 @@ pub(crate) mod tests {
                             "203.0.113.0/24".parse().unwrap(),
                             "198.51.100.0/24".parse().unwrap(),
                         ]),
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -2923,6 +2965,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(TunnelId::parse("tunnel-a").unwrap()),
@@ -2930,6 +2973,7 @@ pub(crate) mod tests {
                         authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec![]),
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )
@@ -2956,6 +3000,7 @@ pub(crate) mod tests {
                 authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&id).await?;
@@ -2975,6 +3020,7 @@ pub(crate) mod tests {
                     authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;

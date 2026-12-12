@@ -5,8 +5,8 @@ use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
 };
 use runewarp::{
-    LogLevel, RelayCertificateConfig, RelayHostname, generate_self_signed_relay_certificate,
-    load_relay_config,
+    LogLevel, RelayCertificateConfig, RelayHostname, VisitorProtocols,
+    generate_self_signed_relay_certificate, load_relay_config,
 };
 use tempfile::tempdir;
 
@@ -1095,4 +1095,51 @@ fn relay_config_rejects_star_in_allow_hosts_and_visitor_hostnames() {
         "{error}"
     );
     assert!(!error.contains("invalid hostname `*`"), "{error}");
+}
+
+#[test]
+fn tunnel_visitor_protocols_default_to_tls_and_take_either_or_both() {
+    for (extra, expected) in [
+        ("", VisitorProtocols::Tls),
+        (r#"visitor-protocols = ["tls"]"#, VisitorProtocols::Tls),
+        (r#"visitor-protocols = ["quic"]"#, VisitorProtocols::Quic),
+        (
+            r#"visitor-protocols = ["quic", "tls"]"#,
+            VisitorProtocols::TlsAndQuic,
+        ),
+    ] {
+        let config = relay_config_with_tunnel_body(&format!(
+            "visitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"{IDENTITY_A}\"]\n{extra}"
+        ))
+        .unwrap();
+        assert_eq!(config.tunnels[0].visitor_protocols, expected, "{extra}");
+    }
+}
+
+#[test]
+fn tunnel_visitor_protocols_reject_empty_unknown_and_repeated_entries() {
+    for (extra, expected) in [
+        (
+            "visitor-protocols = []",
+            "tunnel[].visitor-protocols must not be empty",
+        ),
+        (
+            r#"visitor-protocols = ["tls", "h3"]"#,
+            "tunnel[].visitor-protocols entry `h3` must be \"tls\" or \"quic\"",
+        ),
+        (
+            r#"visitor-protocols = ["TLS"]"#,
+            "tunnel[].visitor-protocols entry `TLS` must be \"tls\" or \"quic\"",
+        ),
+        (
+            r#"visitor-protocols = ["quic", "quic"]"#,
+            "tunnel[].visitor-protocols entry `quic` must not repeat an earlier entry",
+        ),
+    ] {
+        let error = relay_config_with_tunnel_body(&format!(
+            "visitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"{IDENTITY_A}\"]\n{extra}"
+        ))
+        .unwrap_err();
+        assert!(error.contains(expected), "{extra}: {error}");
+    }
 }

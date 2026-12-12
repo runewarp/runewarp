@@ -55,6 +55,7 @@ fn tunnel(id: Option<&str>, hostnames: &[&str]) -> RelayTunnelConfig {
         authorized_endpoint_identities: vec![IDENTITY.parse().expect("literal identity")],
         http_redirect: true,
         visitor_networks: None,
+        visitor_protocols: Default::default(),
     }
 }
 

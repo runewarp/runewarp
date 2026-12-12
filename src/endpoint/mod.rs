@@ -528,8 +528,9 @@ fn services_for_route_mode(
             LiveServices::new(ServicesSnapshot::new(
                 vec![ServiceConfig {
                     public_hostnames: None,
-                    backend_address,
+                    tcp_backend: Some(backend_address),
                     tls_mode: EndpointTlsMode::Passthrough,
+                    quic_backend: None,
                     proxy_protocol: None,
                     certificate: None,
                 }],
@@ -667,7 +668,8 @@ mod tests {
             services: super::LiveServices::new(super::ServicesSnapshot::new(
                 vec![crate::ServiceConfig {
                     public_hostnames: None,
-                    backend_address: backend_address.to_owned(),
+                    tcp_backend: Some(backend_address.to_owned()),
+                    quic_backend: None,
                     tls_mode: crate::EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,

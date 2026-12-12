@@ -266,6 +266,7 @@ async fn complete_authorized_tunnel_handshake(
                         ],
                         http_redirect: true,
                         visitor_networks: None,
+                        visitor_protocols: Default::default(),
                     }],
                 )
                 .unwrap(),

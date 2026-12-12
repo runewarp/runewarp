@@ -61,6 +61,7 @@ async fn prepared_endpoint_connects_from_validated_settings() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -133,6 +134,7 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -217,6 +219,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -327,7 +330,8 @@ fn catch_all_settings(services: Vec<ServiceConfig>) -> (tempfile::TempDir, Endpo
 fn catch_all_service(backend: &str) -> ServiceConfig {
     ServiceConfig {
         public_hostnames: None,
-        backend_address: backend.to_owned(),
+        tcp_backend: Some(backend.to_owned()),
+        quic_backend: None,
         tls_mode: EndpointTlsMode::Passthrough,
         proxy_protocol: None,
         certificate: None,
@@ -405,14 +409,16 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("App.Example.Test.").into()]),
-                backend_address: "localhost:443".to_owned(),
+                tcp_backend: Some("localhost:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:8443".to_owned(),
+                tcp_backend: Some("localhost:8443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -454,6 +460,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -502,14 +509,16 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:8080".to_owned(),
+                tcp_backend: Some("localhost:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: Some(cert_files),
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
-                backend_address: "localhost:9443".to_owned(),
+                tcp_backend: Some("localhost:9443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -556,6 +565,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -606,7 +616,8 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: "localhost:443".to_owned(),
+            tcp_backend: Some("localhost:443".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: Some(cert_files),
@@ -687,6 +698,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
             authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -728,7 +740,8 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         identity_key: key_path.clone(),
         services: vec![ServiceConfig {
             public_hostnames: None,
-            backend_address: "localhost:443".to_owned(),
+            tcp_backend: Some("localhost:443".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,
@@ -787,6 +800,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -843,14 +857,16 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         services: vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:80".to_owned(),
+                tcp_backend: Some("localhost:80".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
-                backend_address: "localhost:8080".to_owned(),
+                tcp_backend: Some("localhost:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -918,6 +934,7 @@ async fn endpoint_connects_to_self_signed_relay_and_rejects_ca_or_wrong_name_cer
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();
@@ -963,8 +980,9 @@ backend = "tcp://127.0.0.1:443"
     drop(connected);
 
     // 2. Wrong hostname: Endpoint dials another hostname against the same Relay -> rejected.
-    // SNI is the only Tunnel marker, so the Relay treats this Initial as Visitor QUIC and
-    // drops it, and the handshake times out before any certificate is checked.
+    // SNI is the only Tunnel marker, so the Relay treats this Initial as Visitor QUIC for a
+    // hostname no Tunnel names, and refuses it at once with an Initial close (TLS alert 112,
+    // `unrecognized_name`) before any certificate is checked.
     let wrong_name_cfg = tempdir.path().join("wrong-name.toml");
     fs::write(
         &wrong_name_cfg,
@@ -986,7 +1004,7 @@ backend = "tcp://127.0.0.1:443"
             .err()
             .expect("wrong Relay hostname must be rejected");
     assert!(
-        format!("{wrong_name_err:?}").contains("TimedOut"),
+        format!("{wrong_name_err:?}").contains("error_code: Code::crypto(70)"),
         "unexpected error: {wrong_name_err:?}"
     );
     relay_task.abort();
@@ -1072,7 +1090,8 @@ async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certif
             public_hostnames: Some(vec![
                 runewarp::PublicHostnamePattern::try_from("*.preview.example.test").unwrap(),
             ]),
-            backend_address: "localhost:80".to_owned(),
+            tcp_backend: Some("localhost:80".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,

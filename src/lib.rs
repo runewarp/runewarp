@@ -149,5 +149,7 @@ mod trace_runtime_tests;
 
 mod visitor_capacity;
 mod visitor_network;
+mod visitor_protocol;
 
 pub use visitor_network::{ParseVisitorNetworkError, VisitorNetwork};
+pub use visitor_protocol::{ParseVisitorProtocolsError, VisitorProtocol, VisitorProtocols};

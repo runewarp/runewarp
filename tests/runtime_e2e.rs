@@ -1757,7 +1757,8 @@ allow-hosts = ["{}"]
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: "localhost:80".to_owned(),
+            tcp_backend: Some("localhost:80".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -1918,7 +1919,8 @@ allow-hosts = ["{}"]
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: backend_address.to_string(),
+            tcp_backend: Some(backend_address.to_string()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -2067,7 +2069,8 @@ allow-hosts = ["{}"]
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: backend_address.to_string(),
+            tcp_backend: Some(backend_address.to_string()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -2253,7 +2256,8 @@ allow-hosts = ["{}"]
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: "localhost:80".to_owned(),
+            tcp_backend: Some("localhost:80".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -2386,7 +2390,8 @@ allow-hosts = ["{}"]
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-            backend_address: backend_address.to_string(),
+            tcp_backend: Some(backend_address.to_string()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -2479,6 +2484,7 @@ fn configured_tunnel(
         authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
         http_redirect: true,
         visitor_networks: None,
+        visitor_protocols: Default::default(),
     }
 }
 
@@ -3776,6 +3782,7 @@ async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard
             authorized_endpoint_identities: vec![trusted_endpoint.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();

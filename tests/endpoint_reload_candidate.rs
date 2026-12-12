@@ -109,7 +109,7 @@ fn backends(config: &EndpointConfig) -> Vec<&str> {
     config
         .services
         .iter()
-        .map(|service| service.backend_address.as_str())
+        .filter_map(|service| service.tcp_backend.as_deref())
         .collect()
 }
 

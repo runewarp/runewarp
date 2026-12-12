@@ -89,8 +89,6 @@ impl ServiceSelector {
 pub(crate) struct ServicesSnapshot {
     selector: ServiceSelector,
     tls: TerminationTlsConfigs,
-    /// Each Service's QUIC backend as `host:port`, by Service index. No config key sets it yet.
-    quic_backends: Vec<Option<String>>,
 }
 
 impl ServicesSnapshot {
@@ -98,21 +96,14 @@ impl ServicesSnapshot {
         Self {
             selector: ServiceSelector::new(services),
             tls,
-            quic_backends: Vec::new(),
         }
     }
 
-    /// Gives Services a QUIC backend, by Service index.
-    pub(crate) fn with_quic_backends(mut self, quic_backends: Vec<Option<String>>) -> Self {
-        self.quic_backends = quic_backends;
-        self
-    }
-
     /// The QUIC backend of the Service that wins `public_hostname`. `None` when no Service does,
-    /// and when the winner has none.
+    /// and when the winner has none: a named Service without `visitor-quic` never falls back to
+    /// a QUIC Catch-all.
     pub(crate) fn quic_backend(&self, public_hostname: &PublicHostname) -> Option<&str> {
-        let index = self.selector.select_index(public_hostname)?;
-        self.quic_backends.get(index)?.as_deref()
+        self.select(public_hostname)?.quic_backend.as_deref()
     }
 
     pub(crate) fn select(&self, public_hostname: &PublicHostname) -> Option<&ServiceConfig> {
@@ -241,8 +232,9 @@ pub(crate) fn validate_services(
 
         validated_services.push(ServiceConfig {
             public_hostnames,
-            backend_address: service.backend_address.clone(),
+            tcp_backend: service.tcp_backend.clone(),
             tls_mode: service.tls_mode.clone(),
+            quic_backend: service.quic_backend.clone(),
             proxy_protocol: service.proxy_protocol,
             certificate: service.certificate.clone(),
         });
@@ -270,7 +262,8 @@ mod tests {
     fn service(hostnames: &[&str], backend: &str, tls_mode: EndpointTlsMode) -> ServiceConfig {
         ServiceConfig {
             public_hostnames: Some(hostnames.iter().map(|hostname| pattern(hostname)).collect()),
-            backend_address: backend.to_owned(),
+            tcp_backend: Some(backend.to_owned()),
+            quic_backend: None,
             tls_mode,
             proxy_protocol: None,
             certificate: None,
@@ -280,7 +273,8 @@ mod tests {
     fn catch_all(backend: &str) -> ServiceConfig {
         ServiceConfig {
             public_hostnames: None,
-            backend_address: backend.to_owned(),
+            tcp_backend: Some(backend.to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,
@@ -290,7 +284,7 @@ mod tests {
     fn selected_backend<'a>(selector: &'a ServiceSelector, hostname: &str) -> Option<&'a str> {
         selector
             .select(&public_hostname(hostname))
-            .map(|service| service.backend_address.as_str())
+            .and_then(|service| service.tcp_backend.as_deref())
     }
 
     #[test]
@@ -438,14 +432,16 @@ mod tests {
         let services = vec![
             ServiceConfig {
                 public_hostnames: Some(vec![pattern("App.Example.Test.")]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![pattern("app.example.test")]),
-                backend_address: "127.0.0.1:8443".to_owned(),
+                tcp_backend: Some("127.0.0.1:8443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -496,7 +492,8 @@ mod tests {
     fn validation_preserves_proxy_protocol_emission() {
         let service = ServiceConfig {
             public_hostnames: None,
-            backend_address: "127.0.0.1:443".to_owned(),
+            tcp_backend: Some("127.0.0.1:443".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: Some(crate::ProxyProtocolVersion::V2),
             certificate: None,

@@ -19,7 +19,7 @@ use crate::endpoint::{EndpointStreamBudget, VisitorQuicLimits};
 use crate::tunnel::AssociationLimits;
 use crate::{
     PublicHostname, RelayAdmission, RelayAuthorization, RelayHostname, RelayTunnelConfig,
-    ShutdownMode,
+    ShutdownMode, VisitorProtocols,
 };
 
 const APP: &str = "app.example.test";
@@ -39,7 +39,6 @@ struct Runtimes {
     associations: Arc<VisitorAssociations>,
     relay: JoinHandle<()>,
     router: super::TunnelRouter,
-    settings: crate::EndpointConfig,
     endpoint: Option<RunningEndpoint>,
     directory: tempfile::TempDir,
 }
@@ -73,10 +72,10 @@ impl Runtimes {
                 authorized_endpoint_identities: vec![identity.endpoint_identity()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: VisitorProtocols::TlsAndQuic,
             }],
         )
         .unwrap();
-        authorization.enable_visitor_quic_for_test();
         let bind = tokio::net::lookup_host(("localhost", 0))
             .await
             .unwrap()
@@ -121,23 +120,12 @@ impl Runtimes {
             let _ = relay.run().await;
         });
 
-        let config_path = directory.path().join("endpoint.toml");
-        std::fs::write(
-            &config_path,
-            format!(
-                "relays = [\"localhost:{}\"]\nca-file = \"relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"{APP}\"]\nbackend = \"tcp://127.0.0.1:9\"\n",
-                relay_address.port()
-            ),
-        )
-        .unwrap();
-        let settings = crate::load_endpoint_config(&config_path).unwrap();
         let mut runtimes = Self {
             limits,
             relay_address,
             associations,
             relay,
             router,
-            settings,
             endpoint: None,
             directory,
         };
@@ -145,12 +133,28 @@ impl Runtimes {
         runtimes
     }
 
+    /// Starts the Endpoint from its `config.toml`. Without a QUIC backend its Service has only a
+    /// `tcp://` target, so the Endpoint refuses every association with `no_service`.
     async fn start_endpoint(&mut self, quic_backend: Option<SocketAddr>) {
-        assert!(self.directory.path().exists());
+        let backend = match quic_backend {
+            Some(backend) => format!(
+                "backend = [\"tcp://127.0.0.1:9\", \"udp://{backend}\"]\nvisitor-quic = \"passthrough\""
+            ),
+            None => "backend = \"tcp://127.0.0.1:9\"".to_owned(),
+        };
+        let config_path = self.directory.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "relays = [\"localhost:{}\"]\nca-file = \"relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"{APP}\"]\n{backend}\n",
+                self.relay_address.port()
+            ),
+        )
+        .unwrap();
+        let settings = crate::load_endpoint_config(&config_path).unwrap();
         let runtime = crate::EndpointRuntime::prepare_with_visitor_quic(
-            &self.settings,
+            &settings,
             self.relay_address,
-            vec![quic_backend.map(|backend| backend.to_string())],
             self.limits.endpoint,
         )
         .await
@@ -383,21 +387,22 @@ async fn a_visitor_whose_backend_never_answers_expires_unconfirmed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rejected_visitor_hears_nothing() {
+async fn a_visitor_the_endpoint_refuses_hears_an_initial_close() {
     let backend = Backend::start(false);
     // The Service has no QUIC backend, so the Endpoint answers every open with `no_service`.
     let runtimes = Runtimes::start(Limits::default(), None).await;
 
     let refused = timeout(
         STEP,
-        backend.visitor(runtimes.relay_address, Duration::from_secs(3)),
+        backend.visitor(runtimes.relay_address, Duration::from_secs(30)),
     )
     .await
-    .expect("the Visitor gives up");
-    assert!(
-        matches!(refused, Err(quinn::ConnectionError::TimedOut)),
-        "{refused:?}"
-    );
+    .expect("the Visitor stops before its idle timeout");
+    let Err(quinn::ConnectionError::ConnectionClosed(close)) = refused else {
+        panic!("expected an Initial close, got {refused:?}");
+    };
+    // TLS alert 112, unrecognized_name.
+    assert_eq!(close.error_code, quinn::TransportErrorCode::crypto(112));
     runtimes.reaches((0, 0), 0).await;
     assert!(
         runtimes.associations.admitted() >= 1,

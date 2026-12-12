@@ -950,8 +950,17 @@ fn endpoint_acme_rejects_an_invalid_directory_or_ca_file() {
     }
 }
 
-/// Loads one `[[service]]` with `backend` and returns its mode and address, or the error.
+/// Loads one `[[service]]` with `backend` and returns its TCP mode and address, or the error.
 fn load_backend_target(service: &str) -> Result<(EndpointTlsMode, String), String> {
+    load_backend_targets(service)
+        .and_then(|(tcp, _)| tcp.ok_or_else(|| "no tcp:// target".to_owned()))
+}
+
+/// A Service's TCP target with its TLS mode, and its QUIC passthrough target.
+type Targets = (Option<(EndpointTlsMode, String)>, Option<String>);
+
+/// Loads one `[[service]]` and returns its targets, or the error.
+fn load_backend_targets(service: &str) -> Result<Targets, String> {
     let acme_and_service = format!("[acme]\nstate-dir = \"acme-state\"\n\n[[service]]\n{service}");
     let directory = tempdir().map_err(|error| error.to_string())?;
     write_base_endpoint_identity(directory.path());
@@ -967,7 +976,13 @@ fn load_backend_target(service: &str) -> Result<(EndpointTlsMode, String), Strin
     load_endpoint_config(&path)
         .map(|settings| {
             let service = &settings.services[0];
-            (service.tls_mode.clone(), service.backend_address.clone())
+            (
+                service
+                    .tcp_backend
+                    .clone()
+                    .map(|address| (service.tls_mode.clone(), address)),
+                service.quic_backend.clone(),
+            )
         })
         .map_err(|error| error.to_string())
 }
@@ -986,7 +1001,6 @@ fn service_backend_rejects_http_and_malformed_targets() {
             "tcp://::1:443",
             "IPv6 address without brackets; write it as [::1]:443",
         ),
-        ("tcp://a:1,tcp://b:2", "lists are reserved for future use"),
     ] {
         let error = load_backend_target(&format!(
             "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
@@ -1142,12 +1156,8 @@ key-file = "service.key"
 }
 
 #[test]
-fn service_backend_accepts_only_tcp() {
+fn service_backend_accepts_only_tcp_and_udp() {
     for (backend, expected) in [
-        (
-            "udp://127.0.0.1:53",
-            "reserved scheme `udp://`, which is not supported yet",
-        ),
         (
             "tls://127.0.0.1:443",
             "unsupported scheme `tls://`; use tcp://HOST:PORT",
@@ -1155,7 +1165,7 @@ fn service_backend_accepts_only_tcp() {
         ("quic://127.0.0.1:443", "unsupported scheme `quic://`"),
         ("dtls://127.0.0.1:443", "unsupported scheme `dtls://`"),
         ("127.0.0.1:8443", "needs a scheme: use tcp://127.0.0.1:8443"),
-        ("not a target", "must be tcp://HOST:PORT"),
+        ("not a target", "must be tcp://HOST:PORT or udp://HOST:PORT"),
     ] {
         let error = load_backend_target(&format!(
             "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
@@ -1166,4 +1176,106 @@ fn service_backend_accepts_only_tcp() {
             "{backend}: {error}"
         );
     }
+}
+
+#[test]
+fn a_service_takes_a_target_list_with_one_target_per_transport() {
+    let tcp = || (EndpointTlsMode::Passthrough, "127.0.0.1:8443".to_owned());
+    for (service, expected) in [
+        (
+            "backend = [\"tcp://127.0.0.1:8443\", \"udp://127.0.0.1:8443\"]\nvisitor-quic = \"passthrough\"",
+            (Some(tcp()), Some("127.0.0.1:8443".to_owned())),
+        ),
+        (
+            "backend = [\"udp://[::1]:443\", \"TCP://127.0.0.1:8443\"]\nvisitor-quic = \"passthrough\"",
+            (Some(tcp()), Some("[::1]:443".to_owned())),
+        ),
+        ("backend = [\"tcp://127.0.0.1:8443\"]", (Some(tcp()), None)),
+        (
+            "backend = \"udp://127.0.0.1:443\"\nvisitor-quic = \"passthrough\"",
+            (None, Some("127.0.0.1:443".to_owned())),
+        ),
+    ] {
+        for hostnames in ["\"app.example.test\"", "\"*\""] {
+            assert_eq!(
+                load_backend_targets(&format!("visitor-hostnames = [{hostnames}]\n{service}")),
+                Ok(expected.clone()),
+                "{service}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_service_rejects_bad_target_lists_and_quic_without_a_udp_target() {
+    for (service, expected) in [
+        ("backend = []", "service[].backend must not be empty"),
+        (
+            "backend = [\"tcp://127.0.0.1:1\", \"tcp://127.0.0.1:2\"]",
+            "service[].backend has more than one tcp:// target",
+        ),
+        (
+            "backend = [\"udp://127.0.0.1:1\", \"udp://127.0.0.1:2\"]\nvisitor-quic = \"passthrough\"",
+            "service[].backend has more than one udp:// target",
+        ),
+        (
+            "backend = [\"tcp://127.0.0.1:1\", \"http://127.0.0.1:2\"]",
+            "service[].backend `http://127.0.0.1:2` uses `http://`",
+        ),
+        (
+            "backend = \"udp://127.0.0.1:443\"",
+            "service[].backend `udp://127.0.0.1:443` needs visitor-quic = \"passthrough\"",
+        ),
+        (
+            "backend = \"tcp://127.0.0.1:443\"\nvisitor-quic = \"passthrough\"",
+            "service[].visitor-quic needs a udp:// target in service[].backend",
+        ),
+        (
+            "backend = \"udp://127.0.0.1:443\"\nvisitor-quic = \"terminate\"",
+            "service[].visitor-quic must be \"passthrough\"",
+        ),
+        (
+            "backend = \"udp://127.0.0.1:443\"\nvisitor-quic = \"passthrough\"\nvisitor-tls = \"passthrough\"",
+            "service[].visitor-tls needs a tcp:// target in service[].backend",
+        ),
+        (
+            "backend = \"udp://127.0.0.1:443\"\nvisitor-quic = \"passthrough\"\nproxy-protocol = \"v2\"",
+            "service[].proxy-protocol needs a tcp:// target in service[].backend",
+        ),
+    ] {
+        let error = load_backend_targets(&format!(
+            "visitor-hostnames = [\"app.example.test\"]\n{service}"
+        ))
+        .unwrap_err();
+        assert!(error.contains(expected), "{service}: {error}");
+    }
+}
+
+#[test]
+fn a_terminating_service_can_also_pass_quic_through() {
+    let directory = tempdir().unwrap();
+    write_base_endpoint_identity(directory.path());
+    write_service_cert(directory.path(), "service", &["app.example.test"]);
+    let path = directory.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"
+relays = ["tunnel.example.test"]
+identity-key = "endpoint-identity/identity.key"
+
+[[service]]
+visitor-hostnames = ["app.example.test"]
+backend = ["tcp://127.0.0.1:8080", "udp://127.0.0.1:8443"]
+visitor-tls = "terminate"
+visitor-quic = "passthrough"
+cert-file = "service.crt"
+key-file = "service.key"
+"#,
+    )
+    .unwrap();
+    let settings = load_endpoint_config(&path).unwrap();
+    let service = &settings.services[0];
+    assert_eq!(service.tls_mode, EndpointTlsMode::Terminate);
+    assert_eq!(service.tcp_backend.as_deref(), Some("127.0.0.1:8080"));
+    assert_eq!(service.quic_backend.as_deref(), Some("127.0.0.1:8443"));
 }

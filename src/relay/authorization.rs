@@ -20,7 +20,7 @@ use crate::hostname::PublicHostnameMap;
 use crate::quic::EndpointIdentityAdmission;
 use crate::{
     EndpointIdentity, PublicHostname, PublicHostnamePattern, RelayHostname, RelayTunnelConfig,
-    TunnelId, VisitorNetwork,
+    TunnelId, VisitorNetwork, VisitorProtocol, VisitorProtocols,
 };
 
 /// Shared Relay authorization handle used by routing and QUIC handshake admission.
@@ -64,16 +64,6 @@ impl RelayAuthorization {
         })
     }
 
-    /// Every current Tunnel takes Visitor QUIC, until a config key says which do.
-    #[cfg(test)]
-    pub(crate) fn enable_visitor_quic_for_test(&self) {
-        let mut snapshot = self.state.current().as_ref().clone();
-        snapshot.visitor_quic = vec![true; snapshot.tunnel_count];
-        self.state.commit(PreparedAuthorization {
-            snapshot: Arc::new(snapshot),
-        });
-    }
-
     pub(crate) fn state(&self) -> &Arc<AuthorizationState> {
         &self.state
     }
@@ -98,6 +88,18 @@ impl EndpointIdentityAdmission for RelayAuthorization {
     }
 }
 
+/// Why the Authorization snapshot refuses a Visitor. Either protocol answers all of them with
+/// `unrecognized_name`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VisitorRefusal {
+    /// No Tunnel authorizes the Public hostname.
+    UnauthorizedHostname,
+    /// The winning Tunnel's `visitor-protocols` leaves this protocol out.
+    ProtocolNotAllowed,
+    /// The canonical Visitor source IP is outside the winning Tunnel's `visitor-networks`.
+    SourceNotAllowed,
+}
+
 /// How Tunnel pools continue under an Authorization snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AuthorizationContinuity {
@@ -114,6 +116,7 @@ struct CanonicalTunnel {
     identities: BTreeSet<String>,
     http_redirect: bool,
     visitor_networks: Option<BTreeSet<String>>,
+    visitor_protocols: Option<VisitorProtocols>,
 }
 
 /// Immutable authorization facts consulted by routing and handshake admission.
@@ -125,8 +128,8 @@ pub struct AuthorizationSnapshot {
     http_redirects: Vec<bool>,
     /// Each Tunnel's optional `visitor-networks` allowlist, by Tunnel index.
     visitor_networks: Vec<Option<Vec<VisitorNetwork>>>,
-    /// Whether each Tunnel takes Visitor QUIC, by Tunnel index. No config key sets it yet.
-    visitor_quic: Vec<bool>,
+    /// Each Tunnel's `visitor-protocols`, by Tunnel index.
+    visitor_protocols: Vec<VisitorProtocols>,
     /// Never routed, even under a covering wildcard; `None` only when no Tunnels exist.
     relay_hostname: Option<RelayHostname>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
@@ -155,7 +158,10 @@ impl AuthorizationSnapshot {
                 .iter()
                 .map(|tunnel| tunnel.visitor_networks.clone())
                 .collect(),
-            visitor_quic: vec![false; tunnels.len()],
+            visitor_protocols: tunnels
+                .iter()
+                .map(|tunnel| tunnel.visitor_protocols)
+                .collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Static,
             tunnel_count: tunnels.len(),
@@ -193,7 +199,10 @@ impl AuthorizationSnapshot {
                 .iter()
                 .map(|tunnel| tunnel.visitor_networks.clone())
                 .collect(),
-            visitor_quic: vec![false; tunnels.len()],
+            visitor_protocols: tunnels
+                .iter()
+                .map(|tunnel| tunnel.visitor_protocols)
+                .collect(),
             relay_hostname: Some(relay_hostname.clone()),
             continuity: AuthorizationContinuity::Managed(tunnel_ids),
             tunnel_count: tunnels.len(),
@@ -206,7 +215,7 @@ impl AuthorizationSnapshot {
             public_hostname_to_tunnel: PublicHostnameMap::default(),
             http_redirects: Vec::new(),
             visitor_networks: Vec::new(),
-            visitor_quic: Vec::new(),
+            visitor_protocols: Vec::new(),
             relay_hostname: None,
             trusted_endpoint_identities: HashSet::new(),
             continuity: AuthorizationContinuity::Managed(Vec::new()),
@@ -215,7 +224,8 @@ impl AuthorizationSnapshot {
     }
 
     /// Whether `other` grants the same access: the same Tunnels, each with the same hostnames,
-    /// identities, `http-redirect` and `visitor-networks`, in any order and with any repeats.
+    /// identities, `http-redirect`, `visitor-networks` and `visitor-protocols`, in any order and
+    /// with any repeats.
     /// Derived equality is stricter because Tunnel indices follow config order.
     pub(crate) fn is_equivalent_to(&self, other: &Self) -> bool {
         self.relay_hostname == other.relay_hostname
@@ -235,6 +245,7 @@ impl AuthorizationSnapshot {
                     .get(index)
                     .and_then(Option::as_ref)
                     .map(|networks| networks.iter().map(ToString::to_string).collect()),
+                visitor_protocols: self.visitor_protocols.get(index).copied(),
             })
             .collect::<Vec<_>>();
         for (pattern, &index) in self.public_hostname_to_tunnel.entries() {
@@ -284,16 +295,31 @@ impl AuthorizationSnapshot {
             .copied()
     }
 
-    /// Whether the Tunnel at `tunnel_index` takes Visitor QUIC.
-    pub(crate) fn allows_visitor_quic(&self, tunnel_index: usize) -> bool {
-        self.visitor_quic
-            .get(tunnel_index)
-            .copied()
-            .unwrap_or_default()
+    /// The Tunnel that takes a Visitor for `public_hostname` over `protocol` from `source`.
+    pub(crate) fn authorize_visitor(
+        &self,
+        public_hostname: &PublicHostname,
+        protocol: VisitorProtocol,
+        source: IpAddr,
+    ) -> Result<usize, VisitorRefusal> {
+        let index = self
+            .tunnel_index_for_public_hostname(public_hostname)
+            .ok_or(VisitorRefusal::UnauthorizedHostname)?;
+        if !self
+            .visitor_protocols
+            .get(index)
+            .is_some_and(|protocols| protocols.allows(protocol))
+        {
+            return Err(VisitorRefusal::ProtocolNotAllowed);
+        }
+        if !self.allows_visitor_source(index, source) {
+            return Err(VisitorRefusal::SourceNotAllowed);
+        }
+        Ok(index)
     }
 
     /// Whether `source` is allowed by the Tunnel at `tunnel_index`'s `visitor-networks` list.
-    pub(crate) fn allows_visitor_source(&self, tunnel_index: usize, source: IpAddr) -> bool {
+    fn allows_visitor_source(&self, tunnel_index: usize, source: IpAddr) -> bool {
         let Some(networks) = self.visitor_networks.get(tunnel_index) else {
             return false;
         };
@@ -354,7 +380,7 @@ impl AuthorizationSnapshot {
             endpoint_identity_to_tunnel,
             http_redirects: vec![true; tunnel_count],
             visitor_networks: vec![None; tunnel_count],
-            visitor_quic: vec![false; tunnel_count],
+            visitor_protocols: vec![VisitorProtocols::default(); tunnel_count],
             public_hostname_to_tunnel,
             relay_hostname: None,
             trusted_endpoint_identities,
@@ -584,6 +610,7 @@ mod tests {
                     authorized_endpoint_identities: vec![first_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: None,
@@ -591,6 +618,7 @@ mod tests {
                     authorized_endpoint_identities: vec![second_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -621,6 +649,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )
         .expect_err("static construction must reject Tunnel IDs");
@@ -653,6 +682,7 @@ mod tests {
                 authorized_endpoint_identities: vec![identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         assert_eq!(
@@ -673,6 +703,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )
         .expect_err("managed construction must require Tunnel IDs");
@@ -697,6 +728,7 @@ mod tests {
                     authorized_endpoint_identities: vec![identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: None,
@@ -704,6 +736,7 @@ mod tests {
                     authorized_endpoint_identities: vec![endpoint_identity()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
             ],
         )
@@ -742,6 +775,7 @@ mod wildcard_tests {
             ],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }
     }
 

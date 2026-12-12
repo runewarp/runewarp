@@ -26,6 +26,10 @@
         "visitor_networks": [
           "203.0.113.0/24",
           "2001:db8::/32"
+        ],
+        "visitor_protocols": [
+          "tls",
+          "quic"
         ]
       }
     ],

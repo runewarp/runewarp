@@ -109,6 +109,7 @@ impl Fixture {
                 authorized_endpoint_identities: vec![authorized.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         Ok(Self {
@@ -222,7 +223,8 @@ fn endpoint_config_with_backend(
         identity_key,
         services: vec![ServiceConfig {
             public_hostnames: None,
-            backend_address: backend_address.to_owned(),
+            tcp_backend: Some(backend_address.to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,

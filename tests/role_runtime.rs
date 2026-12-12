@@ -30,7 +30,8 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
         identity_key: "/missing/identity.key".into(),
         services: vec![ServiceConfig {
             public_hostnames: None,
-            backend_address: "127.0.0.1:443".to_owned(),
+            tcp_backend: Some("127.0.0.1:443".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,

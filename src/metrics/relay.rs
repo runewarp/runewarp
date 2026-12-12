@@ -33,9 +33,9 @@ pub(crate) const LATENCY_BUCKETS: &[f64] = &[
 const UNKNOWN_EXPIRY: i64 = i64::MIN;
 
 macro_rules! label_enum {
-    ($name:ident, $key:literal, { $($variant:ident => $value:literal),+ $(,)? }) => {
+    ($name:ident, $key:literal, { $($(#[$doc:meta])* $variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum $name { $($variant),+ }
+        pub(crate) enum $name { $($(#[$doc])* $variant),+ }
 
         impl LabelValue for $name {
             const KEY: &'static str = $key;
@@ -75,11 +75,73 @@ label_enum!(VisitorRejectReason, "reason", {
     ParseFailed => "parse_failed",
     UnknownRelayHostname => "unknown_relay_hostname",
     UnauthorizedHostname => "unauthorized_hostname",
+    ProtocolNotAllowed => "protocol_not_allowed",
     SourceNotAllowed => "source_not_allowed",
     NoTunnelConnection => "no_tunnel_connection",
     StreamOpenFailed => "stream_open_failed",
     CertificateNotServing => "certificate_not_serving",
     Shutdown => "shutdown",
+});
+
+label_enum!(VisitorAssociationState, "state", {
+    Unconfirmed => "unconfirmed",
+    Confirmed => "confirmed",
+});
+
+label_enum!(VisitorAssociationRetireReason, "reason", {
+    /// The Visitor sent no short-header packet in time.
+    Unconfirmed => "unconfirmed",
+    Idle => "idle",
+    /// No room for another confirmed association.
+    AssociationLimit => "association_limit",
+    /// The Endpoint has no Service that carries QUIC for the hostname.
+    NoService => "no_service",
+    /// The Endpoint could not take the association.
+    Unavailable => "unavailable",
+    /// The Endpoint closed it.
+    EndpointClosed => "endpoint_closed",
+    /// Its Tunnel connection ended.
+    ConnectionLost => "connection_lost",
+});
+
+// Why a datagram on a shared Tunnel listener went nowhere. Steps are those of
+// `relay::shared_socket`.
+label_enum!(VisitorDatagramDropReason, "reason", {
+    /// Step 1: a long header with a version other than QUIC v1 or v2, or a version other than v1
+    /// on its way to Quinn.
+    UnsupportedVersion => "unsupported_version",
+    /// Too short to hold a QUIC header.
+    Malformed => "malformed",
+    /// Step 6: nothing routes it.
+    Unroutable => "unroutable",
+    /// A 0-RTT packet without an admitted Initial.
+    ZeroRtt => "zero_rtt",
+    /// A Visitor Initial, or a fresh one, in a datagram under 1,200 bytes.
+    UndersizedInitial => "undersized_initial",
+    /// A fresh Initial that does not decrypt, or whose frames are invalid.
+    Undecryptable => "undecryptable",
+    /// A complete ClientHello without a usable SNI.
+    InvalidClientHello => "invalid_client_hello",
+    /// Reassembly ran past its per-flow or global bounds.
+    ReassemblyLimit => "reassembly_limit",
+    /// Reassembly waited longer than a second.
+    ReassemblyExpired => "reassembly_expired",
+    /// Step 4: a ClientHello for another hostname on a live association's tuple.
+    ServerNameChanged => "server_name_changed",
+    /// No Tunnel authorizes the hostname.
+    UnauthorizedHostname => "unauthorized_hostname",
+    /// The Tunnel's `visitor-protocols` leaves QUIC out.
+    ProtocolNotAllowed => "protocol_not_allowed",
+    /// The source is outside the Tunnel's `visitor-networks`.
+    SourceNotAllowed => "source_not_allowed",
+    /// No Tunnel connection can carry the Visitor.
+    NoTunnelConnection => "no_tunnel_connection",
+    /// The association table is full, globally or for this source.
+    AssociationLimit => "association_limit",
+    /// A Visitor datagram over its Tunnel connection's datagram ceiling.
+    Oversized => "oversized",
+    /// A datagram toward a Visitor that the socket did not take.
+    SendFailed => "send_failed",
 });
 
 label_enum!(HttpRedirectOutcome, "outcome", {
@@ -178,6 +240,10 @@ struct Inner {
     visitor_duration: AtomicHistogram,
     visitor_stream_open_duration: AtomicHistogram,
     visitor_bytes: LabelledCounter<VisitorDirection>,
+    visitor_associations: [Gauge; VisitorAssociationState::ALL.len()],
+    visitor_associations_opened: Counter,
+    visitor_associations_retired: LabelledCounter<VisitorAssociationRetireReason>,
+    visitor_datagrams_dropped: LabelledCounter<VisitorDatagramDropReason>,
     managed_session_connected: Gauge,
     managed_session_events: LabelledCounter<ManagedEventLabel>,
     http_redirects: LabelledCounter<HttpRedirectOutcome>,
@@ -219,6 +285,10 @@ impl RelayMetrics {
             visitor_duration: AtomicHistogram::new(VISITOR_DURATION_BUCKETS),
             visitor_stream_open_duration: AtomicHistogram::new(LATENCY_BUCKETS),
             visitor_bytes: LabelledCounter::default(),
+            visitor_associations: Default::default(),
+            visitor_associations_opened: Counter::default(),
+            visitor_associations_retired: LabelledCounter::default(),
+            visitor_datagrams_dropped: LabelledCounter::default(),
             managed_session_connected: Gauge::default(),
             managed_session_events: LabelledCounter::default(),
             http_redirects: LabelledCounter::default(),
@@ -291,6 +361,31 @@ impl RelayMetrics {
     /// Counter for Visitor stream bytes accepted by the destination writer in `direction`.
     pub(crate) fn visitor_bytes(&self, direction: VisitorDirection) -> Counter {
         self.0.visitor_bytes.get(direction)
+    }
+
+    /// The gauge of live Visitor associations in `state`.
+    pub(crate) fn visitor_associations(&self, state: VisitorAssociationState) -> Gauge {
+        self.0.visitor_associations[state.index()].clone()
+    }
+
+    pub(crate) fn visitor_association_opened(&self) {
+        self.0.visitor_associations_opened.inc();
+    }
+
+    pub(crate) fn visitor_association_retired(&self, reason: VisitorAssociationRetireReason) {
+        self.0.visitor_associations_retired.inc(reason);
+    }
+
+    pub(crate) fn visitor_datagrams_dropped(&self, reason: VisitorDatagramDropReason, count: u64) {
+        self.0.visitor_datagrams_dropped.add(reason, count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visitor_datagrams_dropped_for_test(
+        &self,
+        reason: VisitorDatagramDropReason,
+    ) -> u64 {
+        self.0.visitor_datagrams_dropped.get(reason).get()
     }
 
     pub(crate) fn managed_session_event(&self, event: &ManagedSessionEvent) {
@@ -552,6 +647,38 @@ impl Collector for Inner {
             "runewarp_relay_visitor_bytes",
             "Visitor stream bytes accepted by the destination writer, by direction.",
         )?;
+        let associations: Vec<_> = VisitorAssociationState::ALL
+            .iter()
+            .map(|state| {
+                (
+                    state.as_str(),
+                    self.visitor_associations[state.index()].get(),
+                )
+            })
+            .collect();
+        encode_gauge_family(
+            e,
+            "runewarp_relay_visitor_associations",
+            "Live Visitor associations, by state.",
+            VisitorAssociationState::KEY,
+            &associations,
+        )?;
+        encode_counter(
+            e,
+            "runewarp_relay_visitor_associations_opened",
+            "Visitor associations opened on a Tunnel connection.",
+            &self.visitor_associations_opened,
+        )?;
+        self.visitor_associations_retired.encode(
+            e,
+            "runewarp_relay_visitor_associations_retired",
+            "Visitor associations that ended, by reason.",
+        )?;
+        self.visitor_datagrams_dropped.encode(
+            e,
+            "runewarp_relay_visitor_datagrams_dropped",
+            "UDP datagrams the Relay dropped on its way to or from a Visitor, by reason.",
+        )?;
         self.http_redirects.encode(
             e,
             "runewarp_relay_http_redirects",
@@ -664,6 +791,10 @@ mod tests {
                 "runewarp_relay_visitor_duration_seconds",
                 "runewarp_relay_visitor_stream_open_duration_seconds",
                 "runewarp_relay_visitor_bytes",
+                "runewarp_relay_visitor_associations",
+                "runewarp_relay_visitor_associations_opened",
+                "runewarp_relay_visitor_associations_retired",
+                "runewarp_relay_visitor_datagrams_dropped",
                 "runewarp_relay_http_redirects",
                 "runewarp_relay_http_redirects_active",
                 "runewarp_relay_admission_in_use",
@@ -771,6 +902,7 @@ mod tests {
                 "parse_failed",
                 "unknown_relay_hostname",
                 "unauthorized_hostname",
+                "protocol_not_allowed",
                 "source_not_allowed",
                 "no_tunnel_connection",
                 "stream_open_failed",
@@ -785,6 +917,52 @@ mod tests {
         assert_eq!(
             label_values(&text, "runewarp_relay_visitor_bytes_total", "direction"),
             ["from_visitor", "to_visitor"]
+        );
+        assert_eq!(
+            label_values(&text, "runewarp_relay_visitor_associations", "state"),
+            ["unconfirmed", "confirmed"]
+        );
+        assert_eq!(
+            label_values(
+                &text,
+                "runewarp_relay_visitor_associations_retired_total",
+                "reason"
+            ),
+            [
+                "unconfirmed",
+                "idle",
+                "association_limit",
+                "no_service",
+                "unavailable",
+                "endpoint_closed",
+                "connection_lost"
+            ]
+        );
+        assert_eq!(
+            label_values(
+                &text,
+                "runewarp_relay_visitor_datagrams_dropped_total",
+                "reason"
+            ),
+            [
+                "unsupported_version",
+                "malformed",
+                "unroutable",
+                "zero_rtt",
+                "undersized_initial",
+                "undecryptable",
+                "invalid_client_hello",
+                "reassembly_limit",
+                "reassembly_expired",
+                "server_name_changed",
+                "unauthorized_hostname",
+                "protocol_not_allowed",
+                "source_not_allowed",
+                "no_tunnel_connection",
+                "association_limit",
+                "oversized",
+                "send_failed"
+            ]
         );
         assert_eq!(
             label_values(

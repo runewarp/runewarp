@@ -1051,6 +1051,7 @@ backend = "tcp://127.0.0.1:443"
                     authorized_endpoint_identities: vec![self.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .unwrap();
@@ -1353,6 +1354,7 @@ backend = "tcp://127.0.0.1:443"
                 authorized_endpoint_identities: vec![other_identity],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )
         .unwrap();

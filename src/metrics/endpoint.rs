@@ -31,6 +31,25 @@ label_enum!(EndpointVisitorRejectReason, "reason", {
     Saturated => "saturated",
 });
 
+label_enum!(EndpointAssociationRetireReason, "reason", {
+    /// The winning Service has no `visitor-quic`.
+    NoService => "no_service",
+    /// No association budget, no datagram room for a full Initial, or no backend socket.
+    Unavailable => "unavailable",
+    Idle => "idle",
+    /// The backend socket failed.
+    BackendError => "backend_error",
+    /// The Relay closed it, or its Tunnel connection ended.
+    RelayClosed => "relay_closed",
+});
+
+label_enum!(EndpointDatagramDropReason, "reason", {
+    /// A backend datagram over the Tunnel connection's datagram ceiling.
+    Oversized => "oversized",
+    /// A Visitor datagram the backend socket did not take.
+    BackendSendFailed => "backend_send_failed",
+});
+
 label_enum!(BackendDirection, "direction", {
     ToBackend => "to_backend",
     FromBackend => "from_backend",
@@ -51,6 +70,10 @@ struct Inner {
     backend_connect_failures: Counter,
     backend_bytes: LabelledCounter<BackendDirection>,
     config_reloads: LabelledCounter<crate::ConfigReloadOutcome>,
+    visitor_associations: Gauge,
+    visitor_associations_opened: Counter,
+    visitor_associations_retired: LabelledCounter<EndpointAssociationRetireReason>,
+    visitor_datagrams_dropped: LabelledCounter<EndpointDatagramDropReason>,
 }
 
 /// Visitor credit state across every Tunnel connection of one Endpoint instance.
@@ -91,7 +114,26 @@ impl EndpointMetrics {
             backend_connect_failures: Counter::default(),
             backend_bytes: LabelledCounter::default(),
             config_reloads: LabelledCounter::default(),
+            visitor_associations: Gauge::default(),
+            visitor_associations_opened: Counter::default(),
+            visitor_associations_retired: LabelledCounter::default(),
+            visitor_datagrams_dropped: LabelledCounter::default(),
         }))
+    }
+
+    /// Counts a Visitor association carried to its backend, live until the guard drops.
+    pub(crate) fn visitor_association_opened(&self) -> EndpointAssociationGuard {
+        self.0.visitor_associations_opened.inc();
+        self.0.visitor_associations.inc();
+        EndpointAssociationGuard(self.0.visitor_associations.clone())
+    }
+
+    pub(crate) fn visitor_association_retired(&self, reason: EndpointAssociationRetireReason) {
+        self.0.visitor_associations_retired.inc(reason);
+    }
+
+    pub(crate) fn visitor_datagram_dropped(&self, reason: EndpointDatagramDropReason) {
+        self.0.visitor_datagrams_dropped.inc(reason);
     }
 
     /// One config reload finished with `outcome`.
@@ -161,6 +203,15 @@ impl EndpointVisitor {
 impl Drop for EndpointVisitor {
     fn drop(&mut self) {
         self.0.0.visitors_active.dec();
+    }
+}
+
+/// One Visitor association with a backend socket.
+pub(crate) struct EndpointAssociationGuard(Gauge);
+
+impl Drop for EndpointAssociationGuard {
+    fn drop(&mut self) {
+        self.0.dec();
     }
 }
 
@@ -241,6 +292,29 @@ impl Collector for Inner {
             e,
             "runewarp_endpoint_config_reloads",
             "Config reloads requested by SIGHUP, by outcome.",
+        )?;
+        encode_gauge(
+            e,
+            "runewarp_endpoint_visitor_associations",
+            "Live Visitor associations with a backend socket.",
+            None,
+            self.visitor_associations.get(),
+        )?;
+        encode_counter(
+            e,
+            "runewarp_endpoint_visitor_associations_opened",
+            "Visitor associations carried to a backend.",
+            &self.visitor_associations_opened,
+        )?;
+        self.visitor_associations_retired.encode(
+            e,
+            "runewarp_endpoint_visitor_associations_retired",
+            "Visitor associations refused or ended, by reason.",
+        )?;
+        self.visitor_datagrams_dropped.encode(
+            e,
+            "runewarp_endpoint_visitor_datagrams_dropped",
+            "Visitor QUIC datagrams dropped at the Endpoint, by reason.",
         )
     }
 }
@@ -271,6 +345,10 @@ mod tests {
                 "runewarp_endpoint_backend_connect_failures",
                 "runewarp_endpoint_backend_bytes",
                 "runewarp_endpoint_config_reloads",
+                "runewarp_endpoint_visitor_associations",
+                "runewarp_endpoint_visitor_associations_opened",
+                "runewarp_endpoint_visitor_associations_retired",
+                "runewarp_endpoint_visitor_datagrams_dropped",
             ]
         );
         assert_eq!(

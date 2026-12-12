@@ -1,27 +1,25 @@
-//! Service target URLs: `tcp://HOST:PORT`. The target names only the transport to the Local
-//! backend; `visitor-tls` sets the TLS mode.
+//! Service target URLs: `tcp://HOST:PORT` and `udp://HOST:PORT`. A target names only the
+//! transport to the Local backend; `visitor-tls` and `visitor-quic` say what Visitors use it.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// Parses a Service target and returns its `HOST:PORT`, with IPv6 literals kept bracketed,
-/// ready for a TCP connect. Each error reads after the field name, as in
+/// The transport a Service target reaches its Local backend over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetTransport {
+    Tcp,
+    Udp,
+}
+
+/// Parses a Service target and returns its transport and `HOST:PORT`, with IPv6 literals kept
+/// bracketed, ready to connect. Each error reads after the field name, as in
 /// "`service[].backend` must ...".
-pub(crate) fn parse_service_target(value: &str) -> Result<String, String> {
-    if value.contains(',') {
-        return Err(format!(
-            "`{value}` is a target list; lists are reserved for future use, so give one target"
-        ));
-    }
+pub(crate) fn parse_service_target(value: &str) -> Result<(TargetTransport, String), String> {
     let Some((scheme, address)) = value.split_once("://") else {
         return Err(missing_scheme_message(value));
     };
-    match scheme.to_ascii_lowercase().as_str() {
-        "tcp" => {}
-        "udp" => {
-            return Err(format!(
-                "`{value}` uses the reserved scheme `udp://`, which is not supported yet; use tcp://HOST:PORT"
-            ));
-        }
+    let transport = match scheme.to_ascii_lowercase().as_str() {
+        "tcp" => TargetTransport::Tcp,
+        "udp" => TargetTransport::Udp,
         "http" | "https" => {
             return Err(format!(
                 "`{value}` uses `{scheme}://`, but Runewarp forwards TCP, not HTTP; use tcp://HOST:PORT, with visitor-tls = \"terminate\" when the app speaks plain HTTP"
@@ -29,12 +27,12 @@ pub(crate) fn parse_service_target(value: &str) -> Result<String, String> {
         }
         _ => {
             return Err(format!(
-                "`{value}` has an unsupported scheme `{scheme}://`; use tcp://HOST:PORT"
+                "`{value}` has an unsupported scheme `{scheme}://`; use tcp://HOST:PORT or udp://HOST:PORT"
             ));
         }
-    }
+    };
     validate_host_port(value, address)?;
-    Ok(address.to_owned())
+    Ok((transport, address.to_owned()))
 }
 
 /// The message for a target without `SCHEME://`, with the `tcp://` spelling when `value` is a
@@ -48,7 +46,7 @@ fn missing_scheme_message(value: &str) -> String {
 }
 
 fn invalid_target_message(value: &str) -> String {
-    format!("`{value}` must be tcp://HOST:PORT")
+    format!("`{value}` must be tcp://HOST:PORT or udp://HOST:PORT")
 }
 
 fn validate_host_port(value: &str, address: &str) -> Result<(), String> {

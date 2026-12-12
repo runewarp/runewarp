@@ -10,6 +10,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::Instrument as _;
 
 use super::admission::{AdmissionLimit, RelayAdmissionPolicy, VisitorAdmissionPermit};
+use super::authorization::VisitorRefusal;
 use super::tunnel_router::{
     ActiveVisitorWork, TunnelRouteOutcome, TunnelRouter, VisitorRoute, VisitorWorkRejection,
 };
@@ -401,19 +402,22 @@ impl VisitorIntake {
             .instrument(tracing::info_span!(target: TARGET, parent: trace.span(), "route"))
             .await;
         let selected_tunnel_connection = match route {
-            outcome @ (TunnelRouteOutcome::Unauthorized | TunnelRouteOutcome::SourceNotAllowed) => {
+            TunnelRouteOutcome::Refused(refusal) => {
                 // Count the rejection and end the span before the best-effort alert, so a
                 // slow, failed or cancelled write cannot reclassify it.
-                let (log_outcome, reject_reason) = match outcome {
-                    TunnelRouteOutcome::Unauthorized => (
+                let (log_outcome, reject_reason) = match refusal {
+                    VisitorRefusal::UnauthorizedHostname => (
                         RelayRouteOutcome::RejectedUnauthorized,
                         VisitorRejectReason::UnauthorizedHostname,
                     ),
-                    TunnelRouteOutcome::SourceNotAllowed => (
+                    VisitorRefusal::ProtocolNotAllowed => (
+                        RelayRouteOutcome::RejectedProtocolNotAllowed,
+                        VisitorRejectReason::ProtocolNotAllowed,
+                    ),
+                    VisitorRefusal::SourceNotAllowed => (
                         RelayRouteOutcome::RejectedSourceNotAllowed,
                         VisitorRejectReason::SourceNotAllowed,
                     ),
-                    _ => unreachable!(),
                 };
                 runtime_log::relay_route(public_hostname.as_str(), log_outcome);
                 visitor.reject(reject_reason);
@@ -692,7 +696,7 @@ struct TunnelBoundVisitor {
     record: VisitorRecord,
 }
 
-/// A Visitor whose Public hostname the current Authorization snapshot does not own. It is
+/// A Visitor the current Authorization snapshot refuses. It is
 /// already counted and its span ended; it is owed only the best-effort alert. Holding the
 /// admission permit keeps the alert write inside the pre-routing admission limits.
 struct UnauthorizedVisitor {
@@ -1028,6 +1032,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1233,6 +1238,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture =
@@ -1543,6 +1549,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1658,6 +1665,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1724,6 +1732,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -1784,6 +1793,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture =
@@ -2432,6 +2442,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -2640,6 +2651,7 @@ mod tests {
             authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }];
         let router =
             TunnelRouter::configured_managed(&relay_hostname("tunnel.example.test"), &tunnels)?;
@@ -3304,6 +3316,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -3357,6 +3370,7 @@ mod tests {
                     ],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 }],
             )
             .await?;
@@ -3406,6 +3420,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -3428,6 +3443,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
@@ -3889,6 +3905,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         // One 1-credit Tunnel shared by both Visitors proves refusal spends zero credit.
@@ -3958,6 +3975,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tcp_visitor_for_a_quic_only_tunnel_gets_unrecognized_name() -> io::Result<()> {
+        let endpoint_identity = generate_test_endpoint_identity()?;
+        let router = TunnelRouter::configured(
+            &relay_hostname("tunnel.example.test"),
+            &[RelayTunnelConfig {
+                id: None,
+                public_hostnames: vec![public_hostname("app.example.test").into()],
+                authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
+                visitor_networks: None,
+                visitor_protocols: crate::VisitorProtocols::Quic,
+            }],
+        )?;
+        let fixture = TunnelConnectionFixture::connect(&endpoint_identity).await?;
+        router.register(fixture.relay_connection.clone()).await;
+        let metrics = router.metrics();
+        let intake = VisitorIntake::new(
+            relay_hostname("tunnel.example.test"),
+            router,
+            None,
+            test_admission_policy(),
+        )?;
+        let listener = TcpListener::bind(localhost(0)).await?;
+        let address = listener.local_addr()?;
+        let task = spawn_intake_task(listener, intake);
+
+        let refused =
+            send_visitor_and_read_all(address, &build_client_hello("app.example.test")?).await?;
+
+        assert_eq!(refused, UNRECOGNIZED_NAME_ALERT);
+        assert_only_rejection(&metrics, VisitorRejectReason::ProtocolNotAllowed).await?;
+        assert_no_visitor_bytes(&metrics);
+        task.await
+            .map_err(|error| join_error("intake task failed", error))??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn visitor_networks_refusal_bytes_match_offline_tunnel_and_unknown_hostname()
     -> io::Result<()> {
         // Offline Tunnel (no Endpoint connected) with visitor_networks refusing 127.0.0.1.
@@ -3970,6 +4025,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec![]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         let offline_metrics = offline_router.metrics();
@@ -4024,6 +4080,7 @@ mod tests {
                 authorized_endpoint_identities: vec![id_allow.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         let fixture_allow = TunnelConnectionFixture::connect(&id_allow).await?;
@@ -4067,6 +4124,7 @@ mod tests {
                 authorized_endpoint_identities: vec![id_deny.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         let metrics_deny = router_deny.metrics();
@@ -4119,6 +4177,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_wild.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: None,
@@ -4126,6 +4185,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_exact.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -4176,6 +4236,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_wild2.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: None,
@@ -4183,6 +4244,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_exact2.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -4231,6 +4293,7 @@ mod tests {
                 authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         let metrics = router.metrics();
@@ -4286,6 +4349,7 @@ mod tests {
                 authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                visitor_protocols: Default::default(),
             }],
         )?;
         let intake = VisitorIntake::new(
@@ -4348,6 +4412,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: None,
+                    visitor_protocols: Default::default(),
                 },
                 RelayTunnelConfig {
                     id: Some(crate::TunnelId::parse("tunnel-b").unwrap()),
@@ -4355,6 +4420,7 @@ mod tests {
                     authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                     http_redirect: true,
                     visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                    visitor_protocols: Default::default(),
                 },
             ],
         )?;
@@ -4436,6 +4502,7 @@ mod tests {
                         authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                     RelayTunnelConfig {
                         id: Some(crate::TunnelId::parse("tunnel-a").unwrap()),
@@ -4443,6 +4510,7 @@ mod tests {
                         authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
                         http_redirect: true,
                         visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        visitor_protocols: Default::default(),
                     },
                 ],
             )

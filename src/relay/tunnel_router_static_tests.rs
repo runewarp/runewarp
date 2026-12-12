@@ -5,13 +5,13 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::tests::{TunnelConnectionFixture, generate_test_endpoint_identity};
 use super::{
-    ActiveVisitorWork, AuthorizationChangeSummary, StaticAuthorizationChange,
-    TunnelRegistrationOutcome, TunnelRouteOutcome, TunnelRouter,
+    ActiveVisitorWork, AuthorizationChangeSummary, QuicPlacementError, StaticAuthorizationChange,
+    TunnelRegistrationOutcome, TunnelRouteOutcome, TunnelRouter, VisitorRefusal,
 };
 use crate::relay::admission::{RelayAdmissionLimits, RelayAdmissionPolicy};
 use crate::{
     EndpointIdentity, GeneratedEndpointIdentity, PublicHostname, PublicHostnamePattern,
-    RelayHostname, RelayTunnelConfig,
+    RelayHostname, RelayTunnelConfig, VisitorProtocols,
 };
 
 const RELAY_HOSTNAME: &str = "tunnel.example.test";
@@ -38,6 +38,7 @@ fn tunnel(patterns: &[&str], identities: &[&GeneratedEndpointIdentity]) -> Relay
             .collect(),
         http_redirect: true,
         visitor_networks: None,
+        visitor_protocols: Default::default(),
     }
 }
 
@@ -69,9 +70,12 @@ async fn route(router: &TunnelRouter, name: &str) -> Result<EndpointIdentity, &'
         .await
     {
         TunnelRouteOutcome::Connected(route) => Ok(route.endpoint_identity().clone()),
-        TunnelRouteOutcome::Unauthorized => Err("unauthorized"),
+        TunnelRouteOutcome::Refused(VisitorRefusal::UnauthorizedHostname) => Err("unauthorized"),
+        TunnelRouteOutcome::Refused(VisitorRefusal::ProtocolNotAllowed) => {
+            Err("protocol not allowed")
+        }
+        TunnelRouteOutcome::Refused(VisitorRefusal::SourceNotAllowed) => Err("source not allowed"),
         TunnelRouteOutcome::NoActiveTunnelConnection => Err("no active tunnel connection"),
-        TunnelRouteOutcome::SourceNotAllowed => Err("source not allowed"),
         TunnelRouteOutcome::ShuttingDown => Err("shutting down"),
     }
 }
@@ -228,6 +232,50 @@ async fn reordered_tunnels_and_visitor_networks_are_unchanged() -> io::Result<()
     .await?;
 
     assert_eq!(change, StaticAuthorizationChange::Unchanged);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reload_that_only_changes_visitor_protocols_applies_to_new_and_live_visitors()
+-> io::Result<()> {
+    let app = generate_test_endpoint_identity()?;
+    let with = |visitor_protocols| {
+        [RelayTunnelConfig {
+            visitor_protocols,
+            ..tunnel(&["app.example.test"], &[&app])
+        }]
+    };
+    let router = TunnelRouter::configured(&relay_hostname(), &with(VisitorProtocols::Tls))?;
+    let _app = connect(&router, &app).await?;
+    let refusal =
+        || match router.place_visitor_quic(&hostname("app.example.test"), LOCALHOST, 1_200) {
+            Err(QuicPlacementError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+    assert_eq!(refusal(), Some(VisitorRefusal::ProtocolNotAllowed));
+
+    // Adding QUIC leaves the TCP Visitor alone.
+    let (summary, reset) = reset_names(
+        &router,
+        &["app.example.test"],
+        &with(VisitorProtocols::TlsAndQuic),
+    )
+    .await?;
+    assert_eq!((summary.streams_reset, reset), (0, Vec::new()));
+    assert_eq!(refusal(), None);
+
+    // Removing TLS resets it and refuses the next one.
+    let (_, reset) = reset_names(
+        &router,
+        &["app.example.test"],
+        &with(VisitorProtocols::Quic),
+    )
+    .await?;
+    assert_eq!(reset, ["app.example.test"]);
+    assert_eq!(
+        route(&router, "app.example.test").await,
+        Err("protocol not allowed")
+    );
     Ok(())
 }
 

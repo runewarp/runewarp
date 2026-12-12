@@ -1,11 +1,12 @@
 use quinn::ConnectionError;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::format_description::{self, OwnedFormatItem};
 use tracing::dispatcher::{Dispatch, WeakDispatch};
 use tracing::{Event, Subscriber};
@@ -67,6 +68,7 @@ pub enum RelayRouteOutcome {
     Forwarded,
     RejectedRelayHostname,
     RejectedUnauthorized,
+    RejectedProtocolNotAllowed,
     RejectedSourceNotAllowed,
     NoActiveTunnelConnection,
     AcmeChallenge,
@@ -286,6 +288,55 @@ pub fn relay_tunnel_stream_open_failed(reason: &'static str, code: Option<u64>) 
     }
 }
 
+/// Route lines for QUIC Visitors, at most one per reason every ten seconds. Their rate follows
+/// UDP datagrams anyone can send, so the metrics carry the counts.
+#[derive(Debug, Default)]
+pub(crate) struct RateLimitedLog {
+    /// When each reason last logged. The reasons are fixed in code, so the map is small.
+    logged: Mutex<HashMap<&'static str, Instant>>,
+}
+
+const RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+impl RateLimitedLog {
+    pub(crate) fn route(
+        &self,
+        level: EventLevel,
+        event: &str,
+        public_hostname: &str,
+        reason: &'static str,
+    ) {
+        if !self.admits(Instant::now(), reason) {
+            return;
+        }
+        emit_lazy(level, |f| {
+            let line = event_line(
+                event,
+                [
+                    ("public-hostname", Cow::Borrowed(public_hostname)),
+                    ("reason", Cow::Borrowed(reason)),
+                ],
+            );
+            write_correlated_message(f, &line)
+        });
+    }
+
+    fn admits(&self, now: Instant, reason: &'static str) -> bool {
+        let mut logged = self
+            .logged
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if logged
+            .get(reason)
+            .is_some_and(|last| now.saturating_duration_since(*last) < RATE_LIMITED_LOG_INTERVAL)
+        {
+            return false;
+        }
+        logged.insert(reason, now);
+        true
+    }
+}
+
 fn relay_route_level(outcome: RelayRouteOutcome) -> EventLevel {
     match outcome {
         RelayRouteOutcome::NoActiveTunnelConnection | RelayRouteOutcome::MissingAcmeTlsConfig => {
@@ -294,6 +345,7 @@ fn relay_route_level(outcome: RelayRouteOutcome) -> EventLevel {
         RelayRouteOutcome::Forwarded
         | RelayRouteOutcome::RejectedRelayHostname
         | RelayRouteOutcome::RejectedUnauthorized
+        | RelayRouteOutcome::RejectedProtocolNotAllowed
         | RelayRouteOutcome::RejectedSourceNotAllowed
         | RelayRouteOutcome::AcmeChallenge => EventLevel::Debug,
     }
@@ -440,13 +492,20 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
 }
 
 /// Logs each Service's resolved shape at startup, such as `Catch-all -> tcp://HOST:PORT
-/// (passthrough)` for the Catch-all Service, or the hostnames it routes and its TLS mode.
+/// (passthrough)` for the Catch-all Service, or the hostnames it routes and each target with
+/// its mode.
 pub fn endpoint_services(services: &[crate::ServiceConfig]) {
     for service in services {
-        let mode = match service.tls_mode {
-            crate::EndpointTlsMode::Passthrough => "passthrough",
-            crate::EndpointTlsMode::Terminate => "terminate",
-        };
+        let tcp = service.tcp_backend.as_ref().map(|address| {
+            let mode = match service.tls_mode {
+                crate::EndpointTlsMode::Passthrough => "passthrough",
+                crate::EndpointTlsMode::Terminate => "terminate",
+            };
+            format!("tcp://{address} ({mode})")
+        });
+        let udp = (service.quic_backend.as_ref())
+            .map(|address| format!("udp://{address} (quic passthrough)"));
+        let targets = tcp.into_iter().chain(udp).collect::<Vec<_>>().join(", ");
         let routes = match &service.public_hostnames {
             None => "Catch-all".to_owned(),
             Some(hostnames) => hostnames
@@ -457,10 +516,7 @@ pub fn endpoint_services(services: &[crate::ServiceConfig]) {
         };
         emit(
             EventLevel::Info,
-            &format!(
-                "endpoint Service: {routes} -> tcp://{} ({mode})",
-                service.backend_address
-            ),
+            &format!("endpoint Service: {routes} -> {targets}"),
         );
     }
 }
@@ -1575,6 +1631,16 @@ fn relay_route_event(public_hostname: &str, outcome: RelayRouteOutcome) -> (Even
                 ],
             ),
         ),
+        RelayRouteOutcome::RejectedProtocolNotAllowed => (
+            EventLevel::Debug,
+            event_line(
+                "relay route rejected",
+                [
+                    ("public-hostname", Cow::Borrowed(public_hostname)),
+                    ("reason", Cow::Borrowed("protocol-not-allowed")),
+                ],
+            ),
+        ),
         RelayRouteOutcome::RejectedSourceNotAllowed => (
             EventLevel::Debug,
             event_line(
@@ -2410,6 +2476,34 @@ mod tests {
     }
 
     #[test]
+    fn quic_route_lines_are_limited_to_one_per_reason_every_ten_seconds() {
+        let log = super::RateLimitedLog::default();
+        let output = capture(LogLevel::Debug, || {
+            for _ in 0..3 {
+                log.route(
+                    super::EventLevel::Debug,
+                    "relay QUIC route rejected",
+                    "app.example.test",
+                    "source-not-allowed",
+                );
+            }
+        });
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains(
+                "relay QUIC route rejected: public-hostname=app.example.test reason=source-not-allowed"
+            ),
+            "{output}"
+        );
+
+        let start = std::time::Instant::now();
+        assert!(log.admits(start, "a"));
+        assert!(log.admits(start, "b"), "each reason has its own limit");
+        assert!(!log.admits(start + std::time::Duration::from_secs(9), "a"));
+        assert!(log.admits(start + std::time::Duration::from_secs(10), "a"));
+    }
+
+    #[test]
     fn endpoint_services_log_each_target_and_tls_mode() {
         let service = |hostnames: Option<&[&str]>, port: u16, tls_mode| crate::ServiceConfig {
             public_hostnames: hostnames.map(|hostnames| {
@@ -2418,10 +2512,16 @@ mod tests {
                     .map(|hostname| crate::PublicHostnamePattern::try_from(*hostname).unwrap())
                     .collect()
             }),
-            backend_address: format!("127.0.0.1:{port}"),
+            tcp_backend: Some(format!("127.0.0.1:{port}")),
             tls_mode,
+            quic_backend: None,
             proxy_protocol: None,
             certificate: None,
+        };
+        let quic = |hostname, tcp: Option<u16>| crate::ServiceConfig {
+            tcp_backend: tcp.map(|port| format!("127.0.0.1:{port}")),
+            quic_backend: Some("[::1]:443".to_owned()),
+            ..service(Some(&[hostname]), 0, crate::EndpointTlsMode::Passthrough)
         };
         let output = capture(LogLevel::Info, || {
             super::endpoint_services(&[
@@ -2431,6 +2531,8 @@ mod tests {
                     8080,
                     crate::EndpointTlsMode::Terminate,
                 ),
+                quic("both.example.com", Some(9443)),
+                quic("quic.example.com", None),
             ]);
         });
 
@@ -2443,6 +2545,8 @@ mod tests {
             [
                 " INFO endpoint Service: Catch-all -> tcp://127.0.0.1:8443 (passthrough)",
                 " INFO endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)",
+                " INFO endpoint Service: both.example.com -> tcp://127.0.0.1:9443 (passthrough), udp://[::1]:443 (quic passthrough)",
+                " INFO endpoint Service: quic.example.com -> udp://[::1]:443 (quic passthrough)",
             ]
         );
     }

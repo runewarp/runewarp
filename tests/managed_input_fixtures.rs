@@ -6,7 +6,7 @@ mod common;
 use common::managed_fixture;
 use runewarp::{
     EndpointManagedInput, InputError, ManagedSessionLimits, RelayAddress, RelayManagedInput,
-    RelayTunnelConfig,
+    RelayTunnelConfig, VisitorProtocols,
 };
 use serde_json::Value;
 
@@ -110,6 +110,14 @@ fn relay_snapshot_fixture_parses_visitor_hostnames_allow_hosts_and_http_redirect
                 "2001:db8::/32".parse().unwrap(),
             ]),
         ]
+    );
+    assert_eq!(
+        input
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.visitor_protocols)
+            .collect::<Vec<_>>(),
+        [VisitorProtocols::Tls, VisitorProtocols::TlsAndQuic]
     );
     assert!(!input.drain);
 }

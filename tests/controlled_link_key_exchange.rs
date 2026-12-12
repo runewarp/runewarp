@@ -66,6 +66,7 @@ impl Credentials {
                 authorized_endpoint_identities: vec![identity_key.endpoint_identity()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )?;
         Ok(Self {

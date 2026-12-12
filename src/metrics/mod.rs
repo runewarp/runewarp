@@ -23,14 +23,15 @@ use prometheus_client::registry::{Registry, Unit};
 
 pub(crate) use self::counted_io::CountedIo;
 pub(crate) use self::endpoint::{
-    BackendDirection, CreditGauges, EndpointMetrics, EndpointTunnelAttemptOutcome, EndpointVisitor,
-    EndpointVisitorRejectReason,
+    BackendDirection, CreditGauges, EndpointAssociationRetireReason, EndpointDatagramDropReason,
+    EndpointMetrics, EndpointTunnelAttemptOutcome, EndpointVisitor, EndpointVisitorRejectReason,
 };
 pub(crate) use self::listener::MetricsListener;
 pub(crate) use self::relay::{
     AcmeMetricEvent, AdmissionInUse, HttpRedirectOutcome, RelayAdmissionGauges, RelayMetrics,
-    TunnelCloseReason, TunnelRejectReason, VisitorCloseOutcome, VisitorDirection,
-    VisitorRejectReason, VisitorTracker,
+    TunnelCloseReason, TunnelRejectReason, VisitorAssociationRetireReason, VisitorAssociationState,
+    VisitorCloseOutcome, VisitorDatagramDropReason, VisitorDirection, VisitorRejectReason,
+    VisitorTracker,
 };
 
 /// Crate version plus the short build commit for `-dev` builds, as `--version` prints it.
@@ -64,6 +65,10 @@ impl<L: LabelValue> Default for LabelledCounter<L> {
 impl<L: LabelValue> LabelledCounter<L> {
     pub(crate) fn inc(&self, label: L) {
         self.counters[label.index()].inc();
+    }
+
+    pub(crate) fn add(&self, label: L, count: u64) {
+        self.counters[label.index()].inc_by(count);
     }
 
     /// A handle on one label's counter, for hot paths that add without a lookup.

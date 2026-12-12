@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,7 +78,6 @@ pub(crate) struct EndpointStreamBudget {
     metrics: EndpointMetrics,
     handlers: Arc<Semaphore>,
     associations: Arc<Semaphore>,
-    oversized: Arc<AtomicU64>,
     last_saturation_log: Arc<Mutex<Option<Instant>>>,
     saturated: Arc<Mutex<bool>>,
 }
@@ -95,7 +93,6 @@ impl EndpointStreamBudget {
             metrics,
             handlers: Arc::new(Semaphore::new(limits.max_stream_handlers)),
             associations: Arc::new(Semaphore::new(limits.visitor_quic.max_associations)),
-            oversized: Arc::default(),
             last_saturation_log: Arc::new(Mutex::new(None)),
             saturated: Arc::new(Mutex::new(false)),
             limits,
@@ -117,16 +114,6 @@ impl EndpointStreamBudget {
     /// One permit per live Visitor association.
     pub(crate) fn associations(&self) -> Arc<Semaphore> {
         self.associations.clone()
-    }
-
-    /// Counts a backend datagram over the Tunnel's datagram ceiling. It was dropped.
-    pub(crate) fn note_oversized(&self) {
-        self.oversized.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn oversized(&self) -> u64 {
-        self.oversized.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_saturation(&self) {

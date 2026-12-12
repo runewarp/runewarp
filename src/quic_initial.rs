@@ -489,7 +489,6 @@ pub(super) fn initial_keys(
 }
 
 mod close;
-#[allow(unused_imports)] // Sent once Visitor QUIC refusals reach the shared socket.
 pub(crate) use close::initial_close;
 
 #[cfg(test)]

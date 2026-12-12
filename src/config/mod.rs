@@ -139,6 +139,8 @@ pub struct RelayTunnelConfig {
     /// Optional Visitor source CIDR allowlist. `None` allows every source; `Some(vec![])` refuses
     /// every Visitor.
     pub visitor_networks: Option<Vec<crate::VisitorNetwork>>,
+    /// The protocols this Tunnel takes from Visitors.
+    pub visitor_protocols: crate::VisitorProtocols,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,8 +210,13 @@ pub struct ServiceCertificateFiles {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub public_hostnames: Option<Vec<PublicHostnamePattern>>,
-    pub backend_address: String,
+    /// The `tcp://` target's `HOST:PORT`. TCP Visitors for a Service without one get
+    /// `unrecognized_name`.
+    pub tcp_backend: Option<String>,
+    /// How TCP Visitors' TLS reaches [`Self::tcp_backend`]. Unused without it.
     pub tls_mode: EndpointTlsMode,
+    /// The `udp://` target's `HOST:PORT`, set exactly when `visitor-quic = "passthrough"`.
+    pub quic_backend: Option<String>,
     pub proxy_protocol: Option<ProxyProtocolVersion>,
     pub certificate: Option<ServiceCertificateFiles>,
 }
@@ -1226,6 +1233,7 @@ fn validate_prepared_relay_tunnel(
         allow_hosts,
         http_redirect,
         visitor_networks,
+        visitor_protocols,
         item_label,
     } = raw;
     let fields = ItemFields {
@@ -1300,19 +1308,41 @@ fn validate_prepared_relay_tunnel(
         parsed
     });
 
-    let settings = if public_hostnames.is_valid
-        && !authorized_endpoint_identities.is_empty()
-        && visitor_networks_valid
-    {
-        Some(RelayTunnelConfig {
-            id: None,
-            public_hostnames: public_hostnames.values.clone(),
-            authorized_endpoint_identities: authorized_endpoint_identities.clone(),
-            http_redirect: http_redirect.unwrap_or(true),
-            visitor_networks,
-        })
-    } else {
-        None
+    let visitor_protocols = match visitor_protocols {
+        None => Some(crate::VisitorProtocols::default()),
+        Some(protocols) => match crate::VisitorProtocols::parse(&protocols) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                let entry = error
+                    .position()
+                    .and_then(|position| protocols.get(position))
+                    .map(|entry| format!(" entry `{entry}`"))
+                    .unwrap_or_default();
+                messages.push(format!(
+                    "{}{entry} {error}",
+                    fields.field("visitor-protocols")
+                ));
+                None
+            }
+        },
+    };
+
+    let settings = match visitor_protocols {
+        Some(visitor_protocols)
+            if public_hostnames.is_valid
+                && !authorized_endpoint_identities.is_empty()
+                && visitor_networks_valid =>
+        {
+            Some(RelayTunnelConfig {
+                id: None,
+                public_hostnames: public_hostnames.values.clone(),
+                authorized_endpoint_identities: authorized_endpoint_identities.clone(),
+                http_redirect: http_redirect.unwrap_or(true),
+                visitor_networks,
+                visitor_protocols,
+            })
+        }
+        _ => None,
     };
 
     ValidatedRelayTunnel {
@@ -1438,20 +1468,18 @@ fn validate_prepared_endpoint_service(
     fields.hint_quoting(&mut messages[hostname_messages_start..]);
     let is_catch_all = public_hostnames.is_valid && public_hostnames.values.is_none();
 
-    let target = match raw.backend {
-        Some(backend) => match service_target::parse_service_target(&backend) {
-            Ok(address) => Some(address),
-            Err(error) => {
-                messages.push(format!("{} {error}", fields.field("backend")));
-                None
-            }
-        },
-        None => {
-            messages.push(format!("{} is required", fields.field("backend")));
+    let targets = validate_service_targets(&fields, raw.backend, messages);
+    let (tcp_backend, udp_backend) = targets.clone().unwrap_or_default();
+    let has_tcp = targets.is_none() || tcp_backend.is_some();
+    let tls_mode = match raw.visitor_tls.as_deref() {
+        Some(_) if !has_tcp => {
+            messages.push(format!(
+                "{} needs a tcp:// target in {}",
+                fields.field("visitor-tls"),
+                fields.sibling("backend")
+            ));
             None
         }
-    };
-    let tls_mode = match raw.visitor_tls.as_deref() {
         None | Some("passthrough") => Some(EndpointTlsMode::Passthrough),
         Some("terminate") => Some(EndpointTlsMode::Terminate),
         Some(_) => {
@@ -1462,7 +1490,44 @@ fn validate_prepared_endpoint_service(
             None
         }
     };
+    let quic_valid = match raw.visitor_quic.as_deref() {
+        Some("passthrough") if targets.is_some() && udp_backend.is_none() => {
+            messages.push(format!(
+                "{} needs a udp:// target in {}",
+                fields.field("visitor-quic"),
+                fields.sibling("backend")
+            ));
+            false
+        }
+        Some("passthrough") => true,
+        Some(_) => {
+            messages.push(format!(
+                "{} must be \"passthrough\"",
+                fields.field("visitor-quic")
+            ));
+            false
+        }
+        None => match &udp_backend {
+            // `udp://` has no other use until Forward mode.
+            Some((target, _)) => {
+                messages.push(format!(
+                    "{} `{target}` needs visitor-quic = \"passthrough\"",
+                    fields.field("backend")
+                ));
+                false
+            }
+            None => true,
+        },
+    };
     let proxy_protocol = match raw.proxy_protocol.as_deref() {
+        Some(_) if !has_tcp => {
+            messages.push(format!(
+                "{} needs a tcp:// target in {}",
+                fields.field("proxy-protocol"),
+                fields.sibling("backend")
+            ));
+            None
+        }
         None => Some(None),
         Some("v2") => Some(Some(ProxyProtocolVersion::V2)),
         Some(_) => {
@@ -1557,14 +1622,15 @@ fn validate_prepared_endpoint_service(
         (None, None) => {}
     }
 
-    let settings = match (target, tls_mode, proxy_protocol) {
-        (Some(backend_address), Some(tls_mode), Some(proxy_protocol))
-            if public_hostnames.is_valid && cert_valid =>
+    let settings = match (targets, tls_mode, proxy_protocol) {
+        (Some((tcp_backend, udp_backend)), Some(tls_mode), Some(proxy_protocol))
+            if public_hostnames.is_valid && cert_valid && quic_valid =>
         {
             Some(ServiceConfig {
                 public_hostnames: public_hostnames.values.clone(),
-                backend_address,
+                tcp_backend,
                 tls_mode,
+                quic_backend: udp_backend.map(|(_, address)| address),
                 proxy_protocol,
                 certificate,
             })
@@ -1577,6 +1643,48 @@ fn validate_prepared_endpoint_service(
         public_hostnames: public_hostnames.valid_hostnames,
         item_label: raw.item_label,
     }
+}
+
+/// A Service's `tcp://` address, and its `udp://` target as written with its address.
+type ServiceTargets = (Option<String>, Option<(String, String)>);
+
+/// Splits a Service `backend` into at most one target per transport. `None` once an error is
+/// reported.
+fn validate_service_targets(
+    fields: &ItemFields<'_>,
+    backend: Option<Vec<String>>,
+    messages: &mut Vec<String>,
+) -> Option<ServiceTargets> {
+    let field = fields.field("backend");
+    let Some(targets) = backend else {
+        messages.push(format!("{field} is required"));
+        return None;
+    };
+    if targets.is_empty() {
+        messages.push(format!("{field} must not be empty"));
+        return None;
+    }
+    let (mut tcp, mut udp) = (None, None);
+    let mut valid = true;
+    for target in targets {
+        match service_target::parse_service_target(&target) {
+            Ok((transport, address)) => {
+                let (slot, scheme) = match transport {
+                    service_target::TargetTransport::Tcp => (&mut tcp, "tcp"),
+                    service_target::TargetTransport::Udp => (&mut udp, "udp"),
+                };
+                if slot.replace((target, address)).is_some() {
+                    messages.push(format!("{field} has more than one {scheme}:// target"));
+                    valid = false;
+                }
+            }
+            Err(error) => {
+                messages.push(format!("{field} {error}"));
+                valid = false;
+            }
+        }
+    }
+    valid.then(|| (tcp.map(|(_, address)| address), udp))
 }
 
 fn validate_control_address_field(
@@ -2133,6 +2241,7 @@ pub(crate) struct RawRelayTunnelConfig {
     pub(crate) allow_hosts: Option<Vec<String>>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
+    pub(crate) visitor_protocols: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -2154,12 +2263,30 @@ pub(crate) struct RawEndpointConfig {
     pub(crate) service: Vec<RawServiceConfig>,
 }
 
+/// A Service `backend`: one target or a list of them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum ServiceBackend {
+    One(String),
+    List(Vec<String>),
+}
+
+impl ServiceBackend {
+    pub(crate) fn into_targets(self) -> Vec<String> {
+        match self {
+            Self::One(target) => vec![target],
+            Self::List(targets) => targets,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct RawServiceConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
-    pub(crate) backend: Option<String>,
+    pub(crate) backend: Option<ServiceBackend>,
     pub(crate) visitor_tls: Option<String>,
+    pub(crate) visitor_quic: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use runewarp::{
     ConfigEnvironment, ConfigRole, EndpointConfigResolutionDefaults, EndpointConfigResolutionError,
     EndpointRuntimeArgs, LogFormat, LogLevel, RelayRuntimeArgs, SelectedEndpointConfig,
-    SelectedRelayConfig, generate_self_signed_relay_certificate,
+    SelectedRelayConfig, VisitorProtocols, generate_self_signed_relay_certificate,
     is_managed_selected_endpoint_config, resolve_endpoint_identity_key_path,
     resolve_relay_cert_file, resolve_relay_cert_hostname, resolve_relay_config_from_cli,
     resolve_relay_key_file, resolve_selected_endpoint_config, resolve_selected_relay_config,
@@ -815,6 +815,50 @@ fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn endpoint_services_from_environment_take_target_lists_and_visitor_quic()
+-> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = endpoint_config(tempdir.path(), "")?;
+    let endpoint = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().env(
+            "RUNEWARP_SERVICES",
+            "app.example.test=tcp://127.0.0.1:8443,udp://127.0.0.1:8443,visitor-quic=passthrough\n*=udp://[::1]:443,visitor-quic=passthrough",
+        ),
+    )?;
+    assert_eq!(
+        endpoint
+            .services
+            .iter()
+            .map(|service| (
+                service.tcp_backend.as_deref(),
+                service.quic_backend.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (Some("127.0.0.1:8443"), Some("127.0.0.1:8443")),
+            (None, Some("[::1]:443")),
+        ]
+    );
+
+    let item =
+        "app.example.test=udp://127.0.0.1:443,visitor-tls=passthrough,visitor-quic=passthrough";
+    let error = resolve_endpoint(
+        &path,
+        EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", item),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "RUNEWARP_SERVICES item \"{item}\": visitor-tls needs a tcp:// target in backend"
+        )),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn endpoint_services_from_environment_parse_multi_line_values_and_flags_win()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
@@ -1195,6 +1239,68 @@ fn tunnel_visitor_networks_validation_errors_name_flag_or_variable_and_item()
             for needle in expected {
                 assert!(error.contains(needle), "missing `{needle}` in `{error}`");
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tunnel_visitor_protocols_come_from_flags_and_the_environment() -> Result<(), Box<dyn Error>> {
+    let tempdir = tempdir()?;
+    let path = relay_config(tempdir.path(), "")?;
+    let items = [
+        format!("app.example.test={RWID}"),
+        format!("both.example.test={RWID_B},visitor-protocols=tls,quic"),
+        format!("quic.example.test={RWID_C},visitor-protocols=quic,visitor-networks=10.0.0.0/8"),
+    ];
+    let expected = [
+        VisitorProtocols::Tls,
+        VisitorProtocols::TlsAndQuic,
+        VisitorProtocols::Quic,
+    ];
+
+    let flags = items
+        .iter()
+        .fold(RelayRuntimeArgs::default(), |args, item| args.tunnel(item));
+    let environment = RelayRuntimeArgs::default().env("RUNEWARP_RELAY_TUNNELS", items.join("\n"));
+    for runtime in [flags, environment] {
+        let config = resolve_relay_config_from_cli(Some(path.clone()), runtime)?;
+        assert_eq!(
+            config
+                .tunnels
+                .iter()
+                .map(|tunnel| tunnel.visitor_protocols)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    for (value, reason) in [
+        ("", "visitor-protocols must not be empty"),
+        (
+            "tls,h3",
+            "visitor-protocols entry `h3` must be \"tls\" or \"quic\"",
+        ),
+        (
+            "quic,quic",
+            "visitor-protocols entry `quic` must not repeat an earlier entry",
+        ),
+    ] {
+        let item = format!("app.example.test={RWID},visitor-protocols={value}");
+        for (runtime, label) in [
+            (
+                RelayRuntimeArgs::default().tunnel(&item),
+                format!("--tunnel \"{item}\""),
+            ),
+            (
+                RelayRuntimeArgs::default().env("RUNEWARP_RELAY_TUNNELS", &item),
+                format!("RUNEWARP_RELAY_TUNNELS item \"{item}\""),
+            ),
+        ] {
+            let error = resolve_relay_config_from_cli(Some(path.clone()), runtime)
+                .expect_err(&label)
+                .to_string();
+            assert!(error.contains(&format!("{label}: {reason}")), "{error}");
         }
     }
     Ok(())

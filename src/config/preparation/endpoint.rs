@@ -14,8 +14,8 @@ use crate::config::preparation::{
 use crate::config::service_item::parse_service_item;
 use crate::config::{
     ConfigEnvironment, ConfigFileError, LogFormat, LogLevel, RawEndpointConfig, RawServiceConfig,
-    collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
-    parse_trace_export_config,
+    ServiceBackend, collect_endpoint_unknown_field_messages, deserialize_document,
+    load_config_document, parse_trace_export_config,
 };
 use crate::{
     XdgPathError, default_config_path, default_endpoint_acme_state_dir,
@@ -59,8 +59,9 @@ pub(crate) struct PreparedEndpointConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedEndpointServiceConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
-    pub(crate) backend: Option<String>,
+    pub(crate) backend: Option<Vec<String>>,
     pub(crate) visitor_tls: Option<String>,
+    pub(crate) visitor_quic: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
@@ -214,6 +215,7 @@ fn apply_service_items(prepared: &mut PreparedEndpointConfig, items: Vec<Labeled
                     visitor_hostnames: Some(service.visitor_hostnames),
                     backend: Some(service.backend),
                     visitor_tls: service.visitor_tls,
+                    visitor_quic: service.visitor_quic,
                     proxy_protocol: service.proxy_protocol,
                     cert_file: service.cert_file,
                     key_file: service.key_file,
@@ -327,8 +329,9 @@ fn prepare_endpoint_service(
 ) -> PreparedEndpointServiceConfig {
     PreparedEndpointServiceConfig {
         visitor_hostnames: raw.visitor_hostnames,
-        backend: raw.backend,
+        backend: raw.backend.map(ServiceBackend::into_targets),
         visitor_tls: raw.visitor_tls,
+        visitor_quic: raw.visitor_quic,
         item_label: None,
         proxy_protocol: raw.proxy_protocol,
         cert_file: raw.cert_file.map(|path| {
@@ -497,7 +500,7 @@ mod tests {
         );
         assert_eq!(
             prepared.services[0].backend,
-            Some("tcp://backend.internal:443".to_owned())
+            Some(vec!["tcp://backend.internal:443".to_owned()])
         );
         Ok(())
     }
@@ -532,8 +535,11 @@ mod tests {
                 }),
                 service: vec![RawServiceConfig {
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    backend: Some("tcp://127.0.0.1:8080".to_owned()),
+                    backend: Some(crate::config::ServiceBackend::One(
+                        "tcp://127.0.0.1:8080".to_owned(),
+                    )),
                     visitor_tls: Some("terminate".to_owned()),
+                    visitor_quic: None,
                     proxy_protocol: None,
                     cert_file: None,
                     key_file: None,

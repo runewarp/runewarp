@@ -461,18 +461,20 @@ pub struct EndpointInstancePrep {
 impl EndpointInstancePrep {
     /// Validates Services and builds Terminate-mode TLS / Endpoint ACME state once.
     pub async fn prepare(config: &EndpointConfig) -> Result<Arc<Self>, EndpointStartupError> {
-        Self::prepare_with_visitor_quic(config, Vec::new(), VisitorQuicLimits::default()).await
+        Self::prepare_with_visitor_quic(config, VisitorQuicLimits::default()).await
     }
 
-    /// Like [`Self::prepare`] with a QUIC backend for each Service that has one, by Service
-    /// index. Config keys will supply them; until then only tests do. Associations get a share of
-    /// the file descriptors only when some Service has a QUIC backend.
+    /// Like [`Self::prepare`] with Visitor QUIC limits other than the defaults. Associations get
+    /// a share of the file descriptors only when some Service has `visitor-quic`.
     pub(crate) async fn prepare_with_visitor_quic(
         config: &EndpointConfig,
-        quic_backends: Vec<Option<String>>,
         visitor_quic: VisitorQuicLimits,
     ) -> Result<Arc<Self>, EndpointStartupError> {
-        let associations = if quic_backends.iter().any(Option::is_some) {
+        let quic = config
+            .services
+            .iter()
+            .any(|service| service.quic_backend.is_some());
+        let associations = if quic {
             visitor_quic.max_associations
         } else {
             0
@@ -507,9 +509,7 @@ impl EndpointInstancePrep {
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
         Ok(Arc::new(Self {
-            services: LiveServices::new(
-                ServicesSnapshot::new(services, configs).with_quic_backends(quic_backends),
-            ),
+            services: LiveServices::new(ServicesSnapshot::new(services, configs)),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,
@@ -1617,14 +1617,16 @@ mod tests {
         let services = vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:80".to_owned(),
+                tcp_backend: Some("localhost:80".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
-                backend_address: "localhost:8080".to_owned(),
+                tcp_backend: Some("localhost:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1643,7 +1645,8 @@ mod tests {
     fn acme_terminating_hostnames_skips_catch_all_service() {
         let services = vec![ServiceConfig {
             public_hostnames: None, // catch-all has no explicit hostnames
-            backend_address: "localhost:80".to_owned(),
+            tcp_backend: Some("localhost:80".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -1668,14 +1671,16 @@ mod tests {
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
                 ]),
-                backend_address: "localhost:80".to_owned(),
+                tcp_backend: Some("localhost:80".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:8080".to_owned(),
+                tcp_backend: Some("localhost:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -1698,14 +1703,16 @@ mod tests {
         let services = vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "localhost:80".to_owned(),
+                tcp_backend: Some("localhost:80".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
-                backend_address: "localhost:8080".to_owned(),
+                tcp_backend: Some("localhost:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1842,7 +1849,8 @@ mod tests {
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
                 ]),
-                backend_address: "127.0.0.1:8080".to_owned(),
+                tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -1915,7 +1923,8 @@ mod tests {
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
                 ]),
-                backend_address: "127.0.0.1:8080".to_owned(),
+                tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: Some(ServiceCertificateFiles {
@@ -2030,7 +2039,8 @@ mod tests {
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
                 ]),
-                backend_address: "127.0.0.1:8080".to_owned(),
+                tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: Some(ServiceCertificateFiles {
@@ -2069,7 +2079,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
-                backend_address: "127.0.0.1:8080".to_owned(),
+                tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -2096,13 +2107,11 @@ mod tests {
             ..crate::endpoint::VisitorQuicLimits::default()
         };
         for (quic_backend, associations) in [(None, 0), (Some("127.0.0.1:9".to_owned()), 8)] {
-            let instance = EndpointInstancePrep::prepare_with_visitor_quic(
-                &settings,
-                vec![quic_backend],
-                limits,
-            )
-            .await
-            .unwrap();
+            let mut settings = settings.clone();
+            settings.services[0].quic_backend = quic_backend;
+            let instance = EndpointInstancePrep::prepare_with_visitor_quic(&settings, limits)
+                .await
+                .unwrap();
             assert_eq!(
                 instance.stream_budget().associations().available_permits(),
                 associations
@@ -2202,7 +2211,8 @@ mod tests {
         let mut settings = acme_endpoint_settings(&tempdir, "issued.example.test");
         settings.services.push(ServiceConfig {
             public_hostnames: Some(vec![public_hostname("own.example.test").into()]),
-            backend_address: "127.0.0.1:8081".to_owned(),
+            tcp_backend: Some("127.0.0.1:8081".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: Some(ServiceCertificateFiles {
@@ -2260,7 +2270,8 @@ mod tests {
             identity_key,
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -2439,7 +2450,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -2570,7 +2582,8 @@ mod tests {
             identity_key: PathBuf::from("/tmp/unused-endpoint-identity"),
             services: vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:8080".to_owned(),
+                tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -2649,6 +2662,7 @@ mod tests {
                 ],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
             control: None,
             identity: None,

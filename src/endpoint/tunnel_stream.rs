@@ -160,7 +160,11 @@ impl TunnelConnectionStreamHandler {
             crate::latency_probes::Stage::EndpointReadDone,
         );
         let public_hostname = parsed_client_hello.public_hostname().clone();
-        let Some(service) = services.select(&public_hostname) else {
+        // A Service without a `tcp://` target takes no TCP Visitors, even when the Catch-all would.
+        let Some((service, backend_address)) = services
+            .select(&public_hostname)
+            .and_then(|service| Some((service, service.tcp_backend.as_deref()?)))
+        else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,
@@ -178,6 +182,7 @@ impl TunnelConnectionStreamHandler {
                     stream,
                     parsed_client_hello,
                     service,
+                    backend_address,
                     services.tls(),
                     addresses,
                     visitor,
@@ -188,7 +193,7 @@ impl TunnelConnectionStreamHandler {
 
         let (_, buffered_bytes) = parsed_client_hello.into_parts();
 
-        let connected = self.connect_backend(service.backend_address.as_str()).await;
+        let connected = self.connect_backend(backend_address).await;
         #[cfg(test)]
         crate::burst_diagnostic::record_result(
             addresses.source.port(),
@@ -207,9 +212,7 @@ impl TunnelConnectionStreamHandler {
             Err(error) => {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),
-                    EndpointRouteOutcome::BackendConnectFailed {
-                        backend_address: service.backend_address.as_str(),
-                    },
+                    EndpointRouteOutcome::BackendConnectFailed { backend_address },
                 );
                 drop(stream);
                 trace.fail("rejected");
@@ -223,6 +226,7 @@ impl TunnelConnectionStreamHandler {
             backend_stream,
             public_hostname,
             service,
+            backend_address,
             addresses,
             buffered_bytes,
             _visitor: visitor,
@@ -255,6 +259,7 @@ impl TunnelConnectionStreamHandler {
         stream: EndpointTunnelStream,
         parsed_client_hello: ParsedClientHello,
         service: &'a ServiceConfig,
+        backend_address: &'a str,
         tls: &'a TerminationTlsConfigs,
         addresses: crate::VisitorTcpAddresses,
         visitor: EndpointVisitor,
@@ -320,14 +325,12 @@ impl TunnelConnectionStreamHandler {
             }
         };
 
-        let backend_stream = match self.connect_backend(service.backend_address.as_str()).await {
+        let backend_stream = match self.connect_backend(backend_address).await {
             Ok(stream) => stream,
             Err(error) => {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),
-                    EndpointRouteOutcome::BackendConnectFailed {
-                        backend_address: service.backend_address.as_str(),
-                    },
+                    EndpointRouteOutcome::BackendConnectFailed { backend_address },
                 );
                 trace.fail("rejected");
                 return Err(error);
@@ -336,6 +339,7 @@ impl TunnelConnectionStreamHandler {
         trace.finish("connected");
         Ok(Some(AfterEndpointVisitorSpan::Terminated(Box::new(
             Terminated {
+                backend_address,
                 tls_stream,
                 backend_stream,
                 public_hostname,
@@ -485,6 +489,7 @@ struct Passthrough<'a> {
     backend_stream: TcpStream,
     public_hostname: PublicHostname,
     service: &'a ServiceConfig,
+    backend_address: &'a str,
     addresses: crate::VisitorTcpAddresses,
     buffered_bytes: Vec<u8>,
     _visitor: EndpointVisitor,
@@ -501,6 +506,7 @@ impl Passthrough<'_> {
             mut backend_stream,
             public_hostname,
             service,
+            backend_address,
             addresses,
             buffered_bytes,
             _visitor,
@@ -520,18 +526,14 @@ impl Passthrough<'_> {
         {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
-                EndpointRouteOutcome::BackendWriteFailed {
-                    backend_address: service.backend_address.as_str(),
-                },
+                EndpointRouteOutcome::BackendWriteFailed { backend_address },
             );
             drop(stream);
             return Err(error);
         }
         runtime_log::endpoint_route(
             public_hostname.as_str(),
-            EndpointRouteOutcome::Passthrough {
-                backend_address: service.backend_address.as_str(),
-            },
+            EndpointRouteOutcome::Passthrough { backend_address },
         );
 
         let (recv, send) = stream.into_split();
@@ -553,6 +555,7 @@ struct Terminated<'a> {
     backend_stream: TcpStream,
     public_hostname: PublicHostname,
     service: &'a ServiceConfig,
+    backend_address: &'a str,
     addresses: crate::VisitorTcpAddresses,
     _visitor: EndpointVisitor,
 }
@@ -564,6 +567,7 @@ impl Terminated<'_> {
             backend_stream,
             public_hostname,
             service,
+            backend_address,
             addresses,
             _visitor,
         } = self;
@@ -573,9 +577,7 @@ impl Terminated<'_> {
 
         runtime_log::endpoint_route(
             public_hostname.as_str(),
-            EndpointRouteOutcome::Terminated {
-                backend_address: service.backend_address.as_str(),
-            },
+            EndpointRouteOutcome::Terminated { backend_address },
         );
 
         if service.proxy_protocol.is_some() {
@@ -742,14 +744,16 @@ mod tests {
             vec![
                 ServiceConfig {
                     public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                    backend_address: "127.0.0.1:443".to_owned(),
+                    tcp_backend: Some("127.0.0.1:443".to_owned()),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
                 },
                 ServiceConfig {
                     public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
-                    backend_address: backend_placeholder(),
+                    tcp_backend: Some(backend_placeholder()),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
@@ -765,7 +769,8 @@ mod tests {
         // TEST-NET-1 is non-routable; connect remains pending until the deadline.
         let services = vec![ServiceConfig {
             public_hostnames: None,
-            backend_address: "192.0.2.1:9".to_owned(),
+            tcp_backend: Some("192.0.2.1:9".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,
@@ -824,7 +829,8 @@ mod tests {
     async fn rejects_stream_when_tunneled_client_hello_times_out() -> io::Result<()> {
         let services = vec![ServiceConfig {
             public_hostnames: None,
-            backend_address: "127.0.0.1:9".to_owned(),
+            tcp_backend: Some("127.0.0.1:9".to_owned()),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Passthrough,
             proxy_protocol: None,
             certificate: None,
@@ -882,7 +888,8 @@ mod tests {
         let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: None,
-                backend_address: "127.0.0.1:9".to_owned(),
+                tcp_backend: Some("127.0.0.1:9".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -928,14 +935,16 @@ mod tests {
             vec![
                 ServiceConfig {
                     public_hostnames: Some(vec![public_hostname("media.example.test").into()]),
-                    backend_address: "127.0.0.1:9".to_owned(),
+                    tcp_backend: Some("127.0.0.1:9".to_owned()),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
                 },
                 ServiceConfig {
                     public_hostnames: None,
-                    backend_address: backend_placeholder(),
+                    tcp_backend: Some(backend_placeholder()),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
@@ -952,7 +961,8 @@ mod tests {
         let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -995,7 +1005,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1031,7 +1042,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1057,7 +1069,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -1082,7 +1095,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address,
+                tcp_backend: Some(backend_address),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1115,7 +1129,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address,
+                tcp_backend: Some(backend_address),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1171,7 +1186,8 @@ mod tests {
         let stream_handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
-                backend_address: unused_localhost_address().await?.to_string(),
+                tcp_backend: Some(unused_localhost_address().await?.to_string()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -1226,7 +1242,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -1239,7 +1256,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address: "127.0.0.1:443".to_owned(),
+                tcp_backend: Some("127.0.0.1:443".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1280,7 +1298,8 @@ mod tests {
         assert_rejected_stream(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                backend_address,
+                tcp_backend: Some(backend_address),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -1307,7 +1326,8 @@ mod tests {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
                         public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                        backend_address: backend_placeholder(),
+                        tcp_backend: Some(backend_placeholder()),
+                        quic_backend: None,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
                         certificate: None,
@@ -1333,7 +1353,8 @@ mod tests {
                 assert_forwarded_stream_without_spawning_handler(
                     vec![ServiceConfig {
                         public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                        backend_address: backend_placeholder(),
+                        tcp_backend: Some(backend_placeholder()),
+                        quic_backend: None,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
                         certificate: None,
@@ -1345,7 +1366,8 @@ mod tests {
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
                         public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                        backend_address: "127.0.0.1:443".to_owned(),
+                        tcp_backend: Some("127.0.0.1:443".to_owned()),
+                        quic_backend: None,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
                         certificate: None,
@@ -1359,7 +1381,8 @@ mod tests {
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
                         public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                        backend_address,
+                        tcp_backend: Some(backend_address),
+                        quic_backend: None,
                         tls_mode: EndpointTlsMode::Passthrough,
                         proxy_protocol: None,
                         certificate: None,
@@ -1372,7 +1395,8 @@ mod tests {
                 assert_rejected_stream_without_spawning_handler(
                     vec![ServiceConfig {
                         public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
-                        backend_address: "127.0.0.1:8080".to_owned(),
+                        tcp_backend: Some("127.0.0.1:8080".to_owned()),
+                        quic_backend: None,
                         tls_mode: EndpointTlsMode::Terminate,
                         proxy_protocol: None,
                         certificate: None,
@@ -1413,8 +1437,8 @@ mod tests {
         )
         .await?;
         for service in &mut services {
-            if service.backend_address == backend_placeholder() {
-                service.backend_address = backend_address.clone();
+            if service.tcp_backend == Some(backend_placeholder()) {
+                service.tcp_backend = Some(backend_address.clone());
             }
         }
 
@@ -1504,8 +1528,8 @@ mod tests {
         )
         .await?;
         for service in &mut services {
-            if service.backend_address == backend_placeholder() {
-                service.backend_address = backend_address.clone();
+            if service.tcp_backend == Some(backend_placeholder()) {
+                service.tcp_backend = Some(backend_address.clone());
             }
         }
 
@@ -1998,7 +2022,8 @@ mod tests {
 
         let services = vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname(hostname).into()]),
-            backend_address,
+            tcp_backend: Some(backend_address),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: Some(crate::ProxyProtocolVersion::V2),
             certificate: None,
@@ -2091,7 +2116,8 @@ mod tests {
             let stream_handler = TunnelConnectionStreamHandler::for_services(
                 vec![ServiceConfig {
                     public_hostnames: None,
-                    backend_address,
+                    tcp_backend: Some(backend_address),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol,
                     certificate: None,
@@ -2225,7 +2251,8 @@ mod tests {
             let stream_handler = TunnelConnectionStreamHandler::for_services(
                 vec![ServiceConfig {
                     public_hostnames: None,
-                    backend_address: backend_listener.local_addr()?.to_string(),
+                    tcp_backend: Some(backend_listener.local_addr()?.to_string()),
+                    quic_backend: None,
                     tls_mode: EndpointTlsMode::Passthrough,
                     proxy_protocol: None,
                     certificate: None,
@@ -2332,7 +2359,8 @@ mod tests {
         let handler = TunnelConnectionStreamHandler::for_services(
             vec![ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
-                backend_address: "127.0.0.1:9".to_owned(),
+                tcp_backend: Some("127.0.0.1:9".to_owned()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
@@ -2452,7 +2480,8 @@ mod tests {
 
         let services = vec![ServiceConfig {
             public_hostnames: Some(vec![public_hostname(hostname).into()]),
-            backend_address,
+            tcp_backend: Some(backend_address),
+            quic_backend: None,
             tls_mode: EndpointTlsMode::Terminate,
             proxy_protocol: None,
             certificate: None,
@@ -2657,14 +2686,16 @@ mod tests {
         let services = vec![
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(terminate_hostname).into()]),
-                backend_address: term_backend_address,
+                tcp_backend: Some(term_backend_address),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Terminate,
                 proxy_protocol: None,
                 certificate: None,
             },
             ServiceConfig {
                 public_hostnames: Some(vec![public_hostname(passthrough_hostname).into()]),
-                backend_address: pass_backend_address,
+                tcp_backend: Some(pass_backend_address),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,

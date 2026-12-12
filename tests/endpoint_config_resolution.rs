@@ -132,7 +132,10 @@ fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dy
     assert_eq!(settings.identity_key, identity_key);
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
-    assert_eq!(settings.services[0].backend_address, "localhost:8443");
+    assert_eq!(
+        settings.services[0].tcp_backend.as_deref(),
+        Some("localhost:8443")
+    );
     Ok(())
 }
 
@@ -241,7 +244,10 @@ fn relay_runtime_flag_overrides_a_selected_config_before_validation() -> Result<
     assert_eq!(settings.log_level, LogLevel::Off);
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
-    assert_eq!(settings.services[0].backend_address, "backend.internal:443");
+    assert_eq!(
+        settings.services[0].tcp_backend.as_deref(),
+        Some("backend.internal:443")
+    );
     Ok(())
 }
 
@@ -300,8 +306,8 @@ tls-mode = false
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
     assert_eq!(
-        settings.services[0].backend_address,
-        "override.internal:8443"
+        settings.services[0].tcp_backend.as_deref(),
+        Some("override.internal:8443")
     );
     assert_eq!(settings.overrides.replaced_keys(), vec!["service"]);
     Ok(())
@@ -544,7 +550,7 @@ fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<d
     let jellyfin = &settings.services[0];
     assert_eq!(hostnames(jellyfin), vec!["jellyfin.example.test"]);
     assert_eq!(jellyfin.tls_mode, EndpointTlsMode::Terminate);
-    assert_eq!(jellyfin.backend_address, "127.0.0.1:8096");
+    assert_eq!(jellyfin.tcp_backend.as_deref(), Some("127.0.0.1:8096"));
     assert_eq!(jellyfin.proxy_protocol, None);
     assert_eq!(jellyfin.certificate, None);
     let nas = &settings.services[1];
@@ -553,7 +559,7 @@ fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<d
         vec!["nas.example.test", "files.example.test"]
     );
     assert_eq!(nas.tls_mode, EndpointTlsMode::Passthrough);
-    assert_eq!(nas.backend_address, "nas.internal:5001");
+    assert_eq!(nas.tcp_backend.as_deref(), Some("nas.internal:5001"));
     assert_eq!(nas.proxy_protocol, Some(runewarp::ProxyProtocolVersion::V2));
     assert!(settings.acme.is_some());
     Ok(())
@@ -655,6 +661,35 @@ fn service_flag_visitor_tls_selects_the_tls_mode() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn service_flag_continues_the_backend_list_with_each_target() -> Result<(), Box<dyn Error>> {
+    let settings = resolve_service_flags(
+        &[
+            "app.example.test=tcp://127.0.0.1:8443,udp://127.0.0.1:8443,visitor-quic=passthrough",
+            "*=udp://127.0.0.1:9443,visitor-quic=passthrough",
+        ],
+        false,
+    )?;
+    let targets: Vec<_> = settings
+        .services
+        .iter()
+        .map(|service| {
+            (
+                service.tcp_backend.as_deref(),
+                service.quic_backend.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            (Some("127.0.0.1:8443"), Some("127.0.0.1:8443")),
+            (None, Some("127.0.0.1:9443")),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn service_flag_terminate_needs_certificate_files_or_acme() -> Result<(), Box<dyn Error>> {
     let error = resolve_service_flags(
         &["app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate"],
@@ -740,7 +775,11 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,tcp://127.0.0.1:444",
-            "lists are reserved for future use",
+            "backend has more than one tcp:// target",
+        ),
+        (
+            "app.example.test=udp://127.0.0.1:443",
+            "needs visitor-quic = \"passthrough\"",
         ),
         (
             "app.example.test=tcp://127.0.0.1:443?proxy-protocol=v2",
@@ -756,7 +795,7 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,colour=red",
-            "unknown option `colour`; expected one of visitor-tls, proxy-protocol, cert-file, key-file",
+            "unknown option `colour`; expected one of visitor-tls, visitor-quic, proxy-protocol, cert-file, key-file",
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,proxy-protocol=v2,proxy-protocol=v2",

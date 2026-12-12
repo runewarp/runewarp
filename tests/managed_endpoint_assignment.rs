@@ -224,7 +224,8 @@ impl ManagedEndpointHarness {
             identity_key: identity_dir.join("endpoint.key"),
             services: vec![ServiceConfig {
                 public_hostnames: None,
-                backend_address: backend_addr.to_string(),
+                tcp_backend: Some(backend_addr.to_string()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,
@@ -350,6 +351,7 @@ impl ManagedEndpointHarness {
             authorized_endpoint_identities: vec![self.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }];
         let authorization = if managed {
             RelayAuthorization::empty_managed()

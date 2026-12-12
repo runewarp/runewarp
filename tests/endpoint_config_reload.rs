@@ -64,6 +64,7 @@ async fn start_relay(identity: &runewarp::EndpointIdentity) -> TestRelay {
             authorized_endpoint_identities: vec![identity.clone()],
             http_redirect: false,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )
     .unwrap();

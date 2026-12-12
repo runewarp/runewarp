@@ -166,6 +166,8 @@ pub(crate) struct PreparedRelayTunnelConfig {
     pub(crate) http_redirect: Option<bool>,
     /// `None` allows every Visitor source; `Some(vec![])` refuses every Visitor.
     pub(crate) visitor_networks: Option<Vec<String>>,
+    /// `None` takes TLS over TCP only.
+    pub(crate) visitor_protocols: Option<Vec<String>>,
     /// How to name the `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item this Tunnel came from, such
     /// as `--tunnel "ITEM"`; `None` for a `[[tunnel]]` table.
     pub(crate) item_label: Option<String>,
@@ -238,6 +240,7 @@ fn apply_tunnel_items(prepared: &mut PreparedRelayConfig, items: Vec<LabeledItem
                     allow_hosts: Some(tunnel.allow_hosts),
                     http_redirect: tunnel.http_redirect,
                     visitor_networks: tunnel.visitor_networks,
+                    visitor_protocols: tunnel.visitor_protocols,
                     item_label: Some(label),
                 }),
                 Err(error) => {
@@ -390,6 +393,7 @@ fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig 
         allow_hosts: raw.allow_hosts,
         http_redirect: raw.http_redirect,
         visitor_networks: raw.visitor_networks,
+        visitor_protocols: raw.visitor_protocols,
         item_label: None,
     }
 }
@@ -854,6 +858,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                     ]),
                     http_redirect: None,
                     visitor_networks: None,
+                    visitor_protocols: None,
                 }],
             },
             Vec::new(),
@@ -925,6 +930,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                     ]),
                     http_redirect: None,
                     visitor_networks: None,
+                    visitor_protocols: None,
                 }],
             },
             Vec::new(),
@@ -986,6 +992,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                     ]),
                     http_redirect: None,
                     visitor_networks: None,
+                    visitor_protocols: None,
                 }],
             },
             Vec::new(),

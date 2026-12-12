@@ -17,16 +17,26 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use prometheus_client::metrics::gauge::Gauge;
 use quinn::udp::Transmit;
 use quinn::{AsyncUdpSocket, ConnectionId};
 
+use super::authorization::VisitorRefusal;
 use super::tunnel_router::{QuicPlacementError, TunnelRouter};
 use crate::PublicHostname;
-use crate::quic_initial::Version;
-use crate::tunnel::{
-    AssociationCloseReason, AssociationEnd, AssociationSendError, RelayAssociation,
-    RelayAssociationEvents,
+use crate::metrics::{
+    RelayMetrics, VisitorAssociationRetireReason as RetireReason, VisitorAssociationState,
+    VisitorDatagramDropReason,
 };
+use crate::quic_initial::{Version, initial_close};
+use crate::runtime_log::{EventLevel, RateLimitedLog};
+use crate::tunnel::{
+    AssociationCloseReason, AssociationEnd, AssociationRejectReason, AssociationSendError,
+    RelayAssociation, RelayAssociationEvents,
+};
+
+const ROUTE_REJECTED: &str = "relay QUIC route rejected";
+const ROUTE_UNAVAILABLE: &str = "relay QUIC route unavailable";
 
 /// Bounds on the association table.
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +71,6 @@ pub(crate) struct VisitorTuple {
 
 /// What an Initial close to this Visitor needs. Kept until the association is confirmed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // Read once refusals send an Initial close.
 pub(crate) struct InitialReply {
     pub(crate) version: Version,
     pub(crate) original_dcid: ConnectionId,
@@ -71,8 +80,8 @@ pub(crate) struct InitialReply {
 /// Why a Visitor datagram went nowhere.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CarryError {
-    /// No Tunnel takes Visitor QUIC for the hostname from this source.
-    NotAuthorized,
+    /// The Visitor may not reach the hostname over QUIC. It was sent an Initial close.
+    Refused(VisitorRefusal),
     /// No Tunnel connection can carry the Visitor now.
     NoConnection,
     /// The association table is full, globally or for this source.
@@ -87,10 +96,10 @@ pub(crate) struct VisitorAssociations {
     table: Mutex<Table>,
     /// Activity times are milliseconds after this.
     epoch: Instant,
-    unsent: AtomicU64,
+    metrics: RelayMetrics,
+    log: RateLimitedLog,
 }
 
-#[derive(Default)]
 struct Table {
     entries: HashMap<VisitorTuple, Entry>,
     /// When to look at each entry next, earliest first. Every entry has exactly one.
@@ -99,6 +108,8 @@ struct Table {
     unconfirmed: HashMap<IpAddr, usize>,
     unconfirmed_total: usize,
     next_id: u64,
+    unconfirmed_gauge: Gauge,
+    confirmed_gauge: Gauge,
 }
 
 struct Entry {
@@ -156,12 +167,23 @@ impl std::fmt::Debug for VisitorAssociations {
 
 impl VisitorAssociations {
     pub(crate) fn new(router: TunnelRouter, limits: AssociationTableLimits) -> Arc<Self> {
+        let metrics = router.metrics();
         Arc::new(Self {
             router,
             limits,
-            table: Mutex::new(Table::default()),
+            table: Mutex::new(Table {
+                entries: HashMap::new(),
+                deadlines: BTreeMap::new(),
+                unconfirmed: HashMap::new(),
+                unconfirmed_total: 0,
+                next_id: 0,
+                unconfirmed_gauge: metrics
+                    .visitor_associations(VisitorAssociationState::Unconfirmed),
+                confirmed_gauge: metrics.visitor_associations(VisitorAssociationState::Confirmed),
+            }),
             epoch: Instant::now(),
-            unsent: AtomicU64::new(0),
+            metrics,
+            log: RateLimitedLog::default(),
         })
     }
 
@@ -188,12 +210,31 @@ impl VisitorAssociations {
     }
 
     /// Places a new Visitor on a Tunnel connection. Its datagrams then go through
-    /// [`Self::carry`].
+    /// [`Self::carry`]. A refused Visitor gets one Initial close; every other failure is silent.
     pub(crate) fn open(
         self: &Arc<Self>,
         now: Instant,
         visitor: NewVisitor<'_>,
     ) -> Result<(), CarryError> {
+        let opened = self.place(now, &visitor);
+        match opened {
+            Ok(()) => self.metrics().visitor_association_opened(),
+            Err(error) => {
+                if matches!(error, CarryError::Refused(_)) {
+                    self.send_initial_close(
+                        visitor.socket.as_ref(),
+                        visitor.key.remote,
+                        visitor.reply_from,
+                        &visitor.reply,
+                    );
+                }
+                self.log_unplaced(visitor.hostname, error);
+            }
+        }
+        opened
+    }
+
+    fn place(self: &Arc<Self>, now: Instant, visitor: &NewVisitor<'_>) -> Result<(), CarryError> {
         let key = visitor.key;
         let connection = self
             .router
@@ -203,7 +244,7 @@ impl VisitorAssociations {
                 visitor.largest_datagram,
             )
             .map_err(|error| match error {
-                QuicPlacementError::NotAuthorized => CarryError::NotAuthorized,
+                QuicPlacementError::Refused(refusal) => CarryError::Refused(refusal),
                 QuicPlacementError::NoConnection => CarryError::NoConnection,
             })?;
         // Admit the association before opening it on the connection, so an end that races the open
@@ -249,6 +290,70 @@ impl VisitorAssociations {
         }
     }
 
+    /// Tells a Visitor's QUIC client to give up with `unrecognized_name`, so it falls back to TCP
+    /// at once. The packet is under a tenth of the smallest Initial a client may send, so a
+    /// spoofed source cannot turn the Relay into an amplifier.
+    fn send_initial_close(
+        &self,
+        socket: &dyn AsyncUdpSocket,
+        visitor: SocketAddr,
+        reply_from: Option<IpAddr>,
+        reply: &InitialReply,
+    ) {
+        let close = initial_close(reply.version, &reply.original_dcid, &reply.client_scid);
+        self.send_to_visitor(socket, visitor, reply_from, &close);
+    }
+
+    fn send_to_visitor(
+        &self,
+        socket: &dyn AsyncUdpSocket,
+        visitor: SocketAddr,
+        reply_from: Option<IpAddr>,
+        datagram: &[u8],
+    ) {
+        let sent = socket.try_send(&Transmit {
+            destination: visitor,
+            // The Tunnel carries no ECN marks.
+            ecn: None,
+            contents: datagram,
+            segment_size: None,
+            src_ip: reply_from,
+        });
+        if sent.is_err() {
+            // A full send buffer drops, as on any congested UDP path.
+            self.metrics()
+                .visitor_datagrams_dropped(VisitorDatagramDropReason::SendFailed, 1);
+        }
+    }
+
+    /// A Visitor sends Initials from any source it likes, so these lines are rate-limited.
+    fn log_unplaced(&self, hostname: &PublicHostname, error: CarryError) {
+        let (level, event, reason) = match error {
+            CarryError::Refused(refusal) => (
+                EventLevel::Debug,
+                ROUTE_REJECTED,
+                match refusal {
+                    VisitorRefusal::UnauthorizedHostname => "unauthorized-public-hostname",
+                    VisitorRefusal::ProtocolNotAllowed => "protocol-not-allowed",
+                    VisitorRefusal::SourceNotAllowed => "source-not-allowed",
+                },
+            ),
+            CarryError::NoConnection => (
+                EventLevel::Warn,
+                ROUTE_UNAVAILABLE,
+                "no-active-tunnel-connection",
+            ),
+            CarryError::TableFull => (EventLevel::Warn, ROUTE_UNAVAILABLE, "association-limit"),
+            // Placement checks the size, so only a placed Visitor's datagram is too large.
+            CarryError::TooLarge => return,
+        };
+        self.log.route(level, event, hostname.as_str(), reason);
+    }
+
+    pub(crate) fn metrics(&self) -> &RelayMetrics {
+        &self.metrics
+    }
+
     /// Sends one Visitor datagram on the live association for `key`. A short-header packet
     /// confirms the association first. `None` when the tuple has no association.
     pub(crate) fn carry(
@@ -271,7 +376,12 @@ impl VisitorAssociations {
             (state, full)
         };
         if full {
-            self.retire(&state, AssociationCloseReason::Unconfirmed);
+            if self.remove(&state).is_some() {
+                state.close(AssociationCloseReason::Unconfirmed);
+                self.metrics
+                    .visitor_association_retired(RetireReason::AssociationLimit);
+            }
+            self.log_unplaced(&state.hostname, CarryError::TableFull);
             return Some(Err(CarryError::TableFull));
         }
         state.touch(self.millis(now));
@@ -306,17 +416,22 @@ impl VisitorAssociations {
                 let state = Arc::clone(&entry.state);
                 if entry.reply.is_some() {
                     table.remove(&key);
-                    expired.push((state, AssociationCloseReason::Unconfirmed));
+                    expired.push((
+                        state,
+                        AssociationCloseReason::Unconfirmed,
+                        RetireReason::Unconfirmed,
+                    ));
                 } else if idle_at > now {
                     table.reschedule(&key, idle_at);
                 } else {
                     table.remove(&key);
-                    expired.push((state, AssociationCloseReason::Idle));
+                    expired.push((state, AssociationCloseReason::Idle, RetireReason::Idle));
                 }
             }
         }
-        for (state, reason) in expired {
-            state.close(reason);
+        for (state, close, retired) in expired {
+            state.close(close);
+            self.metrics.visitor_association_retired(retired);
         }
     }
 
@@ -343,12 +458,6 @@ impl VisitorAssociations {
         )
     }
 
-    /// Datagrams from Endpoints that the Visitor-facing socket did not take.
-    #[cfg(test)]
-    pub(crate) fn unsent(&self) -> u64 {
-        self.unsent.load(Ordering::Relaxed)
-    }
-
     /// How many Visitors the table ever admitted.
     #[cfg(test)]
     pub(crate) fn admitted(&self) -> u64 {
@@ -360,23 +469,14 @@ impl VisitorAssociations {
         self.table().entries.get(key).and_then(|entry| entry.reply)
     }
 
-    fn retire(&self, state: &AssociationState, reason: AssociationCloseReason) {
-        if self.remove(state) {
-            state.close(reason);
-        }
-    }
-
     /// Forgets the association, unless a later association already took its tuple.
-    fn remove(&self, state: &AssociationState) -> bool {
+    fn remove(&self, state: &AssociationState) -> Option<Entry> {
         let mut table = self.table();
         let current = table
             .entries
             .get(&state.key)
             .is_some_and(|entry| entry.state.id == state.id);
-        if current {
-            table.remove(&state.key);
-        }
-        current
+        current.then(|| table.remove(&state.key)).flatten()
     }
 
     fn millis(&self, now: Instant) -> u64 {
@@ -392,6 +492,7 @@ impl Table {
             .entry(key.remote.ip().to_canonical())
             .or_default() += 1;
         self.unconfirmed_total += 1;
+        self.unconfirmed_gauge.inc();
         self.deadlines.insert((entry.deadline, entry.state.id), key);
         self.entries.insert(key, entry);
     }
@@ -406,6 +507,7 @@ impl Table {
             .is_some()
         {
             self.release_unconfirmed(key);
+            self.confirmed_gauge.inc();
         }
     }
 
@@ -417,17 +519,20 @@ impl Table {
         }
     }
 
-    fn remove(&mut self, key: &VisitorTuple) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.deadlines.remove(&(entry.deadline, entry.state.id));
-            if entry.reply.is_some() {
-                self.release_unconfirmed(key);
-            }
+    fn remove(&mut self, key: &VisitorTuple) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        self.deadlines.remove(&(entry.deadline, entry.state.id));
+        if entry.reply.is_some() {
+            self.release_unconfirmed(key);
+        } else {
+            self.confirmed_gauge.dec();
         }
+        Some(entry)
     }
 
     fn release_unconfirmed(&mut self, key: &VisitorTuple) {
         self.unconfirmed_total -= 1;
+        self.unconfirmed_gauge.dec();
         let source = key.remote.ip().to_canonical();
         if let Some(count) = self.unconfirmed.get_mut(&source) {
             *count -= 1;
@@ -456,25 +561,49 @@ impl RelayAssociationEvents for AssociationState {
             return;
         };
         self.touch(table.millis(Instant::now()));
-        let sent = self.socket.try_send(&Transmit {
-            destination: self.key.remote,
-            // The Tunnel carries no ECN marks.
-            ecn: None,
-            contents: &payload,
-            segment_size: None,
-            src_ip: self.reply_from,
-        });
-        if sent.is_err() {
-            // A full send buffer drops, as on any congested UDP path.
-            table.unsent.fetch_add(1, Ordering::Relaxed);
-        }
+        table.send_to_visitor(
+            self.socket.as_ref(),
+            self.key.remote,
+            self.reply_from,
+            &payload,
+        );
     }
 
-    /// The Tunnel side already forgot the association: a reject, a close or a lost connection
-    /// retires it without a packet to the Visitor.
-    fn ended(&self, _end: AssociationEnd) {
-        if let Some(table) = self.table.upgrade() {
-            table.remove(self);
+    /// The Tunnel side already forgot the association. An Endpoint without a QUIC Service for the
+    /// hostname refuses an unconfirmed Visitor with an Initial close; every other end is silent.
+    fn ended(&self, end: AssociationEnd) {
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        let Some(entry) = table.remove(self) else {
+            return;
+        };
+        let (retired, rejection) = match end {
+            AssociationEnd::Rejected(AssociationRejectReason::NoService) => {
+                if let Some(reply) = &entry.reply {
+                    table.send_initial_close(
+                        self.socket.as_ref(),
+                        self.key.remote,
+                        self.reply_from,
+                        reply,
+                    );
+                }
+                (RetireReason::NoService, Some("endpoint-no-service"))
+            }
+            AssociationEnd::Rejected(AssociationRejectReason::Unavailable) => {
+                (RetireReason::Unavailable, Some("endpoint-unavailable"))
+            }
+            AssociationEnd::Closed => (RetireReason::EndpointClosed, None),
+            AssociationEnd::ConnectionLost => (RetireReason::ConnectionLost, None),
+        };
+        table.metrics.visitor_association_retired(retired);
+        if let Some(reason) = rejection {
+            table.log.route(
+                EventLevel::Debug,
+                ROUTE_REJECTED,
+                self.hostname.as_str(),
+                reason,
+            );
         }
     }
 }

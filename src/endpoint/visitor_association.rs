@@ -10,6 +10,9 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{EndpointStreamBudget, LiveServices};
+use crate::metrics::{
+    EndpointAssociationRetireReason as RetireReason, EndpointDatagramDropReason as DropReason,
+};
 use crate::tunnel::{
     AssociationCloseReason, AssociationRejectReason, AssociationSendError, EndpointAssociation,
 };
@@ -35,27 +38,34 @@ impl VisitorAssociationHandler {
     /// Carry one association until either side ends it, or refuse it. The winning Service answers
     /// alone: one without a QUIC backend refuses even if the Catch-all Service has one.
     pub(super) async fn handle(self, association: EndpointAssociation) {
+        let metrics = self.budget.metrics().clone();
+        let reject = |association: EndpointAssociation, reason| {
+            association.reject(reason);
+            metrics.visitor_association_retired(match reason {
+                AssociationRejectReason::NoService => RetireReason::NoService,
+                AssociationRejectReason::Unavailable => RetireReason::Unavailable,
+            });
+        };
         let services = self.services.load();
         let Some(backend) = services.quic_backend(association.hostname()) else {
-            association.reject(AssociationRejectReason::NoService);
-            return;
+            return reject(association, AssociationRejectReason::NoService);
         };
         if association.max_payload() < MIN_PAYLOAD {
-            association.reject(AssociationRejectReason::Unavailable);
-            return;
+            return reject(association, AssociationRejectReason::Unavailable);
         }
         let Ok(_permit) = self.budget.associations().try_acquire_owned() else {
-            association.reject(AssociationRejectReason::Unavailable);
-            return;
+            return reject(association, AssociationRejectReason::Unavailable);
         };
         let limits = self.budget.limits();
         let connected = timeout(limits.backend_connect_timeout, connect_backend(backend)).await;
         let Ok(Ok(backend)) = connected else {
-            association.reject(AssociationRejectReason::Unavailable);
-            return;
+            return reject(association, AssociationRejectReason::Unavailable);
         };
-        self.carry(association, backend, limits.visitor_quic.idle_timeout)
+        let _live = metrics.visitor_association_opened();
+        let ended = self
+            .carry(association, backend, limits.visitor_quic.idle_timeout)
             .await;
+        metrics.visitor_association_retired(ended);
     }
 
     async fn carry(
@@ -63,7 +73,8 @@ impl VisitorAssociationHandler {
         mut association: EndpointAssociation,
         backend: UdpSocket,
         idle_timeout: Duration,
-    ) {
+    ) -> RetireReason {
+        let metrics = self.budget.metrics();
         let mut buffer = [0_u8; BACKEND_DATAGRAM_BUFFER];
         let mut last_active = Instant::now();
         let idle = sleep_until(last_active + idle_timeout);
@@ -72,34 +83,37 @@ impl VisitorAssociationHandler {
             tokio::select! {
                 payload = association.recv() => {
                     let Some(payload) = payload else {
-                        // The Relay closed it, or the Tunnel connection ended.
-                        return;
+                        return RetireReason::RelayClosed;
                     };
                     last_active = Instant::now();
                     // Lost like any UDP datagram. A refusal by the backend's host shows up here
                     // or below; the Visitor's QUIC retries until either idle timeout.
-                    let _ = backend.send(&payload).await;
+                    if backend.send(&payload).await.is_err() {
+                        metrics.visitor_datagram_dropped(DropReason::BackendSendFailed);
+                    }
                 }
                 received = backend.recv(&mut buffer) => match received {
                     Ok(length) => {
                         last_active = Instant::now();
                         match association.send(&buffer[..length]) {
                             Ok(()) => {}
-                            Err(AssociationSendError::TooLarge) => self.budget.note_oversized(),
-                            Err(AssociationSendError::Closed) => return,
+                            Err(AssociationSendError::TooLarge) => {
+                                metrics.visitor_datagram_dropped(DropReason::Oversized);
+                            }
+                            Err(AssociationSendError::Closed) => return RetireReason::RelayClosed,
                         }
                     }
                     Err(error) if is_refusal(&error) => {}
                     Err(_) => {
                         association.close(AssociationCloseReason::Backend);
-                        return;
+                        return RetireReason::BackendError;
                     }
                 },
                 () = &mut idle => {
                     let expires = last_active + idle_timeout;
                     if expires <= Instant::now() {
                         association.close(AssociationCloseReason::Idle);
-                        return;
+                        return RetireReason::Idle;
                     }
                     idle.as_mut().reset(expires);
                 }
@@ -204,8 +218,9 @@ mod tests {
         ServiceConfig {
             public_hostnames: hostname
                 .map(|hostname| vec![PublicHostname::try_from(hostname).unwrap().into()]),
-            backend_address: "127.0.0.1:9".to_owned(),
+            tcp_backend: Some("127.0.0.1:9".to_owned()),
             tls_mode: EndpointTlsMode::Passthrough,
+            quic_backend: None,
             proxy_protocol: None,
             certificate: None,
         }
@@ -243,12 +258,18 @@ mod tests {
             visitor_quic: limits,
             ..EndpointStreamLimits::default()
         }));
-        let (services, quic_backends) = services.into_iter().unzip();
+        let services = services
+            .into_iter()
+            .map(|(service, quic_backend)| ServiceConfig {
+                quic_backend,
+                ..service
+            })
+            .collect();
         let handler = VisitorAssociationHandler::new(
-            LiveServices::new(
-                ServicesSnapshot::new(services, TerminationTlsConfigs::empty())
-                    .with_quic_backends(quic_backends),
-            ),
+            LiveServices::new(ServicesSnapshot::new(
+                services,
+                TerminationTlsConfigs::empty(),
+            )),
             budget.clone(),
         );
         tokio::spawn(async move {
@@ -426,7 +447,55 @@ mod tests {
         backend.send_to(&[0; 1_900], source).await.unwrap();
         backend.send_to(b"fits", source).await.unwrap();
         assert_eq!(visitor.datagram().await, "fits");
-        assert_eq!(budget.oversized(), 1);
+        let metrics = budget.metrics().render();
+        assert!(
+            metrics.contains(
+                "runewarp_endpoint_visitor_datagrams_dropped_total{reason=\"oversized\"} 1"
+            ),
+            "{metrics}"
+        );
+    }
+
+    #[tokio::test]
+    async fn association_metrics_count_opens_retirements_and_live_associations() {
+        let (backend, address) = backend().await;
+        let (relay, budget) = start(
+            vec![
+                (service(Some("tcp.example.test")), None),
+                (service(None), Some(address)),
+            ],
+            VisitorQuicLimits::default(),
+        )
+        .await;
+        let metric = |line: &str| {
+            let metrics = budget.metrics().render();
+            assert!(
+                metrics.lines().any(|found| found == line),
+                "{line}\n{metrics}"
+            );
+        };
+
+        Visitor::open(&relay, "tcp.example.test").end().await;
+        metric("runewarp_endpoint_visitor_associations_retired_total{reason=\"no_service\"} 1");
+        let visitor = Visitor::open(&relay, "app.example.test");
+        visitor.association.send(b"hello").unwrap();
+        receive(&backend).await;
+        metric("runewarp_endpoint_visitor_associations_opened_total 1");
+        metric("runewarp_endpoint_visitor_associations 1");
+
+        visitor.association.close(AssociationCloseReason::Idle);
+        timeout(STEP, async {
+            while !budget
+                .metrics()
+                .render()
+                .contains("runewarp_endpoint_visitor_associations 0")
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the closed association leaves the gauge");
+        metric("runewarp_endpoint_visitor_associations_retired_total{reason=\"relay_closed\"} 1");
     }
 
     #[tokio::test]

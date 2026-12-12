@@ -99,6 +99,7 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
             authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
             http_redirect: true,
             visitor_networks: None,
+            visitor_protocols: Default::default(),
         }],
     )?;
     let addresses = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];

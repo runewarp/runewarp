@@ -113,6 +113,7 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
         "visitor-hostnames",
         "backend",
         "visitor-tls",
+        "visitor-quic",
         "proxy-protocol",
         "cert-file",
         "key-file",
@@ -120,6 +121,10 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
     options: &[
         ItemOption {
             key: "visitor-tls",
+            kind: ItemOptionKind::Text,
+        },
+        ItemOption {
+            key: "visitor-quic",
             kind: ItemOptionKind::Text,
         },
         ItemOption {
@@ -136,7 +141,7 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
         },
     ],
     group: KeyGroup::Routing,
-    value_name: "HOST[,HOST...]=TARGET[,key=value...]",
+    value_name: "HOST[,HOST...]=TARGET[,TARGET][,key=value...]",
     help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
 };
 
@@ -147,6 +152,7 @@ const TUNNEL_ITEMS: ItemTable = ItemTable {
         "allow-hosts",
         "http-redirect",
         "visitor-networks",
+        "visitor-protocols",
     ],
     options: &[
         ItemOption {
@@ -155,6 +161,10 @@ const TUNNEL_ITEMS: ItemTable = ItemTable {
         },
         ItemOption {
             key: "visitor-networks",
+            kind: ItemOptionKind::List,
+        },
+        ItemOption {
+            key: "visitor-protocols",
             kind: ItemOptionKind::List,
         },
     ],

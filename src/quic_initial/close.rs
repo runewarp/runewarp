@@ -1,8 +1,5 @@
 //! The Initial close: the only packet the Relay ever sends toward a Visitor on its own.
 
-// The Relay sends it once Visitor QUIC refusals reach the shared socket.
-#![allow(dead_code)]
-
 use rustls::Side;
 
 use super::{QUIC_V1, QUIC_V2, SAMPLE_LENGTH, SAMPLE_OFFSET, TAG_LENGTH, Version, initial_keys};

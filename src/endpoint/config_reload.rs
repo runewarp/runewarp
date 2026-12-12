@@ -443,7 +443,7 @@ visitor-tls = "terminate"
                 .live_services()
                 .load()
                 .select(&PublicHostname::try_from(hostname).unwrap())
-                .map(|service| service.backend_address.clone())
+                .and_then(|service| service.tcp_backend.clone())
         }
 
         fn secure_tls(&self) -> Arc<rustls::ServerConfig> {
@@ -512,7 +512,7 @@ visitor-tls = "terminate"
         let app = PublicHostname::try_from("app.example.test").unwrap();
         assert_eq!(
             held.select(&app)
-                .map(|service| service.backend_address.as_str()),
+                .and_then(|service| service.tcp_backend.as_deref()),
             Some("127.0.0.1:8443")
         );
         assert_eq!(fixture.reloads("applied"), 1.0);

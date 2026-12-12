@@ -21,13 +21,16 @@ use super::tunnel_router::tests::TunnelConnectionFixture;
 use super::visitor_quic::{
     AssociationTableLimits, InitialReply, VisitorAssociations, VisitorTuple,
 };
+use crate::metrics::test_support::sample;
 use crate::quic_initial::Version;
-use crate::quic_initial::test_support::{ClientPacket, crypto_frame, padded, quic_client_hello};
+use crate::quic_initial::test_support::{
+    ClientPacket, crypto_frame, open_server_initial, padded, quic_client_hello,
+};
 use crate::tunnel::{
     AssociationCloseReason, AssociationRejectReason, EndpointAssociation, RelayTunnel,
 };
 use crate::{
-    PublicHostname, RelayAuthorization, RelayHostname, RelayTunnelConfig,
+    PublicHostname, RelayAuthorization, RelayHostname, RelayTunnelConfig, VisitorProtocols,
     generate_endpoint_identity,
 };
 
@@ -106,7 +109,7 @@ struct Relay {
 
 struct Setup {
     connections: usize,
-    visitor_quic: bool,
+    visitor_protocols: VisitorProtocols,
     visitor_networks: Option<Vec<crate::VisitorNetwork>>,
     limits: AssociationTableLimits,
 }
@@ -115,7 +118,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             connections: 1,
-            visitor_quic: true,
+            visitor_protocols: VisitorProtocols::TlsAndQuic,
             visitor_networks: None,
             limits: AssociationTableLimits::default(),
         }
@@ -134,12 +137,10 @@ impl Setup {
                 authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: self.visitor_networks,
+                visitor_protocols: self.visitor_protocols,
             }],
         )
         .unwrap();
-        if self.visitor_quic {
-            authorization.enable_visitor_quic_for_test();
-        }
         let router = TunnelRouter::from_authorization_with_admission(
             authorization,
             super::admission::TunnelConnectionAdmission::new(RelayAdmissionLimits::default()),
@@ -215,6 +216,39 @@ impl Relay {
         payload(&mut association).await;
         payload(&mut association).await;
         association
+    }
+
+    /// Asserts the Relay sent the Visitor on `port` exactly one packet: an Initial close its client
+    /// can open, from the address it reached.
+    async fn assert_one_initial_close(&self, to: SocketAddr) {
+        let sent = self.socket.sent(1).await;
+        let [(destination, source, close)] = &sent[..] else {
+            panic!("expected one packet, got {sent:?}");
+        };
+        assert_eq!((*destination, *source), (to, Some(LOCAL_IP)));
+        assert!(
+            close.len() * 10 < crate::quic_initial::MIN_INITIAL_DATAGRAM,
+            "{} bytes would amplify a spoofed Initial",
+            close.len()
+        );
+        let (dcid, frames) = open_server_initial(Version::V1, &DCID, close);
+        assert_eq!(dcid, SCID);
+        // CONNECTION_CLOSE, CRYPTO_ERROR 0x0170 (unrecognized_name).
+        assert_eq!(&frames[..3], &[0x1c, 0x41, 0x70]);
+    }
+
+    fn assert_nothing_sent(&self) {
+        assert!(self.socket.sent.lock().unwrap().is_empty());
+    }
+
+    fn metric(&self, series: &str) -> Option<f64> {
+        sample(&self.associations.metrics().render(), series)
+    }
+
+    fn retired(&self, reason: &str) -> Option<f64> {
+        self.metric(&format!(
+            "runewarp_relay_visitor_associations_retired_total{{reason=\"{reason}\"}}"
+        ))
     }
 }
 
@@ -571,6 +605,7 @@ async fn unconfirmed_associations_are_capped_per_source_and_in_total() {
     let third_source = SocketAddr::from(([192, 0, 2, 3], 1));
     assert_eq!(relay.hello(now, second_source, APP), Verdict::Carried);
     assert_eq!(relay.hello(now, third_source, APP), full);
+    relay.assert_nothing_sent();
 
     // A confirmed association no longer counts.
     relay.receive(now, visitor(1), &short_header(1));
@@ -612,26 +647,28 @@ async fn confirmed_associations_have_their_own_cap() {
 }
 
 #[tokio::test]
-async fn a_visitor_the_tunnel_does_not_take_is_dropped() {
-    let not_authorized = Verdict::Drop(DropReason::VisitorNotAuthorized);
-
+async fn a_refused_visitor_gets_one_initial_close() {
+    let now = Instant::now();
     let mut tcp_only = Setup {
-        visitor_quic: false,
+        visitor_protocols: VisitorProtocols::Tls,
         ..Setup::default()
     }
     .start()
     .await;
+    let [first, second] = hello(APP);
+    assert_eq!(tcp_only.receive(now, visitor(1), &first), Verdict::Held);
+    tcp_only.assert_nothing_sent();
     assert_eq!(
-        tcp_only.hello(Instant::now(), visitor(1), APP),
-        not_authorized
+        tcp_only.receive(now, visitor(1), &second),
+        Verdict::Drop(DropReason::ProtocolNotAllowed)
     );
+    tcp_only.assert_one_initial_close(visitor(1)).await;
     // The held datagram drops with the one that completed the ClientHello.
     assert_eq!(
-        tcp_only
-            .classifier
-            .dropped(DropReason::VisitorNotAuthorized),
+        tcp_only.classifier.dropped(DropReason::ProtocolNotAllowed),
         2
     );
+    assert_eq!(tcp_only.associations.counts(), (0, 0));
 
     let mut restricted = Setup {
         visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
@@ -641,19 +678,19 @@ async fn a_visitor_the_tunnel_does_not_take_is_dropped() {
     .await;
     let outside = SocketAddr::from(([203, 0, 113, 1], 1));
     assert_eq!(
-        restricted.hello(Instant::now(), outside, APP),
-        not_authorized
+        restricted.hello(now, outside, APP),
+        Verdict::Drop(DropReason::SourceNotAllowed)
     );
+    restricted.assert_one_initial_close(outside).await;
     // A dual-stack socket reports an IPv4 Visitor as a mapped address.
     let mapped = SocketAddr::new("::ffff:192.0.2.9".parse().unwrap(), 1);
+    assert_eq!(restricted.hello(now, mapped, APP), Verdict::Carried);
+    restricted.assert_nothing_sent();
     assert_eq!(
-        restricted.hello(Instant::now(), mapped, APP),
-        Verdict::Carried
+        restricted.hello(now, visitor(2), "none.example.test"),
+        Verdict::Drop(DropReason::UnauthorizedHostname)
     );
-    assert_eq!(
-        restricted.hello(Instant::now(), visitor(2), "none.example.test"),
-        not_authorized
-    );
+    restricted.assert_one_initial_close(visitor(2)).await;
 }
 
 #[tokio::test]
@@ -668,6 +705,7 @@ async fn a_visitor_without_a_fitting_connection_is_dropped_until_one_takes_it() 
 
     assert_eq!(relay.receive(now, visitor(1), &oversized), no_connection);
     assert_eq!(relay.associations.counts(), (0, 0));
+    relay.assert_nothing_sent();
     // The same port may try again at once.
     assert_eq!(relay.hello(now, visitor(1), APP), Verdict::Carried);
 
@@ -677,14 +715,9 @@ async fn a_visitor_without_a_fitting_connection_is_dropped_until_one_takes_it() 
     large.resize(ceiling + 1, 0);
     assert_eq!(
         relay.receive(now, visitor(1), &large),
-        Verdict::Drop(DropReason::OversizedVisitorDatagram)
+        Verdict::Drop(DropReason::Oversized)
     );
-    assert_eq!(
-        relay
-            .classifier
-            .dropped(DropReason::OversizedVisitorDatagram),
-        1
-    );
+    assert_eq!(relay.classifier.dropped(DropReason::Oversized), 1);
     large.truncate(ceiling);
     assert_eq!(relay.receive(now, visitor(1), &large), Verdict::Carried);
     assert_eq!(payload(&mut association).await, large);
@@ -739,7 +772,7 @@ async fn placement_takes_the_connection_with_the_fewest_associations() {
 }
 
 #[tokio::test]
-async fn an_endpoint_reject_or_close_retires_the_association_without_a_word() {
+async fn an_endpoint_without_the_service_refuses_an_unconfirmed_visitor_with_an_initial_close() {
     let mut relay = Setup::default().start().await;
     let now = Instant::now();
 
@@ -748,19 +781,77 @@ async fn an_endpoint_reject_or_close_retires_the_association_without_a_word() {
         .accept()
         .await
         .reject(AssociationRejectReason::NoService);
-    eventually(|| relay.associations.counts() == (0, 0)).await;
+    relay.assert_one_initial_close(visitor(1)).await;
+    assert_eq!(relay.associations.counts(), (0, 0));
+
+    // A confirmed Visitor is past its Initial keys, so the same reject is silent.
+    relay.hello(now, visitor(1), APP);
+    relay.receive(now, visitor(1), &short_header(1));
+    relay
+        .accept()
+        .await
+        .reject(AssociationRejectReason::NoService);
+    eventually(|| relay.retired("no_service") == Some(2.0)).await;
+    relay.assert_nothing_sent();
+}
+
+#[tokio::test]
+async fn any_other_endpoint_end_retires_the_association_without_a_word() {
+    let mut relay = Setup::default().start().await;
+    let now = Instant::now();
+
+    relay.hello(now, visitor(1), APP);
+    relay
+        .accept()
+        .await
+        .reject(AssociationRejectReason::Unavailable);
+    eventually(|| relay.retired("unavailable") == Some(1.0)).await;
 
     relay.hello(now, visitor(1), APP);
     relay.receive(now, visitor(1), &short_header(1));
     assert_eq!(relay.associations.counts(), (0, 1));
     relay.accept().await.close(AssociationCloseReason::Backend);
-    eventually(|| relay.associations.counts() == (0, 0)).await;
+    eventually(|| relay.retired("endpoint_closed") == Some(1.0)).await;
+    assert_eq!(relay.associations.counts(), (0, 0));
 
     assert_eq!(
         relay.receive(now, visitor(1), &short_header(1)),
         Verdict::Drop(DropReason::Unroutable)
     );
-    assert!(relay.socket.sent.lock().unwrap().is_empty());
+    relay.assert_nothing_sent();
+}
+
+#[tokio::test]
+async fn association_metrics_follow_each_state() {
+    let mut relay = Setup::default().start().await;
+    let now = Instant::now();
+    let live = |relay: &Relay| {
+        ["unconfirmed", "confirmed"].map(|state| {
+            relay
+                .metric(&format!(
+                    "runewarp_relay_visitor_associations{{state=\"{state}\"}}"
+                ))
+                .unwrap()
+        })
+    };
+
+    for port in 1..=2 {
+        relay.hello(now, visitor(port), APP);
+    }
+    assert_eq!(live(&relay), [2.0, 0.0]);
+    relay.receive(now, visitor(1), &short_header(1));
+    assert_eq!(live(&relay), [1.0, 1.0]);
+
+    relay.associations.expire(now + Duration::from_secs(11));
+    assert_eq!(live(&relay), [0.0, 1.0]);
+    relay.associations.expire(now + Duration::from_secs(120));
+    assert_eq!(live(&relay), [0.0, 0.0]);
+    assert_eq!(relay.retired("unconfirmed"), Some(1.0));
+    assert_eq!(relay.retired("idle"), Some(1.0));
+    assert_eq!(
+        relay.metric("runewarp_relay_visitor_associations_opened_total"),
+        Some(2.0)
+    );
 }
 
 #[tokio::test]
@@ -778,6 +869,7 @@ async fn losing_the_tunnel_connection_retires_its_associations_only() {
 
     relay.tunnels[0].endpoint_connection.close().await;
     eventually(|| relay.associations.counts() == (1, 0)).await;
+    assert_eq!(relay.retired("connection_lost"), Some(1.0));
     assert_eq!(relay.tunnels[1].relay_connection.association_count(), 1);
 }
 
@@ -789,7 +881,7 @@ async fn a_full_visitor_socket_drops_and_counts() {
 
     relay.socket.full.store(true, Ordering::SeqCst);
     association.send(b"lost").unwrap();
-    eventually(|| relay.associations.unsent() == 1).await;
+    eventually(|| relay.classifier.dropped(DropReason::SendFailed) == 1).await;
     relay.socket.full.store(false, Ordering::SeqCst);
     association.send(b"sent").unwrap();
     assert_eq!(

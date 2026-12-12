@@ -28,7 +28,6 @@ impl EndpointRuntime {
         Self::prepare_with_visitor_quic(
             settings,
             local_bind_addr,
-            Vec::new(),
             crate::endpoint::VisitorQuicLimits::default(),
         )
         .await
@@ -39,7 +38,6 @@ impl EndpointRuntime {
     pub(crate) async fn prepare_with_visitor_quic(
         settings: &crate::EndpointConfig,
         local_bind_addr: SocketAddr,
-        quic_backends: Vec<Option<String>>,
         visitor_quic: crate::endpoint::VisitorQuicLimits,
     ) -> Result<Self, crate::EndpointStartupError> {
         let settings = Arc::new(settings.clone());
@@ -48,12 +46,9 @@ impl EndpointRuntime {
             crate::private_permissions::PrivatePath::IdentityKey,
             &settings.identity_key,
         );
-        let instance = EndpointInstancePrep::prepare_with_visitor_quic(
-            settings.as_ref(),
-            quic_backends,
-            visitor_quic,
-        )
-        .await?;
+        let instance =
+            EndpointInstancePrep::prepare_with_visitor_quic(settings.as_ref(), visitor_quic)
+                .await?;
         // Never fatal: each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for &bind_addr in &settings.metrics_bind_addresses {
@@ -540,6 +535,7 @@ mod tests {
                 authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
                 http_redirect: true,
                 visitor_networks: None,
+                visitor_protocols: Default::default(),
             }],
         )
         .unwrap();
@@ -593,7 +589,8 @@ mod tests {
             identity_key: tempdir.path().join("endpoint.key"),
             services: vec![ServiceConfig {
                 public_hostnames: None,
-                backend_address: backend_address.to_string(),
+                tcp_backend: Some(backend_address.to_string()),
+                quic_backend: None,
                 tls_mode: EndpointTlsMode::Passthrough,
                 proxy_protocol: None,
                 certificate: None,

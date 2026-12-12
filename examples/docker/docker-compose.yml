@@ -30,7 +30,7 @@ services:
       RUNEWARP_RELAYS: tunnel.example.test
       RUNEWARP_CA_FILE: /runewarp/data/runewarp/relay.crt
       RUNEWARP_SERVICES: |
-        tls://caddy:443
+        *=tcp://caddy:443
     depends_on:
       - relay
       - caddy

@@ -46,7 +46,7 @@ For each transport, the Relay accepts an array of 1 to 8 distinct literal socket
 Runewarp turns hostname input into opaque canonical domain values at the first validation seam:
 
 - `hostname` (in `relay.toml`), the host portion of `relays[]` / `--relays`, and the host portion of `control` / `--control` become **Relay hostname** / **Control address** values
-- `tunnel[].visitor-hostnames`, `service[].hostnames`, and parsed ClientHello SNI become **Public hostname** values
+- `tunnel[].visitor-hostnames`, `service[].visitor-hostnames` (other than the Catch-all `"*"`), and parsed ClientHello SNI become **Public hostname** values
 - lowercase normalization and trailing-dot stripping happen before duplicate detection and route lookup
 
 After a hostname crosses that seam, routing and service-selection code carries the typed value instead of raw strings. That keeps normalization, equality, and hashing rules in one place while preserving the domain distinction between the public routed hostname and the Runewarp edge hostname.
@@ -94,9 +94,9 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
 | --- | --- | --- | --- |
-| **Hostname mirroring** | Explicit `visitor-hostnames` on each `[[tunnel]]` | Explicit `hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
-| **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with no `hostnames` | One backend should receive every hostname the Relay already authorized for that Tunnel |
-| **Named Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with no `hostnames` beside `[[service]]` blocks that list them | Some hostnames need their own Services, and one passthrough backend should receive the rest |
+| **Hostname mirroring** | Explicit `visitor-hostnames` on each `[[tunnel]]` | Explicit `visitor-hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
+| **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with `visitor-hostnames = ["*"]` | One backend should receive every hostname the Relay already authorized for that Tunnel |
+| **Named Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with `visitor-hostnames = ["*"]` beside `[[service]]` blocks that list hostnames | Some hostnames need their own Services, and one passthrough backend should receive the rest |
 
 Every shape still uses Relay-authoritative routing for public ingress.
 
@@ -117,7 +117,7 @@ Every shape still uses Relay-authoritative routing for public ingress.
 
 ### Terminate (opt-in per Service)
 
-Steps 1–9 are the same. In step 8, when the matched Service has a `tcp://` backend:
+Steps 1–9 are the same. In step 8, when the matched Service sets `visitor-tls = "terminate"`:
 
 8a. The Endpoint completes the TLS handshake with the Visitor using the Service certificate from that `[[service]]` block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path); one Endpoint can mix both. With Endpoint ACME the **Endpoint instance** owns one live ACME manager per **Public hostname** on the ACME path for as long as the config keeps that hostname on it (a config reload adds and removes managers), shared across independent Relay-address workers and Tunnel-connection reconnects, and does not block startup on certificate readiness; a hostname without a ready certificate fails closed at the TLS handshake with no fallback to passthrough.
 8b. The Endpoint connects to the Local backend in plaintext TCP.

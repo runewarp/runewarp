@@ -100,7 +100,8 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "tls://localhost:443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:443"
 "#,
     )
     .unwrap();
@@ -174,7 +175,8 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "tls://localhost:443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:443"
 "#,
             tunnel_addr.port()
         ),
@@ -364,7 +366,7 @@ async fn prepared_endpoint_rejects_a_second_catch_all_service() {
 
     assert!(
         error.to_string().contains(
-            "service[].hostnames may be omitted on at most one service, the Catch-all Service"
+            "service[].visitor-hostnames = [\"*\"] may appear on at most one service, the Catch-all Service"
         ),
         "{error}"
     );
@@ -427,11 +429,9 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         Err(error) => error,
     };
 
-    assert!(
-        error
-            .to_string()
-            .contains("service[].hostnames must be unique after normalization: app.example.test")
-    );
+    assert!(error.to_string().contains(
+        "service[].visitor-hostnames must be unique after normalization: app.example.test"
+    ));
 }
 
 #[tokio::test]
@@ -765,7 +765,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let _ = relay_task.await;
 }
 
-/// ACME mode only builds configs for services with a tcp:// backend.
+/// ACME mode only builds configs for Terminate-mode Services.
 /// Passthrough services must not contribute hostnames to the ACME hostname set.
 #[tokio::test]
 async fn acme_endpoint_only_manages_terminating_service_hostnames() {
@@ -951,7 +951,8 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -971,7 +972,8 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -1028,7 +1030,8 @@ ca-file = "ca-end-entity.crt"
 identity-key = "identity.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -1089,7 +1092,7 @@ async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certif
     match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
         Err(runewarp::EndpointStartupError::InvalidSettings(message)) => assert!(
             message.contains(
-                "service[] with a tcp:// backend and a wildcard in hostnames needs its own cert-file and key-file"
+                "service[] with visitor-tls = \"terminate\" and a wildcard in visitor-hostnames needs its own cert-file and key-file"
             ),
             "{message}"
         ),

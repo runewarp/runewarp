@@ -439,13 +439,13 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
     );
 }
 
-/// Logs each Service's resolved shape at startup: `Catch-all -> tls://HOST:PORT` for the
-/// hostname-less Service, or the hostnames it routes.
+/// Logs each Service's resolved shape at startup, such as `Catch-all -> tcp://HOST:PORT
+/// (passthrough)` for the Catch-all Service, or the hostnames it routes and its TLS mode.
 pub fn endpoint_services(services: &[crate::ServiceConfig]) {
     for service in services {
-        let scheme = match service.tls_mode {
-            crate::EndpointTlsMode::Passthrough => "tls",
-            crate::EndpointTlsMode::Terminate => "tcp",
+        let mode = match service.tls_mode {
+            crate::EndpointTlsMode::Passthrough => "passthrough",
+            crate::EndpointTlsMode::Terminate => "terminate",
         };
         let routes = match &service.public_hostnames {
             None => "Catch-all".to_owned(),
@@ -458,7 +458,7 @@ pub fn endpoint_services(services: &[crate::ServiceConfig]) {
         emit(
             EventLevel::Info,
             &format!(
-                "endpoint Service: {routes} -> {scheme}://{}",
+                "endpoint Service: {routes} -> tcp://{} ({mode})",
                 service.backend_address
             ),
         );
@@ -2402,6 +2402,44 @@ mod tests {
         );
         // Spans from other targets keep their place in log lines.
         assert_eq!(text[2], " WARN dependency{peer=\"kept\"}: dependency event");
+    }
+
+    #[test]
+    fn endpoint_services_log_each_target_and_tls_mode() {
+        let service = |hostnames: Option<&[&str]>, port: u16, tls_mode| crate::ServiceConfig {
+            public_hostnames: hostnames.map(|hostnames| {
+                hostnames
+                    .iter()
+                    .map(|hostname| crate::PublicHostnamePattern::try_from(*hostname).unwrap())
+                    .collect()
+            }),
+            backend_address: format!("127.0.0.1:{port}"),
+            tls_mode,
+            proxy_protocol: None,
+            certificate: None,
+        };
+        let output = capture(LogLevel::Info, || {
+            super::endpoint_services(&[
+                service(None, 8443, crate::EndpointTlsMode::Passthrough),
+                service(
+                    Some(&["app.example.com", "*.preview.example.com"]),
+                    8080,
+                    crate::EndpointTlsMode::Terminate,
+                ),
+            ]);
+        });
+
+        let lines = output
+            .lines()
+            .map(|line| line.split_once("Z ").map_or(line, |(_, rest)| rest))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                " INFO endpoint Service: Catch-all -> tcp://127.0.0.1:8443 (passthrough)",
+                " INFO endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)",
+            ]
+        );
     }
 
     #[test]

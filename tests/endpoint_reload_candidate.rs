@@ -76,14 +76,15 @@ ca-file = "relay-ca.crt"
 
 const APP_PASSTHROUGH: &str = r#"
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://127.0.0.1:8443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://127.0.0.1:8443"
 "#;
 
 const APP_TERMINATE: &str = r#"
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 cert-file = "app.crt"
 key-file = "app.key"
 "#;
@@ -126,8 +127,8 @@ fn a_service_edit_builds_a_candidate_with_the_new_services() {
                 "{}{APP_TERMINATE}",
                 r#"
 [[service]]
-hostnames = ["api.example.test"]
-backend = "tls://127.0.0.1:9443"
+visitor-hostnames = ["api.example.test"]
+backend = "tcp://127.0.0.1:9443"
 proxy-protocol = "v2"
 "#
             ),
@@ -217,7 +218,7 @@ fn an_edit_masked_by_a_startup_flag_is_not_a_change() {
         &config_toml("", APP_PASSTHROUGH),
         EndpointRuntimeArgs::default()
             .flag("log-level", "info")
-            .service("tls://127.0.0.1:7443"),
+            .service("*=tcp://127.0.0.1:7443"),
     );
 
     let candidate = deployment
@@ -285,7 +286,7 @@ fn an_invalid_file_is_rejected_on_one_line() {
         "",
         r#"
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 "#,
     )));
     assert!(
@@ -305,8 +306,9 @@ state-dir = "acme"
 fn acme_settings_need_a_restart_and_acme_hostnames_reload() {
     let acme_service = r#"
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 "#;
     let deployment = Deployment::start(
         &config_toml("", &format!("{acme_service}{ACME}")),

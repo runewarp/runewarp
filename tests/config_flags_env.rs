@@ -34,7 +34,7 @@ fn endpoint_config(directory: &Path, extra: &str) -> Result<PathBuf, Box<dyn Err
     fs::write(
         &path,
         format!(
-            "identity-key = \"identity.key\"\nrelays = [\"file.example.test\"]\nlog-level = \"warn\"\n{extra}\n[[service]]\nbackend = \"tls://127.0.0.1:8443\"\n"
+            "identity-key = \"identity.key\"\nrelays = [\"file.example.test\"]\nlog-level = \"warn\"\n{extra}\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:8443\"\n"
         ),
     )?;
     Ok(path)
@@ -237,7 +237,7 @@ fn relays_and_control_exclusion_is_checked_after_merging() -> Result<(), Box<dyn
     let managed = tempdir.path().join("managed.toml");
     fs::write(
         &managed,
-        "identity-key = \"identity.key\"\ncontrol = \"control.example.test\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:8443\"\n",
+        "identity-key = \"identity.key\"\ncontrol = \"control.example.test\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:8443\"\n",
     )?;
     let error = resolve_endpoint(
         &managed,
@@ -427,7 +427,7 @@ fn endpoint_identity_key_is_created_only_at_the_default_path() -> Result<(), Box
     let path = tempdir.path().join("config.toml");
     fs::write(
         &path,
-        "relays = [\"relay.example.test\"]\n\n[[service]]\nbackend = \"tls://127.0.0.1:8443\"\n",
+        "relays = [\"relay.example.test\"]\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:8443\"\n",
     )?;
     let default_key = tempdir.path().join("xdg-data/runewarp/identity.key");
     let defaults = EndpointConfigResolutionDefaults {
@@ -819,7 +819,7 @@ fn endpoint_services_from_environment_parse_multi_line_values_and_flags_win()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let path = endpoint_config(tempdir.path(), "")?;
-    let environment = "app.example.test=tls://127.0.0.1:8443\n\n  api.example.test,www.example.test=tls://127.0.0.1:9443,proxy-protocol=v2 ";
+    let environment = "app.example.test=tcp://127.0.0.1:8443\n\n  api.example.test,www.example.test=tcp://127.0.0.1:9443,proxy-protocol=v2 ";
 
     let endpoint = resolve_endpoint(
         &path,
@@ -846,7 +846,7 @@ fn endpoint_services_from_environment_parse_multi_line_values_and_flags_win()
         &path,
         EndpointRuntimeArgs::default()
             .env("RUNEWARP_SERVICES", environment)
-            .service("flag.example.test=tls://127.0.0.1:7443"),
+            .service("flag.example.test=tcp://127.0.0.1:7443"),
     )?;
     assert_eq!(
         service_hostnames(&endpoint),
@@ -881,7 +881,7 @@ fn an_endpoint_starts_from_the_environment_alone() -> Result<(), Box<dyn Error>>
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs::default()
             .env("RUNEWARP_RELAYS", "relay.example.test")
-            .env("RUNEWARP_SERVICES", "tls://127.0.0.1:8443"),
+            .env("RUNEWARP_SERVICES", "*=tcp://127.0.0.1:8443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
     assert_eq!(endpoint.services.len(), 1);
@@ -903,7 +903,7 @@ fn environment_services_allow_one_catch_all_beside_named_services() -> Result<()
         &path,
         EndpointRuntimeArgs::default().env(
             "RUNEWARP_SERVICES",
-            "tls://127.0.0.1:8443\napp.example.test=tls://127.0.0.1:9443",
+            "*=tcp://127.0.0.1:8443\napp.example.test=tcp://127.0.0.1:9443",
         ),
     )?;
     assert_eq!(endpoint.services.len(), 2);
@@ -913,13 +913,13 @@ fn environment_services_allow_one_catch_all_beside_named_services() -> Result<()
         &path,
         EndpointRuntimeArgs::default().env(
             "RUNEWARP_SERVICES",
-            "tls://127.0.0.1:8443\ntls://127.0.0.1:7443",
+            "*=tcp://127.0.0.1:8443\n*=tcp://127.0.0.1:7443",
         ),
     )
     .unwrap_err()
     .to_string();
     assert!(
-        error.contains("RUNEWARP_SERVICES item \"tls://127.0.0.1:7443\": without a hostname makes a second Catch-all Service; only one Service may omit hostnames"),
+        error.contains("RUNEWARP_SERVICES item \"*=tcp://127.0.0.1:7443\": `*` makes a second Catch-all Service; only one Service may use `*`"),
         "{error}"
     );
     Ok(())
@@ -928,7 +928,7 @@ fn environment_services_allow_one_catch_all_beside_named_services() -> Result<()
 #[test]
 fn table_array_variables_are_known_to_their_role_only() -> Result<(), Box<dyn Error>> {
     let environment = ConfigEnvironment::from_pairs([
-        ("RUNEWARP_SERVICES", "tls://127.0.0.1:8443"),
+        ("RUNEWARP_SERVICES", "*=tcp://127.0.0.1:8443"),
         ("RUNEWARP_RELAY_TUNNELS", "a=b"),
         ("RUNEWARP_TUNNELS", "a=b"),
     ]);
@@ -990,25 +990,25 @@ fn single_label_public_hostnames_are_rejected_from_every_source() -> Result<(), 
     let toml = tempdir.path().join("single-label.toml");
     fs::write(
         &toml,
-        "identity-key = \"identity.key\"\nrelays = [\"relay.example.test\"]\n\n[[service]]\nhostnames = [\"app\"]\nbackend = \"tls://127.0.0.1:8443\"\n",
+        "identity-key = \"identity.key\"\nrelays = [\"relay.example.test\"]\n\n[[service]]\nvisitor-hostnames = [\"app\"]\nbackend = \"tcp://127.0.0.1:8443\"\n",
     )?;
     let error =
         resolve_endpoint(&toml, EndpointRuntimeArgs::default()).expect_err("[[service]] hostnames");
     assert!(
         messages(&error).contains(&format!(
-            "service[].hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+            "service[].visitor-hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
         )),
         "{error}"
     );
 
     for (runtime, label) in [
         (
-            EndpointRuntimeArgs::default().service("app=tls://127.0.0.1:8443"),
-            "--service \"app=tls://127.0.0.1:8443\"",
+            EndpointRuntimeArgs::default().service("app=tcp://127.0.0.1:8443"),
+            "--service \"app=tcp://127.0.0.1:8443\"",
         ),
         (
-            EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", "app=tls://127.0.0.1:8443"),
-            "RUNEWARP_SERVICES item \"app=tls://127.0.0.1:8443\"",
+            EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", "app=tcp://127.0.0.1:8443"),
+            "RUNEWARP_SERVICES item \"app=tcp://127.0.0.1:8443\"",
         ),
     ] {
         let error = resolve_endpoint(&path, runtime).expect_err(label);
@@ -1016,7 +1016,7 @@ fn single_label_public_hostnames_are_rejected_from_every_source() -> Result<(), 
             messages(&error)
                 .iter()
                 .any(|message| message.starts_with(&format!(
-                    "{label}: hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
+                    "{label}: visitor-hostnames contains invalid hostname `app`: {NOT_FULLY_QUALIFIED}"
                 ))),
             "{error}"
         );
@@ -1075,7 +1075,7 @@ fn relay_addresses_still_accept_single_label_hostnames() -> Result<(), Box<dyn E
     let managed = tempdir.path().join("managed.toml");
     fs::write(
         &managed,
-        "identity-key = \"identity.key\"\ncontrol = \"localhost\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:8443\"\n",
+        "identity-key = \"identity.key\"\ncontrol = \"localhost\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:8443\"\n",
     )?;
     resolve_endpoint(&managed, EndpointRuntimeArgs::default())?;
 

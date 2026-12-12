@@ -50,7 +50,8 @@ relays = []
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 "#,
     )?;
     let error = load_endpoint_config(&path)
@@ -80,7 +81,8 @@ relays = [{addresses}]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 "#
             ),
         )?;
@@ -130,7 +132,8 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 proxy-protocol = "v2"
 "#,
     )
@@ -148,7 +151,8 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 proxy-protocol = "v1"
 "#,
     )
@@ -172,8 +176,8 @@ relays = ["Tunnel.Example.Test.", "backup.example.test:9443"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["App.Example.Test.", "api.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["App.Example.Test.", "api.example.test"]
+backend = "tcp://localhost:8443"
 "#,
     )
     .unwrap();
@@ -223,7 +227,8 @@ relays = {relays}
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 "#
             ),
         )
@@ -248,7 +253,8 @@ ca-file = "relay.crt"
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 "#,
     )
     .unwrap();
@@ -281,8 +287,9 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test", "api.example.test"]
+visitor-hostnames = ["app.example.test", "api.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "app.crt"
 key-file = "app.key"
 "#,
@@ -317,15 +324,16 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 "#,
     )
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
         err.contains(
-            "service[] with a tcp:// backend needs a certificate: set its cert-file and key-file, or enable ACME with [acme] or --acme to issue one"
+            "service[] with visitor-tls = \"terminate\" needs a certificate: set its cert-file and key-file, or enable ACME with [acme] or --acme to issue one"
         ),
         "{err}"
     );
@@ -338,8 +346,9 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "only-app.crt"
 "#,
     )
@@ -355,15 +364,18 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:8443"
 cert-file = "only-app.crt"
 key-file = "only-app.key"
 "#,
     )
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
-    assert!(err.contains("allowed only with a tcp:// backend"), "{err}");
+    assert!(
+        err.contains("allowed only with visitor-tls = \"terminate\""),
+        "{err}"
+    );
 
     // Leaf SAN does not cover every hostname in the block.
     fs::write(
@@ -373,8 +385,9 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test", "missing-san.example.test"]
+visitor-hostnames = ["app.example.test", "missing-san.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "only-app.crt"
 key-file = "only-app.key"
 "#,
@@ -392,8 +405,9 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "only-app.crt"
 key-file = "wrong.key"
 "#,
@@ -415,7 +429,9 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+visitor-hostnames = ["*"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "only-app.crt"
 key-file = "only-app.key"
 "#,
@@ -423,7 +439,7 @@ key-file = "only-app.key"
     .unwrap();
     let err = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        err.contains("service[].backend tcp:// requires hostnames"),
+        err.contains("service[].visitor-tls = \"terminate\" needs named visitor-hostnames"),
         "{err}"
     );
 }
@@ -447,8 +463,9 @@ email = "admin@example.test"
 state-dir = "acme-state"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 "#,
     )
     .unwrap();
@@ -470,8 +487,8 @@ email = "admin@example.test"
 state-dir = "acme-state"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:8443"
 "#,
     )
     .unwrap();
@@ -495,14 +512,16 @@ identity-key = "endpoint-identity/identity.key"
 state-dir = "acme-state"
 
 [[service]]
-hostnames = ["own.example.test"]
+visitor-hostnames = ["own.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "own.crt"
 key-file = "own.key"
 
 [[service]]
-hostnames = ["issued.example.test"]
+visitor-hostnames = ["issued.example.test"]
 backend = "tcp://localhost:8081"
+visitor-tls = "terminate"
 "#,
     )
     .unwrap();
@@ -536,8 +555,9 @@ identity-key = "endpoint-identity/identity.key"
 state-dir = "acme-state"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 "#
         ),
     )
@@ -584,8 +604,8 @@ control = "control.example.test"
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:8443"
 "#,
     )
     .unwrap();
@@ -605,8 +625,8 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:8443"
 "#,
     )
     .unwrap();
@@ -624,7 +644,7 @@ fn capacity_config(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     fs::write(
         &path,
         format!(
-            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[service]]\nbackend = \"tls://localhost:8443\"\n"
+            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n"
         ),
     )
     .unwrap();
@@ -729,11 +749,13 @@ identity-key = "endpoint-identity/identity.key"
 fn endpoint_config_accepts_one_catch_all_beside_named_services() {
     let services = r#"
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 
 [[service]]
-hostnames = ["media.example.test"]
+visitor-hostnames = ["media.example.test"]
 backend = "tcp://localhost:8096"
+visitor-tls = "terminate"
 cert-file = "service.crt"
 key-file = "service.key"
 "#;
@@ -748,18 +770,20 @@ key-file = "service.key"
 fn endpoint_config_rejects_a_second_catch_all_service_once() {
     let services = r#"
 [[service]]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:8443"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://localhost:9443"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:9443"
 
 [[service]]
-backend = "tls://localhost:7443"
+visitor-hostnames = ["*"]
+backend = "tcp://localhost:7443"
 "#;
 
     let error = load_endpoint_services(services, &["unused.example.test"]).unwrap_err();
-    let message = "service[].hostnames may be omitted on at most one [[service]] entry, the Catch-all Service";
+    let message = "service[].visitor-hostnames = [\"*\"] may appear on at most one [[service]] entry, the Catch-all Service";
     assert_eq!(error.matches(message).count(), 1, "{error}");
 }
 
@@ -767,8 +791,9 @@ backend = "tls://localhost:7443"
 fn endpoint_config_checks_wildcard_service_certificates_cover_the_wildcard() {
     let services = r#"
 [[service]]
-hostnames = ["*.preview.example.test"]
+visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "service.crt"
 key-file = "service.key"
 "#;
@@ -792,13 +817,14 @@ fn endpoint_config_requires_certificate_files_for_a_terminating_wildcard_service
 email = "admin@example.test"
 state-dir = "acme-state"
 "#;
-    let wildcard_message = "service[] with a tcp:// backend and a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only";
+    let wildcard_message = "service[] with visitor-tls = \"terminate\" and a wildcard in visitor-hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only";
     for prefix in [acme, ""] {
         let terminating = format!(
             r#"{prefix}
 [[service]]
-hostnames = ["app.example.test", "*.preview.example.test"]
+visitor-hostnames = ["app.example.test", "*.preview.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 "#
         );
         let error = load_endpoint_services(&terminating, &["unused.example.test"]).unwrap_err();
@@ -809,8 +835,9 @@ backend = "tcp://localhost:8080"
     let with_files = format!(
         r#"{acme}
 [[service]]
-hostnames = ["*.preview.example.test"]
+visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "service.crt"
 key-file = "service.key"
 "#
@@ -823,12 +850,13 @@ key-file = "service.key"
     let passthrough_wildcard = format!(
         r#"{acme}
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 
 [[service]]
-hostnames = ["*.preview.example.test"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["*.preview.example.test"]
+backend = "tcp://localhost:8443"
 "#
     );
     assert_eq!(
@@ -945,48 +973,25 @@ fn load_backend_target(service: &str) -> Result<(EndpointTlsMode, String), Strin
 }
 
 #[test]
-fn service_backend_scheme_selects_terminate_or_passthrough() {
-    assert_eq!(
-        load_backend_target(
-            "hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8096\""
-        ),
-        Ok((EndpointTlsMode::Terminate, "127.0.0.1:8096".to_owned()))
-    );
-    assert_eq!(
-        load_backend_target(
-            "hostnames = [\"app.example.test\"]\nbackend = \"tls://nas.internal:5001\""
-        ),
-        Ok((EndpointTlsMode::Passthrough, "nas.internal:5001".to_owned()))
-    );
-    assert_eq!(
-        load_backend_target("backend = \"tls://[::1]:8443\""),
-        Ok((EndpointTlsMode::Passthrough, "[::1]:8443".to_owned()))
-    );
-}
-
-#[test]
-fn service_backend_rejects_reserved_http_and_malformed_targets() {
+fn service_backend_rejects_http_and_malformed_targets() {
     for (backend, expected) in [
-        ("quic://127.0.0.1:443", "reserved scheme `quic://`"),
-        ("udp://127.0.0.1:53", "reserved scheme `udp://`"),
-        ("dtls://127.0.0.1:443", "reserved scheme `dtls://`"),
         (
             "http://127.0.0.1:8096",
-            "use tcp://HOST:PORT when the app speaks plain HTTP",
+            "use tcp://HOST:PORT, with visitor-tls = \"terminate\" when the app speaks plain HTTP",
         ),
-        (
-            "https://127.0.0.1:8443",
-            "or tls://HOST:PORT when the app serves TLS itself",
-        ),
+        ("https://127.0.0.1:8443", "Runewarp forwards TCP, not HTTP"),
         ("ftp://127.0.0.1:21", "unsupported scheme `ftp://`"),
-        ("tls://127.0.0.1:0", "invalid port `0`; use 1-65535"),
+        ("tcp://127.0.0.1:0", "invalid port `0`; use 1-65535"),
         (
-            "tls://::1:443",
+            "tcp://::1:443",
             "IPv6 address without brackets; write it as [::1]:443",
         ),
-        ("tls://a:1,tls://b:2", "lists are reserved for future use"),
+        ("tcp://a:1,tcp://b:2", "lists are reserved for future use"),
     ] {
-        let error = load_backend_target(&format!("backend = \"{backend}\"")).unwrap_err();
+        let error = load_backend_target(&format!(
+            "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
+        ))
+        .unwrap_err();
         assert!(
             error.contains(&format!("service[].backend `{backend}`")) && error.contains(expected),
             "{backend}: {error}"
@@ -995,67 +1000,28 @@ fn service_backend_rejects_reserved_http_and_malformed_targets() {
 }
 
 #[test]
-fn service_backend_without_scheme_or_with_tls_mode_fails_with_the_new_spelling() {
-    let error = load_backend_target("backend = \"127.0.0.1:8443\"").unwrap_err();
-    assert!(
-        error.contains(
-            "service[].backend `127.0.0.1:8443` needs a scheme: use \"tls://127.0.0.1:8443\" for TLS passthrough"
-        ) && error.contains("\"tcp://127.0.0.1:8443\" for Terminate mode"),
-        "{error}"
-    );
-
-    for (tls_mode, scheme) in [("terminate", "tcp"), ("passthrough", "tls")] {
-        let error = load_backend_target(&format!(
-            "hostnames = [\"app.example.test\"]\nbackend = \"localhost:8080\"\ntls-mode = \"{tls_mode}\""
-        ))
-        .unwrap_err();
-        assert!(
-            error.contains(&format!(
-                "service[].tls-mode was removed; write backend = \"{scheme}://localhost:8080\" instead of tls-mode = \"{tls_mode}\""
-            )),
-            "{error}"
-        );
-        assert!(!error.contains("needs a scheme"), "{error}");
-    }
-
-    let error =
-        load_backend_target("backend = \"tls://localhost:8443\"\ntls-mode = false").unwrap_err();
-    assert!(
-        error.contains("service[].tls-mode was removed; the backend scheme sets the mode"),
-        "{error}"
-    );
-
-    let error = load_backend_target(
-        "hostnames = [\"app.example.test\"]\nbackend = \"tcp://localhost:8080\"\ntls-mode = \"terminate\"",
-    )
-    .unwrap_err();
-    assert!(
-        error.contains("service[].tls-mode was removed; the backend scheme sets the mode"),
-        "{error}"
-    );
-}
-
-#[test]
 fn service_backend_accepts_hostnames_and_ip_literals_case_insensitively() {
     for (backend, mode, address) in [
         (
-            "TLS://10.0.0.1:443",
+            "TCP://10.0.0.1:443",
             EndpointTlsMode::Passthrough,
             "10.0.0.1:443",
         ),
         (
-            "tls://[fe80::1]:65535",
+            "tcp://[fe80::1]:65535",
             EndpointTlsMode::Passthrough,
             "[fe80::1]:65535",
         ),
         (
-            "tls://app_1.internal.:8443",
+            "tcp://app_1.internal.:8443",
             EndpointTlsMode::Passthrough,
             "app_1.internal.:8443",
         ),
     ] {
         assert_eq!(
-            load_backend_target(&format!("backend = \"{backend}\"")),
+            load_backend_target(&format!(
+                "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
+            )),
             Ok((mode, address.to_owned())),
             "{backend}"
         );
@@ -1065,20 +1031,138 @@ fn service_backend_accepts_hostnames_and_ip_literals_case_insensitively() {
 #[test]
 fn service_backend_rejects_malformed_host_port() {
     for backend in [
-        "tls://",
-        "tls://host",
-        "tls://:443",
-        "tls://host:",
-        "tls://host:65536",
-        "tls://host:443/path",
-        "tls://user@host:443",
-        "tls://[::1:443",
-        "tls://[not-v6]:443",
-        "tls://bad host:443",
+        "tcp://",
+        "tcp://host",
+        "tcp://:443",
+        "tcp://host:",
+        "tcp://host:65536",
+        "tcp://host:443/path",
+        "tcp://user@host:443",
+        "tcp://[::1:443",
+        "tcp://[not-v6]:443",
+        "tcp://bad host:443",
     ] {
-        let error = load_backend_target(&format!("backend = \"{backend}\"")).unwrap_err();
+        let error = load_backend_target(&format!(
+            "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
+        ))
+        .unwrap_err();
         assert!(
             error.contains(&format!("service[].backend `{backend}`")),
+            "{backend}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_tcp_service_without_visitor_tls_passes_tls_through() {
+    assert_eq!(
+        load_backend_target(
+            "visitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\""
+        ),
+        Ok((EndpointTlsMode::Passthrough, "127.0.0.1:8443".to_owned()))
+    );
+    assert_eq!(
+        load_backend_target(
+            "visitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8096\"\nvisitor-tls = \"terminate\""
+        ),
+        Ok((EndpointTlsMode::Terminate, "127.0.0.1:8096".to_owned()))
+    );
+    assert_eq!(
+        load_backend_target(
+            "visitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\"\nvisitor-tls = \"passthrough\""
+        ),
+        Ok((EndpointTlsMode::Passthrough, "127.0.0.1:8443".to_owned()))
+    );
+    let error = load_backend_target(
+        "visitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\"\nvisitor-tls = \"off\"",
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("service[].visitor-tls must be \"passthrough\" or \"terminate\""),
+        "{error}"
+    );
+}
+
+#[test]
+fn service_visitor_hostnames_are_required_and_star_is_the_catch_all() {
+    assert_eq!(
+        load_backend_target("visitor-hostnames = [\"*\"]\nbackend = \"tcp://[::1]:8443\""),
+        Ok((EndpointTlsMode::Passthrough, "[::1]:8443".to_owned()))
+    );
+    for (service, expected) in [
+        (
+            "backend = \"tcp://127.0.0.1:8443\"",
+            "service[].visitor-hostnames is required",
+        ),
+        (
+            "visitor-hostnames = []\nbackend = \"tcp://127.0.0.1:8443\"",
+            "service[].visitor-hostnames must not be empty",
+        ),
+        (
+            "visitor-hostnames = [\"*\", \"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\"",
+            "service[].visitor-hostnames: `*` must be the only visitor hostname",
+        ),
+        (
+            "visitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:8080\"\nvisitor-tls = \"terminate\"",
+            "service[].visitor-tls = \"terminate\" needs named visitor-hostnames",
+        ),
+        (
+            "hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\"",
+            "unknown field `hostnames`",
+        ),
+        (
+            "visitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:8443\"\ntls-mode = \"passthrough\"",
+            "unknown field `tls-mode`",
+        ),
+    ] {
+        let error = load_backend_target(service).unwrap_err();
+        assert!(error.contains(expected), "{service}: {error}");
+    }
+}
+
+#[test]
+fn service_certificate_files_need_visitor_tls_terminate() {
+    let error = load_endpoint_services(
+        r#"
+[[service]]
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://localhost:8443"
+cert-file = "service.crt"
+key-file = "service.key"
+"#,
+        &["app.example.test"],
+    )
+    .unwrap_err();
+    assert!(
+        error.contains(
+            "service[].cert-file and service[].key-file are allowed only with visitor-tls = \"terminate\""
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn service_backend_accepts_only_tcp() {
+    for (backend, expected) in [
+        (
+            "udp://127.0.0.1:53",
+            "reserved scheme `udp://`, which is not supported yet",
+        ),
+        (
+            "tls://127.0.0.1:443",
+            "unsupported scheme `tls://`; use tcp://HOST:PORT",
+        ),
+        ("quic://127.0.0.1:443", "unsupported scheme `quic://`"),
+        ("dtls://127.0.0.1:443", "unsupported scheme `dtls://`"),
+        ("127.0.0.1:8443", "needs a scheme: use tcp://127.0.0.1:8443"),
+        ("not a target", "must be tcp://HOST:PORT"),
+    ] {
+        let error = load_backend_target(&format!(
+            "visitor-hostnames = [\"*\"]\nbackend = \"{backend}\""
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains(&format!("service[].backend `{backend}`")) && error.contains(expected),
             "{backend}: {error}"
         );
     }

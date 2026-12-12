@@ -99,15 +99,15 @@ An Endpoint-side routing unit, one `[[service]]` block or `--service` item, that
 _Avoid_: Backend, process, app
 
 **Service target**:
-The URL that names a **Service**'s **Local backend**, `tcp://HOST:PORT` or `tls://HOST:PORT`, whose scheme states what the Local backend receives and so selects the **TLS mode**: `tcp://` for **Terminate mode**, `tls://` for **TLS passthrough**. Other schemes are reserved (`quic://`, `udp://`, `dtls://`) or rejected (`http://`, `https://`).
-_Avoid_: Backend address, tls-mode
+The URL that names a **Service**'s **Local backend** and the transport used to reach it: `tcp://HOST:PORT`. It names the transport only; the **TLS mode** is chosen separately. `udp://` is reserved, and other schemes are rejected.
+_Avoid_: Backend address, tls://
 
 **Service hostname matching**:
 The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, then the **Catch-all Service** if one is configured, after traffic has already been admitted into a **Tunnel**.
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:
-The one **Service** in an Endpoint configuration that omits explicit **Public hostnames**; an Endpoint has at most one, alongside any number of named Services. It must pass TLS through (`tls://`) and receives every hostname admitted into its **Tunnel** that no named Service matches; terminating TLS needs known hostnames, so a hostname-less `tcp://` Service is rejected.
+The one **Service** in an Endpoint configuration whose hostnames are written as `"*"` alone instead of explicit **Public hostnames**; an Endpoint has at most one, alongside any number of named Services. It receives every hostname admitted into its **Tunnel** that no named Service matches, and it always uses **TLS passthrough**, because terminating TLS needs known hostnames.
 _Avoid_: Default service, wildcard service
 
 **Services snapshot**:
@@ -149,15 +149,15 @@ An **Endpoint**-offered opportunity for a **Relay instance** to open a **Visitor
 _Avoid_: Receive slot, backend capacity, request slot
 
 **TLS passthrough**:
-The Visitor-traffic behavior where Runewarp forwards customer TLS without decrypting it on the public **Relay**. The Relay always uses TLS passthrough for routed traffic, and a **Service** with a `tls://` **Service target** preserves it to the **Local backend**.
+The Visitor-traffic behavior where Runewarp forwards customer TLS without decrypting it on the public **Relay**. The Relay always uses TLS passthrough for routed traffic, and a **Service** in this **TLS mode**, the default, preserves it to the **Local backend**.
 _Avoid_: Raw proxy mode
 
 **Terminate mode**:
-The per-**Service** behavior where the **Endpoint instance** terminates **Visitor** TLS itself and forwards plaintext TCP to the **Local backend**.
+The per-**Service** **TLS mode**, chosen with `visitor-tls = "terminate"`, where the **Endpoint instance** terminates **Visitor** TLS itself and forwards plaintext TCP to the **Local backend**.
 _Avoid_: Edge termination, decrypted mode
 
 **TLS mode**:
-The per-**Service** choice between **TLS passthrough** and **Terminate mode** on the **Endpoint**, made by the scheme of its **Service target**.
+The per-**Service** choice between **TLS passthrough** (the default) and **Terminate mode** on the **Endpoint**, made with `visitor-tls`, independent of the **Service target**.
 _Avoid_: Relay mode, tunnel mode
 
 **Canonical Visitor TCP tuple**:

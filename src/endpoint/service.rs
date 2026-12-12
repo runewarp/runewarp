@@ -8,7 +8,7 @@ use crate::{EndpointTlsMode, PublicHostname, PublicHostnamePattern, ServiceConfi
 
 macro_rules! wildcard_acme_reason {
     () => {
-        "a wildcard in hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only"
+        "a wildcard in visitor-hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only"
     };
 }
 
@@ -24,7 +24,7 @@ pub(crate) const WILDCARD_ACME_REASON: &str = wildcard_acme_reason!();
 
 /// [`WILDCARD_ACME_REASON`] for a `[[service]]` table.
 pub(crate) const WILDCARD_ACME_MESSAGE: &str = concat!(
-    "service[] with a tcp:// backend and ",
+    "service[] with visitor-tls = \"terminate\" and ",
     wildcard_acme_reason!()
 );
 
@@ -34,7 +34,7 @@ pub(crate) const MISSING_SERVICE_CERTIFICATE_REASON: &str = missing_service_cert
 
 /// [`MISSING_SERVICE_CERTIFICATE_REASON`] for a `[[service]]` table.
 pub(crate) const MISSING_SERVICE_CERTIFICATE_MESSAGE: &str = concat!(
-    "service[] with a tcp:// backend ",
+    "service[] with visitor-tls = \"terminate\" ",
     missing_service_certificate_reason!()
 );
 
@@ -151,17 +151,17 @@ impl fmt::Display for EndpointServiceValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MultipleCatchAllServices => formatter.write_str(
-                "service[].hostnames may be omitted on at most one service, the Catch-all Service",
+                "service[].visitor-hostnames = [\"*\"] may appear on at most one service, the Catch-all Service",
             ),
             Self::TerminatingCatchAll => formatter.write_str(
-                "service[] tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname",
+                "service[].visitor-tls = \"terminate\" needs named visitor-hostnames: the Catch-all Service `*` passes TLS through",
             ),
             Self::EmptyPublicHostnameList => {
-                formatter.write_str("service[].hostnames must not be empty")
+                formatter.write_str("service[].visitor-hostnames must not be empty")
             }
             Self::DuplicatePublicHostname(hostname) => write!(
                 formatter,
-                "service[].hostnames must be unique after normalization: {hostname}"
+                "service[].visitor-hostnames must be unique after normalization: {hostname}"
             ),
             Self::TerminatingWildcardWithoutCertificate => {
                 formatter.write_str(WILDCARD_ACME_MESSAGE)
@@ -320,7 +320,7 @@ mod tests {
 
         assert_eq!(
             validate_services(&services).unwrap_err().to_string(),
-            "service[].hostnames must be unique after normalization: *.example.test"
+            "service[].visitor-hostnames must be unique after normalization: *.example.test"
         );
     }
 

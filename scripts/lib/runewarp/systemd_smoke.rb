@@ -202,8 +202,8 @@ module Runewarp
         identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
 
         [[service]]
-        hostnames = ["app.test"]
-        backend = "tls://127.0.0.1:8443"
+        visitor-hostnames = ["app.test"]
+        backend = "tcp://127.0.0.1:8443"
         TOML
 
         step "Starting a local TLS backend"

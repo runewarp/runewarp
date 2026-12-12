@@ -1,6 +1,6 @@
 # Upgrading from v0.3 to v0.4
 
-Runewarp v0.4 renames `runewarp serve` to `runewarp run`, makes each Service's `backend` a target URL whose scheme sets the mode (`tcp://` or `tls://`, replacing `tls-mode`), renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
+Runewarp v0.4 renames `runewarp serve` to `runewarp run`, renames each Service's `hostnames` to a required `visitor-hostnames` (`["*"]` for the Catch-all Service), makes `backend` a `tcp://` target URL and replaces `tls-mode` with `visitor-tls`, renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
 
 This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
 
@@ -26,22 +26,24 @@ See [Crypto provider and key exchange](security.md#crypto-provider-and-key-excha
 | --- | --- | --- |
 | `runewarp serve` | `runewarp run` | `serve` is an unknown subcommand |
 | `serve --relay a --relay b` | `run --relays a,b` | One comma-separated value, like the `relays` key; repeating `--relays` is rejected |
-| `serve --backend 127.0.0.1:8443` | `run --service tls://127.0.0.1:8443` | `--service` is repeatable and replaces every `[[service]]` in `config.toml`, where `--backend` applied only when the file had none |
+| `serve --backend 127.0.0.1:8443` | `run --service '*=tcp://127.0.0.1:8443'` | `--service` is repeatable and replaces every `[[service]]` in `config.toml`, where `--backend` applied only when the file had none |
 | `serve --control`, `--ca-file`, `--log-format` | `run --control`, `--ca-file`, `--log-format` | Unchanged apart from the subcommand |
 | `identity {init,show,rotate} --key <PATH>` | `identity {init,show,rotate} --identity-key <PATH>` | Matches the `identity-key` key; `RUNEWARP_IDENTITY_KEY` also works |
 | `relay --hostname`, `--control`, `--ca-file`, `--log-format` | Unchanged | |
 
-### Service backends (`config.toml`)
+### Services (`config.toml`)
 
-`backend` is now `SCHEME://HOST:PORT`, and `tls-mode` is gone:
+Three `[[service]]` keys change:
 
-| v0.3 `[[service]]` | v0.4 `[[service]]` | Mode |
-| --- | --- | --- |
-| `backend = "127.0.0.1:8443"` | `backend = "tls://127.0.0.1:8443"` | TLS passthrough |
-| `backend = "127.0.0.1:8443"` with `tls-mode = "passthrough"` | `backend = "tls://127.0.0.1:8443"` | TLS passthrough |
-| `backend = "127.0.0.1:8080"` with `tls-mode = "terminate"` | `backend = "tcp://127.0.0.1:8080"` | Terminate mode |
+| v0.3 `[[service]]` | v0.4 `[[service]]` |
+| --- | --- |
+| `hostnames = ["app.example.com"]` | `visitor-hostnames = ["app.example.com"]` |
+| no `hostnames` (the Catch-all Service) | `visitor-hostnames = ["*"]` |
+| `backend = "127.0.0.1:8443"` | `backend = "tcp://127.0.0.1:8443"` |
+| `tls-mode = "passthrough"`, or no `tls-mode` | `visitor-tls = "passthrough"`, or no `visitor-tls` |
+| `tls-mode = "terminate"` | `visitor-tls = "terminate"` |
 
-A config that still sets `tls-mode`, or a `backend` without a scheme, fails with the new spelling. `http://` and `https://` are rejected with a hint to use `tcp://` or `tls://`. `quic://`, `udp://`, and `dtls://` are reserved and rejected. A Catch-all Service (no `hostnames`) must use `tls://`, as it had to use passthrough before.
+So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys, and `visitor-hostnames` is required. A `backend` without a scheme fails with a hint to write `tcp://HOST:PORT`, and `tcp://` is the only scheme accepted. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
 
 ### Tunnels (`relay.toml`)
 
@@ -56,7 +58,7 @@ The old keys fail as unknown keys. Requiredness, validation, uniqueness across T
 
 ### Fully qualified Public hostnames
 
-Public hostnames need at least two labels in `[[service]]` `hostnames` and `[[tunnel]]` `visitor-hostnames`, in `--service` and `--tunnel` items, and in Managed `tunnels[].visitor_hostnames`. v0.3 accepted single-label names such as `app`, which could never be real Public hostnames. Replace each with a fully qualified name like `app.example.com`. The error names the value and where it came from.
+Public hostnames need at least two labels in `[[service]]` `visitor-hostnames` and `[[tunnel]]` `visitor-hostnames`, in `--service` and `--tunnel` items, and in Managed `tunnels[].visitor_hostnames`. v0.3 accepted single-label names such as `app`, which could never be real Public hostnames. Replace each with a fully qualified name like `app.example.com`. The error names the value and where it came from.
 
 Relay addresses are not Public hostnames: Relay `hostname`, `relays`, and `control` still accept `localhost`.
 
@@ -65,7 +67,7 @@ Relay addresses are not Public hostnames: Relay `hostname`, `relays`, and `contr
 - `acme.email` is optional in both roles; without it the account has no contact. `email = ""` is rejected: omit the key instead.
 - Endpoint ACME now trusts the system root store for the ACME directory, like the Relay, instead of roots bundled into the binary. A minimal host or image without a system CA bundle needs one, or `acme.directory-ca-file`.
 - Changing `email` or `directory` registers a new ACME account. A v0.3 Relay refused to start when its ACME state held another contact; v0.4 registers a new account. After a `directory` change, the Relay keeps serving its certificate only while it still validates against system roots plus `directory-ca-file`, and the Endpoint orders new Service certificates at once.
-- On the Endpoint, a `tcp://` Service with its own `cert-file` and `key-file` uses them even when `[acme]` is set, and the rest use ACME. v0.3 rejected that mix. `[acme]` with no Service that needs it now logs a warning instead of failing.
+- On the Endpoint, a Terminate-mode Service with its own `cert-file` and `key-file` uses them even when `[acme]` is set, and the rest use ACME. v0.3 rejected that mix. `[acme]` with no Service that needs it now logs a warning instead of failing.
 
 Existing `[acme]` tables, including `email` and `state-dir`, keep working without edits, and ACME state carries over.
 
@@ -130,9 +132,9 @@ Data and state need no migration. Back up the ACME state directory too, still wi
 cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp" "${XDG_STATE_HOME:-$HOME/.local/state}/runewarp.v0.3.bak"
 ```
 
-### 2. Rewrite `[[service]]` backends
+### 2. Rewrite `config.toml` and `relay.toml`
 
-On each Endpoint host, rewrite every `[[service]]` in `config.toml`.
+On each Endpoint host, rewrite every `[[service]]` in `config.toml` (see [Services](#services-configtoml)).
 
 **v0.3 `config.toml`:**
 
@@ -161,15 +163,16 @@ relays = ["relay.example.com"]
 email = "admin@example.com"  # optional in v0.4
 
 [[service]]
-hostnames = ["app.example.com"]
-backend = "tls://127.0.0.1:8443"
+visitor-hostnames = ["app.example.com"]
+backend = "tcp://127.0.0.1:8443"
 
 [[service]]
-hostnames = ["grafana.example.com"]
+visitor-hostnames = ["grafana.example.com"]
 backend = "tcp://127.0.0.1:3000"
+visitor-tls = "terminate"
 ```
 
-Check every `hostnames` entry in `config.toml` and every `visitor-hostnames` entry in `relay.toml` has at least two labels.
+Check every `visitor-hostnames` entry in `config.toml` and every `visitor-hostnames` entry in `relay.toml` has at least two labels.
 
 On each Relay host, rename `hostnames` to `visitor-hostnames` and `authorized-identities` to `allow-hosts` in every `[[tunnel]]`, and replace each `rwid_` value with the Endpoint's `rw1` value from `runewarp identity show` (see [Identity fingerprints](#identity-fingerprints)):
 
@@ -187,7 +190,7 @@ allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 
 ### 3. Update commands, units, and containers
 
-Replace `serve` with `run`, `--relay` with `--relays`, `--backend` with `--service tls://...`, and `identity --key` with `identity --identity-key`.
+Replace `serve` with `run`, `--relay` with `--relays`, `--backend X` with `--service '*=tcp://X'`, and `identity --key` with `identity --identity-key`.
 
 **v0.3 command line:**
 
@@ -199,7 +202,7 @@ runewarp identity show --key /etc/runewarp/identity.key
 **v0.4 command line:**
 
 ```bash
-runewarp run --relays relay-a.example.com,relay-b.example.com --service tls://127.0.0.1:8443
+runewarp run --relays relay-a.example.com,relay-b.example.com --service '*=tcp://127.0.0.1:8443'
 runewarp identity show --identity-key /etc/runewarp/identity.key
 ```
 
@@ -215,7 +218,7 @@ ExecStart=/usr/bin/runewarp run -c /etc/runewarp/config.toml
 
 Run `systemctl daemon-reload` after editing the unit. Remove any `RUNEWARP_*` `Environment=` lines you don't mean to apply.
 
-**Docker:** change the image tag and the command. A v0.3 container that mounts `config.toml` works with `run` once that file is rewritten as in [step 2](#2-rewrite-service-backends):
+**Docker:** change the image tag and the command. A v0.3 container that mounts `config.toml` works with `run` once that file is rewritten as in [step 2](#2-rewrite-configtoml-and-relaytoml):
 
 ```bash
 # v0.3
@@ -251,8 +254,8 @@ services:
       RUNEWARP_RELAYS: relay.example.com
       RUNEWARP_ACME_EMAIL: admin@example.com
       RUNEWARP_SERVICES: |
-        app.example.com=tls://127.0.0.1:8443
-        grafana.example.com=tcp://127.0.0.1:3000
+        app.example.com=tcp://127.0.0.1:8443
+        grafana.example.com=tcp://127.0.0.1:3000,visitor-tls=terminate
     volumes:
       - ~/.local/share/runewarp:/data/runewarp # identity key
       - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates
@@ -264,7 +267,7 @@ services:
 
 1. Upgrade Control's TLS terminator, if you use Managed mode.
 2. Stop the v0.3 Relays and Endpoints that connect to each other, install v0.4 on all of them, and start the Relays, then the Endpoints.
-3. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> <target>` line per Service (or `endpoint Service: Catch-all -> tls://<addr>`), and an `endpoint config: from environment: ...` line only if you meant to set variables.
+3. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` line per Service (or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`), with the TLS mode you meant, and an `endpoint config: from environment: ...` line only if you meant to set variables.
 4. Wait for `endpoint ready: relay-address=<addr>` (Static) or `endpoint assignment convergence: status=converged` (Managed).
 5. Send a request to each Public hostname, such as `curl https://app.example.com/`.
 
@@ -273,9 +276,9 @@ services:
 - [ ] Control's TLS terminator supports TLS 1.3 with X25519MLKEM768 (Managed mode)
 - [ ] Relays and Endpoints that connect to each other are upgraded together
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
-- [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service tls://X`
+- [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`
 - [ ] `identity ... --key` replaced with `--identity-key`
-- [ ] Every `[[service]]` `backend` has a `tcp://` or `tls://` scheme, and no `tls-mode` remains
+- [ ] Every `[[service]]` uses `visitor-hostnames` (`["*"]` for the Catch-all), its `backend` starts with `tcp://`, and `tls-mode = X` became `visitor-tls = X`; every `--service` item starts with hostnames or `*=`
 - [ ] Every `[[tunnel]]` uses `visitor-hostnames` and `allow-hosts`, and Control sends `tunnels[].visitor_hostnames` and `tunnels[].allow_hosts` (Managed mode)
 - [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels
 - [ ] Every `rwid_` identity, in `relay.toml`, `--tunnel` items, `RUNEWARP_RELAY_TUNNELS`, and Control's Relay input, is replaced with its `rw1` value from `runewarp identity show`

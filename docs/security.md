@@ -11,7 +11,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 - leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
 - account for the Relay's visibility into SNI, Visitor source addresses, timing, and byte counts
 - probe `readiness-listeners` rather than Visitor TLS when readiness is configured
-- use a `tcp://` backend (Terminate mode) only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
+- use `visitor-tls = "terminate"` (Terminate mode) only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
 
 ## What the Relay can and cannot see
 
@@ -89,8 +89,8 @@ The hook is process-wide, so only the binary installs it. The library installs n
 - **Visitor networks** checks the canonical Visitor source IP after SNI parsing, so refused Visitors still use pre-routing intake slots until SNI is parsed; it is not DoS protection. Behind a load balancer without `visitor-proxy-protocol = "v2"`, the Relay sees the balancer's IP rather than the Visitor's, so a list can unintentionally allow everyone or refuse everyone. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA's validation source is outside the list; use certificate files issued outside Runewarp (for example via DNS-01) for restricted Terminate-mode hostnames
 - a hostname a Tunnel admits but no Endpoint **Service** matches receives the same best-effort alert, written by the Endpoint into the Tunnel stream within one second and forwarded unchanged, so in a ClientHello-only exchange it gets the same bytes and EOF as an unauthorized hostname (response timing, and how each side handles bytes sent after the ClientHello, are not covered); the Relay still terminates no customer TLS and the Endpoint sends no certificate
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity
-- **Local backends** must terminate TLS behind a `tls://` backend (TLS passthrough)
-- the **Endpoint** terminates TLS behind a `tcp://` backend (Terminate mode); the Local backend receives plaintext
+- **Local backends** must terminate TLS behind a passthrough Service (the default)
+- the **Endpoint** terminates TLS for a Service with `visitor-tls = "terminate"` (Terminate mode); the Local backend receives plaintext
 
 ## Tunnel HTTP/3 boundary
 
@@ -226,10 +226,10 @@ Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (
 
 ### Service certificates (TLS termination)
 
-When one or more Services use a `tcp://` backend, the Endpoint needs Service certificates for those hostnames. Each Terminate-mode Service takes one of two sources in `config.toml`, and the two can mix:
+When one or more Services set `visitor-tls = "terminate"`, the Endpoint needs Service certificates for those hostnames. Each Terminate-mode Service takes one of two sources in `config.toml`, and the two can mix:
 
-- **Per-Service files (`service[].cert-file` and `service[].key-file`):** a Terminate-mode `[[service]]` that supplies its own certificate and key files (no default path) uses them, even when `[acme]` is set. Wildcard Services must use this path. At startup, `runewarp run` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
-- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from the configured ACME CA (Let's Encrypt by default) for the `hostnames` of every terminating `[[service]]` block without its own files. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for as long as the config keeps that hostname (a config reload adds and removes managers; shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
+- **Per-Service files (`service[].cert-file` and `service[].key-file`):** a Terminate-mode `[[service]]` that supplies its own certificate and key files (no default path) uses them, even when `[acme]` is set. Wildcard Services must use this path. At startup, `runewarp run` checks that the key matches the leaf and that the leaf's SANs cover every entry in `service[].visitor-hostnames`, with no chain or issuer verification. Core does not issue or renew Service certificates; operators generate private certificates with external tools such as `mkcert` or `step` and distribute that CA to Visitors.
+- **Endpoint ACME (`[acme]`):** the Endpoint automatically provisions and renews certificates from the configured ACME CA (Let's Encrypt by default) for the `visitor-hostnames` of every terminating `[[service]]` block without its own files. The **Endpoint instance** owns one live ACME manager per terminating **Public hostname** for as long as the config keeps that hostname (a config reload adds and removes managers; shared across Relay-address workers and reconnects) without blocking on certificate readiness. Terminating hostnames without a ready certificate fail closed at the TLS handshake; there is no fallback to passthrough.
 
 ## ACME scope
 
@@ -256,7 +256,7 @@ Before ACME starts, the owner proves that the exact Relay-hostname TCP `acme-tls
 
 ### Endpoint ACME
 
-`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every Service that has a `tcp://` backend, explicit `hostnames` and no `cert-file`/`key-file` of its own. TLS-ALPN-01 cannot issue wildcard certificates, so a terminating wildcard Service without its own files is rejected at config load and at startup. `[acme]` with an empty managed hostname set logs a startup warning and runs no ACME.
+`[acme]` in `config.toml` provisions certificates for the **Public hostnames** of terminating Services. The managed hostname set is derived from every Service that has `visitor-tls = "terminate"`, named `visitor-hostnames` and no `cert-file`/`key-file` of its own. TLS-ALPN-01 cannot issue wildcard certificates, so a terminating wildcard Service without its own files is rejected at config load and at startup. `[acme]` with an empty managed hostname set logs a startup warning and runs no ACME.
 
 For Endpoint ACME, `acme-tls/1` challenge connections for **Public hostnames** reach the Endpoint through the Relay's normal Visitor routing path: the Relay does not inspect ALPN for Public hostname traffic and forwards the raw bytes to the Endpoint through the Tunnel. The Endpoint's ACME resolver handles both `acme-tls/1` challenge connections and regular TLS connections for those hostnames.
 

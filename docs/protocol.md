@@ -279,13 +279,13 @@ When a WebTransport Visitor stream arrives:
 1. Deliver its Tunnel stream to the Endpoint handler. The stream already holds one Endpoint-instance budget permit, retained until both stream halves drop.
 2. Validate and consume the mandatory internal PROXY v2 header, then buffer the forwarded ClientHello. Header and ClientHello intake share a **5-second** completion deadline and have separate **16 KB** caps.
 3. Extract the canonical Visitor TCP tuple from the header and the normalized SNI hostname from the ClientHello.
-4. Match the hostname to `service[].hostnames`: an exact entry first, then a wildcard naming the hostname's parent.
-5. If neither matches and a **Catch-all Service** (the one Service without `hostnames`) is configured, select it.
+4. Match the hostname to `service[].visitor-hostnames`: an exact entry first, then a wildcard naming the hostname's parent.
+5. If neither matches and a **Catch-all Service** (the one Service with `visitor-hostnames = ["*"]`) is configured, select it.
 6. If no Service matches and there is no Catch-all Service, reject the stream: record the `no_service` rejection, then write the Relay's fixed `unrecognized_name(112)` alert record (`15 03 03 00 02 02 70`) and finish the stream's write direction with FIN, best-effort within **1 second**. The Relay forwards both to the Visitor unchanged, so the Visitor sees exactly what an [unauthorized Public hostname](#unauthorized-public-hostname-alert) gets. The Endpoint sends no certificate and builds no TLS state. The Relay sees an ordinary placed Visitor: it counts the alert in `to_visitor` stream bytes, and its rejection counters do not change. Plain HTTP is unaffected: the [HTTP redirect listener](#http-redirect-listener) answers from the Authorization snapshot without asking the Endpoint, so a wildcard-admitted name with no Service gets whatever its Tunnel's `http-redirect` flag selects (`308` or `421`).
-7. If the matched Service has a `tls://` backend (TLS passthrough):
+7. If the matched Service uses TLS passthrough (`visitor-tls = "passthrough"`, the default):
    a. Open a TCP connection to the `service[].backend` address with a **5-second** connect deadline.
    b. Forward the buffered ClientHello bytes with a **5-second** initial-write deadline, then continue streaming in both directions.
-8. If the matched Service has a `tcp://` backend (Terminate mode):
+8. If the matched Service uses Terminate mode (`visitor-tls = "terminate"`):
    a. Complete the TLS handshake with the Visitor within **5 seconds** using the Service certificate from that block's `cert-file` and `key-file` when it has them (manual path), or otherwise from `[acme]` (ACME path, exact hostnames only). One Endpoint can mix both paths across Services. Certificate lookup follows the same order, so an exact Service's certificate wins over a wildcard Service's. If the ACME path serves that hostname and its certificate is not yet ready, the TLS handshake fails immediately (fail closed); there is no fallback to passthrough. ACME `acme-tls/1` challenge handshakes use the same **5-second** bound.
    b. Open a TCP connection to the `service[].backend` address with a **5-second** connect deadline.
    c. Proxy decrypted data between the TLS stream and the plaintext backend connection.
@@ -296,7 +296,7 @@ Notes:
 
 - the ClientHello may span multiple reads on both TCP and Tunnel streams
 - the parser must accumulate bytes until the TLS record is complete before attempting to extract SNI
-- a `tls://` backend must terminate TLS itself; a `tcp://` backend receives plaintext TCP with no HTTP forwarding headers
+- a passthrough Service's backend must terminate TLS itself; a Terminate-mode Service's backend receives plaintext TCP with no HTTP forwarding headers
 - when `[acme]` is configured in `config.toml` (or `run --acme` supplies it), `acme-tls/1` challenge connections for the **Public hostnames** of Terminate-mode Services without their own files arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
 - Endpoint ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
 

@@ -27,8 +27,8 @@ pub(crate) enum OptionValue {
 /// One item split into its parts, before any key-specific validation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompactItem {
-    /// The list before `=`; `None` when the item has no `=` before its values.
-    pub(crate) names: Option<Vec<String>>,
+    /// The list before `=`.
+    pub(crate) names: Vec<String>,
     /// The piece after `=` and the pieces without `=` that continue it.
     pub(crate) values: Vec<String>,
     /// Options in the order given.
@@ -42,15 +42,6 @@ impl CompactItem {
             .find(|(option, _)| *option == key)
             .map(|(_, value)| value)
     }
-}
-
-/// How an item may start.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Names {
-    /// `NAME[,NAME...]=` is required.
-    Required,
-    /// The names may be left out when the first piece passes this check.
-    OptionalWhen(fn(&str) -> bool),
 }
 
 /// How errors describe an item: its whole shape and what its names and values are.
@@ -68,7 +59,6 @@ pub(crate) struct ItemShape {
 /// item.
 pub(crate) fn parse_compact_item(
     item: &str,
-    names: Names,
     options: &[ItemOption],
     shape: ItemShape,
 ) -> Result<CompactItem, String> {
@@ -88,28 +78,22 @@ pub(crate) fn parse_compact_item(
         return Err("empty piece between commas".to_owned());
     }
 
-    let names_omitted =
-        matches!(names, Names::OptionalWhen(check) if !pieces[0].contains('=') && check(pieces[0]));
-    let (names, first_value, rest) = if names_omitted {
-        (None, pieces[0], &pieces[1..])
-    } else {
-        let Some(index) = pieces.iter().position(|piece| piece.contains('=')) else {
-            return Err(format!("expected {}", shape.usage));
-        };
-        let (last_name, first_value) = pieces[index].split_once('=').unwrap_or_default();
-        if last_name.is_empty() {
-            return Err(format!("empty {} before `=`", shape.name));
-        }
-        if first_value.is_empty() {
-            return Err(format!("missing {} after `=`", shape.value));
-        }
-        let mut names = pieces[..index]
-            .iter()
-            .map(|&name| name.to_owned())
-            .collect::<Vec<_>>();
-        names.push(last_name.to_owned());
-        (Some(names), first_value, &pieces[index + 1..])
+    let Some(index) = pieces.iter().position(|piece| piece.contains('=')) else {
+        return Err(format!("expected {}", shape.usage));
     };
+    let (last_name, first_value) = pieces[index].split_once('=').unwrap_or_default();
+    if last_name.is_empty() {
+        return Err(format!("empty {} before `=`", shape.name));
+    }
+    if first_value.is_empty() {
+        return Err(format!("missing {} after `=`", shape.value));
+    }
+    let mut names = pieces[..index]
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect::<Vec<_>>();
+    names.push(last_name.to_owned());
+    let rest = &pieces[index + 1..];
     if first_value.contains('=') {
         return Err(format!("values cannot contain `=`: `{first_value}`"));
     }
@@ -188,7 +172,7 @@ pub(crate) fn split_items(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompactItem, ItemShape, Names, OptionValue, parse_compact_item, split_items};
+    use super::{CompactItem, ItemShape, OptionValue, parse_compact_item, split_items};
     use crate::config::keys::{ItemOption, ItemOptionKind};
 
     const OPTIONS: &[ItemOption] = &[
@@ -213,7 +197,7 @@ mod tests {
     };
 
     fn parse(item: &str) -> Result<CompactItem, String> {
-        parse_compact_item(item, Names::Required, OPTIONS, SHAPE)
+        parse_compact_item(item, OPTIONS, SHAPE)
     }
 
     fn strings(values: &[&str]) -> Vec<String> {
@@ -223,7 +207,7 @@ mod tests {
     #[test]
     fn pieces_without_equals_continue_the_list_before_them() -> Result<(), String> {
         let item = parse("a,b=1,2,networks=10.0.0.0/8,192.168.0.0/16,redirect=false")?;
-        assert_eq!(item.names, Some(strings(&["a", "b"])));
+        assert_eq!(item.names, strings(&["a", "b"]));
         assert_eq!(item.values, strings(&["1", "2"]));
         assert_eq!(
             item.option("networks"),
@@ -286,23 +270,6 @@ mod tests {
         for (item, reason) in cases {
             assert_eq!(parse(item), Err(reason.to_owned()), "{item}");
         }
-    }
-
-    #[test]
-    fn optional_names_are_left_out_when_the_first_piece_qualifies() -> Result<(), String> {
-        let item = parse_compact_item(
-            "tls://[::1]:443,file=x",
-            Names::OptionalWhen(|piece| piece.contains("://")),
-            OPTIONS,
-            SHAPE,
-        )?;
-        assert_eq!(item.names, None);
-        assert_eq!(item.values, strings(&["tls://[::1]:443"]));
-        assert_eq!(
-            item.option("file"),
-            Some(&OptionValue::Text("x".to_owned()))
-        );
-        Ok(())
     }
 
     #[test]

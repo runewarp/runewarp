@@ -21,9 +21,10 @@ module Runewarp
       relays = ["relay.invalid"]
 
       [[service]]
-      backend = "tls://127.0.0.1:9"
+      visitor-hostnames = ["*"]
+      backend = "tcp://127.0.0.1:9"
     TOML
-    STARTED_MARKER = "endpoint Service: Catch-all -> tls://127.0.0.1:9"
+    STARTED_MARKER = "endpoint Service: Catch-all -> tcp://127.0.0.1:9 (passthrough)"
     STOPPED_MARKER = "graceful shutdown started"
     # Logged when `runewarp run` creates a key at a default path because none was there.
     CREATED_KEY_MARKER = "identity key created at"

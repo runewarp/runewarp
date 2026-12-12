@@ -16,18 +16,19 @@ Examples:
 const RUN_EXAMPLES: &str = "\
 Examples:
   runewarp run
-  runewarp run --relays relay.example.com --acme --service app.example.com=tcp://127.0.0.1:8080
+  runewarp run --relays relay.example.com --acme \\
+    --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
   runewarp run --relays relay-a.example.com,relay-b.example.com \\
-    --service nas.example.com=tls://127.0.0.1:5001 \\
-    --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,cert-file=wiki.crt,key-file=wiki.key'
-  runewarp run --relays relay.example.com --service tls://127.0.0.1:443
-  RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES=tls://127.0.0.1:443 runewarp run
+    --service nas.example.com=tcp://127.0.0.1:5001 \\
+    --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,visitor-tls=terminate,cert-file=wiki.crt,key-file=wiki.key'
+  runewarp run --relays relay.example.com --service '*=tcp://127.0.0.1:443'
+  RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES='*=tcp://127.0.0.1:443' runewarp run
 
---service takes [HOST[,HOST...]=]TARGET[,key=value...]. TARGET is tcp://HOST:PORT (Runewarp
-terminates TLS and forwards plaintext TCP) or tls://HOST:PORT (TLS passthrough). Options are
-[[service]] keys: proxy-protocol, cert-file, key-file. Without a hostname the item is the
-Catch-all Service: at most one, tls:// only, receiving hostnames no other item matches. Quote
-wildcard hostnames, e.g. '*.example.com'.
+--service takes HOST[,HOST...]=TARGET[,key=value...]. The hostnames are visitor-hostnames and
+TARGET is tcp://HOST:PORT. Options are [[service]] keys: visitor-tls (passthrough, the default,
+or terminate: Runewarp terminates TLS and forwards plaintext TCP), proxy-protocol, cert-file,
+key-file. '*=TARGET' is the Catch-all Service: at most one, passthrough only, receiving
+hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'.
 RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 
 Every flag except --service is a config.toml key: nested keys join with -, lists take one

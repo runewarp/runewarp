@@ -482,7 +482,7 @@ fn service_flags_replace_the_example_services_and_log_the_key() {
             "--relays",
             &local_relay,
             "--service",
-            "app.example.com=tls://127.0.0.1:8443",
+            "app.example.com=tcp://127.0.0.1:8443",
             "--log-format",
             "json",
         ],
@@ -512,7 +512,7 @@ fn services_variable_replaces_the_example_services_and_logs_the_key() {
 
     let local_relay = format!("localhost:{}", unused_local_port());
     let services =
-        Path::new("app.example.com=tls://127.0.0.1:8443\napi.example.com=tls://127.0.0.1:8444\n");
+        Path::new("app.example.com=tcp://127.0.0.1:8443\napi.example.com=tcp://127.0.0.1:8444\n");
     assert_cli_boots_offline(
         tempdir.path(),
         &[

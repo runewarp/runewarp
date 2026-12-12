@@ -607,7 +607,7 @@ impl ServiceTlsSources {
         services: &[ServiceConfig],
     ) -> Result<TerminationTlsConfigs, String> {
         let duplicate = |hostname| {
-            format!("service[].hostnames must be unique after normalization: {hostname}")
+            format!("service[].visitor-hostnames must be unique after normalization: {hostname}")
         };
         let mut configs = PublicHostnameMap::default();
         for (service, certificate) in services.iter().zip(&self.certificates) {

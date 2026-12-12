@@ -121,7 +121,8 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "tls://__BACKEND_ADDRESS__"
+visitor-hostnames = ["*"]
+backend = "tcp://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -212,7 +213,8 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "tls://__BACKEND_ADDRESS__"
+visitor-hostnames = ["*"]
+backend = "tcp://__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
@@ -301,7 +303,8 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-backend = "tls://__BACKEND_ADDRESS__"
+visitor-hostnames = ["*"]
+backend = "tcp://__BACKEND_ADDRESS__"
 proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend_addr.to_string()),
@@ -397,7 +400,7 @@ identity-key = "endpoint-identity/endpoint.key"
     let endpoint_settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("endpoint.toml")),
         &EndpointRuntimeArgs::default()
-            .service(format!("tls://{}", backend.0))
+            .service(format!("*=tcp://{}", backend.0))
             .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
@@ -584,7 +587,8 @@ ca-file = "relay-a.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "tls://__BACKEND_ADDRESS__"
+visitor-hostnames = ["*"]
+backend = "tcp://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -618,7 +622,8 @@ ca-file = "relay-b.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "tls://__BACKEND_ADDRESS__"
+visitor-hostnames = ["*"]
+backend = "tcp://__BACKEND_ADDRESS__"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -1386,8 +1391,9 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://__BACKEND_ADDRESS__"
+visitor-tls = "terminate"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 "#
@@ -1507,8 +1513,9 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://__BACKEND_ADDRESS__"
+visitor-tls = "terminate"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 proxy-protocol = "v2"
@@ -1622,14 +1629,15 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://{term_backend}"
+visitor-tls = "terminate"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 
 [[service]]
-hostnames = ["api.example.test"]
-backend = "tls://{pass_backend}"
+visitor-hostnames = ["api.example.test"]
+backend = "tcp://{pass_backend}"
 "#,
             term_backend = term_backend_addr,
             pass_backend = pass_backend_addr,
@@ -3345,11 +3353,11 @@ ca-file = "ca.pem"
 identity-key = "endpoint.key"
 graceful-shutdown-duration = "10s"
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://{staged_addr}"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://{staged_addr}"
 [[service]]
-hostnames = ["api.example.test"]
-backend = "tls://{api_addr}"
+visitor-hostnames = ["api.example.test"]
+backend = "tcp://{api_addr}"
 "#,
                 port = address.local_addr().port(),
             ),
@@ -3631,7 +3639,7 @@ async fn wildcard_tunnels_route_one_label_end_to_end_and_reject_other_names() {
     .await;
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
-        &format!("[[service]]\nbackend = \"tls://{backend_addr}\"\n"),
+        &format!("[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_addr}\"\n"),
         |_| {},
     )
     .await;
@@ -3685,7 +3693,7 @@ async fn endpoint_and_relay_rejections_send_identical_unrecognized_name_alerts()
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
         &format!(
-            "[[service]]\nhostnames = [\"pr-1.preview.example.test\"]\nbackend = \"tls://{backend_addr}\"\n"
+            "[[service]]\nvisitor-hostnames = [\"pr-1.preview.example.test\"]\nbackend = \"tcp://{backend_addr}\"\n"
         ),
         |_| {},
     )
@@ -3826,12 +3834,13 @@ async fn exact_terminating_service_beats_a_wildcard_passthrough_service() {
         &format!(
             r#"
 [[service]]
-hostnames = ["*.preview.example.test"]
-backend = "tls://{pass_addr}"
+visitor-hostnames = ["*.preview.example.test"]
+backend = "tcp://{pass_addr}"
 
 [[service]]
-hostnames = ["carve.preview.example.test"]
+visitor-hostnames = ["carve.preview.example.test"]
 backend = "tcp://{term_addr}"
+visitor-tls = "terminate"
 cert-file = "carve-cert/service.crt"
 key-file = "carve-cert/service.key"
 "#
@@ -3881,8 +3890,9 @@ async fn wildcard_terminating_service_serves_an_operator_supplied_wildcard_certi
         &format!(
             r#"
 [[service]]
-hostnames = ["*.preview.example.test"]
+visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://{backend_addr}"
+visitor-tls = "terminate"
 cert-file = "wildcard-cert/service.crt"
 key-file = "wildcard-cert/service.key"
 "#
@@ -4000,15 +4010,17 @@ identity-key = "endpoint-identity/endpoint.key"
 state-dir = "acme-state"
 
 [[service]]
-hostnames = ["replaced.example.test"]
-backend = "tls://127.0.0.1:9"
+visitor-hostnames = ["replaced.example.test"]
+backend = "tcp://127.0.0.1:9"
 "#,
     )
     .unwrap();
     let endpoint_settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs::default()
-            .service(format!("app.example.test=tcp://{backend_address}"))
+            .service(format!(
+                "app.example.test=tcp://{backend_address},visitor-tls=terminate"
+            ))
             .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
@@ -4159,8 +4171,8 @@ ca-file = "relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
-hostnames = ["app.example.test"]
-backend = "tls://[::1]:{}"
+visitor-hostnames = ["app.example.test"]
+backend = "tcp://[::1]:{}"
 "#,
             tunnel_addr.port(),
             backend_addr.port()

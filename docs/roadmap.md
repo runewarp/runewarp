@@ -70,4 +70,4 @@ The implemented Core Managed-session contract is normative in [`managed.md`](man
 - HTTP-layer routing, including paths, headers, or request transformation
 - generic private-network, mesh, or VPN behavior
 
-Plain HTTP Local backends are supported only behind a Service with a `tcp://` backend, where the Endpoint terminates Visitor TLS before forwarding plaintext TCP.
+Plain HTTP Local backends are supported only behind a Service with `visitor-tls = "terminate"`, where the Endpoint terminates Visitor TLS before forwarding plaintext TCP.

@@ -11,6 +11,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
+      - LICENSE-APACHE
+      - LICENSE-MIT
       - scripts/lib/runewarp/aur.rb
       - scripts/publish-aur-package
       - .github/workflows/aur-git.yml
@@ -23,6 +25,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
+      - LICENSE-APACHE
+      - LICENSE-MIT
       - scripts/lib/runewarp/aur.rb
       - scripts/publish-aur-package
       - .github/workflows/aur-git.yml
@@ -121,7 +125,8 @@ jobs:
           pkg_files="$(bsdtar -tf "$pkg_file")"
           grep -qx "usr/share/doc/runewarp/README.md" <<<"$pkg_files"
           grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$pkg_files"
-          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$pkg_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE-APACHE" <<<"$pkg_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE-MIT" <<<"$pkg_files"
           units_dir="$PWD/packaging/systemd"
           for unit in runewarp-endpoint.service runewarp-relay.service; do
             cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp-git" "$unit" >&2; exit 1; }

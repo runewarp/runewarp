@@ -89,7 +89,7 @@ class HomebrewTest < Minitest::Test
     end
   end
 
-  def test_render_formula_runs_the_endpoint_as_a_macos_service_from_0_4_0
+  def test_render_formula_is_dual_licensed_and_runs_the_endpoint_as_a_macos_service_from_0_4_0
     Dir.mktmpdir("homebrew-render-service") do |dir|
       %w[0.4.0 0.4.0-dev 1.2.3].each do |version|
         rendered = Runewarp::Homebrew.render(
@@ -100,6 +100,7 @@ class HomebrewTest < Minitest::Test
         )
 
         expected = EXPECTED_STABLE_FORMULA.gsub("0.3.0", version)
+          .sub('license "Apache-2.0"', 'license any_of: ["Apache-2.0", "MIT"]')
           .sub("\n  test do", "\n#{SERVICE_BLOCK.gsub(/^/, '  ')}\n  test do")
         expected = expected.sub("  license", "  version #{version.inspect}\n  license") if version.include?("-")
         assert_equal(expected, rendered, version)

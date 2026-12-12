@@ -183,7 +183,7 @@ Then check the install with `runewarp --version` (the Docker block runs its own 
 <details>
 <summary>Release archives, checksums, and platform requirements</summary>
 
-The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) also carries `runewarp-0.3.0-<target>.tar.gz` archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`; put `runewarp` on your `PATH`. From v0.4.0, releases add static musl and ARMv7 archives and Linux archives also hold the systemd units:
+The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) also carries `runewarp-0.3.0-<target>.tar.gz` archives for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each unpacks to one directory holding `runewarp`, `LICENSE`, `README.md`, and `CHANGELOG.md`; put `runewarp` on your `PATH`. From v0.4.0, releases add static musl and ARMv7 archives, every archive holds `LICENSE-APACHE` and `LICENSE-MIT` in place of `LICENSE`, and Linux archives also hold the systemd units:
 
 | Archive target | Platform | Needs |
 | --- | --- | --- |
@@ -316,4 +316,17 @@ A simple, open-source client/server tunneling tool whose config model and simple
 
 ## License
 
-Licensed under Apache License, Version 2.0 ([`LICENSE`](LICENSE)).
+Licensed under either of
+
+ * Apache License, Version 2.0
+   ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+ * MIT license
+   ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+## Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

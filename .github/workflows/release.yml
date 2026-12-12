@@ -566,7 +566,9 @@ jobs:
           bin_files="$(bsdtar -tf "$bin_pkg")"
           grep -qx "usr/share/doc/runewarp/README.md" <<<"$bin_files"
           grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$bin_files"
-          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$bin_files"
+          for license in "$PWD"/release-source/LICENSE*; do
+            grep -qx "usr/share/licenses/runewarp/${license##*/}" <<<"$bin_files"
+          done
           for unit in runewarp-endpoint.service runewarp-relay.service; do
             if [ -d "$units_dir" ]; then
               cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp-bin" "$unit" >&2; exit 1; }

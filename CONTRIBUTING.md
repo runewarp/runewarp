@@ -2,6 +2,8 @@
 
 Runewarp welcomes focused changes to the open-source Endpoint, Relay, protocols, tooling, and documentation. Track requested work in [GitHub Issues](https://github.com/runewarp/runewarp/issues); pull requests are implementation and review surfaces, not feature-request substitutes.
 
+Contributions are dual-licensed under MIT and Apache-2.0, as the README's [Contribution](README.md#contribution) section states.
+
 ## Before changing code
 
 - read [`AGENTS.md`](AGENTS.md) for repository rules

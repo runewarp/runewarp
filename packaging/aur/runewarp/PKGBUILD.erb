@@ -37,7 +37,9 @@ package() {
   install -Dm755 target/release/runewarp "${pkgdir}/usr/bin/runewarp"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
   install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
-  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+<% license_files.each do |file| -%>
+  install -Dm644 <%= file %> "${pkgdir}/usr/share/licenses/runewarp/<%= file %>"
+<% end -%>
 <% systemd_units.each do |unit| -%>
   install -Dm644 packaging/systemd/<%= unit %> "${pkgdir}/usr/lib/systemd/system/<%= unit %>"
 <% end -%>

@@ -4,7 +4,11 @@ class Runewarp < Formula
 <% if explicit_version -%>
   version <%= version.inspect %>
 <% end -%>
-  license <%= license.inspect %>
+<% if dual_license -%>
+  license any_of: ["Apache-2.0", "MIT"]
+<% else -%>
+  license "Apache-2.0"
+<% end -%>
 
   head do
     url <%= head_url.inspect %>, branch: "main"

@@ -11,7 +11,6 @@ module Runewarp
     TEMPLATE_PATH = "packaging/homebrew/runewarp.rb.erb"
     DEFAULT_TEMPLATE = File.expand_path("../../../#{TEMPLATE_PATH}", __dir__)
     HOMEPAGE = "https://runewarp.com"
-    LICENSE = "Apache-2.0"
     HEAD_URL = "https://github.com/runewarp/runewarp.git"
     # The archives the formula installs: its own fixed list, so a release that ships more
     # targets never changes the formula or its HEAD fixture.
@@ -43,13 +42,14 @@ module Runewarp
       checksums = parse_manifest(manifest_path, version_str)
       description = normalize_description(ReleaseArchives.cargo_description(repo_root))
       homepage = HOMEPAGE
-      license = LICENSE
+      # Like the service, chosen by version: Publish renders from main's checkout.
+      dual_license = ReleaseContract.dual_license?(version_str)
       head_url = HEAD_URL
       # Homebrew scans plain X.Y.Z from the tarball URL and rejects a redundant
       # `version` stanza under `brew audit --strict`; emit explicit `version` only
       # for non-X.Y.Z versions (such as `-dev` builds in PR archive checks).
       explicit_version = !version_str.match?(/\A\d+\.\d+\.\d+\z/)
-      endpoint_service = (ReleaseContract.release_number(version_str) <=> ReleaseContract.release_number(SERVICE_SINCE)) >= 0
+      endpoint_service = ReleaseContract.since?(version_str, SERVICE_SINCE)
 
       macos_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-apple-darwin")
       linux_arm_archive = ReleaseArchives.archive_name(version_str, "aarch64-unknown-linux-gnu")

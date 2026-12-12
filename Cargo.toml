@@ -6,7 +6,7 @@ description = "Runewarp is an ingress tunneling platform for securely exposing l
 readme = "README.md"
 homepage = "https://runewarp.com"
 repository = "https://github.com/runewarp/runewarp"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 keywords = ["ingress", "tunnel", "port-forwarding", "tls-passthrough", "nat-traversal"]
 categories = ["network-programming", "command-line-utilities"]
 

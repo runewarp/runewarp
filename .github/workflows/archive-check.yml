@@ -32,6 +32,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - build.rs
+      - LICENSE-APACHE
+      - LICENSE-MIT
   push:
     branches:
       - main
@@ -483,7 +485,8 @@ jobs:
           bin_files="$(bsdtar -tf "$bin_pkg")"
           grep -qx "usr/share/doc/runewarp/README.md" <<<"$bin_files"
           grep -qx "usr/share/doc/runewarp/CHANGELOG.md" <<<"$bin_files"
-          grep -qx "usr/share/licenses/runewarp/LICENSE" <<<"$bin_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE-APACHE" <<<"$bin_files"
+          grep -qx "usr/share/licenses/runewarp/LICENSE-MIT" <<<"$bin_files"
           for unit in runewarp-endpoint.service runewarp-relay.service; do
             cmp "$units_dir/$unit" "/usr/lib/systemd/system/$unit" || { printf 'error: %s did not install %s from the release source\n' "runewarp-bin" "$unit" >&2; exit 1; }
           done

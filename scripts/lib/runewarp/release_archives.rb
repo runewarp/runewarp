@@ -55,7 +55,8 @@ module Runewarp
     PACKAGE_TARGETS = TARGET_SPECS.filter_map do |target, spec|
       [target, spec[:packages].merge(docker_platform: spec.fetch(:docker_platform))] if spec[:packages]
     end.to_h.freeze
-    DOC_FILES = %w[CHANGELOG.md LICENSE README.md].freeze
+    DOC_FILES = %w[CHANGELOG.md README.md].freeze
+    DEB_COPYRIGHT_INTRO = "Runewarp is licensed under either of the Apache License, Version 2.0 or the MIT license, at your option. Both texts follow.\n"
     BINARY_NAME = "runewarp"
     BINARY_ARTIFACT_PREFIX = "release-binary-"
     GLIBC_FLOOR = "2.31"
@@ -227,8 +228,8 @@ module Runewarp
       Core.section("Packaging release archives and Linux packages")
       binaries = binary_paths(binaries_dir, version)
       mtime = commit_time(repo_root)
-      docs = DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }
       contract = ReleaseContract.for_source(repo_root)
+      docs = release_docs(repo_root, contract)
       Core.note("Release contract: #{contract.generation}")
       Core.note("Release generation: #{generation(version).fetch(:name)}")
       FileUtils.mkdir_p(out_dir)
@@ -243,13 +244,37 @@ module Runewarp
         Core.note("#{archive_name(version, target)}: sha256 #{Digest::SHA256.hexdigest(archive)}")
       end
 
-      package_linux_packages!(repo_root: repo_root, binaries: binaries, version: version, out_dir: out_dir, docs: docs, mtime: mtime, units: contract.systemd_units)
+      package_linux_packages!(repo_root: repo_root, binaries: binaries, version: version, out_dir: out_dir, docs: docs, mtime: mtime, contract: contract)
 
       File.write(File.join(out_dir, manifest_name(version)), manifest(out_dir, version))
       Core.success("packaged #{targets(version).length} deterministic release archives and #{package_names(version).length} Linux packages")
     end
 
-    def package_linux_packages!(repo_root:, binaries:, version:, out_dir:, docs:, mtime:, units:)
+    # The docs and license files every archive holds at its top level.
+    def release_docs(repo_root, contract)
+      DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }.merge(contract.license_files)
+    end
+
+    # Where each package installs its license, path => bytes: one copyright file in a .deb,
+    # each license file in an .rpm.
+    def package_licenses(format, contract)
+      case format
+      when :deb
+        { "/usr/share/doc/runewarp/copyright" => deb_copyright(contract.license_files) }
+      when :rpm
+        contract.license_files.transform_keys { |name| "/usr/share/licenses/runewarp/#{name}" }
+      else
+        Core.die("unknown package format #{format}")
+      end
+    end
+
+    def deb_copyright(license_files)
+      return license_files.values.first if license_files.length == 1
+
+      [DEB_COPYRIGHT_INTRO, *license_files.values].join("\n")
+    end
+
+    def package_linux_packages!(repo_root:, binaries:, version:, out_dir:, docs:, mtime:, contract:)
       nfpm_base = load_nfpm_base(repo_root)
       description = cargo_description(repo_root)
       rpm_release = nfpm_base.fetch("rpm_release").to_s
@@ -263,16 +288,17 @@ module Runewarp
           [:deb, :rpm].each do |format|
             name = format == :deb ? deb_name(version, target) : rpm_name(version, target, rpm_release: rpm_release)
             depends = package_depends(format, elf.fetch(:needed))
+            licenses = package_licenses(format, contract)
             first = build_package_once(
               format: format, target: target, version: version, mtime: mtime,
               description: description, nfpm_base: nfpm_base, depends: depends,
-              binary: binary, docs: docs, units: units, scratch: scratch, label: "#{target}-#{format}-a",
+              binary: binary, docs: docs, units: contract.systemd_units, licenses: licenses, scratch: scratch, label: "#{target}-#{format}-a",
               stage_mtime: mtime - 600, stage_binary_mode: 0o644
             )
             second = build_package_once(
               format: format, target: target, version: version, mtime: mtime,
               description: description, nfpm_base: nfpm_base, depends: depends,
-              binary: binary, docs: docs, units: units, scratch: scratch, label: "#{target}-#{format}-b",
+              binary: binary, docs: docs, units: contract.systemd_units, licenses: licenses, scratch: scratch, label: "#{target}-#{format}-b",
               stage_mtime: mtime + 600, stage_binary_mode: 0o700
             )
             Core.die("packaging #{name} twice gave different bytes") unless first == second
@@ -284,7 +310,7 @@ module Runewarp
       end
     end
 
-    def build_package_once(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, binary:, docs:, units:, scratch:, label:, stage_mtime:, stage_binary_mode:)
+    def build_package_once(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, binary:, docs:, units:, licenses:, scratch:, label:, stage_mtime:, stage_binary_mode:)
       stage_dir = File.join(scratch, label)
       FileUtils.mkdir_p(stage_dir)
 
@@ -293,7 +319,7 @@ module Runewarp
       File.chmod(stage_binary_mode, staged_binary)
       File.utime(stage_mtime, stage_mtime, staged_binary)
 
-      docs.each do |doc_name, bytes|
+      docs.merge(licenses.transform_keys { |path| File.basename(path) }).each do |doc_name, bytes|
         doc_path = File.join(stage_dir, doc_name)
         File.binwrite(doc_path, bytes)
         File.chmod(0o644, doc_path)
@@ -309,7 +335,7 @@ module Runewarp
 
       config = nfpm_config_for(
         format: format, target: target, version: version, mtime: mtime,
-        description: description, nfpm_base: nfpm_base, depends: depends, stage_dir: stage_dir, units: units.keys
+        description: description, nfpm_base: nfpm_base, depends: depends, stage_dir: stage_dir, units: units.keys, licenses: licenses.keys
       )
       config_path = File.join(stage_dir, "nfpm.yaml")
       File.write(config_path, YAML.dump(config))
@@ -319,7 +345,7 @@ module Runewarp
       File.binread(out_path)
     end
 
-    def nfpm_config_for(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, stage_dir:, units:)
+    def nfpm_config_for(format:, target:, version:, mtime:, description:, nfpm_base:, depends:, stage_dir:, units:, licenses:)
       config = {
         "name" => nfpm_base.fetch("name"),
         "arch" => PACKAGE_TARGETS.fetch(target).fetch(:nfpm_arch),
@@ -333,7 +359,7 @@ module Runewarp
         "license" => nfpm_base.fetch("license"),
         "mtime" => Time.at(mtime).utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "depends" => depends,
-        "contents" => package_contents(format, stage_dir, units)
+        "contents" => package_contents(format, stage_dir, units, licenses)
       }
       if format == :deb
         config["deb"] = {
@@ -355,7 +381,7 @@ module Runewarp
 
     # Units install as plain files: not conffiles, since operators customize them with
     # drop-ins, and with no maintainer script to enable, start or reload anything.
-    def package_contents(format, stage_dir, units)
+    def package_contents(format, stage_dir, units, licenses)
       file_info = ->(mode) { { "mode" => mode, "owner" => "root", "group" => "root" } }
       binary_entry = {
         "src" => File.join(stage_dir, BINARY_NAME),
@@ -372,7 +398,7 @@ module Runewarp
           *unit_entries,
           { "src" => File.join(stage_dir, "CHANGELOG.md"), "dst" => "/usr/share/doc/runewarp/CHANGELOG.md", "file_info" => file_info.(0o644) },
           { "src" => File.join(stage_dir, "README.md"), "dst" => "/usr/share/doc/runewarp/README.md", "file_info" => file_info.(0o644) },
-          { "src" => File.join(stage_dir, "LICENSE"), "dst" => "/usr/share/doc/runewarp/copyright", "file_info" => file_info.(0o644) }
+          *licenses.map { |path| { "src" => File.join(stage_dir, File.basename(path)), "dst" => path, "file_info" => file_info.(0o644) } }
         ]
       when :rpm
         [
@@ -380,7 +406,7 @@ module Runewarp
           *unit_entries,
           { "src" => File.join(stage_dir, "CHANGELOG.md"), "dst" => "/usr/share/doc/runewarp/CHANGELOG.md", "type" => "doc", "file_info" => file_info.(0o644) },
           { "src" => File.join(stage_dir, "README.md"), "dst" => "/usr/share/doc/runewarp/README.md", "type" => "doc", "file_info" => file_info.(0o644) },
-          { "src" => File.join(stage_dir, "LICENSE"), "dst" => "/usr/share/licenses/runewarp/LICENSE", "type" => "license", "file_info" => file_info.(0o644) }
+          *licenses.map { |path| { "src" => File.join(stage_dir, File.basename(path)), "dst" => path, "type" => "license", "file_info" => file_info.(0o644) } }
         ]
       else
         Core.die("unknown package format #{format}")
@@ -506,8 +532,8 @@ module Runewarp
       Core.note("#{manifest_name(version)} matches every archive")
 
       mtime = commit_time(repo_root)
-      docs = DOC_FILES.to_h { |name| [name, File.binread(File.join(repo_root, name))] }
       contract = ReleaseContract.for_source(repo_root)
+      docs = release_docs(repo_root, contract)
       Core.note("Release contract: #{contract.generation}")
       nfpm_base = load_nfpm_base(repo_root)
       description = cargo_description(repo_root)
@@ -539,13 +565,13 @@ module Runewarp
             path: File.join(dir, deb_name(version, target)),
             target: target, version: version, nfpm_base: nfpm_base,
             description: description, needed: needed,
-            expected_binary: expected_binary, docs: docs, units: contract.systemd_units, scratch: scratch
+            expected_binary: expected_binary, docs: docs, units: contract.systemd_units, licenses: package_licenses(:deb, contract), scratch: scratch
           )
           verify_rpm!(
             path: File.join(dir, rpm_name(version, target, rpm_release: nfpm_base.fetch("rpm_release").to_s)),
             target: target, version: version, nfpm_base: nfpm_base,
             description: description, needed: needed,
-            expected_binary: expected_binary, docs: docs, units: contract.systemd_units, scratch: scratch
+            expected_binary: expected_binary, docs: docs, units: contract.systemd_units, licenses: package_licenses(:rpm, contract), scratch: scratch
           )
         end
       end
@@ -553,7 +579,7 @@ module Runewarp
       Core.success("release archives are verified")
     end
 
-    def verify_deb!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, units:, scratch:)
+    def verify_deb!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, units:, licenses:, scratch:)
       name = File.basename(path)
       expected_arch = PACKAGE_TARGETS.fetch(target).fetch(:deb_arch)
       expected_deps = package_depends(:deb, needed).join(", ")
@@ -588,9 +614,9 @@ module Runewarp
       expected_files = {
         "./usr/bin/#{BINARY_NAME}" => "-rwxr-xr-x",
         "./usr/share/doc/runewarp/CHANGELOG.md" => "-rw-r--r--",
-        "./usr/share/doc/runewarp/README.md" => "-rw-r--r--",
-        "./usr/share/doc/runewarp/copyright" => "-rw-r--r--"
+        "./usr/share/doc/runewarp/README.md" => "-rw-r--r--"
       }
+      licenses.each_key { |license| expected_files[".#{license}"] = "-rw-r--r--" }
       units.each_key { |unit| expected_files[".#{ReleaseContract::SYSTEMD_UNIT_DIR}/#{unit}"] = "-rw-r--r--" }
       allowed_dirs = %w[./ ./usr/ ./usr/bin/ ./usr/share/ ./usr/share/doc/ ./usr/share/doc/runewarp/]
       allowed_dirs += %w[./usr/lib/ ./usr/lib/systemd/ ./usr/lib/systemd/system/] unless units.empty?
@@ -618,13 +644,12 @@ module Runewarp
       FileUtils.mkdir_p(extract_dir)
       Shell.capture!("dpkg-deb", "-x", path, extract_dir)
       verify_extracted_package_bytes!(
-        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs, units: units,
-        license_rel: "usr/share/doc/runewarp/copyright"
+        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs, units: units, licenses: licenses
       )
       Core.note("#{name}: headers, layout, absence of scripts and payload match")
     end
 
-    def verify_rpm!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, units:, scratch:)
+    def verify_rpm!(path:, target:, version:, nfpm_base:, description:, needed:, expected_binary:, docs:, units:, licenses:, scratch:)
       name = File.basename(path)
       expected_arch = PACKAGE_TARGETS.fetch(target).fetch(:rpm_arch)
       rpm_meta = nfpm_base.fetch("rpm")
@@ -662,9 +687,9 @@ module Runewarp
       expected_files = {
         "/usr/bin/#{BINARY_NAME}" => { mode: "100755", flags: "" },
         "/usr/share/doc/runewarp/CHANGELOG.md" => { mode: "100644", flags: "d" },
-        "/usr/share/doc/runewarp/README.md" => { mode: "100644", flags: "d" },
-        "/usr/share/licenses/runewarp/LICENSE" => { mode: "100644", flags: "l" }
+        "/usr/share/doc/runewarp/README.md" => { mode: "100644", flags: "d" }
       }
+      licenses.each_key { |license| expected_files[license] = { mode: "100644", flags: "l" } }
       units.each_key { |unit| expected_files["#{ReleaseContract::SYSTEMD_UNIT_DIR}/#{unit}"] = { mode: "100644", flags: "" } }
       file_lines = Shell.capture!("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES:octal}\t%{FILEFLAGS:fflags}\n]", path)
       seen_files = {}
@@ -690,22 +715,21 @@ module Runewarp
       Core.die("#{name}: cpio extraction failed: #{cpio_err.strip}") unless cpio_status.success?
 
       verify_extracted_package_bytes!(
-        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs, units: units,
-        license_rel: "usr/share/licenses/runewarp/LICENSE"
+        name: name, extract_dir: extract_dir, expected_binary: expected_binary, docs: docs, units: units, licenses: licenses
       )
       Core.note("#{name}: headers, layout, absence of scripts and payload match")
     end
 
-    def verify_extracted_package_bytes!(name:, extract_dir:, expected_binary:, docs:, units:, license_rel:)
+    def verify_extracted_package_bytes!(name:, extract_dir:, expected_binary:, docs:, units:, licenses:)
       bin_path = File.join(extract_dir, "usr", "bin", BINARY_NAME)
       Core.die("#{name}: extracted binary is missing") unless File.file?(bin_path)
       Core.die("#{name}: binary differs from the archive binary") unless File.binread(bin_path) == expected_binary
 
       expected = {
         "usr/share/doc/runewarp/README.md" => docs.fetch("README.md"),
-        "usr/share/doc/runewarp/CHANGELOG.md" => docs.fetch("CHANGELOG.md"),
-        license_rel => docs.fetch("LICENSE")
+        "usr/share/doc/runewarp/CHANGELOG.md" => docs.fetch("CHANGELOG.md")
       }
+      licenses.each { |license, bytes| expected[license.delete_prefix("/")] = bytes }
       units.each { |unit, bytes| expected["#{ReleaseContract::SYSTEMD_UNIT_DIR.delete_prefix('/')}/#{unit}"] = bytes }
       expected.each do |rel, expected_bytes|
         path = File.join(extract_dir, rel)
@@ -1000,9 +1024,10 @@ module Runewarp
     end
 
     # repo_root is a checkout of the verified release commit; its contract decides which
-    # units the published Linux tarballs and packages must carry. The release generation of
-    # the tag decides which assets must be present. Each probe runs on its target's own
-    # platform; a target the release predates has nothing to probe.
+    # license files every published tarball, and which units the Linux tarballs and packages,
+    # must carry. The release generation of the tag decides which assets must be present. Each
+    # probe runs on its target's own platform; a target the release predates has nothing to
+    # probe.
     def verify_published_packages!(tag:, repo_root:, repository: "runewarp/runewarp", target: nil)
       version = ReleaseMetadata.version_from_tag(tag)
       Core.die("unknown Linux release target #{target}") if target && !(TARGET_SPECS.key?(target) && linux_target?(target))
@@ -1022,7 +1047,7 @@ module Runewarp
         )
 
         verify_checksum_manifest!(dir, version)
-        verify_published_archive_units!(dir, version, contract)
+        verify_published_archives!(dir, version, contract)
 
         probe_targets = target ? [target] : linux_targets(version)
         probe_targets.each do |probe_target|
@@ -1051,30 +1076,35 @@ module Runewarp
       end
     end
 
-    # Checks only the systemd entries of each published Linux tarball, so recovery of a release
-    # cut by older automation never depends on the rest of today's tar layout.
-    def verify_published_archive_units!(dir, version, contract)
-      Core.section("Verifying systemd units in published archives")
+    # Checks only the license files and systemd units of each published tarball, so recovery
+    # of a release cut by older automation never depends on the rest of today's tar layout.
+    def verify_published_archives!(dir, version, contract)
+      Core.section("Verifying license files and systemd units in published archives")
       Core.note("Release contract: #{contract.generation}")
-      linux_targets(version).each do |target|
+      targets(version).each do |target|
         name = archive_name(version, target)
         root = archive_root(version, target)
         entries = read_tar(Zlib::GzipReader.open(File.join(dir, name)) { |gzip| gzip.read.b }, name)
+        licenses = entries.select { |entry| entry[:name].start_with?("#{root}/LICENSE") }
         # Every entry below systemd/ by its path there, so a nested or extra entry fails.
         units = entries.select { |entry| entry[:name].start_with?("#{root}/systemd/") && entry[:name] != "#{root}/systemd/" }
-        names = units.map { |entry| entry[:name].delete_prefix("#{root}/systemd/") }.sort
-        expected = contract.systemd_units.keys.sort
-        unless names == expected
-          Core.die("#{name}: systemd units #{names.empty? ? 'none' : names.join(', ')}, expected #{expected.empty? ? 'none' : expected.join(', ')}")
-        end
-
-        units.each do |entry|
-          Core.die("#{name}: #{entry[:name]} has mode #{format('%04o', entry[:mode])}, expected 0644") unless entry[:mode] == 0o644
-          Core.die("#{name}: #{entry[:name]} is not owned by uid and gid 0") unless entry[:uid].zero? && entry[:gid].zero?
-          Core.die("#{name}: #{entry[:name].delete_prefix("#{root}/")} differs from the release source") unless entry[:data] == contract.systemd_units.fetch(entry[:name].delete_prefix("#{root}/systemd/"))
-        end
-        Core.note("#{name}: #{expected.empty? ? 'no systemd units, as the contract requires' : 'systemd units match the release source'}")
+        verify_published_entries!(name, "license files", licenses, "#{root}/", contract.license_files)
+        verify_published_entries!(name, "systemd units", units, "#{root}/systemd/", archive_units(contract, target))
       end
+    end
+
+    def verify_published_entries!(name, label, entries, dir, expected)
+      names = entries.map { |entry| entry[:name].delete_prefix(dir) }.sort
+      unless names == expected.keys.sort
+        Core.die("#{name}: #{label} #{names.empty? ? 'none' : names.join(', ')}, expected #{expected.empty? ? 'none' : expected.keys.sort.join(', ')}")
+      end
+
+      entries.each do |entry|
+        Core.die("#{name}: #{entry[:name]} has mode #{format('%04o', entry[:mode])}, expected 0644") unless entry[:mode] == 0o644
+        Core.die("#{name}: #{entry[:name]} is not owned by uid and gid 0") unless entry[:uid].zero? && entry[:gid].zero?
+        Core.die("#{name}: #{entry[:name].split('/', 2).last} differs from the release source") unless entry[:data] == expected.fetch(entry[:name].delete_prefix(dir))
+      end
+      Core.note("#{name}: #{expected.empty? ? "no #{label}, as the contract requires" : "#{label} match the release source"}")
     end
 
     def check_version_output!(label, command, version, commit)

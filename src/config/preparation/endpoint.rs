@@ -58,10 +58,9 @@ pub(crate) struct PreparedEndpointConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedEndpointServiceConfig {
-    pub(crate) hostnames: Option<Vec<String>>,
+    pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<String>,
-    /// A removed `tls-mode` value, kept only to report its migration hint.
-    pub(crate) removed_tls_mode: Option<String>,
+    pub(crate) visitor_tls: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
@@ -212,9 +211,9 @@ fn apply_service_items(prepared: &mut PreparedEndpointConfig, items: Vec<Labeled
         .filter_map(
             |LabeledItem { item, label }| match parse_service_item(&item) {
                 Ok(service) => Some(PreparedEndpointServiceConfig {
-                    hostnames: service.hostnames,
+                    visitor_hostnames: Some(service.visitor_hostnames),
                     backend: Some(service.backend),
-                    removed_tls_mode: None,
+                    visitor_tls: service.visitor_tls,
                     proxy_protocol: service.proxy_protocol,
                     cert_file: service.cert_file,
                     key_file: service.key_file,
@@ -327,12 +326,9 @@ fn prepare_endpoint_service(
     config_dir: &Path,
 ) -> PreparedEndpointServiceConfig {
     PreparedEndpointServiceConfig {
-        hostnames: raw.hostnames,
+        visitor_hostnames: raw.visitor_hostnames,
         backend: raw.backend,
-        removed_tls_mode: raw.tls_mode.map(|value| match value {
-            toml::Value::String(value) => value,
-            value => value.to_string(),
-        }),
+        visitor_tls: raw.visitor_tls,
         item_label: None,
         proxy_protocol: raw.proxy_protocol,
         cert_file: raw.cert_file.map(|path| {
@@ -485,7 +481,7 @@ mod tests {
             &EndpointRuntimeArgs::default()
                 .flag("relays", "relay.example.test")
                 .flag("ca-file", "relay.crt")
-                .service("tls://backend.internal:443"),
+                .service("*=tcp://backend.internal:443"),
             &|| Ok(identity_key.clone()),
         )?;
 
@@ -495,10 +491,13 @@ mod tests {
         assert_eq!(prepared.ca_file, Some(std::path::absolute("relay.crt")?));
         assert_eq!(prepared.identity_key, PreparedValue::Ready(identity_key));
         assert_eq!(prepared.services.len(), 1);
-        assert_eq!(prepared.services[0].hostnames, None);
+        assert_eq!(
+            prepared.services[0].visitor_hostnames,
+            Some(vec!["*".to_owned()])
+        );
         assert_eq!(
             prepared.services[0].backend,
-            Some("tls://backend.internal:443".to_owned())
+            Some("tcp://backend.internal:443".to_owned())
         );
         Ok(())
     }
@@ -532,9 +531,9 @@ mod tests {
                     state_dir: None,
                 }),
                 service: vec![RawServiceConfig {
-                    hostnames: Some(vec!["app.example.test".to_owned()]),
+                    visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
                     backend: Some("tcp://127.0.0.1:8080".to_owned()),
-                    tls_mode: None,
+                    visitor_tls: Some("terminate".to_owned()),
                     proxy_protocol: None,
                     cert_file: None,
                     key_file: None,

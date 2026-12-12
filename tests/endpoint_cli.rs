@@ -13,7 +13,7 @@ fn run_uses_xdg_default_config_toml() {
     fs::create_dir_all(&xdg_runewarp_dir).unwrap();
     fs::write(
         current_dir.join("config.toml"),
-        "relays = [\"cwd-ignored.example.test\"]\nidentity-key = \"cwd-ignored.key\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:443\"\n",
+        "relays = [\"cwd-ignored.example.test\"]\nidentity-key = \"cwd-ignored.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:443\"\n",
     )
     .unwrap();
     fs::write(
@@ -23,7 +23,8 @@ relays = ["tunnel.example.test"]
 identity-key = "missing-key-dir/identity.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -53,7 +54,8 @@ relays = ["tunnel.example.test"]
 identity-key = "missing-key-dir/identity.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#,
     )
     .unwrap();
@@ -130,7 +132,7 @@ fn run_creates_a_missing_identity_key_at_the_default_path_and_logs_its_fingerpri
             "--relays",
             "tunnel.invalid",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
         ])
         .timeout(std::time::Duration::from_secs(3))
         .output()?;
@@ -170,7 +172,7 @@ fn run_keeps_an_explicit_missing_identity_key_an_error() -> Result<(), Box<dyn s
                 "--relays",
                 "tunnel.invalid",
                 "--service",
-                "tls://127.0.0.1:443",
+                "*=tcp://127.0.0.1:443",
             ])
             .args(&args);
         if let Some(path) = flag_or_env {
@@ -209,7 +211,7 @@ fn discovered_config_remains_authoritative_when_runtime_flags_are_present()
             "--relays",
             "tunnel.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
         ])
         .assert()
         .failure();
@@ -238,7 +240,7 @@ fn explicit_missing_config_path_remains_a_hard_error_even_with_runtime_flags()
             "--relays",
             "tunnel.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
         ])
         .assert()
         .failure();
@@ -268,8 +270,9 @@ relays = ["tunnel.example.test"]
 identity-key = "identity.key"
 
 [[service]]
-hostnames = ["app.example.test"]
+visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 cert-file = "missing-app.crt"
 key-file = "missing-app.key"
 "#,
@@ -308,7 +311,7 @@ fn run_ca_file_flag_fails_closed_on_missing_or_invalid_bundle()
             "--relays",
             "tunnel.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
             "--ca-file",
             "does-not-exist.pem",
         ])
@@ -326,7 +329,7 @@ fn run_ca_file_flag_fails_closed_on_missing_or_invalid_bundle()
             "--relays",
             "tunnel.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
             "--ca-file",
             "bad-ca.pem",
         ])
@@ -355,7 +358,7 @@ fn run_cli_only_managed_shape_accepts_control_and_backend_without_relay()
             "--control",
             "control.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
             "--identity-key",
             "missing.key",
         ])
@@ -391,7 +394,7 @@ fn run_managed_runtime_rejects_relay_flags() -> Result<(), Box<dyn std::error::E
             "--relays",
             "tunnel.example.test",
             "--service",
-            "tls://127.0.0.1:443",
+            "*=tcp://127.0.0.1:443",
         ])
         .assert()
         .failure();
@@ -417,7 +420,7 @@ fn relays_takes_one_comma_separated_value_and_rejects_repeats() {
             .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
             .arg("run")
             .args(args)
-            .args(["--service", "tls://127.0.0.1:443"])
+            .args(["--service", "*=tcp://127.0.0.1:443"])
             .assert()
             .failure();
         String::from_utf8(assert.get_output().stderr.clone()).unwrap()
@@ -457,7 +460,7 @@ fn run_reports_service_errors_with_the_flag_and_value() {
             "--relays",
             "tunnel.example.test",
             "--service",
-            "app.example.test=tcp://127.0.0.1:8096",
+            "app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate",
             "--service",
             "api.example.test=https://127.0.0.1:8443",
         ])
@@ -465,7 +468,7 @@ fn run_reports_service_errors_with_the_flag_and_value() {
         .failure();
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("--service \"app.example.test=tcp://127.0.0.1:8096\": needs a certificate")
+        stderr.contains("--service \"app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate\": needs a certificate")
             && stderr.contains("--acme"),
         "{stderr}"
     );
@@ -480,7 +483,7 @@ fn run_reads_the_process_environment_for_keys_and_the_config_path() {
     let tempdir = tempdir().unwrap();
     fs::write(
         tempdir.path().join("env-config.toml"),
-        "relays = [\"tunnel.example.test\"]\nidentity-key = \"missing.key\"\n\n[[service]]\nbackend = \"tls://127.0.0.1:443\"\n",
+        "relays = [\"tunnel.example.test\"]\nidentity-key = \"missing.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:443\"\n",
     )
     .unwrap();
 
@@ -521,7 +524,7 @@ fn run_reads_services_from_the_process_environment() -> Result<(), Box<dyn std::
         .env("RUNEWARP_RELAYS", "tunnel.invalid")
         .env(
             "RUNEWARP_SERVICES",
-            "app.example.test=tls://127.0.0.1:443\n  api.example.test=tls://127.0.0.1:444\n",
+            "app.example.test=tcp://127.0.0.1:443\n  api.example.test=tcp://127.0.0.1:444\n",
         )
         .arg("run")
         .timeout(std::time::Duration::from_secs(3))
@@ -534,11 +537,11 @@ fn run_reads_services_from_the_process_environment() -> Result<(), Box<dyn std::
     );
     assert!(!stderr.contains("invalid endpoint config"), "{stderr}");
     assert!(
-        stderr.contains("endpoint Service: app.example.test -> tls://127.0.0.1:443"),
+        stderr.contains("endpoint Service: app.example.test -> tcp://127.0.0.1:443 (passthrough)"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("endpoint Service: api.example.test -> tls://127.0.0.1:444"),
+        stderr.contains("endpoint Service: api.example.test -> tcp://127.0.0.1:444 (passthrough)"),
         "{stderr}"
     );
     Ok(())

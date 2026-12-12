@@ -953,7 +953,9 @@ pub(crate) fn validate_prepared_endpoint_config(
     let service_count = services.len();
     let catch_all_services = services
         .iter()
-        .filter(|service| service.hostnames.is_none())
+        .filter(
+            |service| matches!(service.visitor_hostnames.as_deref(), Some([only]) if only == "*"),
+        )
         .map(|service| service.item_label.clone())
         .collect::<Vec<_>>();
     // Malformed `--service` or `RUNEWARP_SERVICES` items already reported their own errors.
@@ -1428,28 +1430,38 @@ fn validate_prepared_endpoint_service(
         item_label: raw.item_label.as_deref(),
     };
     let hostname_messages_start = messages.len();
-    let public_hostnames =
-        validate_optional_public_hostnames(&fields.field("hostnames"), raw.hostnames, messages);
+    let public_hostnames = validate_service_visitor_hostnames(
+        &fields.field("visitor-hostnames"),
+        raw.visitor_hostnames,
+        messages,
+    );
     fields.hint_quoting(&mut messages[hostname_messages_start..]);
+    let is_catch_all = public_hostnames.is_valid && public_hostnames.values.is_none();
 
-    let target = match (raw.backend, raw.removed_tls_mode) {
-        (backend, Some(tls_mode)) => {
-            messages.push(removed_tls_mode_message(&tls_mode, backend.as_deref()));
-            None
-        }
-        (Some(backend), None) => match service_target::parse_service_target(&backend) {
-            Ok(target) => Some(target),
+    let target = match raw.backend {
+        Some(backend) => match service_target::parse_service_target(&backend) {
+            Ok(address) => Some(address),
             Err(error) => {
                 messages.push(format!("{} {error}", fields.field("backend")));
                 None
             }
         },
-        (None, None) => {
+        None => {
             messages.push(format!("{} is required", fields.field("backend")));
             None
         }
     };
-    let parsed_tls_mode = target.as_ref().map(|target| target.mode.clone());
+    let tls_mode = match raw.visitor_tls.as_deref() {
+        None | Some("passthrough") => Some(EndpointTlsMode::Passthrough),
+        Some("terminate") => Some(EndpointTlsMode::Terminate),
+        Some(_) => {
+            messages.push(format!(
+                "{} must be \"passthrough\" or \"terminate\"",
+                fields.field("visitor-tls")
+            ));
+            None
+        }
+    };
     let proxy_protocol = match raw.proxy_protocol.as_deref() {
         None => Some(None),
         Some("v2") => Some(Some(ProxyProtocolVersion::V2)),
@@ -1459,12 +1471,11 @@ fn validate_prepared_endpoint_service(
         }
     };
 
-    // A hostname-less tcp:// Service is reserved for a future Service whose hostname Control
-    // assigns; until then the only hostname-less shape is the tls:// Catch-all.
-    if parsed_tls_mode == Some(EndpointTlsMode::Terminate) && public_hostnames.values.is_none() {
+    // Terminating needs a certificate for each hostname, which a Catch-all cannot name.
+    if tls_mode == Some(EndpointTlsMode::Terminate) && is_catch_all {
         messages.push(format!(
-            "{} tcp:// requires hostnames: a Service without hostnames passes TLS through to every admitted hostname (use tls://); terminating needs at least one hostname",
-            fields.field("backend")
+            "{} = \"terminate\" needs named visitor-hostnames: the Catch-all Service `*` passes TLS through",
+            fields.field("visitor-tls")
         ));
     }
     let mut cert_valid = true;
@@ -1480,9 +1491,9 @@ fn validate_prepared_endpoint_service(
             cert_valid = false;
         }
         (Some(cert_file), Some(key_file)) => {
-            if parsed_tls_mode != Some(EndpointTlsMode::Terminate) {
+            if tls_mode != Some(EndpointTlsMode::Terminate) {
                 messages.push(format!(
-                    "{} and {} are allowed only with a tcp:// backend",
+                    "{} and {} are allowed only with visitor-tls = \"terminate\"",
                     fields.field("cert-file"),
                     fields.sibling("key-file")
                 ));
@@ -1523,7 +1534,7 @@ fn validate_prepared_endpoint_service(
                 }
             }
         }
-        (None, None) if parsed_tls_mode == Some(EndpointTlsMode::Terminate) => {
+        (None, None) if tls_mode == Some(EndpointTlsMode::Terminate) => {
             // ACME issues exact hostnames only, so a wildcard always needs its own files.
             if public_hostnames
                 .valid_hostnames
@@ -1546,12 +1557,14 @@ fn validate_prepared_endpoint_service(
         (None, None) => {}
     }
 
-    let settings = match (target, proxy_protocol) {
-        (Some(target), Some(proxy_protocol)) if public_hostnames.is_valid && cert_valid => {
+    let settings = match (target, tls_mode, proxy_protocol) {
+        (Some(backend_address), Some(tls_mode), Some(proxy_protocol))
+            if public_hostnames.is_valid && cert_valid =>
+        {
             Some(ServiceConfig {
                 public_hostnames: public_hostnames.values.clone(),
-                backend_address: target.address,
-                tls_mode: target.mode,
+                backend_address,
+                tls_mode,
                 proxy_protocol,
                 certificate,
             })
@@ -1762,25 +1775,40 @@ fn validate_required_public_hostnames(
     }
 }
 
-fn validate_optional_public_hostnames(
+/// A Service's `visitor-hostnames`: named hostnames, or `["*"]` for the Catch-all Service,
+/// which comes back as `values: None`. `*` is checked before the hostname parser, which would
+/// call it a malformed wildcard.
+fn validate_service_visitor_hostnames(
     field_name: &str,
     raw_hostnames: Option<Vec<String>>,
     messages: &mut Vec<String>,
 ) -> ValidatedOptionalPublicHostnames {
-    match raw_hostnames {
-        Some(hostnames) => {
-            let validated = validate_public_hostnames(field_name, hostnames, messages);
-            ValidatedOptionalPublicHostnames {
-                values: validated.is_valid.then(|| validated.values.clone()),
-                valid_hostnames: validated.values,
-                is_valid: validated.is_valid,
-            }
+    let invalid = ValidatedOptionalPublicHostnames {
+        values: None,
+        valid_hostnames: Vec::new(),
+        is_valid: false,
+    };
+    let Some(hostnames) = raw_hostnames else {
+        messages.push(format!("{field_name} is required"));
+        return invalid;
+    };
+    if hostnames.iter().any(|hostname| hostname == "*") {
+        if hostnames.len() == 1 {
+            return ValidatedOptionalPublicHostnames {
+                is_valid: true,
+                ..invalid
+            };
         }
-        None => ValidatedOptionalPublicHostnames {
-            values: None,
-            valid_hostnames: Vec::new(),
-            is_valid: true,
-        },
+        messages.push(format!(
+            "{field_name}: `*` must be the only visitor hostname; the Catch-all Service receives every hostname no other Service lists"
+        ));
+        return invalid;
+    }
+    let validated = validate_public_hostnames(field_name, hostnames, messages);
+    ValidatedOptionalPublicHostnames {
+        values: validated.is_valid.then(|| validated.values.clone()),
+        valid_hostnames: validated.values,
+        is_valid: validated.is_valid,
     }
 }
 
@@ -1868,9 +1896,9 @@ fn validate_unique_relay_hostnames(
     }
 }
 
-/// At most one Service may omit hostnames: the Catch-all Service, which receives every admitted
-/// hostname no named Service matches. `catch_all_services` holds the item label of each Service
-/// without hostnames, or `None` for a `[[service]]` table; only the extra ones are reported.
+/// At most one Service may be the Catch-all Service (`visitor-hostnames = ["*"]`), which receives
+/// every admitted hostname no named Service matches. `catch_all_services` holds the item label
+/// of each Catch-all, or `None` for a `[[service]]` table; only the extra ones are reported.
 fn validate_endpoint_service_shapes(
     catch_all_services: &[Option<String>],
     messages: &mut Vec<String>,
@@ -1879,12 +1907,12 @@ fn validate_endpoint_service_shapes(
     for item_label in catch_all_services.iter().skip(1) {
         match item_label {
             Some(label) => messages.push(format!(
-                "{label}: without a hostname makes a second Catch-all Service; only one Service may omit hostnames"
+                "{label}: `*` makes a second Catch-all Service; only one Service may use `*`"
             )),
             None if !table_reported => {
                 table_reported = true;
                 messages.push(
-                    "service[].hostnames may be omitted on at most one [[service]] entry, the Catch-all Service"
+                    "service[].visitor-hostnames = [\"*\"] may appear on at most one [[service]] entry, the Catch-all Service"
                         .to_owned(),
                 );
             }
@@ -1906,29 +1934,11 @@ fn validate_unique_endpoint_service_hostnames(
                         format!("{label}: hostname {hostname} is already used by another Service")
                     }
                     None => format!(
-                        "service[].hostnames must be unique after normalization: {hostname}"
+                        "service[].visitor-hostnames must be unique after normalization: {hostname}"
                     ),
                 });
             }
         }
-    }
-}
-
-/// The migration hint for a removed `tls-mode`, naming the new `backend` spelling when the
-/// old scheme-less backend is known.
-fn removed_tls_mode_message(tls_mode: &str, backend: Option<&str>) -> String {
-    let scheme = match tls_mode {
-        "terminate" => Some("tcp"),
-        "passthrough" => Some("tls"),
-        _ => None,
-    };
-    match (scheme, backend) {
-        (Some(scheme), Some(backend)) if service_target::is_scheme_less_host_port(backend) => {
-            format!(
-                "service[].tls-mode was removed; write backend = \"{scheme}://{backend}\" instead of tls-mode = \"{tls_mode}\""
-            )
-        }
-        _ => "service[].tls-mode was removed; the backend scheme sets the mode: backend = \"tcp://HOST:PORT\" for Terminate mode or backend = \"tls://HOST:PORT\" for TLS passthrough".to_owned(),
     }
 }
 
@@ -2054,14 +2064,7 @@ pub(crate) fn collect_endpoint_unknown_field_messages(endpoint: &toml::Table) ->
             if let Some(service) = service.as_table() {
                 push_unknown_table_fields(
                     service,
-                    &[
-                        "hostnames",
-                        "backend",
-                        "tls-mode",
-                        "proxy-protocol",
-                        "cert-file",
-                        "key-file",
-                    ],
+                    ConfigRole::Endpoint.items().fields,
                     &mut messages,
                 );
             }
@@ -2154,10 +2157,9 @@ pub(crate) struct RawEndpointConfig {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct RawServiceConfig {
-    pub(crate) hostnames: Option<Vec<String>>,
+    pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<String>,
-    /// Removed; any value is kept only to report its migration hint.
-    pub(crate) tls_mode: Option<toml::Value>,
+    pub(crate) visitor_tls: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,

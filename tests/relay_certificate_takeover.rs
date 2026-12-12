@@ -202,7 +202,8 @@ ca-file = "root.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "tls://127.0.0.1:1"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:1"
 "#,
     )
     .unwrap();

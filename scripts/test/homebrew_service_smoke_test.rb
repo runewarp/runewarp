@@ -19,7 +19,7 @@ class HomebrewServiceSmokeTest < Minitest::Test
     @brew_log = File.join(@temp_dir, "brew.log")
     FileUtils.mkdir_p([@home, @bin_dir, File.join(@prefix, "bin"), File.join(@prefix, "var", "log")])
     @service_log = File.join(@prefix, "var", "log", "runewarp.log")
-    File.write(@service_log, "older run\nendpoint Service: Catch-all -> tls://127.0.0.1:9\ngraceful shutdown started\n")
+    File.write(@service_log, "older run\nendpoint Service: Catch-all -> tcp://127.0.0.1:9 (passthrough)\ngraceful shutdown started\n")
 
     write_executable(File.join(@prefix, "bin", "runewarp"), <<~'RUBY')
       #!/usr/bin/env ruby
@@ -53,7 +53,7 @@ class HomebrewServiceSmokeTest < Minitest::Test
         File.write(state, "1")
         File.open(log, "a") do |file|
           file.puts("endpoint identity key created at /elsewhere/identity.key: rw1other") if mode == "newkey"
-          file.puts("endpoint Service: Catch-all -> tls://127.0.0.1:9")
+          file.puts("endpoint Service: Catch-all -> tcp://127.0.0.1:9 (passthrough)")
         end unless mode == "silent"
       in ["services", "stop", _]
         unless mode == "stuck"

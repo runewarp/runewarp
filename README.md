@@ -17,7 +17,7 @@ Runewarp is an ingress tunneling platform for securely exposing local services o
 ## Why Runewarp
 
 - **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
-- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. A `tls://` Service runs TLS end to end to your backend; a `tcp://` Service terminates TLS on the Endpoint ([Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint)), so plain-HTTP apps work too.
+- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default a Service runs TLS end to end to your backend; with `visitor-tls = "terminate"` it terminates TLS on the Endpoint ([Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint)), so plain-HTTP apps work too.
 - **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp run`) and the Relay (`runewarp relay`), on infrastructure you control.
 - **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
 - **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
@@ -33,7 +33,7 @@ Runewarp has two runtime roles:
 
 You can run both yourself (**Static mode**), or point your Endpoint at a **Control** server that assigns its Relays (**Managed mode**).
 
-The examples publish a plain-HTTP app on `127.0.0.1:8080` as `https://app.example.com`. Its `tcp://` target puts the Service in Terminate mode: the Endpoint gets a certificate from Let's Encrypt (`--acme`), terminates Visitor TLS, and forwards plaintext TCP to the app. If your app serves its own TLS, use `tls://127.0.0.1:8443` instead, and TLS passes through untouched.
+The examples publish a plain-HTTP app on `127.0.0.1:8080` as `https://app.example.com`. Its `visitor-tls=terminate` option puts the Service in Terminate mode: the Endpoint gets a certificate from Let's Encrypt (`--acme`), terminates Visitor TLS, and forwards plaintext TCP to the app. If your app serves its own TLS, drop the option and point at its TLS port, such as `tcp://127.0.0.1:8443`, and TLS passes through untouched.
 
 ### Static: run your own Relay
 
@@ -81,7 +81,7 @@ You need:
 
    ```bash
    runewarp run --relays relay.example.com --acme \
-     --service app.example.com=tcp://127.0.0.1:8080
+     --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
    ```
 
    `endpoint ready: relay-address=relay.example.com:443` means the Tunnel connection is up. HTTPS works once `endpoint acme certificate issued: public-hostname=app.example.com` follows, which needs `app.example.com` to resolve to the Relay with TCP 443 open. With `--acme`, the Endpoint registers an account with Let's Encrypt and accepts its terms, and the issued hostname appears in public Certificate Transparency logs. A self-signed Relay (`runewarp relay cert`) also needs `--ca-file relay.crt`.
@@ -106,7 +106,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
 
    ```bash
    runewarp run --control control.example.com --acme \
-     --service app.example.com=tcp://127.0.0.1:8080
+     --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
    ```
 
    If Control uses a private CA, add `--ca-file <path>` and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
@@ -125,7 +125,7 @@ Every flag also has an environment variable, which suits containers and service 
 
 ```bash
 RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
-  RUNEWARP_SERVICES=app.example.com=tcp://127.0.0.1:8080 runewarp run
+  RUNEWARP_SERVICES=app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate runewarp run
 ```
 
 Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps, or list them in `RUNEWARP_SERVICES` separated by spaces or newlines. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
@@ -240,7 +240,7 @@ flowchart TD
     E -->|"select Service and proxy"| B
 ```
 
-Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A `tcp://` Service uses Terminate mode, where the Endpoint, not the backend, terminates TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
+Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service with `visitor-tls = "terminate"` uses Terminate mode, where the Endpoint, not the backend, terminates TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
 
 ## Comparison
 

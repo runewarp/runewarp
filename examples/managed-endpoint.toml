@@ -18,7 +18,8 @@ control = "control.example.com"
 # metrics-listeners = ["127.0.0.1:9101"]
 # graceful-shutdown-duration = "60s"
 
-# The Catch-all Service passes the TLS of every assigned hostname no named Service lists
-# through (tls://). Add [[service]] blocks with hostnames beside it to route those elsewhere.
+# The Catch-all Service ("*") passes the TLS of every assigned hostname no named Service lists
+# through. Add [[service]] blocks with visitor-hostnames beside it to route those elsewhere.
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"

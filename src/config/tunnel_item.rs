@@ -3,7 +3,7 @@
 //! [compact grammar](super::compact_item). The names are `visitor-hostnames`, the values
 //! `allow-hosts`, and options are other `[[tunnel]]` keys.
 
-use super::compact_item::{ItemShape, Names, OptionValue, parse_compact_item};
+use super::compact_item::{ItemShape, OptionValue, parse_compact_item};
 use super::keys::ConfigRole;
 
 /// One item split into `[[tunnel]]` keys, before validation.
@@ -23,12 +23,7 @@ const SHAPE: ItemShape = ItemShape {
 
 /// Splits one item. The error is the reason alone; callers name the flag or variable and item.
 pub(crate) fn parse_tunnel_item(item: &str) -> Result<TunnelItem, String> {
-    let parsed = parse_compact_item(
-        item,
-        Names::Required,
-        ConfigRole::Relay.items().options,
-        SHAPE,
-    )?;
+    let parsed = parse_compact_item(item, ConfigRole::Relay.items().options, SHAPE)?;
     Ok(TunnelItem {
         http_redirect: match parsed.option("http-redirect") {
             Some(OptionValue::Bool(value)) => Some(*value),
@@ -38,7 +33,7 @@ pub(crate) fn parse_tunnel_item(item: &str) -> Result<TunnelItem, String> {
             Some(OptionValue::List(values)) => Some(values.clone()),
             _ => None,
         },
-        visitor_hostnames: parsed.names.unwrap_or_default(),
+        visitor_hostnames: parsed.names,
         allow_hosts: parsed.values,
     })
 }

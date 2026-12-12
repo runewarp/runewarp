@@ -149,8 +149,9 @@ directory-ca-file = "acme-ca.pem"
 state-dir = "state"
 
 [[service]]
-hostnames = ["{HOSTNAME}"]
+visitor-hostnames = ["{HOSTNAME}"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 "#,
             fake.directory
         ),
@@ -198,14 +199,15 @@ identity-key = "identity.key"
 state-dir = "state"
 
 [[service]]
-hostnames = ["{HOSTNAME}"]
+visitor-hostnames = ["{HOSTNAME}"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 cert-file = "service.crt"
 key-file = "service.key"
 
 [[service]]
-hostnames = ["passthrough.example.test"]
-backend = "tls://127.0.0.1:8443"
+visitor-hostnames = ["passthrough.example.test"]
+backend = "tcp://127.0.0.1:8443"
 "#
         ),
     )
@@ -249,14 +251,16 @@ identity-key = "identity.key"
 state-dir = "state"
 
 [[service]]
-hostnames = ["own.example.test"]
+visitor-hostnames = ["own.example.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 cert-file = "own.crt"
 key-file = "own.key"
 
 [[service]]
-hostnames = ["issued-a.example.test", "issued-b.example.test"]
+visitor-hostnames = ["issued-a.example.test", "issued-b.example.test"]
 backend = "tcp://127.0.0.1:8081"
+visitor-tls = "terminate"
 "#,
     )
     .unwrap();
@@ -306,8 +310,9 @@ relays = ["tunnel.example.test"]
 identity-key = "identity.key"
 {acme}
 [[service]]
-hostnames = ["endpoint.pebble.test"]
+visitor-hostnames = ["endpoint.pebble.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 "#
         ),
     )

@@ -17,15 +17,16 @@ relays = ["relay.example.com"]
 # graceful-shutdown-duration = "60s"
 # max-visitor-streams = 16384
 
-# A backend's scheme sets the mode: tls:// passes the Visitor's TLS through to a backend that
-# serves its own TLS; tcp:// terminates TLS here and forwards plaintext TCP.
+# visitor-tls sets the mode: "passthrough" (the default) passes the Visitor's TLS through to a
+# backend that serves its own TLS; "terminate" terminates TLS here and forwards plaintext TCP.
 # `runewarp run --service HOST=TARGET` replaces every [[service]] below.
 [[service]]
-hostnames = ["app.example.com", "api.example.com"]
-backend = "tls://localhost:8443"
+visitor-hostnames = ["app.example.com", "api.example.com"]
+backend = "tcp://localhost:8443"
 
 [[service]]
-hostnames = ["admin.example.com"]
+visitor-hostnames = ["admin.example.com"]
 backend = "tcp://localhost:8080"
+visitor-tls = "terminate"
 cert-file = "admin.example.com.crt"
 key-file = "admin.example.com.key"

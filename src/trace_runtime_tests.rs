@@ -52,7 +52,7 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
     std::fs::write(
         &config_path,
         format!(
-            "relays = [\"localhost:{port}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nbackend = \"tls://{backend_address}\"\n"
+            "relays = [\"localhost:{port}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_address}\"\n"
         ),
     )?;
     let settings = crate::load_endpoint_config(&config_path)?;
@@ -242,7 +242,7 @@ async fn tunnel_failures_set_error_status_and_unauthorized_attempts_do_not()
         std::fs::write(
             &config_path,
             format!(
-                "relays = [\"localhost:{port}\"]\nca-file = {ca:?}\nidentity-key = {identity:?}\n\n[[service]]\nbackend = \"tls://127.0.0.1:9\"\n"
+                "relays = [\"localhost:{port}\"]\nca-file = {ca:?}\nidentity-key = {identity:?}\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:9\"\n"
             ),
         )?;
         let settings = crate::load_endpoint_config(&config_path)?;

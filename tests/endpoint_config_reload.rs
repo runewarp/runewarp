@@ -251,7 +251,7 @@ fn restrict(path: &Path) {
 }
 
 fn passthrough(hostname: &str, backend: SocketAddr) -> String {
-    format!("[[service]]\nhostnames = [\"{hostname}\"]\nbackend = \"tls://{backend}\"\n")
+    format!("[[service]]\nvisitor-hostnames = [\"{hostname}\"]\nbackend = \"tcp://{backend}\"\n")
 }
 
 fn localhost() -> SocketAddr {
@@ -459,7 +459,7 @@ fn issue_service_certificate(endpoint: &EndpointProcess, name: &str) -> Certific
 
 fn terminate(backend: SocketAddr, name: &str) -> String {
     format!(
-        "[[service]]\nhostnames = [\"secure.example.test\"]\nbackend = \"tcp://{backend}\"\ncert-file = \"{name}.crt\"\nkey-file = \"{name}.key\"\n"
+        "[[service]]\nvisitor-hostnames = [\"secure.example.test\"]\nbackend = \"tcp://{backend}\"\nvisitor-tls = \"terminate\"\ncert-file = \"{name}.crt\"\nkey-file = \"{name}.key\"\n"
     )
 }
 
@@ -612,7 +612,9 @@ fn acme_toml(fake: &ca::FakeCa, directory: &Path) -> String {
 
 /// A Terminate-mode Service without its own files, so Endpoint ACME issues for it.
 fn acme_issued(hostname: &str, backend: SocketAddr) -> String {
-    format!("[[service]]\nhostnames = [\"{hostname}\"]\nbackend = \"tcp://{backend}\"\n")
+    format!(
+        "[[service]]\nvisitor-hostnames = [\"{hostname}\"]\nbackend = \"tcp://{backend}\"\nvisitor-tls = \"terminate\"\n"
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

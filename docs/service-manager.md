@@ -74,7 +74,8 @@ The order matters: the unit fails to start until the identity key exists.
    identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
 
    [[service]]
-   backend = "tls://127.0.0.1:8443"
+   visitor-hostnames = ["*"]
+   backend = "tcp://127.0.0.1:8443"
    ```
 
    Managed: set `control` instead of `relays`, with the same `identity-key`. See [Managed mode](usage.md#managed-mode-connect-to-a-control).
@@ -205,7 +206,8 @@ If your shell sets `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `RUNEWARP_CONFIG` or `RUN
    relays = ["relay.example.com"]
 
    [[service]]
-   backend = "tls://127.0.0.1:8443"
+   visitor-hostnames = ["*"]
+   backend = "tcp://127.0.0.1:8443"
    ```
 
    Managed: set `control` instead of `relays`. The service uses the default identity key, so leave `identity-key` unset.

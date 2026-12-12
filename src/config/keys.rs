@@ -110,13 +110,18 @@ impl ItemTable {
 const SERVICE_ITEMS: ItemTable = ItemTable {
     key: "service",
     fields: &[
-        "hostnames",
+        "visitor-hostnames",
         "backend",
+        "visitor-tls",
         "proxy-protocol",
         "cert-file",
         "key-file",
     ],
     options: &[
+        ItemOption {
+            key: "visitor-tls",
+            kind: ItemOptionKind::Text,
+        },
         ItemOption {
             key: "proxy-protocol",
             kind: ItemOptionKind::Text,
@@ -131,7 +136,7 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
         },
     ],
     group: KeyGroup::Routing,
-    value_name: "[HOST[,HOST...]=]TARGET[,key=value...]",
+    value_name: "HOST[,HOST...]=TARGET[,key=value...]",
     help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
 };
 

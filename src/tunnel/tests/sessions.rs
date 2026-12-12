@@ -352,7 +352,8 @@ ca-file = "ca.pem"
 identity-key = "endpoint.key"
 
 [[service]]
-backend = "tls://127.0.0.1:443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:443"
 "#
                 ),
             )

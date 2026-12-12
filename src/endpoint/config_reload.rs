@@ -345,16 +345,17 @@ identity-key = "identity.key"
         format!(
             r#"
 [[service]]
-hostnames = ["{hostname}"]
-backend = "tls://127.0.0.1:{port}"
+visitor-hostnames = ["{hostname}"]
+backend = "tcp://127.0.0.1:{port}"
 "#
         )
     }
 
     const TERMINATE: &str = r#"
 [[service]]
-hostnames = ["secure.example.test"]
+visitor-hostnames = ["secure.example.test"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 cert-file = "secure.crt"
 key-file = "secure.key"
 "#;
@@ -371,8 +372,9 @@ state-dir = "acme"
         format!(
             r#"
 [[service]]
-hostnames = ["{hostname}"]
+visitor-hostnames = ["{hostname}"]
 backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
 "#
         )
     }
@@ -537,7 +539,8 @@ backend = "tcp://127.0.0.1:8080"
 
     const CATCH_ALL: &str = r#"
 [[service]]
-backend = "tls://127.0.0.1:6443"
+visitor-hostnames = ["*"]
+backend = "tcp://127.0.0.1:6443"
 "#;
 
     #[tokio::test]
@@ -591,6 +594,40 @@ backend = "tls://127.0.0.1:6443"
             fixture.backend("unknown.example.test").as_deref(),
             Some("127.0.0.1:6443")
         );
+    }
+
+    #[tokio::test]
+    async fn a_visitor_tls_edit_switches_the_tls_mode_live() {
+        // New Visitor streams select their Service and TLS config from this snapshot.
+        let terminates = |fixture: &Fixture| {
+            let snapshot = fixture.instance.live_services().load();
+            let hostname = PublicHostname::try_from("secure.example.test").unwrap();
+            let mode = snapshot
+                .select(&hostname)
+                .map(|service| service.tls_mode.clone());
+            let has_tls = snapshot
+                .tls()
+                .default_server_config("secure.example.test")
+                .is_some();
+            assert_eq!(mode == Some(crate::EndpointTlsMode::Terminate), has_tls);
+            has_tls
+        };
+        let passthrough_secure = TERMINATE
+            .replace("visitor-tls = \"terminate\"\n", "")
+            .replace(
+                "cert-file = \"secure.crt\"\nkey-file = \"secure.key\"\n",
+                "",
+            );
+        let mut fixture = Fixture::new(&passthrough_secure).await;
+        assert!(!terminates(&fixture));
+
+        fixture.edit(TERMINATE);
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert!(terminates(&fixture));
+
+        fixture.edit(&passthrough_secure);
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert!(!terminates(&fixture));
     }
 
     #[tokio::test]

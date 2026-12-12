@@ -22,17 +22,29 @@
     "datagram at the Relay ceiling reaches the browser",
     "unknown datagram context is dropped",
     "drain then close 0",
+    "IPv4, 8-byte CID: the reported ceiling is the real one",
+    "IPv4, 4-byte CID: the reported ceiling is the real one",
+    "IPv4, 16-byte CID: the reported ceiling is the real one",
+    "IPv4, 20-byte CID: the reported ceiling is the real one",
+    "IPv6, 8-byte CID: the reported ceiling is the real one",
+    "with a large Relay send buffer Chrome receives the whole burst",
+    "Chrome grants the Relay stream credit before any proof",
+    "undrained early datagrams are processed after admission",
+    "a page not served from a local address is blocked",
     "inner link completes",
     "inner TLS policy",
     "reliable exchange",
     "unreliable exchange",
+    "WebCrypto signed the certificate and the handshake",
     "peer saw mTLS, no SNI",
     "unknown destination is unavailable",
     "a lying Relay fails the pin",
     "positive control: the impostor works when it is the pinned peer",
+    "the real certificate without its key fails",
     "the peer refuses a caller it did not pin",
     "one Relay capture holds the link",
     "Relay capture holds no inner plaintext",
+    "positive control: the same capture shows plaintext sent on the link context",
     "positive control: the same capture path does show an unencrypted datagram"
   ],
   "core": "WebTransportError: Opening handshake failed.",
@@ -186,13 +198,13 @@
     "floodWithoutReady": {
       "sent": 5000,
       "desiredSize": -4999,
-      "ms": 303,
+      "ms": 342,
       "arrived": 5000
     },
     "floodWithReady": {
       "sent": 5000,
       "desiredSize": 0,
-      "ms": 310,
+      "ms": 336,
       "arrived": 5000
     },
     "floodFromRelay": {
@@ -217,12 +229,54 @@
     }
   },
   "ceilings": {
-    "IPv4, 8-byte CID": 1211,
-    "IPv4, 4-byte CID": 1215,
-    "IPv4, 16-byte CID": 1203,
-    "IPv4, 20-byte CID": 1199,
-    "IPv6, 8-byte CID": 1211
+    "IPv4, 8-byte CID": {
+      "reported": 1211,
+      "atMax": true,
+      "over": false
+    },
+    "IPv4, 4-byte CID": {
+      "reported": 1215,
+      "atMax": true,
+      "over": false
+    },
+    "IPv4, 16-byte CID": {
+      "reported": 1203,
+      "atMax": true,
+      "over": false
+    },
+    "IPv4, 20-byte CID": {
+      "reported": 1199,
+      "atMax": true,
+      "over": false
+    },
+    "IPv6, 8-byte CID": {
+      "reported": 1211,
+      "atMax": true,
+      "over": false
+    }
   },
+  "floodBySendBuffer": {
+    "262144": {
+      "sent": 5000,
+      "arrived": 253
+    },
+    "1048576": {
+      "sent": 5000,
+      "arrived": 1014
+    },
+    "16777216": {
+      "sent": 5000,
+      "arrived": 5000
+    }
+  },
+  "creditBeforeProof": 100,
+  "earlyDatagrams": {
+    "drained": 0,
+    "notDrained": 10
+  },
+  "localNetworkAccess": [
+    "net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS."
+  ],
   "link": {
     "admitted": "snapshot",
     "opened": {
@@ -233,23 +287,23 @@
       "type": "accept",
       "wait_ms": 0
     },
-    "wasmLoadMs": 30,
+    "wasmLoadMs": 49,
     "browserCeiling": 1211,
     "link": {
       "alpn": "h3",
       "datagram_ok": true,
-      "handshake_ms": 20,
+      "handshake_ms": 25,
       "kx": "X25519MLKEM768",
       "largest_packet": 1210,
       "max_udp_from_peer": 1384,
       "max_udp_from_peer_error": "<nil>",
       "max_udp_round_trip": 1171,
       "packet_size": 1210,
-      "packets_sent": 338,
+      "packets_sent": 343,
       "peer_claimed_max_udp": 1384,
       "receive_queue_drops": 0,
       "stream_bytes": 262166,
-      "stream_ms": 34,
+      "stream_ms": 41,
       "stream_ok": true,
       "tls": "TLS 1.3",
       "udp_1200_error": "DATAGRAM frame too large",
@@ -258,9 +312,9 @@
       "dropped_too_big": 0
     },
     "relay": {
-      "forwarded": 338,
+      "forwarded": 344,
       "probes": 0,
-      "returned": 218,
+      "returned": 214,
       "too_big": 3,
       "type": "lab",
       "unknown": 0
@@ -275,7 +329,7 @@
       "code": "unavailable",
       "type": "reject"
     },
-    "wasmLoadMs": 30
+    "wasmLoadMs": 49
   },
   "wrongPin": {
     "admitted": "snapshot",
@@ -287,7 +341,7 @@
       "type": "accept",
       "wait_ms": 0
     },
-    "wasmLoadMs": 30,
+    "wasmLoadMs": 49,
     "browserCeiling": 1211,
     "link": {
       "error": "link handshake: CRYPTO_ERROR 0x12a (local): pinned identity mismatch",
@@ -298,7 +352,7 @@
       "dropped_too_big": 0
     },
     "relay": {
-      "forwarded": 4,
+      "forwarded": 5,
       "probes": 0,
       "returned": 3,
       "too_big": 0,
@@ -319,23 +373,23 @@
       "type": "accept",
       "wait_ms": 0
     },
-    "wasmLoadMs": 30,
+    "wasmLoadMs": 49,
     "browserCeiling": 1211,
     "link": {
       "alpn": "h3",
       "datagram_ok": true,
-      "handshake_ms": 6,
+      "handshake_ms": 4,
       "kx": "X25519MLKEM768",
       "largest_packet": 1210,
       "max_udp_from_peer": 1384,
       "max_udp_from_peer_error": "<nil>",
       "max_udp_round_trip": 1171,
       "packet_size": 1210,
-      "packets_sent": 333,
+      "packets_sent": 340,
       "peer_claimed_max_udp": 1384,
       "receive_queue_drops": 0,
       "stream_bytes": 262166,
-      "stream_ms": 39,
+      "stream_ms": 44,
       "stream_ok": true,
       "tls": "TLS 1.3",
       "udp_1200_error": "DATAGRAM frame too large",
@@ -344,10 +398,42 @@
       "dropped_too_big": 0
     },
     "relay": {
-      "forwarded": 333,
+      "forwarded": 341,
       "probes": 0,
-      "returned": 216,
+      "returned": 219,
       "too_big": 3,
+      "type": "lab",
+      "unknown": 0
+    },
+    "drain": {
+      "type": "drain"
+    }
+  },
+  "stolenCertificate": {
+    "admitted": "snapshot",
+    "opened": {
+      "context": 2,
+      "native_floor": 1242,
+      "relay_ceiling": 1421,
+      "relay_ceiling_at_open": 1295,
+      "type": "accept",
+      "wait_ms": 0
+    },
+    "wasmLoadMs": 49,
+    "browserCeiling": 1211,
+    "link": {
+      "error": "link handshake: CRYPTO_ERROR 0x133 (local): tls: invalid signature by the server certificate: ECDSA verification failure",
+      "largest_packet": 1210,
+      "packets_sent": 4,
+      "receive_queue_drops": 0,
+      "webcrypto_signatures": 1,
+      "dropped_too_big": 0
+    },
+    "relay": {
+      "forwarded": 5,
+      "probes": 0,
+      "returned": 3,
+      "too_big": 0,
       "type": "lab",
       "unknown": 0
     },
@@ -365,12 +451,12 @@
       "type": "accept",
       "wait_ms": 0
     },
-    "wasmLoadMs": 30,
+    "wasmLoadMs": 49,
     "browserCeiling": 1211,
     "link": {
       "alpn": "h3",
       "error": "CRYPTO_ERROR 0x131 (remote): invalid peer certificate: ApplicationVerificationFailure",
-      "handshake_ms": 6,
+      "handshake_ms": 3,
       "kx": "X25519MLKEM768",
       "largest_packet": 1210,
       "packet_size": 1210,
@@ -381,9 +467,9 @@
       "dropped_too_big": 0
     },
     "relay": {
-      "forwarded": 6,
+      "forwarded": 7,
       "probes": 0,
-      "returned": 6,
+      "returned": 5,
       "too_big": 0,
       "type": "lab",
       "unknown": 0
@@ -392,17 +478,18 @@
       "type": "drain"
     }
   },
-  "captureBytes": 561680,
+  "captureBytes": 561582,
   "events": {
     "peer": [
       {
-        "addr": "127.0.0.1:64705",
-        "cert": "wDNEeBUS1QQJpiNaTJhHlT1p8jz6RPmCoWT1aymBAaY=",
+        "addr": "127.0.0.1:55052",
+        "cert": "X8jNU80PwF4C8PZcJiaF2wRpYTjplG1j4PPSRWodA+o=",
         "event": "listening",
         "extra": {
-          "caller": "rw18pl8f8qhjylm8wrk0dlgz9943d6yauaa3wd7gcsg9dra7av8rdgs7u9qyw",
-          "digest": "5352da95d6946ff03e552884a379249c6c73f243611d578d9e0807204a800edb",
-          "identity": "rw12dfd49wkj3hlq0j49zz2x7fyn3k88ujrvyw40rv7pqrjqj5qpmdsyg965y"
+          "caller": "rw14wy7lvyadcr3rtt3s6atnsav7rzy9c3tnkez0lpfc67lhld3ym8q9ljfns",
+          "certificate": "MIIBjDCCATGgAwIBAgIUCPUIGCDbdhe55i4eQEU5AlgehZ0wCgYIKoZIzj0EAwIwITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWduZWQgY2VydDAgFw03MDAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWduZWQgY2VydDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABOu85ROOtMGCGk4XQ1zIizUWk3vvvXfSZ91Gj5zYz+0cAgF70eqKQfnbBtsYehz2GMimuvVq/JtZ0sOxdg+SvSOjRTBDMBwGA1UdEQQVMBOCEXJ1bmV3YXJwLWVuZHBvaW50MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAKBggqhkjOPQQDAgNJADBGAiEA1tj8VW+sVTZfb6LhN+EpdEcRD6niJ9qrGTMu/FHPd2MCIQDaxBBVk2Xf0TUjB5Bshi3JkTfgLxje0Gsi/o/qVCgftQ==",
+          "digest": "39898ab2c2022401865a301b060d969dbaa21d58069376333c6901ec1b140ef5",
+          "identity": "rw18xyc4vkzqgjqrpj6xqdsvrvknka2y82cq6fhvveudyq7cxc5pm6smgzkmz"
         }
       },
       {
@@ -442,13 +529,14 @@
     ],
     "impostor": [
       {
-        "addr": "127.0.0.1:58901",
-        "cert": "krzRHJ9g2D+10mC4ZCAc5WbC9s2JFZAlq8okFvBHPbU=",
+        "addr": "127.0.0.1:56381",
+        "cert": "goeyUcBCnvRJOnxd8Iosxmk+yURisfnNJiMWZN38bTA=",
         "event": "listening",
         "extra": {
-          "caller": "rw18pl8f8qhjylm8wrk0dlgz9943d6yauaa3wd7gcsg9dra7av8rdgs7u9qyw",
-          "digest": "686e609dc9c8fd08b3a631e845bb558300dedb5b89cacc6a1e40f2d53047d1ab",
-          "identity": "rw1dphxp8wfer7s3vaxx85ytw64svqdak6m389vc6s7gred2vz86x4sd02dnd"
+          "caller": "rw14wy7lvyadcr3rtt3s6atnsav7rzy9c3tnkez0lpfc67lhld3ym8q9ljfns",
+          "certificate": "MIIBizCCATGgAwIBAgIULsumO/DLFuI1QKSpnH8B1LIvJYYwCgYIKoZIzj0EAwIwITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWduZWQgY2VydDAgFw03MDAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWduZWQgY2VydDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNzl4KIdNFLdcbMmBRDXzo7ywIfJh2llKRKBHlOd4sDU+jHqZh5Q0ZQOsasNkqGfUMBSYWwL8THmlvdwmdvuXTujRTBDMBwGA1UdEQQVMBOCEXJ1bmV3YXJwLWVuZHBvaW50MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAKBggqhkjOPQQDAgNIADBFAiEAwNxXh+ERdlcKO1MY3ZpsXq6sM8PH+/QBZrij478IwnICIEBIkJ4m2bmxx4d8WMjwtQRWj+WZ5paPdQ3vGg+jfP8Y",
+          "digest": "36930578883a0b286c05a796cf39ee21b0ccafa64d671580f4486f470f64a104",
+          "identity": "rw1x6fs27yg8g9jsmq957tv7w0wyxcvetaxf4n3tq85fph5wrmy5yzqepk332"
         }
       },
       {
@@ -488,8 +576,8 @@
     ],
     "relay": [
       {
-        "addr": "127.0.0.1:49303",
-        "cert": "fSCgv14lfc2OYK2dmvwPCXJafxk92f0UdZXDV00joEk=",
+        "addr": "127.0.0.1:57718",
+        "cert": "wggsgA7mrpiDK7Q9HEOVV3I2WXZJ1C1GSLcPF9Y3yF0=",
         "event": "listening",
         "extra": null
       },
@@ -504,10 +592,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 0,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/other"
       },
       {
@@ -525,10 +613,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 1,
-        "origin": "http://127.0.0.1:52683",
+        "origin": "http://127.0.0.1:57215",
         "path": "/v1/tunnel"
       },
       {
@@ -546,10 +634,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 2,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -570,10 +658,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 3,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -594,10 +682,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 4,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -618,10 +706,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 5,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -642,10 +730,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 6,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -666,10 +754,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 7,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -696,10 +784,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 8,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -720,10 +808,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 9,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -744,10 +832,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 10,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -774,54 +862,54 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 11,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
         "admitted": true,
-        "dropped_before_proof": 0,
+        "dropped_before_proof": 10,
         "event": "admission",
         "id": 11,
-        "timed_out": false
-      },
-      {
-        "close": "webtransport error: closed: code=0 reason=drained",
-        "event": "closed",
-        "id": 11,
-        "run": null
-      },
-      {
-        "event": "handshake",
-        "id": 12,
-        "tls": {
-          "alpn": "h3",
-          "client_cert": false,
-          "kx": "X25519MLKEM768",
-          "sni": null
-        }
-      },
-      {
-        "authority": "127.0.0.1:49303",
-        "event": "connect",
-        "id": 12,
-        "origin": "http://127.0.0.1:52682",
-        "path": "/v1/tunnel"
-      },
-      {
-        "admitted": true,
-        "dropped_before_proof": 0,
-        "event": "admission",
-        "id": 12,
         "timed_out": false
       },
       {
         "close": "webtransport error: closed: code=0 reason=",
         "event": "closed",
-        "id": 12,
+        "id": 11,
         "run": "connection lost"
+      },
+      {
+        "event": "handshake",
+        "id": 12,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:57718",
+        "event": "connect",
+        "id": 12,
+        "origin": "http://127.0.0.1:57214",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 12,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 12,
+        "run": null
       },
       {
         "event": "handshake",
@@ -834,10 +922,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:49303",
+        "authority": "127.0.0.1:57718",
         "event": "connect",
         "id": 13,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -848,16 +936,46 @@
         "timed_out": false
       },
       {
-        "close": "webtransport error: closed: code=0 reason=drained",
+        "close": "webtransport error: closed: code=0 reason=",
         "event": "closed",
         "id": 13,
+        "run": "connection lost"
+      },
+      {
+        "event": "handshake",
+        "id": 14,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:57718",
+        "event": "connect",
+        "id": 14,
+        "origin": "http://127.0.0.1:57214",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 14,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 14,
         "run": null
       }
     ],
     "lying relay": [
       {
-        "addr": "127.0.0.1:50118",
-        "cert": "BWplWNhUN+oGsyJUxkT19Gw8KfAcBCtsmYiMOSvZk3U=",
+        "addr": "127.0.0.1:51508",
+        "cert": "sbaXHu7UpyJmXNtweHmZa2NLW296j3ccpvVD2zyJT1M=",
         "event": "listening",
         "extra": null
       },
@@ -872,10 +990,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:50118",
+        "authority": "127.0.0.1:51508",
         "event": "connect",
         "id": 0,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -896,10 +1014,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:50118",
+        "authority": "127.0.0.1:51508",
         "event": "connect",
         "id": 1,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {
@@ -926,10 +1044,10 @@
         }
       },
       {
-        "authority": "127.0.0.1:50118",
+        "authority": "127.0.0.1:51508",
         "event": "connect",
         "id": 2,
-        "origin": "http://127.0.0.1:52682",
+        "origin": "http://127.0.0.1:57214",
         "path": "/v1/tunnel"
       },
       {

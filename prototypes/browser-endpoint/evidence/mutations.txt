@@ -1,0 +1,3 @@
+admit every proof: AssertionError [ERR_ASSERTION]: denied, nothing placed: random signature
+proof not bound to the session exporter: AssertionError [ERR_ASSERTION]: denied, nothing placed: proof replayed from another session
+Relay opens a stream before the decision: AssertionError [ERR_ASSERTION]: denied, nothing placed: random signature

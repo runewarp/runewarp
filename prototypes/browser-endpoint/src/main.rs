@@ -57,6 +57,7 @@ async fn main() -> Result {
     match args.as_slice() {
         ["relay", spki, origin, routes, out] => relay(spki, origin, routes, out).await,
         ["peer", spki] => peer(spki).await,
+        ["thief", spki, cert] => thief(spki, cert).await,
         ["core", spki] => core(spki).await,
         _ => Err("usage: relay <spki> <origin> <routes> <out> | peer <spki> | core <spki>".into()),
     }
@@ -136,6 +137,9 @@ async fn relay(spki: &str, origin: &str, routes: &str, out: &str) -> Result {
     transport.receive_window((64_u32 * 1024 * 1024).into());
     transport.stream_receive_window(1_250_000_u32.into());
     transport.max_idle_timeout(Some(Duration::from_secs(60).try_into()?));
+    if let Ok(bytes) = std::env::var("LAB_SEND_BUFFER") {
+        transport.datagram_send_buffer_size(bytes.parse()?);
+    }
     config.transport_config(Arc::new(transport));
     // Ceiling measurements only: another address family or connection ID length.
     let bind = std::env::var("LAB_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
@@ -259,6 +263,18 @@ async fn relay_session(relay: &Relay, id: usize, incoming: quinn::Incoming) -> R
     }
     let session = request.ok().await?;
     let ceiling_at_open = session.max_datagram_size();
+    if std::env::var_os("LAB_COUNT_CREDIT").is_some() {
+        // Before any proof: how many streams does the browser already let the Relay open?
+        let mut streams = Vec::new();
+        while let Ok(Ok(stream)) = timeout(Duration::from_millis(300), session.open_bi()).await {
+            streams.push(stream);
+        }
+        emit(json!({"event": "credit-before-proof", "streams": streams.len()}));
+        session.close(0, b"counted");
+        return Ok(());
+    }
+    // Control for the early-datagram drop below: leave them in Quinn's receive buffer instead.
+    let drain = std::env::var_os("LAB_NO_DRAIN").is_none();
 
     // Nothing is placed before the proof. Datagrams that arrive first are read and dropped here,
     // because Quinn would otherwise buffer them until the authenticated loop started.
@@ -276,11 +292,11 @@ async fn relay_session(relay: &Relay, id: usize, incoming: quinn::Incoming) -> R
                         }
                         control = Some(Control { send, recv: BufReader::new(recv) });
                     }
-                    datagram = session.read_datagram() => { datagram?; early += 1; }
+                    datagram = session.read_datagram(), if drain => { datagram?; early += 1; }
                 },
                 Some(control) => tokio::select! {
                     message = read_line(&mut control.recv, &mut line) => return message,
-                    datagram = session.read_datagram() => { datagram?; early += 1; }
+                    datagram = session.read_datagram(), if drain => { datagram?; early += 1; }
                 },
             }
         }
@@ -470,7 +486,7 @@ async fn peer(spki: &str) -> Result {
     listening(
         &endpoint,
         &cert,
-        json!({"identity": name, "digest": digest, "caller": identity(spki)?.to_string()}),
+        json!({"identity": name, "digest": digest, "certificate": B64.encode(&cert), "caller": identity(spki)?.to_string()}),
     )?;
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {
@@ -556,6 +572,39 @@ async fn serve_link(conn: quinn::Connection) -> Result {
             }
         }
     }
+}
+
+/// Presents the real peer's certificate, so the pin matches, but holds a different key.
+#[derive(Debug)]
+struct Stolen(Arc<rustls::sign::CertifiedKey>);
+impl rustls::server::ResolvesServerCert for Stolen {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+async fn thief(spki: &str, certificate: &str) -> Result {
+    let certificate = B64.decode(certificate)?;
+    let (_, key) = lab_certificate()?;
+    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)?;
+    let stolen = rustls::sign::CertifiedKey::new(vec![certificate.clone().into()], key);
+    let config = runewarp::make_relay_tunnel_h3_config_with_resolver(
+        Arc::new(Stolen(Arc::new(stolen))),
+        Arc::new(Pinned(identity(spki)?)),
+    )?;
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse()?)?;
+    listening(&endpoint, &certificate, Value::Null)?;
+    while let Some(incoming) = endpoint.accept().await {
+        let outcome = incoming
+            .await
+            .map(|_| "accepted")
+            .map_err(|e| e.to_string());
+        emit(json!({"event": "thief-handshake", "outcome": format!("{outcome:?}")}));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- negative control

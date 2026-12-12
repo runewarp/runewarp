@@ -79,11 +79,48 @@ class Tunnel {
   }
 }
 
+async function echoes(t, size) {
+  const payload = new Uint8Array(size).fill(101)
+  payload[0] = PROBE
+  const before = t.datagrams.probe
+  const write = await within(t.writer.write(payload).then(() => 'resolved', (e) => e.name), 1000)
+  await sleep(250)
+  return { size, write, echoed: t.datagrams.probe > before }
+}
+
 async function ceiling(relay) {
   const t = await Tunnel.open(relay)
-  const size = t.wt.datagrams.maxDatagramSize
+  await t.ask({ type: 'proof', signature: await t.proof() })
+  const max = t.wt.datagrams.maxDatagramSize
+  const out = { reported: max, atMax: (await echoes(t, max)).echoed, over: (await echoes(t, max + 1)).echoed }
   t.wt.close()
-  return size
+  return out
+}
+
+async function openOnly(relay) {
+  const t = await Tunnel.open(relay)
+  await within(t.wt.closed.catch(() => {}), 3000)
+}
+
+// Ten datagrams, then a valid proof: what does the Relay process after admission?
+async function earlyDatagrams(relay) {
+  const t = await Tunnel.open(relay)
+  for (let i = 0; i < 10; i++) await t.writer.write(new Uint8Array([PROBE, 1, 2]))
+  await sleep(200)
+  await t.ask({ type: 'proof', signature: await t.proof() })
+  await sleep(100)
+  const { probes } = await t.ask({ type: 'lab-counters' })
+  t.wt.close()
+  return probes
+}
+
+async function relayFlood(relay) {
+  const t = await Tunnel.open(relay)
+  await t.ask({ type: 'proof', signature: await t.proof() })
+  const { sent } = await t.ask({ type: 'lab-flood', count: 5000 })
+  await sleep(700)
+  t.wt.close()
+  return { sent, arrived: t.datagrams.probe }
 }
 
 async function refusedConnect(relay, path) {
@@ -164,15 +201,7 @@ async function carrier(relay) {
 
   // Datagram ceilings, browser to Relay: echo at the limit, silence above it.
   const max = t.wt.datagrams.maxDatagramSize
-  const probe = async (size) => {
-    const payload = new Uint8Array(size).fill(101)
-    payload[0] = PROBE
-    const before = t.datagrams.probe
-    const write = await within(t.writer.write(payload).then(() => 'resolved', (e) => e.name), 1000)
-    await sleep(250)
-    return { size, write, echoed: t.datagrams.probe > before }
-  }
-  out.upstream = [await probe(max), await probe(max + 1), await probe(max)]
+  out.upstream = [await echoes(t, max), await echoes(t, max + 1), await echoes(t, max)]
   // Relay to browser.
   t.largestProbe = 0
   out.downstream = await t.ask({ type: 'lab-sizes' })
@@ -246,6 +275,8 @@ async function link(relay, { destination, pin, canary, key = 'identity', bulk = 
   t.onLink = (packet) => inner.receive(packet)
   out.link = JSON.parse(await inner.run)
   out.link.dropped_too_big = tooBig
+  // Positive control for the link capture: plaintext on the link context, after the link ended.
+  await t.writer.write(text.encode('\x02LINK-PLAINTEXT-CONTROL'))
   await sleep(100)
   out.relay = await t.ask({ type: 'lab-counters' })
   out.drain = await t.ask({ type: 'withdraw' })

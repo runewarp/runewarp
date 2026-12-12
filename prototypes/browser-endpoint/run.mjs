@@ -100,7 +100,36 @@ try {
   result.ceilings = {}
   for (const [name, env] of Object.entries({ 'IPv4, 8-byte CID': {}, 'IPv4, 4-byte CID': { LAB_CID: '4' }, 'IPv4, 16-byte CID': { LAB_CID: '16' }, 'IPv4, 20-byte CID': { LAB_CID: '20' }, 'IPv6, 8-byte CID': { LAB_BIND: '[::1]:0' } })) {
     result.ceilings[name] = await page.evaluate((r) => ceiling(r), wire(await startWith(env, name, 'relay', spki, origin, '{}', 'out')))
+    const { atMax, over } = result.ceilings[name]
+    check(`${name}: the reported ceiling is the real one`, [atMax, over], [true, false])
   }
+
+  // Claims that need their own Relay variant.
+  const variant = (name, env) => startWith(env, name, 'relay', spki, origin, '{}', 'out')
+  result.floodBySendBuffer = {}
+  for (const size of [256 * 1024, 1024 * 1024, 16 * 1024 * 1024]) {
+    result.floodBySendBuffer[size] = await page.evaluate((r) => relayFlood(r), wire(await variant('send buffer', { LAB_SEND_BUFFER: String(size) })))
+  }
+  check('with a large Relay send buffer Chrome receives the whole burst', result.floodBySendBuffer[16 * 1024 * 1024].arrived, 5000)
+  const credit = await variant('credit', { LAB_COUNT_CREDIT: '1' })
+  await page.evaluate((r) => openOnly(r), wire(credit))
+  result.creditBeforeProof = credit.events.find((e) => e.event === 'credit-before-proof').streams
+  check('Chrome grants the Relay stream credit before any proof', result.creditBeforeProof > 0, true)
+  result.earlyDatagrams = {
+    drained: await page.evaluate((r) => earlyDatagrams(r), wire(good)),
+    notDrained: await page.evaluate((r) => earlyDatagrams(r), wire(await variant('no drain', { LAB_NO_DRAIN: '1' }))),
+  }
+  check('undrained early datagrams are processed after admission', result.earlyDatagrams, { drained: 0, notDrained: 10 })
+
+  // Local Network Access: the same Relay from a page Chrome does not treat as local.
+  const remote = await browser.newPage()
+  const messages = []
+  remote.on('console', (message) => messages.push(message.text()))
+  await remote.route('http://localhost/', (route) => route.fulfill({ contentType: 'text/html', body: 'synthetic' }))
+  await remote.goto('http://localhost/')
+  await remote.evaluate((r) => new WebTransport(`https://${r.addr}/v1/tunnel`, { serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(r.cert), (c) => c.charCodeAt(0)) }] }).ready.catch(() => {}), wire(good))
+  result.localNetworkAccess = messages.map((m) => m.match(/net::\S+/)?.[0]).filter(Boolean)
+  check('a page not served from a local address is blocked', result.localNetworkAccess, ['net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS.'])
 
   // Layer 3: the inner link.
   const pin = digestOf(peer)
@@ -111,6 +140,7 @@ try {
   check('inner TLS policy', [l.tls, l.alpn, l.kx], ['TLS 1.3', 'h3', 'X25519MLKEM768'])
   check('reliable exchange', l.stream_ok, true)
   check('unreliable exchange', l.datagram_ok, true)
+  check('WebCrypto signed the certificate and the handshake', l.webcrypto_signatures, 2)
   check('peer saw mTLS, no SNI', peer.events.find((e) => e.event === 'link').tls, { alpn: 'h3', sni: null, kx: 'X25519MLKEM768', client_cert: true })
 
   result.unknownIdentity = await page.evaluate(([r, o]) => link(r, o), [wire(good), { destination: 'rw1unknown', pin, canary }])
@@ -123,6 +153,12 @@ try {
   result.impostorPinned = await page.evaluate(([r, o]) => link(r, o), [wire(lying), { destination: peer.extra.identity, pin: digestOf(impostor), canary }])
   check('positive control: the impostor works when it is the pinned peer', result.impostorPinned.link.stream_ok, true)
 
+  const thief = await start('thief', 'thief', spki, peer.extra.certificate)
+  const misrouting = await start('misrouting relay', 'relay', spki, origin, JSON.stringify({ [peer.extra.identity]: thief.addr }), 'out/lying')
+  result.stolenCertificate = await page.evaluate(([r, o]) => link(r, o), [wire(misrouting), { destination: peer.extra.identity, pin, canary }])
+  assert.match(result.stolenCertificate.link.error, /invalid signature/)
+  check('the real certificate without its key fails', result.stolenCertificate.link.stream_ok, undefined)
+
   result.wrongCaller = await page.evaluate(([r, o]) => link(r, o), [wire(good), { destination: peer.extra.identity, pin, canary, key: 'stranger' }])
   assert.ok(result.wrongCaller.link.error)
   check('the peer refuses a caller it did not pin', peer.events.filter((e) => e.event === 'link-refused').length, 1)
@@ -132,6 +168,7 @@ try {
   const captures = readdirSync('out').filter((f) => f.startsWith('relay-link-') && readFileSync(`out/${f}`).length > 100_000)
   check('one Relay capture holds the link', captures.length, 1)
   check('Relay capture holds no inner plaintext', has(`out/${captures[0]}`, canary, canary.toUpperCase(), 'stream body', 'STREAM BODY', '"service"', 'notes'), [false, false, false, false, false, false])
+  check('positive control: the same capture shows plaintext sent on the link context', has(`out/${captures[0]}`, 'LINK-PLAINTEXT-CONTROL'), [true])
   const probes = readdirSync('out').filter((f) => f.startsWith('relay-probe-'))
   check('positive control: the same capture path does show an unencrypted datagram', probes.some((f) => has(`out/${f}`, 'PROBE-PLAINTEXT-CONTROL')[0]), true)
   result.captureBytes = readFileSync(`out/${captures[0]}`).length

@@ -23,11 +23,35 @@ Generic private access, mesh, NAT traversal, CONNECT-UDP, and CONNECT-IP remain 
 
 ## Public QUIC passthrough — Active
 
-The [Public QUIC issue map](https://github.com/runewarp/runewarp/issues/114) investigates routing ordinary QUIC-native Visitors, including browser HTTP/3, to QUIC-capable Local backends while keeping customer traffic opaque to the public Relay.
+The [Public QUIC issue map](https://github.com/runewarp/runewarp/issues/114) plans two milestones. In both, the Relay reads only routing metadata and never sees payload.
 
-The open questions are shared UDP listener classification, routing and trust, relay substrate, lifecycle guarantees, and operator configuration. DTLS and generic UDP forwarding remain exploratory until their routing and authorization model is equally clear.
+### Milestone 1: Public QUIC passthrough
 
-Visitor HTTP/3 QUIC passthrough needs its own UDP listener configuration key. A single-IP self-hosted deployment must share UDP 443 between Visitor QUIC and Tunnel QUIC, so routing must inspect SNI in the QUIC Initial. This is a future constraint; the current Visitor listener accepts TCP only and the Tunnel listeners carry HTTP/3 with ALPN `h3`.
+The [Public QUIC passthrough spec](https://github.com/runewarp/runewarp/issues/540) plans Visitor QUIC, including browser HTTP/3, through to a Service's own QUIC backend. Today Visitors reach Services over TCP only.
+
+- By default, the Relay's Tunnel UDP sockets will also accept Visitor QUIC. The Relay reads the SNI from a new Visitor's Initial packet, as it reads the SNI from a TLS ClientHello today, and decrypts nothing past it. An SNI equal to the Relay hostname marks a Tunnel connection.
+- The Relay carries each Visitor's UDP payloads as WebTransport datagrams on the existing Tunnel connection, one Visitor association per Visitor. The Endpoint sends them on to the Service's `udp://` backend over a UDP socket of its own per Visitor. The backend terminates QUIC and TLS, so neither the Relay nor the Endpoint can read the traffic.
+- A refused Visitor gets a QUIC close with `unrecognized_name` and falls back to TCP. The Relay never sends version negotiation, Retry or a stateless reset toward a Visitor.
+- Visitor QUIC shares the `tunnel-listeners` sockets by default, so a Relay opens no new port. The Relay key `visitor-quic-listeners` can move it to other addresses.
+
+New keys:
+
+- Relay `[[tunnel]] visitor-protocols` defaults to `["tls"]`. `["tls", "quic"]` turns on Visitor QUIC for that Tunnel. Managed snapshots mirror it as `tunnels[].visitor_protocols`.
+- Service `backend` takes one target or a list with at most one target per transport, such as `["tcp://127.0.0.1:8443", "udp://127.0.0.1:8443"]`.
+- Service `visitor-quic = "passthrough"` opts a Service in and needs a `udp://` target.
+- Relay `visitor-quic-listeners` lists the UDP addresses for Visitor QUIC.
+
+Milestone 1 leaves out:
+
+- Visitor address disclosure to the backend ([#503](https://github.com/runewarp/runewarp/issues/503)). The backend sees the Endpoint, not the Visitor.
+- Connection migration and address rebinding for Visitors ([#467](https://github.com/runewarp/runewarp/issues/467)). A Visitor whose address changes reconnects, and an established Visitor QUIC connection does not move to another Relay or Endpoint. Multi-instance Relays rely on per-instance UDP affinity.
+- Endpoint termination of Visitor QUIC ([#507](https://github.com/runewarp/runewarp/issues/507)).
+- Public raw UDP routed by port ([#504](https://github.com/runewarp/runewarp/issues/504)).
+- A second HTTP/3 session on the Tunnel connection, such as CONNECT-IP ([#466](https://github.com/runewarp/runewarp/issues/466)).
+
+### Milestone 2: Forward mode
+
+Forward mode will let an Endpoint reach another Endpoint's Services through the Relay over an end-to-end encrypted Endpoint link, for any protocol. It adds peers, `[[forward]]` and `runewarp connect`. Its spec is not written yet; the map records the decisions so far.
 
 ## Availability — Exploring
 

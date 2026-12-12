@@ -229,6 +229,76 @@ fn rejects_a_datagram_that_does_not_decrypt() {
     ));
 }
 
+#[test]
+fn a_datagram_that_fails_part_way_changes_nothing() {
+    let hello = quic_client_hello(Some("app.example.test"), &[b"h3"]);
+    let (first, second) = hello.split_at(100);
+    let rest = packet(3, crypto_frame(100, second)).initial();
+
+    // Valid CRYPTO data followed by a frame an Initial may not carry.
+    let mut frames = crypto_frame(0, first);
+    frames.extend([0x08, 0x00, 0x01, 0xaa]);
+    let malformed = packet(0, frames).initial();
+    let mut reader = reader_for(&malformed);
+    assert!(matches!(
+        reader.read(&malformed),
+        Err(InitialError::Malformed)
+    ));
+    assert_eq!(reader.largest_packet_number(), None);
+    assert!(reader.read(&rest).unwrap().is_none());
+
+    // A valid Initial coalesced with one that does not decrypt.
+    let mut coalesced = packet(1, crypto_frame(0, first)).initial();
+    let mut corrupt = packet(2, vec![0x01; 40]).initial();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0x01;
+    coalesced.extend(corrupt);
+    let mut reader = reader_for(&coalesced);
+    assert!(matches!(
+        reader.read(&coalesced),
+        Err(InitialError::Undecryptable)
+    ));
+    assert!(reader.read(&rest).unwrap().is_none());
+}
+
+#[test]
+fn bounds_the_gaps_in_crypto_data() {
+    let mut reader = None;
+    let mut read = |frames: Vec<u8>, packet_number| {
+        let datagram = packet(packet_number, frames).initial();
+        reader
+            .get_or_insert_with(|| reader_for(&datagram))
+            .read(&datagram)
+    };
+    let spaced = |from: u64| -> Vec<u8> {
+        (from..from + 32)
+            .flat_map(|index| crypto_frame(index * 2 + 1, &[0]))
+            .collect()
+    };
+
+    // 64 separate ranges are fine; a 65th is refused.
+    assert!(read(spaced(0), 0).unwrap().is_none());
+    assert!(read(spaced(32), 1).unwrap().is_none());
+    assert!(matches!(
+        read(crypto_frame(200, &[0]), 2),
+        Err(InitialError::CryptoTooLong)
+    ));
+}
+
+#[test]
+fn counts_the_crypto_ranges_it_tracks_as_buffered() {
+    let spaced: Vec<u8> = (0..32)
+        .flat_map(|index| crypto_frame(index * 2 + 1, &[0]))
+        .collect();
+    let datagram = packet(0, spaced).initial();
+    let mut reader = reader_for(&datagram);
+
+    assert!(reader.read(&datagram).unwrap().is_none());
+
+    // 64 bytes of data plus 32 ranges of two offsets each.
+    assert!(reader.buffered_bytes() >= 64 + 32 * 2 * size_of::<usize>());
+}
+
 /// Opens a server Initial the way the client that sent `original_dcid` would.
 fn open_server_initial(
     version: Version,

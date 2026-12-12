@@ -21,6 +21,11 @@ pub(crate) const MIN_INITIAL_DATAGRAM: usize = 1200;
 /// The most CRYPTO data the Relay reassembles before it gives up on a ClientHello.
 pub(crate) const MAX_CRYPTO_BYTES: usize = 16 * 1024;
 
+/// The most separate CRYPTO ranges a ClientHello may arrive in before the Relay gives up. Clients
+/// that split a ClientHello into shuffled frames leave a handful of gaps; this bounds the memory
+/// and merge work a sender can force.
+const MAX_CRYPTO_RANGES: usize = 64;
+
 /// The longest connection ID QUIC v1 and v2 allow.
 const MAX_CONNECTION_ID: usize = 20;
 
@@ -165,7 +170,8 @@ pub(crate) enum InitialError {
     Undecryptable,
     /// The packets or frames break QUIC's framing rules for Initial packets.
     Malformed,
-    /// CRYPTO data, or the ClientHello it announces, reaches past [`MAX_CRYPTO_BYTES`].
+    /// CRYPTO data, or the ClientHello it announces, reaches past [`MAX_CRYPTO_BYTES`], or the
+    /// data arrives in more than `MAX_CRYPTO_RANGES` separate ranges.
     CryptoTooLong,
     /// The complete ClientHello is not one the Relay can route, such as one without SNI.
     InvalidClientHello,
@@ -200,32 +206,45 @@ impl InitialReader {
     ///
     /// Returns the ClientHello once its CRYPTO data is complete. Other long-header packets for
     /// the same connection, such as 0-RTT, are skipped; so is anything after a short header.
+    ///
+    /// A datagram that is `Undecryptable` or `Malformed` anywhere leaves the reader as it was.
+    /// After any other error the reader is spent.
     pub(crate) fn read(
         &mut self,
         datagram: &[u8],
     ) -> Result<Option<ParsedClientHello>, InitialError> {
+        let mut largest = self.largest_packet_number;
+        let mut payloads = Vec::new();
         let mut start = 0;
-        let mut initials = 0;
         while start < datagram.len() {
             let Some(packet) = self.next_packet(datagram, start)? else {
                 break;
             };
             if packet.packet_type == PacketType::Initial {
-                let frames = self.decrypt(&datagram[start..packet.end], packet.number_offset)?;
-                read_initial_frames(&frames, &mut self.crypto)?;
-                initials += 1;
+                let (frames, number) =
+                    self.decrypt(&datagram[start..packet.end], packet.number_offset, largest)?;
+                read_initial_frames(&frames, |_, _| Ok(()))?;
+                largest = Some(largest.map_or(number, |largest| largest.max(number)));
+                payloads.push(frames);
             }
             start = packet.end;
         }
-        if initials == 0 {
+        if payloads.is_empty() {
             return Err(InitialError::Undecryptable);
+        }
+        // The whole datagram is valid; only now does it change the reader.
+        self.largest_packet_number = largest;
+        for frames in &payloads {
+            read_initial_frames(frames, |offset, data| self.crypto.insert(offset, data))?;
         }
         self.crypto.client_hello()
     }
 
-    /// Bytes the reader holds for CRYPTO data so far, gaps included.
+    /// Bytes the reader holds for CRYPTO data so far: the data buffer, gaps included, and the
+    /// received ranges.
     pub(crate) fn buffered_bytes(&self) -> usize {
         self.crypto.bytes.capacity()
+            + self.crypto.received.capacity() * std::mem::size_of::<Range<usize>>()
     }
 
     #[cfg(test)]
@@ -273,8 +292,14 @@ impl InitialReader {
         }))
     }
 
-    /// Removes header and packet protection from one client Initial packet.
-    fn decrypt(&mut self, packet: &[u8], number_offset: usize) -> Result<Vec<u8>, InitialError> {
+    /// Removes header and packet protection from one client Initial packet, given the largest
+    /// packet number seen before it. Returns the frames and the packet number.
+    fn decrypt(
+        &self,
+        packet: &[u8],
+        number_offset: usize,
+        largest: Option<u64>,
+    ) -> Result<(Vec<u8>, u64), InitialError> {
         let sample_start = number_offset + SAMPLE_OFFSET;
         let sample = packet
             .get(sample_start..sample_start + SAMPLE_LENGTH)
@@ -292,11 +317,7 @@ impl InitialReader {
         let truncated = number[..number_length]
             .iter()
             .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
-        let packet_number = decode_packet_number(
-            self.largest_packet_number,
-            truncated,
-            8 * number_length as u32,
-        );
+        let packet_number = decode_packet_number(largest, truncated, 8 * number_length as u32);
         let payload_start = number_offset + number_length;
         if packet.len() < payload_start + TAG_LENGTH {
             return Err(InitialError::Undecryptable);
@@ -311,11 +332,7 @@ impl InitialReader {
             .map_err(|_| InitialError::Undecryptable)?
             .len();
         payload.truncate(frames_length);
-        self.largest_packet_number = Some(
-            self.largest_packet_number
-                .map_or(packet_number, |largest| largest.max(packet_number)),
-        );
-        Ok(payload)
+        Ok((payload, packet_number))
     }
 }
 
@@ -327,9 +344,13 @@ struct CoalescedPacket {
     end: usize,
 }
 
-/// Reads the frames of a decrypted Initial packet, keeping CRYPTO data. Initial packets may carry
-/// only PADDING, PING, ACK, CRYPTO and CONNECTION_CLOSE (RFC 9000 section 12.4).
-fn read_initial_frames(frames: &[u8], crypto: &mut CryptoReassembly) -> Result<(), InitialError> {
+/// Reads the frames of a decrypted Initial packet, passing each CRYPTO frame's offset and data to
+/// `crypto`. Initial packets may carry only PADDING, PING, ACK, CRYPTO and CONNECTION_CLOSE
+/// (RFC 9000 section 12.4).
+fn read_initial_frames(
+    frames: &[u8],
+    mut crypto: impl FnMut(u64, &[u8]) -> Result<(), InitialError>,
+) -> Result<(), InitialError> {
     let malformed = || InitialError::Malformed;
     let mut position = 0;
     while position < frames.len() {
@@ -363,7 +384,7 @@ fn read_initial_frames(frames: &[u8], crypto: &mut CryptoReassembly) -> Result<(
                     .and_then(|length| frames.get(position..position.checked_add(length)?))
                     .ok_or_else(malformed)?;
                 position += data.len();
-                crypto.insert(offset, data)?;
+                crypto(offset, data)?;
             }
             0x1c => {
                 // Error Code, Frame Type, Reason Phrase Length, Reason Phrase.
@@ -417,6 +438,9 @@ impl CryptoReassembly {
             .received
             .partition_point(|range| range.start < merged.start);
         self.received.insert(index, merged);
+        if self.received.len() > MAX_CRYPTO_RANGES {
+            return Err(InitialError::CryptoTooLong);
+        }
         Ok(())
     }
 

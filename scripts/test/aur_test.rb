@@ -19,7 +19,7 @@ class AurTest < Minitest::Test
     pkgdesc='Ingress tunneling platform for exposing local services over outbound QUIC'
     arch=('x86_64' 'aarch64')
     url='https://runewarp.com'
-    license=('Apache-2.0')
+    license=('MIT OR Apache-2.0')
     depends=('glibc' 'gcc-libs')
     provides=('runewarp')
     conflicts=('runewarp' 'runewarp-git')
@@ -33,7 +33,10 @@ class AurTest < Minitest::Test
       install -Dm755 runewarp "${pkgdir}/usr/bin/runewarp"
       install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
       install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
-      install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+      install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/runewarp/LICENSE-APACHE"
+      install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/runewarp/LICENSE-MIT"
+      # namcap looks for the MIT text under the package's own name.
+      ln -s runewarp "${pkgdir}/usr/share/licenses/runewarp-bin"
       install -Dm644 systemd/runewarp-endpoint.service "${pkgdir}/usr/lib/systemd/system/runewarp-endpoint.service"
       install -Dm644 systemd/runewarp-relay.service "${pkgdir}/usr/lib/systemd/system/runewarp-relay.service"
     }
@@ -48,7 +51,7 @@ class AurTest < Minitest::Test
     pkgdesc='Ingress tunneling platform for exposing local services over outbound QUIC'
     arch=('x86_64' 'aarch64')
     url='https://runewarp.com'
-    license=('Apache-2.0')
+    license=('MIT OR Apache-2.0')
     depends=('glibc' 'gcc-libs')
     makedepends=('cargo' 'git')
     conflicts=('runewarp-bin' 'runewarp-git')
@@ -79,29 +82,33 @@ class AurTest < Minitest::Test
       install -Dm755 target/release/runewarp "${pkgdir}/usr/bin/runewarp"
       install -Dm644 README.md "${pkgdir}/usr/share/doc/runewarp/README.md"
       install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/runewarp/CHANGELOG.md"
-      install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/runewarp/LICENSE"
+      install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/runewarp/LICENSE-APACHE"
+      install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/runewarp/LICENSE-MIT"
       install -Dm644 packaging/systemd/runewarp-endpoint.service "${pkgdir}/usr/lib/systemd/system/runewarp-endpoint.service"
       install -Dm644 packaging/systemd/runewarp-relay.service "${pkgdir}/usr/lib/systemd/system/runewarp-relay.service"
     }
   SH
 
-  # A release source from before the units existed: a 0.3.0 Cargo.toml and no packaging/systemd.
-  def unit_less_release_source(dir)
+  # A release source from before the units and the MIT license: a 0.3.0 Cargo.toml, one LICENSE
+  # and no packaging/systemd.
+  def older_release_source(dir)
     FileUtils.mkdir_p(dir)
     cargo_toml = File.read(File.join(REPO_ROOT, "Cargo.toml")).sub(/^version = "[^"]+"/, 'version = "0.3.0"')
     File.write(File.join(dir, "Cargo.toml"), cargo_toml)
+    File.write(File.join(dir, "LICENSE"), "Apache-2.0 License\n")
     dir
   end
 
-  def strip_unit_lines(pkgbuild)
-    pkgbuild.lines.reject { |line| line.include?("systemd") }.join
+  def older_pkgbuild(pkgbuild)
+    pkgbuild.lines.reject { |line| line.match?(/systemd|LICENSE-MIT|namcap|ln -s/) }.join
+      .gsub("LICENSE-APACHE", "LICENSE").sub("MIT OR Apache-2.0", "Apache-2.0")
   end
 
   # Manual Publish recovery renders from newer automation: the release source decides.
-  def test_render_follows_the_unit_less_contract_of_an_older_release_source
-    Dir.mktmpdir("aur-render-unit-less") do |dir|
+  def test_render_follows_the_contract_of_an_older_release_source
+    Dir.mktmpdir("aur-render-older") do |dir|
       manifest = write_manifest(dir, version: "0.3.0")
-      source = unit_less_release_source(File.join(dir, "source"))
+      source = older_release_source(File.join(dir, "source"))
 
       bin = Runewarp::Aur.render(
         package: "runewarp-bin", version: "0.3.0", manifest_path: manifest,
@@ -109,8 +116,8 @@ class AurTest < Minitest::Test
       )
       src = Runewarp::Aur.render(package: "runewarp", version: "0.3.0", commit: RELEASE_COMMIT, repo_root: source)
 
-      assert_equal(strip_unit_lines(EXPECTED_BIN_PKGBUILD), bin)
-      assert_equal(strip_unit_lines(EXPECTED_SOURCE_PKGBUILD), src)
+      assert_equal(older_pkgbuild(EXPECTED_BIN_PKGBUILD), bin)
+      assert_equal(older_pkgbuild(EXPECTED_SOURCE_PKGBUILD), src)
     end
   end
 

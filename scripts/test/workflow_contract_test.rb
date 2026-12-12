@@ -250,7 +250,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs LICENSE-APACHE LICENSE-MIT].each do |path|
       assert_includes(paths, path)
     end
     # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line
@@ -827,7 +827,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal([{ "cron" => "23 4 * * 0" }], triggers["schedule"])
     assert_equal(["main"], triggers.dig("push", "branches"))
     assert_equal(%w[docs/** AGENTS.md CONTRIBUTING.md GLOSSARY.md], triggers.dig("push", "paths-ignore"))
-    %w[README.md CHANGELOG.md LICENSE].each do |packaged|
+    %w[README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT].each do |packaged|
       refute(triggers.dig("push", "paths-ignore").any? { |pattern| File.fnmatch?(pattern, packaged, File::FNM_PATHNAME) }, "main pushes that change #{packaged} must rebuild the archives that package it")
     end
     assert_equal(%w[pull_request push schedule], triggers.keys.sort, "no dispatch: a dispatched run would check out main's automation")
@@ -1104,6 +1104,8 @@ class WorkflowContractTest < Minitest::Test
       Cargo.toml
       Cargo.lock
       build.rs
+      LICENSE-APACHE
+      LICENSE-MIT
       scripts/lib/runewarp/aur.rb
       scripts/publish-aur-package
       .github/workflows/aur-git.yml

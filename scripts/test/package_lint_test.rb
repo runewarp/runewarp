@@ -26,7 +26,7 @@ class PackageLintTest < Minitest::Test
     runewarp.x86_64: W: no-manual-page-for-binary runewarp
     runewarp.x86_64: E: no-changelogname-tag
     runewarp.x86_64: W: name-repeated-in-summary Runewarp
-    runewarp.x86_64: W: invalid-license Apache-2.0
+    runewarp.x86_64: W: invalid-license MIT OR Apache-2.0
     runewarp.x86_64: E: explicit-lib-dependency libgcc
     runewarp.x86_64: E: description-line-too-long Runewarp is an ingress tunneling platform.
      1 packages and 0 specfiles checked; 5 errors, 5 warnings, 0 filtered, 5 badness; has taken 0.5 s

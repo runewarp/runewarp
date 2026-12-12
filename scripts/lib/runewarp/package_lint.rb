@@ -9,8 +9,8 @@ module Runewarp
     module_function
 
     ACCEPTED_LINTIAN_TAGS = {
-      "copyright-file-contains-full-apache-2-license" => "the copyright file is the project LICENSE",
-      "copyright-not-using-common-license-for-apache2" => "the copyright file is the project LICENSE",
+      "copyright-file-contains-full-apache-2-license" => "the copyright file holds both project license texts",
+      "copyright-not-using-common-license-for-apache2" => "the copyright file holds both project license texts",
       "description-starts-with-package-name" => "the description is the Cargo.toml description",
       "extended-description-is-empty" => "the description is the Cargo.toml description",
       "synopsis-too-long" => "the description is the Cargo.toml description",
@@ -28,7 +28,7 @@ module Runewarp
       "no-changelogname-tag" => "the package ships CHANGELOG.md, not an RPM changelog",
       "unstripped-binary-or-object" => "archives and packages ship the same release binary bytes",
       "no-manual-page-for-binary" => "Runewarp ships --help, not manual pages",
-      "invalid-license" => "Apache-2.0 is the SPDX identifier, which rpmlint's list lacks",
+      "invalid-license" => "MIT OR Apache-2.0 is an SPDX expression, and rpmlint's list lacks SPDX identifiers",
       "explicit-lib-dependency" => "the libgcc dependency comes from the binary's DT_NEEDED"
     }.freeze
 

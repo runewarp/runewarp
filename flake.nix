@@ -69,7 +69,10 @@
           meta = {
             description = cargoToml.package.description;
             homepage = cargoToml.package.homepage;
-            license = pkgs.lib.licenses.asl20;
+            license = with pkgs.lib.licenses; [
+              mit
+              asl20
+            ];
             mainProgram = "runewarp";
             platforms = systems;
           };

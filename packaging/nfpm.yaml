@@ -8,7 +8,7 @@ section: net
 priority: optional
 maintainer: Runewarp Maintainers <maintainers@runewarp.com>
 homepage: https://runewarp.com
-license: Apache-2.0
+license: MIT OR Apache-2.0
 rpm_release: "1"
 rpm:
   packager: Runewarp Maintainers <maintainers@runewarp.com>

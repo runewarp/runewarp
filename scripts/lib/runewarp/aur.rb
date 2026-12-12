@@ -22,7 +22,6 @@ module Runewarp
       "runewarp" => "packaging/aur/runewarp/PKGBUILD.erb"
     }.freeze
     HOMEPAGE = "https://runewarp.com"
-    LICENSE = "Apache-2.0"
     GIT_URL = "https://github.com/runewarp/runewarp.git"
     COMMIT_AUTHOR_NAME = "Runewarp Maintainers"
     COMMIT_AUTHOR_EMAIL = "maintainers@runewarp.com"
@@ -113,9 +112,11 @@ module Runewarp
       pkgdesc = Homebrew.normalize_description(ReleaseArchives.cargo_description(repo_root))
       Core.die("pkgdesc cannot contain single quotes: #{pkgdesc.inspect}") if pkgdesc.include?("'")
       homepage = HOMEPAGE
-      license = LICENSE
-      # repo_root is the release source: an older release keeps its unit-less recipe.
-      systemd_units = ReleaseContract.for_source(repo_root).systemd_units.keys
+      # repo_root is the release source: an older release keeps its unit-less, Apache-only recipe.
+      contract = ReleaseContract.for_source(repo_root)
+      license = contract.license
+      license_files = contract.license_files.keys
+      systemd_units = contract.systemd_units.keys
 
       if pkg == "runewarp-bin"
         base = url_base.to_s.strip.sub(%r{/+\z}, "")

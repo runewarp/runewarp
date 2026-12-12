@@ -42,13 +42,22 @@ class ReleaseArchivesTest < Minitest::Test
       description = "Runewarp test description."
     TOML
     File.write(File.join(@source, "Cargo.lock"), "# lockfile for #{version}\n")
-    File.write(File.join(@source, "LICENSE"), "Apache-2.0 License\n")
+    write_licenses(version)
     File.write(File.join(@source, "README.md"), "# Runewarp — ingress\n")
     File.write(File.join(@source, "CHANGELOG.md"), "# Changelog\n")
     FileUtils.mkdir_p(File.join(@source, "packaging"))
-    FileUtils.cp(File.join(REPO_ROOT, "packaging", "nfpm.yaml"), File.join(@source, "packaging", "nfpm.yaml"))
+    nfpm = File.read(File.join(REPO_ROOT, "packaging", "nfpm.yaml"))
+    nfpm = nfpm.sub(/^license: .*$/, "license: Apache-2.0") if version.start_with?("0.3.")
+    File.write(File.join(@source, "packaging", "nfpm.yaml"), nfpm)
     FileUtils.mkdir_p(File.join(@source, "packaging", "systemd"))
     UNITS.each { |unit| File.write(File.join(@source, "packaging", "systemd", unit), unit_text(unit)) }
+  end
+
+  # One LICENSE before 0.4.0, then both license files.
+  def write_licenses(version)
+    FileUtils.rm_f(Dir.glob(File.join(@source, "LICENSE*")))
+    licenses = version.start_with?("0.3.") ? { "LICENSE" => "Apache-2.0 License\n" } : { "LICENSE-APACHE" => "Apache-2.0 License\n", "LICENSE-MIT" => "MIT License\n" }
+    licenses.each { |name, text| File.write(File.join(@source, name), text) }
   end
 
   def unit_text(unit)
@@ -578,6 +587,77 @@ class ReleaseArchivesTest < Minitest::Test
     assert_includes(result.stderr, "packaging/systemd holds unexpected runewarp@.service")
   end
 
+  def package_file(out, name, path)
+    require "base64"
+    file = JSON.parse(File.read(File.join(out, name)))["files"].find { |entry| entry["dst"] == path }
+    file&.merge("bytes" => Base64.strict_decode64(file["bytes"]))
+  end
+
+  def test_a_dual_licensed_release_ships_both_license_files_in_every_archive_and_package
+    out = File.join(@temp_dir, "v040-dist")
+    result, commit = package_v040_release!(out)
+    assert(result.success?, result.stderr)
+
+    V040_TARGETS.each do |target|
+      root = "runewarp-#{V040}-#{target}"
+      licenses = tar_entries(File.join(out, "#{root}.tar.gz")).select { |entry| entry[:name].include?("LICENSE") }
+      assert_equal(
+        [["#{root}/LICENSE-APACHE", 0o644, "Apache-2.0 License\n"], ["#{root}/LICENSE-MIT", 0o644, "MIT License\n"]],
+        licenses.map { |entry| entry.values_at(:name, :mode, :data) }
+      )
+    end
+
+    rpm = JSON.parse(File.read(File.join(out, "runewarp-#{V040}-1.x86_64.rpm")))
+    assert_equal("MIT OR Apache-2.0", rpm["license"])
+    assert_equal(
+      [["/usr/share/licenses/runewarp/LICENSE-APACHE", "license"], ["/usr/share/licenses/runewarp/LICENSE-MIT", "license"]],
+      rpm["files"].select { |file| file["dst"].include?("licenses") }.map { |file| file.values_at("dst", "type") }
+    )
+    assert_equal("MIT License\n", package_file(out, "runewarp-#{V040}-1.x86_64.rpm", "/usr/share/licenses/runewarp/LICENSE-MIT")["bytes"])
+
+    deb = JSON.parse(File.read(File.join(out, "runewarp_#{V040}_amd64.deb")))
+    assert_equal("MIT OR Apache-2.0", deb.dig("deb", "fields", "License"))
+    refute(deb["files"].any? { |file| file["dst"].include?("LICENSE") })
+    assert_equal(<<~TEXT, package_file(out, "runewarp_#{V040}_amd64.deb", "/usr/share/doc/runewarp/copyright")["bytes"])
+      Runewarp is licensed under either of the Apache License, Version 2.0 or the MIT license, at your option. Both texts follow.
+
+      Apache-2.0 License
+
+      MIT License
+    TEXT
+
+    verified = verify_v040(out, commit)
+    assert(verified.success?, verified.stderr)
+    assert_includes(verified.stderr, "Release contract: dual_license")
+  end
+
+  def test_an_older_release_ships_its_one_license
+    out = package!(File.join(@temp_dir, "dist"))
+
+    assert_equal("Apache-2.0", JSON.parse(File.read(File.join(out, "runewarp-#{VERSION}-1.x86_64.rpm")))["license"])
+    assert_equal("Apache-2.0 License\n", package_file(out, "runewarp_#{VERSION}_amd64.deb", "/usr/share/doc/runewarp/copyright")["bytes"])
+    license = package_file(out, "runewarp-#{VERSION}-1.x86_64.rpm", "/usr/share/licenses/runewarp/LICENSE")
+    assert_equal(["license", "Apache-2.0 License\n"], license.values_at("type", "bytes"))
+  end
+
+  def test_verify_rejects_a_dual_licensed_package_with_a_changed_license
+    require "base64"
+    {
+      "runewarp_#{V040}_amd64.deb" => "usr/share/doc/runewarp/copyright",
+      "runewarp-#{V040}-1.x86_64.rpm" => "usr/share/licenses/runewarp/LICENSE-MIT"
+    }.each do |name, path|
+      out = File.join(@temp_dir, "dist-#{name}")
+      _, commit = package_v040_release!(out)
+      mutate_package(out, name, version: V040) do |data|
+        data["files"].find { |file| file["dst"] == "/#{path}" }["bytes"] = Base64.strict_encode64("Apache-2.0 License\n")
+      end
+
+      result = verify_v040(out, commit)
+      refute(result.success?)
+      assert_includes(result.stderr, "#{name}: #{path} differs from the release source")
+    end
+  end
+
   def test_executable_mode_survives_extraction
     out = package!(File.join(@temp_dir, "dist"))
     extract = File.join(@temp_dir, "extract")
@@ -773,7 +853,7 @@ class ReleaseArchivesTest < Minitest::Test
   end
 
   def rewrite_manifest(out, version: VERSION)
-    manifest = asset_names(version: version).map { |name| "#{Digest::SHA256.file(File.join(out, name)).hexdigest}  #{name}\n" }.join
+    manifest = Dir.children(out).sort.reject { |name| name.end_with?("-sha256sums.txt") }.map { |name| "#{Digest::SHA256.file(File.join(out, name)).hexdigest}  #{name}\n" }.join
     File.write(File.join(out, "runewarp-#{version}-sha256sums.txt"), manifest)
   end
 
@@ -1527,6 +1607,51 @@ class ReleaseArchivesTest < Minitest::Test
     result = verify_published(out, repo_root: unit_less_source)
     refute(result.success?)
     assert_includes(result.stderr, "systemd units runewarp-endpoint.service, runewarp-relay.service, expected none")
+  end
+
+  def rewrite_archive_licenses(out, version, target, licenses)
+    path = File.join(out, archive_name(target, version: version))
+    entries = tar_entries(path)
+    data = ->(name) { entries.find { |entry| entry[:name] == "runewarp-#{version}-#{target}/#{name}" }&.fetch(:data) }
+    docs = %w[CHANGELOG.md README.md].to_h { |name| [name, data.(name)] }.merge(licenses)
+    units = UNITS.to_h { |unit| [unit, data.("systemd/#{unit}")] }.compact
+    File.binwrite(path, Runewarp::ReleaseArchives.archive_bytes(version, target, data.("runewarp"), docs, COMMIT_TIME, units))
+    rewrite_manifest(out, version: version)
+  end
+
+  # The macOS tarball carries the license files too, so every published tarball is checked.
+  def test_verify_published_packages_checks_the_license_files_of_every_tarball
+    out = File.join(@temp_dir, "v040-dist")
+    result, = package_v040_release!(out)
+    assert(result.success?, result.stderr)
+    both = { "LICENSE-APACHE" => "Apache-2.0 License\n", "LICENSE-MIT" => "MIT License\n" }
+    target = "aarch64-apple-darwin"
+    verify_release = -> { verify_published_tag("v#{V040}", "--target", "x86_64-unknown-linux-gnu", env: fake_gh_release(out)) }
+
+    accepted = verify_release.()
+    assert(accepted.success?, accepted.stderr)
+
+    {
+      { "LICENSE" => "Apache-2.0 License\n" } => "license files LICENSE, expected LICENSE-APACHE, LICENSE-MIT",
+      both.except("LICENSE-MIT") => "license files LICENSE-APACHE, expected LICENSE-APACHE, LICENSE-MIT",
+      both.merge("LICENSE-MIT" => "Other\n") => "LICENSE-MIT differs from the release source"
+    }.each do |licenses, message|
+      rewrite_archive_licenses(out, V040, target, licenses)
+
+      rejected = verify_release.()
+      refute(rejected.success?)
+      assert_includes(rejected.stderr, "#{archive_name(target, version: V040)}: #{message}")
+    end
+  end
+
+  def test_verify_published_packages_rejects_both_license_files_in_an_older_release
+    install_fake_release_download
+    out = package!(File.join(@temp_dir, "dist"))
+    rewrite_archive_licenses(out, VERSION, "x86_64-unknown-linux-gnu", { "LICENSE-APACHE" => "Apache-2.0 License\n", "LICENSE-MIT" => "MIT License\n" })
+
+    result = verify_published(out)
+    refute(result.success?)
+    assert_includes(result.stderr, "license files LICENSE-APACHE, LICENSE-MIT, expected LICENSE")
   end
 
   def test_verify_published_packages_rejects_a_unit_at_another_path_in_a_tarball

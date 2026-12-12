@@ -17,6 +17,7 @@ class SystemdSmokeTest < Minitest::Test
     @log = File.join(@temp_dir, "docker.log")
     FileUtils.mkdir_p([@bin_dir, @dist, File.join(@source, "packaging", "systemd")])
     File.write(File.join(@source, "Cargo.toml"), "[package]\nname = \"runewarp\"\nversion = \"#{VERSION}\"\n")
+    File.write(File.join(@source, "LICENSE"), "Apache-2.0 License\n")
     %w[runewarp-endpoint.service runewarp-relay.service].each do |unit|
       FileUtils.cp(File.join(REPO_ROOT, "packaging", "systemd", unit), File.join(@source, "packaging", "systemd", unit))
     end

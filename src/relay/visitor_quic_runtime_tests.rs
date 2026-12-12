@@ -1,5 +1,6 @@
 //! QUIC Visitors end to end: a real Quinn client, the Relay and Endpoint runtimes, and a real
-//! Quinn server as the Service's backend. Programmatic limits stand in for the fixed ones.
+//! Quinn server as the Service's backend. Both runtimes load their operator config from files;
+//! programmatic limits stand in for the fixed ones.
 //!
 //! Two races cannot be forced from out here, so `tunnel::tests::associations` covers them on real
 //! Tunnel connections: a reject that arrives late, and datagrams that overtake their open.
@@ -17,10 +18,7 @@ use super::visitor_quic::{AssociationTableLimits, VisitorAssociations};
 use super::{Relay, RelayBindConfig};
 use crate::endpoint::{EndpointStreamBudget, VisitorQuicLimits};
 use crate::tunnel::AssociationLimits;
-use crate::{
-    PublicHostname, RelayAdmission, RelayAuthorization, RelayHostname, RelayTunnelConfig,
-    ShutdownMode, VisitorProtocols,
-};
+use crate::{RelayAdmission, RelayAuthorization, ShutdownMode};
 
 const APP: &str = "app.example.test";
 const STEP: Duration = Duration::from_secs(20);
@@ -62,20 +60,24 @@ impl Runtimes {
         std::fs::write(directory.path().join("identity.key"), identity.to_pem()).unwrap();
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         std::fs::write(directory.path().join("relay.crt"), certificate.cert.pem()).unwrap();
-
-        let hostname = RelayHostname::try_from("localhost").unwrap();
-        let authorization = RelayAuthorization::from_static_tunnels(
-            &hostname,
-            &[RelayTunnelConfig {
-                id: None,
-                public_hostnames: vec![PublicHostname::try_from(APP).unwrap().into()],
-                authorized_endpoint_identities: vec![identity.endpoint_identity()],
-                http_redirect: true,
-                visitor_networks: None,
-                visitor_protocols: VisitorProtocols::TlsAndQuic,
-            }],
+        std::fs::write(
+            directory.path().join("relay.key"),
+            certificate.signing_key.serialize_pem(),
         )
         .unwrap();
+        let relay_toml = directory.path().join("relay.toml");
+        std::fs::write(
+            &relay_toml,
+            format!(
+                "hostname = \"localhost\"\ncert-file = \"relay.crt\"\nkey-file = \"relay.key\"\n\n[[tunnel]]\nvisitor-hostnames = [\"{APP}\"]\nallow-hosts = [\"{}\"]\nvisitor-protocols = [\"tls\", \"quic\"]\n",
+                identity.endpoint_identity()
+            ),
+        )
+        .unwrap();
+        let relay_config = crate::load_relay_config(&relay_toml).unwrap();
+        let hostname = relay_config.hostname.clone();
+        let authorization =
+            RelayAuthorization::from_static_tunnels(&hostname, &relay_config.tunnels).unwrap();
         let bind = tokio::net::lookup_host(("localhost", 0))
             .await
             .unwrap()

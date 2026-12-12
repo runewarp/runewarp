@@ -1,0 +1,26 @@
+# PROTOTYPE, throwaway (#553). Not part of the Core crate: its own workspace, never merged.
+[package]
+name = "browser-endpoint-prototype"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+runewarp = { path = "../.." }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.22.1"
+bytes = "1.10"
+http = "1.4.2"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# Exposes the negotiated key exchange group, as Core's dev-dependencies do.
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["__rustls-post-quantum-test"] }
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1.0.150"
+sha2 = "0.11.0"
+time = "0.3.47"
+tokio = { version = "1.52.3", features = ["full"] }
+web-transport-quinn = "=0.14.0"
+rind-rustls = "=0.23.3"

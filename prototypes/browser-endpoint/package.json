@@ -1,0 +1,7 @@
+{
+  "name": "browser-endpoint-prototype",
+  "private": true,
+  "type": "module",
+  "scripts": { "prototype": "./run" },
+  "dependencies": { "playwright-core": "1.66.0" }
+}

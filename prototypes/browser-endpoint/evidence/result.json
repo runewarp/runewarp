@@ -1,0 +1,950 @@
+{
+  "chrome": "159.0.8154.58",
+  "os": "Darwin 27.2.0",
+  "checks": [
+    "the identity key is not extractable",
+    "Core mTLS refuses the browser",
+    "wrong path and wrong Origin are refused at CONNECT",
+    "a valid proof gets the first snapshot",
+    "denied, nothing placed: random signature",
+    "denied, nothing placed: key that is not enrolled",
+    "denied, nothing placed: proof for another role",
+    "denied, nothing placed: proof naming another Relay",
+    "denied, nothing placed: proof replayed from another session",
+    "denied, nothing placed: proof forwarded by another Relay",
+    "denied, nothing placed: no proof",
+    "the Relay admitted only the victim",
+    "datagrams sent before a proof were dropped",
+    "real unreliable transport",
+    "Relay-opened stream both ways",
+    "a third Endpoint stream is rejected, not queued",
+    "datagram at the browser ceiling arrives, one byte more does not",
+    "datagram at the Relay ceiling reaches the browser",
+    "unknown datagram context is dropped",
+    "drain then close 0",
+    "inner link completes",
+    "inner TLS policy",
+    "reliable exchange",
+    "unreliable exchange",
+    "peer saw mTLS, no SNI",
+    "unknown destination is unavailable",
+    "a lying Relay fails the pin",
+    "positive control: the impostor works when it is the pinned peer",
+    "the peer refuses a caller it did not pin",
+    "one Relay capture holds the link",
+    "Relay capture holds no inner plaintext",
+    "positive control: the same capture path does show an unencrypted datagram"
+  ],
+  "core": "WebTransportError: Opening handshake failed.",
+  "coreEvents": [
+    {
+      "event": "core-handshake",
+      "outcome": "Err(\"the cryptographic handshake failed: error 116: peer sent no certificates\")"
+    }
+  ],
+  "refusedPath": "WebTransportError: Opening handshake failed.",
+  "refusedOrigin": "WebTransportError: Opening handshake failed.",
+  "admission": {
+    "random signature": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "key that is not enrolled": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "proof for another role": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "proof naming another Relay": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "victim": {
+      "generation": "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
+      "type": "snapshot"
+    },
+    "proof replayed from another session": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "proof forwarded by another Relay": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    },
+    "no proof": {
+      "line": "ended",
+      "closed": {
+        "code": 1,
+        "reason": "denied"
+      },
+      "stream": "none",
+      "datagrams": {
+        "probe": 0,
+        "link": 0,
+        "other": 0
+      }
+    }
+  },
+  "carrier": {
+    "reliability": "supports-unreliable",
+    "maxDatagramSizeAtOpen": 1211,
+    "first": {
+      "generation": "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
+      "type": "snapshot"
+    },
+    "visitor": {
+      "kind": 1,
+      "payload": "visitor bytes",
+      "relayGot": "browser reply"
+    },
+    "unknownKind": "Err(\"read error: RESET_STREAM: 0\")",
+    "thirdStream": "NetworkError: Failed to create bidirectional stream.",
+    "streamStall": {
+      "writtenBeforeStall": 1638400,
+      "relayRead": 1638400
+    },
+    "upstream": [
+      {
+        "size": 1211,
+        "write": "resolved",
+        "echoed": true
+      },
+      {
+        "size": 1212,
+        "write": "resolved",
+        "echoed": false
+      },
+      {
+        "size": 1211,
+        "write": "resolved",
+        "echoed": true
+      }
+    ],
+    "downstream": {
+      "at_max": "Ok(())",
+      "max": 1421,
+      "over": "Err(\"send datagram error: datagram too large\")",
+      "type": "lab",
+      "largestReceived": 1421
+    },
+    "floodWithoutReady": {
+      "sent": 5000,
+      "desiredSize": -4999,
+      "ms": 303,
+      "arrived": 5000
+    },
+    "floodWithReady": {
+      "sent": 5000,
+      "desiredSize": 0,
+      "ms": 310,
+      "arrived": 5000
+    },
+    "floodFromRelay": {
+      "sent": 5000,
+      "arrived": 1014
+    },
+    "maxDatagramSizeAfterTraffic": 1211,
+    "counters": {
+      "forwarded": 0,
+      "probes": 10003,
+      "returned": 0,
+      "too_big": 0,
+      "type": "lab",
+      "unknown": 1
+    },
+    "drain": {
+      "type": "drain"
+    },
+    "closed": {
+      "code": 0,
+      "reason": "drained"
+    }
+  },
+  "ceilings": {
+    "IPv4, 8-byte CID": 1211,
+    "IPv4, 4-byte CID": 1215,
+    "IPv4, 16-byte CID": 1203,
+    "IPv4, 20-byte CID": 1199,
+    "IPv6, 8-byte CID": 1211
+  },
+  "link": {
+    "admitted": "snapshot",
+    "opened": {
+      "context": 2,
+      "native_floor": 1242,
+      "relay_ceiling": 1421,
+      "relay_ceiling_at_open": 1295,
+      "type": "accept",
+      "wait_ms": 0
+    },
+    "wasmLoadMs": 30,
+    "browserCeiling": 1211,
+    "link": {
+      "alpn": "h3",
+      "datagram_ok": true,
+      "handshake_ms": 20,
+      "kx": "X25519MLKEM768",
+      "largest_packet": 1210,
+      "max_udp_from_peer": 1384,
+      "max_udp_from_peer_error": "<nil>",
+      "max_udp_round_trip": 1171,
+      "packet_size": 1210,
+      "packets_sent": 338,
+      "peer_claimed_max_udp": 1384,
+      "receive_queue_drops": 0,
+      "stream_bytes": 262166,
+      "stream_ms": 34,
+      "stream_ok": true,
+      "tls": "TLS 1.3",
+      "udp_1200_error": "DATAGRAM frame too large",
+      "unknown_service": "stream 8 canceled by remote with error code 91141958510811",
+      "webcrypto_signatures": 2,
+      "dropped_too_big": 0
+    },
+    "relay": {
+      "forwarded": 338,
+      "probes": 0,
+      "returned": 218,
+      "too_big": 3,
+      "type": "lab",
+      "unknown": 0
+    },
+    "drain": {
+      "type": "drain"
+    }
+  },
+  "unknownIdentity": {
+    "admitted": "snapshot",
+    "opened": {
+      "code": "unavailable",
+      "type": "reject"
+    },
+    "wasmLoadMs": 30
+  },
+  "wrongPin": {
+    "admitted": "snapshot",
+    "opened": {
+      "context": 2,
+      "native_floor": 1242,
+      "relay_ceiling": 1421,
+      "relay_ceiling_at_open": 1295,
+      "type": "accept",
+      "wait_ms": 0
+    },
+    "wasmLoadMs": 30,
+    "browserCeiling": 1211,
+    "link": {
+      "error": "link handshake: CRYPTO_ERROR 0x12a (local): pinned identity mismatch",
+      "largest_packet": 1210,
+      "packets_sent": 4,
+      "receive_queue_drops": 0,
+      "webcrypto_signatures": 1,
+      "dropped_too_big": 0
+    },
+    "relay": {
+      "forwarded": 4,
+      "probes": 0,
+      "returned": 3,
+      "too_big": 0,
+      "type": "lab",
+      "unknown": 0
+    },
+    "drain": {
+      "type": "drain"
+    }
+  },
+  "impostorPinned": {
+    "admitted": "snapshot",
+    "opened": {
+      "context": 2,
+      "native_floor": 1242,
+      "relay_ceiling": 1421,
+      "relay_ceiling_at_open": 1295,
+      "type": "accept",
+      "wait_ms": 0
+    },
+    "wasmLoadMs": 30,
+    "browserCeiling": 1211,
+    "link": {
+      "alpn": "h3",
+      "datagram_ok": true,
+      "handshake_ms": 6,
+      "kx": "X25519MLKEM768",
+      "largest_packet": 1210,
+      "max_udp_from_peer": 1384,
+      "max_udp_from_peer_error": "<nil>",
+      "max_udp_round_trip": 1171,
+      "packet_size": 1210,
+      "packets_sent": 333,
+      "peer_claimed_max_udp": 1384,
+      "receive_queue_drops": 0,
+      "stream_bytes": 262166,
+      "stream_ms": 39,
+      "stream_ok": true,
+      "tls": "TLS 1.3",
+      "udp_1200_error": "DATAGRAM frame too large",
+      "unknown_service": "stream 8 canceled by remote with error code 91141958510811",
+      "webcrypto_signatures": 2,
+      "dropped_too_big": 0
+    },
+    "relay": {
+      "forwarded": 333,
+      "probes": 0,
+      "returned": 216,
+      "too_big": 3,
+      "type": "lab",
+      "unknown": 0
+    },
+    "drain": {
+      "type": "drain"
+    }
+  },
+  "wrongCaller": {
+    "admitted": "snapshot",
+    "opened": {
+      "context": 2,
+      "native_floor": 1242,
+      "relay_ceiling": 1421,
+      "relay_ceiling_at_open": 1295,
+      "type": "accept",
+      "wait_ms": 0
+    },
+    "wasmLoadMs": 30,
+    "browserCeiling": 1211,
+    "link": {
+      "alpn": "h3",
+      "error": "CRYPTO_ERROR 0x131 (remote): invalid peer certificate: ApplicationVerificationFailure",
+      "handshake_ms": 6,
+      "kx": "X25519MLKEM768",
+      "largest_packet": 1210,
+      "packet_size": 1210,
+      "packets_sent": 6,
+      "receive_queue_drops": 0,
+      "tls": "TLS 1.3",
+      "webcrypto_signatures": 2,
+      "dropped_too_big": 0
+    },
+    "relay": {
+      "forwarded": 6,
+      "probes": 0,
+      "returned": 6,
+      "too_big": 0,
+      "type": "lab",
+      "unknown": 0
+    },
+    "drain": {
+      "type": "drain"
+    }
+  },
+  "captureBytes": 561680,
+  "events": {
+    "peer": [
+      {
+        "addr": "127.0.0.1:64705",
+        "cert": "wDNEeBUS1QQJpiNaTJhHlT1p8jz6RPmCoWT1aymBAaY=",
+        "event": "listening",
+        "extra": {
+          "caller": "rw18pl8f8qhjylm8wrk0dlgz9943d6yauaa3wd7gcsg9dra7av8rdgs7u9qyw",
+          "digest": "5352da95d6946ff03e552884a379249c6c73f243611d578d9e0807204a800edb",
+          "identity": "rw12dfd49wkj3hlq0j49zz2x7fyn3k88ujrvyw40rv7pqrjqj5qpmdsyg965y"
+        }
+      },
+      {
+        "event": "link",
+        "tls": {
+          "alpn": "h3",
+          "client_cert": true,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "bytes": 262166,
+        "event": "flow",
+        "transport": "tcp"
+      },
+      {
+        "event": "flow-refused",
+        "header": {
+          "service": "other",
+          "transport": "tcp"
+        }
+      },
+      {
+        "datagrams": 3,
+        "event": "flow",
+        "transport": "udp"
+      },
+      {
+        "error": "connection error: closed by peer: 256",
+        "event": "link-ended"
+      },
+      {
+        "error": "the cryptographic handshake failed: error 49: invalid peer certificate: ApplicationVerificationFailure",
+        "event": "link-refused"
+      }
+    ],
+    "impostor": [
+      {
+        "addr": "127.0.0.1:58901",
+        "cert": "krzRHJ9g2D+10mC4ZCAc5WbC9s2JFZAlq8okFvBHPbU=",
+        "event": "listening",
+        "extra": {
+          "caller": "rw18pl8f8qhjylm8wrk0dlgz9943d6yauaa3wd7gcsg9dra7av8rdgs7u9qyw",
+          "digest": "686e609dc9c8fd08b3a631e845bb558300dedb5b89cacc6a1e40f2d53047d1ab",
+          "identity": "rw1dphxp8wfer7s3vaxx85ytw64svqdak6m389vc6s7gred2vz86x4sd02dnd"
+        }
+      },
+      {
+        "error": "aborted by peer: the cryptographic handshake failed: error 42",
+        "event": "link-refused"
+      },
+      {
+        "event": "link",
+        "tls": {
+          "alpn": "h3",
+          "client_cert": true,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "bytes": 262166,
+        "event": "flow",
+        "transport": "tcp"
+      },
+      {
+        "event": "flow-refused",
+        "header": {
+          "service": "other",
+          "transport": "tcp"
+        }
+      },
+      {
+        "datagrams": 3,
+        "event": "flow",
+        "transport": "udp"
+      },
+      {
+        "error": "connection error: closed by peer: 256",
+        "event": "link-ended"
+      }
+    ],
+    "relay": [
+      {
+        "addr": "127.0.0.1:49303",
+        "cert": "fSCgv14lfc2OYK2dmvwPCXJafxk92f0UdZXDV00joEk=",
+        "event": "listening",
+        "extra": null
+      },
+      {
+        "event": "handshake",
+        "id": 0,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 0,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/other"
+      },
+      {
+        "event": "connect-refused",
+        "id": 0
+      },
+      {
+        "event": "handshake",
+        "id": 1,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 1,
+        "origin": "http://127.0.0.1:52683",
+        "path": "/v1/tunnel"
+      },
+      {
+        "event": "connect-refused",
+        "id": 1
+      },
+      {
+        "event": "handshake",
+        "id": 2,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 2,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 2,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 3,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 3,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 3,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 4,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 4,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 4,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 5,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 5,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 5,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 6,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 6,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 6,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 7,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 7,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 7,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=",
+        "event": "closed",
+        "id": 6,
+        "run": "connection lost"
+      },
+      {
+        "event": "handshake",
+        "id": 8,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 8,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 8,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 9,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 9,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 10,
+        "event": "admission",
+        "id": 9,
+        "timed_out": true
+      },
+      {
+        "event": "handshake",
+        "id": 10,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 10,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 10,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 10,
+        "run": null
+      },
+      {
+        "event": "handshake",
+        "id": 11,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 11,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 11,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 11,
+        "run": null
+      },
+      {
+        "event": "handshake",
+        "id": 12,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 12,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 12,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=",
+        "event": "closed",
+        "id": 12,
+        "run": "connection lost"
+      },
+      {
+        "event": "handshake",
+        "id": 13,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:49303",
+        "event": "connect",
+        "id": 13,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 13,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 13,
+        "run": null
+      }
+    ],
+    "lying relay": [
+      {
+        "addr": "127.0.0.1:50118",
+        "cert": "BWplWNhUN+oGsyJUxkT19Gw8KfAcBCtsmYiMOSvZk3U=",
+        "event": "listening",
+        "extra": null
+      },
+      {
+        "event": "handshake",
+        "id": 0,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:50118",
+        "event": "connect",
+        "id": 0,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": false,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 0,
+        "timed_out": false
+      },
+      {
+        "event": "handshake",
+        "id": 1,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:50118",
+        "event": "connect",
+        "id": 1,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 1,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 1,
+        "run": null
+      },
+      {
+        "event": "handshake",
+        "id": 2,
+        "tls": {
+          "alpn": "h3",
+          "client_cert": false,
+          "kx": "X25519MLKEM768",
+          "sni": null
+        }
+      },
+      {
+        "authority": "127.0.0.1:50118",
+        "event": "connect",
+        "id": 2,
+        "origin": "http://127.0.0.1:52682",
+        "path": "/v1/tunnel"
+      },
+      {
+        "admitted": true,
+        "dropped_before_proof": 0,
+        "event": "admission",
+        "id": 2,
+        "timed_out": false
+      },
+      {
+        "close": "webtransport error: closed: code=0 reason=drained",
+        "event": "closed",
+        "id": 2,
+        "run": null
+      }
+    ]
+  }
+}

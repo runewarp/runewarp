@@ -1,0 +1,10 @@
+#!/bin/sh
+# PROTOTYPE for #553, throwaway. Needs Rust, Go 1.27, Node and Google Chrome.
+set -eu
+cd "$(dirname "$0")"
+npm ci --ignore-scripts --silent
+cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" page/
+(cd inner && GOOS=js GOARCH=wasm go build -p 4 -trimpath -ldflags='-s -w' -o ../page/link.wasm .)
+CARGO_TARGET_DIR="$PWD/target" cargo build --locked -j 4
+rm -rf out
+node run.mjs

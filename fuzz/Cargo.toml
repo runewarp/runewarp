@@ -1,0 +1,30 @@
+[package]
+name = "runewarp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+runewarp = { path = ".." }
+
+# Keep the fuzz crate out of any workspace above it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "quic_initial"
+path = "fuzz_targets/quic_initial.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shared_socket_classifier"
+path = "fuzz_targets/shared_socket_classifier.rs"
+test = false
+doc = false
+bench = false

@@ -131,32 +131,72 @@ where
             .map_err(ClientHelloError::Io)?;
 
         match acceptor.accept() {
-            Ok(Some(accepted)) => {
-                let server_name = accepted
-                    .client_hello()
-                    .server_name()
-                    .ok_or(ClientHelloError::MissingSni)?
-                    .to_owned();
-                let public_hostname = PublicHostname::from_visitor(&server_name)
-                    .map_err(|_| ClientHelloError::InvalidSni)?;
-                let alpn_protocols = accepted
-                    .client_hello()
-                    .alpn()
-                    .into_iter()
-                    .flatten()
-                    .map(|protocol| protocol.to_vec())
-                    .collect();
-
-                return Ok(ParsedClientHello {
-                    buffered_bytes,
-                    public_hostname,
-                    alpn_protocols,
-                });
-            }
+            Ok(Some(accepted)) => return parsed_client_hello(&accepted, buffered_bytes),
             Ok(None) => {}
             Err((_error, _alert)) => return Err(ClientHelloError::InvalidTls),
         }
     }
+}
+
+/// TLS record header for a handshake record. rustls reads QUIC's TLS 1.3 ClientHello the same way
+/// whatever legacy record version precedes it.
+const HANDSHAKE_RECORD_HEADER: [u8; 3] = [0x16, 0x03, 0x01];
+const MAX_RECORD_PAYLOAD: usize = 16 * 1024;
+
+/// Reads a ClientHello handshake message that arrived in QUIC CRYPTO frames.
+///
+/// QUIC carries TLS handshake messages without TLS records, so this frames the message as
+/// handshake records and hands them to the same rustls `Acceptor` the TCP path uses. The result
+/// buffers no bytes: QUIC datagrams are forwarded whole, not replayed from this message.
+pub(crate) fn parse_client_hello_message(
+    message: &[u8],
+) -> Result<ParsedClientHello, ClientHelloError> {
+    if message.len() > CLIENT_HELLO_BUFFER_LIMIT {
+        return Err(ClientHelloError::TooLong {
+            limit: CLIENT_HELLO_BUFFER_LIMIT,
+        });
+    }
+    let mut records = Vec::with_capacity(message.len() + 2 * HANDSHAKE_RECORD_HEADER.len() + 4);
+    for chunk in message.chunks(MAX_RECORD_PAYLOAD) {
+        records.extend_from_slice(&HANDSHAKE_RECORD_HEADER);
+        let length = u16::try_from(chunk.len()).map_err(|_| ClientHelloError::InvalidTls)?;
+        records.extend_from_slice(&length.to_be_bytes());
+        records.extend_from_slice(chunk);
+    }
+    let mut acceptor = Acceptor::default();
+    let mut cursor = Cursor::new(records.as_slice());
+    while cursor.position() < records.len() as u64 {
+        acceptor
+            .read_tls(&mut cursor)
+            .map_err(|_| ClientHelloError::InvalidTls)?;
+    }
+    match acceptor.accept() {
+        Ok(Some(accepted)) => parsed_client_hello(&accepted, Vec::new()),
+        Ok(None) | Err(_) => Err(ClientHelloError::InvalidTls),
+    }
+}
+
+fn parsed_client_hello(
+    accepted: &rustls::server::Accepted,
+    buffered_bytes: Vec<u8>,
+) -> Result<ParsedClientHello, ClientHelloError> {
+    let client_hello = accepted.client_hello();
+    let server_name = client_hello
+        .server_name()
+        .ok_or(ClientHelloError::MissingSni)?;
+    let public_hostname =
+        PublicHostname::from_visitor(server_name).map_err(|_| ClientHelloError::InvalidSni)?;
+    let alpn_protocols = client_hello
+        .alpn()
+        .into_iter()
+        .flatten()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    Ok(ParsedClientHello {
+        buffered_bytes,
+        public_hostname,
+        alpn_protocols,
+    })
 }
 
 #[cfg(test)]
@@ -181,8 +221,8 @@ mod tests {
     use crate::hostname::PublicHostname;
 
     use super::{
-        CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, read_client_hello,
-        read_client_hello_with_timeout,
+        CLIENT_HELLO_BUFFER_LIMIT, ClientHelloError, ParsedClientHello, parse_client_hello_message,
+        read_client_hello, read_client_hello_with_timeout,
     };
 
     #[tokio::test(start_paused = true)]
@@ -290,6 +330,40 @@ mod tests {
                 limit: CLIENT_HELLO_BUFFER_LIMIT
             }
         ));
+    }
+
+    #[test]
+    fn reads_a_quic_client_hello_message_into_the_parsed_client_hello() {
+        let message = crate::quic_initial::test_support::quic_client_hello(
+            Some("App.Example.Test"),
+            &[b"h3"],
+        );
+
+        let parsed = parse_client_hello_message(&message).unwrap();
+
+        assert_eq!(parsed.public_hostname().as_str(), "app.example.test");
+        assert!(parsed.offers_alpn_protocol(b"h3"));
+        assert!(parsed.buffered_bytes().is_empty());
+    }
+
+    #[test]
+    fn reads_a_quic_client_hello_without_sni_as_missing_sni() {
+        let message = crate::quic_initial::test_support::quic_client_hello(None, &[b"h3"]);
+
+        let error = parse_client_hello_message(&message).unwrap_err();
+
+        assert!(matches!(error, ClientHelloError::MissingSni));
+    }
+
+    #[test]
+    fn rejects_a_handshake_message_that_is_not_a_client_hello() {
+        let mut message =
+            crate::quic_initial::test_support::quic_client_hello(Some("app.example.test"), &[]);
+        message[0] = 2;
+
+        let error = parse_client_hello_message(&message).unwrap_err();
+
+        assert!(matches!(error, ClientHelloError::InvalidTls));
     }
 
     async fn parse_from_chunks(

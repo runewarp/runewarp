@@ -26,6 +26,13 @@ For repository automation changes, also run:
 ./scripts/lint-workflows
 ```
 
+When changing the QUIC Initial parser or the Relay's shared Tunnel socket, also run the fuzz targets by hand. They need nightly Rust and `cargo install cargo-fuzz`, and no CI job runs them:
+
+```bash
+cargo +nightly fuzz run quic_initial -- -max_total_time=300
+cargo +nightly fuzz run shared_socket_classifier -- -max_total_time=300
+```
+
 The dependency audit treats vulnerabilities and informational RustSec findings as failures. Any checked-in exception belongs under `[advisories].ignore` in `.cargo/audit.toml` with its advisory ID, rationale, owner, and removal condition; do not blanket-ignore advisory classes.
 
 ## Documentation and pull requests

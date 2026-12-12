@@ -2295,6 +2295,7 @@ version = "0.4.0-dev"
 dependencies = [
  "assert_cmd",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bech32",
  "bytes",

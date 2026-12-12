@@ -11,6 +11,8 @@ keywords = ["ingress", "tunnel", "port-forwarding", "tls-passthrough", "nat-trav
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
+# Keyed SHA-256 for Relay-issued QUIC connection IDs. Already built as the TLS crypto provider.
+aws-lc-rs = "1.19.0"
 # Bech32m checksum for the `rw1` identity text form. Core wraps it with stricter rules.
 bech32 = { version = "0.12.0", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.1", features = ["derive", "string"] }
@@ -27,6 +29,8 @@ web-transport-quinn = "=0.14.0"
 rind-rustls = "=0.23.3"
 url = "2.5.9"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+# For `InvalidCid`, which the Relay's connection ID generator returns and quinn does not re-export.
+quinn-proto = { version = "0.11.19", default-features = false }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8.4"
 serde = { version = "1.0.228", features = ["derive"] }

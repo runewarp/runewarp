@@ -7,6 +7,10 @@
 //!   cargo bench --bench visitor_latency --profile bench-fast -- --quick
 //!   cargo bench --bench visitor_latency --features latency-probes -- --save-baseline target/baseline.json
 //!   cargo bench --bench visitor_latency --profile bench-fast -- --compare target/baseline.json
+//!   cargo bench --bench visitor_latency --profile bench-fast -- --scenario throughput --tunnel-loss 1
+//!
+//! `--tunnel-loss PERCENT` puts a UDP forwarder between the Endpoint and the Relay that drops
+//! that share of Tunnel datagrams in each direction, from a fixed seed.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -47,6 +51,7 @@ struct Args {
     compare: Option<PathBuf>,
     json: Option<PathBuf>,
     label: String,
+    tunnel_loss_percent: Option<f64>,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -77,6 +82,16 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             }
             "--label" => {
                 args.label = iter.next().ok_or("--label requires a value")?;
+            }
+            "--tunnel-loss" => {
+                let percent: f64 = iter
+                    .next()
+                    .ok_or("--tunnel-loss requires a percentage")?
+                    .parse()?;
+                if !(0.0..100.0).contains(&percent) {
+                    return Err("--tunnel-loss must be at least 0 and below 100".into());
+                }
+                args.tunnel_loss_percent = Some(percent);
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -152,6 +167,8 @@ struct Scoreboard {
     git_head: String,
     probes_enabled: bool,
     quick: bool,
+    #[serde(default)]
+    tunnel_loss_percent: Option<f64>,
     total_elapsed_secs: f64,
     peak_rss_mib: Option<f64>,
     serial_ttfb: Option<ColdScenarioResult>,
@@ -985,6 +1002,9 @@ fn print_scoreboard(sb: &Scoreboard, baseline: Option<&Scoreboard>) {
             println!("  errors: {:?}", r.error_counts);
         }
     }
+    if let Some(percent) = sb.tunnel_loss_percent {
+        println!("tunnel loss: {percent}% of datagrams each way");
+    }
     if let Some(t) = &sb.throughput {
         println!(
             "throughput ({}/{} x 1 MiB, {} fail, {} timeout): {:.2} MiB/s  ({:.2}s)",
@@ -1186,6 +1206,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             })
     });
     let (public_addr, tunnel_addr) = relay_addresses_rx.recv_timeout(Duration::from_secs(10))?;
+    let (endpoint_relay_addr, loss_forwarder) = match args.tunnel_loss_percent {
+        Some(percent) => {
+            let forwarder = LossyUdpForwarder::start(tunnel_addr, percent / 100.0)?;
+            (forwarder.local_addr, Some(forwarder))
+        }
+        None => (tunnel_addr, None),
+    };
 
     // 3. Endpoint runtime.
     let config_path = directory.path().join("config.toml");
@@ -1193,7 +1220,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &config_path,
         format!(
             "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_address}\"\n",
-            tunnel_addr.port()
+            endpoint_relay_addr.port()
         ),
     )?;
     let endpoint_settings = runewarp::load_endpoint_config(&config_path)?;
@@ -1301,6 +1328,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             git_head: git_head(),
             probes_enabled: cfg!(feature = "latency-probes"),
             quick: args.quick,
+            tunnel_loss_percent: args.tunnel_loss_percent,
             total_elapsed_secs: overall_start.elapsed().as_secs_f64(),
             peak_rss_mib: peak_rss,
             serial_ttfb,
@@ -1318,6 +1346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _ = endpoint.join();
     let _ = relay.join();
     let _ = backend.join();
+    drop(loss_forwarder);
 
     let baseline = if let Some(path) = &args.compare {
         let raw = std::fs::read_to_string(path)?;
@@ -1343,4 +1372,117 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// Forwards Tunnel UDP between the Endpoint and the Relay, dropping a fixed share of datagrams
+/// in each direction. Runs on its own thread and runtime so it never competes with either peer.
+struct LossyUdpForwarder {
+    local_addr: SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LossyUdpForwarder {
+    fn start(relay: SocketAddr, drop_probability: f64) -> io::Result<Self> {
+        let listener = std::net::UdpSocket::bind(SocketAddr::new(relay.ip(), 0))?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let Ok(forwarder) = runtime("lat-loss") else {
+                return;
+            };
+            forwarder.block_on(async move {
+                let Ok(listener) = tokio::net::UdpSocket::from_std(listener) else {
+                    return;
+                };
+                let listener = Arc::new(listener);
+                let mut flows: std::collections::HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
+                    std::collections::HashMap::new();
+                let mut replies = tokio::task::JoinSet::new();
+                let mut loss = Loss::new(drop_probability, 0x5eed_0001);
+                let mut buffer = vec![0_u8; 65_535];
+                tokio::pin!(stopped);
+                loop {
+                    let (length, source) = tokio::select! {
+                        received = listener.recv_from(&mut buffer) => match received {
+                            Ok(received) => received,
+                            Err(_) => continue,
+                        },
+                        _ = &mut stopped => break,
+                    };
+                    let upstream = match flows.get(&source) {
+                        Some(upstream) => Arc::clone(upstream),
+                        None => {
+                            let Ok(upstream) =
+                                tokio::net::UdpSocket::bind(SocketAddr::new(relay.ip(), 0)).await
+                            else {
+                                continue;
+                            };
+                            if upstream.connect(relay).await.is_err() {
+                                continue;
+                            }
+                            let upstream = Arc::new(upstream);
+                            flows.insert(source, Arc::clone(&upstream));
+                            let listener = Arc::clone(&listener);
+                            let reply_upstream = Arc::clone(&upstream);
+                            replies.spawn(async move {
+                                let mut loss = Loss::new(drop_probability, 0x5eed_0002);
+                                let mut buffer = vec![0_u8; 65_535];
+                                while let Ok(length) = reply_upstream.recv(&mut buffer).await {
+                                    if !loss.drops() {
+                                        let _ = listener.send_to(&buffer[..length], source).await;
+                                    }
+                                }
+                            });
+                            upstream
+                        }
+                    };
+                    if !loss.drops() {
+                        let _ = upstream.send(&buffer[..length]).await;
+                    }
+                }
+                replies.shutdown().await;
+            });
+        });
+        Ok(Self {
+            local_addr,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for LossyUdpForwarder {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Seeded xorshift64 draws, so runs drop the same pattern of datagrams.
+struct Loss {
+    drop_probability: f64,
+    state: u64,
+}
+
+impl Loss {
+    fn new(drop_probability: f64, seed: u64) -> Self {
+        Self {
+            drop_probability,
+            state: seed,
+        }
+    }
+
+    fn drops(&mut self) -> bool {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        let draw = (self.state >> 11) as f64 / (1_u64 << 53) as f64;
+        draw < self.drop_probability
+    }
 }

@@ -962,7 +962,9 @@ backend = "tcp://127.0.0.1:443"
         .expect("Endpoint must trust self-signed Relay cert in ca-file");
     drop(connected);
 
-    // 2. Wrong hostname: Endpoint dials another hostname against the same Relay cert -> rejected.
+    // 2. Wrong hostname: Endpoint dials another hostname against the same Relay -> rejected.
+    // SNI is the only Tunnel marker, so the Relay treats this Initial as Visitor QUIC and
+    // drops it, and the handshake times out before any certificate is checked.
     let wrong_name_cfg = tempdir.path().join("wrong-name.toml");
     fs::write(
         &wrong_name_cfg,
@@ -984,9 +986,7 @@ backend = "tcp://127.0.0.1:443"
             .err()
             .expect("wrong Relay hostname must be rejected");
     assert!(
-        format!("{wrong_name_err:?}").contains("NotValidForName")
-            || format!("{wrong_name_err:?}").contains("certificate")
-            || format!("{wrong_name_err:?}").contains("Code::crypto"),
+        format!("{wrong_name_err:?}").contains("TimedOut"),
         "unexpected error: {wrong_name_err:?}"
     );
     relay_task.abort();

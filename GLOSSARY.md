@@ -55,7 +55,7 @@ A **Relay instance** TCP listener that accepts **Visitor** TLS and **Relay ACME*
 _Avoid_: Tunnel listener, public listener, ingress proxy
 
 **Tunnel listener**:
-A **Relay instance** UDP listener that accepts **Endpoint instance** **Tunnel connections**.
+A **Relay instance** UDP listener that accepts **Endpoint instance** **Tunnel connections**. By default it also receives **Visitor** QUIC on the same port.
 _Avoid_: Visitor listener
 
 **Public hostname**:
@@ -159,6 +159,10 @@ _Avoid_: Edge termination, decrypted mode
 **TLS mode**:
 The per-**Service** choice between **TLS passthrough** (the default) and **Terminate mode** on the **Endpoint**, made with `visitor-tls`, independent of the **Service target**.
 _Avoid_: Relay mode, tunnel mode
+
+**Initial close**:
+The QUIC Initial packet a **Relay instance** builds to refuse a **Visitor** QUIC connection with `unrecognized_name`, the QUIC form of the TLS alert the TCP path sends. It is the only packet toward a Visitor that the Relay makes itself.
+_Avoid_: stateless reset, QUIC reject
 
 **Canonical Visitor TCP tuple**:
 The normalized **Visitor** source and original destination IP addresses and ports carried on every **Visitor stream**, derived either from the accepted socket or from **Visitor PROXY v2 ingress**.

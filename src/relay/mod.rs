@@ -11,6 +11,9 @@ mod http_redirect_tests;
 mod managed_adapter;
 mod readiness;
 mod reaped_tasks;
+pub(crate) mod shared_socket;
+#[cfg(test)]
+mod shared_socket_tests;
 mod tunnel_pool;
 mod tunnel_router;
 mod visitor_listener;
@@ -598,13 +601,18 @@ impl Relay {
         // No QUIC driver starts until every TCP, UDP and readiness bind succeeded.
         let quic_server_config =
             tunnel_server_config(config.quic_server_config, &admission_policy.limits());
+        // One key per start, shared by every socket's demux and Quinn.
+        let connection_ids = shared_socket::RelayConnectionIds::generate();
         let mut tunnel_endpoints = Vec::new();
         for socket in tunnel_sockets {
-            match quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(quic_server_config.clone()),
+            // Every Tunnel listener carries Visitor QUIC too until Visitor QUIC can listen
+            // elsewhere.
+            match shared_socket::tunnel_endpoint(
                 socket,
-                Arc::new(crate::relay_connection_log::RelayQuicRuntime),
+                shared_socket::SocketRole::Shared,
+                &connection_ids,
+                &config.relay_hostname,
+                quic_server_config.clone(),
             ) {
                 Ok(endpoint) => tunnel_endpoints.push(endpoint),
                 Err(error) => {

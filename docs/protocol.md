@@ -9,6 +9,7 @@ This document describes Runewarp's wire behavior and runtime invariants.
 | `visitor-listeners` (default `["0.0.0.0:443", "[::]:443"]`/tcp) | Visitor TLS | Read ClientHello, extract SNI, and route raw bytes without terminating customer TLS |
 | `visitor-listeners` (same TCP listeners) | Relay ACME for `hostname` | Terminate only when SNI matches `hostname` and ALPN is `acme-tls/1` |
 | `tunnel-listeners` (default `["0.0.0.0:443", "[::]:443"]`/udp) | Endpoint **Tunnel connections** | HTTP/3 over QUIC/TLS with ALPN `h3` |
+| `tunnel-listeners` (same UDP sockets) | Visitor QUIC | Read the Initial's SNI without decrypting past it, then drop until Visitor QUIC is carried ([Tunnel socket demux](#tunnel-socket-demux)) |
 | `http-redirect-listeners` (opt-in)/tcp | Plaintext HTTP/1.x | Answer locally with a redirect to HTTPS; never forward through a Tunnel ([HTTP redirect listener](#http-redirect-listener)) |
 
 `visitor-listeners` and `tunnel-listeners` are array-only keys accepting 1 to 8 distinct literal socket addresses (empty arrays are rejected; omitting either defaults to `["0.0.0.0:443", "[::]:443"]`). Optional `readiness-listeners`, `metrics-listeners` and `http-redirect-listeners` follow the same 1 to 8 address array rule. Every IPv6 listener sets `IPV6_V6ONLY` on every OS, so IPv4 and IPv6 wildcard listeners bind side by side without conflict and a lone IPv6 listener never accepts IPv4 or IPv4-mapped peer addresses. Each address owns a listener; every listener shares the same Relay authorization, Tunnel pools, runtime generation, and admission limits. Startup binds all mandatory addresses (Visitor, Tunnel, readiness, HTTP redirect) before accepting work. Only the implicit default `[::]:443` entry is skipped, with a warning, when the host has no usable IPv6 (address family unsupported or address unavailable); any other bind failure, including any explicit IPv6 bind failure or an address-in-use or permission error on the default IPv6 entry, releases the earlier sockets and fails startup. Shutdown stops intake across all listeners and drains their Tunnel connections under one shared deadline. Tunnel ports are operator-selected, defaulting to UDP 443 with ALPN `h3` on every listener.
@@ -160,6 +161,21 @@ Rules:
 - only the Endpoint sends QUIC keepalive pings, every **20 seconds**
 - both peers bound CONNECT request and response header sections at **16 KiB**: the Relay creates no session for an oversized request, and the Endpoint fails establishment on an oversized response without offering credit
 - both peers advertise **64 MiB connection receive credit** and **1,250,000 bytes of stream receive credit**
+- both peers start at a **1,200-byte** UDP payload, never go below it, and probe for up to **1,452 bytes**. After a lost probe they wait **2 seconds** before probing again
+- both peers buffer up to **64 KiB** of outgoing QUIC datagrams
+
+## Tunnel socket demux
+
+Every Tunnel listener socket is shared with Visitor QUIC. A demux classifies each received datagram before Quinn sees it, and Quinn only ever receives Tunnel datagrams ([ADR 0020](adr/0020-shared-tunnel-and-visitor-quic-socket.md)). It splits a Linux GRO batch by its segment size and classifies each segment on its own. The reply source IP on a wildcard bind, ECN and segment sizes reach Quinn unchanged. The first match wins:
+
+1. **Unsupported version.** A long header that is neither QUIC v1 nor v2 drops. A Tunnel connection is QUIC v1 only, so a v2 packet never reaches Quinn.
+2. **Relay-issued connection ID.** The Relay issues 16-byte connection IDs: 8 random bytes, then the first 8 bytes of HMAC-SHA256 over them under a key made fresh on every start. A short header whose first 16 DCID bytes validate, or a v1 long header whose DCID validates, goes to Quinn.
+3. **Tunnel handshake route.** A long header from a source address and original DCID that recently classified as Tunnel goes to Quinn. This covers retransmits of the client's first Initial and anything else it sends before it learns a Relay-issued connection ID. A route lasts 10 seconds, the handshake timeout. At most 4,096 routes are held, and a new one evicts the oldest.
+4. **Live Visitor association.** Not present yet: nothing carries Visitor QUIC.
+5. **Fresh Initial.** A datagram under 1,200 bytes drops. Otherwise its Initial packets are decrypted with the version's Initial keys and their CRYPTO frames reassembled until the ClientHello is complete, per source address and original DCID, for at most 4 datagrams, 16 KiB and 1 second. Going past a limit drops every datagram held for it. All open reassemblies share caps of 4,096 entries and 8 MiB, and the oldest is evicted first. When the ClientHello SNI equals the Relay hostname and the version is v1, the buffered datagrams replay to Quinn in arrival order and create the route in step 3. Any other SNI is Visitor QUIC and drops. A 0-RTT, Handshake or Retry packet with no route drops.
+6. **Everything else** drops, including a short header without a Relay-issued connection ID.
+
+Every drop is silent. The Relay sends no version negotiation, Retry or stateless reset toward a Visitor. Quinn can still send a stateless reset for a short header that carries a Relay-issued connection ID it no longer knows. An Endpoint that dials a Relay address under another hostname is classified as a Visitor and its handshake times out.
 
 ## WebTransport session
 

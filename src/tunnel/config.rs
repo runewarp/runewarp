@@ -1,9 +1,10 @@
 //! QUIC and TLS configuration for WebTransport Tunnel connections.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use quinn::TransportConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{MtuDiscoveryConfig, TransportConfig};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -25,6 +26,19 @@ const STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 /// Bidirectional streams the Relay lets the Endpoint open: WebTransport CONNECT and the Tunnel
 /// control stream. Visitor streams are Relay-opened against the Endpoint's own limit.
 pub(crate) const MAX_ENDPOINT_BIDI_STREAMS: u32 = 2;
+
+/// Every Tunnel packet starts at QUIC's 1,200-byte minimum and never drops below it.
+const TUNNEL_MIN_MTU: u16 = 1200;
+
+/// The largest UDP payload MTU discovery probes for: what a 1,500-byte IPv6 path carries.
+const TUNNEL_MAX_MTU: u16 = 1452;
+
+/// How soon a peer that hit a black hole probes for a larger MTU again. Quinn's default of a
+/// minute would hold a Tunnel at 1,200 bytes long after a brief path change.
+const BLACK_HOLE_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Bytes of outgoing datagrams one connection buffers. Quinn drops the oldest to make room.
+const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 
 /// Unidirectional streams each peer admits: the HTTP/3 control stream, both QPACK streams, and
 /// headroom for reserved stream types that peers may send and receivers must ignore.
@@ -111,6 +125,14 @@ fn base_transport_config() -> TransportConfig {
             .try_into()
             .expect("the fixed idle timeout should fit quinn's idle timeout type"),
     ));
+    transport_config.initial_mtu(TUNNEL_MIN_MTU);
+    transport_config.min_mtu(TUNNEL_MIN_MTU);
+    let mut mtu_discovery = MtuDiscoveryConfig::default();
+    mtu_discovery
+        .upper_bound(TUNNEL_MAX_MTU)
+        .black_hole_cooldown(BLACK_HOLE_COOLDOWN);
+    transport_config.mtu_discovery_config(Some(mtu_discovery));
+    transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport_config
 }
 
@@ -125,6 +147,21 @@ mod tests {
             assert!(config.contains("receive_window: 67108864"), "{config}");
             assert!(
                 config.contains("stream_receive_window: 1250000"),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_peers_start_at_1200_bytes_probe_to_1452_and_retry_black_holes_after_2_seconds() {
+        for config in [server_transport_config(), client_transport_config()] {
+            let config = format!("{config:?}");
+            assert!(config.contains("initial_mtu: 1200"), "{config}");
+            assert!(config.contains("min_mtu: 1200"), "{config}");
+            assert!(config.contains("upper_bound: 1452"), "{config}");
+            assert!(config.contains("black_hole_cooldown: 2s"), "{config}");
+            assert!(
+                config.contains("datagram_send_buffer_size: 65536"),
                 "{config}"
             );
         }

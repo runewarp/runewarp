@@ -1,0 +1,741 @@
+//! The Relay's shared Tunnel and Visitor QUIC socket.
+//!
+//! A Tunnel listener socket can carry both Endpoint Tunnel connections and Visitor QUIC. Quinn
+//! runs on [`SharedSocket`], an abstract socket that reads the real UDP socket and passes Quinn
+//! only the datagrams [`Classifier`] assigns to it. Everything else is held for reassembly or
+//! dropped and counted. The Relay never sends version negotiation, Retry or stateless resets
+//! toward a Visitor, because Quinn never sees a Visitor's packets.
+//!
+//! Classification, first match wins (see ADR 0020):
+//!
+//! 1. A long header with a version other than QUIC v1 or v2 drops.
+//! 2. A Destination Connection ID the Relay issued goes to Quinn.
+//! 3. A long header on a Tunnel handshake route goes to Quinn.
+//! 4. Visitor associations are not carried yet.
+//! 5. A fresh Initial is reassembled until its ClientHello is complete. The Relay hostname as SNI
+//!    sends it to Quinn and opens a Tunnel handshake route; any other SNI is a Visitor.
+//! 6. Everything else drops.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::{constant_time, hmac};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
+
+use crate::RelayHostname;
+use crate::quic_initial::{
+    Header, HeaderError, InitialError, InitialReader, LongHeader, MIN_INITIAL_DATAGRAM, PacketType,
+    Version, parse_header,
+};
+
+/// Length of every connection ID the Relay issues: a random body followed by a keyed tag.
+pub(crate) const RELAY_CONNECTION_ID_LENGTH: usize = 16;
+const CONNECTION_ID_BODY_LENGTH: usize = 8;
+
+/// Datagrams one flow may buffer while its ClientHello is incomplete.
+const MAX_FLOW_DATAGRAMS: usize = 4;
+/// Bytes one flow may buffer while its ClientHello is incomplete.
+const MAX_FLOW_BYTES: usize = 16 * 1024;
+/// How long one flow may wait for the rest of its ClientHello.
+const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a Tunnel handshake route lasts: the handshake's own timeout.
+const TUNNEL_ROUTE_TIMEOUT: Duration = crate::quic::HANDSHAKE_TIMEOUT;
+
+/// Socket reads with nothing for Quinn before the socket yields to other tasks.
+const MAX_EMPTY_READS: usize = 4;
+
+/// Recognises the connection IDs this Relay process issues.
+///
+/// Each ID is 8 random bytes followed by the first 8 bytes of their HMAC-SHA-256 under a key
+/// drawn fresh at every start. The demux and Quinn share one key, so the demux can route a
+/// packet to Quinn without Quinn's connection table, and IDs from an earlier process no longer
+/// validate.
+#[derive(Clone)]
+pub(crate) struct RelayConnectionIds {
+    key: hmac::Key,
+}
+
+impl RelayConnectionIds {
+    pub(crate) fn generate() -> Self {
+        let key: [u8; 32] = rand::random();
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+        }
+    }
+
+    /// A connection ID generator for Quinn under this key.
+    pub(crate) fn generator(&self) -> RelayConnectionIdGenerator {
+        RelayConnectionIdGenerator { ids: self.clone() }
+    }
+
+    /// Whether `cid` starts with a connection ID issued under this key.
+    pub(crate) fn issued(&self, cid: &[u8]) -> bool {
+        let Some(cid) = cid.get(..RELAY_CONNECTION_ID_LENGTH) else {
+            return false;
+        };
+        let (body, tag) = cid.split_at(CONNECTION_ID_BODY_LENGTH);
+        let expected = hmac::sign(&self.key, body);
+        constant_time::verify_slices_are_equal(&expected.as_ref()[..tag.len()], tag).is_ok()
+    }
+
+    fn issue(&self) -> ConnectionId {
+        let body: [u8; CONNECTION_ID_BODY_LENGTH] = rand::random();
+        let tag = hmac::sign(&self.key, &body);
+        let mut cid = [0_u8; RELAY_CONNECTION_ID_LENGTH];
+        cid[..CONNECTION_ID_BODY_LENGTH].copy_from_slice(&body);
+        cid[CONNECTION_ID_BODY_LENGTH..].copy_from_slice(
+            &tag.as_ref()[..RELAY_CONNECTION_ID_LENGTH - CONNECTION_ID_BODY_LENGTH],
+        );
+        ConnectionId::new(&cid)
+    }
+}
+
+pub(crate) struct RelayConnectionIdGenerator {
+    ids: RelayConnectionIds,
+}
+
+impl ConnectionIdGenerator for RelayConnectionIdGenerator {
+    fn generate_cid(&mut self) -> ConnectionId {
+        self.ids.issue()
+    }
+
+    fn validate(&self, cid: &ConnectionId) -> Result<(), quinn_proto::InvalidCid> {
+        if self.ids.issued(cid) {
+            Ok(())
+        } else {
+            Err(quinn_proto::InvalidCid)
+        }
+    }
+
+    fn cid_len(&self) -> usize {
+        RELAY_CONNECTION_ID_LENGTH
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Why the demux dropped a datagram. Each reason counts datagrams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropReason {
+    /// Step 1: a long header with a version other than QUIC v1 or v2, or a version other than v1
+    /// on its way to Quinn.
+    UnsupportedVersion,
+    /// Too short to hold a QUIC header.
+    Malformed,
+    /// Step 6: nothing routes it.
+    Unroutable,
+    /// A 0-RTT packet without an admitted Initial.
+    ZeroRtt,
+    /// A fresh Initial in a datagram under 1,200 bytes.
+    UndersizedInitial,
+    /// A fresh Initial that does not decrypt, or whose frames are invalid.
+    Undecryptable,
+    /// A complete ClientHello without a usable SNI.
+    InvalidClientHello,
+    /// Reassembly ran past its per-flow or global bounds.
+    ReassemblyLimit,
+    /// Reassembly waited longer than a second.
+    ReassemblyExpired,
+    /// A Visitor Initial. Nothing carries Visitor QUIC yet.
+    VisitorNotCarried,
+}
+
+impl DropReason {
+    const COUNT: usize = 10;
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A datagram held while its ClientHello was incomplete, with the metadata it arrived with.
+#[derive(Debug)]
+pub(crate) struct HeldDatagram {
+    pub(crate) datagram: Vec<u8>,
+    pub(crate) meta: RecvMeta,
+}
+
+impl PartialEq for HeldDatagram {
+    fn eq(&self, other: &Self) -> bool {
+        self.datagram == other.datagram
+            && self.meta.addr == other.meta.addr
+            && self.meta.dst_ip == other.meta.dst_ip
+            && self.meta.ecn == other.meta.ecn
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Verdict {
+    /// Pass the datagram to Quinn.
+    Quinn,
+    /// Held until the rest of its ClientHello arrives.
+    Held,
+    /// A Tunnel ClientHello is complete: pass these datagrams to Quinn, in order, in place of the
+    /// one just read. They include it.
+    Replay(Vec<HeldDatagram>),
+    Drop(DropReason),
+}
+
+/// Bounds on what the classifier keeps for flows it has not yet routed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClassifierLimits {
+    pub(crate) max_reassemblies: usize,
+    pub(crate) max_reassembly_bytes: usize,
+    pub(crate) max_tunnel_routes: usize,
+}
+
+impl Default for ClassifierLimits {
+    fn default() -> Self {
+        Self {
+            max_reassemblies: 4096,
+            max_reassembly_bytes: 8 * 1024 * 1024,
+            max_tunnel_routes: 4096,
+        }
+    }
+}
+
+/// A client's flow before it is routed: its source address and original Destination Connection ID.
+type FlowKey = (SocketAddr, ConnectionId);
+
+struct Reassembly {
+    reader: InitialReader,
+    held: Vec<HeldDatagram>,
+    bytes: usize,
+    started: Instant,
+}
+
+/// Decides where each datagram on a shared socket goes. One classifier serves one socket.
+pub(crate) struct Classifier {
+    ids: RelayConnectionIds,
+    relay_hostname: RelayHostname,
+    limits: ClassifierLimits,
+    reassemblies: HashMap<FlowKey, Reassembly>,
+    /// Reassembly start order, oldest first. Entries may be stale; the map is authoritative.
+    reassembly_order: VecDeque<(Instant, FlowKey)>,
+    reassembly_bytes: usize,
+    tunnel_routes: HashMap<FlowKey, Instant>,
+    tunnel_route_order: VecDeque<(Instant, FlowKey)>,
+    dropped: [u64; DropReason::COUNT],
+}
+
+impl fmt::Debug for Classifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Classifier")
+            .field("reassemblies", &self.reassemblies.len())
+            .field("tunnel_routes", &self.tunnel_routes.len())
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Classifier {
+    pub(crate) fn new(
+        ids: RelayConnectionIds,
+        relay_hostname: RelayHostname,
+        limits: ClassifierLimits,
+    ) -> Self {
+        Self {
+            ids,
+            relay_hostname,
+            limits,
+            reassemblies: HashMap::new(),
+            reassembly_order: VecDeque::new(),
+            reassembly_bytes: 0,
+            tunnel_routes: HashMap::new(),
+            tunnel_route_order: VecDeque::new(),
+            dropped: [0; DropReason::COUNT],
+        }
+    }
+
+    /// Datagrams dropped for `reason` so far.
+    #[allow(dead_code)] // Read by tests until Visitor QUIC metrics expose the counts.
+    pub(crate) fn dropped(&self, reason: DropReason) -> u64 {
+        self.dropped[reason.index()]
+    }
+
+    pub(crate) fn classify(&mut self, now: Instant, meta: RecvMeta, datagram: &[u8]) -> Verdict {
+        self.expire(now);
+        let verdict = self.route(now, meta, datagram);
+        if let Verdict::Drop(reason) = verdict {
+            self.count(reason, 1);
+        }
+        verdict
+    }
+
+    fn route(&mut self, now: Instant, meta: RecvMeta, datagram: &[u8]) -> Verdict {
+        let header = match parse_header(datagram) {
+            Ok(Header::Long(header)) => header,
+            Ok(Header::Short) => {
+                // Step 2. Short headers carry no connection ID length; the Relay's are 16 bytes.
+                return if self.ids.issued(&datagram[1..]) {
+                    Verdict::Quinn
+                } else {
+                    Verdict::Drop(DropReason::Unroutable)
+                };
+            }
+            Err(HeaderError::UnsupportedVersion) => {
+                return Verdict::Drop(DropReason::UnsupportedVersion);
+            }
+            Err(HeaderError::Malformed) => return Verdict::Drop(DropReason::Malformed),
+        };
+        // Steps 2 and 3.
+        if self.ids.issued(header.dcid)
+            || self
+                .tunnel_routes
+                .contains_key(&(meta.addr, ConnectionId::new(header.dcid)))
+        {
+            return to_quinn(&header);
+        }
+        // Step 5, then 6.
+        match header.packet_type {
+            PacketType::Initial => self.fresh_initial(now, meta, &header, datagram),
+            PacketType::ZeroRtt => Verdict::Drop(DropReason::ZeroRtt),
+            PacketType::Handshake | PacketType::Retry => Verdict::Drop(DropReason::Unroutable),
+        }
+    }
+
+    fn fresh_initial(
+        &mut self,
+        now: Instant,
+        meta: RecvMeta,
+        header: &LongHeader<'_>,
+        datagram: &[u8],
+    ) -> Verdict {
+        if datagram.len() < MIN_INITIAL_DATAGRAM {
+            return Verdict::Drop(DropReason::UndersizedInitial);
+        }
+        let key = (meta.addr, ConnectionId::new(header.dcid));
+        let Some(mut reassembly) = self.reassemblies.remove(&key) else {
+            let Some(mut reader) = InitialReader::new(header) else {
+                return Verdict::Drop(DropReason::Unroutable);
+            };
+            return match reader.read(datagram) {
+                Ok(Some(hello)) => {
+                    self.route_client_hello(now, key, header, &hello, Vec::new(), meta, datagram)
+                }
+                Ok(None) => {
+                    self.start_reassembly(now, key, reader, meta, datagram);
+                    Verdict::Held
+                }
+                Err(error) => Verdict::Drop(initial_drop_reason(&error)),
+            };
+        };
+        self.reassembly_bytes -= reassembly.bytes;
+        if reassembly.held.len() == MAX_FLOW_DATAGRAMS
+            || reassembly.bytes + datagram.len() > MAX_FLOW_BYTES
+        {
+            self.count(DropReason::ReassemblyLimit, reassembly.held.len() as u64);
+            return Verdict::Drop(DropReason::ReassemblyLimit);
+        }
+        match reassembly.reader.read(datagram) {
+            Ok(Some(hello)) => {
+                self.route_client_hello(now, key, header, &hello, reassembly.held, meta, datagram)
+            }
+            Ok(None) => {
+                reassembly.bytes += datagram.len();
+                reassembly.held.push(held(meta, datagram));
+                self.reassembly_bytes += reassembly.bytes;
+                self.reassemblies.insert(key, reassembly);
+                self.enforce_reassembly_bytes();
+                Verdict::Held
+            }
+            // The datagram alone was bad; the flow keeps what it has.
+            Err(error @ (InitialError::Undecryptable | InitialError::Malformed)) => {
+                self.reassembly_bytes += reassembly.bytes;
+                self.reassemblies.insert(key, reassembly);
+                Verdict::Drop(initial_drop_reason(&error))
+            }
+            Err(error) => {
+                self.count(initial_drop_reason(&error), reassembly.held.len() as u64);
+                Verdict::Drop(initial_drop_reason(&error))
+            }
+        }
+    }
+
+    /// Routes a complete ClientHello. `held` are the flow's earlier datagrams; `datagram` is the
+    /// one that completed it.
+    #[allow(clippy::too_many_arguments)]
+    fn route_client_hello(
+        &mut self,
+        now: Instant,
+        key: FlowKey,
+        header: &LongHeader<'_>,
+        hello: &crate::ParsedClientHello,
+        mut held: Vec<HeldDatagram>,
+        meta: RecvMeta,
+        datagram: &[u8],
+    ) -> Verdict {
+        if hello.public_hostname().as_str() != self.relay_hostname.as_str() {
+            self.count(DropReason::VisitorNotCarried, held.len() as u64);
+            return Verdict::Drop(DropReason::VisitorNotCarried);
+        }
+        if header.version != Version::V1 {
+            self.count(DropReason::UnsupportedVersion, held.len() as u64);
+            return Verdict::Drop(DropReason::UnsupportedVersion);
+        }
+        self.add_tunnel_route(now, key);
+        if held.is_empty() {
+            Verdict::Quinn
+        } else {
+            held.push(self::held(meta, datagram));
+            Verdict::Replay(held)
+        }
+    }
+
+    fn start_reassembly(
+        &mut self,
+        now: Instant,
+        key: FlowKey,
+        reader: InitialReader,
+        meta: RecvMeta,
+        datagram: &[u8],
+    ) {
+        self.reassemblies.insert(
+            key,
+            Reassembly {
+                reader,
+                held: vec![held(meta, datagram)],
+                bytes: datagram.len(),
+                started: now,
+            },
+        );
+        self.reassembly_order.push_back((now, key));
+        self.reassembly_bytes += datagram.len();
+        while self.reassemblies.len() > self.limits.max_reassemblies {
+            self.evict_oldest_reassembly(DropReason::ReassemblyLimit);
+        }
+        self.enforce_reassembly_bytes();
+    }
+
+    fn enforce_reassembly_bytes(&mut self) {
+        while self.reassembly_bytes > self.limits.max_reassembly_bytes {
+            self.evict_oldest_reassembly(DropReason::ReassemblyLimit);
+        }
+    }
+
+    fn evict_oldest_reassembly(&mut self, reason: DropReason) {
+        while let Some((started, key)) = self.reassembly_order.pop_front() {
+            if self
+                .reassemblies
+                .get(&key)
+                .is_some_and(|reassembly| reassembly.started == started)
+                && let Some(reassembly) = self.reassemblies.remove(&key)
+            {
+                self.reassembly_bytes -= reassembly.bytes;
+                self.count(reason, reassembly.held.len() as u64);
+                return;
+            }
+        }
+    }
+
+    fn add_tunnel_route(&mut self, now: Instant, key: FlowKey) {
+        self.tunnel_routes.insert(key, now);
+        self.tunnel_route_order.push_back((now, key));
+        while self.tunnel_routes.len() > self.limits.max_tunnel_routes {
+            let Some((created, key)) = self.tunnel_route_order.pop_front() else {
+                break;
+            };
+            if self.tunnel_routes.get(&key) == Some(&created) {
+                self.tunnel_routes.remove(&key);
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((started, _)) = self.reassembly_order.front() {
+            if now.saturating_duration_since(*started) <= REASSEMBLY_TIMEOUT {
+                break;
+            }
+            self.evict_oldest_reassembly(DropReason::ReassemblyExpired);
+        }
+        while let Some((created, key)) = self.tunnel_route_order.front().copied() {
+            if now.saturating_duration_since(created) <= TUNNEL_ROUTE_TIMEOUT {
+                break;
+            }
+            self.tunnel_route_order.pop_front();
+            if self.tunnel_routes.get(&key) == Some(&created) {
+                self.tunnel_routes.remove(&key);
+            }
+        }
+    }
+
+    fn count(&mut self, reason: DropReason, datagrams: u64) {
+        self.dropped[reason.index()] += datagrams;
+    }
+}
+
+/// Quinn speaks QUIC v1 only. Sending it another version would make it answer with version
+/// negotiation.
+fn to_quinn(header: &LongHeader<'_>) -> Verdict {
+    if header.version == Version::V1 {
+        Verdict::Quinn
+    } else {
+        Verdict::Drop(DropReason::UnsupportedVersion)
+    }
+}
+
+fn initial_drop_reason(error: &InitialError) -> DropReason {
+    match error {
+        InitialError::Undecryptable | InitialError::Malformed => DropReason::Undecryptable,
+        InitialError::CryptoTooLong => DropReason::ReassemblyLimit,
+        InitialError::InvalidClientHello => DropReason::InvalidClientHello,
+    }
+}
+
+fn held(meta: RecvMeta, datagram: &[u8]) -> HeldDatagram {
+    HeldDatagram {
+        datagram: datagram.to_vec(),
+        meta,
+    }
+}
+
+/// How a Tunnel listener socket is owned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SocketRole {
+    /// Carries Tunnel and Visitor QUIC. The demux reads it and feeds Quinn.
+    Shared,
+    /// Carries Tunnel QUIC only. Quinn owns it directly.
+    #[cfg_attr(not(test), allow(dead_code))] // Bound once Visitor QUIC can listen elsewhere.
+    TunnelOnly,
+}
+
+/// A Quinn endpoint for one bound Tunnel listener socket.
+///
+/// Every endpoint issues connection IDs under `ids`, so the demux on any shared socket can tell
+/// them apart from a Visitor's.
+pub(crate) fn tunnel_endpoint(
+    socket: std::net::UdpSocket,
+    role: SocketRole,
+    ids: &RelayConnectionIds,
+    relay_hostname: &RelayHostname,
+    server_config: quinn::ServerConfig,
+) -> io::Result<quinn::Endpoint> {
+    match role {
+        SocketRole::Shared => {
+            shared_tunnel_endpoint(socket, ids, relay_hostname, server_config).map(|(e, _)| e)
+        }
+        SocketRole::TunnelOnly => quinn::Endpoint::new(
+            endpoint_config(ids),
+            Some(server_config),
+            socket,
+            Arc::new(crate::relay_connection_log::RelayQuicRuntime),
+        ),
+    }
+}
+
+/// A Quinn endpoint on a [`SharedSocket`] over `socket`, and the shared socket itself.
+pub(crate) fn shared_tunnel_endpoint(
+    socket: std::net::UdpSocket,
+    ids: &RelayConnectionIds,
+    relay_hostname: &RelayHostname,
+    server_config: quinn::ServerConfig,
+) -> io::Result<(quinn::Endpoint, Arc<SharedSocket>)> {
+    let runtime = Arc::new(crate::relay_connection_log::RelayQuicRuntime);
+    let inner = quinn::Runtime::wrap_udp_socket(runtime.as_ref(), socket)?;
+    let classifier = Classifier::new(
+        ids.clone(),
+        relay_hostname.clone(),
+        ClassifierLimits::default(),
+    );
+    let shared = Arc::new(SharedSocket::new(inner, classifier));
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        endpoint_config(ids),
+        Some(server_config),
+        Arc::clone(&shared) as Arc<dyn AsyncUdpSocket>,
+        runtime,
+    )?;
+    Ok((endpoint, shared))
+}
+
+fn endpoint_config(ids: &RelayConnectionIds) -> quinn::EndpointConfig {
+    let mut config = quinn::EndpointConfig::default();
+    let ids = ids.clone();
+    config.cid_generator(move || Box::new(ids.generator()));
+    config
+}
+
+/// The abstract socket Quinn runs on for a shared Tunnel listener.
+///
+/// Receiving reads the real socket, keeps the datagrams the [`Classifier`] gives Quinn, and
+/// passes their metadata through unchanged: the local destination IP that replies leave from on
+/// a wildcard bind, ECN, and GRO segment sizes. A GRO batch that mixes Quinn's datagrams with
+/// others is split by stride and compacted. Sending goes straight to the real socket.
+#[derive(Debug)]
+pub(crate) struct SharedSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    demux: Mutex<Demux>,
+}
+
+#[derive(Debug)]
+struct Demux {
+    classifier: Classifier,
+    /// Datagrams of completed Tunnel ClientHellos, delivered to Quinn before the next read.
+    replay: VecDeque<HeldDatagram>,
+}
+
+impl SharedSocket {
+    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, classifier: Classifier) -> Self {
+        Self {
+            inner,
+            demux: Mutex::new(Demux {
+                classifier,
+                replay: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn demux(&self) -> std::sync::MutexGuard<'_, Demux> {
+        self.demux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped(&self, reason: DropReason) -> u64 {
+        self.demux().classifier.dropped(reason)
+    }
+}
+
+impl Demux {
+    /// Classifies every datagram in the first `count` buffers and compacts Quinn's to the front.
+    /// Returns how many buffers Quinn should read.
+    fn filter(
+        &mut self,
+        now: Instant,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        count: usize,
+    ) -> usize {
+        let mut kept = 0;
+        for index in 0..count {
+            let received = meta[index];
+            let length = received.len.min(bufs[index].len());
+            let stride = match received.stride {
+                0 => length,
+                stride => stride.min(length),
+            };
+            let mut write = 0;
+            let mut read = 0;
+            while read < length {
+                let end = (read + stride).min(length);
+                let segment = RecvMeta {
+                    len: end - read,
+                    stride: end - read,
+                    ..received
+                };
+                match self
+                    .classifier
+                    .classify(now, segment, &bufs[index][read..end])
+                {
+                    Verdict::Quinn => {
+                        // Only the last segment may be shorter than the stride, so kept
+                        // segments stay stride-aligned.
+                        if write != read {
+                            bufs[index].copy_within(read..end, write);
+                        }
+                        write += end - read;
+                    }
+                    Verdict::Replay(datagrams) => self.replay.extend(datagrams),
+                    Verdict::Held | Verdict::Drop(_) => {}
+                }
+                read = end;
+            }
+            if write == 0 {
+                continue;
+            }
+            if kept != index {
+                let (front, back) = bufs.split_at_mut(index);
+                front[kept][..write].copy_from_slice(&back[0][..write]);
+            }
+            meta[kept] = RecvMeta {
+                len: write,
+                stride,
+                ..received
+            };
+            kept += 1;
+        }
+        kept
+    }
+
+    fn deliver_replay(&mut self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> usize {
+        let mut delivered = 0;
+        while delivered < bufs.len().min(meta.len()) {
+            let Some(held) = self.replay.pop_front() else {
+                break;
+            };
+            let length = held.datagram.len();
+            let Some(buf) = bufs[delivered].get_mut(..length) else {
+                continue;
+            };
+            buf.copy_from_slice(&held.datagram);
+            meta[delivered] = RecvMeta {
+                len: length,
+                stride: length,
+                ..held.meta
+            };
+            delivered += 1;
+        }
+        delivered
+    }
+}
+
+impl AsyncUdpSocket for SharedSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut demux = self.demux();
+        for _ in 0..MAX_EMPTY_READS {
+            if !demux.replay.is_empty() {
+                return Poll::Ready(Ok(demux.deliver_replay(bufs, meta)));
+            }
+            let count = match self.inner.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Ok(count)) => count,
+                other => return other,
+            };
+            let kept = demux.filter(Instant::now(), bufs, meta, count);
+            if kept > 0 {
+                return Poll::Ready(Ok(kept));
+            }
+        }
+        // Yield, so a flood of datagrams Quinn never sees cannot hold its driver task.
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}

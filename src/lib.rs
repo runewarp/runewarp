@@ -10,6 +10,8 @@ mod endpoint;
 mod endpoint_admission;
 mod endpoint_runtime;
 mod fd_capacity;
+#[doc(hidden)]
+pub mod fuzzing;
 mod hostname;
 mod identity;
 #[doc(hidden)]
@@ -23,6 +25,7 @@ mod private_permissions;
 mod proxy;
 mod proxy_protocol;
 mod quic;
+mod quic_initial;
 pub mod reconnect_policy;
 mod relay;
 mod relay_address;

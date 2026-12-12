@@ -223,6 +223,11 @@ impl InitialReader {
         self.crypto.client_hello()
     }
 
+    /// Bytes the reader holds for CRYPTO data so far, gaps included.
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.crypto.bytes.capacity()
+    }
+
     #[cfg(test)]
     pub(crate) fn largest_packet_number(&self) -> Option<u64> {
         self.largest_packet_number

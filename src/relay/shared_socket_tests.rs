@@ -409,6 +409,95 @@ fn bounds_reassembly_per_flow_by_datagrams_bytes_and_age() {
 }
 
 #[test]
+fn expiring_a_finished_flow_leaves_younger_flows_alone() {
+    let ids = RelayConnectionIds::generate();
+    let mut classifier = classifier(&ids);
+    let now = Instant::now();
+    let finished = initials(Version::V1, &[0x24; 8], RELAY, 2);
+    let younger = initials(Version::V1, &[0x25; 8], VISITOR, 2);
+
+    assert_eq!(
+        classify(&mut classifier, now, source(1), &finished[0]),
+        Verdict::Held
+    );
+    assert!(matches!(
+        classify(&mut classifier, now, source(1), &finished[1]),
+        Verdict::Replay(_)
+    ));
+    let started = now + Duration::from_millis(990);
+    assert_eq!(
+        classify(&mut classifier, started, source(2), &younger[0]),
+        Verdict::Held
+    );
+
+    // The finished flow is over a second old; the younger one is 20 ms old.
+    let later = now + Duration::from_millis(1010);
+    assert_eq!(
+        classify(&mut classifier, later, source(2), &younger[1]),
+        Verdict::Drop(DropReason::VisitorNotCarried)
+    );
+    assert_eq!(classifier.dropped(DropReason::ReassemblyExpired), 0);
+}
+
+#[test]
+fn charges_buffered_crypto_data_to_the_reassembly_byte_cap() {
+    let ids = RelayConnectionIds::generate();
+    let mut classifier = Classifier::new(
+        ids,
+        RelayHostname::try_from(RELAY).unwrap(),
+        ClassifierLimits {
+            max_reassemblies: 16,
+            max_reassembly_bytes: 20 * 1024,
+            max_tunnel_routes: 16,
+        },
+    );
+    let now = Instant::now();
+    // 8 bytes at the end of the 16 KiB CRYPTO bound make the reader buffer all 16 KiB.
+    let far = |dcid: &[u8]| initial(Version::V1, dcid, 0, crypto_frame(16 * 1024 - 8, &[0; 8]));
+
+    assert_eq!(
+        classify(&mut classifier, now, source(1), &far(&[0x26; 8])),
+        Verdict::Held
+    );
+    assert_eq!(
+        classify(&mut classifier, now, source(1), &far(&[0x27; 8])),
+        Verdict::Held
+    );
+
+    // Two flows of about 17 KiB each do not fit in 20 KiB.
+    assert_eq!(classifier.dropped(DropReason::ReassemblyLimit), 1);
+}
+
+#[test]
+fn finished_flows_do_not_pile_up_outside_the_entry_cap() {
+    let ids = RelayConnectionIds::generate();
+    let mut classifier = Classifier::new(
+        ids,
+        RelayHostname::try_from(RELAY).unwrap(),
+        ClassifierLimits {
+            max_reassemblies: 2,
+            max_reassembly_bytes: 64 * 1024,
+            max_tunnel_routes: 16,
+        },
+    );
+    let now = Instant::now();
+    let hello = initials(Version::V1, &[0x28; 8], VISITOR, 2);
+
+    for port in 0..20 {
+        assert_eq!(
+            classify(&mut classifier, now, source(port), &hello[0]),
+            Verdict::Held
+        );
+        assert_eq!(
+            classify(&mut classifier, now, source(port), &hello[1]),
+            Verdict::Drop(DropReason::VisitorNotCarried)
+        );
+    }
+
+    assert!(classifier.tracked_reassemblies() <= 4);
+}
+
+#[test]
 fn bounds_reassembly_across_flows_by_evicting_the_oldest() {
     let ids = RelayConnectionIds::generate();
     let mut classifier = Classifier::new(
@@ -454,7 +543,7 @@ fn bounds_reassembly_across_flows_by_bytes() {
         RelayHostname::try_from(RELAY).unwrap(),
         ClassifierLimits {
             max_reassemblies: 16,
-            max_reassembly_bytes: 2500,
+            max_reassembly_bytes: 4500,
             max_tunnel_routes: 16,
         },
     );
@@ -470,7 +559,8 @@ fn bounds_reassembly_across_flows_by_bytes() {
         );
     }
 
-    // About 1,200 bytes each: the third flow pushed out the first.
+    // About 1,900 bytes each, a datagram and half a ClientHello: the third flow pushed out the
+    // first.
     assert_eq!(classifier.dropped(DropReason::ReassemblyLimit), 1);
 }
 

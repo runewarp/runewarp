@@ -209,8 +209,16 @@ type FlowKey = (SocketAddr, ConnectionId);
 struct Reassembly {
     reader: InitialReader,
     held: Vec<HeldDatagram>,
+    /// Bytes of `held`, for the per-flow cap.
     bytes: usize,
     started: Instant,
+}
+
+impl Reassembly {
+    /// Memory charged to the global byte cap: held datagrams and the reader's CRYPTO buffer.
+    fn charge(&self) -> usize {
+        self.bytes + self.reader.buffered_bytes()
+    }
 }
 
 /// Decides where each datagram on a shared socket goes. One classifier serves one socket.
@@ -261,6 +269,12 @@ impl Classifier {
     #[allow(dead_code)] // Read by tests until Visitor QUIC metrics expose the counts.
     pub(crate) fn dropped(&self, reason: DropReason) -> u64 {
         self.dropped[reason.index()]
+    }
+
+    /// Reassemblies the classifier still tracks, including order entries of flows that ended.
+    #[cfg(test)]
+    pub(crate) fn tracked_reassemblies(&self) -> usize {
+        self.reassembly_order.len()
     }
 
     pub(crate) fn classify(&mut self, now: Instant, meta: RecvMeta, datagram: &[u8]) -> Verdict {
@@ -330,7 +344,7 @@ impl Classifier {
                 Err(error) => Verdict::Drop(initial_drop_reason(&error)),
             };
         };
-        self.reassembly_bytes -= reassembly.bytes;
+        self.reassembly_bytes -= reassembly.charge();
         if reassembly.held.len() == MAX_FLOW_DATAGRAMS
             || reassembly.bytes + datagram.len() > MAX_FLOW_BYTES
         {
@@ -344,15 +358,16 @@ impl Classifier {
             Ok(None) => {
                 reassembly.bytes += datagram.len();
                 reassembly.held.push(held(meta, datagram));
-                self.reassembly_bytes += reassembly.bytes;
+                self.reassembly_bytes += reassembly.charge();
                 self.reassemblies.insert(key, reassembly);
                 self.enforce_reassembly_bytes();
                 Verdict::Held
             }
             // The datagram alone was bad; the flow keeps what it has.
             Err(error @ (InitialError::Undecryptable | InitialError::Malformed)) => {
-                self.reassembly_bytes += reassembly.bytes;
+                self.reassembly_bytes += reassembly.charge();
                 self.reassemblies.insert(key, reassembly);
+                self.enforce_reassembly_bytes();
                 Verdict::Drop(initial_drop_reason(&error))
             }
             Err(error) => {
@@ -400,21 +415,29 @@ impl Classifier {
         meta: RecvMeta,
         datagram: &[u8],
     ) {
-        self.reassemblies.insert(
-            key,
-            Reassembly {
-                reader,
-                held: vec![held(meta, datagram)],
-                bytes: datagram.len(),
-                started: now,
-            },
-        );
+        let reassembly = Reassembly {
+            reader,
+            held: vec![held(meta, datagram)],
+            bytes: datagram.len(),
+            started: now,
+        };
+        self.reassembly_bytes += reassembly.charge();
+        self.reassemblies.insert(key, reassembly);
         self.reassembly_order.push_back((now, key));
-        self.reassembly_bytes += datagram.len();
         while self.reassemblies.len() > self.limits.max_reassemblies {
             self.evict_oldest_reassembly(DropReason::ReassemblyLimit);
         }
         self.enforce_reassembly_bytes();
+        // Flows that ended leave their order entry behind. Drop those once they outnumber the
+        // entry cap, so the queue stays within twice the cap at amortised constant cost.
+        if self.reassembly_order.len() > 2 * self.limits.max_reassemblies {
+            let reassemblies = &self.reassemblies;
+            self.reassembly_order.retain(|(started, key)| {
+                reassemblies
+                    .get(key)
+                    .is_some_and(|reassembly| reassembly.started == *started)
+            });
+        }
     }
 
     fn enforce_reassembly_bytes(&mut self) {
@@ -423,19 +446,28 @@ impl Classifier {
         }
     }
 
+    /// Evicts the oldest open reassembly, skipping order entries of flows that already ended.
     fn evict_oldest_reassembly(&mut self, reason: DropReason) {
         while let Some((started, key)) = self.reassembly_order.pop_front() {
-            if self
-                .reassemblies
-                .get(&key)
-                .is_some_and(|reassembly| reassembly.started == started)
-                && let Some(reassembly) = self.reassemblies.remove(&key)
-            {
-                self.reassembly_bytes -= reassembly.bytes;
-                self.count(reason, reassembly.held.len() as u64);
+            if self.remove_reassembly(started, key, reason) {
                 return;
             }
         }
+    }
+
+    /// Removes the reassembly for `key` if it is the one that began at `started`.
+    fn remove_reassembly(&mut self, started: Instant, key: FlowKey, reason: DropReason) -> bool {
+        if self
+            .reassemblies
+            .get(&key)
+            .is_some_and(|reassembly| reassembly.started == started)
+            && let Some(reassembly) = self.reassemblies.remove(&key)
+        {
+            self.reassembly_bytes -= reassembly.charge();
+            self.count(reason, reassembly.held.len() as u64);
+            return true;
+        }
+        false
     }
 
     fn add_tunnel_route(&mut self, now: Instant, key: FlowKey) {
@@ -452,11 +484,12 @@ impl Classifier {
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some((started, _)) = self.reassembly_order.front() {
-            if now.saturating_duration_since(*started) <= REASSEMBLY_TIMEOUT {
+        while let Some((started, key)) = self.reassembly_order.front().copied() {
+            if now.saturating_duration_since(started) <= REASSEMBLY_TIMEOUT {
                 break;
             }
-            self.evict_oldest_reassembly(DropReason::ReassemblyExpired);
+            self.reassembly_order.pop_front();
+            self.remove_reassembly(started, key, DropReason::ReassemblyExpired);
         }
         while let Some((created, key)) = self.tunnel_route_order.front().copied() {
             if now.saturating_duration_since(created) <= TUNNEL_ROUTE_TIMEOUT {

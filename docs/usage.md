@@ -1,6 +1,6 @@
 # Usage
 
-This guide takes an operator from install to verified traffic. It starts with the Endpoint, the part you run next to your service, then covers your own Relay (Static mode) and a Control server (Managed mode). Use [`docs/configuration.md`](configuration.md) for the full key reference and validation rules, and [`docs/upgrading-v0.4-to-v1.md`](upgrading-v0.4-to-v1.md) if you are upgrading from v0.4.
+This guide takes an operator from install to verified traffic. It starts with the Endpoint, the part you run next to your service, then covers your own Relay (Static mode) and a Control server (Managed mode). Use [`docs/configuration.md`](configuration.md) for the full key reference and validation rules, and [`docs/upgrading-v0.3-to-v0.4.md`](upgrading-v0.3-to-v0.4.md) if you are upgrading from v0.3.
 
 ## Contents
 
@@ -330,11 +330,13 @@ Two Endpoints can reach each other's private Services through a Relay without a 
    or run a Forward that keeps listening:
 
    ```bash
-   runewarp run --relays relay.example.com --peer home=rw1...      --forward 'tcp://localhost:2222=home/ssh'      --forward 'tcp://localhost:7777,udp://localhost:7777=home/game'
+   runewarp run --relays relay.example.com --peer home=rw1... \
+     --forward 'tcp://localhost:2222=home/ssh' \
+     --forward 'tcp://localhost:7777,udp://localhost:7777=home/game'
    ssh -p 2222 me@localhost
    ```
 
-`runewarp connect` reads the same `config.toml` as `run`, ignores its Services, Forwards, ACME and metrics, binds nothing, and exits when the connection ends. Its stdout carries only the connection's bytes and its log goes to stderr. It exits nonzero when the peer is unknown, refuses the Service, or no Relay works. It tries the Relay addresses in the order you or Control gave, one at a time, and stops at the first that works, all within five seconds. An Endpoint that both hosts Services and runs Forwards does both over the same Tunnel connections with one key.
+`runewarp connect` reads the same `config.toml` as `run`, ignores its Services, Forwards, ACME and metrics, binds nothing, and exits when the connection ends. Its stdout carries only the connection's bytes and its log goes to stderr. Each direction ends on its own: closing stdin still lets the peer finish answering, and the process exits once both directions are done. It exits `0` only then, and nonzero with the reason on stderr when the peer is unknown, refuses the Service, no Relay works, or a signal stops it. In Managed mode it first waits up to 60 seconds for Control's input. It tries the Relay addresses in the order you or Control gave, one at a time, and stops at the first that works, all within five seconds. An Endpoint that both hosts Services and runs Forwards does both over the same Tunnel connections with one key.
 
 Things to know:
 
@@ -551,7 +553,9 @@ RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
 `--forward` adds a Forward and `--peer` names a key, so a caller needs no `config.toml` either:
 
 ```bash
-runewarp run --relays relay.example.com --peer home=rw1...   --forward 'tcp://localhost:2222=home/ssh'   --forward 'tcp://localhost:7777,udp://localhost:7777=home/game'
+runewarp run --relays relay.example.com --peer home=rw1... \
+  --forward 'tcp://localhost:2222=home/ssh' \
+  --forward 'tcp://localhost:7777,udp://localhost:7777=home/game'
 ```
 
 - `--forward` takes `LISTEN[,LISTEN]=PEER/SERVICE`: one `tcp://` listener, one `udp://` listener or one of each, then the target. A target may name a key instead of a peer name: `rw1.../ssh`.
@@ -765,8 +769,8 @@ An Endpoint in Docker reads a config file only when it is mounted, and Services 
 | Passthrough backend handshake fails | Backend does not speak TLS | Use a TLS backend, or set `visitor-tls = "terminate"` on that Service, which needs named `visitor-hostnames` and a certificate from `cert-file`/`key-file` or `[acme]` |
 | Terminate-mode backend fails immediately | Backend expects TLS after the Endpoint terminated it | Remove `visitor-tls = "terminate"` and any `cert-file`/`key-file` from that Service, or point it at a plaintext backend |
 | An app behind a Terminate-mode Service redirects to `http://` or a wrong host | Terminate mode adds no HTTP forwarding headers | Set the app's public URL to its `https://` Public hostname |
-| `relay` fails with ``unknown field `visitor-proxy-protocol` `` or `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL is no longer read` | A config written for v0.4 | Rename to `visitor-tcp-proxy-protocol` and `visitor-tcp-proxy-trusted-networks`, and Service `proxy-protocol` to `visitor-tcp-proxy-protocol`. See the [upgrade guide](upgrading-v0.4-to-v1.md) |
-| Endpoint logs `tunnel-contract` or `the Relay must select runewarp-tunnel.1`, or the Relay rejects Endpoints with `400` | One side runs v0.4 | Upgrade Relays, Endpoints and Control together; see the [upgrade guide](upgrading-v0.4-to-v1.md) |
+| `relay` fails with ``unknown field `visitor-proxy-protocol` `` or `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL is no longer read` | A config written for v0.3 | Rename to `visitor-tcp-proxy-protocol` and `visitor-tcp-proxy-trusted-networks`, and Service `proxy-protocol` to `visitor-tcp-proxy-protocol`. See the [upgrade guide](upgrading-v0.3-to-v0.4.md) |
+| Endpoint logs `tunnel-contract` or `the Relay must select runewarp-tunnel.1`, or the Relay rejects Endpoints with `400` | One side runs an older version | Upgrade Relays, Endpoints and Control together; see the [upgrade guide](upgrading-v0.3-to-v0.4.md) |
 | `runewarp connect` exits with `is not in [peers]` | The peer name resolves nowhere | Add it to `[peers]` or `--peer`, or ask the Control operator to put it in your directory |
 | `runewarp connect` exits with `the peer refused the Service` | The Service doesn't exist on that peer, has no such transport, or its `allow-peers` doesn't admit you | Check `name` and `allow-peers` on the host's Service |
 | A peer link fails with `unavailable` | The Relay has no grant for you on the host's Tunnel, or the host is not joined to that Relay | Check the Tunnel's `allow-peers`, and that the host is connected to the same Relay |

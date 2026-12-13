@@ -4,7 +4,7 @@ Forward mode changed the Tunnel and Managed contracts incompatibly: Tunnel conne
 
 Each contract now carries an ordinal marker that both sides require exactly. Tunnel connections offer and select the WebTransport subprotocol `runewarp-tunnel.1` on CONNECT, and the Endpoint opens its control stream only after the Relay selects it. The Managed events request and its success response each carry exactly one `runewarp-contract: 1` header, checked before the session is admitted or any snapshot applies. A participant accepts exactly one value, so an absent, repeated or different marker fails at once instead of half-working. A marker carries no authority and negotiates nothing.
 
-This is an explicit exception to the earlier promise in `managed.md` and `sse.md` that `/v1/` changes stay additive and anything else needs a new path version. That promise started with v0.4.0 and was broken here on purpose. From now on, additions that an older peer can safely ignore stay allowed within one marker. A later incompatible change needs its own explicit decision, a new marker value before either side accepts the new form, and another coordinated cutover. This decision authorizes no future break.
+This is an explicit exception to the earlier promise in `managed.md` and `sse.md` that `/v1/` changes stay additive and anything else needs a new path version. That promise was to start with v0.4.0 and is broken here on purpose, before that release. From now on, additions that an older peer can safely ignore stay allowed within one marker. A later incompatible change needs its own explicit decision, a new marker value before either side accepts the new form, and another coordinated cutover. This decision authorizes no future break.
 
 ## Considered options
 
@@ -15,6 +15,6 @@ This is an explicit exception to the earlier promise in `managed.md` and `sse.md
 
 ## Consequences
 
-- Control, Relays and Endpoints upgrade together. An old Endpoint gets `400` from a new Relay, a new Endpoint fails before its control stream against an old Relay, and either Managed side fails the session against the other's old version. The [upgrade guide](../upgrading-v0.4-to-v1.md) gives the order and rollback.
+- Control, Relays and Endpoints upgrade together. An old Endpoint gets `400` from a new Relay, a new Endpoint fails before its control stream against an old Relay, and either Managed side fails the session against the other's old version. The [upgrade guide](../upgrading-v0.3-to-v0.4.md) gives the order and rollback.
 - An old process that stays connected can keep serving its prior grants until it is stopped, so the cutover stops or isolates old serving participants first. A rejected snapshot never counts as a revocation.
 - Fixtures in `tests/fixtures/v1-managed/` pin the marker and every changed document.

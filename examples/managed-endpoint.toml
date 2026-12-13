@@ -23,3 +23,19 @@ control = "control.example.com"
 [[service]]
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
+
+# Private Services for other Endpoints, and Forwards to theirs. Control decides who may call you and
+# can name the peers you call. Only names you list here may appear in a Service's allow-peers.
+# Guide: docs/usage.md#reach-a-peer
+#
+# [peers]
+# laptop = "<laptop's rw1 fingerprint>"
+#
+# [[service]]
+# name = "ssh"
+# backend = "tcp://127.0.0.1:22"
+# allow-peers = ["laptop"]
+#
+# [[forward]]
+# listen = "tcp://localhost:5432"
+# target = "laptop/database"

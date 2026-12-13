@@ -202,7 +202,7 @@ Rules (as implemented):
 - addresses must be unique after normalization
 - at most 256 Relay addresses (see [Input and reporting limits](#input-and-reporting-limits))
 - order matters: new links and `runewarp connect` try Relays in the order given, and Core never sorts or shuffles it. Control can vary the order per caller
-- `peers` is an optional object of peer names to [identity fingerprints](configuration.md#identity-fingerprints), at most 4,096 entries. Omitting it supplies an empty directory. Names follow the [peer name rules](configuration.md#peers): 1 to 63 lowercase letters, digits or interior hyphens, never starting `rw1`. A repeated name, `null`, a non-object, a non-string value or an invalid key or name rejects the input
+- `peers` is an optional object of peer names to [identity fingerprints](configuration.md#identity-fingerprints), at most 4,096 entries. Omitting it supplies an empty directory. Names follow the [peer name rules](configuration.md#peers-and-forwards): 1 to 63 lowercase letters, digits or interior hyphens, never starting `rw1`. A repeated name, `null`, a non-object, a non-string value or an invalid key or name rejects the input
 - the directory only resolves names this Endpoint calls. It never grants inbound access: `allow-peers` on a local Service accepts only keys and local `[peers]` names. A local `[peers]` name shadows a directory entry of the same name, with a warning that names neither value
 - Control should send each caller only the names it needs. Core never infers a permission from a name
 
@@ -528,7 +528,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Use plural-only Relay fields `tunnels[].visitor_hostnames` / `tunnels[].allow_hosts` / `tunnels[].allow_peers` and Endpoint fields `relays` / `peers`, with `rw1` identity values
 - [ ] Give each Tunnel `visitor_hostnames`, `allow_peers` or both, and send `http_redirect` and `visitor_networks` only beside `visitor_hostnames`
 - [ ] Send each Endpoint only the `peers` names it should resolve; a name grants nothing
-- [ ] Upgrade Control, Relays and Endpoints together for a contract cutover; see the [upgrade guide](upgrading-v0.4-to-v1.md)
+- [ ] Upgrade Control, Relays and Endpoints together for a contract cutover; see the [upgrade guide](upgrading-v0.3-to-v0.4.md)
 - [ ] Allow empty overall `tunnels` / `relays` collections
 - [ ] Send Relay `replacement_generation` only as a canonical lowercase hyphenated UUIDv7, and omit it when there is no hint
 - [ ] Send Relay `drain` only as a boolean, and treat drain as one-way: a drained Relay never serves again

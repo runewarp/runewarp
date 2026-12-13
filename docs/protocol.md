@@ -394,7 +394,7 @@ Every Visitor stream begins its Relay-to-Endpoint bytes with a regenerated PROXY
 
 One internal Tunnel-framing module owns this ordering for Relay encoding and Endpoint decoding. **Backend PROXY v2 emission** is separate and independently controlled per Service.
 
-Tunnel connections support only ALPN `h3`. There is no fallback or dual protocol. Both peers require the `runewarp-tunnel.1` subprotocol and the join on `/v1/tunnel`, so operators must upgrade Endpoints and Relays together ([upgrade guide](upgrading-v0.4-to-v1.md)). A new Endpoint fails establishment against an older Relay, which selects no subprotocol, before it opens the control stream. An older Endpoint offers none and gets `400` from a new Relay. Old `runewarp/1` binaries are incompatible in both directions.
+Tunnel connections support only ALPN `h3`. There is no fallback or dual protocol. Both peers require the `runewarp-tunnel.1` subprotocol and the join on `/v1/tunnel`, so operators must upgrade Endpoints and Relays together ([upgrade guide](upgrading-v0.3-to-v0.4.md)). A new Endpoint fails establishment against an older Relay, which selects no subprotocol, before it opens the control stream. An older Endpoint offers none and gets `400` from a new Relay. Old `runewarp/1` binaries are incompatible in both directions.
 
 Runewarp uses symmetric close behavior:
 

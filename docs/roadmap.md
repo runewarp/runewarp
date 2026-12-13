@@ -9,7 +9,7 @@ Status terms are intentionally broad:
 
 ## Current baseline
 
-Runewarp ships TLS-over-TCP ingress through a public Relay and outbound QUIC Tunnel connections to Endpoints. It supports static and Managed-session configuration, explicit Public-hostname authorization, Endpoint-side passthrough or Terminate mode, pooled Endpoint instances, static fanout, readiness, bounded graceful shutdown, ACME and manual trust paths, multi-architecture container publication, and documented service-manager operation: hardened systemd units in the Linux packages and a `brew services` Endpoint on macOS (see the [service-manager guide](service-manager.md)).
+Runewarp ships TLS-over-TCP ingress through a public Relay and outbound QUIC Tunnel connections to Endpoints, and private TCP and UDP between Endpoints over the same connections. It supports static and Managed-session configuration, explicit Public-hostname authorization, Endpoint-side passthrough or Terminate mode, pooled Endpoint instances, static fanout, readiness, bounded graceful shutdown, ACME and manual trust paths, multi-architecture container publication, and documented service-manager operation: hardened systemd units in the Linux packages and a `brew services` Endpoint on macOS (see the [service-manager guide](service-manager.md)).
 
 See [architecture](architecture.md), [protocol](protocol.md), and [configuration](configuration.md) for implemented behavior.
 
@@ -19,13 +19,11 @@ The [HTTP/3 reverse-tunnel issue map](https://github.com/runewarp/runewarp/issue
 
 Graceful Endpoint shutdown withdraws every Tunnel connection from placement and lets committed Visitors finish under one Endpoint deadline. Managed configuration stays on the separate Managed session.
 
-Generic private access, mesh, NAT traversal, CONNECT-UDP, and CONNECT-IP remain outside this committed Core track.
+Mesh networking, NAT traversal, CONNECT-UDP, and CONNECT-IP remain outside this committed Core track.
 
 ## Public QUIC passthrough — Active
 
-The [Public QUIC issue map](https://github.com/runewarp/runewarp/issues/114) plans two milestones. In both, the Relay reads only routing metadata and never sees payload.
-
-### Milestone 1: Public QUIC passthrough
+The [Public QUIC issue map](https://github.com/runewarp/runewarp/issues/114) tracks Visitor QUIC. The Relay reads only routing metadata and never sees payload.
 
 The [Public QUIC passthrough spec](https://github.com/runewarp/runewarp/issues/540) plans Visitor QUIC, including browser HTTP/3, through to a Service's own QUIC backend. Today Visitors reach Services over TCP only.
 
@@ -37,21 +35,16 @@ The [Public QUIC passthrough spec](https://github.com/runewarp/runewarp/issues/5
 New keys:
 
 - Relay `[[tunnel]] visitor-protocols` defaults to `["tls"]`. `["tls", "quic"]` turns on Visitor QUIC for that Tunnel. Managed snapshots mirror it as `tunnels[].visitor_protocols`.
-- Service `backend` takes one target or a list with at most one target per transport, such as `["tcp://127.0.0.1:8443", "udp://127.0.0.1:8443"]`.
-- Service `visitor-quic = "passthrough"` opts a Service in and needs a `udp://` target.
+- Service `visitor-quic = "passthrough"` opts a Service in and needs a `udp://` target, which peers alone use today.
 - Relay `visitor-quic-listeners` lists the UDP addresses for Visitor QUIC.
 
-Milestone 1 leaves out:
+It leaves out:
 
 - Visitor address disclosure to the backend ([#503](https://github.com/runewarp/runewarp/issues/503)). The backend sees the Endpoint, not the Visitor.
 - Connection migration and address rebinding for Visitors ([#467](https://github.com/runewarp/runewarp/issues/467)). A Visitor whose address changes reconnects, and an established Visitor QUIC connection does not move to another Relay or Endpoint. Multi-instance Relays rely on per-instance UDP affinity.
 - Endpoint termination of Visitor QUIC ([#507](https://github.com/runewarp/runewarp/issues/507)).
 - Public raw UDP routed by port ([#504](https://github.com/runewarp/runewarp/issues/504)).
 - A second HTTP/3 session on the Tunnel connection, such as CONNECT-IP ([#466](https://github.com/runewarp/runewarp/issues/466)).
-
-### Milestone 2: Forward mode
-
-Forward mode will let an Endpoint reach another Endpoint's Services through the Relay over an end-to-end encrypted Endpoint link, for any protocol. It adds peers, `[[forward]]` and `runewarp connect`. Its spec is not written yet; the map records the decisions so far.
 
 ## Availability — Exploring
 
@@ -92,6 +85,6 @@ The implemented Core Managed-session contract is normative in [`managed.md`](man
 - customer TLS termination on the public Relay edge
 - plaintext HTTP ingress on the public edge, beyond the opt-in local redirect to HTTPS
 - HTTP-layer routing, including paths, headers, or request transformation
-- generic private-network, mesh, or VPN behavior
+- mesh or VPN behavior, such as routing whole networks; a Forward reaches one named Service
 
 Plain HTTP Local backends are supported only behind a Service with `visitor-tls = "terminate"`, where the Endpoint terminates Visitor TLS before forwarding plaintext TCP.

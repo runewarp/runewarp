@@ -11,6 +11,8 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 - leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
 - account for the Relay's visibility into SNI, Visitor source addresses, timing, and byte counts
 - probe `readiness-listeners` rather than Visitor TLS when readiness is configured
+- grant each caller twice and no wider than it needs: its key in the Relay Tunnel's `allow-peers`, and its name or key in each Service's `allow-peers`; `["*"]` on a Service admits every caller the Relay admits
+- keep Forward listeners on loopback; anyone who reaches one acts with this Endpoint's rights
 - use `visitor-tls = "terminate"` (Terminate mode) only when Endpoint-side TLS termination and plaintext delivery to the Local backend are intended
 
 ## What the Relay can and cannot see
@@ -19,6 +21,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 | --- | --- |
 | Initial ClientHello bytes and metadata, including **Public hostname** from SNI and offered ALPN | HTTP headers and bodies inside TLS |
 | With `http-redirect-listeners`, the plaintext HTTP request head a Visitor sends before being redirected | Any request body; the redirect listener never reads one |
+| For Endpoint links, both Endpoints' identities, and the timing, sizes and number of packets | The peer name, Service name, transport, backend and every byte of a private flow |
 | Canonical Visitor source and original destination IP addresses and ports | Application plaintext |
 | Connection timing and byte counts | Local backend TLS private keys |
 | Authenticated **Endpoint identity** | Decrypted customer traffic |
@@ -33,6 +36,9 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 | **Exclusive CA trust** | Limits trust for the Tunnel connection to the configured CA bundle |
 | **Control trust** | Limits trust for the Control endpoint to system roots or an exclusive CA bundle |
 | Pinned **Endpoint identity** | Confirms the Endpoint public key authorized for the selected Tunnel |
+| **Caller grant** (`tunnel[].allow-peers`) | Decides which exact caller keys may open Endpoint links to a Tunnel's hosts |
+| Service `allow-peers` | Decides, at the host and per flow, which callers reach that Service. Set only in local config, so a compromised Relay or Control cannot grant itself a Service |
+| Endpoint link TLS | Pins both exact keys end to end, so the Relay that forwards a link can neither read nor impersonate either end |
 | Backend TLS termination (passthrough) | Keeps customer TLS termination off the public edge in the default mode |
 | **Service certificate** (terminate) | Certificate presented to Visitors when the Endpoint terminates TLS, from `[acme]` or per-Service `cert-file`/`key-file` |
 
@@ -58,6 +64,8 @@ Runtime diagnostics follow the same boundary.
 
 **Must not be logged**
 
+- peer names and keys on the private path; the startup lines for peer Services and Forwards name the Service and its local address, and every later line counts or gives a reason
+- local source addresses of Forward connections and UDP conversations, and anything a flow carries
 - buffered ClientHello bytes
 - HTTP headers or bodies
 - decrypted application plaintext
@@ -86,11 +94,24 @@ The hook is process-wide, so only the binary installs it. The library installs n
 - unknown, revoked, source-refused, and opted-out hostnames receive byte-identical `421` responses on the redirect listener, with no customer metadata, so a Tunnel with `http-redirect` off or a source outside `visitor-networks` is indistinguishable on the wire from one that does not exist (response timing is not covered); authorized hostnames whose Tunnel redirects do so even when their Endpoint is offline, so the redirect listener reveals which of those are authorized to allowed sources
 - non-TLS traffic and TLS without SNI are dropped
 - a Visitor naming an unauthorized **Public hostname**, or whose canonical source IP is outside the winning Tunnel's **Visitor networks**, receives only a fixed plaintext TLS `unrecognized_name(112)` alert, with no certificate, TLS termination or Tunnel stream, whether or not an Endpoint is connected; the write is bounded by the Visitor's pre-routing admission slots, a deadline of at most one second, and shutdown, and the Relay never drains bytes the Visitor sends after its ClientHello
-- **Visitor networks** checks the canonical Visitor source IP after SNI parsing, so refused Visitors still use pre-routing intake slots until SNI is parsed; it is not DoS protection. Behind a load balancer without `visitor-proxy-protocol = "v2"`, the Relay sees the balancer's IP rather than the Visitor's, so a list can unintentionally allow everyone or refuse everyone. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA's validation source is outside the list; use certificate files issued outside Runewarp (for example via DNS-01) for restricted Terminate-mode hostnames
+- **Visitor networks** checks the canonical Visitor source IP after SNI parsing, so refused Visitors still use pre-routing intake slots until SNI is parsed; it is not DoS protection. Behind a load balancer without `visitor-tcp-proxy-protocol = "v2"`, the Relay sees the balancer's IP rather than the Visitor's, so a list can unintentionally allow everyone or refuse everyone. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA's validation source is outside the list; use certificate files issued outside Runewarp (for example via DNS-01) for restricted Terminate-mode hostnames
 - a hostname a Tunnel admits but no Endpoint **Service** matches receives the same best-effort alert, written by the Endpoint into the Tunnel stream within one second and forwarded unchanged, so in a ClientHello-only exchange it gets the same bytes and EOF as an unauthorized hostname (response timing, and how each side handles bytes sent after the ClientHello, are not covered); the Relay still terminates no customer TLS and the Endpoint sends no certificate
 - unauthorized and authorized-but-offline hostnames are distinguishable on the wire: the first gets the alert and the second a silent close; neither discloses a certificate or customer identity
 - **Local backends** must terminate TLS behind a passthrough Service (the default)
 - the **Endpoint** terminates TLS for a Service with `visitor-tls = "terminate"` (Terminate mode); the Local backend receives plaintext
+
+## Private traffic invariants
+
+- two independent checks authorize every flow: the Relay's caller grant for the host's Tunnel, and the host Service's `allow-peers`; neither implies the other, and a link one way grants nothing the other way
+- a link reaches one exact key. The caller ends the call if any other key answers, and never retries a mismatch on another Relay
+- peer names are local shorthand. Control's directory can supply names for outbound calls only, so in Managed mode without a local pin the caller trusts Control for the key behind a name. Pin keys in `[peers]` when that matters
+- a Forward never switches to another key silently: removing a local pin that masked a different Control key stops the Forwards that use it
+- the Relay answers an unknown, denied and offline destination the same way, and a host answers an unknown Service, a denied caller and a missing transport the same way
+- dropping a grant or a caller, or removing a Service, ends the affected links or flows at once
+- a Service shared by Visitors and peers cannot use `visitor-tcp-proxy-protocol`, because a peer flow has no address metadata and its bytes would otherwise be read as a forged header
+- link keys use the same TLS 1.3 and X25519MLKEM768-only policy as Tunnel connections, with no 0-RTT
+- the number of links, setups, flows and UDP conversations is [bounded](protocol.md#setup-on-the-relay) per connection and per process. A caller with a grant can still use a host's share of those limits, so grants are for peers you trust not to
+- the Relay can drop, delay or replay link packets, or refuse a link. QUIC rejects a changed or replayed packet, and a link that stops carrying full-size packets is retired
 
 ## Tunnel HTTP/3 boundary
 

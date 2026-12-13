@@ -251,7 +251,7 @@ impl EndpointConfigReloader {
 struct ServiceChanges {
     added: usize,
     removed: usize,
-    /// Kept hostnames with a new backend, tls-mode, proxy-protocol or certificate.
+    /// Kept hostnames with a new backend, TLS mode, `visitor-tcp-proxy-protocol` or certificate.
     changed: usize,
     /// Kept Services now serving a different certificate chain.
     certificates_replaced: usize,

@@ -1,6 +1,6 @@
 # Architecture
 
-Runewarp keeps public ingress simple: the Relay routes encrypted traffic to an Endpoint, and the Local backend still terminates TLS unless a Service opts into Terminate mode at the Endpoint.
+Runewarp keeps public ingress simple: the Relay routes encrypted traffic to an Endpoint, and the Local backend still terminates TLS unless a Service opts into Terminate mode at the Endpoint. Endpoints can also reach each other's private TCP and UDP Services through the same Relay, encrypted end to end between the two.
 
 ## Summary
 
@@ -10,6 +10,7 @@ Runewarp keeps public ingress simple: the Relay routes encrypted traffic to an E
 | Visitor addresses | Direct sockets or trusted PROXY v2 ingress become one canonical TCP tuple carried on every Tunnel stream |
 | Routing authority | The **Relay** selects the **Tunnel** from the current **Authorization snapshot** |
 | **Endpoint instance behavior** | The **Endpoint instance** selects a **Service** locally and either forwards TLS bytes to a TLS-terminating **Local backend** (**TLS passthrough**) or terminates TLS itself before proxying plaintext to the **Local backend** (**Terminate mode**) |
+| Private traffic | Forwards and `runewarp connect` carry TCP and UDP between two Endpoints inside an encrypted **Endpoint link** the Relay forwards but cannot read |
 | Tunnel transport | One long-lived HTTP/3 over QUIC/TLS **Tunnel connection** per effective **Relay address** |
 | Trust model | Relay certificate validation plus pinned **Endpoint identity** authentication |
 | Process lifecycle | Separate Endpoint and Relay role runtimes own preparation, static/Managed construction, ACME, shutdown, fatal propagation, and teardown |
@@ -24,6 +25,16 @@ Runewarp keeps public ingress simple: the Relay routes encrypted traffic to an E
 | **Local backend** | Terminates TLS under **TLS passthrough** or receives plaintext in **Terminate mode** and serves the operator application |
 
 Relay ingress and backend emission are independent. An opted-in Service receives a regenerated PROXY v2 header before TLS bytes in passthrough mode or before plaintext in Terminate mode. Other Services receive no header.
+
+A second audience uses the same Tunnel connections. A **Peer** is an Endpoint that calls another one:
+
+| Component | Responsibility |
+| --- | --- |
+| Calling **Endpoint instance** | Resolves a peer name to one exact key, asks a Relay for an **Endpoint link** to it, and turns local connections and UDP conversations into **Flows** |
+| **Relay** | Checks the caller grant on the host's **Tunnel**, pairs the two Tunnel connections and forwards opaque packets between them |
+| Hosting **Endpoint instance** | Checks the caller's key and the **Service**'s own `allow-peers` for every Flow, then connects to the **Local backend** |
+
+One Endpoint can do both at once, and one Tunnel connection carries its Visitors, hosted links and calls together.
 
 ## Config handling
 
@@ -127,9 +138,9 @@ The Local backend receives unencrypted bytes directly and does not need to termi
 
 The Tunnel-framing module owns the internal PROXY v2 envelope carried in each WebTransport Visitor stream on both ends. **Backend PROXY v2 emission** remains a distinct per-Service seam and only reuses the PROXY v2 codec internally.
 
-Every Tunnel connection uses ordinary HTTP/3 with ALPN `h3`, required pinned-identity mTLS, and no application 0-RTT, and carries one WebTransport session: the Endpoint's CONNECT to `/v1/tunnel` on stream 0. The Endpoint then opens one Tunnel control stream (kind `0x00`), waits for a valid first snapshot, then reserves up to 256 idle Visitor credits backed by permits. The Relay opens one WebTransport bidirectional stream (kind `0x01`) per Visitor without a per-Visitor acceptance exchange. Idle credits and active streams share an Endpoint-instance budget, configured by `max-visitor-streams` with a 16,384 default across all connections; one connection can carry up to that budget. A quiet connection can retain 256 permits. Sealed placement on the Relay preserves those reservations for committed streams still in transit. On `drain`, the Endpoint cancels pending acquisition, stops refill and releases idle permits before connection close, while active and application-queued Visitors retain their leases. Runewarp sends no datagrams. The control stream carries JSON Lines: the Relay runtime generation and an optional replacement hint in each `snapshot`, plus `drain` and `withdraw`, with no configuration. Every Tunnel connection on one Relay runtime follows one shared snapshot source; Managed mode publishes hints from the Relay input. Static and Managed modes, file-based certificates, and ACME use this same transport.
+Every Tunnel connection uses ordinary HTTP/3 with ALPN `h3`, required pinned-identity mTLS, and no application 0-RTT, and carries one WebTransport session: the Endpoint's CONNECT to `/v1/tunnel` on stream 0. The Endpoint then opens one Tunnel control stream (kind `0x00`), waits for a valid first snapshot, and joins by offering what it can host. The Relay answers with the roles its current grants allow. Only a connection that may host Visitors then reserves up to 256 idle Visitor credits backed by permits. The Relay opens one WebTransport bidirectional stream (kind `0x01`) per Visitor without a per-Visitor acceptance exchange. Idle credits and active streams share an Endpoint-instance budget, configured by `max-visitor-streams` with a 16,384 default across all connections; one connection can carry up to that budget. A quiet connection can retain 256 permits. Sealed placement on the Relay preserves those reservations for committed streams still in transit. On `drain`, the Endpoint cancels pending acquisition, stops refill and releases idle permits before connection close, while active and application-queued Visitors retain their leases. Datagrams carry [Endpoint links](#private-data-path) and nothing else. The control stream carries JSON Lines: the Relay runtime generation and an optional replacement hint in each `snapshot`, the join, link setup, `drain` and `withdraw`, with no configuration. Every Tunnel connection on one Relay runtime follows one shared snapshot source; Managed mode publishes hints from the Relay input. Static and Managed modes, file-based certificates, and ACME use this same transport.
 
-The `tunnel` module uses the published `web-transport-quinn` crate ([ADR 0017](adr/0017-web-transport-quinn-stack.md)), pinned exactly, on a caller-built `quinn::Connection`, so Runewarp keeps its own endpoint, socket, rustls configuration and credit controller. It uses no datagram API. The session carries Visitor bytes as raw bidirectional streams. Both peers bound CONNECT header sections at 16 KiB and use a 64 MiB connection receive window with a 1,250,000-byte stream receive window; see [security](security.md#tunnel-http3-boundary).
+The `tunnel` module uses the published `web-transport-quinn` crate ([ADR 0017](adr/0017-web-transport-quinn-stack.md)), pinned exactly, on a caller-built `quinn::Connection`, so Runewarp keeps its own endpoint, socket, rustls configuration and credit controller. Core reads and paces the session's datagrams itself. The session carries Visitor bytes as raw bidirectional streams. Both peers bound CONNECT header sections at 16 KiB and use a 64 MiB connection receive window with a 1,250,000-byte stream receive window; see [security](security.md#tunnel-http3-boundary).
 
 Relay graceful shutdown seals placement on all connections and lets placed streams finish within the configured deadline. FIN maps to half-close; errors and aborted writes reset streams. No peer acts on a received close or reset code. Both peers require the in-session control stream; operators must upgrade Endpoints and Relays together. Old `runewarp/1` binaries remain incompatible.
 
@@ -147,6 +158,41 @@ Quinn frees a released stream's transport state after that last update and does 
 
 Every Relay-opened stream holds QUIC stream credit, so held permits bound the streams whose header or kind is still arriving, and a stalled one blocks neither intake nor drain. The application handoff owns permits, so it cannot accumulate more Visitors than the aggregate budget. Signaling uses the one control stream, independent of Relay-opened Visitor credit. There are no idle Visitor CONNECT requests or slot queues. Relay admission allows 4,096 pending opens and 65,536 active routed streams before Unix fd sizing; opens wait for credit under the existing five-second deadline without retrying another pool member.
 
+## Private data path
+
+A Forward and `runewarp connect` share one flow opener. [`protocol.md`](protocol.md#endpoint-links) owns the wire format, limits and deadlines.
+
+```mermaid
+flowchart LR
+    A["Local application"]
+    B["Local backend"]
+
+    subgraph C["Calling Endpoint"]
+        F["Forward or connect"]
+    end
+    subgraph R["Relay"]
+        P["Caller grant,<br/>paired contexts"]
+    end
+    subgraph H["Hosting Endpoint"]
+        S["Service allow-peers"]
+    end
+
+    A --> F
+    F <-->|"Endpoint link: QUIC inside Tunnel datagrams"| P
+    P <-->|"same opaque packets"| S
+    S --> B
+```
+
+1. The target `PEER/SERVICE` resolves to one exact Endpoint identity, from local `[peers]` first and then Control's directory.
+2. The caller reuses a proven link to that key, or asks a joined Relay for one. `run` keeps a Tunnel connection to every assigned address and tries them in order. `connect` dials one address at a time and stops at the first that works.
+3. The Relay checks the caller grant, offers the link to one joined connection of the exact key, and pairs one datagram context on each side. From then on it only changes the context ID on each packet.
+4. The two Endpoints run QUIC with TLS 1.3 inside that pair. Each pins the other's exact key. Both then prove that a full-size packet crosses in their direction before any flow opens, and keep proving it while flows run.
+5. Each TCP connection or UDP conversation becomes one flow. It names its Service inside the link, so the Relay never sees the name. The host checks `allow-peers` before it contacts a backend.
+
+A flow stays on the link it started on. If the Relay or the link goes away, the flow ends and the next connection sets up a new link, through another Relay if needed. Nothing is replayed.
+
+Links share the Tunnel connection with Visitors. Their packets are QUIC datagrams, which Quinn sends ahead of stream data, so one pacer per connection holds all of them to 80% of the path's estimated rate and drops the excess. That leaves room for Visitor streams and the control stream whatever the links carry. The link's own QUIC treats a drop as congestion and slows down.
+
 ## Trust model
 
 | Trust boundary | Design |
@@ -155,6 +201,8 @@ Every Relay-opened stream holds QUIC stream credit, so held permits bound the st
 | **Relay certificate** | Protects the Tunnel listener and is validated by the Endpoint; supplied by `[acme]`, `runewarp relay cert`, or operator files (`cert-file`/`key-file`); operator files are re-read on each [config reload](configuration.md#config-reload) and served to new handshakes through a swappable certificate resolver, while established Tunnel connections keep theirs |
 | **Exclusive CA trust (`ca-file`)** | Optional PEM bundle replacing system roots for every Runewarp peer the process dials over TLS (Relays and Control on `run`; Control on `relay`); every cert in the bundle acts as a trust anchor |
 | **Endpoint identity** | Pinned public-key identity (`identity-key`) used to authenticate the Endpoint to the Relay and Control; each Tunnel may authorize one or more of them |
+| **Caller grant** | A caller key in `tunnel[].allow-peers`, or in Control-published `allow_peers`, that lets it open Endpoint links to that Tunnel's hosts. Part of the **Authorization snapshot** |
+| **Service `allow-peers`** | The host's own list of callers per Service, checked on every flow. Only local config can set it, so neither the Relay nor Control can grant access to a Service |
 | **Public hostname authorization** | Owned by the current **Authorization snapshot**: static `tunnel[].visitor-hostnames`, loaded at startup and on each [config reload](configuration.md#config-reload), or Control-published snapshots in **Managed mode** |
 | **Authorization snapshot** | Immutable Relay-owned set of Public-hostname routing and trusted Endpoint identities; Public-hostname routing and QUIC Endpoint-identity handshake admission consult the same current snapshot. Static snapshots have no Tunnel ID; managed snapshots carry Tunnel IDs as pool continuity keys |
 | **Managed session** | Authenticated Control relationship for versioned full-input snapshots, full **Managed state documents**, and the one-way **Managed drain**; separate from Relay readiness, Visitor traffic, and **Tunnel connections** (see [`managed.md`](managed.md)) |
@@ -173,7 +221,8 @@ Each Managed runtime maintains one mutually authenticated HTTP/2 **Managed sessi
 
 A Managed apply and a Static config reload run one Relay commit. The candidate is validated beside the live **Authorization snapshot**; a Static candidate that is equivalent to it (the same grants, identities, `http-redirect` and `visitor-networks` per Tunnel, in any order or spelling) commits nothing. Otherwise the commit swaps the snapshot for routing and handshake admission together, then:
 
-- closes every Tunnel connection of a removed Endpoint identity with `authorization revoked`; that identity's new handshakes are refused
+- closes every Tunnel connection of an Endpoint identity that keeps no role, neither hosting nor calling, with `authorization revoked`; that identity's new handshakes are refused. An identity that keeps one role keeps its connections and loses only the other role's work
+- stops pending link setups and detaches committed links whose caller grant is gone, in the same step
 - rebuilds the Tunnel pools and moves every surviving connection into the pool its Endpoint identity maps to. Managed pools are rematched by **Tunnel ID**; Static Tunnels have no ID, so every Static pool is new. A moved connection keeps its live Visitors, load, admission permit and lifecycle, but its pool's round-robin position and member numbering restart
 - resets a placed Visitor stream only when its concrete Public hostname no longer maps to the Tunnel of the Endpoint identity serving it, or its canonical source falls outside that Tunnel's `visitor-networks`. Exact entries win over wildcards in both directions ([ADR 0012](adr/0012-single-label-wildcard-public-hostname-authorization.md)): adding an exact hostname under a wildcard moves only that hostname's streams, removing it moves them back to the wildcard's Tunnel, and an exact-match Tunnel with no live connection never falls back to the wildcard. A change to `http-redirect` alone touches no connection or stream
 - keeps a merged pool's connections even when they exceed the per-Tunnel connection limit; new registrations for that Tunnel are refused until it is back under the limit
@@ -186,7 +235,7 @@ An Endpoint instance holds its validated Services and their Terminate-mode TLS c
 
 Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
 
-- a stream open before the swap finishes on its old Service: its backend, TLS mode, `proxy-protocol` setting and Terminate-mode certificate
+- a stream open before the swap finishes on its old Service: its backend, TLS mode, `visitor-tcp-proxy-protocol` setting and Terminate-mode certificate
 - a stream accepted after the swap selects its Service from the new snapshot, so a removed hostname is rejected as `no_service`
 - a reload never resets a stream; Tunnel connections, their Visitor credit and the stream budget are untouched, except for Static Relay addresses as below
 

@@ -27,3 +27,5 @@ visitor-hostnames = ["app.example.com", "api.example.com", "admin.example.com"]
 allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 # With http-redirect-listeners set, false answers this Tunnel's hostnames on port 80 like unknown ones:
 # http-redirect = true
+# Other Endpoints that may open private links to this Tunnel's hosts. Each Service still decides:
+# allow-peers = ["<laptop's rw1 fingerprint>"]

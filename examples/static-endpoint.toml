@@ -30,3 +30,18 @@ backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
 cert-file = "admin.example.com.crt"
 key-file = "admin.example.com.key"
+
+# Private Services for other Endpoints, and Forwards to theirs. Uncomment and use real fingerprints.
+# The Relay's [[tunnel]] allow-peers must list each caller too. Guide: docs/usage.md#reach-a-peer
+#
+# [peers]
+# laptop = "<laptop's rw1 fingerprint>"
+#
+# [[service]]
+# name = "ssh"
+# backend = "tcp://127.0.0.1:22"
+# allow-peers = ["laptop"]
+#
+# [[forward]]
+# listen = "tcp://localhost:5432"
+# target = "laptop/database"

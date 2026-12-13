@@ -15,8 +15,8 @@ use crate::endpoint::links::{
 /// How one end behaves once a link is open.
 #[derive(Clone)]
 pub(super) enum Witness {
-    /// Ask for the host's key and compare it.
-    Caller,
+    /// Ask for the host's key and compare it, and count the links set up but abandoned.
+    Caller(Arc<AtomicUsize>),
     /// Answer with this key.
     Host(EndpointIdentity),
     /// Answer with this key once told to.
@@ -25,7 +25,10 @@ pub(super) enum Witness {
     Silent,
 }
 
-pub(super) struct Witnessed(tokio::sync::Mutex<DatagramContext>);
+pub(super) struct Witnessed(
+    tokio::sync::Mutex<DatagramContext>,
+    Option<Arc<AtomicUsize>>,
+);
 
 impl Witnessed {
     pub(super) async fn exchanges_with(&self, host: &Self) {
@@ -50,7 +53,7 @@ impl Authenticate for Witness {
         mut context: DatagramContext,
     ) -> Result<Witnessed, AuthenticateError> {
         match self {
-            Self::Caller => {
+            Self::Caller(_) => {
                 context
                     .send(b"who are you?")
                     .map_err(|_| AuthenticateError::Closed)?;
@@ -73,12 +76,22 @@ impl Authenticate for Witness {
             }
             Self::Silent => while context.recv().await.is_some() {},
         }
-        Ok(Witnessed(tokio::sync::Mutex::new(context)))
+        let abandoned = match self {
+            Self::Caller(abandoned) => Some(abandoned.clone()),
+            _ => None,
+        };
+        Ok(Witnessed(tokio::sync::Mutex::new(context), abandoned))
     }
 
     fn is_open(link: &Witnessed) -> bool {
         // A locked link is in use.
         link.0.try_lock().map_or(true, |context| context.is_open())
+    }
+
+    fn abandon(link: &Witnessed) {
+        if let Some(abandoned) = &link.1 {
+            abandoned.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -162,6 +175,7 @@ pub(super) struct Caller {
     pub(super) relays: Arc<JoinedRelays>,
     links: Arc<Links<Witness>>,
     joined: Vec<(Peer, JoinedGuard)>,
+    abandoned: Arc<AtomicUsize>,
 }
 
 impl Caller {
@@ -171,9 +185,10 @@ impl Caller {
 
     fn with(key: &GeneratedEndpointIdentity, handshakes: usize, budget: Duration) -> Self {
         let relays = Arc::new(JoinedRelays::default());
+        let abandoned = Arc::new(AtomicUsize::new(0));
         let links = Links::new(
             relays.clone(),
-            Witness::Caller,
+            Witness::Caller(abandoned.clone()),
             Arc::new(Semaphore::new(handshakes)),
             budget,
         );
@@ -182,7 +197,13 @@ impl Caller {
             relays,
             links,
             joined: Vec::new(),
+            abandoned,
         }
+    }
+
+    /// How many links were set up but given up before any use.
+    fn abandoned(&self) -> usize {
+        self.abandoned.load(Ordering::Relaxed)
     }
 
     pub(super) fn assign(&self, addresses: &[&str]) {
@@ -448,6 +469,7 @@ async fn a_relay_that_leaves_during_the_handshake_carries_no_flows() {
     let link = linking.await.expect("task").expect("through the second");
     link.exchanges_with(&on_second.link().await).await;
     on_first.link().await.ended().await;
+    assert_eq!(caller.abandoned(), 1);
 }
 
 #[tokio::test]

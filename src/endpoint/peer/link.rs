@@ -86,7 +86,9 @@ impl PeerAuthenticator {
         let session = Session::connect(connection.clone(), request)
             .await
             .map_err(|_| AuthenticateError::Closed)?;
-        self.start(destination, connection, session, peer).await
+        let checks = Checks::calling(self.timing.checks);
+        self.start(destination, connection, session, peer, checks)
+            .await
     }
 
     async fn host_link(
@@ -110,7 +112,8 @@ impl PeerAuthenticator {
             return Err(AuthenticateError::Closed);
         }
         let session = request.ok().await.map_err(|_| AuthenticateError::Closed)?;
-        self.start(caller, connection, session, peer).await
+        let checks = Checks::hosting(self.timing.checks);
+        self.start(caller, connection, session, peer, checks).await
     }
 
     /// Run the link and wait until both ends proved full-size packets cross.
@@ -120,6 +123,7 @@ impl PeerAuthenticator {
         connection: quinn::Connection,
         session: Session,
         peer: VirtualPeer,
+        checks: Checks,
     ) -> Result<PeerLink, AuthenticateError> {
         let shared = Arc::new(LinkShared {
             peer: peer_key.clone(),
@@ -128,7 +132,7 @@ impl PeerAuthenticator {
             carriage: peer.sender.clone(),
             counters: self.counters.clone(),
             timing: self.timing,
-            checks: Mutex::new(Checks::new(self.timing.checks)),
+            checks: Mutex::new(checks),
             health: watch::Sender::new(Health::Proving),
             accepts: AtomicBool::new(false),
             proofs: watch::Sender::new(0),

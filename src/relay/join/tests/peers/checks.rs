@@ -336,3 +336,45 @@ async fn recovery_waits_for_fresh_proof_the_other_way_too() {
     .expect("settled");
     assert!(retired, "the link resumed without proof from the host");
 }
+
+#[tokio::test]
+async fn a_caller_resumes_after_its_host_recovers_only_once_the_host_takes_flows() {
+    // Rechecks soon after a signal, but no periodic check within the test.
+    let mut pair = Pair::new(CheckTiming {
+        unanswered: Duration::from_millis(100),
+        ..SIGNALS_ONLY
+    })
+    .await;
+    let link = pair.caller.link(&pair.host_key).await.expect("the link");
+    let hosted = pair.host.hosted().await;
+    let forward = pair.caller.forward_udp(&pair.host_key, "udp").await;
+    let client = UdpClient::new(forward.address()).await;
+    let full = message(1, MESSAGE);
+    assert_eq!(client.exchange(&full).await, full);
+
+    // The host's own send shrinks, so only the host recovers.
+    let from_host = pair.host.own_side(&pair.relay);
+    from_host.limit_packets(1_000);
+    client.send(&full).await;
+    leaves(&hosted, Health::Ready, STEP).await;
+    assert_eq!(link.health(), Health::Ready);
+    let mut proofs = link.proofs();
+    proofs.borrow_and_update();
+    from_host.limit_packets(usize::MAX);
+
+    // The caller proves its direction again once it hears of the recovery, and opens a flow as
+    // soon as it is ready.
+    timeout(STEP, proofs.changed())
+        .await
+        .expect("proven again")
+        .expect("link alive");
+    reaches(&link, Health::Ready, SIGNALS_ONLY.recovery).await;
+    let _flow = link.open_tcp("ssh").await.expect("opened");
+    timeout(STEP, async {
+        while pair.ssh.accepted() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the host took the flow");
+}

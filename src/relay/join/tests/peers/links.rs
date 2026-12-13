@@ -54,6 +54,39 @@ async fn both_ends_prove_their_exact_keys_over_hybrid_tls_without_sni() {
 }
 
 #[tokio::test]
+async fn a_setup_given_up_before_its_proof_closes_the_link_at_both_ends() {
+    let (caller_key, host_key) = (key(), key());
+    let relay = relay(&[&host_key], &[&caller_key]);
+    let mut host = Node::new(&host_key, vec![service("ssh", None, None, &[])]);
+    host.join(&relay, "a.test", PEER).await;
+    // The host is not ready at the caller's first check, and the caller waits long to ask again.
+    let checks = CheckTiming {
+        reprobe: Duration::from_secs(60),
+        ..QUICK
+    };
+    let mut caller = Node::with(
+        &caller_key,
+        Setup {
+            timing: PeerTiming {
+                checks,
+                ..PeerTiming::default()
+            },
+            ..Setup::default()
+        },
+    );
+    caller.join(&relay, "a.test", NONE).await;
+    let (links, target) = (caller.links.clone(), host_key.endpoint_identity.clone());
+    let linking = tokio::spawn(async move { links.link(&target).await.map(|_| ()) });
+
+    let hosted = host.hosted().await;
+    assert!(!linking.is_finished());
+    linking.abort();
+    timeout(STEP, hosted.retired())
+        .await
+        .expect("the host's end closes");
+}
+
+#[tokio::test]
 async fn another_key_behind_the_destination_ends_the_attempt_before_any_backend() {
     let (caller_key, host_key, impostor) = (key(), key(), key());
     let backend = TcpBackend::start(b"").await;

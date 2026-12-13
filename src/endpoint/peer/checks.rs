@@ -144,15 +144,30 @@ pub(super) struct Checks {
     proven_both: bool,
     /// Names this end's current recovery to the other end, or is zero.
     recovery_id: u64,
-    /// The other end's latest recovery, and when this end heard of it. Own proof older than that
-    /// does not make this end ready.
-    peer_recovery: (u64, Option<Instant>),
+    /// The other end's latest recovery, or zero.
+    peer_recovery: u64,
+    /// Proofs up to this count came before a recovery, here or at the other end, and no longer
+    /// make this end ready.
+    stale_proofs: u64,
+    /// This end takes flows rather than opens them.
+    hosts: bool,
 }
 
 impl Checks {
-    pub(super) fn new(timing: CheckTiming) -> Self {
+    /// Checks for the end that opens flows.
+    pub(super) fn calling(timing: CheckTiming) -> Self {
+        Self::new(timing, false)
+    }
+
+    /// Checks for the end that takes flows.
+    pub(super) fn hosting(timing: CheckTiming) -> Self {
+        Self::new(timing, true)
+    }
+
+    fn new(timing: CheckTiming, hosts: bool) -> Self {
         Self {
             timing,
+            hosts,
             health: Health::Proving,
             outstanding: None,
             proven: None,
@@ -162,7 +177,8 @@ impl Checks {
             proofs: 0,
             proven_both: false,
             recovery_id: 0,
-            peer_recovery: (0, None),
+            peer_recovery: 0,
+            stale_proofs: 0,
         }
     }
 
@@ -186,11 +202,10 @@ impl Checks {
     /// Whether this end's own direction is proven recently enough to tell the other end so: within
     /// one check and its wait, and since any recovery started, here or at the other end.
     fn ready(&self, now: Instant) -> bool {
-        self.proven.is_some_and(|(at, _)| {
-            now.duration_since(at) <= self.timing.interval + self.timing.unanswered
-                && self.recovery_started().is_none_or(|started| at >= started)
-                && self.peer_recovery.1.is_none_or(|heard| at >= heard)
-        })
+        self.proofs > self.stale_proofs
+            && self.proven.is_some_and(|(at, _)| {
+                now.duration_since(at) <= self.timing.interval + self.timing.unanswered
+            })
     }
 
     /// Whether an idle link must check again before a new flow.
@@ -200,8 +215,9 @@ impl Checks {
     }
 
     /// Whether the host may start a flow the caller opened: once both directions were proven,
-    /// and not while recovering. Its caller starts one only on fresh proof, which a host
-    /// rechecking its own idle direction does not yet have.
+    /// and not while recovering or after hearing of a recovery at the other end. Its caller
+    /// starts one only on fresh proof, which a host rechecking its own idle direction does not yet
+    /// have.
     pub(super) fn accepts_flows(&self) -> bool {
         self.proven_both && matches!(self.health, Health::Ready | Health::Proving)
     }
@@ -231,26 +247,30 @@ impl Checks {
         if self.recovery.is_none() {
             self.recovery = Some((now + self.timing.recovery, now));
             self.recovery_id = rand::random_range(1..=u64::MAX);
+            self.stale_proofs = self.proofs;
             self.health = Health::Recovering;
         }
     }
 
-    /// Answer a challenge from the other end with whether this end is ready. A challenge that
-    /// names a new recovery, or arrives while this end's proof is stale, makes it check its own
+    /// Answer a challenge from the other end with whether this end is ready, which for a host also
+    /// means it takes flows: its caller opens them as soon as it hears so. A challenge that names
+    /// a new recovery, or arrives while this end's proof is stale, makes it check its own
     /// direction too.
     pub(super) fn challenged(&mut self, now: Instant, recovery: u64) -> (bool, Step) {
         if self.health == Health::Retired {
             return (false, Step::Nothing);
         }
-        if recovery != 0 && recovery != self.peer_recovery.0 {
-            self.peer_recovery = (recovery, Some(now));
+        if recovery != 0 && recovery != self.peer_recovery {
+            self.peer_recovery = recovery;
+            self.stale_proofs = self.proofs;
+            self.proven_both = false;
             if self.health == Health::Ready {
                 self.health = Health::Proving;
             }
             // Whatever is in flight was sent before and proves nothing now.
             return (false, self.challenge(now));
         }
-        let ready = self.ready(now);
+        let ready = self.ready(now) && (!self.hosts || self.accepts_flows());
         let step = if self.health == Health::Ready && self.stale(now) && self.outstanding.is_none()
         {
             self.health = Health::Proving;
@@ -276,6 +296,11 @@ impl Checks {
         {
             return;
         }
+        if !ready && self.health == Health::Ready {
+            // The other end lost its proof: no new flows here either. This answer still proves
+            // this direction now.
+            self.recover(now);
+        }
         let period = self.timing.interval.mul_f64(rand::random_range(0.8..=1.0));
         self.proven = Some((now, now + period));
         self.proofs += 1;
@@ -286,10 +311,6 @@ impl Checks {
             self.recovery_id = 0;
             self.proven_both = true;
         } else {
-            if self.health == Health::Ready {
-                // The other end lost its proof: no new flows here either.
-                self.recover(now);
-            }
             self.hold_until = Some(now + self.timing.reprobe);
         }
     }
@@ -381,7 +402,7 @@ mod tests {
 
     /// A link proven both ways at `start`.
     fn ready(start: Instant) -> Checks {
-        let mut checks = Checks::new(TIMING);
+        let mut checks = Checks::calling(TIMING);
         let first = nonce(checks.poll(start, true));
         checks.answered(start, first, true);
         assert_eq!(checks.health(), Health::Ready);
@@ -419,7 +440,7 @@ mod tests {
     #[test]
     fn a_link_is_ready_once_its_own_challenge_returns_and_the_other_end_is_ready() {
         let start = Instant::now();
-        let mut checks = Checks::new(TIMING);
+        let mut checks = Checks::calling(TIMING);
         let first = nonce(checks.poll(start, false));
         // Only one challenge at a time.
         assert_eq!(checks.poll(start, false), Step::Nothing);
@@ -515,7 +536,7 @@ mod tests {
     #[test]
     fn a_host_takes_flows_only_once_both_directions_were_proven() {
         let start = Instant::now();
-        let mut checks = Checks::new(TIMING);
+        let mut checks = Checks::hosting(TIMING);
         let first = nonce(checks.poll(start, false));
         // Its own direction is proven, but the caller's is not.
         checks.answered(start, first, false);
@@ -523,6 +544,41 @@ mod tests {
         let second = nonce(checks.poll(start + TIMING.reprobe, false));
         checks.answered(start + TIMING.reprobe, second, true);
         assert!(checks.accepts_flows());
+    }
+
+    #[test]
+    fn a_host_tells_its_caller_it_is_ready_only_while_it_takes_flows() {
+        let start = Instant::now();
+        let mut host = Checks::hosting(TIMING);
+        let first = nonce(host.poll(start, false));
+        // Its own direction is proven, but it takes no flows until the caller's is too.
+        host.answered(start, first, false);
+        assert!(!host.challenged(start, 0).0);
+        let second = nonce(host.poll(start + TIMING.reprobe, false));
+        let both = start + TIMING.reprobe;
+        host.answered(both, second, true);
+        assert!(host.challenged(both, 0).0);
+
+        // Recovering, with fresh proof this way but not the other: still no flows.
+        let signal = both + Duration::from_millis(10);
+        let fresh = nonce(host.undersized(signal));
+        host.answered(signal, fresh, false);
+        assert!(!host.accepts_flows());
+        assert!(!host.challenged(signal, 0).0);
+    }
+
+    #[test]
+    fn a_host_takes_no_flows_once_its_caller_starts_a_recovery() {
+        let start = Instant::now();
+        let mut host = Checks::hosting(TIMING);
+        let first = nonce(host.poll(start, true));
+        host.answered(start, first, true);
+        assert!(host.accepts_flows());
+        let signal = start + Duration::from_millis(100);
+        let fresh = nonce(host.challenged(signal, 9).1);
+        assert!(!host.accepts_flows());
+        host.answered(signal + Duration::from_millis(10), fresh, true);
+        assert!(host.accepts_flows());
     }
 
     #[test]
@@ -541,6 +597,19 @@ mod tests {
         checks.answered(proven, fresh, true);
         assert_eq!(checks.health(), Health::Ready);
         assert_eq!(checks.challenged(proven, 9), (true, Step::Nothing));
+    }
+
+    #[test]
+    fn proof_from_the_moment_a_recovery_starts_is_not_fresh() {
+        let start = Instant::now();
+        // Heard from the other end, on the same clock tick as the last proof.
+        let mut checks = ready(start);
+        nonce(checks.challenged(start, 9).1);
+        assert!(!checks.challenged(start, 9).0);
+        // Started here.
+        let mut checks = ready(start);
+        nonce(checks.undersized(start));
+        assert!(!checks.challenged(start, 0).0);
     }
 
     #[test]

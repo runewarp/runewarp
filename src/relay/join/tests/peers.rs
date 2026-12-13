@@ -20,7 +20,10 @@ mod cost;
 mod flows;
 mod limits;
 mod links;
+mod load;
+mod path;
 mod sizes;
+mod wire;
 
 /// Checks a hundred times faster than in production, for tests that wait for them.
 const QUICK: CheckTiming = CheckTiming {

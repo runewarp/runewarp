@@ -4,7 +4,8 @@
 //! Tunnel connections, so the Relay forwards packets it cannot read. Every link of this process,
 //! called or hosted, shares one QUIC endpoint ([`carriage`]). Each end proves the other's exact
 //! key ([`tls`]), the caller opens one WebTransport session on `/v1/link`, and both prove that
-//! full-size packets cross before any flow starts ([`checks`]).
+//! full-size packets cross before any flow starts ([`checks`]). Every packet that could carry a
+//! full-size datagram crosses as exactly the largest packet the link sends, so that proof holds.
 //!
 //! Only the caller opens flows. Each is one bidirectional stream that names a transport and a
 //! Service. The host checks both before it contacts a backend ([`flows`]). A UDP flow carries its
@@ -22,8 +23,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub(crate) use carriage::SharedEndpoint;
-pub(crate) use checks::{CheckTiming, Health};
+pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
+pub(crate) use checks::{CheckDrop, CheckTiming, Health};
 pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services};
 pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
@@ -43,6 +44,9 @@ pub(crate) const MESSAGE: usize = 1_200;
 
 /// Bytes of flow ID in front of every UDP message: always the widest encoding of a stream ID.
 const FLOW_ID: usize = 8;
+
+/// A full-size datagram in the link's WebTransport session: a full message or a size check.
+const SESSION_PAYLOAD: usize = FLOW_ID + MESSAGE;
 
 /// How long a link and its flows may wait for things. Shortened only in tests that wait for them.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +108,7 @@ const REFUSAL_REASONS: usize = Refusal::Backend as usize + 1;
 pub(crate) struct PeerCounters {
     drops: [AtomicU64; DROP_REASONS],
     refusals: [AtomicU64; REFUSAL_REASONS],
+    checks: [AtomicU64; checks::CHECK_DROP_REASONS],
     /// Links retired because a size check failed for too long.
     pub(crate) retired_undersized: AtomicU64,
 }
@@ -115,6 +120,14 @@ impl PeerCounters {
 
     pub(crate) fn refused(&self, reason: Refusal) -> u64 {
         self.refusals[reason as usize].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn checks_dropped(&self, reason: CheckDrop) -> u64 {
+        self.checks[reason as usize].load(Ordering::Relaxed)
+    }
+
+    fn drop_check(&self, reason: CheckDrop) {
+        self.checks[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     fn drop_for(&self, reason: FlowDrop) {

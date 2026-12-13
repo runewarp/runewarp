@@ -246,8 +246,8 @@ async fn the_relay_sees_neither_the_service_nor_the_bytes() {
     )
     .await;
     let caller = site.caller(&caller_key).await;
-    caller.endpoint.record();
-    site.host.endpoint.record();
+    caller.endpoint.test_hooks().record();
+    site.host.endpoint.test_hooks().record();
     let tcp = caller.forward_tcp(&host_key, "very-private-ssh").await;
     let udp = caller.forward_udp(&host_key, "very-private-game").await;
     let secret = b"plaintext-that-only-the-peers-see";
@@ -258,7 +258,11 @@ async fn the_relay_sees_neither_the_service_nor_the_bytes() {
     let client = UdpClient::new(udp.address()).await;
     assert_eq!(client.exchange(secret).await, secret);
 
-    let seen: Vec<_> = [caller.endpoint.recorded(), site.host.endpoint.recorded()].concat();
+    let seen: Vec<_> = [
+        caller.endpoint.test_hooks().recorded(),
+        site.host.endpoint.test_hooks().recorded(),
+    ]
+    .concat();
     assert!(seen.len() > 4);
     for needle in [&b"very-private"[..], secret, b"/v1/link"] {
         assert!(

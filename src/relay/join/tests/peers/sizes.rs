@@ -70,7 +70,7 @@ async fn full_messages_cross_both_ways_at_the_widest_ids_on_both_families() {
         for send in &sends {
             send.limit_packets(LINK_PACKET);
         }
-        pair.caller.endpoint.record();
+        pair.caller.endpoint.test_hooks().record();
 
         let link = pair.caller.link(&pair.host_key).await.expect("a link");
         let forward = pair.caller.forward_udp(&pair.host_key, "udp").await;
@@ -101,7 +101,14 @@ async fn full_messages_cross_both_ways_at_the_widest_ids_on_both_families() {
         for send in &sends {
             assert_eq!(send.dropped(DatagramDrop::Oversized), 0, "{ip}");
         }
-        let largest = pair.caller.endpoint.recorded().iter().map(Bytes::len).max();
+        let largest = pair
+            .caller
+            .endpoint
+            .test_hooks()
+            .recorded()
+            .iter()
+            .map(Bytes::len)
+            .max();
         assert!(largest.is_some_and(|largest| largest > MESSAGE && largest <= LINK_PACKET));
         drop(pair.relay);
     }
@@ -165,7 +172,7 @@ async fn a_wider_path_still_carries_nothing_above_the_proven_link_packet() {
     let sends = pair.sends().await;
     // Every leg carries what loopback does, far more than a link packet.
     assert!(sends.iter().all(|send| send.max_packet() > LINK_PACKET));
-    pair.caller.endpoint.record();
+    pair.caller.endpoint.test_hooks().record();
 
     let link = pair.caller.link(&pair.host_key).await.expect("a link");
     let watching = tokio::spawn({
@@ -194,7 +201,14 @@ async fn a_wider_path_still_carries_nothing_above_the_proven_link_packet() {
     assert_eq!(client.exchange(&full).await, full);
 
     // Only a size check proves a packet size, so nothing larger than the checks ever left.
-    let largest = pair.caller.endpoint.recorded().iter().map(Bytes::len).max();
+    let largest = pair
+        .caller
+        .endpoint
+        .test_hooks()
+        .recorded()
+        .iter()
+        .map(Bytes::len)
+        .max();
     assert_eq!(largest, Some(LINK_PACKET));
     assert!(!watching.is_finished(), "health changed");
     watching.abort();

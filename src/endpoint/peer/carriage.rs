@@ -4,7 +4,7 @@
 //! Each link is a virtual peer with an address of its own that means nothing outside this process.
 //! A packet QUIC sends to that address goes out on the link's context, and a packet that arrives on
 //! the context reaches QUIC from that address. Nothing waits: a packet that cannot go out or be
-//! taken in drops, as on a congested path.
+//! taken in drops, as on a congested path. Packets cross in the form [`wire`] describes.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,16 +20,18 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+#[cfg(test)]
+mod test;
+mod wire;
+
+pub(crate) use wire::PAD_FROM;
+
 use super::Owned;
-use super::checks;
 use super::tls::{Credentials, ExactKey, LinkTransport, SERVER_NAME, client_config, server_config};
-use crate::tunnel::{ContextSender, DatagramContext, DatagramDrop};
+use crate::tunnel::{ContextSender, DatagramContext, LINK_PACKET};
 
 /// Packets from every link waiting for QUIC to read them.
 const INBOUND_PACKETS: usize = 1024;
-
-/// Challenges from one link waiting for its driver. Only one is outstanding per direction.
-const INBOUND_CHALLENGES: usize = 4;
 
 /// Hosted links waiting for their caller's first packet, by address.
 type Waiting = Arc<Mutex<HashMap<SocketAddr, oneshot::Sender<quinn::Incoming>>>>;
@@ -53,7 +55,9 @@ impl SharedEndpoint {
             packets: Mutex::new(packets),
             next_address: AtomicU64::new(1),
             overrun: AtomicU64::new(0),
-            recorded: Mutex::new(None),
+            rejected: AtomicU64::new(0),
+            #[cfg(test)]
+            test: test::Hooks::default(),
         });
         // Every hosted link is accepted with its own configuration, pinned to its caller.
         let refuse_all = server_config(
@@ -62,7 +66,7 @@ impl SharedEndpoint {
             transport,
         )
         .map_err(io::Error::other)?;
-        // Every inner QUIC packet keeps its fixed bit, which tells it from a size check.
+        // Every inner QUIC packet keeps its fixed bit, which tells it from a padded one.
         let mut config = quinn::EndpointConfig::default();
         config.grease_quic_bit(false);
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -144,41 +148,20 @@ impl SharedEndpoint {
             .map_err(io::Error::other)
     }
 
-    /// Keep every packet from now on, as the Relay forwards it.
-    pub(crate) fn record(&self) {
-        *lock(&self.socket.recorded) = Some(Vec::new());
-    }
-
-    /// Keep nothing more.
-    pub(crate) fn stop_recording(&self) {
-        *lock(&self.socket.recorded) = None;
-    }
-
-    /// Every packet recorded, sent or received.
-    pub(crate) fn recorded(&self) -> Vec<Bytes> {
-        self.recorded_where(|_| true)
-    }
-
-    pub(crate) fn sent(&self) -> Vec<Bytes> {
-        self.recorded_where(|sent| sent)
-    }
-
-    pub(crate) fn received(&self) -> Vec<Bytes> {
-        self.recorded_where(|sent| !sent)
-    }
-
-    fn recorded_where(&self, keep: impl Fn(bool) -> bool) -> Vec<Bytes> {
-        lock(&self.socket.recorded)
-            .iter()
-            .flatten()
-            .filter(|(sent, _)| keep(*sent))
-            .map(|(_, packet)| packet.clone())
-            .collect()
-    }
-
     /// Packets dropped because QUIC read too slowly.
     pub(crate) fn overrun(&self) -> u64 {
         self.socket.overrun.load(Ordering::Relaxed)
+    }
+
+    /// Packets dropped because they did not arrive in the one form they are sent in.
+    pub(crate) fn rejected(&self) -> u64 {
+        self.socket.rejected.load(Ordering::Relaxed)
+    }
+
+    /// What tests use to watch and change packets as the Relay forwards them.
+    #[cfg(test)]
+    pub(crate) fn test_hooks(&self) -> &test::Hooks {
+        &self.socket.test
     }
 }
 
@@ -195,39 +178,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// One link's place on the shared endpoint. Dropping it closes the link's context.
 pub(super) struct VirtualPeer {
     address: SocketAddr,
-    pub(super) sender: ContextSender,
-    /// Size checks from the other end, which QUIC never sees.
-    pub(super) challenges: mpsc::Receiver<Bytes>,
     pub(super) undersized: Arc<Notify>,
     /// Becomes true once the context ended.
     pub(super) ended: watch::Receiver<bool>,
     socket: Arc<VirtualSocket>,
     hosted: Option<Waiting>,
     _reading: Owned,
-}
-
-impl VirtualPeer {
-    /// Sends this link's size checks beside QUIC.
-    pub(super) fn challenger(&self) -> Challenger {
-        Challenger {
-            sender: self.sender.clone(),
-            socket: self.socket.clone(),
-        }
-    }
-}
-
-/// Sends a link's size checks on its context, as QUIC sends its packets.
-#[derive(Clone)]
-pub(super) struct Challenger {
-    sender: ContextSender,
-    socket: Arc<VirtualSocket>,
-}
-
-impl Challenger {
-    pub(super) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
-        self.socket.note(true, || Bytes::copy_from_slice(packet));
-        self.sender.send(packet)
-    }
 }
 
 impl Drop for VirtualPeer {
@@ -246,9 +202,9 @@ struct VirtualSocket {
     packets: Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
     next_address: AtomicU64,
     overrun: AtomicU64,
-    /// Every packet in either direction while a test records what the Relay sees, and whether this
-    /// side sent it.
-    recorded: Mutex<Option<Vec<(bool, Bytes)>>>,
+    rejected: AtomicU64,
+    #[cfg(test)]
+    test: test::Hooks,
 }
 
 impl fmt::Debug for VirtualSocket {
@@ -270,13 +226,6 @@ impl VirtualSocket {
         ))
     }
 
-    /// Keep `packet` while a test records.
-    fn note(&self, sent: bool, packet: impl FnOnce() -> Bytes) {
-        if let Some(recorded) = lock(&self.recorded).as_mut() {
-            recorded.push((sent, packet()));
-        }
-    }
-
     fn attach(self: &Arc<Self>, context: DatagramContext) -> VirtualPeer {
         let address = self.allocate();
         self.attach_at(address, context, None)
@@ -290,19 +239,18 @@ impl VirtualSocket {
     ) -> VirtualPeer {
         let sender = context.sender();
         let undersized = context.undersized();
-        lock(&self.peers).insert(address, sender.clone());
+        lock(&self.peers).insert(address, sender);
         let (ended, ended_watch) = watch::channel(false);
-        let (challenged, challenges) = mpsc::channel(INBOUND_CHALLENGES);
         let socket = self.clone();
         // Owns the context: it closes when the peer drops.
         let reading = Owned::spawn(async move {
-            while let Some(packet) = context.recv().await {
-                if checks::is_challenge(&packet) {
-                    socket.note(false, || packet.clone());
-                    // One is outstanding at a time, so the rest are stale or forged.
-                    let _ = challenged.try_send(packet);
-                } else if socket.inbound.try_send((address, packet)).is_err() {
-                    socket.overrun.fetch_add(1, Ordering::Relaxed);
+            while let Some(wire) = context.recv().await {
+                #[cfg(test)]
+                let arrived = socket.test.arrive(wire);
+                #[cfg(not(test))]
+                let arrived = [wire];
+                for wire in arrived {
+                    socket.receive(address, wire);
                 }
             }
             ended.send_replace(true);
@@ -311,13 +259,27 @@ impl VirtualSocket {
         });
         VirtualPeer {
             address,
-            sender,
-            challenges,
             undersized,
             ended: ended_watch,
             socket: self.clone(),
             hosted,
             _reading: reading,
+        }
+    }
+}
+
+impl VirtualSocket {
+    /// Pass a packet that crossed in its one form to QUIC, as if it came from `address`.
+    fn receive(&self, address: SocketAddr, wire: Bytes) {
+        let packet = match wire::decode(&wire) {
+            Ok(packet) => wire.slice_ref(packet),
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        if self.inbound.try_send((address, packet)).is_err() {
+            self.overrun.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -328,11 +290,14 @@ impl AsyncUdpSocket for VirtualSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.note(true, || Bytes::copy_from_slice(transmit.contents));
         let peer = lock(&self.peers).get(&transmit.destination).cloned();
-        // What does not go out is lost, and the context counts why.
-        if let Some(peer) = peer {
-            let _ = peer.send(transmit.contents);
+        let mut buffer = [0; LINK_PACKET];
+        // What does not go out is lost, and the context counts why. Inner QUIC never sends more
+        // than a link packet.
+        if let (Some(peer), Some(wire)) = (peer, wire::encode(transmit.contents, &mut buffer)) {
+            #[cfg(test)]
+            self.test.depart(wire);
+            let _ = peer.send(wire);
         }
         Ok(())
     }
@@ -351,7 +316,6 @@ impl AsyncUdpSocket for VirtualSocket {
                 // The socket holds a sender, so the channel never closes.
                 return Poll::Pending;
             };
-            self.note(false, || packet.clone());
             // Larger than QUIC's buffer: it would be cut, so it is lost instead.
             let Some(destination) = buffer.get_mut(..packet.len()) else {
                 continue;

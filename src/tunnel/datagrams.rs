@@ -119,60 +119,12 @@ pub(crate) struct Contexts {
     /// Lowers [`Self::max_packet`] below what the path carries, to reach a size limit at will.
     packet_limit: AtomicUsize,
     /// Loses every packet above this size after it was sent, as a path that shrank silently does.
+    #[cfg(test)]
     discard_above: AtomicUsize,
-    /// A narrow, lossy path after every send, if a test set one.
-    constrained: Mutex<Option<ConstrainedPath>>,
+    /// How many [`DatagramDrop::Excess`] drops the pacer refused, rather than a full send buffer.
+    #[cfg(test)]
+    paced: AtomicU64,
     drops: [AtomicU64; DROP_REASONS],
-}
-
-/// A path that carries `rate` bytes a second with `burst` bytes of headroom and loses every
-/// `lose_every`th packet, or none if it is zero. What exceeds the rate is lost, as a full queue
-/// at a bottleneck loses it. Nothing about it is random, so a run can be repeated.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PathConstraint {
-    pub(crate) rate: u64,
-    pub(crate) burst: u64,
-    pub(crate) lose_every: u64,
-}
-
-struct ConstrainedPath {
-    constraint: PathConstraint,
-    tokens: f64,
-    refilled: Instant,
-    packets: u64,
-    lost: u64,
-}
-
-impl ConstrainedPath {
-    fn new(constraint: PathConstraint) -> Self {
-        Self {
-            constraint,
-            tokens: constraint.burst as f64,
-            refilled: Instant::now(),
-            packets: 0,
-            lost: 0,
-        }
-    }
-
-    /// Whether a packet of `length` bytes gets through now.
-    fn carries(&mut self, now: Instant, length: usize) -> bool {
-        let PathConstraint {
-            rate,
-            burst,
-            lose_every,
-        } = self.constraint;
-        let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * rate as f64).min(burst as f64);
-        self.refilled = now;
-        self.packets += 1;
-        let lost = lose_every > 0 && self.packets.is_multiple_of(lose_every);
-        if lost || self.tokens < length as f64 {
-            self.lost += 1;
-            return false;
-        }
-        self.tokens -= length as f64;
-        true
-    }
 }
 
 struct Table {
@@ -378,8 +330,10 @@ impl Contexts {
             exhausted: watch::Sender::new(false),
             pacer: Mutex::new(Some(DatagramPacer::new(Instant::now()))),
             packet_limit: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
             discard_above: AtomicUsize::new(usize::MAX),
-            constrained: Mutex::new(None),
+            #[cfg(test)]
+            paced: AtomicU64::new(0),
             drops: Default::default(),
         });
         // Not an owned task: it ends with the connection, which every Tunnel handle closes on
@@ -414,25 +368,15 @@ impl Contexts {
 
     /// Lose every packet above `bytes` from now on without telling anyone, as a path does that
     /// shrank after the last size check.
+    #[cfg(test)]
     pub(crate) fn discard_above(&self, bytes: usize) {
         self.discard_above.store(bytes, Ordering::Relaxed);
     }
 
-    /// Put a narrow, lossy path after every send from now on, or none.
-    pub(crate) fn constrain(&self, constraint: Option<PathConstraint>) {
-        *self
-            .constrained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = constraint.map(ConstrainedPath::new);
-    }
-
-    /// Packets offered to the constrained path so far, and how many it lost.
-    pub(crate) fn constrained_tally(&self) -> (u64, u64) {
-        self.constrained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or((0, 0), |path| (path.packets, path.lost))
+    /// How many sends the pacer refused. The rest of [`DatagramDrop::Excess`] met a full buffer.
+    #[cfg(test)]
+    pub(crate) fn paced(&self) -> u64 {
+        self.paced.load(Ordering::Relaxed)
     }
 
     /// Send at any rate, to measure what pacing prevents.
@@ -851,22 +795,15 @@ impl Contexts {
             };
             let queued = DATAGRAM_SEND_BUFFER.saturating_sub(space);
             if !pacer.admit(Instant::now(), length + FRAME_OVERHEAD, queued, path) {
+                #[cfg(test)]
+                self.paced.fetch_add(1, Ordering::Relaxed);
                 return Err(DatagramDrop::Excess);
             }
         }
+        #[cfg(test)]
         if packet.len() > self.discard_above.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut constrained = self
-            .constrained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(path) = constrained.as_mut()
-            && !path.carries(Instant::now(), length)
-        {
-            return Ok(());
-        }
-        drop(constrained);
         self.session
             .send_datagram(encode_datagram(id, packet))
             .map_err(|error| match error {
@@ -989,40 +926,5 @@ impl DatagramContext {
 impl Drop for DatagramContext {
     fn drop(&mut self) {
         self.contexts.retire(self.id, LinkRefusal::Unavailable);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn a_constrained_path_loses_the_same_packets_every_run_and_keeps_its_rate() {
-        let start = Instant::now();
-        let constraint = PathConstraint {
-            rate: 1_000,
-            burst: 3_000,
-            lose_every: 4,
-        };
-        let carried = |path: &mut ConstrainedPath| {
-            (0..8).map(|_| path.carries(start, 100)).collect::<Vec<_>>()
-        };
-        let mut first = ConstrainedPath::new(constraint);
-        let pattern = carried(&mut first);
-        assert_eq!(pattern, [true, true, true, false, true, true, true, false]);
-        assert_eq!(carried(&mut ConstrainedPath::new(constraint)), pattern);
-        assert_eq!(first.lost, 2);
-
-        // Past its burst it carries only what its rate refills.
-        let mut path = ConstrainedPath::new(PathConstraint {
-            lose_every: 0,
-            ..constraint
-        });
-        assert!(path.carries(start, 3_000));
-        assert!(!path.carries(start, 1));
-        assert!(!path.carries(start + Duration::from_millis(499), 500));
-        assert!(path.carries(start + Duration::from_millis(999), 499));
     }
 }

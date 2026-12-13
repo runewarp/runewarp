@@ -1,17 +1,11 @@
 //! What size checks cost. One measurement runs real links with their inner QUIC at production
 //! check timings. Another offers the Relay the probe load of its 16,384-link limit on raw
-//! contexts, with and without the pacer. The last runs real links under sustained traffic on a
-//! narrow, lossy path, with and without a real shrink. All are ignored: run each alone on an idle
-//! machine.
+//! contexts, with and without the pacer. Both are ignored: run each alone on an idle machine.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
-use tokio::io::AsyncReadExt;
-
 use super::*;
-use crate::endpoint::peer::MESSAGE;
-use crate::tunnel::{ContextSender, PathConstraint};
+use crate::tunnel::ContextSender;
 
 /// How long each measurement watches a steady state.
 const WINDOW: Duration = Duration::from_secs(30);
@@ -25,7 +19,7 @@ async fn resident_kib() -> u64 {
 }
 
 /// This process's CPU time so far, in seconds, every thread together.
-async fn cpu_seconds() -> f64 {
+pub(super) async fn cpu_seconds() -> f64 {
     ps("time=")
         .await
         .trim()
@@ -47,18 +41,18 @@ async fn ps(field: &'static str) -> String {
     .expect("ps task")
 }
 
-const DROPS: [DatagramDrop; 4] = [
+pub(super) const DROPS: [DatagramDrop; 4] = [
     DatagramDrop::Excess,
     DatagramDrop::Oversized,
     DatagramDrop::Overrun,
     DatagramDrop::Pending,
 ];
 
-fn drops(sides: &[Arc<Contexts>]) -> [u64; 4] {
+pub(super) fn drops(sides: &[Arc<Contexts>]) -> [u64; 4] {
     DROPS.map(|reason| sides.iter().map(|side| side.dropped(reason)).sum())
 }
 
-fn megabits(bytes: u64, over: Duration) -> f64 {
+pub(super) fn megabits(bytes: u64, over: Duration) -> f64 {
     bytes as f64 * 8.0 / over.as_secs_f64() / 1_000_000.0
 }
 
@@ -386,250 +380,4 @@ async fn records_relay_probe_load_at_the_link_limit() {
         );
     }
     accepting.abort_all();
-}
-
-/// What happens to the narrow path partway through a constrained run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Shrink {
-    Never,
-    /// One leg drops full link packets for [`RESTORE_AFTER`], then carries them again.
-    Restored,
-    Kept,
-}
-
-/// When a constrained run looked, the bulk bytes echoed by then, and each link's challenges so far
-/// and health.
-type Sample = (Instant, u64, Vec<(u64, Health)>);
-
-/// How long each constrained run lasts, and when its path may shrink.
-const CONSTRAINED: Duration = Duration::from_secs(40);
-const SHRINK_AT: Duration = Duration::from_secs(15);
-const RESTORE_AFTER: Duration = Duration::from_secs(4);
-const SAMPLE: Duration = Duration::from_millis(200);
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "five 40-second runs of real links on a narrow, lossy path; run alone with --ignored --nocapture"]
-async fn records_checks_on_a_narrow_lossy_path_under_load() {
-    const LINKS: usize = 4;
-    const MBPS: u64 = 8;
-    println!(
-        "run\tlose_every\ttcp_mbps\tudp_delivered_percent\tpath_loss_percent\tpackets\tfull_packets\tlargest_packet\tchallenges\tproofs\tmissed_checks\trecoveries\tretired\tmax_challenges_per_link_per_s\tlongest_tcp_stall_s\tnot_ready_link_s\tfirst_retired_after_shrink_s\tall_retired_after_shrink_s\tall_ready_after_restore_s"
-    );
-    for (lose_every, shrink) in [
-        (0, Shrink::Never),
-        (100, Shrink::Never),
-        (20, Shrink::Never),
-        (100, Shrink::Restored),
-        (100, Shrink::Kept),
-    ] {
-        let host_key = key();
-        let callers: Vec<_> = (0..LINKS).map(|_| key()).collect();
-        let relay = relay(&[&host_key], &callers.iter().collect::<Vec<_>>());
-        let bulk = TcpBackend::echoing().await;
-        let game = UdpBackend::start(IpAddr::V4(Ipv4Addr::LOCALHOST), b"").await;
-        let production = PeerTiming::default();
-        let mut host = Node::with(
-            &host_key,
-            Setup {
-                services: vec![
-                    service("bulk", Some(bulk.address), None, &[]),
-                    service("game", None, Some(game.address), &[]),
-                ],
-                timing: production,
-                ..Setup::default()
-            },
-        );
-        host.join(&relay, "a.test", PEER).await;
-        let mut nodes = Vec::new();
-        for key in &callers {
-            let mut node = Node::with(
-                key,
-                Setup {
-                    timing: production,
-                    ..Setup::default()
-                },
-            );
-            node.join(&relay, "a.test", NONE).await;
-            nodes.push(node);
-        }
-        let mut links: Vec<PeerLink> = Vec::new();
-        for node in &nodes {
-            links.push((*node.link(&host_key).await.expect("a link")).clone());
-        }
-        for _ in &nodes {
-            links.push(host.hosted().await);
-        }
-
-        // Every leg out of the Relay is narrow and loses the same packets each run.
-        let constraint = PathConstraint {
-            rate: MBPS * 125_000,
-            burst: 64 * 1024,
-            lose_every,
-        };
-        let to_host = host.relay_side(&relay).await;
-        let mut legs = vec![to_host.clone()];
-        for node in &nodes {
-            legs.push(node.relay_side(&relay).await);
-        }
-        for leg in &legs {
-            leg.constrain(Some(constraint));
-        }
-
-        // Each caller echoes bulk TCP and sends 20 full UDP messages a second.
-        let echoed = Arc::new(AtomicU64::new(0));
-        let (udp_sent, udp_answered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let mut load = tokio::task::JoinSet::new();
-        let mut forwards = Vec::new();
-        for node in &nodes {
-            let tcp = node.forward_tcp(&host_key, "bulk").await;
-            let stream = tokio::net::TcpStream::connect(tcp.address())
-                .await
-                .expect("local connection");
-            let (mut reader, mut writer) = stream.into_split();
-            load.spawn(async move {
-                let chunk = vec![7; 16 * 1024];
-                while writer.write_all(&chunk).await.is_ok() {}
-            });
-            let echoed = echoed.clone();
-            load.spawn(async move {
-                let mut buffer = vec![0; 64 * 1024];
-                while let Ok(read) = reader.read(&mut buffer).await {
-                    if read == 0 {
-                        break;
-                    }
-                    echoed.fetch_add(read as u64, Ordering::Relaxed);
-                }
-            });
-            let udp = node.forward_udp(&host_key, "game").await;
-            let socket = Arc::new(UdpSocket::bind(localhost()).await.expect("client"));
-            socket.connect(udp.address()).await.expect("connected");
-            let (sent, answered) = (udp_sent.clone(), udp_answered.clone());
-            let sending = socket.clone();
-            load.spawn(async move {
-                let message = message(1, MESSAGE);
-                let mut ticks = tokio::time::interval(Duration::from_millis(50));
-                loop {
-                    ticks.tick().await;
-                    if sending.send(&message).await.is_ok() {
-                        sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
-            load.spawn(async move {
-                let mut buffer = vec![0; 2_048];
-                while socket.recv(&mut buffer).await.is_ok() {
-                    answered.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-            forwards.push((tcp, udp));
-        }
-
-        let started = Instant::now();
-        let mut samples: Vec<Sample> = Vec::new();
-        let (mut restored, mut resumed, mut first_retired, mut retired) = (None, None, None, None);
-        let mut shrank = None;
-        let mut recording = false;
-        while started.elapsed() < CONSTRAINED {
-            sleep(SAMPLE).await;
-            let now = Instant::now();
-            let states: Vec<(u64, Health)> = links
-                .iter()
-                .map(|link| (link.check_tally().0, link.health()))
-                .collect();
-            let all_ready = states.iter().all(|(_, health)| *health == Health::Ready);
-            let all_retired = states.iter().all(|(_, health)| *health == Health::Retired);
-            let any_retired = states.iter().any(|(_, health)| *health == Health::Retired);
-            samples.push((now, echoed.load(Ordering::Relaxed), states));
-            // A short look at every packet the host's link QUIC and checks send and receive.
-            if !recording && now - started >= Duration::from_secs(5) {
-                host.endpoint.record();
-                recording = true;
-            }
-            if shrink != Shrink::Never && shrank.is_none() && now - started >= SHRINK_AT {
-                to_host.discard_above(LINK_PACKET - 1);
-                shrank = Some(now);
-            }
-            if shrank.is_some() && first_retired.is_none() && any_retired {
-                first_retired = Some(now);
-            }
-            if shrink == Shrink::Restored
-                && restored.is_none()
-                && shrank.is_some_and(|at| now - at >= RESTORE_AFTER)
-            {
-                to_host.discard_above(usize::MAX);
-                restored = Some(now);
-            }
-            if restored.is_some() && resumed.is_none() && all_ready {
-                resumed = Some(now);
-            }
-            if shrank.is_some() && retired.is_none() && all_retired {
-                retired = Some(now);
-            }
-        }
-        let recorded = host.endpoint.recorded();
-        host.endpoint.stop_recording();
-        load.abort_all();
-        drop(forwards);
-
-        let window = started.elapsed();
-        let (challenges, recoveries) = links
-            .iter()
-            .map(PeerLink::check_tally)
-            .fold((0, 0), |(c, r), (dc, dr)| (c + dc, r + dr));
-        let proofs: u64 = links.iter().map(|link| *link.proofs().borrow()).sum();
-        let retired_links = links
-            .iter()
-            .filter(|link| link.health() == Health::Retired)
-            .count();
-        // The most challenges one link sent within any second.
-        let per_second = (Duration::from_secs(1).as_millis() / SAMPLE.as_millis()) as usize;
-        let mut burst = 0;
-        for pair in samples.windows(per_second + 1) {
-            let (first, last) = (&pair[0].2, &pair[per_second].2);
-            for (before, after) in first.iter().zip(last) {
-                burst = burst.max(after.0 - before.0);
-            }
-        }
-        let mut stall = Duration::ZERO;
-        let mut since: Option<(Instant, u64)> = None;
-        for (at, bytes, _) in &samples {
-            match since {
-                Some((from, last)) if *bytes == last => stall = stall.max(*at - from),
-                _ => since = Some((*at, *bytes)),
-            }
-        }
-        let not_ready: usize = samples
-            .iter()
-            .map(|(_, _, states)| states.iter().filter(|(_, h)| *h != Health::Ready).count())
-            .sum();
-        let seconds = |at: Option<Instant>, from: Option<Instant>| match (at, from) {
-            (Some(at), Some(from)) => format!("{:.2}", (at - from).as_secs_f64()),
-            _ => "-".to_owned(),
-        };
-        let (offered, lost) = legs
-            .iter()
-            .map(|leg| leg.constrained_tally())
-            .fold((0, 0), |(o, l), (offered_here, dl)| {
-                (o + offered_here, l + dl)
-            });
-        let (sent, answered) = (
-            udp_sent.load(Ordering::Relaxed),
-            udp_answered.load(Ordering::Relaxed),
-        );
-        println!(
-            "{shrink:?}\t{lose_every}\t{:.2}\t{:.1}\t{:.1}\t{}\t{}\t{:?}\t{challenges}\t{proofs}\t{}\t{recoveries}\t{retired_links}\t{burst}\t{:.1}\t{:.1}\t{}\t{}\t{}",
-            megabits(echoed.load(Ordering::Relaxed), window),
-            answered as f64 / sent.max(1) as f64 * 100.0,
-            lost as f64 / offered.max(1) as f64 * 100.0,
-            recorded.len(),
-            recorded.iter().filter(|p| p.len() == LINK_PACKET).count(),
-            recorded.iter().map(Bytes::len).max(),
-            challenges.saturating_sub(proofs),
-            stall.as_secs_f64(),
-            not_ready as f64 * SAMPLE.as_secs_f64(),
-            seconds(first_retired, shrank),
-            seconds(retired, shrank),
-            seconds(resumed, restored),
-        );
-    }
 }

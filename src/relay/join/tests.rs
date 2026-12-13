@@ -347,7 +347,16 @@ impl Harness {
         key: &GeneratedEndpointIdentity,
         quic: &quinn::Endpoint,
     ) -> Arc<Contexts> {
-        let address = quic.local_addr().expect("address");
+        self.relay_side_from(key, quic.local_addr().expect("address"))
+            .await
+    }
+
+    /// The Relay's side of `key`'s connection that arrives from `address`.
+    async fn relay_side_from(
+        &self,
+        key: &GeneratedEndpointIdentity,
+        address: SocketAddr,
+    ) -> Arc<Contexts> {
         let connections = self.router.connections_of(&key.endpoint_identity).await;
         connections
             .iter()

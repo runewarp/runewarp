@@ -2,7 +2,7 @@
 //! that recovers in time or is retired without replaying anything.
 
 use super::*;
-use crate::endpoint::peer::{FlowError, MESSAGE};
+use crate::endpoint::peer::{FlowError, MESSAGE, PAD_FROM};
 use crate::tunnel::LINK_PACKET;
 use bytes::Bytes;
 
@@ -20,17 +20,17 @@ const SIGNALS_ONLY: CheckTiming = CheckTiming {
 const SHRUNK: usize = LINK_PACKET - 1;
 
 /// A host serving `ssh` and `udp`, and its caller, both checking on `checks`.
-struct Pair {
-    relay: Harness,
-    host: Node,
-    caller: Node,
-    host_key: GeneratedEndpointIdentity,
-    ssh: TcpBackend,
+pub(super) struct Pair {
+    pub(super) relay: Harness,
+    pub(super) host: Node,
+    pub(super) caller: Node,
+    pub(super) host_key: GeneratedEndpointIdentity,
+    pub(super) ssh: TcpBackend,
     _udp: UdpBackend,
 }
 
 impl Pair {
-    async fn new(checks: CheckTiming) -> Self {
+    pub(super) async fn new(checks: CheckTiming) -> Self {
         let (caller_key, host_key) = (key(), key());
         let relay = relay(&[&host_key], &[&caller_key]);
         let ssh = TcpBackend::start(b"ssh:").await;
@@ -70,12 +70,12 @@ impl Pair {
     }
 
     /// The Relay's send to the host, which a shrinking path affects.
-    async fn to_host(&self) -> Arc<Contexts> {
+    pub(super) async fn to_host(&self) -> Arc<Contexts> {
         self.host.relay_side(&self.relay).await
     }
 
     /// A local connection through a TCP Forward that stays open, keeping its link active.
-    async fn held_flow(&self) -> (TcpForward, tokio::net::TcpStream) {
+    pub(super) async fn held_flow(&self) -> (TcpForward, tokio::net::TcpStream) {
         let forward = self.caller.forward_tcp(&self.host_key, "ssh").await;
         let tcp = tokio::net::TcpStream::connect(forward.address())
             .await
@@ -92,7 +92,7 @@ impl Pair {
 }
 
 /// When `link` first leaves `from`.
-async fn leaves(link: &PeerLink, from: Health, within: Duration) -> Instant {
+pub(super) async fn leaves(link: &PeerLink, from: Health, within: Duration) -> Instant {
     timeout(within, async {
         while link.health() == from {
             sleep(Duration::from_millis(1)).await;
@@ -104,7 +104,7 @@ async fn leaves(link: &PeerLink, from: Health, within: Duration) -> Instant {
 }
 
 /// The next time this end's direction is proven.
-async fn next_proof(link: &PeerLink) {
+pub(super) async fn next_proof(link: &PeerLink) {
     let mut proofs = link.proofs();
     proofs.borrow_and_update();
     timeout(STEP, proofs.changed())
@@ -113,44 +113,108 @@ async fn next_proof(link: &PeerLink) {
         .expect("link alive");
 }
 
-#[tokio::test]
-async fn a_silent_shrink_after_a_check_is_found_within_six_seconds_and_retired_within_five_more() {
-    let pair = Pair::new(CheckTiming::default()).await;
+/// Scheduling on a busy machine, on top of a deadline.
+pub(super) const SLACK: Duration = Duration::from_millis(100);
+
+/// When `link` first left Ready, and when it was retired, watched until it is or `within` passes.
+fn watch(
+    link: PeerLink,
+    within: Duration,
+) -> tokio::task::JoinHandle<(Option<Instant>, Option<Instant>)> {
+    tokio::spawn(async move {
+        let (mut left, started) = (None, Instant::now());
+        while started.elapsed() < within {
+            let health = link.health();
+            let now = Instant::now();
+            if health != Health::Ready && left.is_none() {
+                left = Some(now);
+            }
+            if health == Health::Retired {
+                return (left, Some(now));
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        (left, None)
+    })
+}
+
+/// At production timings, one direction silently stops carrying full link packets just after the
+/// check that proves it, while small packets still cross. Both ends stop taking new flows within
+/// six seconds, retire within five more, and a local connection on the link ends.
+async fn a_silent_shrink_is_found_and_retired_at_both_ends(toward_caller: bool) {
+    let mut pair = Pair::new(CheckTiming::default()).await;
     let (_forward, mut held) = pair.held_flow().await;
     let link = pair.caller.link(&pair.host_key).await.expect("the link");
-    let to_host = pair.to_host().await;
+    let hosted = pair.host.hosted().await;
+    let udp = pair.caller.forward_udp(&pair.host_key, "udp").await;
+    let client = UdpClient::new(udp.address()).await;
+    let small = message(1, 100);
+    assert_eq!(client.exchange(&small).await, small);
+    // The end whose checks prove the direction that shrinks, and the Relay's send on it.
+    let (prover, leg) = match toward_caller {
+        false => (&*link, pair.to_host().await),
+        true => (&hosted, pair.caller.relay_side(&pair.relay).await),
+    };
 
-    // Just after a check succeeds, full-size packets start vanishing on one leg. Keepalives and
-    // acknowledgements still cross, so the inner connection stays up.
-    next_proof(&link).await;
-    to_host.discard_above(SHRUNK);
+    next_proof(prover).await;
+    leg.discard_above(SHRUNK);
     let shrank = Instant::now();
+    let bound = Duration::from_secs(11) + SLACK;
+    let (caller_end, host_end) = (watch((*link).clone(), bound), watch(hosted.clone(), bound));
+    // Keepalives, acknowledgements and small datagrams still cross.
+    assert_eq!(client.exchange(&small).await, small);
 
-    let detected = leaves(&link, Health::Ready, Duration::from_secs(8)).await;
-    assert_eq!(link.health(), Health::Recovering);
-    let retired = leaves(&link, Health::Recovering, Duration::from_secs(7)).await;
-    assert_eq!(link.health(), Health::Retired);
-    let (detection, retirement) = (detected - shrank, retired - detected);
-    println!("detection {detection:?}, retirement {retirement:?}");
-    assert!(detection <= Duration::from_secs(6), "{detection:?}");
-    // The deadline is five seconds after detection; the rest is scheduling on a busy machine.
-    assert!(
-        retirement <= Duration::from_secs(5) + Duration::from_millis(100),
-        "{retirement:?}"
+    // Once both ends found or heard of it, a new flow waits through recovery and never reaches
+    // the backend.
+    let found_by = shrank + Duration::from_secs(6) + SLACK;
+    for end in [&*link, &hosted] {
+        leaves(end, Health::Ready, found_by - Instant::now()).await;
+    }
+    let opened = link.open_tcp("ssh").await;
+    assert!(matches!(opened, Err(FlowError::Retired)));
+    let mut ends = Vec::new();
+    for end in [caller_end, host_end] {
+        let (left, retired) = end.await.expect("watched");
+        let (left, retired) = (left.expect("left Ready"), retired.expect("retired"));
+        ends.push((left - shrank, retired - left, retired - shrank));
+    }
+    println!(
+        "toward the caller {toward_caller}: (detection, retirement, total) at the caller and the host {ends:?}"
     );
+    for (detection, retirement, total) in ends {
+        assert!(detection <= Duration::from_secs(6), "{detection:?}");
+        assert!(
+            retirement <= Duration::from_secs(5) + SLACK,
+            "{retirement:?}"
+        );
+        assert!(total <= bound, "{total:?}");
+    }
+    assert_eq!(pair.ssh.accepted(), 1);
+    let finder = match toward_caller {
+        false => &pair.caller.counters,
+        true => &pair.host.counters,
+    };
     assert_eq!(
-        pair.caller
-            .counters
+        finder
             .retired_undersized
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
 
-    // The flow ends with its link.
+    // The local connection on the link ends with it.
     let mut rest = Vec::new();
-    let _ = timeout(STEP, held.read_to_end(&mut rest))
-        .await
-        .expect("the local connection ends");
+    let ended = timeout(Duration::from_millis(500), held.read_to_end(&mut rest)).await;
+    assert!(ended.is_ok(), "the local connection is still open");
+}
+
+#[tokio::test]
+async fn a_silent_shrink_toward_the_host_is_found_and_retired_at_both_ends() {
+    a_silent_shrink_is_found_and_retired_at_both_ends(false).await;
+}
+
+#[tokio::test]
+async fn a_silent_shrink_toward_the_caller_is_found_and_retired_at_both_ends() {
+    a_silent_shrink_is_found_and_retired_at_both_ends(true).await;
 }
 
 #[tokio::test]
@@ -359,8 +423,10 @@ async fn a_caller_resumes_after_its_host_recovers_only_once_the_host_takes_flows
     let from_host = pair.host.own_side(&pair.relay);
     from_host.limit_packets(1_000);
     client.send(&full).await;
-    leaves(&hosted, Health::Ready, STEP).await;
-    assert_eq!(link.health(), Health::Ready);
+    let found = leaves(&hosted, Health::Ready, STEP).await;
+    // The host's notice crosses where its challenges do not, and the caller stops new flows too.
+    let heard = leaves(&link, Health::Ready, STEP).await;
+    assert!(heard - found <= SLACK, "{:?}", heard - found);
     let mut proofs = link.proofs();
     proofs.borrow_and_update();
     from_host.limit_packets(usize::MAX);
@@ -397,26 +463,40 @@ async fn full_tcp_packets_stall_one_byte_short_of_a_link_packet_and_the_link_is_
             true => pair.caller.relay_side(&pair.relay).await,
         };
 
-        // Only small traffic runs, so nothing but a check can find the shrink.
+        // Only small traffic runs, so nothing but a check can find the shrink. Whichever end
+        // finds it, the caller hears at once.
         next_proof(&link).await;
         leg.discard_above(SHRUNK);
+        let shrank = Instant::now();
         assert_eq!(client.exchange(&small).await, small, "{toward_caller}");
-        leaves(
-            &link,
-            Health::Ready,
-            2 * (QUICK.interval + QUICK.unanswered),
-        )
-        .await;
+        let found_by = shrank + QUICK.interval + QUICK.unanswered + SLACK;
+        let detected = leaves(&link, Health::Ready, found_by - Instant::now()).await;
         assert_eq!(client.exchange(&small).await, small, "{toward_caller}");
 
-        // A bulk echo over the flow that was already open stalls, and the link is retired.
+        // A bulk echo over the flow that was already open stalls, the link is retired, and the
+        // local connection ends.
         let body = vec![7; 64 * 1024];
         held.write_all(&body).await.expect("written");
         held.shutdown().await.expect("FIN");
-        reaches(&link, Health::Retired, QUICK.recovery + STEP).await;
+        let retired_by = detected + QUICK.recovery + SLACK;
+        reaches(&link, Health::Retired, retired_by - Instant::now()).await;
+        println!(
+            "toward the caller {toward_caller}: detected {:?}, retired {:?} after the shrink",
+            detected - shrank,
+            shrank.elapsed()
+        );
         let mut echoed = Vec::new();
-        let _ = timeout(STEP, held.read_to_end(&mut echoed)).await;
+        let ended = timeout(BRIEF, held.read_to_end(&mut echoed)).await;
+        assert!(ended.is_ok(), "the local connection is still open");
         assert!(echoed.len() < body.len(), "{toward_caller}");
+    }
+}
+
+/// The size of the QUIC packet that crossed as `wire`: a packet the carriage padded says how much.
+fn quic_size(wire: &[u8]) -> usize {
+    match wire[0] & 0x40 {
+        0 => LINK_PACKET - 1 - usize::from(wire[0]),
+        _ => wire.len(),
     }
 }
 
@@ -433,36 +513,47 @@ async fn a_path_that_carries_exactly_a_link_packet_keeps_its_link_and_its_traffi
     for leg in &legs {
         leg.discard_above(LINK_PACKET);
     }
+    let wire = pair.caller.endpoint.test_hooks();
 
     // With no application data, the only full-size packets are the checks, in both directions.
-    pair.caller.endpoint.record();
+    // QUIC frames a challenge in fewer bytes than a link packet, and the carriage pads it.
+    wire.record();
     for _ in 0..2 {
         next_proof(&link).await;
         next_proof(&hosted).await;
     }
-    let full = |packets: Vec<Bytes>| packets.iter().filter(|p| p.len() == LINK_PACKET).count();
-    assert!(full(pair.caller.endpoint.sent()) >= 2);
-    assert!(full(pair.caller.endpoint.received()) >= 2);
+    for packets in [wire.sent(), wire.received()] {
+        let full: Vec<usize> = packets
+            .iter()
+            .filter(|packet| packet.len() == LINK_PACKET)
+            .map(|packet| quic_size(packet))
+            .collect();
+        println!("challenges took {full:?}-byte QUIC packets");
+        assert!(full.len() >= 2);
+        assert!(
+            full.iter()
+                .all(|size| (PAD_FROM..=LINK_PACKET).contains(size))
+        );
+    }
 
-    // A full UDP message, the largest datagram the session sends, takes a packet whose size
-    // depends on what QUIC bundles with it, so it cannot prove a link packet.
+    // A full UDP message, the largest datagram the session sends, crosses as a link packet too.
     let udp = pair.caller.forward_udp(&pair.host_key, "udp").await;
     let client = UdpClient::new(udp.address()).await;
-    pair.caller.endpoint.record();
+    wire.record();
     let message = message(1, MESSAGE);
     assert_eq!(client.exchange(&message).await, message);
-    let sent = pair.caller.endpoint.sent();
-    // QUIC packets only: a size check has QUIC's fixed bit clear.
-    let carried = sent
+    let carried: Vec<(usize, usize)> = wire
+        .sent()
         .iter()
-        .filter(|packet| packet[0] & 0x40 != 0)
-        .map(Bytes::len)
-        .filter(|&len| len > MESSAGE)
-        .max();
-    println!("a full UDP message took a {carried:?}-byte packet");
-    assert!(carried.is_some_and(|len| len <= LINK_PACKET));
+        .map(|packet| (packet.len(), quic_size(packet)))
+        .filter(|&(_, size)| size > MESSAGE)
+        .collect();
+    println!("a full UDP message took (wire, QUIC) sizes {carried:?}");
+    assert!(!carried.is_empty());
+    assert!(carried.iter().all(|&(wire, _)| wire == LINK_PACKET));
 
-    // Bulk traffic fills link packets exactly, and never more.
+    // Bulk traffic fills link packets exactly, and never more. Every packet that could hold a
+    // full-size datagram crossed as exactly a link packet.
     let tcp = pair.caller.forward_tcp(&pair.host_key, "ssh").await;
     let body = vec![7; 256 * 1024];
     let echoed = tcp_exchange(tcp.address(), &body).await.expect("echoed");
@@ -471,6 +562,12 @@ async fn a_path_that_carries_exactly_a_link_packet_keeps_its_link_and_its_traffi
         next_proof(&link).await;
     }
     assert_eq!(link.health(), Health::Ready);
-    let recorded = pair.caller.endpoint.recorded();
+    let recorded = wire.recorded();
     assert_eq!(recorded.iter().map(Bytes::len).max(), Some(LINK_PACKET));
+    assert!(
+        recorded
+            .iter()
+            .all(|packet| packet.len() == LINK_PACKET || packet.len() < PAD_FROM)
+    );
+    assert_eq!(pair.caller.endpoint.rejected(), 0);
 }

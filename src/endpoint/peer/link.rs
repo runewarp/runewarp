@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
-use super::carriage::{Challenger, SharedEndpoint, VirtualPeer};
-use super::checks::{self, Checks, Health, Step, TAG};
+use super::carriage::{SharedEndpoint, VirtualPeer};
+use super::checks::{self, CheckDrop, CheckMessage, CheckTally, Checks, Health, Step};
 use super::flows::{self, FlowError, FlowPlace, FlowTable, Services, TcpFlow, Transport, UdpFlow};
 use super::tls::ExactKey;
 use super::{
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::EndpointIdentity;
 use crate::endpoint::links::{Authenticate, AuthenticateError};
-use crate::tunnel::{DatagramContext, DatagramDrop};
+use crate::tunnel::DatagramContext;
 
 /// Closes a link that failed a size check for too long.
 const CLOSE_UNDERSIZED: u32 = 1;
@@ -31,10 +31,6 @@ const CLOSE_IDLE: u32 = 2;
 
 /// Closes a link whose setup was given up, or that was set up for nothing.
 const CLOSE_ABANDONED: u32 = 3;
-
-/// Labels for the keys that seal size checks, one per direction, from the link's TLS session.
-const SEALED_BY_CALLER: &[u8] = b"EXPORTER-runewarp-link-size-check-from-caller";
-const SEALED_BY_HOST: &[u8] = b"EXPORTER-runewarp-link-size-check-from-host";
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -134,8 +130,6 @@ impl PeerAuthenticator {
             peer: peer_key.clone(),
             session,
             connection,
-            challenger: peer.challenger(),
-            hosts,
             counters: self.counters.clone(),
             timing: self.timing,
             checks: Mutex::new(checks),
@@ -220,9 +214,6 @@ pub(super) struct LinkShared {
     pub(super) peer: EndpointIdentity,
     pub(super) session: Session,
     connection: quinn::Connection,
-    challenger: Challenger,
-    /// This end takes flows rather than opens them.
-    hosts: bool,
     pub(super) counters: Arc<PeerCounters>,
     pub(super) timing: PeerTiming,
     checks: Mutex<Checks>,
@@ -279,19 +270,26 @@ impl LinkShared {
             Step::Nothing => false,
             Step::Retire => true,
             Step::Challenge(nonce) => {
-                let seal = |body: &[u8]| self.tag(self.hosts, body);
-                let sent = checks::challenge(nonce, checks.recovery_id(), &seal)
-                    .map(|challenge| self.challenger.send(&challenge));
-                // A challenge this side cannot send whole is a signal in itself. One lost for any
-                // other reason goes unanswered, and its wait paces the next attempt.
-                if let Some(Err(DatagramDrop::Oversized)) = sent {
-                    let _ = checks.undersized(Instant::now());
+                // A recovering end tells the other end first, in a datagram small enough to
+                // cross where its challenge may not. Either may be lost: the next challenge
+                // repeats both. A challenge this side cannot send whole is a signal in itself,
+                // which its context raises.
+                if let Some(recovery) = checks.own_recovery() {
+                    self.send_check(checks::recovering(recovery));
                 }
+                let (sequence, recovery) = checks.numbers();
+                self.send_check(checks::challenge(nonce, sequence, recovery));
                 false
             }
         };
         self.publish(checks);
         retire
+    }
+
+    fn send_check(&self, message: Bytes) {
+        if self.session.send_datagram(message).is_err() {
+            self.counters.drop_check(CheckDrop::Unsent);
+        }
     }
 
     fn publish(&self, checks: &Checks) {
@@ -320,41 +318,36 @@ impl LinkShared {
             }
             return;
         }
-        let Some((nonce, ready)) = checks::decode_response(&datagram, length) else {
+        let Some(message) = checks::decode(&datagram, length) else {
             return self.counters.drop_for(FlowDrop::Malformed);
         };
+        let now = Instant::now();
         let mut checks = self.checks();
-        let before = checks.proven_count();
-        checks.answered(Instant::now(), nonce, ready);
-        if checks.proven_count() != before {
-            self.proofs.send_modify(|proofs| *proofs += 1);
-        }
-        self.publish(&checks);
-    }
-
-    /// Answer a challenge the other end sealed. Anything else that looked like one is dropped.
-    fn challenged(&self, packet: &[u8]) {
-        let open = |body: &[u8]| self.tag(!self.hosts, body);
-        let Some((nonce, recovery)) = checks::open_challenge(packet, &open) else {
-            return self.counters.drop_for(FlowDrop::Malformed);
+        let step = match message {
+            CheckMessage::Challenge {
+                nonce,
+                sequence,
+                recovery,
+            } => match checks.challenged(now, sequence, recovery) {
+                Ok((ready, step)) => {
+                    self.send_check(checks::response(nonce, ready));
+                    step
+                }
+                Err(reason) => {
+                    self.counters.drop_check(reason);
+                    Step::Nothing
+                }
+            },
+            CheckMessage::Response { nonce, ready } => {
+                match checks.answered(now, nonce, ready) {
+                    Ok(()) => self.proofs.send_modify(|proofs| *proofs += 1),
+                    Err(reason) => self.counters.drop_check(reason),
+                }
+                Step::Nothing
+            }
+            CheckMessage::Recovering { recovery } => checks.peer_recovering(now, recovery),
         };
-        let mut checks = self.checks();
-        let (ready, step) = checks.challenged(Instant::now(), recovery);
-        let _ = self.session.send_datagram(checks::response(nonce, ready));
         self.apply(&mut checks, step);
-    }
-
-    /// A tag for a challenge's body under the key of the end that sent it.
-    fn tag(&self, by_host: bool, body: &[u8]) -> Option<[u8; TAG]> {
-        let label = match by_host {
-            true => SEALED_BY_HOST,
-            false => SEALED_BY_CALLER,
-        };
-        let mut tag = [0; TAG];
-        self.connection
-            .export_keying_material(&mut tag, label, body)
-            .ok()?;
-        Some(tag)
     }
 }
 
@@ -377,8 +370,7 @@ impl PeerLink {
         &self.0.connection
     }
 
-    /// How many challenges this end sent, and how many recoveries it started.
-    pub(crate) fn check_tally(&self) -> (u64, u64) {
+    pub(crate) fn check_tally(&self) -> CheckTally {
         self.0.checks().tally()
     }
 
@@ -532,7 +524,6 @@ impl Driver {
                     let step = checks.undersized(Instant::now());
                     shared.apply(&mut checks, step);
                 }
-                Some(challenge) = self.peer.challenges.recv() => shared.challenged(&challenge),
                 datagram = session.read_datagram() => match datagram {
                     Ok(datagram) => shared.receive(datagram),
                     Err(SessionError::WebTransportError(WebTransportError::UnknownSession)) => {

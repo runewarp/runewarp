@@ -15,6 +15,7 @@ use crate::endpoint::peer::{
     SharedEndpoint, TcpForward, UdpForward,
 };
 
+mod bindings;
 mod checks;
 mod cost;
 mod flows;
@@ -221,10 +222,7 @@ impl Node {
     }
 
     fn target(&self, peer: &GeneratedEndpointIdentity, service: &str) -> ForwardTarget {
-        ForwardTarget {
-            peer: peer.endpoint_identity.clone(),
-            service: service.to_owned(),
-        }
+        ForwardTarget::pinned(peer.endpoint_identity.clone(), service)
     }
 
     async fn forward_tcp(&self, peer: &GeneratedEndpointIdentity, service: &str) -> TcpForward {

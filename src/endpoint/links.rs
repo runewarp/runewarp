@@ -310,6 +310,23 @@ impl<A: Authenticate> Links<A> {
     }
 }
 
+/// A binding left `key`: stop setting up links to it and end the ready ones. Flows on them end
+/// with them.
+impl<A: Authenticate> crate::endpoint::peer::Retire for Links<A> {
+    fn retire(&self, key: &EndpointIdentity) {
+        let mut state = self.state();
+        state.setups.remove(key);
+        let (gone, kept) = std::mem::take(&mut state.ready)
+            .into_iter()
+            .partition(|ready| ready.target == *key);
+        state.ready = kept;
+        drop(state);
+        for ready in gone {
+            A::abandon(&ready.link);
+        }
+    }
+}
+
 /// Take the links others call on one joined connection, until that ends. `admits` says whether any
 /// local Service could admit a caller at all. Each authenticated link goes to `ready`.
 pub(crate) async fn host_links<A: Authenticate>(

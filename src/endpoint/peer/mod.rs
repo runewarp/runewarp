@@ -12,6 +12,7 @@
 //! packets as datagrams prefixed with the stream's ID, and the stream marks its lifetime.
 //! Forwards turn local TCP connections and UDP conversations into flows ([`forward`]).
 
+mod bindings;
 mod carriage;
 mod checks;
 mod flows;
@@ -23,6 +24,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub(crate) use bindings::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
 pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
 pub(crate) use checks::{CheckDrop, CheckTiming, Health};
 pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services};

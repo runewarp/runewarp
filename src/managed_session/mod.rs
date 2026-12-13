@@ -12,6 +12,8 @@
 
 mod adapter;
 mod connection;
+#[cfg(test)]
+mod contract;
 mod input;
 mod lifecycle;
 mod limits;

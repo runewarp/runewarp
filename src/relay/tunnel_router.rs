@@ -187,6 +187,9 @@ impl Drop for ActiveVisitorWork {
 pub(crate) struct TunnelRouter {
     authorization: Arc<AuthorizationState>,
     tunnel_pools: Arc<RwLock<Vec<TunnelPool>>>,
+    /// Joined connections that host no Tunnel. They hold a session slot and are never placed on.
+    #[cfg(test)]
+    callers: TunnelPool,
     // std lock so registration, revocation, and drop cleanup stay synchronous.
     visitor_work: Arc<ActiveVisitorWorkState>,
     next_stream_id: Arc<AtomicU64>,
@@ -298,6 +301,10 @@ impl TunnelRouter {
                 tunnel_connection_admission.clone(),
                 RelayMetrics::for_test(),
             )])),
+            callers: TunnelPool::callers(
+                tunnel_connection_admission.clone(),
+                RelayMetrics::for_test(),
+            ),
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
@@ -371,6 +378,8 @@ impl TunnelRouter {
         Ok(Self {
             authorization: authorization.state().clone(),
             tunnel_pools: Arc::new(RwLock::new(tunnel_pools)),
+            #[cfg(test)]
+            callers: TunnelPool::callers(tunnel_connection_admission.clone(), metrics.clone()),
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
@@ -474,7 +483,10 @@ impl TunnelRouter {
         ))
     }
 
-    async fn commit_authorization(&self, prepared: PreparedAuthorization) -> LiveWorkDispatch {
+    pub(super) async fn commit_authorization(
+        &self,
+        prepared: PreparedAuthorization,
+    ) -> LiveWorkDispatch {
         let previous = self.authorization.current();
         // Hold the pools write lock across snapshot commit and realignment so
         // concurrent route/register cannot observe new Tunnel indices against
@@ -504,6 +516,13 @@ impl TunnelRouter {
                     .close_connections_for_identities(&removed_identities, b"authorization revoked")
                     .await;
             }
+            #[cfg(test)]
+            {
+                closed += self
+                    .callers
+                    .close_connections_for_identities(&removed_identities, b"authorization revoked")
+                    .await;
+            }
             closed
         };
 
@@ -513,6 +532,8 @@ impl TunnelRouter {
         for pool in pools.iter() {
             taken.extend(pool.take_members().await);
         }
+        #[cfg(test)]
+        taken.extend(self.callers.take_members().await);
 
         let new_pool = || {
             TunnelPool::with_admission(
@@ -543,9 +564,17 @@ impl TunnelRouter {
         *pools = rebuilt;
 
         for member in taken {
-            let Some(tunnel_index) =
-                next.tunnel_index_for_endpoint_identity(&member.endpoint_identity)
-            else {
+            let tunnel_index = next.tunnel_index_for_endpoint_identity(&member.endpoint_identity);
+            #[cfg(test)]
+            let tunnel_index = match super::join::remaining_role(&member, tunnel_index, &next) {
+                super::join::RemainingRole::Host(tunnel_index) => Some(tunnel_index),
+                super::join::RemainingRole::Caller => {
+                    self.callers.adopt_member(member).await;
+                    continue;
+                }
+                super::join::RemainingRole::None => None,
+            };
+            let Some(tunnel_index) = tunnel_index else {
                 // Identity was revoked; close already signaled above. Drop the
                 // detached member and leave its prior close watcher to log
                 // termination against the empty previous pool list. Admission
@@ -600,6 +629,78 @@ impl TunnelRouter {
         })
     }
 
+    /// Reserve the member place and session slot of a joining connection, and accept the part of
+    /// its offer that current policy grants.
+    #[cfg(test)]
+    pub(super) async fn admit(
+        &self,
+        connection: &Arc<RelayTunnel>,
+        offered: crate::tunnel::Availability,
+    ) -> Result<(), super::join::JoinRefusal> {
+        use super::admission::AdmissionLimit::TunnelConnectionsPerTunnel;
+        use super::join::JoinRefusal;
+
+        if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
+            return Err(JoinRefusal::ShuttingDown);
+        }
+        // Held until the join is accepted: a commit then either comes first, and this reads its
+        // policy, or finds an accepted member to narrow.
+        let (pools, snapshot) = self.pools_and_authorization().await;
+        let identity = connection.endpoint_identity();
+        let calls = snapshot.is_caller(identity);
+        let hosting = snapshot
+            .tunnel_index_for_endpoint_identity(identity)
+            .and_then(|index| {
+                let effective = offered.intersect(snapshot.hosted_work(index));
+                (!effective.is_empty()).then_some((pools.get(index)?, effective))
+            });
+        self.registration_paused().await;
+        if let Some((pool, effective)) = hosting {
+            match pool
+                .try_register(connection.clone(), identity.clone())
+                .await
+            {
+                Ok(()) => {
+                    connection.admit(effective);
+                    return Ok(());
+                }
+                // A full Tunnel takes no more hosts, but a key that also calls still may.
+                Err(rejection) if calls && rejection.limit == TunnelConnectionsPerTunnel => {}
+                Err(rejection) => return Err(JoinRefusal::Saturated(rejection)),
+            }
+        }
+        if !calls {
+            return Err(JoinRefusal::Unauthorized);
+        }
+        self.callers
+            .try_register(connection.clone(), identity.clone())
+            .await
+            .map_err(JoinRefusal::Saturated)?;
+        connection.admit(crate::tunnel::Availability::default());
+        Ok(())
+    }
+
+    /// The pools with the policy they were built for. The guard keeps both current.
+    #[cfg(test)]
+    pub(super) async fn pools_and_authorization(
+        &self,
+    ) -> (
+        tokio::sync::RwLockReadGuard<'_, Vec<TunnelPool>>,
+        Arc<AuthorizationSnapshot>,
+    ) {
+        let pools = self.tunnel_pools.read().await;
+        let snapshot = self.authorization.current();
+        (pools, snapshot)
+    }
+
+    /// Report a connection now that it has joined, and again when it closes.
+    #[cfg(test)]
+    pub(super) fn report_joined(&self, connection: &RelayTunnel) {
+        let changed = self.visitor_work.reported_state_changed.clone();
+        changed.notify_one();
+        tokio::spawn(connection.watch_open_session(move || changed.notify_one()));
+    }
+
     pub(crate) async fn register(&self, connection: Arc<RelayTunnel>) -> TunnelRegistrationOutcome {
         if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
             connection.close(b"relay shutting down");
@@ -639,9 +740,17 @@ impl TunnelRouter {
         }
     }
 
+    /// Every pool that holds an admitted connection, for work that concerns the whole Relay.
+    async fn every_pool(&self) -> Vec<TunnelPool> {
+        let pools = self.tunnel_pools.read().await.clone();
+        #[cfg(test)]
+        let pools = pools.into_iter().chain([self.callers.clone()]).collect();
+        pools
+    }
+
     pub(crate) async fn close_all(&self, reason: &'static [u8]) -> usize {
         self.closing_all.store(true, Ordering::SeqCst);
-        let pools = self.tunnel_pools.read().await.clone();
+        let pools = self.every_pool().await;
         let mut closed = 0;
         for pool in pools.iter() {
             closed += pool.close_all_connections(reason).await;
@@ -655,7 +764,7 @@ impl TunnelRouter {
     }
 
     pub(crate) async fn shutdown_connections(&self, deadline: std::time::Duration) {
-        let pools = self.tunnel_pools.read().await.clone();
+        let pools = self.every_pool().await;
         let mut shutdowns = tokio::task::JoinSet::new();
         for pool in pools {
             for connection in pool.connections_for_shutdown().await {
@@ -831,7 +940,7 @@ impl TunnelRouter {
     }
 
     pub(crate) async fn active_connection_count(&self) -> usize {
-        let pools = self.tunnel_pools.read().await.clone();
+        let pools = self.every_pool().await;
         let mut active = 0;
         for pool in pools.iter() {
             active += pool.connection_count().await;

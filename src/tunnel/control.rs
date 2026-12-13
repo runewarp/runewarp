@@ -33,6 +33,15 @@ pub(super) enum ControlMessage {
     /// Either direction: the state of one datagram context.
     #[cfg(test)]
     Context(super::context::ContextMessage),
+    /// Endpoint to Relay, once: the generation it read and the work it can host.
+    #[cfg(test)]
+    Join {
+        generation: RelayRuntimeGeneration,
+        offer: super::join::Availability,
+    },
+    /// Relay to Endpoint, once: the part of the offer the Relay accepts.
+    #[cfg(test)]
+    Joined(super::join::Availability),
     /// A message type this build does not know; ignored.
     Unknown,
 }
@@ -108,10 +117,17 @@ impl ControlMessage {
     /// One complete control line, LF included.
     pub(super) fn encode(&self) -> Vec<u8> {
         #[cfg(test)]
-        if let Self::Context(message) = self {
-            let mut line = serde_json::to_vec(message).expect("context messages serialize");
-            line.push(b'\n');
-            return line;
+        match self {
+            Self::Context(message) => {
+                let mut line = serde_json::to_vec(message).expect("context messages serialize");
+                line.push(b'\n');
+                return line;
+            }
+            Self::Join { generation, offer } => {
+                return super::join::encode_join(*generation, *offer);
+            }
+            Self::Joined(effective) => return super::join::encode_joined(*effective),
+            _ => {}
         }
         let wire = match self {
             Self::Snapshot(state) => WireOut {
@@ -132,7 +148,9 @@ impl ControlMessage {
                 replacement_generation: None,
             },
             #[cfg(test)]
-            Self::Context(_) => unreachable!("encoded above"),
+            Self::Context(_) | Self::Join { .. } | Self::Joined(_) => {
+                unreachable!("encoded above")
+            }
             Self::Unknown => unreachable!("unknown messages are never sent"),
         };
         let mut line = serde_json::to_vec(&wire).expect("control messages serialize");
@@ -155,6 +173,14 @@ impl ControlMessage {
             #[cfg(test)]
             "offer" | "accept" | "reject" | "close" => super::context::ContextMessage::decode(line)
                 .map(Self::Context)
+                .ok_or(ControlError::Malformed),
+            #[cfg(test)]
+            "join" => super::join::decode_join(line)
+                .map(|(generation, offer)| Self::Join { generation, offer })
+                .ok_or(ControlError::Malformed),
+            #[cfg(test)]
+            "joined" => super::join::decode_joined(line)
+                .map(Self::Joined)
                 .ok_or(ControlError::Malformed),
             _ => Ok(Self::Unknown),
         }

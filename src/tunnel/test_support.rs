@@ -1,6 +1,7 @@
 //! Shared Tunnel peers for runtime tests. Every fixture uses the production gate and WebTransport
 //! Visitor carrier.
 
+pub(crate) use super::datagrams::Contexts;
 use super::{
     EndpointTunnel, EndpointTunnelStream, RelayRuntimeGeneration, RelayTunnel, TunnelReadHalf,
     TunnelWriteHalf,
@@ -126,4 +127,112 @@ pub(crate) async fn read_to_end<R: tokio::io::AsyncRead + Unpin>(
         return Err(io::Error::other("stream exceeded test byte limit"));
     }
     Ok(bytes)
+}
+
+/// One authenticated QUIC connection for `key` on its own loopback sockets: `(Relay, Endpoint)`.
+pub(crate) async fn connect_quic(
+    key: &crate::GeneratedEndpointIdentity,
+) -> (quinn::Connection, quinn::Connection) {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    let localhost = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let relay = rcgen::generate_simple_self_signed(vec!["tunnel.example.test".to_owned()])
+        .expect("Relay certificate");
+    let certificate = CertificateDer::from(relay.cert);
+    let server = quinn::Endpoint::server(
+        test_relay_tunnel_config(
+            vec![certificate.clone()],
+            PrivatePkcs8KeyDer::from(relay.signing_key.serialize_der()).into(),
+            std::slice::from_ref(&key.endpoint_identity),
+        )
+        .expect("Relay config"),
+        localhost,
+    )
+    .expect("Relay socket");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).expect("root");
+    let config = super::make_endpoint_tunnel_h3_config(
+        roots,
+        crate::tls_material::certificate_chain_from_pem(key.certificate_pem.as_bytes())
+            .expect("chain"),
+        crate::tls_material::private_key_from_pem(key.private_key_pem.as_bytes()).expect("key"),
+    )
+    .expect("Endpoint config");
+    let client = quinn::Endpoint::client(localhost).expect("Endpoint socket");
+    let address = server.local_addr().expect("address");
+    let connecting = client
+        .connect_with(config, address, "tunnel.example.test")
+        .expect("connect");
+    // Both sockets live on in their connections.
+    let (relay, endpoint) = tokio::join!(
+        async { server.accept().await.expect("incoming").await },
+        connecting
+    );
+    (
+        relay.expect("Relay handshake"),
+        endpoint.expect("Endpoint handshake"),
+    )
+}
+
+/// An Endpoint that opens its control stream under the Tunnel contract, then reads nothing and
+/// sends only what a test asks for.
+pub(crate) struct StalledJoin {
+    session: web_transport_quinn::Session,
+    send: web_transport_quinn::SendStream,
+    recv: tokio::io::BufReader<web_transport_quinn::RecvStream>,
+}
+
+impl StalledJoin {
+    pub(crate) async fn connect(
+        connection: quinn::Connection,
+        relay_hostname: &crate::RelayHostname,
+    ) -> Self {
+        let url = url::Url::parse(&format!("https://{relay_hostname}{}", super::TUNNEL_PATH))
+            .expect("valid URL");
+        let request = web_transport_quinn::proto::ConnectRequest::new(url)
+            .with_protocol(super::join::TUNNEL_CONTRACT);
+        let session = web_transport_quinn::Session::connect(connection, request)
+            .await
+            .expect("CONNECT");
+        let (mut send, recv) = session.open_bi().await.expect("control stream");
+        send.write_all(&super::control::kind_prefix(super::control::KIND_CONTROL))
+            .await
+            .expect("control kind");
+        Self {
+            session,
+            send,
+            recv: tokio::io::BufReader::new(recv),
+        }
+    }
+
+    /// Send `join`, as if the snapshot naming `generation` had been read.
+    pub(crate) async fn offer(
+        &mut self,
+        generation: RelayRuntimeGeneration,
+        offer: super::join::Availability,
+    ) {
+        let join = super::control::ControlMessage::Join { generation, offer };
+        self.send
+            .write_all(&join.encode())
+            .await
+            .expect("join written");
+    }
+
+    /// Read the snapshot, which unblocks `joined`, then `joined`.
+    pub(crate) async fn read_acknowledgement(&mut self) {
+        use super::control::{ControlMessage, ControlRead, read_control};
+        let mut line = Vec::new();
+        for joined in [false, true] {
+            let read = read_control(&mut self.recv, &mut line).await;
+            let ControlRead::Message(message) = read else {
+                panic!("expected a control message, got {read:?}");
+            };
+            assert_eq!(matches!(message, ControlMessage::Joined(_)), joined);
+        }
+    }
+
+    pub(crate) async fn closed(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.session.closed())
+            .await
+            .expect("the Relay closes the connection");
+    }
 }

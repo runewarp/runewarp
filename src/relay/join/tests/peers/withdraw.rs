@@ -1,49 +1,11 @@
 //! An Endpoint withdraws one connection while it calls and hosts on it: nothing new starts, empty
 //! links close at once and admitted flows finish, until the graceful deadline cuts them.
 
-use tokio::net::TcpStream;
-
 use super::*;
-use crate::OrderlyShutdown;
 use crate::endpoint::run_tunnel;
 use crate::tunnel::{UnconfirmedDrain, WithdrawalOutcome};
 
 const APP: &str = "app.example.test";
-
-/// A local TCP connection through a Forward to an echoing backend.
-struct Echo(TcpStream);
-
-impl Echo {
-    async fn connect(forward: &TcpForward) -> Self {
-        let mut echo = Self(
-            TcpStream::connect(forward.address())
-                .await
-                .expect("Forward"),
-        );
-        echo.round(b"first").await;
-        echo
-    }
-
-    async fn round(&mut self, bytes: &[u8]) {
-        self.0.write_all(bytes).await.expect("sent");
-        let mut back = vec![0; bytes.len()];
-        timeout(STEP, self.0.read_exact(&mut back))
-            .await
-            .expect("echoed in time")
-            .expect("echoed");
-        assert_eq!(back, bytes);
-    }
-
-    /// Require the connection to end without more bytes.
-    async fn ends(&mut self) {
-        let mut byte = [0; 1];
-        match timeout(STEP, self.0.read(&mut byte)).await {
-            Ok(Ok(0) | Err(_)) => {}
-            Ok(Ok(_)) => panic!("bytes after the end"),
-            Err(_) => panic!("still open"),
-        }
-    }
-}
 
 /// `home` hosts `ssh` for laptop and a Visitor, and calls `db` on laptop, all on one connection.
 struct World {
@@ -136,7 +98,7 @@ fn graceful(duration: Duration) -> OrderlyShutdown {
 async fn a_withdrawal_closes_empty_links_and_lets_admitted_flows_finish() {
     let mut world = World::start().await;
     let to_ssh = world.laptop.forward_tcp(&world.home_key, "ssh").await;
-    let mut admitted = Echo::connect(&to_ssh).await;
+    let mut admitted = Echo::open(&to_ssh).await;
     // Home's own call is over, so its link stands empty.
     let empty = world.home.link(&world.laptop_key).await.expect("a link");
     let hosted_empty = world.laptop.hosted().await;
@@ -155,9 +117,7 @@ async fn a_withdrawal_closes_empty_links_and_lets_admitted_flows_finish() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(sealed < Duration::from_secs(1), "{sealed:?}");
     // Neither end starts anything new on the connection.
-    Echo(TcpStream::connect(to_ssh.address()).await.expect("local"))
-        .ends()
-        .await;
+    Echo::connect(&to_ssh).await.refuses().await;
     assert!(world.home.link(&world.laptop_key).await.is_err());
     assert!(world.relay.visitor_route(APP).await.is_none());
 
@@ -178,7 +138,7 @@ async fn a_withdrawal_closes_empty_links_and_lets_admitted_flows_finish() {
 async fn the_graceful_deadline_cuts_what_is_left() {
     let mut world = World::start().await;
     let to_ssh = world.laptop.forward_tcp(&world.home_key, "ssh").await;
-    let mut admitted = Echo::connect(&to_ssh).await;
+    let mut admitted = Echo::open(&to_ssh).await;
     let shutdown = graceful(Duration::from_millis(600));
     let ended = world.run_home(&shutdown);
     let started = Instant::now();
@@ -202,7 +162,7 @@ async fn the_graceful_deadline_cuts_what_is_left() {
 async fn a_fast_shutdown_ends_a_withdrawal_at_once() {
     let mut world = World::start().await;
     let to_ssh = world.laptop.forward_tcp(&world.home_key, "ssh").await;
-    let mut admitted = Echo::connect(&to_ssh).await;
+    let mut admitted = Echo::open(&to_ssh).await;
     let shutdown = graceful(Duration::from_secs(30));
     let ended = world.run_home(&shutdown);
     let _ = shutdown.begin_graceful();
@@ -229,7 +189,7 @@ async fn new_flows_move_to_another_relay_once_one_address_withdraws() {
         Some(&[&world.laptop_key]),
     )]);
     let to_ssh = world.laptop.forward_tcp(&world.home_key, "ssh").await;
-    Echo::connect(&to_ssh).await;
+    Echo::open(&to_ssh).await;
     let shutdown = graceful(Duration::from_secs(30));
     let ended = world.run_home(&shutdown);
     world.home.join(&other, "other.example.test", PEER).await;
@@ -239,6 +199,6 @@ async fn new_flows_move_to_another_relay_once_one_address_withdraws() {
     let (outcome, _) = timeout(STEP, ended).await.expect("ends").expect("task");
 
     assert_eq!(outcome, Some(WithdrawalOutcome::Confirmed));
-    Echo::connect(&to_ssh).await;
+    Echo::open(&to_ssh).await;
     assert_eq!(other.router.in_flight_visitor_count(), 2);
 }

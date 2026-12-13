@@ -13,7 +13,7 @@
 mod adapter;
 mod connection;
 #[cfg(test)]
-mod contract;
+pub(crate) mod contract;
 mod input;
 mod lifecycle;
 mod limits;

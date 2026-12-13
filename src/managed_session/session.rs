@@ -79,7 +79,7 @@ impl ManagedSession {
 
     /// Send the Managed contract marker and require it back on every connection.
     #[cfg(test)]
-    pub(super) fn with_contract(mut self) -> Self {
+    pub(crate) fn with_contract(mut self) -> Self {
         self.contract = true;
         self
     }

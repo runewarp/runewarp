@@ -310,10 +310,13 @@ impl<A: Authenticate> Links<A> {
     pub(crate) async fn link(self: &Arc<Self>, target: &EndpointIdentity) -> Outcome<A::Link> {
         let setup = {
             let mut state = self.state();
-            state
-                .ready
-                .retain(|ready| A::is_open(&ready.link) && self.relays.is_usable(&ready.relay));
-            if let Some(ready) = state.ready.iter().find(|ready| ready.target == *target) {
+            // A link over a Retiring address takes no new flow, but it stays known: the address
+            // may come back, and a binding that leaves its key still has to end it.
+            state.ready.retain(|ready| A::is_open(&ready.link));
+            let usable = |ready: &&ReadyLink<A::Link>| {
+                ready.target == *target && self.relays.is_usable(&ready.relay)
+            };
+            if let Some(ready) = state.ready.iter().find(usable) {
                 return Ok(ready.link.clone());
             }
             state.setups.retain(|_, setup| setup.upgrade().is_some());

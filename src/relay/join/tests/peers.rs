@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr};
 
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::*;
 use crate::RelayAddress;
@@ -23,6 +23,7 @@ mod flows;
 mod limits;
 mod links;
 mod load;
+mod managed;
 mod path;
 mod revoke;
 mod sizes;
@@ -382,6 +383,68 @@ async fn tcp_exchange(forward: SocketAddr, request: &[u8]) -> std::io::Result<Ve
         .await
         .map_err(|_| std::io::Error::other("no answer in time"))??;
     Ok(answer)
+}
+
+/// A local TCP connection through a Forward to an echoing backend.
+struct Echo(TcpStream);
+
+impl Echo {
+    async fn connect(forward: &TcpForward) -> Self {
+        Self(
+            TcpStream::connect(forward.address())
+                .await
+                .expect("Forward"),
+        )
+    }
+
+    /// Connect and require an answer.
+    async fn open(forward: &TcpForward) -> Self {
+        let mut echo = Self::connect(forward).await;
+        echo.round(b"first").await;
+        echo
+    }
+
+    /// Connect until one gets an answer: a host takes up a role it gained within a round trip.
+    async fn soon(forward: &TcpForward) -> Self {
+        let answered = async {
+            loop {
+                let mut echo = Self::connect(forward).await;
+                let mut back = [0; 5];
+                let asked = echo.0.write_all(b"ready").await;
+                if asked.is_ok() && echo.0.read_exact(&mut back).await.is_ok() {
+                    return echo;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(STEP, answered).await.expect("answered in time")
+    }
+
+    async fn round(&mut self, bytes: &[u8]) {
+        self.0.write_all(bytes).await.expect("sent");
+        let mut back = vec![0; bytes.len()];
+        timeout(STEP, self.0.read_exact(&mut back))
+            .await
+            .expect("echoed in time")
+            .expect("echoed");
+        assert_eq!(back, bytes);
+    }
+
+    /// Require the connection to end without carrying anything sent now.
+    async fn refuses(&mut self) {
+        let _ = self.0.write_all(b"late").await;
+        self.ends().await;
+    }
+
+    /// Require the connection to end without more bytes.
+    async fn ends(&mut self) {
+        let mut byte = [0; 1];
+        match timeout(STEP, self.0.read(&mut byte)).await {
+            Ok(Ok(0) | Err(_)) => {}
+            Ok(Ok(_)) => panic!("bytes after the end"),
+            Err(_) => panic!("still open"),
+        }
+    }
 }
 
 /// What a UDP backend received, and from where.

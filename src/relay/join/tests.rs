@@ -13,7 +13,9 @@ use tokio::time::{Instant, sleep, timeout};
 use super::{JoinRefusal, accept_join};
 use crate::relay::admission::{AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
 use crate::relay::authorization::PeerPolicy;
+use crate::relay::drain::RelayDrain;
 use crate::relay::tunnel_router::{TunnelRouteOutcome, TunnelRouter};
+use crate::relay::{end_connections, follow_shutdown};
 use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
 use crate::tunnel::test_support::RawJoin;
 use crate::tunnel::{
@@ -22,9 +24,9 @@ use crate::tunnel::{
     RelayTunnelEvents, TunnelError, TunnelTiming,
 };
 use crate::{
-    EndpointIdentity, GeneratedEndpointIdentity, PublicHostname, PublicHostnamePattern,
-    RelayAuthorization, RelayHostname, RelayTunnelConfig, TunnelId, generate_endpoint_identity,
-    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
+    EndpointIdentity, GeneratedEndpointIdentity, OrderlyShutdown, PublicHostname,
+    PublicHostnamePattern, RelayAuthorization, RelayHostname, RelayTunnelConfig, TunnelId,
+    generate_endpoint_identity, make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
 };
 
 mod calls;
@@ -212,6 +214,31 @@ impl Harness {
             refusals: Mutex::new(refusals),
             accepting,
         }
+    }
+
+    /// Shut this Relay down as the process does once `shutdown` starts or Control asks for a
+    /// `drain`. Returns when every connection ended, with the time.
+    fn end_after(
+        &self,
+        shutdown: &OrderlyShutdown,
+        drain: &RelayDrain,
+    ) -> tokio::task::JoinHandle<Instant> {
+        let (router, shutdown, drain) = (self.router.clone(), shutdown.clone(), drain.clone());
+        let local = OrderlyShutdown::new(
+            shutdown.graceful_shutdown_duration(),
+            shutdown.quic_close_flush_duration(),
+        );
+        tokio::spawn(async move {
+            let ending = async {
+                let mode = local.wait_started().await;
+                router.stop_accepting_new_work();
+                end_connections(&router, &local, mode).await;
+            };
+            tokio::select! {
+                () = ending => Instant::now(),
+                never = follow_shutdown(&shutdown, &drain, &local) => match never {},
+            }
+        })
     }
 
     async fn replace(&self, tunnels: &[(RelayTunnelConfig, PeerPolicy)]) {

@@ -7,6 +7,8 @@ mod config_reload;
 pub(crate) mod connect;
 pub(crate) mod dial;
 #[cfg(test)]
+pub(crate) mod forwarding;
+#[cfg(test)]
 pub(crate) mod links;
 mod managed_adapter;
 #[cfg(test)]
@@ -20,6 +22,8 @@ mod tunnel_stream;
 pub(crate) use acme_hostnames::{
     AcmeTlsConfigs, EndpointAcmeRuntimes, acme_directory_client_config, prepare_acme_hostnames,
 };
+#[cfg(test)]
+pub(crate) use address_controller::MAX_ADDRESS_WORKERS;
 pub(crate) use address_controller::StaticRelays;
 pub use address_controller::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerControl,
@@ -31,7 +35,10 @@ pub use address_worker::{
     SilentAddressWorkerHooks, run_address_worker,
 };
 #[cfg(test)]
-pub(crate) use address_worker::{wait_for_retry_delay, wait_for_shutdown};
+pub(crate) use address_worker::{
+    connected_session_until, production_address_worker_factory, wait_for_retry_delay,
+    wait_for_shutdown,
+};
 pub use assignment_convergence::EndpointAssignmentConvergence;
 pub(crate) use config_reload::EndpointConfigReloader;
 pub use managed_adapter::EndpointAssignmentAdapter;

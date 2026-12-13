@@ -1,7 +1,5 @@
 //! Forwards that name a peer by alias, while local pins and the Managed directory change.
 
-use tokio::net::TcpStream;
-
 use super::*;
 use crate::endpoint::peer::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
 
@@ -102,40 +100,6 @@ impl World {
     }
 }
 
-/// A local connection through a Forward to an echoing backend.
-struct Echo(TcpStream);
-
-impl Echo {
-    async fn connect(forward: &TcpForward) -> Self {
-        Self(
-            TcpStream::connect(forward.address())
-                .await
-                .expect("Forward"),
-        )
-    }
-
-    async fn round(&mut self, bytes: &[u8]) {
-        self.0.write_all(bytes).await.expect("sent");
-        let mut back = vec![0; bytes.len()];
-        timeout(STEP, self.0.read_exact(&mut back))
-            .await
-            .expect("echoed in time")
-            .expect("echoed");
-        assert_eq!(back, bytes);
-    }
-
-    /// Require the connection to end without carrying `bytes` anywhere.
-    async fn ends(mut self, bytes: &[u8]) {
-        let _ = self.0.write_all(bytes).await;
-        let mut byte = [0; 1];
-        match timeout(STEP, self.0.read(&mut byte)).await {
-            Ok(Ok(0) | Err(_)) => {}
-            Ok(Ok(_)) => panic!("bytes came back"),
-            Err(_) => panic!("still open"),
-        }
-    }
-}
-
 #[tokio::test]
 async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
     let world = World::start().await;
@@ -154,7 +118,7 @@ async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
     let mut active = Echo::connect(&to_home).await;
     active.round(b"to the pinned key").await;
     // A dial that waits for a host that never answers.
-    let dialing = Echo::connect(&to_quiet).await;
+    let mut dialing = Echo::connect(&to_quiet).await;
     timeout(STEP, async {
         while world.relay.admission.links_held().1 == 0 {
             sleep(Duration::from_millis(5)).await;
@@ -185,8 +149,8 @@ async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
     };
     bindings.reload(Vec::new(), vec![by_key()]).expect("valid");
 
-    active.ends(b"after removal").await;
-    dialing.ends(b"after removal").await;
+    active.refuses().await;
+    dialing.refuses().await;
     timeout(STEP, async {
         while world.relay.admission.links_held() != (0, 0) {
             sleep(Duration::from_millis(5)).await;
@@ -210,11 +174,11 @@ async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
             .services
             .admits(&world.shadowed.endpoint_identity)
     );
-    Echo::connect(&to_home).await.ends(b"disabled").await;
+    Echo::connect(&to_home).await.refuses().await;
 
     // Another snapshot naming the hidden key does not bring the Forward back.
     bindings.apply_managed(vec![pin("home", &world.shadowed)]);
-    Echo::connect(&to_home).await.ends(b"still disabled").await;
+    Echo::connect(&to_home).await.refuses().await;
     assert_eq!(
         world.shadowed_ssh.accepted(),
         0,
@@ -256,7 +220,7 @@ async fn a_rebound_pin_ends_old_flows_before_new_ones_use_the_new_key() {
         .reload(vec![pin("home", &world.shadowed)], Vec::new())
         .expect("valid");
 
-    before.ends(b"after rebind").await;
+    before.refuses().await;
     Echo::connect(&to_home).await.round(b"new key").await;
     assert_eq!(
         (world.pinned_ssh.accepted(), world.shadowed_ssh.accepted()),
@@ -274,7 +238,7 @@ async fn a_directory_change_moves_a_forward_no_pin_covers() {
 
     bindings.apply_managed(vec![pin("home", &world.shadowed)]);
 
-    before.ends(b"after the move").await;
+    before.refuses().await;
     Echo::connect(&to_home).await.round(b"second").await;
     assert_eq!(
         (world.pinned_ssh.accepted(), world.shadowed_ssh.accepted()),
@@ -282,7 +246,7 @@ async fn a_directory_change_moves_a_forward_no_pin_covers() {
     );
     // Removed from the directory: nothing to reach until it returns.
     bindings.apply_managed(Vec::new());
-    Echo::connect(&to_home).await.ends(b"gone").await;
+    Echo::connect(&to_home).await.refuses().await;
     bindings.apply_managed(vec![pin("home", &world.shadowed)]);
     Echo::connect(&to_home).await.round(b"back").await;
 }

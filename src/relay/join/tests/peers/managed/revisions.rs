@@ -1,0 +1,279 @@
+//! What a revision changes, what a bad one leaves alone, and what an outage does not touch.
+
+use super::*;
+
+/// `home` hosts `ssh` for laptop and takes Visitors. `laptop` only calls. Each of the three has
+/// its own Control session.
+struct World {
+    relay: ManagedRelay,
+    home: Daemon,
+    laptop: Daemon,
+    home_control: Fixture,
+    laptop_control: Fixture,
+    home_key: GeneratedEndpointIdentity,
+    laptop_key: GeneratedEndpointIdentity,
+    to_ssh: TcpForward,
+    _ssh: TcpBackend,
+}
+
+impl World {
+    async fn start() -> Self {
+        let (home_key, laptop_key) = (key(), key());
+        let relay = ManagedRelay::start(&both(&home_key, &laptop_key)).await;
+        let network = Network::default();
+        network.serve("r.test", &[&relay.harness]);
+        let ssh = TcpBackend::echoing().await;
+        let (home_control, laptop_control) = (Fixture::speaking().await, Fixture::speaking().await);
+        home_control.publish(&assigned(&["r.test"], &[]).to_string());
+        laptop_control.publish(&assigned(&["r.test"], &[("home", &home_key)]).to_string());
+        let hosting = Local::hosting(vec![offered("ssh", &ssh, &[&laptop_key])], true);
+        let home = Daemon::start(&home_key, &home_control, &network, hosting).await;
+        let calling = Local::calling(&["home"]);
+        let laptop = Daemon::start(&laptop_key, &laptop_control, &network, calling).await;
+        let to_ssh = laptop.forward("home", "ssh").await;
+        let world = Self {
+            relay,
+            home,
+            laptop,
+            home_control,
+            laptop_control,
+            home_key,
+            laptop_key,
+            to_ssh,
+            _ssh: ssh,
+        };
+        world.home_reports("rev-1", BOTH).await;
+        world.laptop_reports("rev-1").await;
+        // Both paths may still be growing to what a link needs.
+        Echo::soon(&world.to_ssh).await;
+        world
+    }
+
+    fn policy(&self) -> [Value; 2] {
+        both(&self.home_key, &self.laptop_key)
+    }
+
+    async fn home_reports(&self, revision: &str, hosts: Availability) {
+        let relays = json!({"r.test:443": joined(&self.relay.harness, hosts)});
+        let body = json!({"revision": revision, "relays": relays});
+        reports(&self.home_control, 0, body).await;
+    }
+
+    async fn laptop_reports(&self, revision: &str) {
+        let relays = json!({"r.test:443": joined(&self.relay.harness, NONE)});
+        let body = json!({"revision": revision, "relays": relays});
+        reports(&self.laptop_control, 0, body).await;
+    }
+}
+
+fn both(home: &GeneratedEndpointIdentity, laptop: &GeneratedEndpointIdentity) -> [Value; 2] {
+    [
+        granted("home", Some(APP), &[home], Some(&[laptop])),
+        granted("laptop", None, &[laptop], Some(&[home])),
+    ]
+}
+
+#[tokio::test]
+async fn revisions_set_up_a_call_and_every_role_reports_it() {
+    let mut world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    // Laptop only calls, so its Tunnel stays unoccupied. The link is charged on both its legs.
+    let tunnels = json!({"home": 1, "laptop": 0});
+    let relay = &world.relay;
+    relay.reports("rev-1", false, tunnels.clone(), 2).await;
+    world.home.visited(&relay.harness, b"visitor").await;
+    assert_eq!(
+        world.laptop.view.assignment_convergence(),
+        crate::EndpointAssignmentConvergence::Converged
+    );
+
+    // Taking the only address away ends nothing, but it is no longer reported or chosen.
+    let revision = world
+        .laptop_control
+        .publish(&assigned(&[], &[("home", &world.home_key)]).to_string());
+    reports(
+        &world.laptop_control,
+        0,
+        json!({"revision": revision, "relays": {}}),
+    )
+    .await;
+    echo.round(b"still flowing").await;
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    echo.round(b"and on").await;
+    world.relay.reports("rev-1", false, tunnels, 2).await;
+}
+
+#[tokio::test]
+async fn a_bad_revision_changes_nothing_and_never_undoes_a_revocation() {
+    let world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let relay = &world.relay;
+    let publish = |tunnels: &[Value]| {
+        let input = json!({"tunnels": tunnels}).to_string();
+        relay.control.publish(&input)
+    };
+    let twice = granted("again", None, &[&world.home_key], None);
+    let [home, laptop] = world.policy();
+
+    // The home key cannot host for two Tunnels, and the second input names no Tunnel at all.
+    let bad = publish(&[home.clone(), twice.clone()]);
+    relay.session.rejected(&bad).await;
+    let bad = relay.control.publish(r#"{"tunnels": [{}]}"#);
+    relay.session.rejected(&bad).await;
+    echo.round(b"unharmed").await;
+    let tunnels = json!({"home": 1, "laptop": 0});
+    relay.reports("rev-1", false, tunnels.clone(), 2).await;
+
+    // Laptop may no longer call home.
+    let closed = granted("home", Some(APP), &[&world.home_key], Some(&[]));
+    let revoked = relay.apply(&[closed, laptop.clone()]).await;
+    echo.ends().await;
+    relay.reports(&revoked, false, tunnels.clone(), 0).await;
+    let bad = publish(&[home.clone(), twice]);
+    relay.session.rejected(&bad).await;
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    relay.reports(&revoked, false, tunnels.clone(), 0).await;
+
+    // The next good revision takes effect on the open connections.
+    relay.apply(&[home, laptop]).await;
+    Echo::soon(&world.to_ssh).await;
+}
+
+#[tokio::test]
+async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory() {
+    let world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let other = key();
+    // The directory moves home to another key, but the address beside it is invalid.
+    let bad = world
+        .laptop_control
+        .publish(&assigned(&["not an address"], &[("home", &other)]).to_string());
+    world.laptop.session.rejected(&bad).await;
+    echo.round(b"unharmed").await;
+    Echo::open(&world.to_ssh).await;
+    world.laptop_reports("rev-1").await;
+
+    // Valid, the same move ends the flow at once and leaves home's key alone from then on.
+    let moved = world
+        .laptop_control
+        .publish(&assigned(&["r.test"], &[("home", &other)]).to_string());
+    world.laptop.session.applied(&moved).await;
+    echo.ends().await;
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    world.laptop_reports(&moved).await;
+}
+
+#[tokio::test]
+async fn a_key_that_moves_to_another_tunnel_takes_its_grants_from_there() {
+    let mut world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let (home_key, laptop_key) = (world.home_key.clone(), world.laptop_key.clone());
+    let spare = key();
+    let laptop = granted("laptop", None, &[&laptop_key], Some(&[&home_key]));
+
+    // The same Tunnel under a new ID: nothing that its key may do changed.
+    let renamed = granted("renamed", Some(APP), &[&home_key], Some(&[&laptop_key]));
+    let revision = world.relay.apply(&[renamed, laptop.clone()]).await;
+    echo.round(b"same grants").await;
+    let tunnels = json!({"renamed": 1, "laptop": 0});
+    world.relay.reports(&revision, false, tunnels, 2).await;
+
+    // Its key moves to a Tunnel that laptop may not call. The old Tunnel keeps its grant.
+    let revision = world
+        .relay
+        .apply(&[
+            granted("renamed", Some(APP), &[&spare], Some(&[&laptop_key])),
+            granted("closed", None, &[&home_key], Some(&[&spare])),
+            laptop.clone(),
+        ])
+        .await;
+    echo.ends().await;
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    assert!(world.relay.harness.visitor_route(APP).await.is_none());
+    let tunnels = json!({"renamed": 0, "closed": 1, "laptop": 0});
+    world.relay.reports(&revision, false, tunnels, 0).await;
+    world.home_reports("rev-1", PEER).await;
+
+    // Back again, on the connection it always had.
+    world.relay.apply(&world.policy()).await;
+    world.home_reports("rev-1", BOTH).await;
+    Echo::open(&world.to_ssh).await;
+    let relay = world.relay.harness.clone();
+    world.home.visited(&relay, b"visitor").await;
+    assert_eq!(world.home.dials(), 1);
+}
+
+#[tokio::test]
+async fn revisions_apply_while_state_writes_wait() {
+    let world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let relay = &world.relay;
+    let tunnels = json!({"home": 1, "laptop": 0});
+    relay.reports("rev-1", false, tunnels.clone(), 2).await;
+    relay.control.hold_state();
+    let closed = granted("home", Some(APP), &[&world.home_key], Some(&[]));
+    let [home, laptop] = world.policy();
+    let sent = relay.control.states().len();
+
+    // Each takes effect without waiting for an answer to a report.
+    relay.apply(&[closed.clone(), laptop.clone()]).await;
+    echo.ends().await;
+    relay.apply(&[home, laptop.clone()]).await;
+    let mut echo = Echo::soon(&world.to_ssh).await;
+    let last = relay.apply(&[closed, laptop]).await;
+    echo.ends().await;
+    // One report at a time: only the one that got no answer went out.
+    assert!(relay.control.states().len() <= sent + 1);
+
+    relay.control.release_state();
+    relay.reports(&last, false, tunnels, 0).await;
+    let states = relay.control.states();
+    let revisions: Vec<_> = states[sent..]
+        .iter()
+        .filter_map(|state| state.body.as_ref()?["revision"].as_str())
+        .collect();
+    assert!(revisions.len() <= 3, "coalesced: {revisions:?}");
+}
+
+#[tokio::test]
+async fn an_outage_keeps_the_last_policy_and_each_new_session_reports_for_itself() {
+    let world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let controls = [
+        &world.relay.control,
+        &world.home_control,
+        &world.laptop_control,
+    ];
+    for control in controls {
+        control.go_down();
+    }
+    let before: Vec<usize> = controls.map(|control| control.states().len()).into();
+    sleep(Duration::from_millis(500)).await;
+    echo.round(b"without Control").await;
+    Echo::open(&world.to_ssh).await;
+    // What happens meanwhile is in the next report, which is a whole document.
+    drop(echo);
+
+    for control in controls {
+        control.come_back();
+    }
+
+    let tunnels = json!({"home": 1, "laptop": 0});
+    report(&world.relay.control, 1, |state| state["tunnels"] == tunnels).await;
+    let relays = json!({"r.test:443": joined(&world.relay.harness, BOTH)});
+    let body = json!({"revision": "rev-1", "relays": relays});
+    reports(&world.home_control, 1, body).await;
+    let relays = json!({"r.test:443": joined(&world.relay.harness, NONE)});
+    let body = json!({"revision": "rev-1", "relays": relays});
+    reports(&world.laptop_control, 1, body).await;
+    for (control, before) in controls.iter().zip(before) {
+        let states = control.states();
+        let old = states[0].session_id().expect("a session ID").to_owned();
+        for state in &states[before..] {
+            assert_eq!(state.connection, 1, "nothing more from the ended session");
+            assert_ne!(state.session_id(), Some(&*old));
+        }
+    }
+    assert_eq!((world.home.dials(), world.laptop.dials()), (1, 1));
+    Echo::open(&world.to_ssh).await;
+}

@@ -419,6 +419,12 @@ impl EndpointTunnel {
         self.signals.withdrawing.load(Ordering::SeqCst) && *self.signals.drain.borrow()
     }
 
+    /// Whether `drain` has arrived.
+    #[cfg(test)]
+    pub(super) fn drained(&self) -> watch::Receiver<bool> {
+        self.signals.drain.subscribe()
+    }
+
     /// Close immediately when the Endpoint runtime stops.
     pub fn close(&self) {
         close_connection(&self.connection, CLOSE_ORDERLY, b"endpoint closing");
@@ -761,6 +767,9 @@ async fn follow_control(
                 });
             }
             ControlRead::Message(ControlMessage::Drain) => {
+                // The Relay writes nothing after this, answers to link requests included.
+                #[cfg(test)]
+                contexts.seal();
                 signals.drain.send_replace(true);
             }
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",

@@ -634,3 +634,38 @@ async fn a_host_refuses_handshakes_above_its_bound_and_recovers() {
     assert!(!again.is_finished(), "admitted, and waiting for the host");
     again.abort();
 }
+
+#[tokio::test]
+async fn the_last_ids_of_a_connection_leave_its_links_usable() {
+    let last_request = (1 << 53) - 1;
+    let last_context = (1 << 30) - 1;
+    for spend_requests in [true, false] {
+        let (caller_key, host_key, other_key) = (key(), key(), key());
+        let [first, second] = relays(&caller_key, &[&host_key, &other_key]);
+        let mut host = Host::honest(&first, &host_key).await;
+        let unreachable = Host::honest(&first, &other_key).await;
+        let mut other = Host::honest(&second, &other_key).await;
+        let mut caller = Caller::new(&caller_key);
+        caller.assign(&["a.test", "b.test"]);
+        caller.join(&first, "a.test").await;
+        caller.join(&second, "b.test").await;
+        let peer = &caller.joined[0].0;
+        if spend_requests {
+            let contexts = peer.tunnel.contexts();
+            contexts.spend_requests_through(last_request - 1);
+        } else {
+            let relay_side = first.relay_side(&caller_key, &peer._quic).await;
+            relay_side.spend_ids_through(last_context - 1);
+        }
+        let link = caller.link(&host_key).await.expect("the last link");
+        let hosted = host.link().await;
+        link.exchanges_with(&hosted).await;
+        let again = caller.link(&host_key).await.expect("ready");
+        assert!(Arc::ptr_eq(&link, &again), "still shared");
+        // Only a new link has to go elsewhere.
+        let elsewhere = caller.link(&other_key).await.expect("another Relay");
+        elsewhere.exchanges_with(&other.link().await).await;
+        assert_eq!((host.offers(), unreachable.offers()), (1, 0));
+        link.exchanges_with(&hosted).await;
+    }
+}

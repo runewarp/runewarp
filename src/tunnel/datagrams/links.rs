@@ -124,7 +124,12 @@ impl Table {
 }
 
 impl Contexts {
-    /// Whether this connection can still carry another link.
+    /// Whether this connection stopped taking links. Those it carries go on.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.table().sealed
+    }
+
+    /// Endpoint: whether this connection can still ask for another link.
     pub(crate) fn accepts_links(&self) -> bool {
         let table = self.table();
         !table.sealed && table.high_water < MAX_CONTEXT && table.requests.high_water < MAX_REQUEST
@@ -273,6 +278,20 @@ impl Contexts {
         if table.ended {
             return Ok(());
         }
+        if table.sealed {
+            // `drain` may be out already, so this must not count as work.
+            let ended = Place {
+                state: Request::Ended,
+                work: None,
+            };
+            table.requests.places.insert(id, ended);
+            table.outbox.push_back(ContextMessage::Failed {
+                request: id,
+                reason: LinkRefusal::Unavailable,
+            });
+            self.lines_ready.notify_one();
+            return Ok(());
+        }
         let budget = LINK_SETUP_BUDGET.min(Duration::from_millis(timeout_ms));
         let (sender, abandoned) = oneshot::channel();
         table.requests.places.insert(
@@ -282,18 +301,13 @@ impl Contexts {
                 work: Some(VisitorWork::start(placed_work)),
             },
         );
-        if table.sealed {
-            table.fail_request(id, LinkRefusal::Unavailable);
-            self.lines_ready.notify_one();
-        } else {
-            table.requests.arrived.push_back(Arrived {
-                id,
-                target,
-                deadline: Instant::now() + budget,
-                abandoned,
-            });
-            self.arrived.notify_one();
-        }
+        table.requests.arrived.push_back(Arrived {
+            id,
+            target,
+            deadline: Instant::now() + budget,
+            abandoned,
+        });
+        self.arrived.notify_one();
         Ok(())
     }
 
@@ -466,6 +480,12 @@ impl Contexts {
     pub(crate) fn suspect(&self) {
         let received = self.frames_received();
         self.table().suspect_since = Some(received);
+    }
+
+    /// Relay: whether an offer here could succeed, as far as this side can tell.
+    pub(crate) fn is_promising(&self) -> bool {
+        let spent = self.table().high_water == MAX_CONTEXT;
+        !spent && !self.is_suspect() && self.check_packets().is_ok()
     }
 
     pub(crate) fn is_suspect(&self) -> bool {

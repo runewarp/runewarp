@@ -29,14 +29,14 @@ impl PoolMember {
         self.endpoint_identity == *identity && self.connection.accepts_peers()
     }
 
-    fn is_suspect(&self) -> bool {
-        self.connection.contexts().is_suspect()
+    fn is_promising(&self) -> bool {
+        self.connection.contexts().is_promising()
     }
 
     fn replaces(&self, tried: &SelectedTunnelConnection) -> bool {
         !Arc::ptr_eq(&self.connection, &tried.connection)
             && self.hosts(&tried.endpoint_identity)
-            && !self.is_suspect()
+            && self.is_promising()
     }
 }
 
@@ -279,14 +279,14 @@ impl TunnelPool {
     }
 
     /// The least active connection that hosts links to exactly `identity`. One that let an offer
-    /// time out comes last.
+    /// time out, or cannot carry another link, comes last.
     #[cfg(test)]
     pub(crate) async fn select_host(
         &self,
         identity: &EndpointIdentity,
     ) -> Option<SelectedTunnelConnection> {
         match self
-            .select(|member| member.hosts(identity) && !member.is_suspect())
+            .select(|member| member.hosts(identity) && member.is_promising())
             .await
         {
             None => self.select(|member| member.hosts(identity)).await,

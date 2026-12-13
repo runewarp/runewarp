@@ -243,3 +243,27 @@ async fn the_relay_caps_what_a_caller_asks_for() {
         "{waited:?}"
     );
 }
+
+#[tokio::test]
+async fn a_replica_that_cannot_carry_a_link_is_passed_over() {
+    let mut replicas = Replicas::new().await;
+    let last = (1 << 30) - 1;
+    replicas.host(0).relay_side.spend_ids_through(last);
+    for request in 1..=3 {
+        replicas.open(request, 400).await;
+        assert_eq!(replicas.offered().await, (1, request), "no context left");
+        // Past half the time: there is no other replica to keep it for.
+        sleep(Duration::from_millis(250)).await;
+        replicas.host(1).wire.send(&accept_line(request)).await;
+        assert_eq!(replicas.caller.wire.line().await, opened(request, request));
+    }
+
+    let mut replicas = Replicas::new().await;
+    replicas.host(0).relay_side.limit_packets(LINK_PACKET - 1);
+    for request in 1..=3 {
+        replicas.open(request, 5_000).await;
+        assert_eq!(replicas.offered().await, (1, request), "path too small");
+        replicas.host(1).wire.send(&accept_line(request)).await;
+        assert_eq!(replicas.caller.wire.line().await, opened(request, request));
+    }
+}

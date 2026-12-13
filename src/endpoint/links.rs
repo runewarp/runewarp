@@ -117,15 +117,21 @@ impl JoinedRelays {
         candidates
     }
 
-    /// Whether `relay` may carry a new link, or another flow on an old one.
-    fn is_eligible(&self, relay: &JoinedRelay) -> bool {
+    /// Whether links over `relay` may take new flows.
+    fn is_usable(&self, relay: &JoinedRelay) -> bool {
         let relays = self.lock();
         relays.assigned.contains(&relay.address)
             && relays
                 .joined
                 .iter()
                 .any(|joined| joined.is(&relay.contexts))
-            && relay.contexts.accepts_links()
+            && !relay.contexts.is_sealed()
+    }
+
+    /// Whether `relay` may carry a new link too. A connection that spent its IDs may not, but the
+    /// links it has stay good.
+    fn is_eligible(&self, relay: &JoinedRelay) -> bool {
+        self.is_usable(relay) && relay.contexts.accepts_links()
     }
 }
 
@@ -202,7 +208,7 @@ impl<A: Authenticate> Links<A> {
             let mut state = self.state();
             state
                 .ready
-                .retain(|ready| A::is_open(&ready.link) && self.relays.is_eligible(&ready.relay));
+                .retain(|ready| A::is_open(&ready.link) && self.relays.is_usable(&ready.relay));
             if let Some(ready) = state.ready.iter().find(|ready| ready.target == *target) {
                 return Ok(ready.link.clone());
             }
@@ -287,7 +293,7 @@ impl<A: Authenticate> Links<A> {
             Err(_) => return Err(LinkError::Refused(LinkRefusal::Timeout)),
         };
         // A Relay that left while the peer answered gets no flows.
-        if !self.relays.is_eligible(relay) {
+        if !self.relays.is_usable(relay) {
             return Err(LinkError::Refused(LinkRefusal::Unavailable));
         }
         self.state().ready.push(ReadyLink {

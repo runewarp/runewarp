@@ -356,3 +356,65 @@ async fn a_leg_that_ended_before_the_commit_is_never_joined() {
         Some(OpenContextError::Rejected(LinkRefusal::Unavailable))
     );
 }
+
+#[tokio::test]
+async fn a_drained_connection_takes_no_request_while_final_bytes_are_read() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay, mut endpoint) = establish_pair(
+        &fixture,
+        RelayRuntimeGeneration::generate(),
+        Arc::new(Semaphore::new(1)),
+    )
+    .await;
+    let visitor = relay.open_tunnel_stream(STEP).await.expect("credit");
+    let _unread = endpoint.accept_tunnel_stream().await.expect("Visitor");
+    drop(visitor);
+    let contexts = endpoint.contexts();
+    let shutdown = tokio::spawn(async move { relay.shutdown(Duration::from_secs(60)).await });
+    // The Relay writes nothing after `drain`, so an answer would never come.
+    let mut drained = endpoint.drained();
+    timeout(STEP, drained.wait_for(|drained| *drained))
+        .await
+        .expect("drains")
+        .expect("connected");
+    assert_eq!(
+        outcome(open(&contexts, Duration::from_secs(60)))
+            .await
+            .err(),
+        Some(OpenContextError::Closed)
+    );
+    shutdown.abort();
+}
+
+#[tokio::test]
+async fn a_request_after_the_seal_is_refused_without_becoming_work() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let (relay, _endpoint) = tokio::join!(
+        async {
+            let request = web_transport_quinn::Request::accept(relay_connection.clone()).await;
+            request.expect("CONNECT").ok().await.expect("session")
+        },
+        RawEndpoint::connect(endpoint_connection)
+    );
+    let placed_work = Arc::new(tokio::sync::watch::Sender::new(0));
+    let contexts = Contexts::relay(relay_connection, relay, placed_work.clone());
+    let ask = |request| ContextMessage::Open {
+        request,
+        target: target(),
+        timeout_ms: 5_000,
+    };
+    contexts.receive(ask(1)).expect("valid");
+    assert_eq!(*placed_work.borrow(), 1, "drain waits for this one");
+    contexts.seal();
+    let refused = |request| ContextMessage::Failed {
+        request,
+        reason: LinkRefusal::Unavailable,
+    };
+    assert_eq!(contexts.next_line().await, refused(1));
+    assert_eq!(*placed_work.borrow(), 0, "drained");
+
+    contexts.receive(ask(2)).expect("valid");
+    assert_eq!(*placed_work.borrow(), 0, "still drained");
+    assert_eq!(contexts.next_line().await, refused(2));
+}

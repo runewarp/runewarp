@@ -161,7 +161,7 @@ impl Dial for Dialer<'_> {
 }
 
 /// Run `call` and its stdio flow: send `request`, half-close and read the answer.
-async fn talk(call: Call, request: &[u8]) -> Vec<u8> {
+pub(super) async fn talk(call: Call, request: &[u8]) -> Vec<u8> {
     let listener = TcpListener::bind(localhost())
         .await
         .expect("stdio stand-in");

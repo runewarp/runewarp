@@ -3,6 +3,7 @@
 use tokio::sync::watch;
 use tokio::time::timeout_at;
 
+use super::super::connect::talk;
 use super::*;
 use crate::endpoint::connect::{Call, CallError, CallRelays, Dial, Joined, call};
 use crate::endpoint::peer::{Bindings, Retire, Services};
@@ -267,9 +268,12 @@ async fn a_call_waits_for_its_own_input_and_then_for_nothing() {
     world.control.come_back();
     // Its first report still waits for an answer, and two of three addresses are unused.
     let called = timeout(2 * STEP, calling).await.expect("input arrives");
-    called.expect("a flow");
-    assert!(
-        world.daemon.dialed().len() - daemon_dials <= 2,
-        "only for gone.test"
-    );
+    let called = called.expect("a flow");
+    assert_eq!(one_shot.dialed(), [address("gone.test"), address("b.test")]);
+    assert_eq!(talk(called, b"unreported").await, b"unreported");
+    // The daemon kept its connections. How often it retried the address that never answers
+    // depends on how long Control was away.
+    for dialed in &world.daemon.dialed()[daemon_dials..] {
+        assert_eq!(*dialed, address("gone.test"));
+    }
 }

@@ -535,7 +535,9 @@ async fn within_establishment<T>(
                 return Err(TunnelError::Transport(error));
             }
             let code = match error {
-                TunnelError::Incompatible(_) | TunnelError::ControlStreamEnded => CLOSE_PROTOCOL,
+                TunnelError::WrongContract
+                | TunnelError::Incompatible(_)
+                | TunnelError::ControlStreamEnded => CLOSE_PROTOCOL,
                 _ => CLOSE_ORDERLY,
             };
             close_connection(connection, code, b"tunnel establishment failed");
@@ -630,7 +632,7 @@ async fn open_control(
     // A Relay that selects nothing predates the contract, even if it answered 200.
     if session.protocol() != Some(super::join::TUNNEL_CONTRACT) {
         session.close(CLOSE_PROTOCOL, b"tunnel-contract");
-        return Err(TunnelError::Incompatible("tunnel-contract"));
+        return Err(TunnelError::WrongContract);
     }
     let (mut send, recv) = session
         .open_bi()

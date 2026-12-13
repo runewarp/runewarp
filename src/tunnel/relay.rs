@@ -196,11 +196,14 @@ impl RelayTunnel {
         let (session, control_send, control_recv) = match accepted {
             Ok(Ok(accepted)) => accepted,
             Ok(Err(error)) => {
-                if let Some(error) = connection.close_reason() {
+                // A refused Endpoint may close first. The refusal is still why.
+                if !matches!(error, TunnelError::WrongContract)
+                    && let Some(error) = connection.close_reason()
+                {
                     return Err(TunnelError::Transport(error));
                 }
                 let code = match error {
-                    TunnelError::Incompatible(_) => CLOSE_PROTOCOL,
+                    TunnelError::WrongContract | TunnelError::Incompatible(_) => CLOSE_PROTOCOL,
                     _ => CLOSE_ORDERLY,
                 };
                 close_connection(&connection, code, b"tunnel establishment failed");
@@ -455,7 +458,7 @@ async fn accept_control(
     // Exactly the one contract, or nothing: no other offer and no second choice.
     if request.protocols != [super::join::TUNNEL_CONTRACT] {
         let _ = request.reject(http::StatusCode::BAD_REQUEST).await;
-        return Err(TunnelError::Incompatible("tunnel-contract"));
+        return Err(TunnelError::WrongContract);
     }
     let response = web_transport_quinn::proto::ConnectResponse::default()
         .with_protocol(super::join::TUNNEL_CONTRACT);

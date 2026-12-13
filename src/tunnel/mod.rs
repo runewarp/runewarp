@@ -119,6 +119,8 @@ pub enum TunnelError {
     ControlStreamEnded,
     /// Establishment did not reach the first snapshot before the deadline.
     InitialStateTimeout,
+    /// The other side did not offer or select exactly the one Tunnel contract.
+    WrongContract,
     /// The peer broke the Tunnel control protocol.
     Incompatible(&'static str),
     /// A candidate's first snapshot named a Relay runtime generation other than the hinted one.
@@ -161,6 +163,12 @@ impl fmt::Display for TunnelError {
             Self::InitialStateTimeout => {
                 formatter.write_str("tunnel sent no state before its deadline")
             }
+            // No colon: logs keep only what comes before the first one.
+            Self::WrongContract => write!(
+                formatter,
+                "the other side must be upgraded because it does not speak {}",
+                join::TUNNEL_CONTRACT
+            ),
             Self::Incompatible(reason) => {
                 write!(formatter, "incompatible tunnel control stream: {reason}")
             }

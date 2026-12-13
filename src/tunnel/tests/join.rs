@@ -114,7 +114,11 @@ async fn a_relay_requires_exactly_the_tunnel_contract_before_the_control_stream(
             ),
             "{protocols:?} must be refused at CONNECT: {refused:?}"
         );
-        assert!(finish(relay).await.is_err(), "{protocols:?}");
+        let relayed = finish(relay).await.map(drop);
+        assert!(
+            matches!(relayed, Err(TunnelError::WrongContract)),
+            "{protocols:?}: {relayed:?}"
+        );
     }
 }
 
@@ -139,7 +143,11 @@ async fn an_old_endpoint_is_refused_by_a_new_relay_without_fallback() {
         ),
         "{refused:?}"
     );
-    assert!(finish(relay).await.is_err());
+    let error = finish(relay).await.map(drop).expect_err("refused");
+    assert_eq!(
+        error.to_string(),
+        "the other side must be upgraded because it does not speak runewarp-tunnel.1"
+    );
     assert!(
         relay_connection.close_reason().is_some(),
         "no retry is left"
@@ -166,7 +174,7 @@ async fn a_new_endpoint_refuses_an_old_relay_before_opening_the_control_stream()
     let session = request.ok().await.expect("session accepted");
     assert!(matches!(
         finish(endpoint).await,
-        Err(TunnelError::Incompatible("tunnel-contract"))
+        Err(TunnelError::WrongContract)
     ));
     assert!(
         timeout(STEP, session.accept_bi())

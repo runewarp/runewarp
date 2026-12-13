@@ -17,6 +17,7 @@ use crate::endpoint::peer::{
 
 mod bindings;
 mod checks;
+mod connect;
 mod cost;
 mod flows;
 mod limits;
@@ -190,6 +191,7 @@ impl Node {
             address(name),
             peer.tunnel.relay_generation(),
             contexts.clone(),
+            peer.tunnel.availability(),
         );
         let hosting = offer.peer.then(|| {
             let services = self.services.clone();

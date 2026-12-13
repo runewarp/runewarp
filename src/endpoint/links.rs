@@ -16,8 +16,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use crate::tunnel::{
-    ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, OpenContextError,
-    RelayRuntimeGeneration,
+    Availability, ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal,
+    OpenContextError, RelayRuntimeGeneration,
 };
 use crate::{EndpointIdentity, RelayAddress};
 
@@ -77,6 +77,8 @@ struct JoinedRelay {
     address: RelayAddress,
     generation: RelayRuntimeGeneration,
     contexts: Arc<Contexts>,
+    /// What the Relay acknowledged this connection hosts.
+    availability: Availability,
 }
 
 impl JoinedRelays {
@@ -89,22 +91,36 @@ impl JoinedRelays {
         self.lock().assigned = addresses;
     }
 
-    /// Offer a joined connection for links until the guard drops.
+    /// Offer a joined connection for links until the guard drops. `availability` is what the
+    /// Relay acknowledged it hosts.
     pub(crate) fn join(
         self: &Arc<Self>,
         address: RelayAddress,
         generation: RelayRuntimeGeneration,
         contexts: Arc<Contexts>,
+        availability: Availability,
     ) -> JoinedGuard {
         self.lock().joined.push(JoinedRelay {
             address,
             generation,
             contexts: contexts.clone(),
+            availability,
         });
         JoinedGuard {
             relays: self.clone(),
             contexts,
         }
+    }
+
+    /// The `relays` of this Endpoint's Managed state: every assigned address, Retiring ones left
+    /// out, each with the generations joined there and the subsets that host Visitors and links.
+    pub(crate) fn reported(&self) -> serde_json::Value {
+        let relays = self.lock();
+        let joined = relays
+            .joined
+            .iter()
+            .map(|relay| (&relay.address, relay.generation, relay.availability));
+        reported_relays(&relays.assigned, joined)
     }
 
     /// Every joined connection on a maintained address, in the order to try them.
@@ -149,6 +165,47 @@ impl JoinedRelay {
 pub(crate) struct JoinedGuard {
     relays: Arc<JoinedRelays>,
     contexts: Arc<Contexts>,
+}
+
+/// Build the `relays` object of an Endpoint's Managed state from what is `assigned` and what is
+/// `joined`. Each assigned address, normalized, maps to three sorted, duplicate-free arrays of
+/// generations: every joined connection, those that host Visitors and those that host links. A
+/// connection reports what the Relay acknowledged, whatever credit it holds at the moment. An
+/// address with nothing joined reports three empty arrays, and no assignment an empty object.
+pub(crate) fn reported_relays<'a>(
+    assigned: &[RelayAddress],
+    joined: impl Iterator<Item = (&'a RelayAddress, RelayRuntimeGeneration, Availability)>,
+) -> serde_json::Value {
+    let mut relays: std::collections::BTreeMap<String, [std::collections::BTreeSet<String>; 3]> =
+        assigned
+            .iter()
+            .map(|address| (normalized(address), Default::default()))
+            .collect();
+    for (address, generation, availability) in joined {
+        let Some([all, visitor, peer]) = relays.get_mut(&normalized(address)) else {
+            continue;
+        };
+        let generation = generation.to_string();
+        all.insert(generation.clone());
+        if availability.visitor {
+            visitor.insert(generation.clone());
+        }
+        if availability.peer {
+            peer.insert(generation);
+        }
+    }
+    let relays = relays
+        .into_iter()
+        .map(|(address, [joined, visitor, peer])| {
+            let value = serde_json::json!({"joined": joined, "visitor": visitor, "peer": peer});
+            (address, value)
+        })
+        .collect();
+    serde_json::Value::Object(relays)
+}
+
+fn normalized(address: &RelayAddress) -> String {
+    format!("{}:{}", address.hostname().as_str(), address.port())
 }
 
 impl Drop for JoinedGuard {

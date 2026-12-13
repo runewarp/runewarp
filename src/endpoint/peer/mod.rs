@@ -27,7 +27,7 @@ use std::time::Duration;
 pub(crate) use bindings::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
 pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
 pub(crate) use checks::{CheckDrop, CheckTiming, Health};
-pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services};
+pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services, TcpFlow};
 pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
 pub(crate) use tls::{Credentials, LinkTransport};

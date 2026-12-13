@@ -364,9 +364,12 @@ async fn a_call_follows_its_address_to_the_replacement() {
     let caller = Caller::new(&laptop);
     caller.assign(&[RELAY_NAME]);
     let primary = rollout.next_running().await;
-    let _primary = caller
-        .relays
-        .join(address(), primary.generation, primary.contexts.clone());
+    let _primary = caller.relays.join(
+        address(),
+        primary.generation,
+        primary.contexts.clone(),
+        NONE,
+    );
     links_ready(&rollout.old, &laptop, &primary.contexts).await;
     let first = caller.link(&home).await.expect("through the primary");
     let hosted = on_old.link().await;
@@ -378,7 +381,7 @@ async fn a_call_follows_its_address_to_the_replacement() {
     let joined = rollout.next_running().await;
     let _joined = caller
         .relays
-        .join(address(), joined.generation, joined.contexts.clone());
+        .join(address(), joined.generation, joined.contexts.clone(), NONE);
     links_ready(&rollout.new, &laptop, &joined.contexts).await;
     let shared = caller.link(&home).await.expect("ready");
     assert!(Arc::ptr_eq(&first, &shared), "the primary still works");

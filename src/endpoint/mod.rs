@@ -3,6 +3,8 @@ mod address_controller;
 mod address_worker;
 mod assignment_convergence;
 mod config_reload;
+#[cfg(test)]
+pub(crate) mod connect;
 pub(crate) mod dial;
 #[cfg(test)]
 pub(crate) mod links;

@@ -217,6 +217,7 @@ impl Caller {
             address(name),
             peer.tunnel.relay_generation(),
             peer.tunnel.contexts(),
+            peer.tunnel.availability(),
         );
         self.joined.push((peer, guard));
     }

@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::tunnel::RelayTunnelEvents;
-use crate::tunnel::join::{Availability, JoiningTunnel, TUNNEL_CONTRACT};
+use crate::tunnel::join::{Availability, JoiningTunnel};
+
+// Spelled out here, so a change to what goes on the wire fails these tests.
+const TUNNEL_CONTRACT: &str = "runewarp-tunnel.1";
 
 const VISITOR: Availability = Availability {
     visitor: true,

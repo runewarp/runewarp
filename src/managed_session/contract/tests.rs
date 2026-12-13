@@ -20,11 +20,13 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::super::*;
-use super::{CONTRACT, CONTRACT_HEADER, accepts};
 use crate::{ControlAddress, ControlTrust, GeneratedEndpointIdentity, IdentityRole};
 
 const STEP: Duration = Duration::from_secs(10);
 const SESSION_HEADER: &str = "runewarp-session-id";
+// Spelled out here, so a change to what goes on the wire fails these tests.
+const CONTRACT_HEADER: &str = "runewarp-contract";
+const CONTRACT: &str = "1";
 const BOTH_ROLES: [ManagedSessionRole; 2] =
     [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay];
 
@@ -188,6 +190,14 @@ fn session_id(connection: usize) -> String {
     format!("01928f3e-7b6a-7c3d-8e4f-{connection:012}")
 }
 
+/// Whether `headers` carry exactly one marker, with the expected value.
+fn marked(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONTRACT_HEADER)
+        .iter()
+        .eq([CONTRACT].iter())
+}
+
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Every downlink delivers a valid snapshot at once, so only the contract can hold it back.
@@ -207,7 +217,7 @@ fn respond(control: &Control, request: &Seen, end: Arc<Notify>) -> Response<Body
     let mut session_ids = vec![session_id(request.connection)];
     match control {
         Control::Old => {}
-        _ if !accepts(&request.headers) => return empty(StatusCode::BAD_REQUEST),
+        _ if !marked(&request.headers) => return empty(StatusCode::BAD_REQUEST),
         Control::New(markers) => {
             for marker in markers {
                 response = response.header(CONTRACT_HEADER, *marker);
@@ -325,7 +335,7 @@ async fn matching_peers_exchange_one_marker_before_data() {
         let events = fixture.seen(Method::GET);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].path, role::events_path(role));
-        assert!(accepts(&events[0].headers), "exactly one marker");
+        assert!(marked(&events[0].headers), "exactly one marker");
     }
 }
 
@@ -360,7 +370,7 @@ async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
         running.is_refused(&fixture, "old Control").await;
         // The retry asks for the same contract again.
         let events = fixture.wait_for(Method::GET, 2).await;
-        assert!(events.iter().all(|request| accepts(&request.headers)));
+        assert!(events.iter().all(|request| marked(&request.headers)));
         assert!(
             events
                 .iter()
@@ -435,6 +445,6 @@ async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
             assert!(report.headers.get(CONTRACT_HEADER).is_none());
         }
         let events = fixture.seen(Method::GET);
-        assert!(events.iter().all(|request| accepts(&request.headers)));
+        assert!(events.iter().all(|request| marked(&request.headers)));
     }
 }

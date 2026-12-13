@@ -120,7 +120,7 @@ async fn an_offer_is_narrowed_to_what_the_key_may_host() {
 }
 
 #[tokio::test]
-async fn links_reach_only_the_exact_key_and_replicas_share_them() {
+async fn links_reach_only_the_exact_key() {
     let (first, second, caller) = (key(), key(), key());
     let harness = Harness::new(&[tunnel("shared", None, &[&first, &second], Some(&[&caller]))]);
     let mut first_host = harness.join(&first, PEER).await;
@@ -136,6 +136,44 @@ async fn links_reach_only_the_exact_key_and_replicas_share_them() {
         !harness.links_to(&caller, &second).await,
         "another key on the same Tunnel is no substitute"
     );
+}
+
+#[tokio::test]
+async fn endpoint_instances_with_one_key_share_its_links() {
+    let (home, caller) = (key(), key());
+    let harness = Harness::new(&[tunnel("home", None, &[&home], Some(&[&caller]))]);
+    let first = harness.join(&home, PEER).await;
+    let second = harness.join(&home, PEER).await;
+    let (first_offers, second_offers) = (first.tunnel.contexts(), second.tunnel.contexts());
+    let mut received = [0; 2];
+    for _ in 0..4 {
+        let connection = harness
+            .router
+            .select_host(&caller.endpoint_identity, &home.endpoint_identity)
+            .await
+            .expect("a placeable host")
+            .connection();
+        let contexts = connection.contexts();
+        let (opened, ()) = tokio::join!(contexts.open(STEP), async {
+            let (instance, offer) = timeout(STEP, async {
+                tokio::select! {
+                    offer = first_offers.next_offer() => (0, offer),
+                    offer = second_offers.next_offer() => (1, offer),
+                }
+            })
+            .await
+            .expect("the offer arrives");
+            assert!(offer.expect("host connected").accept().is_some());
+            received[instance] += 1;
+        });
+        assert!(opened.is_ok());
+    }
+    assert_eq!(received, [2, 2]);
+
+    // The other instance takes every link once one leaves.
+    first.tunnel.close();
+    harness.settled(1).await;
+    harness.link_reaches(&caller, &home, &second).await;
 }
 
 #[tokio::test]

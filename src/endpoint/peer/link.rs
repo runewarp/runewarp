@@ -16,7 +16,9 @@ use super::carriage::{SharedEndpoint, VirtualPeer};
 use super::checks::{self, CheckMessage, Checks, Health, Step};
 use super::flows::{self, FlowError, FlowPlace, FlowTable, Services, TcpFlow, Transport, UdpFlow};
 use super::tls::ExactKey;
-use super::{Activity, FlowDrop, LINK_PATH, MAX_FLOWS, PeerCounters, PeerTiming, decode_flow_id};
+use super::{
+    Activity, FlowDrop, LINK_PATH, MAX_FLOWS, MESSAGE, PeerCounters, PeerTiming, decode_flow_id,
+};
 use crate::EndpointIdentity;
 use crate::endpoint::links::{Authenticate, AuthenticateError};
 use crate::tunnel::{ContextSender, DatagramContext, LINK_PACKET};
@@ -26,6 +28,9 @@ const CLOSE_UNDERSIZED: u32 = 1;
 
 /// Closes a link without application traffic for too long.
 const CLOSE_IDLE: u32 = 2;
+
+/// Closes a link whose setup was given up, or that was set up for nothing.
+const CLOSE_ABANDONED: u32 = 3;
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -142,13 +147,29 @@ impl PeerAuthenticator {
             .run(),
         );
         let link = PeerLink(shared);
+        // Closes the link unless it is handed over, including when this future is dropped.
+        let mut abandoned = Abandon(Some(link.clone()));
         let mut health = link.0.health.subscribe();
         match health
             .wait_for(|health| matches!(health, Health::Ready | Health::Retired))
             .await
         {
-            Ok(health) if *health == Health::Ready => Ok(link),
+            Ok(health) if *health == Health::Ready => {
+                abandoned.0 = None;
+                Ok(link)
+            }
             _ => Err(AuthenticateError::Closed),
+        }
+    }
+}
+
+/// Closes a link nobody took.
+struct Abandon(Option<PeerLink>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        if let Some(link) = &self.0 {
+            PeerAuthenticator::abandon(link);
         }
     }
 }
@@ -176,6 +197,11 @@ impl Authenticate for PeerAuthenticator {
 
     fn is_open(link: &PeerLink) -> bool {
         link.health() != Health::Retired
+    }
+
+    /// Its driver runs until the link ends, so it ends now.
+    fn abandon(link: &PeerLink) {
+        link.0.connection.close(CLOSE_ABANDONED.into(), b"");
     }
 }
 
@@ -244,7 +270,10 @@ impl LinkShared {
                 // A challenge this side cannot send whole is a signal in itself. Its wait then
                 // paces the next attempt.
                 let sent = self.carriage.max_packet() >= LINK_PACKET
-                    && self.session.send_datagram(checks::challenge(nonce)).is_ok();
+                    && self
+                        .session
+                        .send_datagram(checks::challenge(nonce, checks.recovery_id()))
+                        .is_ok();
                 if !sent {
                     let _ = checks.undersized(Instant::now());
                 }
@@ -271,16 +300,21 @@ impl LinkShared {
             return self.counters.drop_for(FlowDrop::Malformed);
         };
         if id != 0 {
-            if let Err(reason) = self.flows().deliver(id, &datagram[length..]) {
+            let message = &datagram[length..];
+            // A wider path can carry more, but a flow never takes more than a message.
+            if message.len() > MESSAGE {
+                return self.counters.drop_for(FlowDrop::Oversized);
+            }
+            if let Err(reason) = self.flows().deliver(id, message) {
                 self.counters.drop_for(reason);
             }
             return;
         }
         let now = Instant::now();
         match checks::decode(&datagram, length) {
-            Some(CheckMessage::Challenge(nonce)) => {
+            Some(CheckMessage::Challenge { nonce, recovery }) => {
                 let mut checks = self.checks();
-                let (ready, step) = checks.challenged(now);
+                let (ready, step) = checks.challenged(now, recovery);
                 let _ = self.session.send_datagram(checks::response(nonce, ready));
                 self.apply(&mut checks, step);
             }

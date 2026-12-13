@@ -474,6 +474,63 @@ async fn only_a_link_sized_packet_that_no_longer_fits_is_worth_a_notice() {
     assert_eq!(wire.caller.wire.line().await, too_small(1));
 }
 
+#[tokio::test]
+async fn a_caller_that_stops_reading_has_at_most_one_notice_waiting_per_link() {
+    let (caller_key, host_key) = (key(), key());
+    let harness = Harness::new(&policy(&caller_key, &host_key));
+    let mut caller = harness
+        .join_raw_with(&caller_key, NONE, Some(narrow_window()))
+        .await;
+    let mut host = harness.join_raw(&host_key, PEER).await;
+    caller.wire.send(&open_line(1, &host_key, 5_000)).await;
+    host.wire.line().await;
+    host.wire.send(&accept_line(1)).await;
+    assert_eq!(
+        caller.wire.line().await,
+        r#"{"type":"opened","request":1,"context":1}"#
+    );
+    // Answers the caller does not read fill its window.
+    for request in 2..=41 {
+        caller
+            .wire
+            .send(&open_line(request, &host_key, 5_000))
+            .await;
+        host.wire.line().await;
+        host.wire
+            .send(&format!(
+                "{{\"type\":\"reject\",\"context\":{request},\"reason\":\"busy\"}}\n"
+            ))
+            .await;
+    }
+
+    // A notice is due each second, but one is already waiting.
+    host.relay_side.limit_packets(100);
+    for sent in 1..=3 {
+        caller.wire.send_datagram(&[&[1][..], &[7; 101]].concat());
+        timeout(STEP, async {
+            while host.relay_side.dropped(DatagramDrop::Oversized) < sent {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("dropped");
+        sleep(Duration::from_millis(1_100)).await;
+    }
+    // The Relay may take the last rejects after the first notice.
+    let mut lines = Vec::new();
+    for _ in 2..=42 {
+        lines.push(caller.wire.line().await);
+    }
+    lines.sort();
+    let mut expected: Vec<_> = (2..=41).map(|request| failed(request, "busy")).collect();
+    expected.push(too_small(1));
+    expected.sort();
+    assert_eq!(lines, expected);
+    let stranger = key();
+    caller.wire.send(&open_line(42, &stranger, 5_000)).await;
+    assert_eq!(caller.wire.line().await, failed(42, "unavailable"));
+}
+
 /// A window that takes the snapshot and `joined`, and then only part of what follows.
 fn narrow_window() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();

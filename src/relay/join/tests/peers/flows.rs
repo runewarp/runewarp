@@ -389,3 +389,71 @@ async fn a_reused_source_never_hears_its_predecessors_replies() {
         "each conversation had its own backend socket"
     );
 }
+
+#[tokio::test]
+async fn a_received_message_over_1200_bytes_is_dropped_and_counted() {
+    let (caller_key, host_key) = (key(), key());
+    let game = UdpBackend::start(Ipv4Addr::LOCALHOST.into(), b"").await;
+    let site = Site::new(
+        &host_key,
+        &[&caller_key],
+        vec![service("game", None, Some(game.address), &[])],
+    )
+    .await;
+    let caller = site.caller(&caller_key).await;
+    let forward = caller.forward_udp(&host_key, "game").await;
+    let client = UdpClient::new(forward.address()).await;
+    assert_eq!(client.exchange(b"one").await, b"one");
+    let link = caller.link(&host_key).await.expect("the link");
+    // The inner path grows beyond a link packet on loopback, so a larger datagram can cross.
+    let larger = 8 + crate::endpoint::peer::MESSAGE + 1;
+    timeout(STEP, async {
+        while link.connection().max_datagram_size().unwrap_or(0) <= larger {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the inner path grows");
+    let received = game.received().len();
+
+    // The first flow is the link's first stream after CONNECT.
+    link.send_as(4, &[7; crate::endpoint::peer::MESSAGE + 1]);
+    timeout(STEP, async {
+        while site.host.counters.dropped(FlowDrop::Oversized) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("dropped and counted");
+    assert_eq!(game.received().len(), received);
+}
+
+#[tokio::test]
+async fn forwards_on_ipv6_leave_the_same_ipv4_port_to_others() {
+    let (caller_key, host_key) = (key(), key());
+    let site = Site::new(&host_key, &[&caller_key], Vec::new()).await;
+    let caller = site.caller(&caller_key).await;
+    let any_v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let tcp = TcpForward::bind(
+        any_v6,
+        caller.target(&host_key, "ssh"),
+        caller.links.clone(),
+        caller.counters.clone(),
+        caller.descriptors.clone(),
+    )
+    .await
+    .expect("listener");
+    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp.address().port()))
+        .expect("the IPv4 port is free");
+    let udp = UdpForward::bind(
+        any_v6,
+        caller.target(&host_key, "game"),
+        caller.links.clone(),
+        caller.counters.clone(),
+        caller.descriptors.clone(),
+    )
+    .await
+    .expect("socket");
+    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port()))
+        .expect("the IPv4 port is free");
+}

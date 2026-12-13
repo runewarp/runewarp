@@ -295,3 +295,44 @@ async fn after_retirement_only_new_demand_links_again_and_nothing_is_replayed() 
     let again = pair.caller.link(&pair.host_key).await.expect("a new link");
     assert_eq!(again.health(), Health::Ready);
 }
+
+#[tokio::test]
+async fn recovery_waits_for_fresh_proof_the_other_way_too() {
+    // Rechecks soon after a signal, but no periodic check within the test.
+    let pair = Pair::new(CheckTiming {
+        unanswered: Duration::from_millis(100),
+        ..SIGNALS_ONLY
+    })
+    .await;
+    let link = pair.caller.link(&pair.host_key).await.expect("the link");
+    let forward = pair.caller.forward_udp(&pair.host_key, "udp").await;
+    let client = UdpClient::new(forward.address()).await;
+    let full = message(1, MESSAGE);
+    assert_eq!(client.exchange(&full).await, full);
+
+    // Both directions shrink. The caller hears of its own at once; the host's own check is far
+    // off, so its recent proof would still pass if nothing asked it to check again.
+    let to_host = pair.to_host().await;
+    pair.caller
+        .relay_side(&pair.relay)
+        .await
+        .discard_above(SHRUNK);
+    to_host.limit_packets(1_000);
+    client.send(&full).await;
+    leaves(&link, Health::Ready, STEP).await;
+    // Only the caller's direction comes back.
+    to_host.limit_packets(usize::MAX);
+
+    let retired = timeout(STEP, async {
+        loop {
+            match link.health() {
+                Health::Ready => return false,
+                Health::Retired => return true,
+                _ => sleep(Duration::from_millis(1)).await,
+            }
+        }
+    })
+    .await
+    .expect("settled");
+    assert!(retired, "the link resumed without proof from the host");
+}

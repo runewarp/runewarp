@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
@@ -21,6 +21,8 @@ use super::{
 };
 use crate::EndpointIdentity;
 use crate::endpoint::links::Links;
+use crate::listener_socket::{DEFAULT_TCP_BACKLOG, bind_tcp_listener, bind_udp_socket};
+use crate::relay::AcceptBackoff;
 
 /// What a Forward reaches: one Service on exactly one key.
 #[derive(Clone, Debug)]
@@ -54,17 +56,31 @@ impl TcpForward {
         descriptors: Arc<Semaphore>,
     ) -> io::Result<Self> {
         let listening = descriptor(&descriptors)?;
-        let listener = TcpListener::bind(listen).await?;
+        let listener = bind_tcp_listener(listen, DEFAULT_TCP_BACKLOG)?;
         let address = listener.local_addr()?;
         let accepting = Owned::spawn(async move {
             let _listening = listening;
             let mut connections = JoinSet::new();
+            let mut backoff = AcceptBackoff::default();
             loop {
                 let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
                     Some(_) = connections.join_next() => continue,
                 };
-                let Ok((tcp, _)) = accepted else { continue };
+                let tcp = match accepted {
+                    Ok((tcp, _)) => {
+                        backoff.on_success();
+                        tcp
+                    }
+                    Err(error) => match backoff.on_error(&error) {
+                        Some(delay) => {
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        // The listener is broken, and the Forward ends with it.
+                        None => return,
+                    },
+                };
                 // Closed at once: there is no descriptor to carry it.
                 let Ok(permit) = descriptor(&descriptors) else {
                     counters.refuse(Refusal::Busy);
@@ -133,7 +149,7 @@ impl UdpForward {
         descriptors: Arc<Semaphore>,
     ) -> io::Result<Self> {
         let listening = descriptor(&descriptors)?;
-        let socket = Arc::new(UdpSocket::bind(listen).await?);
+        let socket = Arc::new(UdpSocket::from_std(bind_udp_socket(listen)?)?);
         let address = socket.local_addr()?;
         let conversations = Arc::new(Mutex::new(Conversations::default()));
         let serving = Owned::spawn({
@@ -180,13 +196,25 @@ impl Forward {
         let mut running = JoinSet::new();
         // One byte more than a message, to tell a message that is too long.
         let mut message = vec![0; MESSAGE + 1];
+        let mut backoff = AcceptBackoff::default();
         loop {
             let received = tokio::select! {
                 received = forward.socket.recv_from(&mut message) => received,
                 Some(_) = running.join_next() => continue,
             };
-            let Ok((length, source)) = received else {
-                continue;
+            let (length, source) = match received {
+                Ok(received) => {
+                    backoff.on_success();
+                    received
+                }
+                Err(error) => match backoff.on_error(&error) {
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    // The socket is broken, and the Forward ends with it.
+                    None => return,
+                },
             };
             let message = &message[..length];
             if length > MESSAGE {

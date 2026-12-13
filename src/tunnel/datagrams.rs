@@ -484,6 +484,15 @@ impl Contexts {
                 table.entries.remove(context);
             }
             ContextMessage::Failed { request, .. } => table.requests.free(*request),
+            ContextMessage::TooSmall { context } => {
+                if let Some(Entry {
+                    phase: Phase::Live(Delivery::Forward(route)),
+                    ..
+                }) = table.entries.get_mut(context)
+                {
+                    route.notice_written();
+                }
+            }
             _ => {}
         }
         Some(message)

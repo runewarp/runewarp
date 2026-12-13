@@ -439,7 +439,7 @@ async fn connected_udp(backend: SocketAddr) -> std::io::Result<UdpSocket> {
         SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let socket = UdpSocket::bind(local).await?;
+    let socket = UdpSocket::from_std(crate::listener_socket::bind_udp_socket(local)?)?;
     socket.connect(backend).await?;
     Ok(socket)
 }

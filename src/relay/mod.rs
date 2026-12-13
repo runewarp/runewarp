@@ -50,7 +50,8 @@ use crate::{
     shutdown::{OrderlyShutdown, ShutdownMode},
 };
 
-use self::admission::{AcceptBackoff, AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
+pub(crate) use self::admission::AcceptBackoff;
+use self::admission::{AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
 /// Sizes the test-only per-limit admission counters in `capacity_benchmark`.
 #[cfg(test)]
 pub(crate) const ADMISSION_LIMIT_COUNT: usize = AdmissionLimit::ALL.len();

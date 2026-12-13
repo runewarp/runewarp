@@ -442,6 +442,7 @@ impl LinkRequest {
                     contexts: host.contexts.clone(),
                     id: host.id,
                     next_notice: None,
+                    notice_waiting: false,
                     _charge: charge.clone(),
                 })),
                 _work: work,
@@ -456,6 +457,7 @@ impl LinkRequest {
                 contexts: self.contexts.clone(),
                 id,
                 next_notice: None,
+                notice_waiting: false,
                 _charge: charge,
             }));
         }
@@ -594,17 +596,26 @@ pub(super) struct Route {
     id: u64,
     /// When this leg's sender may next hear that its packets do not fit the other leg.
     next_notice: Option<Instant>,
+    /// A notice is queued and not yet written, so another would say nothing new.
+    notice_waiting: bool,
     _charge: LinkCharge,
 }
 
 impl Route {
-    /// Whether a notice may go out now, and if so, hold back the next one for `interval`.
+    /// Whether a notice may go out now, and if so, hold back the next one for `interval` and
+    /// until this one is written.
     pub(super) fn notice_due(&mut self, now: Instant, interval: Duration) -> bool {
-        if self.next_notice.is_some_and(|due| now < due) {
+        if self.notice_waiting || self.next_notice.is_some_and(|due| now < due) {
             return false;
         }
         self.next_notice = Some(now + interval);
+        self.notice_waiting = true;
         true
+    }
+
+    /// The queued notice was written.
+    pub(super) fn notice_written(&mut self) {
+        self.notice_waiting = false;
     }
 
     pub(super) fn next_hop(&self) -> (Arc<Contexts>, u64) {

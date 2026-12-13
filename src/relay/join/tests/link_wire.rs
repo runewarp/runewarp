@@ -418,6 +418,62 @@ async fn a_packet_too_large_for_the_other_leg_is_dropped_whole() {
     assert_eq!(wire.host.relay_side.dropped(DatagramDrop::Oversized), 1);
 }
 
+pub(super) fn too_small(context: u64) -> String {
+    format!(r#"{{"type":"too_small","context":{context}}}"#)
+}
+
+#[tokio::test]
+async fn a_sender_hears_at_most_once_a_second_that_its_packets_no_longer_fit() {
+    let mut wire = Wire::new().await;
+    wire.link(1, 1, 1).await;
+    wire.host.relay_side.limit_packets(100);
+    let oversized = [&[1][..], &[7; 101]].concat();
+    wire.caller.wire.send_datagram(&oversized);
+    assert_eq!(wire.caller.wire.line().await, too_small(1));
+
+    // More drops within the second say nothing more: the next line is the answer to a request.
+    for _ in 0..3 {
+        wire.caller.wire.send_datagram(&oversized);
+    }
+    timeout(STEP, async {
+        while wire.host.relay_side.dropped(DatagramDrop::Oversized) < 4 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every packet arrives at the Relay");
+    let stranger = key();
+    wire.caller.wire.send(&open_line(2, &stranger, 5_000)).await;
+    assert_eq!(wire.caller.wire.line().await, failed(2, "unavailable"));
+    // The host hears nothing: the notice goes to the sender only.
+    assert_eq!(wire.host.wire.datagram(BRIEF).await, None);
+
+    sleep(Duration::from_secs(1)).await;
+    wire.caller.wire.send_datagram(&oversized);
+    assert_eq!(wire.caller.wire.line().await, too_small(1));
+}
+
+#[tokio::test]
+async fn only_a_link_sized_packet_that_no_longer_fits_is_worth_a_notice() {
+    let mut wire = Wire::new().await;
+    wire.link(1, 1, 1).await;
+    // A larger packet is a discovery probe that the other leg is not required to carry.
+    wire.host.relay_side.limit_packets(LINK_PACKET);
+    wire.caller
+        .wire
+        .send_datagram(&[&[1][..], &[7; LINK_PACKET + 1]].concat());
+    let stranger = key();
+    wire.caller.wire.send(&open_line(2, &stranger, 5_000)).await;
+    assert_eq!(wire.caller.wire.line().await, failed(2, "unavailable"));
+    assert_eq!(wire.host.relay_side.dropped(DatagramDrop::Oversized), 1);
+
+    wire.host.relay_side.limit_packets(LINK_PACKET - 1);
+    wire.caller
+        .wire
+        .send_datagram(&[&[1][..], &[7; LINK_PACKET][..]].concat());
+    assert_eq!(wire.caller.wire.line().await, too_small(1));
+}
+
 /// A window that takes the snapshot and `joined`, and then only part of what follows.
 fn narrow_window() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();

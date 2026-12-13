@@ -171,11 +171,10 @@ impl ControlMessage {
             "drain" => Ok(Self::Drain),
             "withdraw" => Ok(Self::Withdraw),
             #[cfg(test)]
-            "open" | "opened" | "failed" | "cancel" | "offer" | "accept" | "reject" | "close" => {
-                super::context::ContextMessage::decode(line)
-                    .map(Self::Context)
-                    .ok_or(ControlError::Malformed)
-            }
+            "open" | "opened" | "failed" | "cancel" | "offer" | "accept" | "reject" | "close"
+            | "too_small" => super::context::ContextMessage::decode(line)
+                .map(Self::Context)
+                .ok_or(ControlError::Malformed),
             #[cfg(test)]
             "join" => super::join::decode_join(line)
                 .map(|(generation, offer)| Self::Join { generation, offer })
@@ -309,6 +308,24 @@ mod tests {
             ControlMessage::Drain,
             ControlMessage::Withdraw,
         ] {
+            let line = message.encode();
+            assert_eq!(ControlMessage::decode(&line[..line.len() - 1]), Ok(message));
+        }
+    }
+
+    #[test]
+    fn every_context_message_survives_the_control_stream() {
+        use super::super::context::ContextMessage;
+        let caller = crate::generate_endpoint_identity()
+            .expect("identity")
+            .endpoint_identity;
+        for message in [
+            ContextMessage::Offer { context: 1, caller },
+            ContextMessage::Accept { context: 1 },
+            ContextMessage::Close { context: 1 },
+            ContextMessage::TooSmall { context: 1 },
+        ] {
+            let message = ControlMessage::Context(message);
             let line = message.encode();
             assert_eq!(ControlMessage::decode(&line[..line.len() - 1]), Ok(message));
         }

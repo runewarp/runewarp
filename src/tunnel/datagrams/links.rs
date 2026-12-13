@@ -217,21 +217,17 @@ impl Contexts {
             .places
             .remove(&request)
             .ok_or("unknown-request")?;
-        let (inbound, packets) = mpsc::channel(INBOUND_PACKETS);
+        let (delivery, inbox) = Reader::pair();
         table.entries.insert(
             id,
             Entry {
                 leg: Leg::Caller,
-                phase: Phase::Live(Delivery::Reader(inbound)),
+                phase: Phase::Live(delivery),
                 _work: None,
             },
         );
         drop(table);
-        let context = DatagramContext {
-            id,
-            packets,
-            contexts: self.clone(),
-        };
+        let context = inbox.into_context(id, self.clone());
         // The answer crossed a cancel, or the open is just giving up: the context closes unused.
         if let Request::Waiting(answer) = place.state {
             let _ = answer.send(Ok(context));
@@ -445,6 +441,7 @@ impl LinkRequest {
                 phase: Phase::Live(Delivery::Forward(Route {
                     contexts: host.contexts.clone(),
                     id: host.id,
+                    next_notice: None,
                     _charge: charge.clone(),
                 })),
                 _work: work,
@@ -458,6 +455,7 @@ impl LinkRequest {
             entry.phase = Phase::Live(Delivery::Forward(Route {
                 contexts: self.contexts.clone(),
                 id,
+                next_notice: None,
                 _charge: charge,
             }));
         }
@@ -571,18 +569,14 @@ impl HostLeg {
     /// End the context here instead of on another connection, to exercise one Tunnel connection
     /// alone. The host may already have closed it again.
     pub(crate) fn terminate(mut self) -> DatagramContext {
-        let (inbound, packets) = mpsc::channel(INBOUND_PACKETS);
+        let (delivery, inbox) = Reader::pair();
         if let Some(entry) = self.contexts.table().entries.get_mut(&self.id)
             && matches!(entry.phase, Phase::Accepted)
         {
-            entry.phase = Phase::Live(Delivery::Reader(inbound));
+            entry.phase = Phase::Live(delivery);
         }
         self.settled = true;
-        DatagramContext {
-            id: self.id,
-            packets,
-            contexts: self.contexts.clone(),
-        }
+        inbox.into_context(self.id, self.contexts.clone())
     }
 }
 
@@ -598,10 +592,21 @@ impl Drop for HostLeg {
 pub(super) struct Route {
     contexts: Arc<Contexts>,
     id: u64,
+    /// When this leg's sender may next hear that its packets do not fit the other leg.
+    next_notice: Option<Instant>,
     _charge: LinkCharge,
 }
 
 impl Route {
+    /// Whether a notice may go out now, and if so, hold back the next one for `interval`.
+    pub(super) fn notice_due(&mut self, now: Instant, interval: Duration) -> bool {
+        if self.next_notice.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.next_notice = Some(now + interval);
+        true
+    }
+
     pub(super) fn next_hop(&self) -> (Arc<Contexts>, u64) {
         (self.contexts.clone(), self.id)
     }

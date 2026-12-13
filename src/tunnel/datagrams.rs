@@ -20,8 +20,8 @@ use web_transport_quinn::{Session, SessionError, WebTransportError};
 
 use super::config::DATAGRAM_SEND_BUFFER;
 use super::context::{
-    CONTEXT_OVERHEAD, ContextMessage, FIRST_CONTEXT, LinkRefusal, MAX_CONTEXT, decode_datagram,
-    encode_datagram,
+    CONTEXT_OVERHEAD, ContextMessage, FIRST_CONTEXT, LINK_PACKET, LinkRefusal, MAX_CONTEXT,
+    decode_datagram, encode_datagram,
 };
 use super::pacer::{DatagramPacer, PathEstimate};
 use super::relay::VisitorWork;
@@ -37,6 +37,9 @@ const MAX_HOSTED: usize = 1024;
 
 /// Packets queued for one context's reader.
 const INBOUND_PACKETS: usize = 64;
+
+/// The Relay tells a sender at most this often, per context, that its packets no longer fit.
+const NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Wire bytes around an encoded datagram: the session ID, the frame type and its length. Charged
 /// to the pacer so that many tiny packets cannot outrun it.
@@ -115,6 +118,8 @@ pub(crate) struct Contexts {
     pacer: Mutex<Option<DatagramPacer>>,
     /// Lowers [`Self::max_packet`] below what the path carries, to reach a size limit at will.
     packet_limit: AtomicUsize,
+    /// Loses every packet above this size after it was sent, as a path that shrank silently does.
+    discard_above: AtomicUsize,
     drops: [AtomicU64; DROP_REASONS],
 }
 
@@ -160,9 +165,52 @@ enum Phase {
 /// Where packets that arrive on a live context go.
 enum Delivery {
     /// To the context's own reader.
-    Reader(mpsc::Sender<Bytes>),
+    Reader(Reader),
     /// Relay: out on the link's other connection.
     Forward(links::Route),
+}
+
+/// A context's own end on an Endpoint.
+struct Reader {
+    inbound: mpsc::Sender<Bytes>,
+    /// Woken when a packet on the context was too large: here, or for the Relay's other leg.
+    undersized: Arc<Notify>,
+}
+
+/// What a context's owner keeps of its [`Reader`].
+struct Inbox {
+    packets: mpsc::Receiver<Bytes>,
+    undersized: Arc<Notify>,
+}
+
+impl Reader {
+    fn pair() -> (Delivery, Inbox) {
+        let (inbound, packets) = mpsc::channel(INBOUND_PACKETS);
+        let undersized = Arc::new(Notify::new());
+        let reader = Self {
+            inbound,
+            undersized: undersized.clone(),
+        };
+        (
+            Delivery::Reader(reader),
+            Inbox {
+                packets,
+                undersized,
+            },
+        )
+    }
+}
+
+impl Inbox {
+    /// Build the context only once no lock is held: dropping it takes the table's.
+    fn into_context(self, id: u64, contexts: Arc<Contexts>) -> DatagramContext {
+        DatagramContext {
+            id,
+            packets: self.packets,
+            undersized: self.undersized,
+            contexts,
+        }
+    }
 }
 
 impl Phase {
@@ -189,6 +237,17 @@ impl Table {
                 ..
             })
         )
+    }
+
+    /// Wake the owner of `id`, if this side holds its reader, because a packet was too large.
+    fn note_undersized(&self, id: u64) {
+        if let Some(Entry {
+            phase: Phase::Live(Delivery::Reader(reader)),
+            ..
+        }) = self.entries.get(&id)
+        {
+            reader.undersized.notify_one();
+        }
     }
 
     /// Contexts held for one end of links.
@@ -267,6 +326,7 @@ impl Contexts {
             exhausted: watch::Sender::new(false),
             pacer: Mutex::new(Some(DatagramPacer::new(Instant::now()))),
             packet_limit: AtomicUsize::new(usize::MAX),
+            discard_above: AtomicUsize::new(usize::MAX),
             drops: Default::default(),
         });
         // Not an owned task: it ends with the connection, which every Tunnel handle closes on
@@ -297,6 +357,12 @@ impl Contexts {
     /// Carry no packet above `bytes` from now on, as after the path shrank.
     pub(crate) fn limit_packets(&self, bytes: usize) {
         self.packet_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Lose every packet above `bytes` from now on without telling anyone, as a path does that
+    /// shrank after the last size check.
+    pub(crate) fn discard_above(&self, bytes: usize) {
+        self.discard_above.store(bytes, Ordering::Relaxed);
     }
 
     /// Send at any rate, to measure what pacing prevents.
@@ -468,6 +534,15 @@ impl Contexts {
             (Role::Endpoint, ContextMessage::Failed { request, reason }) => {
                 self.receive_failed(request, reason)
             }
+            (Role::Endpoint, ContextMessage::TooSmall { context }) => {
+                let table = self.table();
+                if context > table.high_water {
+                    return Err("unknown-context");
+                }
+                // A notice for a context that ended since is an ordinary race.
+                table.note_undersized(context);
+                Ok(())
+            }
             _ => Err("unexpected-control-message"),
         }
     }
@@ -579,6 +654,11 @@ impl Contexts {
         routes.into_iter().for_each(links::Route::retire);
     }
 
+    /// The underlying connection's counters, to measure what its links cost.
+    pub(crate) fn connection_stats(&self) -> quinn::ConnectionStats {
+        self.connection.stats()
+    }
+
     /// Datagrams dropped so far for `reason`.
     pub(crate) fn dropped(&self, reason: DatagramDrop) -> u64 {
         self.drops[reason as usize].load(Ordering::Relaxed)
@@ -610,12 +690,15 @@ impl Contexts {
     fn deliver(&self, datagram: Bytes) -> Result<(), DatagramDrop> {
         let (id, packet) = decode_datagram(datagram).ok_or(DatagramDrop::Malformed)?;
         let table = self.table();
-        let (contexts, id) = match table.entries.get(&id).map(|entry| &entry.phase) {
-            Some(Phase::Live(Delivery::Reader(inbound))) => {
-                return inbound.try_send(packet).map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => DatagramDrop::Overrun,
-                    mpsc::error::TrySendError::Closed(_) => DatagramDrop::Retired,
-                });
+        let (contexts, next) = match table.entries.get(&id).map(|entry| &entry.phase) {
+            Some(Phase::Live(Delivery::Reader(reader))) => {
+                return reader
+                    .inbound
+                    .try_send(packet)
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => DatagramDrop::Overrun,
+                        mpsc::error::TrySendError::Closed(_) => DatagramDrop::Retired,
+                    });
             }
             Some(Phase::Live(Delivery::Forward(route))) => route.next_hop(),
             Some(Phase::Pending(_) | Phase::Accepted) => return Err(DatagramDrop::Pending),
@@ -624,13 +707,43 @@ impl Contexts {
         };
         drop(table);
         // The sending connection counts what it drops.
-        let _ = contexts.send(id, &packet);
+        if contexts.send(next, &packet) == Err(DatagramDrop::Oversized)
+            && packet.len() <= LINK_PACKET
+        {
+            self.notice_too_small(id);
+        }
         Ok(())
     }
 
+    /// Relay: tell the Endpoint that sent on `id` that a packet no larger than [`LINK_PACKET`] no
+    /// longer fits the other leg, at most once per [`NOTICE_INTERVAL`].
+    fn notice_too_small(&self, id: u64) {
+        let mut table = self.table();
+        let Some(Entry {
+            phase: Phase::Live(Delivery::Forward(route)),
+            ..
+        }) = table.entries.get_mut(&id)
+        else {
+            return;
+        };
+        if !route.notice_due(Instant::now(), NOTICE_INTERVAL) {
+            return;
+        }
+        table
+            .outbox
+            .push_back(ContextMessage::TooSmall { context: id });
+        drop(table);
+        self.lines_ready.notify_one();
+    }
+
     fn send(&self, id: u64, packet: &[u8]) -> Result<(), DatagramDrop> {
-        self.try_send(id, packet)
-            .map_err(|reason| self.drop_for(reason))
+        self.try_send(id, packet).map_err(|reason| {
+            // A larger packet is the link probing beyond what it needs, which may fail.
+            if reason == DatagramDrop::Oversized && packet.len() <= LINK_PACKET {
+                self.table().note_undersized(id);
+            }
+            self.drop_for(reason)
+        })
     }
 
     fn try_send(&self, id: u64, packet: &[u8]) -> Result<(), DatagramDrop> {
@@ -660,6 +773,9 @@ impl Contexts {
             if !pacer.admit(Instant::now(), length + FRAME_OVERHEAD, queued, path) {
                 return Err(DatagramDrop::Excess);
             }
+        }
+        if packet.len() > self.discard_above.load(Ordering::Relaxed) {
+            return Ok(());
         }
         self.session
             .send_datagram(encode_datagram(id, packet))
@@ -694,24 +810,20 @@ impl ContextOffer {
     /// Take the context, or `None` when the offer ended first: the Relay gave up, this side
     /// sealed, or the connection closed.
     pub(crate) fn accept(mut self) -> Option<DatagramContext> {
-        let (inbound, packets) = mpsc::channel(INBOUND_PACKETS);
+        let (delivery, inbox) = Reader::pair();
         let mut table = self.contexts.table();
         let entry = table.entries.get_mut(&self.id)?;
         if !matches!(entry.phase, Phase::Pending(_)) {
             return None;
         }
-        entry.phase = Phase::Live(Delivery::Reader(inbound));
+        entry.phase = Phase::Live(delivery);
         table
             .outbox
             .push_back(ContextMessage::Accept { context: self.id });
         drop(table);
         self.contexts.lines_ready.notify_one();
         self.accepted = true;
-        Some(DatagramContext {
-            id: self.id,
-            packets,
-            contexts: self.contexts.clone(),
-        })
+        Some(inbox.into_context(self.id, self.contexts.clone()))
     }
 }
 
@@ -727,7 +839,27 @@ impl Drop for ContextOffer {
 pub(crate) struct DatagramContext {
     id: u64,
     packets: mpsc::Receiver<Bytes>,
+    undersized: Arc<Notify>,
     contexts: Arc<Contexts>,
+}
+
+/// Sends on a context that someone else owns and reads.
+#[derive(Clone)]
+pub(crate) struct ContextSender {
+    id: u64,
+    contexts: Arc<Contexts>,
+}
+
+impl ContextSender {
+    /// Send one whole packet now, or drop it, count it and say why.
+    pub(crate) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
+        self.contexts.send(self.id, packet)
+    }
+
+    /// The largest packet this side sends whole now.
+    pub(crate) fn max_packet(&self) -> usize {
+        self.contexts.max_packet()
+    }
 }
 
 impl DatagramContext {
@@ -748,6 +880,19 @@ impl DatagramContext {
     /// Send one whole packet now, or drop it, count it and say why.
     pub(crate) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
         self.contexts.send(self.id, packet)
+    }
+
+    pub(crate) fn sender(&self) -> ContextSender {
+        ContextSender {
+            id: self.id,
+            contexts: self.contexts.clone(),
+        }
+    }
+
+    /// Notified, at least once, after a packet of at most [`LINK_PACKET`] bytes on this context was
+    /// too large to send here, or the Relay said it was too large for the other leg.
+    pub(crate) fn undersized(&self) -> Arc<Notify> {
+        self.undersized.clone()
     }
 
     /// The next packet from the peer, or `None` once the context ended.

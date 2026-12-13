@@ -7,6 +7,8 @@ pub(crate) mod dial;
 #[cfg(test)]
 pub(crate) mod links;
 mod managed_adapter;
+#[cfg(test)]
+pub(crate) mod peer;
 mod service;
 mod stream_limits;
 mod termination_tls;

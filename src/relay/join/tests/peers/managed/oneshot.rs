@@ -254,7 +254,7 @@ async fn a_call_and_a_daemon_under_one_key_report_apart() {
 #[tokio::test]
 async fn a_call_waits_for_its_own_input_and_then_for_nothing() {
     let world = World::start().await;
-    let daemon_dials = world.daemon.dials();
+    let daemon_dials = world.daemon.dialed().len();
     world.control.go_down();
     let one_shot = world.one_shot();
     let calling = one_shot.call("home", "ssh");
@@ -269,7 +269,7 @@ async fn a_call_waits_for_its_own_input_and_then_for_nothing() {
     let called = timeout(2 * STEP, calling).await.expect("input arrives");
     called.expect("a flow");
     assert!(
-        world.daemon.dials() - daemon_dials <= 2,
+        world.daemon.dialed().len() - daemon_dials <= 2,
         "only for gone.test"
     );
 }

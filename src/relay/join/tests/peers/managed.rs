@@ -21,15 +21,20 @@ use crate::relay::managed_adapter::RelayAuthorizationAdapter;
 use crate::tunnel::EndpointTunnelStream;
 use crate::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerDial,
-    EndpointAssignmentAdapter, OrderlyShutdown, SilentAddressWorkerHooks, TunnelAttemptFailure,
-    TunnelAttemptOutcome, TunnelConnectionEnd,
+    AddressWorkerFactory, EndpointAssignmentAdapter, OrderlyShutdown, ShutdownMode,
+    SilentAddressWorkerHooks, TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd,
 };
 
 mod addresses;
 mod drain;
 mod oneshot;
+mod reload;
 mod reports;
+mod restart;
 mod revisions;
+
+/// How long a daemon lets admitted work go on once it withdraws.
+const GRACE: Duration = Duration::from_secs(30);
 
 const APP: &str = "app.example.test";
 
@@ -380,13 +385,38 @@ impl Network {
     }
 }
 
+/// What happened to a process's connections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Event {
+    Dialed,
+    Failed(String),
+    Joined,
+    Ended(String),
+}
+
+/// Everything that happened at each address, in order.
+#[derive(Clone, Default)]
+struct Journal(Arc<StdMutex<Vec<(Instant, RelayAddress, Event)>>>);
+
+impl Journal {
+    fn note(&self, address: &RelayAddress, event: Event) {
+        let mut entries = self.0.lock().expect("journal");
+        entries.push((Instant::now(), address.clone(), event));
+    }
+
+    fn entries(&self) -> Vec<(Instant, RelayAddress, Event)> {
+        self.0.lock().expect("journal").clone()
+    }
+}
+
 /// Joins Relays for the production address worker.
 struct Dialer {
     key: GeneratedEndpointIdentity,
     network: Network,
     forwarding: Arc<Forwarding>,
     visitors: mpsc::UnboundedSender<EndpointTunnelStream>,
-    dialed: Arc<StdMutex<Vec<RelayAddress>>>,
+    paths: HashMap<RelayAddress, SocketAddr>,
+    journal: Journal,
 }
 
 impl Dialer {
@@ -395,7 +425,7 @@ impl Dialer {
         address: RelayAddress,
         expected: Option<RelayRuntimeGeneration>,
     ) -> BoxFuture<'static, TunnelAttemptOutcome> {
-        self.dialed.lock().expect("dialed").push(address.clone());
+        self.journal.note(&address, Event::Dialed);
         if address.hostname().as_str().starts_with(FILLER) {
             let up = connected_session_until(FILLER.to_owned(), Box::pin(std::future::pending()));
             return Box::pin(std::future::ready(up));
@@ -406,18 +436,23 @@ impl Dialer {
             self.visitors.clone(),
         );
         let relay = self.network.behind(&address, expected);
+        let path = self.paths.get(&address).copied();
+        let journal = self.journal.clone();
         Box::pin(async move {
             let failed = |reason: String| {
+                journal.note(&address, Event::Failed(reason.clone()));
                 TunnelAttemptOutcome::Retryable(TunnelAttemptFailure::unclassified(reason))
             };
             let Some(relay) = relay else {
                 return failed("nothing listens".to_owned());
             };
             let offer = forwarding.offer();
-            let mut peer = match relay.try_join_generation(&key, offer, expected).await {
+            let at = path.unwrap_or(relay.address);
+            let mut peer = match relay.try_join_at(at, &key, offer, expected).await {
                 Ok(peer) => peer,
                 Err(error) => return failed(error.to_string()),
             };
+            journal.note(&address, Event::Joined);
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr: address.hostname().as_str().to_owned(),
                 resolved_relay_addr: None,
@@ -429,8 +464,12 @@ impl Dialer {
                             let _ = visitors.send(stream);
                         };
                         let ended = forwarding
-                            .run(address, &mut peer.tunnel, &shutdown, visited)
+                            .run(address.clone(), &mut peer.tunnel, &shutdown, visited)
                             .await;
+                        let reason = ended
+                            .as_ref()
+                            .map_or_else(ToString::to_string, |_| "withdrawn".to_owned());
+                        journal.note(&address, Event::Ended(reason));
                         ended
                             .map(|_| ())
                             .map_err(|end| TunnelConnectionEnd::unclassified(end.to_string()))
@@ -462,6 +501,8 @@ struct Local {
     services: Vec<ServiceConfig>,
     visitors: bool,
     forwards: Vec<PeerName>,
+    /// Where its packets for an address go, if not straight to the Relay.
+    paths: HashMap<RelayAddress, SocketAddr>,
 }
 
 impl Local {
@@ -524,16 +565,17 @@ struct Daemon {
     counters: Arc<PeerCounters>,
     descriptors: Arc<Semaphore>,
     visitors: mpsc::UnboundedReceiver<EndpointTunnelStream>,
-    dialed: Arc<StdMutex<Vec<RelayAddress>>>,
+    journal: Journal,
     view: AddressControllerView,
     shutdown: AddressControllerShutdown,
     running: tokio::task::JoinHandle<Result<(), String>>,
-    session: Session,
+    session: Option<Session>,
 }
 
+/// Its address workers are tasks of their own, so the process has to shut down to end them.
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.running.abort();
+        let _ = self.shutdown.begin(ShutdownMode::Fast);
     }
 }
 
@@ -544,6 +586,36 @@ impl Daemon {
         network: &Network,
         local: Local,
     ) -> Self {
+        let (mut daemon, role) = Self::unassigned(key, network, local);
+        let session = control.session(ManagedSessionRole::Endpoint);
+        daemon.session = Some(Session::start(session, role));
+        daemon
+    }
+
+    /// A daemon without Control, which uses whatever is applied to the role.
+    fn unassigned(
+        key: &GeneratedEndpointIdentity,
+        network: &Network,
+        local: Local,
+    ) -> (Self, DaemonRole) {
+        let (daemon, controller) = Self::under(key, network, local, |factory| {
+            let (controller, adapter) = AddressController::for_managed(factory);
+            (controller.with_graceful_shutdown_duration(GRACE), adapter)
+        });
+        let role = DaemonRole {
+            controller,
+            forwarding: daemon.forwarding.clone(),
+        };
+        (daemon, role)
+    }
+
+    /// A process whose Relay addresses come through the handle that `controlled` makes.
+    fn under<C>(
+        key: &GeneratedEndpointIdentity,
+        network: &Network,
+        local: Local,
+        controlled: impl FnOnce(AddressWorkerFactory) -> (AddressController, C),
+    ) -> (Self, C) {
         let endpoint = SharedEndpoint::new(credentials(key), LinkTransport::default())
             .expect("shared endpoint");
         let counters = Arc::new(PeerCounters::default());
@@ -561,40 +633,53 @@ impl Daemon {
             .expect("valid config"),
         );
         let (arrived, visitors) = mpsc::unbounded_channel();
-        let dialed = Arc::default();
+        let journal = Journal::default();
         let dialer = Dialer {
             key: key.clone(),
             network: network.clone(),
             forwarding: forwarding.clone(),
             visitors: arrived,
-            dialed: Arc::clone(&dialed),
+            paths: local.paths,
+            journal: journal.clone(),
         };
-        let (controller, adapter) = AddressController::for_managed(
-            production_address_worker_factory(Arc::new(dialer), Arc::new(SilentAddressWorkerHooks)),
-        );
-        let mut controller = controller.with_graceful_shutdown_duration(Duration::from_secs(30));
+        let (mut controller, handle) = controlled(production_address_worker_factory(
+            Arc::new(dialer),
+            Arc::new(SilentAddressWorkerHooks),
+        ));
         let (view, shutdown) = (controller.view(), controller.shutdown_handle());
         let running = tokio::spawn(async move { controller.run().await });
-        let role = DaemonRole {
-            controller: adapter,
-            forwarding: forwarding.clone(),
-        };
-        let session = Session::start(control.session(ManagedSessionRole::Endpoint), role);
-        Self {
+        let daemon = Self {
             forwarding,
             counters,
             descriptors,
             visitors,
-            dialed,
+            journal,
             view,
             shutdown,
             running,
-            session,
-        }
+            session: None,
+        };
+        (daemon, handle)
     }
 
-    fn dials(&self) -> usize {
-        self.dialed.lock().expect("dialed").len()
+    /// Shut down at once and wait until nothing of this process runs.
+    async fn stop(mut self) {
+        let _ = self.shutdown.begin(ShutdownMode::Fast);
+        let stopped = timeout(STEP, &mut self.running).await.expect("stops");
+        stopped.expect("running").expect("a clean stop");
+    }
+
+    fn session(&self) -> &Session {
+        self.session.as_ref().expect("a Managed daemon")
+    }
+
+    /// Every address this process dialed, in order.
+    fn dialed(&self) -> Vec<RelayAddress> {
+        let entries = self.journal.entries().into_iter();
+        entries
+            .filter(|(_, _, event)| *event == Event::Dialed)
+            .map(|(_, address, _)| address)
+            .collect()
     }
 
     async fn forward(&self, name: &str, service: &str) -> TcpForward {

@@ -14,7 +14,7 @@ const WINDOW: Duration = Duration::from_secs(30);
 const RESPONSE_PACKET: usize = 64;
 
 /// This process's resident memory in KiB, everything in it together.
-async fn resident_kib() -> u64 {
+pub(super) async fn resident_kib() -> u64 {
     ps("rss=").await.trim().parse().expect("ps prints KiB")
 }
 

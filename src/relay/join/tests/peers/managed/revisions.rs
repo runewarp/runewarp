@@ -148,7 +148,7 @@ async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory() {
     let bad = world
         .laptop_control
         .publish(&assigned(&["not an address"], &[("home", &other)]).to_string());
-    world.laptop.session.rejected(&bad).await;
+    world.laptop.session().rejected(&bad).await;
     echo.round(b"unharmed").await;
     Echo::open(&world.to_ssh).await;
     world.laptop_reports("rev-1").await;
@@ -157,7 +157,7 @@ async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory() {
     let moved = world
         .laptop_control
         .publish(&assigned(&["r.test"], &[("home", &other)]).to_string());
-    world.laptop.session.applied(&moved).await;
+    world.laptop.session().applied(&moved).await;
     echo.ends().await;
     Echo::connect(&world.to_ssh).await.refuses().await;
     world.laptop_reports(&moved).await;
@@ -200,7 +200,7 @@ async fn a_key_that_moves_to_another_tunnel_takes_its_grants_from_there() {
     Echo::open(&world.to_ssh).await;
     let relay = world.relay.harness.clone();
     world.home.visited(&relay, b"visitor").await;
-    assert_eq!(world.home.dials(), 1);
+    assert_eq!(world.home.dialed().len(), 1);
 }
 
 #[tokio::test]
@@ -274,6 +274,9 @@ async fn an_outage_keeps_the_last_policy_and_each_new_session_reports_for_itself
             assert_ne!(state.session_id(), Some(&*old));
         }
     }
-    assert_eq!((world.home.dials(), world.laptop.dials()), (1, 1));
+    assert_eq!(
+        (world.home.dialed().len(), world.laptop.dialed().len()),
+        (1, 1)
+    );
     Echo::open(&world.to_ssh).await;
 }

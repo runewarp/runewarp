@@ -145,7 +145,7 @@ async fn a_replacement_overlaps_the_draining_relay_until_that_closes() {
     Echo::soon(&world.to_ssh).await;
     new.reports("rev-1", false, json!({"home": 1}), 2).await;
     for daemon in [&world.home, &world.laptop] {
-        assert_eq!(daemon.dials(), 2, "one primary and one candidate");
+        assert_eq!(daemon.dialed().len(), 2, "one primary and one candidate");
         assert_eq!(
             daemon.view.assignment_convergence(),
             crate::EndpointAssignmentConvergence::Converged
@@ -191,7 +191,7 @@ async fn a_forward_never_falls_through_from_its_pin_to_the_directory() {
     // Later revisions do not wake it either, with the same key or none.
     for peers in [&[][..], &[("home", &shadowed)]] {
         let revision = control.publish(&assigned(&["r.test"], peers).to_string());
-        laptop.session.applied(&revision).await;
+        laptop.session().applied(&revision).await;
         Echo::connect(&to_home).await.refuses().await;
     }
     assert_eq!(hidden.accepted(), 0);

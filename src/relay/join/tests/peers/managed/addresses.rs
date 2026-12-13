@@ -48,7 +48,7 @@ impl World {
     async fn assign(&self, relays: &[&str]) {
         let input = assigned(relays, &[("home", &self.home_key)]);
         let revision = self.control.publish(&format!("{input:#}"));
-        self.laptop.session.applied(&revision).await;
+        self.laptop.session().applied(&revision).await;
     }
 
     /// Wait until the links through each Relay are charged as `legs`.
@@ -85,7 +85,7 @@ async fn a_retiring_address_keeps_its_flows_takes_no_calls_and_comes_back_undial
         echo.round(b"all three").await;
     }
     world.carries([2, 2]).await;
-    let dialed = world.laptop.dialed.lock().expect("dialed").clone();
+    let dialed = world.laptop.dialed();
     assert_eq!(dialed, [address("a.test"), address("b.test")]);
 }
 
@@ -118,11 +118,11 @@ async fn the_longest_retiring_address_closes_to_stay_within_the_worker_limit() {
     assert_eq!(world.laptop.view.worker_count(), MAX_ADDRESS_WORKERS);
 
     // The closed address needs a new connection. The one that is still retiring does not.
-    let dials = world.laptop.dials();
+    let dials = world.laptop.dialed().len();
     world.assign(&["a.test", "b.test"]).await;
     Echo::soon(&world.to_ssh).await;
     next.round(b"re-adopted").await;
-    let dialed = world.laptop.dialed.lock().expect("dialed")[dials..].to_vec();
+    let dialed = world.laptop.dialed()[dials..].to_vec();
     assert_eq!(dialed, [address("a.test")]);
 }
 

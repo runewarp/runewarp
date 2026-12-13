@@ -24,9 +24,10 @@ use crate::tunnel::{
     RelayTunnelEvents, TunnelError, TunnelTiming,
 };
 use crate::{
-    EndpointIdentity, GeneratedEndpointIdentity, OrderlyShutdown, PublicHostname,
-    PublicHostnamePattern, RelayAuthorization, RelayHostname, RelayTunnelConfig, TunnelId,
-    generate_endpoint_identity, make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
+    EndpointIdentity, GeneratedEndpointIdentity, HANDSHAKE_TIMEOUT, OrderlyShutdown,
+    PublicHostname, PublicHostnamePattern, RelayAuthorization, RelayHostname, RelayTunnelConfig,
+    TunnelId, generate_endpoint_identity, make_endpoint_tunnel_h3_config,
+    make_relay_tunnel_h3_config,
 };
 
 mod calls;
@@ -108,6 +109,7 @@ struct Harness {
     events: RelayTunnelEvents,
     address: SocketAddr,
     certificate: CertificateDer<'static>,
+    certificate_key: PrivatePkcs8KeyDer<'static>,
     refusals: Mutex<mpsc::UnboundedReceiver<JoinRefusal>>,
     accepting: tokio::task::JoinHandle<()>,
 }
@@ -147,6 +149,42 @@ impl Harness {
         limits: RelayAdmissionLimits,
         timing: TunnelTiming,
     ) -> Self {
+        let relay = rcgen::generate_simple_self_signed(vec![RELAY_NAME.to_owned()])
+            .expect("Relay certificate");
+        let certificate = CertificateDer::from(relay.cert);
+        let key = PrivatePkcs8KeyDer::from(relay.signing_key.serialize_der());
+        Self::serving(
+            SocketAddr::new(ip, 0),
+            (certificate, key),
+            tunnels,
+            limits,
+            timing,
+        )
+    }
+
+    /// The process behind this Relay started again: a new runtime with the same certificate at
+    /// the same address, which the old one has to have left.
+    fn restarted(
+        &self,
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
+        limits: RelayAdmissionLimits,
+    ) -> Self {
+        Self::serving(
+            self.address,
+            (self.certificate.clone(), self.certificate_key.clone_key()),
+            tunnels,
+            limits,
+            TunnelTiming::default(),
+        )
+    }
+
+    fn serving(
+        address: SocketAddr,
+        (certificate, certificate_key): (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>),
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
+        limits: RelayAdmissionLimits,
+        timing: TunnelTiming,
+    ) -> Self {
         let authorization = RelayAuthorization::from_shared_tunnels(&relay_hostname(), tunnels)
             .expect("valid policy");
         let admission = RelayAdmissionPolicy::new(limits);
@@ -156,14 +194,13 @@ impl Harness {
             crate::metrics::RelayMetrics::for_test(),
         )
         .expect("router");
-        let relay = rcgen::generate_simple_self_signed(vec![RELAY_NAME.to_owned()])
-            .expect("Relay certificate");
-        let certificate = CertificateDer::from(relay.cert);
-        let key = PrivatePkcs8KeyDer::from(relay.signing_key.serialize_der()).into();
-        let config =
-            make_relay_tunnel_h3_config(vec![certificate.clone()], key, Arc::new(authorization))
-                .expect("Relay config");
-        let quic = quinn::Endpoint::server(config, SocketAddr::new(ip, 0)).expect("Relay socket");
+        let config = make_relay_tunnel_h3_config(
+            vec![certificate.clone()],
+            certificate_key.clone_key().into(),
+            Arc::new(authorization),
+        )
+        .expect("Relay config");
+        let quic = quinn::Endpoint::server(config, address).expect("Relay socket");
         let address = quic.local_addr().expect("address");
         let generation = RelayRuntimeGeneration::generate();
         let events = RelayTunnelEvents::new(generation);
@@ -211,6 +248,7 @@ impl Harness {
             events,
             address,
             certificate,
+            certificate_key,
             refusals: Mutex::new(refusals),
             accepting,
         }
@@ -277,13 +315,12 @@ impl Harness {
         }
         let quic =
             quinn::Endpoint::client(SocketAddr::new(address.ip(), 0)).expect("Endpoint socket");
-        let connection = timeout(
-            STEP,
-            quic.connect_with(config, address, RELAY_NAME)
-                .expect("connect"),
-        )
-        .await
-        .expect("handshake finishes")?;
+        let handshake = quic
+            .connect_with(config, address, RELAY_NAME)
+            .expect("connect");
+        let connection = timeout(HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .unwrap_or(Err(quinn::ConnectionError::TimedOut))?;
         Ok((quic, connection))
     }
 
@@ -316,19 +353,15 @@ impl Harness {
             .dial_at(address, key, None)
             .await
             .map_err(TunnelError::Transport)?;
-        let tunnel = timeout(
-            STEP,
-            EndpointTunnel::join_with_timing(
-                connection,
-                &relay_hostname(),
-                Arc::new(Semaphore::new(8)),
-                offer,
-                expected,
-                TunnelTiming::default(),
-            ),
+        let tunnel = EndpointTunnel::join_with_timing(
+            connection,
+            &relay_hostname(),
+            Arc::new(Semaphore::new(8)),
+            offer,
+            expected,
+            TunnelTiming::default(),
         )
-        .await
-        .expect("join finishes")?;
+        .await?;
         Ok(Peer {
             tunnel,
             _quic: quic,

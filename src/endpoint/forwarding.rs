@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use super::StaticRelays;
 use super::links::{JoinedRelays, Links, MAX_LINK_HANDSHAKES, host_links};
 use super::peer::{
     Bindings, PeerAuthenticator, PeerCounters, PeerName, PeerTiming, ReloadError, ServiceConfig,
@@ -96,6 +97,21 @@ impl Forwarding {
         self.bindings.reload(config.pins, config.services)?;
         self.offer
             .send_if_modified(|current| std::mem::replace(current, offer) != offer);
+        Ok(())
+    }
+
+    /// [`Self::reload`] in Static mode, where the config also names the Relay addresses that
+    /// `controller` maintains. They change with the rest or not at all.
+    pub(crate) fn reload_static(
+        &self,
+        config: LocalConfig,
+        relays: Vec<RelayAddress>,
+        controller: &StaticRelays,
+    ) -> Result<(), ReloadError> {
+        self.reload(config)?;
+        // Only a process that is stopping no longer takes them.
+        let _ = controller.replace(relays.clone());
+        self.relays.assign(relays);
         Ok(())
     }
 

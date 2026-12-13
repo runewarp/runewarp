@@ -1,6 +1,7 @@
-//! A shaped UDP path between one Endpoint and its Relay, below the Tunnel connection's QUIC, so
+//! A shaped UDP path between Endpoints and their Relay, below the Tunnel connections' QUIC, so
 //! that outer congestion control sees the bottleneck and its losses as on a real network.
 
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use tokio::sync::watch;
@@ -44,18 +45,62 @@ pub(super) struct Counts {
 pub(super) const TO_RELAY: usize = 0;
 pub(super) const TO_ENDPOINT: usize = 1;
 
-/// The path. The Endpoint dials [`Self::address`]; the Relay sees it come from [`Self::inside`].
+/// A bottleneck each way that any number of paths may share, as Endpoints share a Relay's uplink.
+#[derive(Clone)]
+pub(super) struct Line {
+    pub(super) counts: Arc<[Counts; 2]>,
+    directions: Arc<[StdMutex<Bottleneck>; 2]>,
+}
+
+impl Line {
+    /// `seed` tells the lines of one run apart, so they do not lose the same packets in step.
+    pub(super) fn new(shape: Shape, seed: u64) -> Self {
+        let counts: Arc<[Counts; 2]> = Arc::default();
+        let directions = [TO_RELAY, TO_ENDPOINT].map(|direction| {
+            StdMutex::new(Bottleneck {
+                shape,
+                random: 0x9e37_79b9_7f4a_7c15 ^ (seed << 1 | direction as u64),
+                free: Instant::now(),
+                counts: counts.clone(),
+                direction,
+            })
+        });
+        Self {
+            counts,
+            directions: Arc::new(directions),
+        }
+    }
+
+    /// Packets offered and lost, both directions together: (offered, queue full, lost at random).
+    pub(super) fn tally(&self) -> [u64; 3] {
+        self.counts
+            .iter()
+            .fold([0; 3], |[offered, full, lost], counts| {
+                [
+                    offered + counts.offered.load(Relaxed),
+                    full + counts.queue_full.load(Relaxed),
+                    lost + counts.lost.load(Relaxed),
+                ]
+            })
+    }
+}
+
+/// The path of one Endpoint. The Endpoint dials [`Self::address`]; the Relay sees it come from [`Self::inside`].
 /// Dropping it stops forwarding.
 pub(super) struct ShapedPath {
     pub(super) address: SocketAddr,
     pub(super) inside: SocketAddr,
-    pub(super) counts: Arc<[Counts; 2]>,
+    pub(super) line: Line,
     _tasks: JoinSet<()>,
 }
 
 impl ShapedPath {
-    /// `seed` tells the paths of one run apart, so they do not lose the same packets in step.
+    /// A path with a [`Line`] to itself.
     pub(super) async fn to(relay: SocketAddr, shape: Shape, seed: u64) -> Self {
+        Self::over(Line::new(shape, seed), relay).await
+    }
+
+    pub(super) async fn over(line: Line, relay: SocketAddr) -> Self {
         let outside = Arc::new(UdpSocket::bind((relay.ip(), 0)).await.expect("path"));
         let inside = Arc::new(UdpSocket::bind((relay.ip(), 0)).await.expect("path"));
         inside.connect(relay).await.expect("path");
@@ -67,19 +112,11 @@ impl ShapedPath {
             outside.local_addr().expect("address"),
             inside.local_addr().expect("address"),
         );
-        let counts: Arc<[Counts; 2]> = Arc::default();
         let (endpoint, to_endpoint) = watch::channel(None::<SocketAddr>);
         let mut tasks = JoinSet::new();
         for direction in [TO_RELAY, TO_ENDPOINT] {
             let (queue, mut queued) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-            let mut link = Bottleneck {
-                shape,
-                random: 0x9e37_79b9_7f4a_7c15 ^ (seed << 1 | direction as u64),
-                free: Instant::now(),
-                counts: counts.clone(),
-                direction,
-                queue,
-            };
+            let shared = line.directions.clone();
             let (reading_outside, reading_inside, endpoint) =
                 (outside.clone(), inside.clone(), endpoint.clone());
             tasks.spawn(async move {
@@ -93,8 +130,13 @@ impl ShapedPath {
                         }),
                         _ => inside.recv(&mut packet).await,
                     };
-                    if let Ok(length) = received {
-                        link.carry(&packet[..length]);
+                    let Ok(length) = received else { continue };
+                    let due = shared[direction]
+                        .lock()
+                        .expect("bottleneck")
+                        .pass(Instant::now(), length);
+                    if let Some(due) = due {
+                        let _ = queue.send((due, packet[..length].to_vec()));
                     }
                 }
             });
@@ -120,22 +162,9 @@ impl ShapedPath {
         Self {
             address,
             inside: inside_address,
-            counts,
+            line,
             _tasks: tasks,
         }
-    }
-
-    /// Packets offered and lost, all directions together: (offered, queue full, lost at random).
-    pub(super) fn tally(&self) -> [u64; 3] {
-        self.counts
-            .iter()
-            .fold([0; 3], |[offered, full, lost], counts| {
-                [
-                    offered + counts.offered.load(Relaxed),
-                    full + counts.queue_full.load(Relaxed),
-                    lost + counts.lost.load(Relaxed),
-                ]
-            })
     }
 }
 
@@ -147,16 +176,9 @@ struct Bottleneck {
     free: Instant,
     counts: Arc<[Counts; 2]>,
     direction: usize,
-    queue: mpsc::UnboundedSender<(Instant, Vec<u8>)>,
 }
 
 impl Bottleneck {
-    fn carry(&mut self, packet: &[u8]) {
-        if let Some(due) = self.pass(Instant::now(), packet.len()) {
-            let _ = self.queue.send((due, packet.to_vec()));
-        }
-    }
-
     /// When a packet of `length` bytes that arrives at `now` leaves the path, or `None` if it is
     /// lost. Depends on nothing but what passed before.
     fn pass(&mut self, now: Instant, length: usize) -> Option<Instant> {
@@ -202,7 +224,6 @@ fn bottleneck(shape: Shape, start: Instant) -> Bottleneck {
         free: start,
         counts: Arc::default(),
         direction: TO_RELAY,
-        queue: mpsc::unbounded_channel().0,
     }
 }
 
@@ -274,7 +295,7 @@ async fn a_shaped_path_carries_live_packets_at_its_rate_and_accounts_for_every_o
     for index in 0..BURST {
         client.send(&[index as u8; 1_000]).await.expect("sent");
     }
-    let [toward, back] = &*path.counts;
+    let [toward, back] = &*path.line.counts;
     timeout(STEP, async {
         while toward.offered.load(Relaxed) < BURST as u64 {
             sleep(ms(1)).await;
@@ -306,7 +327,7 @@ async fn a_shaped_path_carries_live_packets_at_its_rate_and_accounts_for_every_o
     }
     assert_eq!(back.offered.load(Relaxed), carried);
     assert_eq!(
-        path.tally(),
+        path.line.tally(),
         [BURST as u64 + carried, overflowed, 0],
         "nothing was lost but what overflowed"
     );

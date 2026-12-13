@@ -197,7 +197,7 @@ A trace of one such run, from the previous source version, shows why. While full
 - **The shaped path** is deterministic and small: five Endpoints, one bottleneck per Endpoint, one rate, one delay and one loss rate. The shrink is a separate fault injected at the Relay, not a path MTU change. Real paths queue, reorder and change differently.
 - **Check cost** grows with active links, whatever the flows carry. Reusing recent full-size proof instead of a challenge, which the spec allows, is not implemented.
 - **Pacer refusals** in the no-loss baseline show that each Tunnel connection's pacer refuses bursts of inner QUIC that the path itself would have carried.
-- **Recovery after a restored path** depends on inner QUIC leaving its blackhole backoff. A link that cannot prove itself within its five seconds retires, as the bound requires. That happened in 1 of 6 restored runs here; real paths in #569 should show how often.
+- **Recovery after a restored path** depends on inner QUIC leaving its blackhole backoff. A link that cannot prove itself within its five seconds retires, as the bound requires. That happened in 1 of 6 restored runs here. A second set of the same runs on 14 December retired one link in each of 2 of 6, one of them without loss. Real paths in #569 should show how often.
 - **The other end's view** of a recovery depends on the notice crossing. Only the end that found a shrink is bound to stop new flows within six seconds of it.
 
 ## Run it again

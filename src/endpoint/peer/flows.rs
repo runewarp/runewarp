@@ -1,0 +1,510 @@
+//! Flows: one bidirectional stream each, named by a short header, carrying TCP bytes or marking
+//! the life of a UDP conversation.
+//!
+//! The header is one transport byte, a length byte and the Service name. The caller may send
+//! bytes right after it. The host reads the header, checks the Service and its peer policy, and
+//! only then contacts a backend. An unknown Service, a denied caller and a missing transport all
+//! get the same reset.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use tokio::net::UdpSocket;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout};
+use web_transport_quinn::{RecvStream, SendStream};
+
+use super::link::LinkShared;
+use super::{Activity, FLOW_ID, FlowDrop, MAX_FLOWS, MESSAGE, Refusal, encode_flow_id};
+use crate::EndpointIdentity;
+use crate::proxy::{TcpByteCounters, proxy_tcp_over_tunnel};
+use crate::tunnel::LINK_SETUP_BUDGET;
+
+/// The one reset a refused flow gets, whatever the reason.
+pub(crate) const REFUSED: u32 = 1;
+
+/// The longest Service name.
+const MAX_NAME: usize = 63;
+
+/// How long a backend may take to answer a TCP connect.
+const BACKEND_CONNECT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Transport {
+    Tcp = 0,
+    Udp = 1,
+}
+
+/// Why a caller got no flow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FlowError {
+    /// The link was retired, or recovered too late.
+    Retired,
+    /// The link carries its maximum number of flows.
+    Busy,
+    /// The host reset the flow, or the link ended under it.
+    Refused,
+}
+
+pub(super) fn header(transport: Transport, service: &str) -> Option<Bytes> {
+    if !valid_name(service) {
+        return None;
+    }
+    let mut header = BytesMut::with_capacity(2 + service.len());
+    header.put_u8(transport as u8);
+    header.put_u8(service.len() as u8);
+    header.put_slice(service.as_bytes());
+    Some(header.freeze())
+}
+
+/// 1–63 lowercase ASCII letters, digits or interior hyphens.
+fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=MAX_NAME).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && bytes.first() != Some(&b'-')
+        && bytes.last() != Some(&b'-')
+}
+
+async fn read_header(recv: &mut RecvStream) -> Option<(Transport, String)> {
+    let mut fixed = [0; 2];
+    recv.read_exact(&mut fixed).await.ok()?;
+    let transport = match fixed[0] {
+        0 => Transport::Tcp,
+        1 => Transport::Udp,
+        _ => return None,
+    };
+    let mut name = vec![0; usize::from(fixed[1])];
+    recv.read_exact(&mut name).await.ok()?;
+    let name = String::from_utf8(name).ok()?;
+    valid_name(&name).then_some((transport, name))
+}
+
+/// Who may use a Service over a link.
+#[derive(Clone, Debug)]
+pub(crate) enum AllowPeers {
+    /// Any caller admitted to this host.
+    Any,
+    Only(HashSet<EndpointIdentity>),
+}
+
+impl AllowPeers {
+    fn allows(&self, caller: &EndpointIdentity) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(callers) => callers.contains(caller),
+        }
+    }
+}
+
+/// A local Service that peers may reach.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerService {
+    pub(crate) name: String,
+    pub(crate) tcp: Option<SocketAddr>,
+    pub(crate) udp: Option<SocketAddr>,
+    pub(crate) allow: AllowPeers,
+}
+
+/// The Services this host offers peers, and the descriptors their backends may use.
+pub(crate) struct Services {
+    services: HashMap<String, PeerService>,
+    descriptors: Arc<Semaphore>,
+    /// Holds new flows before their header is read, to let a datagram overtake it at will.
+    pub(crate) hold: tokio::sync::RwLock<()>,
+}
+
+impl Services {
+    pub(crate) fn new(services: Vec<PeerService>, descriptors: Arc<Semaphore>) -> Arc<Self> {
+        Arc::new(Self {
+            services: services
+                .into_iter()
+                .map(|service| (service.name.clone(), service))
+                .collect(),
+            descriptors,
+            hold: tokio::sync::RwLock::new(()),
+        })
+    }
+
+    /// Whether any Service could admit `caller`.
+    pub(crate) fn admits(&self, caller: &EndpointIdentity) -> bool {
+        self.services
+            .values()
+            .any(|service| service.allow.allows(caller))
+    }
+
+    fn authorize(
+        &self,
+        caller: &EndpointIdentity,
+        name: &str,
+        transport: Transport,
+    ) -> Result<SocketAddr, Refusal> {
+        let service = self.services.get(name).ok_or(Refusal::UnknownService)?;
+        if !service.allow.allows(caller) {
+            return Err(Refusal::Denied);
+        }
+        match transport {
+            Transport::Tcp => service.tcp,
+            Transport::Udp => service.udp,
+        }
+        .ok_or(Refusal::MissingTransport)
+    }
+}
+
+/// Where the UDP messages of each flow on one link go, and which flow IDs were ever used.
+#[derive(Default)]
+pub(super) struct FlowTable {
+    routes: HashMap<u64, Route>,
+    /// The highest flow ID opened here or accepted from the caller.
+    highest: u64,
+    /// Flows open, of either transport.
+    open: usize,
+}
+
+/// One UDP flow's local end.
+#[derive(Clone)]
+pub(super) struct Route {
+    socket: Arc<UdpSocket>,
+    /// The caller's local source. `None` on the host, whose backend socket is connected.
+    to: Option<SocketAddr>,
+    activity: Arc<Activity>,
+}
+
+impl FlowTable {
+    pub(super) fn open(&self) -> usize {
+        self.open
+    }
+
+    /// Deliver `message` to flow `id`, or say why not. Nothing waits and nothing is kept.
+    pub(super) fn deliver(&self, id: u64, message: &[u8]) -> Result<(), FlowDrop> {
+        let Some(route) = self.routes.get(&id) else {
+            return Err(match id > self.highest {
+                true => FlowDrop::Early,
+                false => FlowDrop::Late,
+            });
+        };
+        route.activity.touch();
+        let sent = match route.to {
+            Some(to) => route.socket.try_send_to(message, to),
+            None => route.socket.try_send(message),
+        };
+        sent.map(|_| ()).map_err(|_| FlowDrop::Overrun)
+    }
+}
+
+/// A flow's place on its link. Dropping it closes the place and wakes the link.
+pub(super) struct FlowPlace {
+    link: Arc<LinkShared>,
+    id: Option<u64>,
+}
+
+impl FlowPlace {
+    pub(super) fn take(link: &Arc<LinkShared>, limit: usize) -> Option<Self> {
+        let mut flows = link.flows();
+        if flows.open >= limit {
+            return None;
+        }
+        flows.open += 1;
+        drop(flows);
+        link.wake();
+        Some(Self {
+            link: link.clone(),
+            id: None,
+        })
+    }
+
+    pub(super) fn note(&mut self, id: u64) {
+        let mut flows = self.link.flows();
+        flows.highest = flows.highest.max(id);
+        self.id = Some(id);
+    }
+
+    fn route(&mut self, id: u64, route: Route) {
+        self.note(id);
+        self.link.flows().routes.insert(id, route);
+    }
+}
+
+impl Drop for FlowPlace {
+    fn drop(&mut self) {
+        let mut flows = self.link.flows();
+        flows.open -= 1;
+        if let Some(id) = self.id {
+            flows.routes.remove(&id);
+        }
+        drop(flows);
+        self.link.touch();
+        self.link.wake();
+    }
+}
+
+/// The caller's end of a TCP flow, once its header is written.
+pub(crate) struct TcpFlow {
+    pub(super) send: SendStream,
+    pub(super) recv: RecvStream,
+    pub(super) _place: FlowPlace,
+}
+
+impl TcpFlow {
+    /// Relay `tcp` over the flow until both directions end, or the link does.
+    pub(crate) async fn proxy(self, tcp: tokio::net::TcpStream, link: &super::PeerLink) {
+        let _ = proxy_tcp_over_tunnel(
+            tcp,
+            Vec::new(),
+            self.send,
+            self.recv,
+            TcpByteCounters::default(),
+            link.retired(),
+        )
+        .await;
+    }
+}
+
+impl TcpFlow {
+    /// Finish sending and read to the end. The reset code, if the host reset the flow.
+    pub(crate) async fn reset_code(mut self) -> Option<u32> {
+        let _ = self.send.finish();
+        match self.recv.read_to_end(1 << 20).await {
+            Err(web_transport_quinn::ReadToEndError::ReadError(
+                web_transport_quinn::ReadError::Reset(code),
+            )) => Some(code),
+            _ => None,
+        }
+    }
+}
+
+/// The caller's end of a UDP flow. Dropping it ends the flow on both ends.
+pub(crate) struct UdpFlow {
+    pub(super) id: u64,
+    pub(super) link: Arc<LinkShared>,
+    pub(super) send: SendStream,
+    pub(super) recv: RecvStream,
+    pub(super) activity: Arc<Activity>,
+    pub(super) _place: FlowPlace,
+}
+
+impl UdpFlow {
+    /// Register where replies go: to `to` through `socket`.
+    pub(super) fn new(
+        link: Arc<LinkShared>,
+        send: SendStream,
+        recv: RecvStream,
+        mut place: FlowPlace,
+        socket: Arc<UdpSocket>,
+        to: SocketAddr,
+    ) -> Self {
+        let id = u64::from(send.quic_id());
+        let activity = Arc::new(Activity::new());
+        place.route(
+            id,
+            Route {
+                socket,
+                to: Some(to),
+                activity: activity.clone(),
+            },
+        );
+        Self {
+            id,
+            link,
+            send,
+            recv,
+            activity,
+            _place: place,
+        }
+    }
+
+    pub(crate) fn sender(&self) -> FlowSender {
+        FlowSender {
+            id: self.id,
+            link: self.link.clone(),
+            activity: self.activity.clone(),
+        }
+    }
+
+    pub(crate) fn last_activity(&self) -> Instant {
+        self.activity.last()
+    }
+
+    /// Resolve once the host ends the flow, or the link ends.
+    pub(crate) async fn ended(&mut self) {
+        let mut byte = [0; 1];
+        let _ = self.recv.read(&mut byte).await;
+    }
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        let _ = self.send.finish();
+    }
+}
+
+/// Sends the messages of one UDP flow.
+#[derive(Clone)]
+pub(crate) struct FlowSender {
+    id: u64,
+    link: Arc<LinkShared>,
+    activity: Arc<Activity>,
+}
+
+impl FlowSender {
+    /// Send one whole message now, or drop it and count why.
+    pub(crate) fn send(&self, message: &[u8]) {
+        self.activity.touch();
+        if let Err(reason) = send_message(&self.link, self.id, message) {
+            self.link.counters.drop_for(reason);
+        }
+    }
+}
+
+fn send_message(link: &LinkShared, id: u64, message: &[u8]) -> Result<(), FlowDrop> {
+    if message.len() > MESSAGE || FLOW_ID + message.len() > link.session.max_datagram_size() {
+        return Err(FlowDrop::Oversized);
+    }
+    let mut datagram = BytesMut::with_capacity(FLOW_ID + message.len());
+    datagram.put_slice(&encode_flow_id(id));
+    datagram.put_slice(message);
+    link.session
+        .send_datagram(datagram.freeze())
+        .map_err(|_| FlowDrop::Oversized)
+}
+
+/// Host: serve one flow the caller opened, until it ends.
+pub(super) async fn serve(
+    link: Arc<LinkShared>,
+    services: Arc<Services>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    let id = u64::from(recv.quic_id());
+    let refuse = |send: &mut SendStream, recv: &mut RecvStream, reason: Refusal| {
+        link.counters.refuse(reason);
+        let _ = send.reset(REFUSED);
+        let _ = recv.stop(REFUSED);
+    };
+    let Some(mut place) = FlowPlace::take(&link, MAX_FLOWS) else {
+        return refuse(&mut send, &mut recv, Refusal::Busy);
+    };
+    // Held only while a test lets a datagram overtake this header.
+    drop(services.hold.read().await);
+    let Ok(Some((transport, name))) = timeout(LINK_SETUP_BUDGET, read_header(&mut recv)).await
+    else {
+        return refuse(&mut send, &mut recv, Refusal::Header);
+    };
+    if !link.accepts_flows() {
+        return refuse(&mut send, &mut recv, Refusal::Unready);
+    }
+    let backend = match services.authorize(&link.peer, &name, transport) {
+        Ok(backend) => backend,
+        Err(reason) => return refuse(&mut send, &mut recv, reason),
+    };
+    let Ok(descriptor) = services.descriptors.clone().try_acquire_owned() else {
+        return refuse(&mut send, &mut recv, Refusal::Busy);
+    };
+    match transport {
+        Transport::Tcp => {
+            place.note(id);
+            let connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)).await;
+            let Ok(Ok(tcp)) = connected else {
+                return refuse(&mut send, &mut recv, Refusal::Backend);
+            };
+            let closed = link.retired_future();
+            let _ = proxy_tcp_over_tunnel(
+                tcp,
+                Vec::new(),
+                send,
+                recv,
+                TcpByteCounters::default(),
+                closed,
+            )
+            .await;
+            drop(descriptor);
+        }
+        Transport::Udp => {
+            let Ok(socket) = connected_udp(backend).await else {
+                return refuse(&mut send, &mut recv, Refusal::Backend);
+            };
+            serve_udp(link, place, send, recv, socket, descriptor).await;
+        }
+    }
+}
+
+/// A socket of this flow's own, so replies from the backend belong to it alone.
+async fn connected_udp(backend: SocketAddr) -> std::io::Result<UdpSocket> {
+    let local: SocketAddr = match backend {
+        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let socket = UdpSocket::from_std(crate::listener_socket::bind_udp_socket(local)?)?;
+    socket.connect(backend).await?;
+    Ok(socket)
+}
+
+async fn serve_udp(
+    link: Arc<LinkShared>,
+    mut place: FlowPlace,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    socket: UdpSocket,
+    _descriptor: OwnedSemaphorePermit,
+) {
+    let id = u64::from(recv.quic_id());
+    let socket = Arc::new(socket);
+    let activity = Arc::new(Activity::new());
+    place.route(
+        id,
+        Route {
+            socket: socket.clone(),
+            to: None,
+            activity: activity.clone(),
+        },
+    );
+    let idle = link.timing.idle;
+    let mut message = vec![0; MESSAGE + 1];
+    let mut byte = [0; 1];
+    loop {
+        let expiry = activity.last() + idle;
+        tokio::select! {
+            // The caller ended the flow, or the link ended.
+            _ = recv.read(&mut byte) => break,
+            received = socket.recv(&mut message) => {
+                let Ok(length) = received else { break };
+                activity.touch();
+                if let Err(reason) = send_message(&link, id, &message[..length]) {
+                    link.counters.drop_for(reason);
+                }
+            }
+            () = tokio::time::sleep_until(expiry) => {
+                if activity.last() + idle <= Instant::now() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = send.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_name_a_transport_and_a_valid_service() {
+        assert_eq!(
+            header(Transport::Udp, "game").as_deref(),
+            Some(&b"\x01\x04game"[..])
+        );
+        assert_eq!(
+            header(Transport::Tcp, "ssh-1").as_deref(),
+            Some(&b"\x00\x05ssh-1"[..])
+        );
+        for bad in ["", "-ssh", "ssh-", "SSH", "s.h", &"a".repeat(64)] {
+            assert_eq!(header(Transport::Tcp, bad), None, "{bad}");
+        }
+        assert!(header(Transport::Tcp, &"a".repeat(63)).is_some());
+    }
+}

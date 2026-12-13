@@ -62,6 +62,9 @@ pub(super) enum ContextMessage {
     Reject { context: u64, reason: LinkRefusal },
     /// Either direction.
     Close { context: u64 },
+    /// Relay to an Endpoint: a packet it sent on `context` was too large for the other leg.
+    #[serde(rename = "too_small")]
+    TooSmall { context: u64 },
 }
 
 /// Why there is no link. The values rank how much each tells the caller.
@@ -120,7 +123,8 @@ impl ContextMessage {
             | Self::Offer { context, .. }
             | Self::Accept { context }
             | Self::Reject { context, .. }
-            | Self::Close { context } => Some(*context),
+            | Self::Close { context }
+            | Self::TooSmall { context } => Some(*context),
             Self::Open { .. } | Self::Failed { .. } | Self::Cancel { .. } => None,
         }
     }
@@ -276,6 +280,10 @@ mod tests {
                 },
                 r#"{"type":"close","context":1073741823}"#.to_owned(),
             ),
+            (
+                ContextMessage::TooSmall { context: 5 },
+                r#"{"type":"too_small","context":5}"#.to_owned(),
+            ),
         ]
     }
 
@@ -321,6 +329,8 @@ mod tests {
             r#"{"type":"reject","context":1}"#,
             r#"{"type":"close","context":"1"}"#,
             r#"{"type":"close","context":null}"#,
+            r#"{"type":"too_small","context":0}"#,
+            r#"{"type":"too_small"}"#,
             r#"{"type":"open","request":0,"target":"PEER","timeout_ms":1}"#,
             r#"{"type":"open","request":9007199254740992,"target":"PEER","timeout_ms":1}"#,
             r#"{"type":"open","request":1,"target":"PEER","timeout_ms":0}"#,

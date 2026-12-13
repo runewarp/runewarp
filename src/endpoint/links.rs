@@ -37,6 +37,10 @@ pub(crate) trait Authenticate: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Link, AuthenticateError>> + Send;
 
     fn is_open(link: &Self::Link) -> bool;
+
+    /// End a link that was set up but will carry nothing. Dropping it is enough unless something
+    /// else keeps it running.
+    fn abandon(_link: &Self::Link) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,6 +298,7 @@ impl<A: Authenticate> Links<A> {
         };
         // A Relay that left while the peer answered gets no flows.
         if !self.relays.is_usable(relay) {
+            A::abandon(&link);
             return Err(LinkError::Refused(LinkRefusal::Unavailable));
         }
         self.state().ready.push(ReadyLink {

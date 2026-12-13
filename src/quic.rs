@@ -258,9 +258,12 @@ impl ClientCertVerifier for PinnedEndpointCertVerifier {
 }
 
 /// The only signature scheme accepted from identity keys (ECDSA P-256 with SHA-256).
-const IDENTITY_SIGNATURE_SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
+pub(crate) const IDENTITY_SIGNATURE_SCHEME: SignatureScheme =
+    SignatureScheme::ECDSA_NISTP256_SHA256;
 
-fn require_identity_signature_scheme(dss: &DigitallySignedStruct) -> Result<(), rustls::Error> {
+pub(crate) fn require_identity_signature_scheme(
+    dss: &DigitallySignedStruct,
+) -> Result<(), rustls::Error> {
     if dss.scheme == IDENTITY_SIGNATURE_SCHEME {
         Ok(())
     } else {

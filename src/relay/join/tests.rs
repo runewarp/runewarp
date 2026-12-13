@@ -31,6 +31,7 @@ mod calls;
 mod link_limits;
 mod link_placement;
 mod link_wire;
+mod peers;
 mod policy;
 mod replacement;
 mod roles;
@@ -131,6 +132,16 @@ impl Harness {
         limits: RelayAdmissionLimits,
         timing: TunnelTiming,
     ) -> Self {
+        Self::on(IpAddr::V4(Ipv4Addr::LOCALHOST), tunnels, limits, timing)
+    }
+
+    /// A Relay listening on loopback of the family `ip` belongs to.
+    fn on(
+        ip: IpAddr,
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
+        limits: RelayAdmissionLimits,
+        timing: TunnelTiming,
+    ) -> Self {
         let authorization = RelayAuthorization::from_shared_tunnels(&relay_hostname(), tunnels)
             .expect("valid policy");
         let admission = RelayAdmissionPolicy::new(limits);
@@ -147,8 +158,7 @@ impl Harness {
         let config =
             make_relay_tunnel_h3_config(vec![certificate.clone()], key, Arc::new(authorization))
                 .expect("Relay config");
-        let quic = quinn::Endpoint::server(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("Relay socket");
+        let quic = quinn::Endpoint::server(config, SocketAddr::new(ip, 0)).expect("Relay socket");
         let address = quic.local_addr().expect("address");
         let generation = RelayRuntimeGeneration::generate();
         let events = RelayTunnelEvents::new(generation);
@@ -214,6 +224,16 @@ impl Harness {
         key: &GeneratedEndpointIdentity,
         transport: Option<quinn::TransportConfig>,
     ) -> Result<(quinn::Endpoint, quinn::Connection), quinn::ConnectionError> {
+        self.dial_at(self.address, key, transport).await
+    }
+
+    /// Dial the Relay at `address`, which may be a path in front of it.
+    async fn dial_at(
+        &self,
+        address: SocketAddr,
+        key: &GeneratedEndpointIdentity,
+        transport: Option<quinn::TransportConfig>,
+    ) -> Result<(quinn::Endpoint, quinn::Connection), quinn::ConnectionError> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.certificate.clone()).expect("root");
         let mut config = make_endpoint_tunnel_h3_config(
@@ -225,11 +245,11 @@ impl Harness {
         if let Some(transport) = transport {
             config.transport_config(Arc::new(transport));
         }
-        let quic = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("Endpoint socket");
+        let quic =
+            quinn::Endpoint::client(SocketAddr::new(address.ip(), 0)).expect("Endpoint socket");
         let connection = timeout(
             STEP,
-            quic.connect_with(config, self.address, RELAY_NAME)
+            quic.connect_with(config, address, RELAY_NAME)
                 .expect("connect"),
         )
         .await
@@ -252,7 +272,20 @@ impl Harness {
         offer: Availability,
         expected: Option<RelayRuntimeGeneration>,
     ) -> Result<Peer, TunnelError> {
-        let (quic, connection) = self.dial(key, None).await.map_err(TunnelError::Transport)?;
+        self.try_join_at(self.address, key, offer, expected).await
+    }
+
+    async fn try_join_at(
+        &self,
+        address: SocketAddr,
+        key: &GeneratedEndpointIdentity,
+        offer: Availability,
+        expected: Option<RelayRuntimeGeneration>,
+    ) -> Result<Peer, TunnelError> {
+        let (quic, connection) = self
+            .dial_at(address, key, None)
+            .await
+            .map_err(TunnelError::Transport)?;
         let tunnel = timeout(
             STEP,
             EndpointTunnel::join_with_timing(
@@ -314,7 +347,16 @@ impl Harness {
         key: &GeneratedEndpointIdentity,
         quic: &quinn::Endpoint,
     ) -> Arc<Contexts> {
-        let address = quic.local_addr().expect("address");
+        self.relay_side_from(key, quic.local_addr().expect("address"))
+            .await
+    }
+
+    /// The Relay's side of `key`'s connection that arrives from `address`.
+    async fn relay_side_from(
+        &self,
+        key: &GeneratedEndpointIdentity,
+        address: SocketAddr,
+    ) -> Arc<Contexts> {
         let connections = self.router.connections_of(&key.endpoint_identity).await;
         connections
             .iter()

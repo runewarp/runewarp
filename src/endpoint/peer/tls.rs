@@ -194,6 +194,8 @@ impl Clone for Credentials {
 pub(crate) struct LinkTransport {
     pub(crate) keepalive: Duration,
     pub(crate) idle_timeout: Duration,
+    /// Streams a host lets its caller have open at once.
+    pub(crate) caller_streams: u32,
 }
 
 impl Default for LinkTransport {
@@ -201,6 +203,7 @@ impl Default for LinkTransport {
         Self {
             keepalive: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(20),
+            caller_streams: MAX_CALLER_STREAMS,
         }
     }
 }
@@ -237,7 +240,7 @@ pub(super) fn server_config(
     crypto.max_early_data_size = 0;
     let mut config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto)?));
-    config.transport_config(Arc::new(transport(timing, MAX_CALLER_STREAMS)));
+    config.transport_config(Arc::new(transport(timing, timing.caller_streams)));
     config.migration(false);
     Ok(config)
 }

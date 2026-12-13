@@ -207,7 +207,7 @@ async fn a_call_dials_the_first_address_that_works_and_stops() {
         .expect("a flow");
 
     assert_eq!(dialer.dials(), ["c.test", "a.test"], "in the given order");
-    assert_eq!(opened.address, address("a.test"));
+    assert_eq!(*opened.address(), address("a.test"));
     let generation = world.relays[1].generation.to_string();
     assert_eq!(
         report.reported(),
@@ -413,6 +413,50 @@ async fn a_refused_service_is_never_tried_elsewhere() {
 
     assert_eq!(dialer.dials(), ["a.test"]);
     assert_eq!(opened.reset_code().await, Some(REFUSED));
+}
+
+#[tokio::test]
+async fn a_call_that_began_to_open_its_flow_is_never_tried_elsewhere() {
+    let mut world = World::start(&[2]).await;
+    // Home on this Relay gives the link's session its stream and no flow another.
+    let mut stuck = Node::with(
+        &world.home,
+        Setup {
+            services: vec![service("ssh", Some(world.ssh.address), None, &[])],
+            transport: LinkTransport {
+                caller_streams: 1,
+                ..LinkTransport::default()
+            },
+            ..Setup::default()
+        },
+    );
+    stuck.join(&world.relays[1], "r1.test", PEER).await;
+    world.hosts.push(stuck);
+    let dialer = Dialer::new(
+        &world,
+        vec![("a.test", Behind::Relay(1)), ("b.test", Behind::Relay(2))],
+    );
+    let relays = assigned(&["a.test", "b.test"]);
+    let removal = async {
+        // The link is ready by then.
+        sleep(Duration::from_secs(1)).await;
+        relays.assign(vec![address("b.test")]);
+    };
+    let started = Instant::now();
+
+    let (opened, ()) = tokio::join!(
+        timeout(
+            2 * LINK_SETUP_BUDGET,
+            call(relays.clone(), world.pin(), "ssh", &dialer, world.caller()),
+        ),
+        removal
+    );
+
+    let outcome = opened.expect("within the one budget");
+    assert_eq!(outcome.err(), Some(CallError::Exhausted));
+    assert!(started.elapsed() < LINK_SETUP_BUDGET + BRIEF);
+    assert_eq!(dialer.dials(), ["a.test"]);
+    assert_eq!(world.ssh.accepted(), 0);
 }
 
 #[tokio::test]

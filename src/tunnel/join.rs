@@ -114,43 +114,57 @@ enum Stage {
 /// The Relay side of one connection's join, shared by its control tasks and its owner.
 pub(super) struct RelayJoin {
     stage: watch::Sender<Stage>,
-    /// What this side last told the Endpoint, by answering an offer or naming its grants, and
-    /// whether that still has to be written as `grants`.
-    told: watch::Sender<(Availability, bool)>,
+    told: watch::Sender<Told>,
+}
+
+/// What this side told the Endpoint of its grants, by answering an offer or naming them.
+#[derive(Clone, Copy, Default)]
+struct Told {
+    latest: Availability,
+    /// What every `latest` still to be written allowed. A role that went and came back is in
+    /// `latest` but not in here, and the Endpoint has to hear of both: it needs a new offer.
+    unwritten: Option<Availability>,
 }
 
 impl RelayJoin {
     pub(super) fn new() -> Self {
         Self {
             stage: watch::Sender::new(Stage::Waiting),
-            told: watch::Sender::new((Availability::default(), false)),
+            told: watch::Sender::new(Told::default()),
         }
     }
 
     /// An offer was answered under the grants current now, which settles any notice of them.
     fn answered(&self, effective: Availability) {
-        self.told.send_replace((effective, false));
+        self.told.send_replace(Told {
+            latest: effective,
+            unwritten: None,
+        });
     }
 
     /// Note what a policy change grants, for the Endpoint to hear once if it is news.
     fn regrant(&self, grants: Availability) {
-        self.told.send_if_modified(|(told, unsent)| {
-            let news = *told != grants;
-            *told = grants;
-            *unsent |= news;
+        self.told.send_if_modified(|told| {
+            let news = told.latest != grants;
+            if news {
+                let unwritten = told.unwritten.unwrap_or(grants);
+                told.unwritten = Some(unwritten.intersect(grants));
+                told.latest = grants;
+            }
             news
         });
     }
 
-    /// The next grants to write. Taking them leaves nothing to write until they change again.
+    /// The next grants to write. Those of several changes at once come as at most two lines:
+    /// what all of them allowed, then the latest.
     pub(super) async fn changed_grants(&self) -> Availability {
         let mut told = self.told.subscribe();
         // The sender lives as long as `self`, so waiting never fails.
-        let _ = told.wait_for(|(_, unsent)| *unsent).await;
+        let _ = told.wait_for(|told| told.unwritten.is_some()).await;
         let mut grants = Availability::default();
-        self.told.send_if_modified(|(told, unsent)| {
-            *unsent = false;
-            grants = *told;
+        self.told.send_if_modified(|told| {
+            grants = told.unwritten.unwrap_or(told.latest);
+            told.unwritten = (grants != told.latest).then_some(told.latest);
             false
         });
         grants

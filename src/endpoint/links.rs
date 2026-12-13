@@ -272,7 +272,22 @@ pub(crate) struct Links<A: Authenticate> {
 struct State<L> {
     ready: Vec<ReadyLink<L>>,
     /// The one running setup per destination. It runs only while someone waits for it.
-    setups: HashMap<EndpointIdentity, WeakShared<BoxFuture<'static, Outcome<L>>>>,
+    setups: HashMap<EndpointIdentity, Setup<L>>,
+    /// Numbers the setups.
+    next_setup: u64,
+}
+
+struct Setup<L> {
+    /// Tells this setup from an earlier one to the same key that was retired.
+    id: u64,
+    running: WeakShared<BoxFuture<'static, Outcome<L>>>,
+}
+
+impl<L> State<L> {
+    /// Whether setup `id` is still the one to `target`, so that nobody retired that key since.
+    fn wants(&self, target: &EndpointIdentity, id: u64) -> bool {
+        self.setups.get(target).is_some_and(|setup| setup.id == id)
+    }
 }
 
 struct ReadyLink<L> {
@@ -297,6 +312,7 @@ impl<A: Authenticate> Links<A> {
             state: Mutex::new(State {
                 ready: Vec::new(),
                 setups: HashMap::new(),
+                next_setup: 0,
             }),
         })
     }
@@ -319,17 +335,22 @@ impl<A: Authenticate> Links<A> {
             if let Some(ready) = state.ready.iter().find(usable) {
                 return Ok(ready.link.clone());
             }
-            state.setups.retain(|_, setup| setup.upgrade().is_some());
-            let running = state.setups.get(target).and_then(WeakShared::upgrade);
+            state
+                .setups
+                .retain(|_, setup| setup.running.upgrade().is_some());
+            let running = state.setups.get(target);
+            let running = running.and_then(|setup| setup.running.upgrade());
             // A finished setup that someone still holds is an old answer.
             match running.filter(|setup| setup.peek().is_none()) {
                 Some(running) => running,
                 None => {
                     let deadline = Instant::now() + self.budget;
-                    let setup = self.clone().set_up(target.clone(), deadline);
+                    let id = state.next_setup;
+                    state.next_setup += 1;
+                    let setup = self.clone().set_up(id, target.clone(), deadline);
                     let setup = setup.boxed().shared();
                     if let Some(running) = setup.downgrade() {
-                        state.setups.insert(target.clone(), running);
+                        state.setups.insert(target.clone(), Setup { id, running });
                     }
                     setup
                 }
@@ -341,6 +362,7 @@ impl<A: Authenticate> Links<A> {
     /// Try each eligible Relay instance once, one at a time, until `deadline`.
     async fn set_up(
         self: Arc<Self>,
+        id: u64,
         target: EndpointIdentity,
         deadline: Instant,
     ) -> Outcome<A::Link> {
@@ -357,6 +379,9 @@ impl<A: Authenticate> Links<A> {
                 continue;
             }
             tried.insert(relay.generation);
+            if !self.state().wants(&target, id) {
+                break;
+            }
             let now = Instant::now();
             if now >= deadline {
                 refusal = refusal.max(LinkRefusal::Timeout);
@@ -369,7 +394,7 @@ impl<A: Authenticate> Links<A> {
                 true => now + deadline.saturating_duration_since(now) / 2,
                 false => deadline,
             };
-            match self.attempt(relay, &target, attempt_deadline).await {
+            match self.attempt(id, relay, &target, attempt_deadline).await {
                 Ok(link) => return Ok(link),
                 Err(LinkError::Refused(reason)) => refusal = refusal.max(reason),
                 Err(LinkError::Mismatch) => return Err(LinkError::Mismatch),
@@ -380,6 +405,7 @@ impl<A: Authenticate> Links<A> {
 
     async fn attempt(
         &self,
+        id: u64,
         relay: &JoinedRelay,
         target: &EndpointIdentity,
         deadline: Instant,
@@ -399,12 +425,14 @@ impl<A: Authenticate> Links<A> {
             }
             Err(_) => return Err(LinkError::Refused(LinkRefusal::Timeout)),
         };
-        // A Relay that left while the peer answered gets no flows.
-        if !self.relays.is_usable(relay) {
+        let mut state = self.state();
+        // A Relay that left while the peer answered gets no flows, nor does a key that did.
+        if !state.wants(target, id) || !self.relays.is_usable(relay) {
+            drop(state);
             A::abandon(&link);
             return Err(LinkError::Refused(LinkRefusal::Unavailable));
         }
-        self.state().ready.push(ReadyLink {
+        state.ready.push(ReadyLink {
             target: target.clone(),
             relay: relay.clone(),
             link: link.clone(),

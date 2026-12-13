@@ -91,7 +91,9 @@ impl Hosting {
     }
 
     /// Offer what this Endpoint hosts now and return what the Relay acknowledges. Roles it gains
-    /// take placement only from then on; roles it drops leave at once. One offer at a time.
+    /// take placement only from then on; roles it drops leave at once. One offer at a time. Fails
+    /// once the connection takes no new work. Dropping this future may leave half a line on the
+    /// control stream, so only do that along with the connection.
     pub(crate) async fn reoffer(&self, offer: Availability) -> Result<Availability, TunnelError> {
         let (answer, answered) = oneshot::channel();
         *self.offer() = Offer {
@@ -99,10 +101,19 @@ impl Hosting {
             answer: Some(answer),
         };
         let line = encode_join(self.generation, offer);
-        let written = self.control.lock().await.write_all(&line).await;
-        written.map_err(|_| TunnelError::ControlStreamEnded)?;
+        let mut sealed = self.contexts.sealed();
+        {
+            let mut control = self.control.lock().await;
+            // A withdrawal seals before it takes its turn here, and nothing may follow it.
+            if *sealed.borrow() {
+                return Err(TunnelError::ControlStreamEnded);
+            }
+            let written = control.write_all(&line).await;
+            written.map_err(|_| TunnelError::ControlStreamEnded)?;
+        }
         tokio::select! {
             effective = answered => effective.map_err(|_| TunnelError::ControlStreamEnded),
+            _ = sealed.wait_for(|sealed| *sealed) => Err(TunnelError::ControlStreamEnded),
             error = self.connection.closed() => Err(TunnelError::Transport(error)),
         }
     }
@@ -114,25 +125,20 @@ impl Hosting {
         // Grants that arrived before this call count too.
         grants.mark_changed();
         let mut sealed = self.contexts.sealed();
-        let offering = async {
-            loop {
-                let wanted = *hosted.borrow_and_update();
-                let grantable = wanted.intersect(*grants.borrow_and_update());
-                let lacking = grantable.intersect(*self.availability.borrow()) != grantable;
-                let offered = self.offer().latest;
-                if (wanted != offered || lacking) && self.reoffer(wanted).await.is_err() {
-                    return;
-                }
-                tokio::select! {
-                    Ok(()) = hosted.changed() => {}
-                    Ok(()) = grants.changed() => {}
-                    else => return,
-                }
+        loop {
+            let wanted = *hosted.borrow_and_update();
+            let grantable = wanted.intersect(*grants.borrow_and_update());
+            let lacking = grantable.intersect(*self.availability.borrow()) != grantable;
+            let offered = self.offer().latest;
+            if (wanted != offered || lacking) && self.reoffer(wanted).await.is_err() {
+                return;
             }
-        };
-        tokio::select! {
-            () = offering => {}
-            _ = sealed.wait_for(|sealed| *sealed) => {}
+            tokio::select! {
+                _ = sealed.wait_for(|sealed| *sealed) => return,
+                Ok(()) = hosted.changed() => {}
+                Ok(()) = grants.changed() => {}
+                else => return,
+            }
         }
     }
 

@@ -130,9 +130,10 @@ impl Table {
 
 impl Contexts {
     /// Relay: end every link and request this connection's Endpoint made to a key that `allowed`
-    /// no longer admits, in one step. Both legs of each link end before this returns, and lines
-    /// still queued for them are dropped. A request whose setup runs stops it, and an offer its
-    /// host has yet to answer is withdrawn. Returns how many links and requests ended.
+    /// no longer admits, in one step. Both legs of each link end before this returns. An
+    /// `opened` still queued for one goes out ahead of its `close`, which the Endpoint takes only
+    /// for a context it was told of. A request whose setup runs stops it, and an offer its host
+    /// has yet to answer is withdrawn. Returns how many links and requests ended.
     pub(crate) fn revoke_calls(&self, allowed: impl Fn(&EndpointIdentity) -> bool) -> usize {
         let revoked =
             |target: &Option<EndpointIdentity>| target.as_ref().is_some_and(|key| !allowed(key));
@@ -156,7 +157,6 @@ impl Contexts {
             .collect();
         let mut routes = Vec::new();
         for id in &links {
-            table.outbox.retain(|queued| queued.context() != Some(*id));
             routes.extend(table.retire(*id, &self.role, LinkRefusal::Unavailable));
         }
         for id in &requests {

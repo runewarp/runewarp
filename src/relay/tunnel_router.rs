@@ -626,7 +626,11 @@ impl TunnelRouter {
                     self.callers.adopt_member(member).await;
                     continue;
                 }
-                super::join::RemainingRole::None => None,
+                super::join::RemainingRole::None => {
+                    // It is in no pool any more, so its calls end here.
+                    member.connection().contexts().revoke_calls(|_| false);
+                    None
+                }
             };
             let Some(tunnel_index) = tunnel_index else {
                 // Identity was revoked; close already signaled above. Drop the

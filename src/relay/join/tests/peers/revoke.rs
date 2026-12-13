@@ -248,3 +248,42 @@ async fn removing_a_transport_ends_only_its_flows() {
     );
     assert_eq!(pair.db.accepted(), 0);
 }
+
+/// A backend that leaves a new connection without an answer, since its queue of unaccepted ones is
+/// full. Only Linux does that. macOS resets the connection.
+#[cfg(target_os = "linux")]
+async fn unanswering() -> (tokio::net::TcpListener, Vec<TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.bind(localhost()).expect("bound");
+    let listener = socket.listen(1).expect("listening");
+    let address = listener.local_addr().expect("address");
+    let mut queued = Vec::new();
+    while let Ok(connected) = timeout(BRIEF, TcpStream::connect(address)).await {
+        queued.push(connected.expect("queued"));
+    }
+    (listener, queued)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn revoking_a_service_ends_a_flow_still_waiting_for_its_backend() {
+    let pair = Pair::start(PeerTiming::default(), None).await;
+    let (backend, _queued) = unanswering().await;
+    let serving = |callers: &[&GeneratedEndpointIdentity]| {
+        let address = backend.local_addr().expect("address");
+        pair.home_serves(vec![
+            service("ssh", Some(address), None, callers),
+            service("game", Some(pair.game.address), None, &[]),
+        ]);
+    };
+    serving(&[&pair.laptop_key]);
+    let to_ssh = pair.laptop.forward_tcp(&pair.home_key, "ssh").await;
+    let mut waiting = Echo::connect(to_ssh.address()).await;
+    waiting.0.write_all(b"secret").await.expect("sent");
+    sleep(BRIEF).await;
+
+    serving(&[&pair.home_key]);
+
+    waiting.ends(Duration::from_secs(1)).await;
+    assert_eq!(pair.home.counters.refused(Refusal::Revoked), 1);
+}

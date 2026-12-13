@@ -160,17 +160,15 @@ impl TunnelRouter {
                 }
                 if let Some(member) = pool.take_member(connection).await {
                     self.callers().adopt_member(member).await;
+                    self.reported_state_changed().notify_one();
                 }
                 Availability::default()
             }
-            (false, Some(pool)) if !wanted.is_empty() && pool.has_room().await => {
-                match self.callers().take_member(connection).await {
-                    Some(member) => {
-                        pool.adopt_member(member).await;
-                        wanted
-                    }
-                    None => Availability::default(),
-                }
+            (false, Some(pool))
+                if !wanted.is_empty() && pool.adopt_from(self.callers(), connection).await =>
+            {
+                self.reported_state_changed().notify_one();
+                wanted
             }
             _ => Availability::default(),
         };

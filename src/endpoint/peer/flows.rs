@@ -478,11 +478,20 @@ pub(super) async fn serve(
     match transport {
         Transport::Tcp => {
             place.note(id);
-            let connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)).await;
+            let retired = link.retired_future();
+            tokio::pin!(retired, revoked);
+            // Nothing reaches a backend that answers after the flow lost its Service.
+            let connected = tokio::select! {
+                biased;
+                () = &mut retired => return,
+                () = &mut revoked => return refuse(&mut send, &mut recv, Refusal::Revoked),
+                connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)) => {
+                    connected
+                }
+            };
             let Ok(Ok(tcp)) = connected else {
                 return refuse(&mut send, &mut recv, Refusal::Backend);
             };
-            let retired = link.retired_future();
             let mut lost = false;
             let ended = async {
                 tokio::select! {

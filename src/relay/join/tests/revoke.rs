@@ -70,6 +70,38 @@ async fn a_revoked_caller_loses_both_legs_of_its_links_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_caller_left_with_no_role_loses_its_links_in_the_same_step() {
+    let (home, laptop) = (key(), key());
+    let policy =
+        |callers: &[&GeneratedEndpointIdentity]| [tunnel("home", None, &[&home], Some(callers))];
+    let relay = Harness::new(&policy(&[&laptop]));
+    let home_peer = relay.join_ready(&home, PEER).await;
+    // Laptop only calls, and nobody else lets it.
+    let laptop_peer = relay.join_ready(&laptop, NONE).await;
+    let (mut called, mut hosted) = linked(
+        &laptop_peer.tunnel.contexts(),
+        &home,
+        &home_peer.tunnel.contexts(),
+    )
+    .await;
+    exchange(&mut called, &mut hosted).await;
+
+    relay.replace(&policy(&[])).await;
+
+    assert_eq!(relay.admission.links_held(), (0, 0));
+    ended(&mut hosted).await;
+    laptop_peer.closed().await;
+    // Each leg's charge goes once that leg has retired.
+    timeout(STEP, async {
+        while relay.router.in_flight_visitor_count() != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing stays charged");
+}
+
+#[tokio::test]
 async fn a_revoked_caller_loses_a_setup_its_host_has_yet_to_answer() {
     let (home, laptop) = (key(), key());
     let relay = Harness::new(&mutual(&home, &laptop, &[&laptop]));

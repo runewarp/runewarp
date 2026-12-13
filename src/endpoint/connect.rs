@@ -5,9 +5,9 @@
 //! it starts the next. Every dial, join and link setup shares one five-second budget, which starts
 //! before the first dial, and an attempt with another address after it gets at most half of what
 //! is left. An address that leaves the assignment is skipped, or abandoned mid-attempt. A changed
-//! pin, another key answering, or a flow already sent ends the call: nothing is ever retried
-//! elsewhere once a flow left. The call joins as a caller only and never offers to host, so it can
-//! never take hosted work or promote itself later.
+//! pin or another key answering ends the call. The first link that is ready carries the flow or
+//! fails it: nothing is ever retried elsewhere once a flow may have left. The call joins as a
+//! caller only and never offers to host, so it can never take hosted work or promote itself later.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -70,18 +70,28 @@ pub(crate) enum CallError {
 /// A call whose flow is open. Its Tunnel connection stays until this drops.
 pub(crate) struct Call {
     flow: TcpFlow,
-    link: PeerLink,
-    pub(crate) address: RelayAddress,
-    _joined: Joined,
-    _current: Current,
+    linked: Linked,
     /// The link's QUIC endpoint stops carrying packets once its last owner drops.
     _authenticator: Arc<PeerAuthenticator>,
 }
 
+/// The one link of a call, ready for its flow, and the connection that carries it.
+struct Linked {
+    link: PeerLink,
+    address: RelayAddress,
+    _joined: Joined,
+    _current: Current,
+}
+
 impl Call {
+    /// The Relay address that carries it.
+    pub(crate) fn address(&self) -> &RelayAddress {
+        &self.linked.address
+    }
+
     /// Carry `stdio` over the flow until both directions finish, then close the connection.
     pub(crate) async fn proxy(self, stdio: tokio::net::TcpStream) {
-        self.flow.proxy(stdio, &self.link).await;
+        self.flow.proxy(stdio, &self.linked.link).await;
     }
 
     /// The code the host reset the flow with, if it refused it.
@@ -186,7 +196,6 @@ pub(crate) async fn call(
         let attempt = Attempt {
             address,
             key: &key,
-            service,
             deadline: attempt_deadline,
             relays: &relays,
         };
@@ -206,17 +215,31 @@ pub(crate) async fn call(
                 std::future::pending::<()>().await;
             }
         };
+        tokio::pin!(repinned);
         let outcome = tokio::select! {
             outcome = attempt.run(dial, &authenticator) => outcome,
             () = removed => Outcome::Retry,
+            () = &mut repinned => return Err(CallError::PinChanged),
+        };
+        let linked = match outcome {
+            Outcome::Linked(linked) => linked,
+            Outcome::Stop(error) => return Err(error),
+            // The attempt and its connection are gone before the next starts.
+            Outcome::Retry => continue,
+        };
+        let opened = tokio::select! {
+            opened = timeout_at(deadline, linked.link.open_tcp(service)) => opened,
             () = repinned => return Err(CallError::PinChanged),
         };
-        // The attempt and its connection are gone before the next starts.
-        match outcome {
-            Outcome::Open(call) => return Ok(*call),
-            Outcome::Stop(error) => return Err(error),
-            Outcome::Retry => {}
-        }
+        return match opened {
+            Ok(Ok(flow)) => Ok(Call {
+                flow,
+                linked: *linked,
+                _authenticator: authenticator,
+            }),
+            Ok(Err(error)) => Err(CallError::Flow(error)),
+            Err(_) => Err(CallError::Exhausted),
+        };
     }
     Err(CallError::Exhausted)
 }
@@ -236,7 +259,7 @@ async fn carries_links(contexts: &Contexts, deadline: Instant) -> bool {
 }
 
 enum Outcome {
-    Open(Box<Call>),
+    Linked(Box<Linked>),
     Retry,
     Stop(CallError),
 }
@@ -244,7 +267,6 @@ enum Outcome {
 struct Attempt<'a> {
     address: &'a RelayAddress,
     key: &'a EndpointIdentity,
-    service: &'a str,
     deadline: Instant,
     relays: &'a Arc<CallRelays>,
 }
@@ -264,21 +286,15 @@ impl Attempt<'_> {
             return Outcome::Retry;
         };
         let authenticated = authenticator.authenticate(self.key, context);
-        let link = match timeout_at(self.deadline, authenticated).await {
-            Ok(Ok(link)) => link,
-            Ok(Err(AuthenticateError::Mismatch)) => return Outcome::Stop(CallError::Mismatch),
-            Ok(Err(AuthenticateError::Closed)) | Err(_) => return Outcome::Retry,
-        };
-        match link.open_tcp(self.service).await {
-            Ok(flow) => Outcome::Open(Box::new(Call {
-                flow,
+        match timeout_at(self.deadline, authenticated).await {
+            Ok(Ok(link)) => Outcome::Linked(Box::new(Linked {
                 link,
                 address: self.address.clone(),
                 _joined: joined,
                 _current: current,
-                _authenticator: authenticator.clone(),
             })),
-            Err(error) => Outcome::Stop(CallError::Flow(error)),
+            Ok(Err(AuthenticateError::Mismatch)) => Outcome::Stop(CallError::Mismatch),
+            Ok(Err(AuthenticateError::Closed)) | Err(_) => Outcome::Retry,
         }
     }
 }

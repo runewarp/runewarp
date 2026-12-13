@@ -164,6 +164,60 @@ async fn a_caller_gains_a_hosting_role_only_while_its_tunnel_has_room() {
     hosting.receives_nothing().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_that_offer_at_once_share_the_room_there_is() {
+    let (home, laptop) = (key(), key());
+    let relay = Harness::limited(
+        &policy(&home, &laptop),
+        RelayAdmissionLimits {
+            max_tunnel_connections_per_tunnel: 2,
+            ..RelayAdmissionLimits::default()
+        },
+    );
+    let callers =
+        futures_util::future::join_all((0..24).map(|_| relay.join_ready(&home, NONE))).await;
+
+    let offer = async |offer| {
+        let offers = callers.iter().map(|caller| {
+            let hosting = caller.tunnel.hosting();
+            tokio::spawn(async move { hosting.reoffer(offer).await.expect("answered") })
+        });
+        let answers = futures_util::future::join_all(offers).await;
+        let hosts = answers
+            .into_iter()
+            .filter(|answer| *answer.as_ref().expect("task") == PEER);
+        hosts.count()
+    };
+    for _ in 0..40 {
+        assert_eq!(offer(PEER).await, 2);
+        let counts = relay.router.reported_tunnel_connections().await;
+        assert_eq!(counts[0], ("home".to_owned(), 2));
+        assert_eq!(offer(NONE).await, 0);
+    }
+    relay.settled(callers.len()).await;
+}
+
+#[tokio::test]
+async fn the_relay_reports_a_host_that_comes_and_goes_by_its_offers() {
+    let (home, laptop) = (key(), key());
+    let relay = Harness::new(&policy(&home, &laptop));
+    let peer = relay.join_ready(&home, NONE).await;
+    let changed = relay.router.reported_state_changed();
+    // Whatever joining announced is over.
+    while timeout(BRIEF, changed.notified()).await.is_ok() {}
+
+    for (offer, hosts) in [(PEER, 1), (NONE, 0)] {
+        let answer = peer.tunnel.hosting().reoffer(offer).await;
+        assert_eq!(answer.expect("answered"), offer);
+
+        timeout(STEP, changed.notified())
+            .await
+            .expect("a change to report");
+        let counts = relay.router.reported_tunnel_connections().await;
+        assert_eq!(counts[0], ("home".to_owned(), hosts));
+    }
+}
+
 #[tokio::test]
 async fn visitor_credit_follows_the_visitor_role() {
     let (home, laptop) = (key(), key());
@@ -261,6 +315,19 @@ async fn a_following_host_takes_up_each_role_as_it_is_granted_or_hosted() {
     hosts(&home_peer, BOTH).await;
     laptop_peer.reaches(&home, &home_peer).await;
     relay.visitor_reaches(APP, &mut home_peer, b"granted").await;
+
+    // Its callers go and come back before the Relay has told it of either.
+    let mut closed_to_peers = policy(&home, &laptop);
+    closed_to_peers[0].1 = None;
+    let mut availability = home_peer.tunnel.hosting().availability();
+    relay.replace(&closed_to_peers).await;
+    relay.replace(&policy(&home, &laptop)).await;
+    timeout(STEP, availability.changed())
+        .await
+        .expect("it learns that the role went")
+        .expect("connected");
+    hosts(&home_peer, BOTH).await;
+    laptop_peer.reaches(&home, &home_peer).await;
 
     // Its peer Service goes and comes back.
     hosted.send_replace(VISITOR);

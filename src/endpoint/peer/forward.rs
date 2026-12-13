@@ -17,9 +17,12 @@ use tokio::time::{Instant, sleep_until};
 
 use std::future::Future;
 
+#[cfg(test)]
 use tokio::sync::watch;
 
-use super::bindings::{Binding, Bindings, Selected};
+#[cfg(test)]
+use super::bindings::Selected;
+use super::bindings::{Binding, Bindings};
 use super::flows::FlowSender;
 use super::{
     FlowDrop, MAX_CONVERSATIONS, MESSAGE, Owned, PeerAuthenticator, PeerCounters, Refusal,
@@ -41,6 +44,7 @@ pub(crate) struct ForwardTarget {
 
 impl ForwardTarget {
     /// A Forward to a literal key, which never changes.
+    #[cfg(test)]
     pub(crate) fn pinned(peer: EndpointIdentity, service: &str) -> Self {
         let (selected, binding) = watch::channel(Selected::Key(peer));
         // Kept by the receiver alone, the key stays as it is.
@@ -75,6 +79,10 @@ fn descriptor(descriptors: &Arc<Semaphore>) -> io::Result<OwnedSemaphorePermit> 
 }
 
 /// Every Forward of one process. Dropping it closes them all.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "held only so that every Forward stays open")
+)]
 pub(crate) struct Forwards {
     pub(crate) tcp: Vec<TcpForward>,
     pub(crate) udp: Vec<UdpForward>,
@@ -127,6 +135,8 @@ impl Forwards {
 /// A bound socket that nothing serves yet, and its descriptor.
 struct Reserved<S> {
     socket: S,
+    /// Where it bound, which tests dial.
+    #[cfg(test)]
     address: SocketAddr,
     descriptor: OwnedSemaphorePermit,
 }
@@ -136,6 +146,7 @@ impl Reserved<TcpListener> {
         let descriptor = descriptor(descriptors)?;
         let socket = bind_tcp_listener(listen, DEFAULT_TCP_BACKLOG)?;
         Ok(Self {
+            #[cfg(test)]
             address: socket.local_addr()?,
             socket,
             descriptor,
@@ -148,6 +159,7 @@ impl Reserved<UdpSocket> {
         let descriptor = descriptor(descriptors)?;
         let socket = UdpSocket::from_std(bind_udp_socket(listen)?)?;
         Ok(Self {
+            #[cfg(test)]
             address: socket.local_addr()?,
             socket,
             descriptor,
@@ -160,11 +172,13 @@ type Shared = (PeerLinks, Arc<PeerCounters>, Arc<Semaphore>);
 
 /// A TCP Forward. Dropping it closes the listener and every connection it carries.
 pub(crate) struct TcpForward {
+    #[cfg(test)]
     address: SocketAddr,
     _accepting: Owned,
 }
 
 impl TcpForward {
+    #[cfg(test)]
     pub(crate) async fn bind(
         listen: SocketAddr,
         target: ForwardTarget,
@@ -185,7 +199,9 @@ impl TcpForward {
         target: ForwardTarget,
         (links, counters, descriptors): Shared,
     ) -> Self {
-        let (listener, address) = (reserved.socket, reserved.address);
+        #[cfg(test)]
+        let address = reserved.address;
+        let listener = reserved.socket;
         let listening = reserved.descriptor;
         let accepting = Owned::spawn(async move {
             let _listening = listening;
@@ -220,11 +236,13 @@ impl TcpForward {
             }
         });
         Self {
+            #[cfg(test)]
             address,
             _accepting: accepting,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
     }
@@ -247,7 +265,8 @@ async fn forward_tcp(
         let Ok(flow) = link.open_tcp(&target.service).await else {
             return;
         };
-        flow.proxy(tcp, &link).await;
+        let (reader, writer) = tcp.into_split();
+        let _ = flow.proxy(reader, writer, &link).await;
     };
     // Leaving the key ends the flow and stops waiting for its link.
     tokio::select! {
@@ -258,7 +277,9 @@ async fn forward_tcp(
 
 /// A UDP Forward. Dropping it closes the socket and every conversation.
 pub(crate) struct UdpForward {
+    #[cfg(test)]
     address: SocketAddr,
+    #[cfg(test)]
     conversations: Arc<Mutex<Conversations>>,
     _serving: Owned,
 }
@@ -281,6 +302,7 @@ fn lock(conversations: &Mutex<Conversations>) -> MutexGuard<'_, Conversations> {
 }
 
 impl UdpForward {
+    #[cfg(test)]
     pub(crate) async fn bind(
         listen: SocketAddr,
         target: ForwardTarget,
@@ -297,7 +319,9 @@ impl UdpForward {
         target: ForwardTarget,
         (links, counters, _): Shared,
     ) -> Self {
-        let (socket, address) = (Arc::new(reserved.socket), reserved.address);
+        #[cfg(test)]
+        let address = reserved.address;
+        let socket = Arc::new(reserved.socket);
         let listening = reserved.descriptor;
         let conversations = Arc::new(Mutex::new(Conversations::default()));
         let serving = Owned::spawn({
@@ -315,16 +339,20 @@ impl UdpForward {
             }
         });
         Self {
+            #[cfg(test)]
             address,
+            #[cfg(test)]
             conversations,
             _serving: serving,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
     }
 
+    #[cfg(test)]
     pub(crate) fn conversations(&self) -> usize {
         lock(&self.conversations).by_source.len()
     }

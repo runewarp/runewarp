@@ -11,7 +11,6 @@ use super::keys::ConfigRole;
 pub(crate) struct TunnelItem {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) allow_hosts: Vec<String>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
@@ -26,20 +25,16 @@ const SHAPE: ItemShape = ItemShape {
 /// Splits one item. The error is the reason alone; callers name the flag or variable and item.
 pub(crate) fn parse_tunnel_item(role: ConfigRole, item: &str) -> Result<TunnelItem, String> {
     let options = role.items().options;
-    #[cfg(test)]
-    if role == ConfigRole::SharedRelay {
-        // A key first means no hostnames: a Tunnel for peers alone.
-        let first = item.split([',', '=']).next().unwrap_or_default();
-        if crate::endpoint::peer::looks_like_key(first) {
-            return super::compact_item::parse_unnamed_item(item, options).map(tunnel);
-        }
+    // A key first means no hostnames: a Tunnel for peers alone.
+    let first = item.split([',', '=']).next().unwrap_or_default();
+    if crate::endpoint::peer::looks_like_key(first) {
+        return super::compact_item::parse_unnamed_item(item, options).map(tunnel);
     }
     parse_compact_item(item, options, SHAPE).map(tunnel)
 }
 
 fn tunnel(parsed: CompactItem) -> TunnelItem {
     TunnelItem {
-        #[cfg(test)]
         allow_peers: parsed.list("allow-peers"),
         http_redirect: match parsed.option("http-redirect") {
             Some(OptionValue::Bool(value)) => Some(*value),

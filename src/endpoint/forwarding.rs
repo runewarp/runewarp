@@ -1,6 +1,7 @@
 //! One Endpoint process that calls and hosts other Endpoints: its Forwards, its Services and the
 //! Relays it uses for both, kept in step across config reloads and Managed revisions.
 
+use std::io;
 use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -8,9 +9,10 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use super::StaticRelays;
 use super::links::{JoinedRelays, Links, MAX_LINK_HANDSHAKES, host_links};
 use super::peer::{
-    Bindings, PeerAuthenticator, PeerCounters, PeerName, PeerTiming, ReloadError, ServiceConfig,
-    Services, SharedEndpoint,
+    Bindings, Credentials, Forwards, LinkTransport, PeerAuthenticator, PeerCounters, PeerName,
+    PeerTiming, ReloadError, ServiceConfig, Services, SharedEndpoint,
 };
+use crate::config::peers::ForwardConfig;
 use crate::tunnel::{
     Availability, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET, WithdrawalOutcome,
 };
@@ -42,6 +44,56 @@ impl LocalConfig {
                 .iter()
                 .any(|service| service.allow.as_ref().is_none_or(|allow| !allow.is_empty())),
         }
+    }
+}
+
+/// Everything one `runewarp run` process uses to call and host peers, for its whole life.
+pub(crate) struct Peering {
+    pub(crate) forwarding: Arc<Forwarding>,
+    counters: Arc<PeerCounters>,
+    descriptors: Arc<Semaphore>,
+}
+
+impl Peering {
+    /// Start from `config` with this process's identity. Forwards and peer Services together may
+    /// hold `descriptors` sockets at once.
+    pub(crate) fn start(
+        config: &EndpointConfig,
+        credentials: Credentials,
+        descriptors: usize,
+    ) -> io::Result<Self> {
+        let endpoint = SharedEndpoint::new(credentials, LinkTransport::default())?;
+        let counters = Arc::new(PeerCounters::default());
+        let descriptors = Arc::new(Semaphore::new(descriptors));
+        let forwarding = Forwarding::start(
+            &endpoint,
+            PeerTiming::default(),
+            &counters,
+            descriptors.clone(),
+            &config.peers.names(),
+            LocalConfig::of(config),
+            Vec::new(),
+        )
+        .map_err(io::Error::other)?;
+        if config.admission == crate::EndpointAdmission::Static {
+            forwarding.relays.assign(config.relay_addresses.clone());
+        }
+        Ok(Self {
+            forwarding: Arc::new(forwarding),
+            counters,
+            descriptors,
+        })
+    }
+
+    /// Bind every listener of `forwards`, or none of them.
+    pub(crate) fn bind(&self, forwards: &[ForwardConfig]) -> io::Result<Forwards> {
+        Forwards::bind(
+            forwards,
+            &self.forwarding.bindings,
+            &self.forwarding.links,
+            &self.counters,
+            &self.descriptors,
+        )
     }
 }
 

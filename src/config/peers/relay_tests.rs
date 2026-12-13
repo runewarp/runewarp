@@ -61,10 +61,7 @@ impl Site {
 }
 
 pub(crate) fn shared() -> RelayRuntimeArgs {
-    RelayRuntimeArgs {
-        shared: true,
-        ..RelayRuntimeArgs::default()
-    }
+    RelayRuntimeArgs::default()
 }
 
 fn file(toml: &str) -> Result<RelayConfig, Vec<String>> {
@@ -94,7 +91,7 @@ fn grants(config: &RelayConfig) -> Vec<Grants> {
     fn texts<T: ToString>(values: &[T]) -> Vec<String> {
         values.iter().map(ToString::to_string).collect()
     }
-    let tunnels = config.shared_tunnels();
+    let tunnels = config.tunnel_policies();
     tunnels
         .iter()
         .map(|(tunnel, callers)| {
@@ -140,7 +137,7 @@ allow-peers = []
         ]
     );
     // The index the Relay serves from takes it as it is.
-    AuthorizationSnapshot::try_from_shared_tunnels(&config.hostname, &config.shared_tunnels())
+    AuthorizationSnapshot::try_from_shared_tunnels(&config.hostname, &config.tunnel_policies())
         .expect("serves");
 }
 
@@ -205,7 +202,7 @@ fn callers_are_counted_once_per_tunnel_and_bounded_like_managed_input() {
     let twice = quoted((0..256).chain(0..256));
     let config = file(&tunnel(100_000, &twice)).expect("256 distinct callers");
     assert_eq!(
-        config.shared_tunnels()[0].1.as_ref().map(Vec::len),
+        config.tunnel_policies()[0].1.as_ref().map(Vec::len),
         Some(256)
     );
     rejected(
@@ -427,29 +424,4 @@ fn grants_reload_and_trust_settings_do_not() {
             "visitor-tcp-proxy-trusted-networks"
         ])
     );
-}
-
-#[test]
-fn todays_contract_knows_none_of_this() {
-    let site = Site::new();
-    let tunnel = format!(
-        "[[tunnel]]\nvisitor-hostnames = [\"a.example.test\"]\nallow-hosts = [\"{HOME}\"]\n"
-    );
-    site.write(&format!("{tunnel}allow-peers = []\n"));
-    rejected(
-        site.resolve(RelayRuntimeArgs::default()),
-        "unknown field `allow-peers`",
-    );
-    site.write(&format!("visitor-tcp-proxy-protocol = \"v2\"\n{tunnel}"));
-    rejected(
-        site.resolve(RelayRuntimeArgs::default()),
-        "unknown field `visitor-tcp-proxy-protocol`",
-    );
-    site.write(&format!(
-        "visitor-proxy-protocol = \"v2\"\nvisitor-proxy-trusted-networks = [\"10.0.0.0/8\"]\n{tunnel}"
-    ));
-    site.resolve(RelayRuntimeArgs::default())
-        .expect("today's keys");
-    let peer_only = RelayRuntimeArgs::default().tunnel(format!("{HOME},allow-peers="));
-    site.resolve(peer_only).expect_err("no peer-only item");
 }

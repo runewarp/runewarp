@@ -354,6 +354,7 @@ impl Contexts {
 
     /// Resolve once the connection has used its last context or request ID, so only a replacement
     /// connection can open more.
+    #[cfg(test)]
     pub(crate) async fn exhausted(&self) {
         // The sender lives as long as `self`.
         let _ = self.exhausted.subscribe().wait_for(|spent| *spent).await;
@@ -368,6 +369,7 @@ impl Contexts {
     }
 
     /// Carry no packet above `bytes` from now on, as after the path shrank.
+    #[cfg(test)]
     pub(crate) fn limit_packets(&self, bytes: usize) {
         self.packet_limit.store(bytes, Ordering::Relaxed);
     }
@@ -386,11 +388,13 @@ impl Contexts {
     }
 
     /// Send at any rate, to measure what pacing prevents.
+    #[cfg(test)]
     pub(crate) fn stop_pacing(&self) {
         *self.pacer.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Jump the Relay's ID allocation forward, to reach the end of the namespace.
+    #[cfg(test)]
     pub(crate) fn spend_ids_through(&self, id: u64) {
         self.table().high_water = id;
         self.note_exhaustion(id);
@@ -688,11 +692,13 @@ impl Contexts {
     }
 
     /// The underlying connection's counters, to measure what its links cost.
+    #[cfg(test)]
     pub(crate) fn connection_stats(&self) -> quinn::ConnectionStats {
         self.connection.stats()
     }
 
     /// Datagrams dropped so far for `reason`.
+    #[cfg(test)]
     pub(crate) fn dropped(&self, reason: DatagramDrop) -> u64 {
         self.drops[reason as usize].load(Ordering::Relaxed)
     }
@@ -895,11 +901,13 @@ impl ContextSender {
 }
 
 impl DatagramContext {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
     /// Whether neither side has closed the context.
+    #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.contexts.table().is_live(self.id)
     }
@@ -910,11 +918,13 @@ impl DatagramContext {
     }
 
     /// Packets waiting for [`Self::recv`].
+    #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.packets.len()
     }
 
     /// Send one whole packet now, or drop it, count it and say why.
+    #[cfg(test)]
     pub(crate) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
         self.contexts.send(self.id, packet)
     }

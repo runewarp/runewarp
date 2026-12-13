@@ -24,6 +24,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 mod test;
 mod wire;
 
+#[cfg(test)]
 pub(crate) use wire::PAD_FROM;
 
 use super::Owned;
@@ -149,11 +150,13 @@ impl SharedEndpoint {
     }
 
     /// Packets dropped because QUIC read too slowly.
+    #[cfg(test)]
     pub(crate) fn overrun(&self) -> u64 {
         self.socket.overrun.load(Ordering::Relaxed)
     }
 
     /// Packets dropped because they did not arrive in the one form they are sent in.
+    #[cfg(test)]
     pub(crate) fn rejected(&self) -> u64 {
         self.socket.rejected.load(Ordering::Relaxed)
     }

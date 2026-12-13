@@ -9,14 +9,23 @@ use std::sync::Arc;
 use tokio::time::timeout_at;
 
 use super::admission::{AdmissionRejection, RelayAdmissionPolicy};
-use super::authorization::{AuthorizationSnapshot, PeerPolicy};
+use super::authorization::AuthorizationSnapshot;
+#[cfg(test)]
+use super::authorization::PeerPolicy;
 use super::tunnel_pool::TakenPoolMember;
-use super::tunnel_router::{LiveWorkDispatch, TunnelRouter};
+#[cfg(test)]
+use super::tunnel_router::LiveWorkDispatch;
+use super::tunnel_router::TunnelRouter;
+#[cfg(test)]
+use crate::HANDSHAKE_TIMEOUT;
+use crate::RelayHostname;
+#[cfg(test)]
+use crate::RelayTunnelConfig;
+#[cfg(test)]
 use crate::quic::with_handshake_timeout;
 use crate::tunnel::{
     Availability, JoiningTunnel, RelayTunnel, RelayTunnelEvents, TunnelError, TunnelTiming,
 };
-use crate::{HANDSHAKE_TIMEOUT, RelayHostname, RelayTunnelConfig};
 
 /// Why a connection did not join.
 #[derive(Debug)]
@@ -27,6 +36,7 @@ pub(crate) enum JoinRefusal {
     Unauthorized,
     ShuttingDown,
     /// The handshake failed or timed out.
+    #[cfg(test)]
     Handshake,
     /// The join failed, timed out or lost its authorization before it was acknowledged.
     Failed(TunnelError),
@@ -35,6 +45,7 @@ pub(crate) enum JoinRefusal {
 /// Accept one connection through its acknowledged join, holding its establishment permit for that
 /// whole time. A failure releases everything it took. From then on the Relay sets up the links the
 /// connection's Endpoint asks for.
+#[cfg(test)]
 pub(crate) async fn accept_join(
     router: &TunnelRouter,
     policy: &RelayAdmissionPolicy,
@@ -54,6 +65,19 @@ pub(crate) async fn accept_join(
     let handshake = async { connecting.await.map_err(|_| JoinRefusal::Handshake) };
     let connection =
         with_handshake_timeout(handshake, HANDSHAKE_TIMEOUT, || JoinRefusal::Handshake).await?;
+    join_connection(router, policy, connection, relay_hostname, events, timing).await
+}
+
+/// Join one connection whose QUIC handshake completed, then serve its offers and links until it
+/// closes. The caller holds the establishment permit until this returns.
+pub(crate) async fn join_connection(
+    router: &TunnelRouter,
+    policy: &RelayAdmissionPolicy,
+    connection: quinn::Connection,
+    relay_hostname: RelayHostname,
+    events: RelayTunnelEvents,
+    timing: TunnelTiming,
+) -> Result<Arc<RelayTunnel>, JoinRefusal> {
     let joining = RelayTunnel::accept_join_with_timing(connection, relay_hostname, events, timing)
         .await
         .map_err(JoinRefusal::Failed)?;
@@ -92,11 +116,9 @@ pub(super) fn remaining_role(
     let connection = member.connection();
     let hosted_work = tunnel_index.map(|index| next.hosted_work(index));
     let remaining = connection.restrict(hosted_work.unwrap_or_default());
-    match (tunnel_index, remaining) {
-        // A connection from before the contract hosts Visitors while its key is granted.
-        (Some(index), None) => RemainingRole::Host(index),
-        (Some(index), Some(remaining)) if !remaining.is_empty() => RemainingRole::Host(index),
-        (_, Some(_)) if next.is_caller(&member.endpoint_identity) => RemainingRole::Caller,
+    match tunnel_index {
+        Some(index) if !remaining.is_empty() => RemainingRole::Host(index),
+        _ if next.is_caller(&member.endpoint_identity) => RemainingRole::Caller,
         _ => {
             connection.close(b"authorization revoked");
             RemainingRole::None
@@ -175,7 +197,9 @@ impl TunnelRouter {
         connection.readmit(effective);
     }
 
-    /// Replace the policy of every Tunnel, peer policies included. An invalid one changes nothing.
+    /// Replace the policy of every Tunnel, peer policies included, in the mode their Tunnel IDs
+    /// imply. An invalid one changes nothing.
+    #[cfg(test)]
     pub(crate) async fn replace_shared_authorization(
         &self,
         relay_hostname: &RelayHostname,

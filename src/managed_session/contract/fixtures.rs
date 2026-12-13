@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::input::{
-    SharedEndpointInput, SharedRelayInput, parse_shared_endpoint_input, parse_shared_relay_input,
+    EndpointManagedInput, RelayManagedInput, parse_endpoint_input, parse_relay_input,
 };
 use super::super::snapshot::parse_snapshot_event;
 use super::super::state::ManagedStateDocument;
@@ -27,7 +27,7 @@ const H: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
 /// The text of `name` in `fixtures/`.
 pub(crate) fn text(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/managed_session/contract/fixtures")
+        .join("tests/fixtures/v1-managed")
         .join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
@@ -114,7 +114,7 @@ fn relay_snapshots_say_whom_each_tunnel_hosts_and_admits() {
             assert_eq!(tunnel.visitor_networks, networks, "{id}");
         }
     }
-    let (revision, input) = read("relay-snapshot.json", parse_shared_relay_input);
+    let (revision, input) = read("relay-snapshot.json", parse_relay_input);
     assert_eq!(revision, "rly-42");
     rows(
         &input.tunnels,
@@ -144,18 +144,18 @@ fn relay_snapshots_say_whom_each_tunnel_hosts_and_admits() {
     );
     assert!(!input.drain);
 
-    let (revision, input) = read("relay-snapshot-empty.json", parse_shared_relay_input);
+    let (revision, input) = read("relay-snapshot-empty.json", parse_relay_input);
     assert_eq!(revision, "rly-41");
     assert_eq!(
         input,
-        SharedRelayInput {
+        RelayManagedInput {
             tunnels: Vec::new(),
             replacement_generation: None,
             drain: false,
         }
     );
 
-    let (revision, input) = read("relay-snapshot-drain.json", parse_shared_relay_input);
+    let (revision, input) = read("relay-snapshot-drain.json", parse_relay_input);
     assert_eq!(revision, "rly-43");
     assert!(input.drain);
     rows(
@@ -166,7 +166,7 @@ fn relay_snapshots_say_whom_each_tunnel_hosts_and_admits() {
 
 #[test]
 fn endpoint_snapshots_keep_the_order_of_relays_and_name_peers() {
-    let (revision, input) = read("endpoint-snapshot.json", parse_shared_endpoint_input);
+    let (revision, input) = read("endpoint-snapshot.json", parse_endpoint_input);
     assert_eq!(revision, "ep-7");
     assert_eq!(
         input.relays,
@@ -185,11 +185,11 @@ fn endpoint_snapshots_keep_the_order_of_relays_and_name_peers() {
         [key("also-home", C), key("home", C), key("nas-2", A)]
     );
 
-    let (revision, input) = read("endpoint-snapshot-empty.json", parse_shared_endpoint_input);
+    let (revision, input) = read("endpoint-snapshot-empty.json", parse_endpoint_input);
     assert_eq!(revision, "ep-8");
     assert_eq!(
         input,
-        SharedEndpointInput {
+        EndpointManagedInput {
             relays: Vec::new(),
             peers: Vec::new(),
         }
@@ -214,8 +214,8 @@ fn rejected_inputs_fail_by_shape_and_quote_no_key() {
             }
         }
     }
-    check("relay-inputs-rejected.json", parse_shared_relay_input);
-    check("endpoint-inputs-rejected.json", parse_shared_endpoint_input);
+    check("relay-inputs-rejected.json", parse_relay_input);
+    check("endpoint-inputs-rejected.json", parse_endpoint_input);
 }
 
 #[test]
@@ -277,10 +277,10 @@ struct Relays;
 struct Endpoints;
 
 impl RoleAdapter for Relays {
-    type Input = SharedRelayInput;
+    type Input = RelayManagedInput;
 
     fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError> {
-        parse_shared_relay_input(input, limits)
+        parse_relay_input(input, limits)
     }
 
     async fn apply(&mut self, _: Self::Input) -> Result<(), ApplyError> {
@@ -289,10 +289,10 @@ impl RoleAdapter for Relays {
 }
 
 impl RoleAdapter for Endpoints {
-    type Input = SharedEndpointInput;
+    type Input = EndpointManagedInput;
 
     fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError> {
-        parse_shared_endpoint_input(input, limits)
+        parse_endpoint_input(input, limits)
     }
 
     async fn apply(&mut self, _: Self::Input) -> Result<(), ApplyError> {
@@ -315,7 +315,7 @@ impl Running {
     ) -> Self {
         let control = Fixture::speaking().await;
         control.publish(input);
-        let mut session = control.session(role).with_contract();
+        let mut session = control.session(role);
         let (event, events) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -480,7 +480,7 @@ fn a_relay_input_at_every_caller_limit_fits_in_one_snapshot() {
         serde_json::to_string_pretty(&snapshot).expect("JSON"),
     ] {
         let envelope = parse_snapshot_event(Some("snapshot"), &text, &limits).expect("fits");
-        let input = parse_shared_relay_input(envelope.input.get(), &limits).expect("valid");
+        let input = parse_relay_input(envelope.input.get(), &limits).expect("valid");
         assert_eq!(input.tunnels.len(), 4_096);
     }
 }

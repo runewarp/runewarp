@@ -272,7 +272,6 @@ pub(crate) struct JoiningTunnel {
 impl RelayTunnel {
     fn join(&self) -> &RelayJoin {
         self.join_state()
-            .expect("only a connection accepted under the Tunnel contract joins")
     }
 
     /// Wait for the Endpoint's `join` until `deadline`.
@@ -311,11 +310,10 @@ impl RelayTunnel {
     }
 
     /// Narrow an accepted join to `grants` after a policy change. Nothing widens here: a role
-    /// that was not admitted needs a fresh offer. Returns what is left, or `None` for a connection
-    /// from before the contract.
-    pub(crate) fn restrict(&self, grants: Availability) -> Option<Availability> {
+    /// that was not admitted needs a fresh offer. Returns what is left.
+    pub(crate) fn restrict(&self, grants: Availability) -> Availability {
         let mut left = Availability::default();
-        self.join_state()?.stage.send_modify(|stage| match stage {
+        self.join().stage.send_modify(|stage| match stage {
             Stage::Admitted(effective) | Stage::Joined(effective) => {
                 *effective = effective.intersect(grants);
                 left = *effective;
@@ -331,13 +329,13 @@ impl RelayTunnel {
             }
             Stage::Waiting | Stage::Offered(_) => {}
         });
-        self.join_state()?.regrant(grants);
-        Some(left)
+        self.join().regrant(grants);
+        left
     }
 
     /// The next offer this joined connection makes after its first, or `None` once it closed.
     pub(crate) async fn next_offer(&self) -> Option<Availability> {
-        let mut stage = self.join_state()?.stage.subscribe();
+        let mut stage = self.join().stage.subscribe();
         let offered = async {
             let stage = stage
                 .wait_for(|stage| matches!(stage, Stage::Reoffered { .. }))
@@ -357,30 +355,24 @@ impl RelayTunnel {
     /// did not join with. They arrive once the acknowledgement is written, behind any work
     /// already on the wire.
     pub(crate) fn readmit(&self, effective: Availability) {
-        if let Some(join) = self.join_state() {
-            join.stage.send_modify(|stage| {
-                if let Stage::Reoffered { joined, offered } = *stage {
-                    let next = offered.intersect(effective);
-                    join.answered(next);
-                    *stage = Stage::Updating { joined, next };
-                }
-            });
-        }
+        let join = self.join();
+        join.stage.send_modify(|stage| {
+            if let Stage::Reoffered { joined, offered } = *stage {
+                let next = offered.intersect(effective);
+                join.answered(next);
+                *stage = Stage::Updating { joined, next };
+            }
+        });
     }
 
     /// Whether the acknowledgement is written.
     pub(crate) fn has_joined(&self) -> bool {
-        self.join_state()
-            .is_some_and(|join| join.joined().is_some())
+        self.join().joined().is_some()
     }
 
     /// Whether links from other Endpoints may be placed here.
     pub(crate) fn accepts_peers(&self) -> bool {
-        self.accepts_placement()
-            && self
-                .join_state()
-                .and_then(RelayJoin::joined)
-                .is_some_and(|effective| effective.peer)
+        self.accepts_placement() && self.join().joined().is_some_and(|effective| effective.peer)
     }
 
     /// Wait until `deadline` for the acknowledgement of an admitted join to be written.

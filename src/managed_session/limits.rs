@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use crate::opaque_control_token::OPAQUE_CONTROL_TOKEN_MAX_CHARS;
-#[cfg(test)]
 use crate::relay::authorization::{MAX_CALLERS_PER_RELAY, MAX_CALLERS_PER_TUNNEL};
 use crate::relay_address::MAX_ENDPOINT_RELAY_ADDRESSES;
 use crate::sse::{SseLimitKind, SseLimits};
@@ -42,14 +41,11 @@ pub struct ManagedSessionLimits {
     /// Maximum Relay addresses in one Endpoint snapshot.
     pub max_relay_addresses: usize,
     /// Maximum caller keys across all tunnels, each counted once per tunnel.
-    #[cfg(test)]
-    pub(crate) max_allow_peers_total: usize,
+    pub max_allow_peers_total: usize,
     /// Maximum distinct caller keys on one tunnel.
-    #[cfg(test)]
-    pub(crate) max_allow_peers_per_tunnel: usize,
+    pub max_allow_peers_per_tunnel: usize,
     /// Maximum names in one Endpoint's directory.
-    #[cfg(test)]
-    pub(crate) max_peers: usize,
+    pub max_peers: usize,
     /// Deadline for an applied-state request through response headers.
     pub state_request_deadline: Duration,
     /// Deadline for classifying an applied-state response body.
@@ -72,11 +68,8 @@ impl Default for ManagedSessionLimits {
             max_visitor_networks_total: 16_384,
             max_visitor_networks_per_tunnel: 64,
             max_relay_addresses: MAX_ENDPOINT_RELAY_ADDRESSES,
-            #[cfg(test)]
             max_allow_peers_total: MAX_CALLERS_PER_RELAY,
-            #[cfg(test)]
             max_allow_peers_per_tunnel: MAX_CALLERS_PER_TUNNEL,
-            #[cfg(test)]
             max_peers: 4_096,
             state_request_deadline: Duration::from_secs(5),
             state_response_deadline: Duration::from_secs(5),
@@ -111,11 +104,8 @@ pub enum ManagedSessionLimitKind {
     VisitorNetworksTotal,
     VisitorNetworksPerTunnel,
     RelayAddresses,
-    #[cfg(test)]
     AllowPeersTotal,
-    #[cfg(test)]
     AllowPeersPerTunnel,
-    #[cfg(test)]
     Peers,
 }
 
@@ -145,11 +135,8 @@ impl ManagedSessionLimitKind {
             Self::VisitorNetworksTotal => "visitor-networks-total",
             Self::VisitorNetworksPerTunnel => "visitor-networks-per-tunnel",
             Self::RelayAddresses => "relay-addresses",
-            #[cfg(test)]
             Self::AllowPeersTotal => "allow-peers-total",
-            #[cfg(test)]
             Self::AllowPeersPerTunnel => "allow-peers-per-tunnel",
-            #[cfg(test)]
             Self::Peers => "peers",
         }
     }

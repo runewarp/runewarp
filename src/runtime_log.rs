@@ -441,7 +441,13 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
 
 /// Logs each Service's resolved shape at startup, such as `Catch-all -> tcp://HOST:PORT
 /// (passthrough)` for the Catch-all Service, or the hostnames it routes and its TLS mode.
-pub fn endpoint_services(services: &[crate::ServiceConfig]) {
+/// Logs every Service, Forward and peer config warning of `config`.
+pub fn endpoint_services(config: &crate::EndpointConfig) {
+    visitor_services(&config.services);
+    endpoint_peers(&config.peers);
+}
+
+fn visitor_services(services: &[crate::ServiceConfig]) {
     for service in services {
         let mode = match service.tls_mode {
             crate::EndpointTlsMode::Passthrough => "passthrough",
@@ -465,6 +471,69 @@ pub fn endpoint_services(services: &[crate::ServiceConfig]) {
     }
 }
 
+/// Logs the Services this Endpoint offers peers, its Forwards and its peer config warnings. Lines
+/// name Services, transports and listen addresses, never a peer's alias or key.
+fn endpoint_peers(peers: &crate::config::peers::EndpointPeers) {
+    for service in &peers.services {
+        let backends = [("tcp", &service.tcp), ("udp", &service.udp)]
+            .into_iter()
+            .filter_map(|(transport, backend)| Some(format!("{transport}://{}", backend.as_ref()?)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let callers = match &service.allow {
+            None => "any admitted peer".to_owned(),
+            Some(allow) if allow.len() == 1 => "1 peer".to_owned(),
+            Some(allow) => format!("{} peers", allow.len()),
+        };
+        emit(
+            EventLevel::Info,
+            &format!(
+                "endpoint peer Service: {} -> {backends} ({callers})",
+                service.name
+            ),
+        );
+    }
+    for forward in &peers.forwards {
+        let listens = [("tcp", forward.tcp), ("udp", forward.udp)]
+            .into_iter()
+            .filter_map(|(transport, listen)| Some(format!("{transport}://{}", listen?)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        emit(
+            EventLevel::Info,
+            &format!(
+                "endpoint Forward: {listens} -> Service {}",
+                forward.target.service
+            ),
+        );
+    }
+    for warning in &peers.warnings {
+        emit(EventLevel::Warn, &format!("endpoint config: {warning}"));
+    }
+}
+
+/// A `runewarp connect` dial that joined no connection. The call goes on to the next address.
+pub(crate) fn connect_dial_failed(address: &crate::RelayAddress, reason: &str) {
+    emit(
+        EventLevel::Warn,
+        &format!(
+            "connect: Relay address {} did not join: {reason}",
+            crate::endpoint::display_relay_address(address)
+        ),
+    );
+}
+
+/// A `runewarp connect` link is ready through `address`.
+pub(crate) fn connect_linked(address: &crate::RelayAddress) {
+    emit(
+        EventLevel::Info,
+        &format!(
+            "connect: linked through Relay address {}",
+            crate::endpoint::display_relay_address(address)
+        ),
+    );
+}
+
 /// Logs what flags and the environment changed at startup: a created identity key, keys
 /// from the environment and the file keys they shadow, replaced file lists, and unknown
 /// variables. Names only, never values.
@@ -484,10 +553,6 @@ fn config_override_lines(
         let subject = match role {
             crate::ConfigRole::Endpoint => "endpoint",
             crate::ConfigRole::Relay => "relay",
-            #[cfg(test)]
-            crate::ConfigRole::SharedEndpoint => "endpoint",
-            #[cfg(test)]
-            crate::ConfigRole::SharedRelay => "relay",
         };
         lines.push((
             EventLevel::Info,
@@ -839,7 +904,6 @@ pub fn relay_default_ipv6_listener_skipped(
 }
 
 /// A Forward on `localhost` listens on IPv4 alone because IPv6 is unavailable on this host.
-#[cfg(test)]
 pub(crate) fn forward_ipv6_loopback_skipped(
     config_key: &str,
     bind_address: SocketAddr,
@@ -860,7 +924,6 @@ pub(crate) fn forward_ipv6_loopback_skipped(
 
 /// Control's directory names peers that local `[peers]` gives another key. The local keys win.
 /// Neither the names nor the keys are logged.
-#[cfg(test)]
 pub(crate) fn directory_names_shadowed(names: usize) {
     emit(
         EventLevel::Warn,
@@ -2453,7 +2516,7 @@ mod tests {
             certificate: None,
         };
         let output = capture(LogLevel::Info, || {
-            super::endpoint_services(&[
+            super::visitor_services(&[
                 service(None, 8443, crate::EndpointTlsMode::Passthrough),
                 service(
                     Some(&["app.example.com", "*.preview.example.com"]),
@@ -2474,6 +2537,59 @@ mod tests {
                 " INFO endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)",
             ]
         );
+    }
+
+    #[test]
+    fn peer_services_and_forwards_log_without_aliases_or_keys() {
+        use crate::config::peers::{EndpointPeers, ForwardConfig, Listen};
+        use crate::endpoint::peer::{PeerName, ServiceConfig, TargetName};
+
+        let key: crate::EndpointIdentity =
+            "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
+                .parse()
+                .expect("key");
+        let peers = EndpointPeers {
+            pins: vec![("home".to_owned(), key.clone())],
+            services: vec![
+                ServiceConfig {
+                    name: "ssh".to_owned(),
+                    tcp: Some("127.0.0.1:22".to_owned()),
+                    udp: None,
+                    allow: Some(vec![PeerName::Alias("home".to_owned())]),
+                },
+                ServiceConfig {
+                    name: "dns".to_owned(),
+                    tcp: Some("127.0.0.1:53".to_owned()),
+                    udp: Some("127.0.0.1:53".to_owned()),
+                    allow: None,
+                },
+            ],
+            forwards: vec![ForwardConfig {
+                tcp: Some(Listen::Loopback(2222)),
+                udp: None,
+                target: TargetName {
+                    peer: PeerName::Key(key),
+                    service: "ssh".to_owned(),
+                },
+            }],
+            call: None,
+            warnings: vec!["a Forward listens on tcp://0.0.0.0:1".to_owned()],
+        };
+        let output = capture(LogLevel::Info, || super::endpoint_peers(&peers));
+        let lines = output
+            .lines()
+            .map(|line| line.split_once("Z ").map_or(line, |(_, rest)| rest))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                " INFO endpoint peer Service: ssh -> tcp://127.0.0.1:22 (1 peer)",
+                " INFO endpoint peer Service: dns -> tcp://127.0.0.1:53, udp://127.0.0.1:53 (any admitted peer)",
+                " INFO endpoint Forward: tcp://localhost:2222 -> Service ssh",
+                " WARN endpoint config: a Forward listens on tcp://0.0.0.0:1",
+            ]
+        );
+        assert!(!output.contains("home") && !output.contains("rw1"));
     }
 
     #[test]

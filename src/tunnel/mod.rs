@@ -4,13 +4,15 @@
 //! built on `web-transport-quinn` over Quinn and rustls:
 //!
 //! - ALPN `h3` with a required, pinned Endpoint identity certificate and no application 0-RTT;
-//! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0); no other
-//!   HTTP/3 request is served;
+//! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0), offering
+//!   exactly the WebTransport subprotocol [`TUNNEL_CONTRACT`], which the Relay must select; no
+//!   other HTTP/3 request is served;
 //! - every WebTransport stream starts with a QUIC varint kind: the one Endpoint-opened Tunnel
-//!   control stream carries JSON Lines `snapshot`, `drain` and `withdraw` messages, and
-//!   Relay-opened Visitor TCP streams carry one Visitor each;
-//! - the first valid snapshot is the compatibility gate: the Endpoint offers no Visitor credit
-//!   before it;
+//!   control stream carries JSON Lines `snapshot`, `join`, `joined`, `grants`, link context,
+//!   `drain` and `withdraw` messages, and Relay-opened Visitor TCP streams carry one Visitor each;
+//! - after the first valid snapshot the Endpoint sends `join` with what it can host, and the
+//!   Relay answers `joined` with what its grants accept; no work and no Visitor credit precede it;
+//! - datagrams carry Endpoint links, one Relay-issued context each, paced per connection;
 //! - Relay drain and Endpoint placement withdrawal are control messages inside the session.
 //!
 //! Callers see Tunnel-level operations and never handle WebTransport types. No Runewarp peer acts
@@ -20,19 +22,14 @@
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
 mod config;
-#[cfg(test)]
 mod context;
 mod control;
 mod credit;
-#[cfg(test)]
 mod datagrams;
 mod endpoint;
 mod events;
-#[cfg(test)]
 mod hosting;
-#[cfg(test)]
 mod join;
-#[cfg(test)]
 mod pacer;
 mod relay;
 mod stream;
@@ -50,20 +47,18 @@ pub use config::{
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
     make_relay_tunnel_h3_config_with_resolver,
 };
-#[cfg(test)]
 pub(crate) use context::{LINK_PACKET, LinkRefusal};
 #[cfg(test)]
+pub(crate) use datagrams::DatagramDrop;
 pub(crate) use datagrams::{
-    ContextOffer, ContextSender, Contexts, DatagramContext, DatagramDrop, HostLeg,
-    LINK_SETUP_BUDGET, LegCharge, LinkRequest, OpenContextError,
+    ContextOffer, ContextSender, Contexts, DatagramContext, HostLeg, LINK_SETUP_BUDGET, LegCharge,
+    LinkRequest, OpenContextError,
 };
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };
 pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
-#[cfg(test)]
 pub(crate) use hosting::Hosting;
-#[cfg(test)]
 pub(crate) use join::{Availability, JoiningTunnel};
 pub use relay::{OpenTunnelStreamError, RelayTunnel};
 pub use stream::{

@@ -35,8 +35,6 @@ pub enum TunnelAttemptOutcome {
         run: TunnelConnectionRun,
         /// Replacement hint the address worker follows while this connection is its primary.
         hints: watch::Receiver<ReplacementHint>,
-        /// Generation of the Relay runtime this connection reached.
-        generation: crate::tunnel::RelayRuntimeGeneration,
     },
     Retryable(TunnelAttemptFailure),
     FatalLocalMaterial(String),
@@ -443,12 +441,10 @@ impl EndpointTunnelAttempt {
                 resolved_relay_addr,
             };
             let hints = endpoint.replacement_hint();
-            let generation = endpoint.relay_generation();
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr,
                 resolved_relay_addr: Some(resolved_relay_addr),
                 hints,
-                generation,
                 run: Box::new(move |shutdown| {
                     Box::pin(async move {
                         match endpoint.run_with_shutdown(&shutdown).await {
@@ -512,7 +508,6 @@ fn record_attempt(
             resolved_relay_addr,
             run,
             hints,
-            generation,
         } => {
             let live = metrics.tunnel_connection_opened();
             TunnelAttemptOutcome::Connected {
@@ -526,7 +521,6 @@ fn record_attempt(
                     })
                 }),
                 hints,
-                generation,
             }
         }
         outcome => outcome,
@@ -1067,7 +1061,7 @@ backend = "tcp://127.0.0.1:443"
     #[tokio::test]
     async fn relay_on_ipv6_loopback_only_connects() {
         let fixture = DualStackFixture::new().await;
-        let (tunnel_addr, expected_gen, relay_task) = fixture
+        let (tunnel_addr, _, relay_task) = fixture
             .start_relay("[::1]:0".parse().unwrap(), "[::1]:0".parse().unwrap())
             .await;
         assert!(tunnel_addr.is_ipv6());
@@ -1088,9 +1082,7 @@ backend = "tcp://127.0.0.1:443"
         .expect("connects over IPv6 loopback promptly");
 
         match outcome {
-            TunnelAttemptOutcome::Connected { generation, .. } => {
-                assert_eq!(generation, expected_gen);
-            }
+            TunnelAttemptOutcome::Connected { .. } => {}
             TunnelAttemptOutcome::Retryable(failure) => {
                 panic!(
                     "expected Connected over IPv6, got Retryable: {}",
@@ -1112,7 +1104,7 @@ backend = "tcp://127.0.0.1:443"
         // Bound UDP socket that never replies simulates a black-holed IPv6 path.
         let blackhole = std::net::UdpSocket::bind("[::1]:0").unwrap();
         let blackhole_addr = blackhole.local_addr().unwrap();
-        let (ipv4_relay_addr, expected_gen, relay_task) = fixture
+        let (ipv4_relay_addr, _, relay_task) = fixture
             .start_relay(
                 "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:0".parse().unwrap(),
@@ -1137,8 +1129,7 @@ backend = "tcp://127.0.0.1:443"
         let elapsed = started.elapsed();
 
         match outcome {
-            TunnelAttemptOutcome::Connected { generation, .. } => {
-                assert_eq!(generation, expected_gen);
+            TunnelAttemptOutcome::Connected { .. } => {
                 assert!(
                     elapsed < std::time::Duration::from_secs(3),
                     "expected fallback well under 10s, took {elapsed:?}"
@@ -1165,7 +1156,7 @@ backend = "tcp://127.0.0.1:443"
         let fixture = DualStackFixture::new().await;
         let stalled_v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let stalled_v4_addr = stalled_v4.local_addr().unwrap();
-        let (ipv6_relay_addr, expected_gen, relay_task) = fixture
+        let (ipv6_relay_addr, _, relay_task) = fixture
             .start_relay("[::1]:0".parse().unwrap(), "[::1]:0".parse().unwrap())
             .await;
 
@@ -1185,9 +1176,7 @@ backend = "tcp://127.0.0.1:443"
         .expect("falls back to IPv6 well under 10s");
 
         match outcome {
-            TunnelAttemptOutcome::Connected { generation, .. } => {
-                assert_eq!(generation, expected_gen);
-            }
+            TunnelAttemptOutcome::Connected { .. } => {}
             TunnelAttemptOutcome::Retryable(failure) => {
                 panic!(
                     "expected IPv6 fallback to connect, got Retryable: {}",
@@ -1207,7 +1196,7 @@ backend = "tcp://127.0.0.1:443"
     #[tokio::test]
     async fn injected_ipv6_socket_creation_failure_falls_back_to_ipv4() {
         let fixture = DualStackFixture::new().await;
-        let (ipv4_relay_addr, expected_gen, relay_task) = fixture
+        let (ipv4_relay_addr, _, relay_task) = fixture
             .start_relay(
                 "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:0".parse().unwrap(),
@@ -1244,9 +1233,7 @@ backend = "tcp://127.0.0.1:443"
 
         assert_eq!(v6_attempts.load(Ordering::SeqCst), 1);
         match outcome {
-            TunnelAttemptOutcome::Connected { generation, .. } => {
-                assert_eq!(generation, expected_gen);
-            }
+            TunnelAttemptOutcome::Connected { .. } => {}
             TunnelAttemptOutcome::Retryable(failure) => {
                 panic!("expected IPv4 fallback, got Retryable: {}", failure.message);
             }
@@ -1289,8 +1276,11 @@ backend = "tcp://127.0.0.1:443"
         .expect("candidate walks past old generation to hinted generation");
 
         match outcome {
-            TunnelAttemptOutcome::Connected { generation, .. } => {
-                assert_eq!(generation, new_gen);
+            TunnelAttemptOutcome::Connected {
+                resolved_relay_addr,
+                ..
+            } => {
+                assert_eq!(resolved_relay_addr, Some(new_relay_addr));
             }
             TunnelAttemptOutcome::Retryable(failure) => {
                 panic!(
@@ -1363,7 +1353,7 @@ backend = "tcp://127.0.0.1:443"
         });
 
         // Second address: an authorized Relay on IPv4 loopback.
-        let (authorized_addr, expected_gen, authorized_task) = fixture
+        let (authorized_addr, _, authorized_task) = fixture
             .start_relay(
                 "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:0".parse().unwrap(),
@@ -1387,11 +1377,9 @@ backend = "tcp://127.0.0.1:443"
 
         match outcome {
             TunnelAttemptOutcome::Connected {
-                generation,
                 resolved_relay_addr,
                 ..
             } => {
-                assert_eq!(generation, expected_gen);
                 assert_eq!(resolved_relay_addr, Some(authorized_addr));
             }
             TunnelAttemptOutcome::Retryable(failure) => {

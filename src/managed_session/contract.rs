@@ -15,5 +15,7 @@ pub(super) fn accepts(headers: &HeaderMap) -> bool {
     values.next() == Some(&CONTRACT) && values.next().is_none()
 }
 
+#[cfg(test)]
 pub(crate) mod fixtures;
+#[cfg(test)]
 pub(crate) mod tests;

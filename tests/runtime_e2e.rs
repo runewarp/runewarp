@@ -194,8 +194,8 @@ async fn trusted_proxy_v2_ingress_reaches_opted_in_passthrough_backend() {
 hostname = "tunnel.example.test"
 cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
-visitor-proxy-protocol = "v2"
-visitor-proxy-trusted-networks = ["127.0.0.0/8"]
+visitor-tcp-proxy-protocol = "v2"
+visitor-tcp-proxy-trusted-networks = ["127.0.0.0/8"]
 
 [[tunnel]]
 visitor-hostnames = ["app.example.test"]
@@ -215,7 +215,7 @@ identity-key = "endpoint-identity/endpoint.key"
 [[service]]
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
-proxy-protocol = "v2"
+visitor-tcp-proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend.0.to_string()),
     )
@@ -305,7 +305,7 @@ identity-key = "endpoint-identity/endpoint.key"
 [[service]]
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
-proxy-protocol = "v2"
+visitor-tcp-proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend_addr.to_string()),
     )
@@ -1494,8 +1494,8 @@ async fn trusted_proxy_v2_ingress_reaches_opted_in_terminate_backend() {
 hostname = "tunnel.example.test"
 cert-file = "relay-cert/relay.crt"
 key-file = "relay-cert/relay.key"
-visitor-proxy-protocol = "v2"
-visitor-proxy-trusted-networks = ["127.0.0.0/8"]
+visitor-tcp-proxy-protocol = "v2"
+visitor-tcp-proxy-trusted-networks = ["127.0.0.0/8"]
 
 [[tunnel]]
 visitor-hostnames = ["app.example.test"]
@@ -1518,7 +1518,7 @@ backend = "tcp://__BACKEND_ADDRESS__"
 visitor-tls = "terminate"
 cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
-proxy-protocol = "v2"
+visitor-tcp-proxy-protocol = "v2"
 "#
         .replace("__BACKEND_ADDRESS__", &backend_address.to_string()),
     )
@@ -1744,6 +1744,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -1905,6 +1906,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -2051,6 +2053,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -2240,6 +2243,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -2373,6 +2377,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),

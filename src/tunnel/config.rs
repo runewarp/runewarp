@@ -27,7 +27,6 @@ const STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 pub(crate) const MAX_ENDPOINT_BIDI_STREAMS: u32 = 2;
 
 /// Bytes of outgoing datagrams one connection buffers.
-#[cfg(test)]
 pub(super) const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 
 /// Unidirectional streams each peer admits: the HTTP/3 control stream, both QPACK streams, and
@@ -115,7 +114,6 @@ fn base_transport_config() -> TransportConfig {
             .try_into()
             .expect("the fixed idle timeout should fit quinn's idle timeout type"),
     ));
-    #[cfg(test)]
     transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport_config
 }

@@ -3,10 +3,12 @@
 //! together, or nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
 use super::acme_hostnames::PreparedAcmeHostname;
+use super::forwarding::{Forwarding, LocalConfig};
 use super::{
     EndpointAcmeRuntimes, LiveServices, ServicesSnapshot, StaticRelays, prepare_acme_hostnames,
     validate_services,
@@ -23,6 +25,8 @@ use crate::{
 /// its address controller.
 pub(crate) struct EndpointConfigReloader {
     services: LiveServices,
+    /// Pins and peer Services, and in Static mode the Relays peers are reached through.
+    forwarding: Arc<Forwarding>,
     /// The Static address controller's input. `None` in Managed mode, where Control owns the
     /// Relay addresses.
     relays: Option<StaticRelays>,
@@ -37,6 +41,7 @@ pub(crate) struct EndpointConfigReloader {
 impl EndpointConfigReloader {
     pub(crate) fn new(
         services: LiveServices,
+        forwarding: Arc<Forwarding>,
         tls: ServiceTlsSources,
         acme: EndpointAcmeRuntimes,
         metrics: EndpointMetrics,
@@ -45,6 +50,7 @@ impl EndpointConfigReloader {
     ) -> Self {
         Self {
             services,
+            forwarding,
             relays: None,
             tls,
             acme,
@@ -128,7 +134,10 @@ impl EndpointConfigReloader {
             .into_iter()
             .filter(|hostname| !acme_running.contains(hostname.as_str()))
             .collect();
+        let peers_changed = self.running.peers.pins != candidate.config.peers.pins
+            || self.running.peers.services != candidate.config.peers.services;
         if changes.is_empty()
+            && !peers_changed
             && relay_changes.is_empty()
             && acme_added.is_empty()
             && acme_removed.is_empty()
@@ -161,13 +170,21 @@ impl EndpointConfigReloader {
             Ok(configs) => configs,
             Err(error) => return Some(self.reject(&error)),
         };
-        // Nothing fails past this point but a stopped controller, which is checked first so the
-        // Services and Relay addresses apply together.
-        if !relay_changes.is_empty()
-            && let Some(relays) = &self.relays
-            && !relays.replace(candidate.config.relay_addresses.clone())
-        {
-            return Some(self.reject("the Static address controller has stopped"));
+        // Pins, peer Services and Relay addresses apply whole or not at all, and before anything
+        // else, so a refusal leaves the running config. Nothing fails past this point.
+        let local = LocalConfig::of(&candidate.config);
+        let reloaded = match &self.relays {
+            Some(controller) if !relay_changes.is_empty() => {
+                if controller.is_stopped() {
+                    return Some(self.reject("the Static address controller has stopped"));
+                }
+                let relays = candidate.config.relay_addresses.clone();
+                self.forwarding.reload_static(local, relays, controller)
+            }
+            _ => self.forwarding.reload(local),
+        };
+        if let Err(error) = reloaded {
+            return Some(self.reject(&error.to_string()));
         }
         self.services
             .replace(ServicesSnapshot::new(services, configs));

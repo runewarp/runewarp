@@ -12,8 +12,8 @@ pub mod endpoint;
 pub mod environment;
 pub mod keys;
 mod overrides;
-#[cfg(test)]
 pub(crate) mod peers;
+pub use peers::EndpointPeers;
 mod preparation;
 pub mod relay;
 mod reload;
@@ -120,7 +120,6 @@ pub struct RelayConfig {
     pub visitor_proxy_trusted_networks: Vec<TrustedNetwork>,
     pub tunnels: Vec<RelayTunnelConfig>,
     /// The callers each entry of `tunnels` admits.
-    #[cfg(test)]
     pub(crate) callers: Vec<crate::relay::authorization::PeerPolicy>,
     pub control: Option<ControlConfig>,
     pub identity: Option<RelayIdentityConfig>,
@@ -184,8 +183,7 @@ pub struct EndpointConfig {
     pub identity_key: PathBuf,
     pub services: Vec<ServiceConfig>,
     /// What this Endpoint offers peers and reaches on them.
-    #[cfg(test)]
-    pub(crate) peers: peers::EndpointPeers,
+    pub peers: peers::EndpointPeers,
     /// Optional Endpoint ACME settings for Terminate-mode Services.
     pub acme: Option<EndpointAcmeConfig>,
     pub control: Option<ControlConfig>,
@@ -244,7 +242,6 @@ struct ValidatedRelayTunnel {
     settings: Option<RelayTunnelConfig>,
     public_hostnames: Vec<PublicHostnamePattern>,
     authorized_endpoint_identities: Vec<EndpointIdentity>,
-    #[cfg(test)]
     callers: crate::relay::authorization::PeerPolicy,
     item_label: Option<String>,
 }
@@ -711,7 +708,6 @@ fn validate_prepared_relay_config(
         messages.push(format!("{trusted_key} requires {proxy_key} = \"v2\""));
     }
 
-    #[cfg(test)]
     let mut callers = Vec::new();
     let validated_tunnels = if managed {
         // Name each `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item, since no file holds it.
@@ -738,27 +734,18 @@ fn validate_prepared_relay_config(
         }
         let validated = tunnels
             .into_iter()
-            .map(|tunnel| {
-                #[cfg(test)]
-                if role == ConfigRole::SharedRelay {
-                    return peers::validate_tunnel(tunnel, http_redirect_enabled, &mut messages);
-                }
-                validate_prepared_relay_tunnel(tunnel, true, http_redirect_enabled, &mut messages)
-            })
+            .map(|tunnel| peers::validate_tunnel(tunnel, http_redirect_enabled, &mut messages))
             .collect::<Vec<_>>();
         validate_unique_endpoint_identities(&validated, &mut messages);
         if let Some(hostname) = hostname.as_ref() {
             validate_unique_relay_hostnames(hostname, &validated, &mut messages);
         }
-        #[cfg(test)]
-        {
-            peers::validate_caller_total(&validated, &mut messages);
-            callers = validated
-                .iter()
-                .filter(|tunnel| tunnel.settings.is_some())
-                .map(|tunnel| tunnel.callers.clone())
-                .collect();
-        }
+        peers::validate_caller_total(&validated, &mut messages);
+        callers = validated
+            .iter()
+            .filter(|tunnel| tunnel.settings.is_some())
+            .map(|tunnel| tunnel.callers.clone())
+            .collect();
         validated
             .into_iter()
             .filter_map(|tunnel| tunnel.settings)
@@ -859,7 +846,6 @@ fn validate_prepared_relay_config(
             visitor_proxy_protocol,
             visitor_proxy_trusted_networks,
             tunnels: validated_tunnels,
-            #[cfg(test)]
             callers,
             control,
             identity,
@@ -882,8 +868,7 @@ pub(crate) fn validate_prepared_endpoint_config(
 ) -> Result<EndpointConfig, ConfigFileError> {
     let PreparedEndpointConfig {
         role,
-        #[cfg(test)]
-            peers: prepared_peers,
+        peers: prepared_peers,
         max_visitor_streams,
         graceful_shutdown_duration,
         metrics_listeners,
@@ -989,12 +974,10 @@ pub(crate) fn validate_prepared_endpoint_config(
         .collect::<Vec<_>>();
     // Malformed `--service` or `RUNEWARP_SERVICES` items already reported their own errors.
     let needs_service = service_count == 0 && !services_from_items;
-    #[cfg(test)]
     let needs_service = needs_service && prepared_peers.is_none();
     if needs_service {
         messages.push("at least one [[service]] entry is required".to_owned());
     }
-    #[cfg(test)]
     let (services, peers) = match prepared_peers {
         Some(prepared) => peers::validate(
             prepared,
@@ -1097,7 +1080,6 @@ pub(crate) fn validate_prepared_endpoint_config(
             relay_trust: relay_trust.expect("validated ca-file / trust"),
             identity_key: identity_key.expect("validated identity-key"),
             services,
-            #[cfg(test)]
             peers,
             acme: acme_config,
             control: control_config,
@@ -1271,8 +1253,7 @@ fn validate_prepared_relay_tunnel(
     let PreparedRelayTunnelConfig {
         visitor_hostnames,
         allow_hosts,
-        #[cfg(test)]
-            allow_peers: _,
+        allow_peers: _,
         http_redirect,
         visitor_networks,
         item_label,
@@ -1372,7 +1353,6 @@ fn validate_prepared_relay_tunnel(
         settings,
         public_hostnames: public_hostnames.values,
         authorized_endpoint_identities,
-        #[cfg(test)]
         callers: None,
         item_label,
     }
@@ -2100,7 +2080,6 @@ pub(crate) fn collect_endpoint_unknown_field_messages(
     endpoint: &toml::Table,
 ) -> Vec<String> {
     let mut messages = Vec::new();
-    #[cfg(test)]
     let endpoint = &peers::known_tables(role, endpoint, &mut messages);
 
     push_unknown_table_fields(
@@ -2184,12 +2163,10 @@ pub(crate) struct RawRelayConfig {
     /// Wide enough to report `0`, negative and oversized values as validation messages.
     pub(crate) http_redirect_https_port: Option<i64>,
     pub(crate) graceful_shutdown_duration: Option<String>,
+    #[serde(rename = "visitor-tcp-proxy-protocol")]
     pub(crate) visitor_proxy_protocol: Option<String>,
+    #[serde(rename = "visitor-tcp-proxy-trusted-networks")]
     pub(crate) visitor_proxy_trusted_networks: Option<Vec<String>>,
-    #[cfg(test)]
-    pub(crate) visitor_tcp_proxy_protocol: Option<String>,
-    #[cfg(test)]
-    pub(crate) visitor_tcp_proxy_trusted_networks: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) tunnel: Vec<RawRelayTunnelConfig>,
 }
@@ -2199,7 +2176,6 @@ pub(crate) struct RawRelayConfig {
 pub(crate) struct RawRelayTunnelConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) allow_hosts: Option<Vec<String>>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) http_redirect: Option<bool>,
     pub(crate) visitor_networks: Option<Vec<String>>,
@@ -2222,10 +2198,8 @@ pub(crate) struct RawEndpointConfig {
     pub(crate) acme: Option<RawAcmeConfig>,
     #[serde(default)]
     pub(crate) service: Vec<RawServiceConfig>,
-    #[cfg(test)]
     #[serde(default)]
     pub(crate) forward: Vec<peers::RawForwardConfig>,
-    #[cfg(test)]
     #[serde(default)]
     pub(crate) peers: std::collections::BTreeMap<String, String>,
 }
@@ -2235,36 +2209,21 @@ pub(crate) struct RawEndpointConfig {
 pub(crate) struct RawServiceConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<RawUrls>,
-    #[cfg(test)]
     pub(crate) name: Option<String>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) visitor_tls: Option<String>,
+    #[serde(rename = "visitor-tcp-proxy-protocol")]
     pub(crate) proxy_protocol: Option<String>,
-    #[cfg(test)]
-    pub(crate) visitor_tcp_proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
 }
 
-/// Backend or listen URLs as written: one, or in the contract with peers a list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    test,
-    derive(Deserialize),
-    serde(untagged, expecting = "expected a URL or a list of URLs")
-)]
+/// Backend or listen URLs as written: one or a list.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged, expecting = "expected a URL or a list of URLs")]
 pub(crate) enum RawUrls {
     One(String),
-    #[cfg(test)]
     Many(Vec<String>),
-}
-
-#[cfg(not(test))]
-impl<'de> Deserialize<'de> for RawUrls {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::One)
-    }
 }
 
 impl RawUrls {
@@ -2272,12 +2231,10 @@ impl RawUrls {
     fn parse_one(&self) -> Result<String, String> {
         match self {
             Self::One(url) => service_target::parse_service_target(url),
-            #[cfg(test)]
             Self::Many(_) => Err("must be one URL".to_owned()),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn all(&self) -> &[String] {
         match self {
             Self::One(url) => std::slice::from_ref(url),

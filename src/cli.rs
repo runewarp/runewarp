@@ -4,11 +4,13 @@ use std::marker::PhantomData;
 
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Subcommand};
 use runewarp::config::KeyKind;
+use runewarp::config::keys::{FORWARD_ITEMS, PEER_ITEMS};
 use runewarp::{ConfigFlags, ConfigRole};
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
   runewarp run
+  runewarp connect home/ssh
   runewarp identity init
   runewarp relay
   runewarp relay cert --hostname tunnel.example.com";
@@ -29,9 +31,14 @@ TARGET is tcp://HOST:PORT. Options are [[service]] keys: visitor-tls (passthroug
 or terminate: Runewarp terminates TLS and forwards plaintext TCP), proxy-protocol, cert-file,
 key-file. '*=TARGET' is the Catch-all Service: at most one, passthrough only, receiving
 hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'.
-RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
+RUNEWARP_SERVICES takes the same items separated by spaces or newlines. A Service for peers
+names itself: tcp://127.0.0.1:22,name=ssh,allow-peers=laptop takes no hostnames.
 
-Every flag except --service is a config.toml key: nested keys join with -, lists take one
+--forward takes LISTEN[,LISTEN]=PEER/SERVICE: a local tcp:// or udp:// listener (localhost by
+default) that reaches a peer's Service. --peer takes NAME=IDENTITY and names a peer's key.
+RUNEWARP_FORWARDS and RUNEWARP_PEERS take the same items separated by spaces or newlines.
+
+Every flag except --service, --forward and --peer is a config.toml key: nested keys join with -, lists take one
 comma-separated value, and --x/--no-x set a switch. Each also reads RUNEWARP_<KEY> (upper snake
 case); RUNEWARP_CONFIG mirrors --config. Precedence: flag, environment, config file, default.";
 
@@ -100,6 +107,8 @@ pub struct Cli {
 pub enum TopLevelCommand {
     /// Run the Endpoint runtime.
     Run(RunArgs),
+    /// Carry one TCP connection to a peer's Service on stdin and stdout.
+    Connect(ConnectArgs),
     /// Manage Endpoint identity.
     Identity(EndpointIdentityArgs),
     /// Operate the Relay runtime and setup commands.
@@ -121,6 +130,53 @@ pub struct RunArgs {
         help_heading = ConfigRole::Endpoint.items().group.heading()
     )]
     pub services: Vec<String>,
+    #[arg(
+        long = FORWARD_ITEMS.flag(),
+        value_name = FORWARD_ITEMS.value_name,
+        help = FORWARD_ITEMS.help,
+        help_heading = FORWARD_ITEMS.group.heading()
+    )]
+    pub forwards: Vec<String>,
+    #[arg(
+        long = PEER_ITEMS.flag(),
+        value_name = PEER_ITEMS.value_name,
+        help = PEER_ITEMS.help,
+        help_heading = PEER_ITEMS.group.heading()
+    )]
+    pub peers: Vec<String>,
+    #[command(flatten)]
+    pub keys: KeyFlags<EndpointKeys>,
+}
+
+const CONNECT_EXAMPLES: &str = "\
+Examples:
+  runewarp connect home/ssh
+  ssh -o ProxyCommand='runewarp connect home/ssh' home
+  runewarp connect --peer home=rw1... --relays relay.example.com home/ssh
+
+connect reads config.toml and the RUNEWARP_* environment like run, but hosts nothing and binds
+no listener: [[service]], [[forward]], [acme] and metrics-listeners are ignored there, and their
+flags are refused. It writes only the connection's bytes to stdout and exits nonzero on failure.";
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Carry one TCP connection to a peer's Service on stdin and stdout",
+    long_about = None,
+    before_help = RUN_HEADER,
+    after_help = CONNECT_EXAMPLES
+)]
+pub struct ConnectArgs {
+    /// The peer and its Service, such as home/ssh. PEER is a name from [peers] or Control's
+    /// directory, or an Endpoint identity.
+    #[arg(value_name = "PEER/SERVICE")]
+    pub target: String,
+    #[arg(
+        long = PEER_ITEMS.flag(),
+        value_name = PEER_ITEMS.value_name,
+        help = PEER_ITEMS.help,
+        help_heading = PEER_ITEMS.group.heading()
+    )]
+    pub peers: Vec<String>,
     #[command(flatten)]
     pub keys: KeyFlags<EndpointKeys>,
 }

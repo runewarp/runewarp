@@ -454,7 +454,7 @@ impl Running {
 async fn matching_peers_exchange_one_marker_before_data() {
     for role in BOTH_ROLES {
         let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
-        let mut running = Running::start(fixture.session(role).with_contract());
+        let mut running = Running::start(fixture.session(role));
         let applied = timeout(STEP, running.applied.recv())
             .await
             .expect("applied");
@@ -477,7 +477,7 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
     for markers in markers("accepted") {
         for role in BOTH_ROLES {
             let fixture = Fixture::start(Control::New(markers.clone())).await;
-            let mut running = Running::start(fixture.session(role).with_contract());
+            let mut running = Running::start(fixture.session(role));
             let applied = timeout(STEP, running.applied.recv()).await;
             assert!(applied.expect("applied").is_some(), "{role:?} {markers:?}");
         }
@@ -488,7 +488,7 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
         for role in BOTH_ROLES {
             let case = format!("{role:?} {markers:?}");
             let fixture = Fixture::start(Control::New(markers.clone())).await;
-            Running::start(fixture.session(role).with_contract())
+            Running::start(fixture.session(role))
                 .is_refused(&fixture, &case)
                 .await;
         }
@@ -499,7 +499,7 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
 async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
     for role in BOTH_ROLES {
         let fixture = Fixture::start(Control::Old).await;
-        let mut running = Running::start(fixture.session(role).with_contract());
+        let mut running = Running::start(fixture.session(role));
         running.is_refused(&fixture, "old Control").await;
         // The retry asks for the same contract again.
         let events = fixture.wait_for(Method::GET, 2).await;
@@ -515,23 +515,6 @@ async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
 }
 
 #[tokio::test]
-async fn an_old_core_is_refused_by_a_new_control() {
-    for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
-        // The session as it ships today.
-        Running::start(fixture.session(role))
-            .is_refused(&fixture, "old Core")
-            .await;
-        assert!(
-            fixture.seen(Method::GET)[0]
-                .headers
-                .get(CONTRACT_HEADER)
-                .is_none()
-        );
-    }
-}
-
-#[tokio::test]
 async fn the_marker_does_not_replace_the_session_id() {
     for ids in [
         vec![],
@@ -543,13 +526,9 @@ async fn the_marker_does_not_replace_the_session_id() {
     ] {
         let case = format!("{ids:?}");
         let fixture = Fixture::start(Control::NewWithSessionIds(ids)).await;
-        Running::start(
-            fixture
-                .session(ManagedSessionRole::Endpoint)
-                .with_contract(),
-        )
-        .is_refused(&fixture, &case)
-        .await;
+        Running::start(fixture.session(ManagedSessionRole::Endpoint))
+            .is_refused(&fixture, &case)
+            .await;
     }
 }
 
@@ -557,7 +536,7 @@ async fn the_marker_does_not_replace_the_session_id() {
 async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
     for role in BOTH_ROLES {
         let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
-        let _running = Running::start(fixture.session(role).with_contract());
+        let _running = Running::start(fixture.session(role));
         fixture.wait_for(Method::PUT, 1).await;
         fixture.end_downlinks();
         let reports = timeout(STEP, async {

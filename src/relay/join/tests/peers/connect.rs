@@ -169,7 +169,8 @@ pub(super) async fn talk(call: Call, request: &[u8]) -> Vec<u8> {
         .await
         .expect("connect");
     let (inner, _) = listener.accept().await.expect("accept");
-    let proxying = tokio::spawn(call.proxy(inner));
+    let (reader, writer) = inner.into_split();
+    let proxying = tokio::spawn(call.proxy(reader, writer));
     stdio.write_all(request).await.expect("sent");
     stdio.shutdown().await.expect("half-closed");
     let mut answer = Vec::new();
@@ -177,7 +178,10 @@ pub(super) async fn talk(call: Call, request: &[u8]) -> Vec<u8> {
         .await
         .expect("answered")
         .expect("read");
-    proxying.await.expect("proxy");
+    proxying
+        .await
+        .expect("proxy")
+        .expect("the flow ends cleanly");
     answer
 }
 

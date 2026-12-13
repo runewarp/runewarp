@@ -2674,7 +2674,10 @@ mod tests {
 
         // An unrelated update supersedes the snapshot; the hostname stays authorized.
         router
-            .replace_authorization(&relay_hostname("tunnel.example.test"), &tunnels)
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &crate::relay::authorization::without_peers(&tunnels),
+            )
             .await?;
         assert!(
             intake
@@ -3349,15 +3352,18 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
-                    public_hostnames: vec![public_hostname("other.example.test").into()],
-                    authorized_endpoint_identities: vec![
-                        endpoint_identity.endpoint_identity.clone(),
-                    ],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
+                        public_hostnames: vec![public_hostname("other.example.test").into()],
+                        authorized_endpoint_identities: vec![
+                            endpoint_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.streams_reset, 1);
@@ -4430,20 +4436,26 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(crate::TunnelId::parse("tunnel-b").unwrap()),
-                        public_hostnames: vec![public_hostname("b.example.test").into()],
-                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
-                    },
-                    RelayTunnelConfig {
-                        id: Some(crate::TunnelId::parse("tunnel-a").unwrap()),
-                        public_hostnames: vec![public_hostname("a.example.test").into()],
-                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(crate::TunnelId::parse("tunnel-b").unwrap()),
+                            public_hostnames: vec![public_hostname("b.example.test").into()],
+                            authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(crate::TunnelId::parse("tunnel-a").unwrap()),
+                            public_hostnames: vec![public_hostname("a.example.test").into()],
+                            authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;

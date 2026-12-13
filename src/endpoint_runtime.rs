@@ -297,7 +297,8 @@ where
         Arc::clone(&instance),
         local_bind_addr,
     );
-    let (controller, mut adapter) = AddressController::for_managed(factory);
+    let (controller, adapter) = AddressController::for_managed(factory);
+    let mut adapter = adapter.with_instance(&instance);
     let mut controller =
         controller.with_graceful_shutdown_duration(settings.graceful_shutdown_duration);
     let shutdown = controller.shutdown_handle();

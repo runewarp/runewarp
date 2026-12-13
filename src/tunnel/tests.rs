@@ -26,6 +26,7 @@ use super::control::{
     ControlMessage, ControlRead, KIND_CONTROL, kind_prefix, read_control, read_varint,
 };
 use super::events::{RelayRuntimeGeneration, TunnelEventState};
+use super::join::Availability;
 use super::{
     EndpointTunnel, RelayTunnel, TUNNEL_PATH, TunnelError, TunnelTiming,
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
@@ -313,7 +314,10 @@ impl RawRelay {
             .await
             .expect("CONNECT arrives")
             .expect("valid CONNECT");
-        let session = request.ok().await.expect("session accepted");
+        let session = request
+            .respond(ConnectResponse::default().with_protocol(TUNNEL_CONTRACT))
+            .await
+            .expect("session accepted");
         let (send, mut recv) = timeout(STEP, session.accept_bi())
             .await
             .expect("control stream arrives")
@@ -330,6 +334,40 @@ impl RawRelay {
     }
 }
 
+impl RawRelay {
+    /// Read the Endpoint's `join` and accept all of it.
+    async fn answer_join(&mut self) {
+        let ControlMessage::Join { offer, .. } = self.control.read_message().await else {
+            panic!("the Endpoint joins after the first snapshot");
+        };
+        self.control.send(&ControlMessage::Joined(offer)).await;
+    }
+}
+
+/// What a raw Endpoint offers and a production Endpoint offers by default.
+const VISITORS: Availability = Availability {
+    visitor: true,
+    peer: false,
+};
+
+// Spelled out here, so a change to what goes on the wire fails these tests.
+const TUNNEL_CONTRACT: &str = "runewarp-tunnel.1";
+
+/// The raw CONNECT answer to an Endpoint offering `protocols`.
+async fn connect_offering(
+    connection: quinn::Connection,
+    protocols: &[&str],
+) -> Result<web_transport_quinn::Session, web_transport_quinn::ClientError> {
+    let request = ConnectRequest::new(tunnel_url(RELAY_NAME, TUNNEL_PATH))
+        .with_protocols(protocols.iter().map(|protocol| (*protocol).to_owned()));
+    timeout(
+        STEP,
+        web_transport_quinn::Session::connect(connection, request),
+    )
+    .await
+    .expect("CONNECT answered")
+}
+
 /// A raw Endpoint peer: an open session and control stream, kind already written.
 struct RawEndpoint {
     session: web_transport_quinn::Session,
@@ -338,13 +376,14 @@ struct RawEndpoint {
 
 impl RawEndpoint {
     async fn connect(connection: quinn::Connection) -> Self {
-        let session = timeout(
-            STEP,
-            web_transport_quinn::Session::connect(connection, tunnel_url(RELAY_NAME, TUNNEL_PATH)),
-        )
-        .await
-        .expect("CONNECT answered")
-        .expect("session accepted");
+        let session = connect_offering(connection, &[TUNNEL_CONTRACT])
+            .await
+            .expect("session accepted");
+        Self::open(session).await
+    }
+
+    /// Open the control stream on an accepted `session`.
+    async fn open(session: web_transport_quinn::Session) -> Self {
         let (mut send, recv) = session.open_bi().await.expect("control stream");
         send.write_all(&kind_prefix(KIND_CONTROL))
             .await
@@ -355,13 +394,41 @@ impl RawEndpoint {
         }
     }
 
-    /// Connect and read the Relay's first snapshot.
+    /// Connect, read the Relay's first snapshot and join offering to host Visitors.
     async fn joined(connection: quinn::Connection) -> (Self, TunnelEventState) {
         let mut endpoint = Self::connect(connection).await;
-        let ControlMessage::Snapshot(state) = endpoint.control.read_message().await else {
+        let state = endpoint.join_first().await;
+        (endpoint, state)
+    }
+
+    /// Read the Relay's first snapshot and join its generation.
+    async fn join_first(&mut self) -> TunnelEventState {
+        let ControlMessage::Snapshot(state) = self.control.read_message().await else {
             panic!("the first Relay message is a snapshot");
         };
-        (endpoint, state)
+        self.join(state.relay_generation).await;
+        state
+    }
+
+    /// Join `generation` offering to host Visitors, and read the acknowledgement past any
+    /// snapshots.
+    async fn join(&mut self, generation: RelayRuntimeGeneration) {
+        self.control
+            .send(&ControlMessage::Join {
+                generation,
+                offer: VISITORS,
+            })
+            .await;
+        loop {
+            match self.control.read_message().await {
+                ControlMessage::Joined(effective) => {
+                    assert_eq!(effective, VISITORS);
+                    return;
+                }
+                ControlMessage::Snapshot(_) => {}
+                other => panic!("expected the join acknowledgement, got {other:?}"),
+            }
+        }
     }
 }
 
@@ -382,6 +449,7 @@ async fn endpoint_against_raw_relay(
     });
     let mut relay = RawRelay::accept(relay_connection).await;
     relay.control.send(first).await;
+    relay.answer_join().await;
     let endpoint = timeout(STEP, endpoint)
         .await
         .expect("Endpoint establishes")
@@ -413,21 +481,27 @@ fn draft02_settings() -> Settings {
     settings
 }
 
-/// A HEADERS frame carrying a WebTransport CONNECT to `url`.
+/// A HEADERS frame carrying a WebTransport CONNECT to `url` under the Tunnel contract.
 fn connect_frame(url: url::Url) -> Vec<u8> {
     let mut frame = Vec::new();
     ConnectRequest::new(url)
+        .with_protocol(TUNNEL_CONTRACT)
         .encode(&mut frame)
         .expect("valid CONNECT");
     frame
 }
 
-/// A HEADERS frame carrying a CONNECT response with `status`.
+/// A HEADERS frame carrying a CONNECT response with `status`, selecting the Tunnel contract on
+/// success.
 fn response_frame(status: http::StatusCode) -> Vec<u8> {
     let mut frame = Vec::new();
-    ConnectResponse::new(status)
-        .encode(&mut frame)
-        .expect("valid response");
+    let response = ConnectResponse::new(status);
+    let response = if status.is_success() {
+        response.with_protocol(TUNNEL_CONTRACT)
+    } else {
+        response
+    };
+    response.encode(&mut frame).expect("valid response");
     frame
 }
 
@@ -538,6 +612,43 @@ async fn raw_control_line(
     timeout(STEP, read_control(recv, line))
         .await
         .expect("control line arrives")
+}
+
+/// As a raw Relay on raw streams: read the Endpoint's `join` and accept all of it.
+async fn raw_answer_join(send: &mut quinn::SendStream, recv: &mut BufReader<quinn::RecvStream>) {
+    let mut line = Vec::new();
+    let ControlRead::Message(ControlMessage::Join { offer, .. }) =
+        raw_control_line(recv, &mut line).await
+    else {
+        panic!("the Endpoint joins after the first snapshot");
+    };
+    send.write_all(&ControlMessage::Joined(offer).encode())
+        .await
+        .expect("joined");
+}
+
+/// As a raw Endpoint on raw streams: read the first snapshot, join offering to host Visitors and
+/// read the acknowledgement. Returns the snapshot.
+async fn raw_join(
+    send: &mut quinn::SendStream,
+    recv: &mut BufReader<quinn::RecvStream>,
+) -> TunnelEventState {
+    let mut line = Vec::new();
+    let ControlRead::Message(ControlMessage::Snapshot(state)) =
+        raw_control_line(recv, &mut line).await
+    else {
+        panic!("the first Relay message is a snapshot");
+    };
+    let join = ControlMessage::Join {
+        generation: state.relay_generation,
+        offer: VISITORS,
+    };
+    send.write_all(&join.encode()).await.expect("join");
+    assert!(matches!(
+        raw_control_line(recv, &mut line).await,
+        ControlRead::Message(ControlMessage::Joined(VISITORS))
+    ));
+    state
 }
 
 #[tokio::test]
@@ -712,6 +823,7 @@ async fn only_a_snapshot_passes_the_gate_and_unknown_lines_are_ignored() {
         .write(b"{\"type\":\"keepalive\",\"extra\":1}\n")
         .await;
     relay.control.send(&current(generation)).await;
+    relay.answer_join().await;
     let endpoint = timeout(STEP, endpoint)
         .await
         .expect("establishes")

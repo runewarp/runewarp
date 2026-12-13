@@ -14,9 +14,7 @@ use super::keys::ConfigRole;
 pub(crate) struct ServiceItem {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: RawUrls,
-    #[cfg(test)]
     pub(crate) name: Option<String>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) visitor_tls: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
@@ -32,22 +30,15 @@ const SHAPE: ItemShape = ItemShape {
 
 /// Splits one item. The error is the reason alone; callers name the flag or variable and item.
 pub(crate) fn parse_service_item(role: ConfigRole, item: &str) -> Result<ServiceItem, String> {
-    #[cfg(test)]
-    if role == ConfigRole::SharedEndpoint {
-        // A URL first means no hostnames: a Service for peers alone.
-        let first = item.split([',', '=']).next().unwrap_or_default();
-        let parsed = if first.contains("://") {
-            super::compact_item::parse_unnamed_item(item, role.items().options)?
-        } else {
-            parse_named(role, item)?
-        };
-        let backend = RawUrls::Many(parsed.values.clone());
-        return Ok(service(role, parsed, backend));
-    }
-    let parsed = parse_named(role, item)?;
-    let [backend] = <[String; 1]>::try_from(parsed.values.clone())
-        .map_err(|_| "target lists are reserved for future use; give one target".to_owned())?;
-    Ok(service(role, parsed, RawUrls::One(backend)))
+    // A URL first means no hostnames: a Service for peers alone.
+    let first = item.split([',', '=']).next().unwrap_or_default();
+    let parsed = if first.contains("://") {
+        super::compact_item::parse_unnamed_item(item, role.items().options)?
+    } else {
+        parse_named(role, item)?
+    };
+    let backend = RawUrls::Many(parsed.values.clone());
+    Ok(service(role, parsed, backend))
 }
 
 fn parse_named(role: ConfigRole, item: &str) -> Result<CompactItem, String> {
@@ -69,9 +60,7 @@ fn service(role: ConfigRole, parsed: CompactItem, backend: RawUrls) -> ServiceIt
     };
     ServiceItem {
         backend,
-        #[cfg(test)]
         name: text("name"),
-        #[cfg(test)]
         allow_peers: parsed.list("allow-peers"),
         visitor_tls: text("visitor-tls"),
         proxy_protocol: text(role.service_proxy_key()),

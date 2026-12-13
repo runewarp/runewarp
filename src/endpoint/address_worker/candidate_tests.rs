@@ -95,7 +95,6 @@ impl FakeConnection {
             configured_relay_addr: "tunnel.example.test:443".to_owned(),
             resolved_relay_addr: None,
             hints,
-            generation: crate::tunnel::RelayRuntimeGeneration::generate(),
             run: Box::new(move |shutdown| {
                 Box::pin(async move {
                     connection.started.store(true, Ordering::SeqCst);
@@ -599,7 +598,10 @@ async fn static_readiness_fires_once_across_a_join_and_handover() {
 
 async fn apply(adapter: &mut crate::EndpointAssignmentAdapter, addresses: Vec<RelayAddress>) {
     adapter
-        .apply(EndpointManagedInput { relays: addresses })
+        .apply(EndpointManagedInput {
+            relays: addresses,
+            peers: Vec::new(),
+        })
         .await
         .expect("apply ok");
 }

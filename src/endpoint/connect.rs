@@ -16,10 +16,16 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::links::{Authenticate, AuthenticateError, reported_relays};
-use super::peer::{FlowError, PeerAuthenticator, PeerLink, Selected, TcpFlow};
-use crate::managed_session::{RoleState, StateFields};
+use super::peer::{
+    Bindings, FlowError, PeerAuthenticator, PeerLink, Retire, Selected, Services, TargetName,
+    TcpFlow,
+};
+use crate::managed_session::{
+    ApplyError, EndpointManagedInput, InputError, ManagedSessionLimits, RoleAdapter, RoleState,
+    StateFields, parse_endpoint_input,
+};
 use crate::tunnel::{Availability, Contexts, LINK_SETUP_BUDGET, RelayRuntimeGeneration};
-use crate::{EndpointIdentity, RelayAddress};
+use crate::{EndpointConfig, EndpointIdentity, RelayAddress};
 
 /// One joined, caller-only Tunnel connection. Dropping it closes the connection.
 pub(crate) struct Joined {
@@ -89,12 +95,18 @@ impl Call {
         &self.linked.address
     }
 
-    /// Carry `stdio` over the flow until both directions finish, then close the connection.
-    pub(crate) async fn proxy(self, stdio: tokio::net::TcpStream) {
-        self.flow.proxy(stdio, &self.linked.link).await;
+    /// Carry `reader` and `writer` over the flow until both directions finish, then close the
+    /// connection. An error means a direction failed, such as the host resetting the flow.
+    pub(crate) async fn proxy<R, W>(self, reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        self.flow.proxy(reader, writer, &self.linked.link).await
     }
 
     /// The code the host reset the flow with, if it refused it.
+    #[cfg(test)]
     pub(crate) async fn reset_code(self) -> Option<u32> {
         self.flow.reset_code().await
     }
@@ -150,6 +162,111 @@ impl RoleState for CallRelays {
 
     fn changed(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.changed.notified())
+    }
+}
+
+/// Nothing a one-shot call holds outlives it, so leaving a key ends no other links.
+struct NoLinks;
+
+impl Retire for NoLinks {
+    fn retire(&self, _key: &EndpointIdentity) {}
+}
+
+/// The Managed role of a `runewarp connect` process: each revision assigns its Relay addresses and
+/// directory, and it reports its own call alone.
+pub(crate) struct CallRole {
+    relays: Arc<CallRelays>,
+    bindings: Arc<Bindings>,
+    /// Set by the first revision this process applied.
+    fresh: watch::Sender<bool>,
+}
+
+impl RoleAdapter for CallRole {
+    type Input = EndpointManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<EndpointManagedInput, InputError> {
+        parse_endpoint_input(input, limits)
+    }
+
+    async fn apply(&mut self, input: EndpointManagedInput) -> Result<(), ApplyError> {
+        self.relays.assign(input.relays);
+        self.bindings.apply_managed(input.peers);
+        self.fresh.send_replace(true);
+        Ok(())
+    }
+
+    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
+        Some(self.relays.clone())
+    }
+}
+
+/// One `runewarp connect` invocation: its target, the Relay addresses it may try and the pins that
+/// resolve the target. A Managed one waits for its own session's first revision.
+pub(crate) struct OneShot {
+    target: TargetName,
+    relays: Arc<CallRelays>,
+    bindings: Arc<Bindings>,
+    fresh: watch::Receiver<bool>,
+}
+
+impl OneShot {
+    /// The call `config` names, and in Managed mode the role its session applies revisions to.
+    pub(crate) fn configured(config: &EndpointConfig) -> Option<(Self, Option<CallRole>)> {
+        let target = config.peers.call.clone()?;
+        let managed = config.admission == crate::EndpointAdmission::Managed;
+        let relays = match managed {
+            true => Vec::new(),
+            false => config.relay_addresses.clone(),
+        };
+        let services = Services::new(Vec::new(), Arc::new(tokio::sync::Semaphore::new(1)));
+        let bindings = Bindings::start(
+            config.peers.pins.clone(),
+            Vec::new(),
+            std::slice::from_ref(&target.peer),
+            services,
+            Arc::new(NoLinks),
+        );
+        let (applied, fresh) = watch::channel(!managed);
+        let one_shot = Self {
+            target,
+            relays: CallRelays::new(relays),
+            bindings: Arc::new(bindings),
+            fresh,
+        };
+        let role = managed.then(|| CallRole {
+            relays: one_shot.relays.clone(),
+            bindings: one_shot.bindings.clone(),
+            fresh: applied,
+        });
+        Some((one_shot, role))
+    }
+
+    /// Wait for this process's own input, then open the call's one flow.
+    pub(crate) async fn call(
+        &self,
+        dial: &impl Dial,
+        authenticator: Arc<PeerAuthenticator>,
+    ) -> Result<Call, CallError> {
+        let mut fresh = self.fresh.clone();
+        if fresh.wait_for(|fresh| *fresh).await.is_err() {
+            return Err(CallError::Exhausted);
+        }
+        let TargetName { peer, service } = &self.target;
+        let pin = self
+            .bindings
+            .target(peer, service)
+            .ok_or(CallError::Unresolved)?;
+        call(
+            self.relays.clone(),
+            pin.binding,
+            service,
+            dial,
+            authenticator,
+        )
+        .await
     }
 }
 

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::tests::{IDENTITY_A, IDENTITY_B, default_limits, indexed_identity_text};
-use super::{InputError, parse_shared_endpoint_input, parse_shared_relay_input};
+use super::{InputError, parse_endpoint_input, parse_relay_input};
 use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 fn tunnels(tunnels: Value) -> String {
@@ -15,14 +15,14 @@ fn keys(range: std::ops::Range<usize>) -> Vec<String> {
 }
 
 fn relay_rejection(input: &str) -> String {
-    match parse_shared_relay_input(input, &default_limits()) {
+    match parse_relay_input(input, &default_limits()) {
         Err(InputError::InvalidShape(reason)) => reason,
         other => panic!("{input}: {other:?}"),
     }
 }
 
 fn endpoint_rejection(input: &str) -> String {
-    match parse_shared_endpoint_input(input, &default_limits()) {
+    match parse_endpoint_input(input, &default_limits()) {
         Err(InputError::InvalidShape(reason)) => reason,
         other => panic!("{input}: {other:?}"),
     }
@@ -35,7 +35,7 @@ fn omitted_empty_and_listed_callers_stay_apart() {
         {"id": "none", "visitor_hostnames": ["b.example.test"], "allow_hosts": keys(1..2), "allow_peers": []},
         {"id": "two", "allow_hosts": keys(2..3), "allow_peers": [IDENTITY_A, IDENTITY_B]},
     ]));
-    let parsed = parse_shared_relay_input(&input, &default_limits()).expect("valid");
+    let parsed = parse_relay_input(&input, &default_limits()).expect("valid");
     let callers: Vec<Option<Vec<String>>> = parsed
         .tunnels
         .iter()
@@ -146,7 +146,7 @@ fn a_key_calls_several_tunnels_but_hosts_one() {
         {"id": "t1", "allow_hosts": [IDENTITY_A], "allow_peers": [IDENTITY_B, IDENTITY_A]},
         {"id": "t2", "allow_hosts": [IDENTITY_B], "allow_peers": [IDENTITY_A, IDENTITY_B]},
     ]));
-    parse_shared_relay_input(&input, &default_limits()).expect("calling is not hosting");
+    parse_relay_input(&input, &default_limits()).expect("calling is not hosting");
     let input = tunnels(json!([
         {"id": "t1", "allow_hosts": [IDENTITY_A], "allow_peers": []},
         {"id": "t2", "allow_hosts": [IDENTITY_A], "allow_peers": []},
@@ -159,11 +159,10 @@ fn caller_limits_count_each_tunnel_and_key_once() {
     let tunnel = |index: usize, callers: Vec<String>| json!({"id": format!("t{index}"), "allow_hosts": [indexed_identity_text(100_000 + index)], "allow_peers": callers});
     // 256 keys, each given twice.
     let twice = [keys(0..256), keys(0..256)].concat();
-    let parsed =
-        parse_shared_relay_input(&tunnels(json!([tunnel(0, twice)])), &default_limits()).unwrap();
+    let parsed = parse_relay_input(&tunnels(json!([tunnel(0, twice)])), &default_limits()).unwrap();
     assert_eq!(parsed.tunnels[0].1.as_ref().map(Vec::len), Some(256));
     assert_eq!(
-        parse_shared_relay_input(
+        parse_relay_input(
             &tunnels(json!([tunnel(0, keys(0..257))])),
             &default_limits()
         )
@@ -177,9 +176,9 @@ fn caller_limits_count_each_tunnel_and_key_once() {
 
     // The same 256 keys on 64 Tunnels are 16,384 grants.
     let full: Vec<Value> = (0..64).map(|index| tunnel(index, keys(0..256))).collect();
-    parse_shared_relay_input(&tunnels(json!(full)), &default_limits()).expect("at the total");
+    parse_relay_input(&tunnels(json!(full)), &default_limits()).expect("at the total");
     let over: Vec<Value> = full.into_iter().chain([tunnel(64, keys(0..1))]).collect();
-    let error = parse_shared_relay_input(&tunnels(json!(over)), &default_limits()).unwrap_err();
+    let error = parse_relay_input(&tunnels(json!(over)), &default_limits()).unwrap_err();
     assert_eq!(
         error.to_string(),
         "input allow-peers-total limit exceeded: value=16385 max=16384"
@@ -189,7 +188,7 @@ fn caller_limits_count_each_tunnel_and_key_once() {
 #[test]
 fn an_omitted_directory_is_an_empty_one() {
     for input in [r#"{"relays":[]}"#, r#"{"relays":[],"peers":{}}"#] {
-        let parsed = parse_shared_endpoint_input(input, &default_limits()).expect("valid");
+        let parsed = parse_endpoint_input(input, &default_limits()).expect("valid");
         assert!(parsed.relays.is_empty());
         assert!(parsed.peers.is_empty());
     }
@@ -198,7 +197,7 @@ fn an_omitted_directory_is_an_empty_one() {
         "peers": {"home": IDENTITY_A, "nas-2": IDENTITY_B, "office": IDENTITY_A},
         "later": {"x": null},
     });
-    let parsed = parse_shared_endpoint_input(&input.to_string(), &default_limits()).expect("valid");
+    let parsed = parse_endpoint_input(&input.to_string(), &default_limits()).expect("valid");
     let relays: Vec<_> = parsed
         .relays
         .iter()
@@ -258,14 +257,13 @@ fn the_directory_holds_4096_names_within_its_own_limit() {
             .collect();
         json!({"relays": [], "peers": peers}).to_string()
     };
-    let parsed =
-        parse_shared_endpoint_input(&directory(4_096), &default_limits()).expect("at the limit");
+    let parsed = parse_endpoint_input(&directory(4_096), &default_limits()).expect("at the limit");
     assert_eq!(parsed.peers.len(), 4_096);
     // Far below the byte limit, so only the count ends the session.
     let over = directory(4_097);
     assert!(over.len() < ManagedSessionLimits::default().max_snapshot_bytes / 8);
     assert_eq!(
-        parse_shared_endpoint_input(&over, &default_limits())
+        parse_endpoint_input(&over, &default_limits())
             .unwrap_err()
             .to_string(),
         "input peers limit exceeded: value=4097 max=4096"

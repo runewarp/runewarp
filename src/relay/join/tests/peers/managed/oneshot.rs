@@ -23,16 +23,16 @@ struct CallRole {
 }
 
 impl RoleAdapter for CallRole {
-    type Input = SharedEndpointInput;
+    type Input = EndpointManagedInput;
 
     fn parse_input(
         input: &str,
         limits: &ManagedSessionLimits,
-    ) -> Result<SharedEndpointInput, InputError> {
-        parse_shared_endpoint_input(input, limits)
+    ) -> Result<EndpointManagedInput, InputError> {
+        parse_endpoint_input(input, limits)
     }
 
-    async fn apply(&mut self, input: SharedEndpointInput) -> Result<(), ApplyError> {
+    async fn apply(&mut self, input: EndpointManagedInput) -> Result<(), ApplyError> {
         self.relays.assign(input.relays);
         self.bindings.apply_managed(input.peers);
         self.fresh.send_replace(true);

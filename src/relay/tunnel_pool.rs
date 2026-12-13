@@ -23,7 +23,6 @@ struct PoolMember {
     lifecycle: MemberLifecycle,
 }
 
-#[cfg(test)]
 impl PoolMember {
     fn hosts(&self, identity: &EndpointIdentity) -> bool {
         self.endpoint_identity == *identity && self.connection.accepts_peers()
@@ -181,7 +180,6 @@ pub(crate) struct TakenPoolMember {
 }
 
 impl TakenPoolMember {
-    #[cfg(test)]
     pub(crate) fn connection(&self) -> &RelayTunnel {
         &self.connection
     }
@@ -239,7 +237,6 @@ impl TunnelPool {
 
     /// Joined connections that host nothing. They belong to no Tunnel, so only the session budget
     /// they share with every host bounds them.
-    #[cfg(test)]
     pub(crate) fn callers(admission: TunnelConnectionAdmission, metrics: RelayMetrics) -> Self {
         Self {
             max_members: usize::MAX,
@@ -285,7 +282,6 @@ impl TunnelPool {
     /// The least active connection that hosts links to exactly `identity`. One that let an offer
     /// time out comes after those that did not. One that cannot carry another link comes last, so
     /// that the caller still learns why.
-    #[cfg(test)]
     pub(crate) async fn select_host(
         &self,
         identity: &EndpointIdentity,
@@ -305,7 +301,6 @@ impl TunnelPool {
     }
 
     /// The least active other connection worth offering a link that `tried` left unanswered.
-    #[cfg(test)]
     pub(crate) async fn select_other_host(
         &self,
         tried: &SelectedTunnelConnection,
@@ -314,7 +309,6 @@ impl TunnelPool {
     }
 
     /// Whether [`Self::select_other_host`] would find one now. It takes no turn.
-    #[cfg(test)]
     pub(crate) async fn has_other_host(&self, tried: &SelectedTunnelConnection) -> bool {
         let members = self.members.read().await;
         members.iter().any(|member| member.replaces(tried))
@@ -485,7 +479,6 @@ impl TunnelPool {
     }
 
     /// Remove `connection`'s membership without closing it.
-    #[cfg(test)]
     pub(crate) async fn take_member(
         &self,
         connection: &Arc<RelayTunnel>,
@@ -508,7 +501,6 @@ impl TunnelPool {
     }
 
     /// Whether `connection` is a member here.
-    #[cfg(test)]
     pub(crate) async fn has_member(&self, connection: &Arc<RelayTunnel>) -> bool {
         self.members
             .read()
@@ -519,7 +511,6 @@ impl TunnelPool {
 
     /// Move `connection` here from `other` if it is a member there and another member fits under
     /// this pool's limit. Returns whether it moved.
-    #[cfg(test)]
     pub(crate) async fn adopt_from(&self, other: &Self, connection: &Arc<RelayTunnel>) -> bool {
         // Held throughout, so that several moves at once share the room there is.
         let mut members = self.members.write().await;

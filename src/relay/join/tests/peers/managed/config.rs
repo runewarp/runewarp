@@ -83,7 +83,7 @@ async fn config_files_alone_carry_both_transports_between_static_processes() {
     let relay = relay
         .resolve(crate::config::peers::relay_tests::shared())
         .expect("valid config");
-    let relay = Arc::new(Harness::new(&relay.shared_tunnels()));
+    let relay = Arc::new(Harness::new(&relay.tunnel_policies()));
     let network = Network::default();
     network.serve("r.example.test", &[&relay]);
 
@@ -102,9 +102,8 @@ async fn config_files_alone_carry_both_transports_between_static_processes() {
     let site = Site::new();
     site.write("");
     let mut args = run();
-    let shared = args.shared.get_or_insert_default();
-    shared.peers = vec![format!("home={home}")];
-    shared.forwards = vec![format!("tcp://:{port},udp://localhost:{port}=home/both")];
+    args.peers = vec![format!("home={home}")];
+    args.forwards = vec![format!("tcp://:{port},udp://localhost:{port}=home/both")];
     let config = site.source(args).resolve().expect("valid config");
     let (calling, _relays) = fixed(
         &laptop_key,
@@ -146,7 +145,7 @@ async fn one_taken_address_leaves_every_forward_unbound() {
     site.write("");
     let mut args = run();
     let target = format!("{}/ssh", key().endpoint_identity);
-    args.shared.get_or_insert_default().forwards = vec![
+    args.forwards = vec![
         format!("tcp://:{first},udp://:{first}={target}"),
         format!("udp://:{second}={target}"),
     ];

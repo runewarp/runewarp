@@ -26,8 +26,8 @@ use crate::{
 pub(crate) struct PreparedEndpointConfig {
     /// Which contract the config follows.
     pub(crate) role: ConfigRole,
-    /// What the contract with peers adds; always set under it.
-    #[cfg(test)]
+    /// Pins and Forwards, before validation. `None` only for a config read without its
+    /// command line, which never resolves.
     pub(crate) peers: Option<crate::config::peers::PreparedPeers>,
     pub(crate) max_visitor_streams: usize,
     pub(crate) graceful_shutdown_duration: String,
@@ -65,9 +65,7 @@ pub(crate) struct PreparedEndpointConfig {
 pub(crate) struct PreparedEndpointServiceConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<RawUrls>,
-    #[cfg(test)]
     pub(crate) name: Option<String>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) visitor_tls: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
@@ -154,8 +152,8 @@ pub(crate) fn prepare_selected_endpoint_config(
         }
     };
     let role = runtime.role();
-    #[cfg(test)]
-    let (runtime, layer) = &mut crate::config::peers::Layer::take(&mut document, runtime);
+    let (runtime, layer) = crate::config::peers::Layer::take(&mut document, runtime);
+    let runtime = &runtime;
     // `--service` or `RUNEWARP_SERVICES` replaces the file's Services before any check, so the
     // shadowed list is never validated, even when it would not deserialize.
     let services = take_items_override(
@@ -170,19 +168,11 @@ pub(crate) fn prepare_selected_endpoint_config(
     let parse_path = path.clone().unwrap_or_else(|| PathBuf::from("."));
     let raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
-    #[cfg(test)]
     let (pins, forwards) = (raw.peers.clone(), raw.forward.clone());
 
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
-    let missing_services = services.is_none().then_some(
-        "--service or RUNEWARP_SERVICES is required when no endpoint config is selected",
-    );
-    #[cfg(test)]
-    let missing_services = match &*layer {
-        Some(layer) => layer.missing(services.is_some()),
-        None => missing_services,
-    };
+    let missing_services = layer.missing(services.is_some());
     if path.is_none() && (missing_dialing || missing_services.is_some()) {
         let mut messages = applied.messages;
         if missing_dialing {
@@ -211,10 +201,7 @@ pub(crate) fn prepare_selected_endpoint_config(
         services.record(&mut prepared.overrides);
         apply_service_items(role, &mut prepared, services.items);
     }
-    #[cfg(test)]
-    if let Some(layer) = layer.take() {
-        layer.apply(&mut prepared, pins, forwards);
-    }
+    layer.apply(&mut prepared, pins, forwards);
     prepared.create_missing_identity_key = true;
     Ok(prepared)
 }
@@ -235,9 +222,7 @@ fn apply_service_items(
                 Ok(service) => Some(PreparedEndpointServiceConfig {
                     visitor_hostnames: service.visitor_hostnames,
                     backend: Some(service.backend),
-                    #[cfg(test)]
                     name: service.name,
-                    #[cfg(test)]
                     allow_peers: service.allow_peers,
                     visitor_tls: service.visitor_tls,
                     proxy_protocol: service.proxy_protocol,
@@ -309,7 +294,6 @@ fn prepare_raw_endpoint_config_with_defaults(
 
     PreparedEndpointConfig {
         role: ConfigRole::Endpoint,
-        #[cfg(test)]
         peers: None,
         max_visitor_streams: raw
             .max_visitor_streams
@@ -354,19 +338,10 @@ fn prepare_endpoint_service(
     raw: RawServiceConfig,
     config_dir: &Path,
 ) -> PreparedEndpointServiceConfig {
-    #[cfg(test)]
-    let raw = RawServiceConfig {
-        proxy_protocol: raw
-            .proxy_protocol
-            .or(raw.visitor_tcp_proxy_protocol.clone()),
-        ..raw
-    };
     PreparedEndpointServiceConfig {
         visitor_hostnames: raw.visitor_hostnames,
         backend: raw.backend,
-        #[cfg(test)]
         name: raw.name,
-        #[cfg(test)]
         allow_peers: raw.allow_peers,
         visitor_tls: raw.visitor_tls,
         item_label: None,
@@ -540,7 +515,7 @@ mod tests {
         );
         assert_eq!(
             prepared.services[0].backend,
-            Some(RawUrls::One("tcp://backend.internal:443".to_owned()))
+            Some(RawUrls::Many(vec!["tcp://backend.internal:443".to_owned()]))
         );
         Ok(())
     }
@@ -580,7 +555,6 @@ mod tests {
                     allow_peers: None,
                     visitor_tls: Some("terminate".to_owned()),
                     proxy_protocol: None,
-                    visitor_tcp_proxy_protocol: None,
                     cert_file: None,
                     key_file: None,
                 }],

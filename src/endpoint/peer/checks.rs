@@ -192,6 +192,7 @@ pub(super) enum Step {
 }
 
 /// What one end of a link did so far.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CheckTally {
     /// Challenges sent.
@@ -327,6 +328,7 @@ impl Checks {
         self.proven_both && matches!(self.health, Health::Ready | Health::Proving)
     }
 
+    #[cfg(test)]
     pub(super) fn tally(&self) -> CheckTally {
         CheckTally {
             challenges: self.challenges,

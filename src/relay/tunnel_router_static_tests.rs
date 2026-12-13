@@ -46,7 +46,10 @@ async fn replace(
     tunnels: &[RelayTunnelConfig],
 ) -> io::Result<StaticAuthorizationChange> {
     router
-        .replace_static_authorization(&relay_hostname(), tunnels)
+        .replace_static_authorization(
+            &relay_hostname(),
+            &crate::relay::authorization::without_peers(tunnels),
+        )
         .await
 }
 

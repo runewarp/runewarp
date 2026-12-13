@@ -29,7 +29,6 @@ impl ListenerBindTarget {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn implicit_default(address: SocketAddr) -> Self {
         Self {
             address,

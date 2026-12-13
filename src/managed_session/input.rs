@@ -13,17 +13,18 @@ use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 
 use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
+use crate::relay::authorization::PeerPolicy;
 use crate::tunnel::RelayRuntimeGeneration;
-use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
-#[cfg(test)]
 use crate::{
-    ParseEndpointIdentityError, endpoint::peer::valid_alias, relay::authorization::PeerPolicy,
+    EndpointIdentity, ParseEndpointIdentityError, PublicHostnamePattern, RelayAddress, TunnelId,
+    endpoint::peer::valid_alias,
 };
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayManagedInput {
-    pub tunnels: Vec<RelayTunnelConfig>,
+    /// Each Tunnel with its `allow_peers`. A Tunnel may admit Visitors, peers or both.
+    pub tunnels: Vec<(RelayTunnelConfig, PeerPolicy)>,
     /// Replacement hint to advertise on Tunnel event streams; `None` clears it.
     pub replacement_generation: Option<RelayRuntimeGeneration>,
     /// Start the one-way drain. `false` or absent leaves the Relay as it is.
@@ -34,24 +35,9 @@ pub struct RelayManagedInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointManagedInput {
     pub relays: Vec<RelayAddress>,
-}
-
-/// [`RelayManagedInput`] whose Tunnels may admit peers.
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SharedRelayInput {
-    pub(crate) tunnels: Vec<(RelayTunnelConfig, PeerPolicy)>,
-    pub(crate) replacement_generation: Option<RelayRuntimeGeneration>,
-    pub(crate) drain: bool,
-}
-
-/// [`EndpointManagedInput`] with this caller's directory. It only resolves what this Endpoint
-/// calls and never admits anyone.
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SharedEndpointInput {
-    pub(crate) relays: Vec<RelayAddress>,
-    pub(crate) peers: Vec<(String, EndpointIdentity)>,
+    /// This caller's directory of names. It only resolves what this Endpoint calls and never
+    /// admits anyone. Omitted means empty.
+    pub peers: Vec<(String, EndpointIdentity)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,10 +85,9 @@ struct RawRelayInput {
 struct RawRelayTunnel {
     id: Option<String>,
     // `null` must not pass for a Tunnel without Visitors.
-    #[cfg_attr(test, serde(default, deserialize_with = "present"))]
+    #[serde(default, deserialize_with = "present")]
     visitor_hostnames: Option<Vec<String>>,
     allow_hosts: Option<Vec<String>>,
-    #[cfg(test)]
     #[serde(default, deserialize_with = "present")]
     allow_peers: Option<Vec<String>>,
     /// Absent keeps the behaviour from before the field existed, like the Static default.
@@ -117,17 +102,14 @@ struct RawRelayTunnel {
 struct RawEndpointInput {
     #[serde(default, deserialize_with = "present")]
     relays: Option<Vec<String>>,
-    #[cfg(test)]
     #[serde(default)]
     peers: RawDirectory,
 }
 
 /// `peers` as given, so a repeated name is seen before anything is keyed by it.
-#[cfg(test)]
 #[derive(Debug, Default)]
 struct RawDirectory(Vec<(String, String)>);
 
-#[cfg(test)]
 impl<'de> Deserialize<'de> for RawDirectory {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Entries;
@@ -230,37 +212,12 @@ struct RelayTotals {
     visitor_networks: usize,
 }
 
-/// Parse and validate Relay snapshot `input`, given as the raw JSON text of that object.
+/// Parse and validate Relay snapshot `input`, given as the raw JSON text of that object. A
+/// Tunnel admits Visitors, peers or both.
 pub fn parse_relay_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<RelayManagedInput, InputError> {
-    let raw = decode_relay_input(input, limits)?;
-    let mut tunnels = Vec::with_capacity(raw.tunnels.len());
-    let mut totals = RelayTotals::default();
-    for (index, tunnel) in raw.tunnels.into_iter().enumerate() {
-        if tunnel.id.is_some() && tunnel.visitor_hostnames.is_none() {
-            return Err(InputError::InvalidShape(format!(
-                "tunnels[{index}] omitted visitor_hostnames"
-            )));
-        }
-        tunnels.push(parse_relay_tunnel(index, tunnel, limits, &mut totals)?);
-    }
-    validate_unique_tunnels(&tunnels)?;
-
-    Ok(RelayManagedInput {
-        tunnels,
-        replacement_generation: raw.replacement_generation,
-        drain: raw.drain,
-    })
-}
-
-/// [`parse_relay_input`] for Tunnels that may admit peers, with or without Visitors.
-#[cfg(test)]
-pub(crate) fn parse_shared_relay_input(
-    input: &str,
-    limits: &ManagedSessionLimits,
-) -> Result<SharedRelayInput, InputError> {
     let raw = decode_relay_input(input, limits)?;
     let mut tunnels = Vec::with_capacity(raw.tunnels.len());
     let mut policies = Vec::with_capacity(raw.tunnels.len());
@@ -293,7 +250,7 @@ pub(crate) fn parse_shared_relay_input(
     }
     validate_unique_tunnels(&tunnels)?;
 
-    Ok(SharedRelayInput {
+    Ok(RelayManagedInput {
         tunnels: tunnels.into_iter().zip(policies).collect(),
         replacement_generation: raw.replacement_generation,
         drain: raw.drain,
@@ -301,7 +258,6 @@ pub(crate) fn parse_shared_relay_input(
 }
 
 /// The distinct caller keys of one tunnel, in the order given.
-#[cfg(test)]
 fn parse_callers(
     index: usize,
     raw_callers: &[String],
@@ -348,7 +304,8 @@ fn decode_endpoint_input(input: &str) -> Result<RawEndpointInput, InputError> {
     })
 }
 
-/// Parse and validate Endpoint snapshot `input`, given as the raw JSON text of that object.
+/// Parse and validate Endpoint snapshot `input`, given as the raw JSON text of that object: the
+/// Relay addresses to maintain and the directory of peers this Endpoint may call by name.
 pub fn parse_endpoint_input(
     input: &str,
     limits: &ManagedSessionLimits,
@@ -356,23 +313,10 @@ pub fn parse_endpoint_input(
     let raw = decode_endpoint_input(input)?;
     Ok(EndpointManagedInput {
         relays: parse_relays(raw.relays, limits)?,
-    })
-}
-
-/// [`parse_endpoint_input`] with the directory of peers this Endpoint may call by name.
-#[cfg(test)]
-pub(crate) fn parse_shared_endpoint_input(
-    input: &str,
-    limits: &ManagedSessionLimits,
-) -> Result<SharedEndpointInput, InputError> {
-    let raw = decode_endpoint_input(input)?;
-    Ok(SharedEndpointInput {
-        relays: parse_relays(raw.relays, limits)?,
         peers: parse_directory(raw.peers, limits)?,
     })
 }
 
-#[cfg(test)]
 fn parse_directory(
     raw: RawDirectory,
     limits: &ManagedSessionLimits,
@@ -760,12 +704,13 @@ mod tests {
         for value in [true, false] {
             let input =
                 parse_relay_input(one_tunnel_with(Some(json!(value))), &default_limits()).unwrap();
-            assert_eq!(input.tunnels[0].http_redirect, value);
+            assert_eq!(input.tunnels[0].0.http_redirect, value);
         }
         assert!(
             parse_relay_input(one_tunnel_with(None), &default_limits())
                 .unwrap()
                 .tunnels[0]
+                .0
                 .http_redirect
         );
         for value in [
@@ -790,7 +735,7 @@ mod tests {
     fn relay_input_visitor_networks_omitted_empty_valid_and_rejects_null_wrong_type_and_bad_cidrs()
     {
         let omitted = parse_relay_input(one_tunnel_with(None), &default_limits()).unwrap();
-        assert_eq!(omitted.tunnels[0].visitor_networks, None);
+        assert_eq!(omitted.tunnels[0].0.visitor_networks, None);
 
         let with_networks = |value: serde_json::Value| {
             json!({"tunnels": [{
@@ -802,7 +747,7 @@ mod tests {
         };
 
         let empty = parse_relay_input(with_networks(json!([])), &default_limits()).unwrap();
-        assert_eq!(empty.tunnels[0].visitor_networks, Some(Vec::new()));
+        assert_eq!(empty.tunnels[0].0.visitor_networks, Some(Vec::new()));
 
         let populated = parse_relay_input(
             with_networks(json!(["203.0.113.0/24", "2001:db8::/32"])),
@@ -810,7 +755,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            populated.tunnels[0].visitor_networks,
+            populated.tunnels[0].0.visitor_networks,
             Some(vec![
                 "203.0.113.0/24".parse().unwrap(),
                 "2001:db8::/32".parse().unwrap(),
@@ -948,17 +893,20 @@ mod tests {
         assert_eq!(
             input,
             RelayManagedInput {
-                tunnels: vec![RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![
-                        PublicHostname::try_from("app.example.test").unwrap().into()
-                    ],
-                    authorized_endpoint_identities: vec![
-                        IDENTITY_A.parse::<EndpointIdentity>().unwrap()
-                    ],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                tunnels: vec![(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![
+                            PublicHostname::try_from("app.example.test").unwrap().into()
+                        ],
+                        authorized_endpoint_identities: vec![
+                            IDENTITY_A.parse::<EndpointIdentity>().unwrap()
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None
+                )],
                 replacement_generation: None,
                 drain: false,
             }
@@ -969,7 +917,7 @@ mod tests {
         input
             .tunnels
             .iter()
-            .map(|tunnel| {
+            .map(|(tunnel, _)| {
                 tunnel
                     .public_hostnames
                     .iter()
@@ -1129,7 +1077,9 @@ mod tests {
                 &default_limits(),
             )
             .unwrap_err(),
-            InputError::InvalidShape("tunnels[0] omitted visitor_hostnames".to_owned())
+            InputError::InvalidShape(
+                "tunnels[0] needs visitor_hostnames, allow_peers or both".to_owned()
+            )
         );
         assert_eq!(
             parse_relay_input(
@@ -1381,7 +1331,13 @@ mod tests {
     #[test]
     fn endpoint_input_accepts_empty_relays() {
         let input = parse_endpoint_input(json!({"relays": []}), &default_limits()).unwrap();
-        assert_eq!(input, EndpointManagedInput { relays: vec![] });
+        assert_eq!(
+            input,
+            EndpointManagedInput {
+                relays: vec![],
+                peers: Vec::new()
+            }
+        );
     }
 
     #[test]
@@ -1487,8 +1443,8 @@ mod tests {
         let input = parse_relay_input(json!({"tunnels": tunnels}), &default_limits()).unwrap();
         assert_eq!(input.tunnels.len(), 16);
         assert!(input.tunnels.iter().all(|tunnel| {
-            tunnel.public_hostnames.len() == 256
-                && tunnel.authorized_endpoint_identities.len() == 64
+            tunnel.0.public_hostnames.len() == 256
+                && tunnel.0.authorized_endpoint_identities.len() == 64
         }));
 
         let relays = (0..256)

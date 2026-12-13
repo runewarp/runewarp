@@ -26,7 +26,6 @@ use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 
 use super::address_controller::{AddressWorkerControl, MaintenanceIntent};
-use super::assignment_convergence::CarryingCredit;
 use super::tunnel_attempt::{
     TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd, TunnelConnectionRun,
 };
@@ -154,14 +153,13 @@ where
             return Ok(());
         }
 
-        let (configured_relay_addr, run, hints, generation) = match outcome {
+        let (configured_relay_addr, run, hints) = match outcome {
             TunnelAttemptOutcome::Connected {
                 configured_relay_addr,
                 resolved_relay_addr: _,
                 run,
                 hints,
-                generation,
-            } => (configured_relay_addr, run, hints, generation),
+            } => (configured_relay_addr, run, hints),
             TunnelAttemptOutcome::Retryable(failure) => {
                 let delay = backoff.next_delay();
                 let delay_secs = display_delay_secs(delay);
@@ -201,7 +199,7 @@ where
             dial: dial.as_ref(),
             candidate_backoff: &mut candidate_backoff,
         }
-        .run(run, hints, generation)
+        .run(run, hints)
         .await;
 
         if let Some(status) = control.observe_disconnected(&address) {
@@ -247,8 +245,6 @@ type ConnectionRunFuture = Pin<Box<dyn Future<Output = Result<(), TunnelConnecti
 /// One active connection of a Connected address: its run and the hints it reports.
 struct Active {
     run: ConnectionRunFuture,
-    /// Reports this connection in the Managed state document while it runs and offers credit.
-    _carrying_credit: Option<CarryingCredit>,
     hints: watch::Receiver<ReplacementHint>,
     /// False once the hint sender dropped, when the control stream ends: the last hint stands.
     hints_live: bool,
@@ -259,11 +255,9 @@ impl Active {
         run: TunnelConnectionRun,
         hints: watch::Receiver<ReplacementHint>,
         shutdown: crate::OrderlyShutdown,
-        carrying_credit: Option<CarryingCredit>,
     ) -> Self {
         Self {
             run: run(shutdown),
-            _carrying_credit: carrying_credit,
             hints,
             hints_live: true,
         }
@@ -368,7 +362,6 @@ where
         mut self,
         run: TunnelConnectionRun,
         hints: watch::Receiver<ReplacementHint>,
-        generation: RelayRuntimeGeneration,
     ) -> Result<(), TunnelConnectionEnd> {
         let instance = self.control.orderly_shutdown();
         // A Static address withdraws on its own when it retires, so its connections run under
@@ -380,12 +373,7 @@ where
             )
         });
         let shutdown = withdrawal.clone().unwrap_or_else(|| instance.clone());
-        let mut primary = Active::start(
-            run,
-            hints,
-            shutdown.clone(),
-            self.control.carrying_credit(self.address, generation),
-        );
+        let mut primary = Active::start(run, hints, shutdown.clone());
         let mut joined: Option<Active> = None;
         // A withdrawal protocol failure on a connection that is not last still fails the process.
         let mut protocol_failure: Option<TunnelConnectionEnd> = None;
@@ -512,7 +500,6 @@ where
                 resolved_relay_addr,
                 run,
                 hints,
-                generation,
                 ..
             } => {
                 // Retire, shutdown or a hint change may race the attempt's completion. Then the
@@ -532,12 +519,7 @@ where
                 );
                 self.candidate_backoff.reset_after_connected();
                 // Starting the run releases the candidate's credit.
-                return Some(Active::start(
-                    run,
-                    hints,
-                    shutdown.clone(),
-                    self.control.carrying_credit(self.address, generation),
-                ));
+                return Some(Active::start(run, hints, shutdown.clone()));
             }
             TunnelAttemptOutcome::Retryable(failure) => {
                 let delay = self.candidate_backoff.next_delay();
@@ -715,7 +697,6 @@ pub fn connected_session_until(
         configured_relay_addr,
         resolved_relay_addr: None,
         hints: watch::channel(ReplacementHint::default()).1,
-        generation: RelayRuntimeGeneration::generate(),
         run: Box::new(move |shutdown| {
             Box::pin(async move {
                 tokio::select! {
@@ -768,7 +749,6 @@ mod tests {
                         configured_relay_addr: "a.example.test:443".to_owned(),
                         resolved_relay_addr: None,
                         hints: no_hints(),
-                        generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |_shutdown| {
                             Box::pin(async move {
                                 Err(TunnelConnectionEnd::unclassified("connection ended"))
@@ -870,7 +850,10 @@ mod tests {
         addresses: Vec<RelayAddress>,
     ) {
         adapter
-            .apply(EndpointManagedInput { relays: addresses })
+            .apply(EndpointManagedInput {
+                relays: addresses,
+                peers: Vec::new(),
+            })
             .await
             .expect("apply ok");
     }
@@ -1175,7 +1158,6 @@ mod tests {
                         configured_relay_addr: hostname.clone(),
                         resolved_relay_addr: None,
                         hints: no_hints(),
-                        generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |shutdown| {
                             running.fetch_add(1, Ordering::SeqCst);
                             Box::pin(async move {
@@ -1269,7 +1251,6 @@ mod tests {
                         configured_relay_addr: address.hostname().to_string(),
                         resolved_relay_addr: None,
                         hints: no_hints(),
-                        generation: RelayRuntimeGeneration::generate(),
                         run: Box::new(move |shutdown| {
                             Box::pin(async move {
                                 assert_eq!(shutdown.wait_started().await, ShutdownMode::Graceful);

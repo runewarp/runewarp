@@ -493,7 +493,6 @@ fn endpoint_restart_only_keys(
         (None, None) => {}
         _ => keys.check("acme", &true, &false),
     }
-    #[cfg(test)]
     keys.check(
         "forward",
         &running.peers.forwards,

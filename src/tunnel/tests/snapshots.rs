@@ -53,16 +53,19 @@ async fn a_blocked_control_stream_receives_only_the_latest_snapshot() {
         .connect_with(endpoint_config)
         .await
         .expect("handshake");
-    let (relay, mut endpoint) = tokio::join!(
+    let (relay, endpoint) = tokio::join!(
         RelayTunnel::establish_with_timing(
             relay_connection,
             relay_hostname(),
             events.clone(),
             fast_timing(),
         ),
-        RawEndpoint::connect(endpoint_connection),
+        RawEndpoint::joined(endpoint_connection),
     );
     let relay = relay.expect("Relay");
+    let (mut endpoint, _) = endpoint;
+    // The first snapshot and the join acknowledgement, already read.
+    let read = relay.control_writes();
 
     // Publish hints, unread, until a control write stays blocked.
     let blocked = timeout(STEP, async {
@@ -106,8 +109,8 @@ async fn a_blocked_control_stream_receives_only_the_latest_snapshot() {
     }
     assert_eq!(
         received.len(),
-        blocked + 2,
-        "every completed write, the blocked one, then only the latest"
+        blocked - read + 2,
+        "every completed write not yet read, the blocked one, then only the latest"
     );
 }
 

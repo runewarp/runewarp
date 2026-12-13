@@ -34,7 +34,7 @@ pub(crate) struct TcpByteCounters {
 pub(crate) async fn proxy_tcp_over_tunnel<R, W, C>(
     tcp_stream: TcpStream,
     initial_bytes: Vec<u8>,
-    mut tunnel_send: W,
+    tunnel_send: W,
     tunnel_recv: R,
     tcp_bytes: TcpByteCounters,
     tunnel_closed: C,
@@ -45,8 +45,36 @@ where
     C: Future<Output = ()> + Send,
 {
     let (tcp_reader, tcp_writer) = tcp_stream.into_split();
-    let tcp_reader = ReadFailure::new(CountedIo::new(tcp_reader, tcp_bytes.read, None));
+    let tcp_reader = CountedIo::new(tcp_reader, tcp_bytes.read, None);
     let tcp_writer = CountedIo::new(tcp_writer, None, tcp_bytes.written);
+    proxy_halves_over_tunnel(
+        tcp_reader,
+        tcp_writer,
+        initial_bytes,
+        tunnel_send,
+        tunnel_recv,
+        tunnel_closed,
+    )
+    .await
+}
+
+/// [`proxy_tcp_over_tunnel`] for any byte stream given as its two halves, such as stdio.
+pub(crate) async fn proxy_halves_over_tunnel<SR, SW, R, W, C>(
+    tcp_reader: SR,
+    tcp_writer: SW,
+    initial_bytes: Vec<u8>,
+    mut tunnel_send: W,
+    tunnel_recv: R,
+    tunnel_closed: C,
+) -> io::Result<()>
+where
+    SR: AsyncRead + Send + Unpin,
+    SW: AsyncWrite + Send + Unpin,
+    R: AsyncRead + Send + Unpin,
+    W: AsyncWrite + Send + Unpin,
+    C: Future<Output = ()> + Send,
+{
+    let tcp_reader = ReadFailure::new(tcp_reader);
     // Each direction owns its halves, so a direction that ends releases them at once.
     let to_tunnel = async move {
         let initial = async {

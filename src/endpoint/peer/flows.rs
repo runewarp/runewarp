@@ -306,21 +306,31 @@ pub(crate) struct TcpFlow {
 
 impl TcpFlow {
     /// Relay `tcp` over the flow until both directions end, or the link does.
-    pub(crate) async fn proxy(self, tcp: tokio::net::TcpStream, link: &super::PeerLink) {
-        let _ = proxy_tcp_over_tunnel(
-            tcp,
+    pub(crate) async fn proxy<R, W>(
+        self,
+        reader: R,
+        writer: W,
+        link: &super::PeerLink,
+    ) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        crate::proxy::proxy_halves_over_tunnel(
+            reader,
+            writer,
             Vec::new(),
             self.send,
             self.recv,
-            TcpByteCounters::default(),
             link.retired(),
         )
-        .await;
+        .await
     }
 }
 
 impl TcpFlow {
     /// Finish sending and read to the end. The reset code, if the host reset the flow.
+    #[cfg(test)]
     pub(crate) async fn reset_code(mut self) -> Option<u32> {
         let _ = self.send.finish();
         match self.recv.read_to_end(1 << 20).await {

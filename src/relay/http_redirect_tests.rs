@@ -148,7 +148,7 @@ impl Fixture {
     async fn apply(&self, tunnels: &[RelayTunnelConfig]) -> io::Result<()> {
         let relay = RelayHostname::try_from(RELAY).expect("literal hostname");
         self.router
-            .replace_authorization(&relay, tunnels)
+            .replace_authorization(&relay, &crate::relay::authorization::without_peers(tunnels))
             .await
             .map(|_| ())
     }
@@ -525,7 +525,7 @@ async fn flipping_only_the_flag_changes_the_answer_but_not_https_routing_or_live
     let relay_hostname = RelayHostname::try_from(RELAY).expect("literal hostname");
     let dispatch = relay
         .router
-        .replace_authorization(&relay_hostname, &[opted_out(enabled.clone())])
+        .replace_authorization(&relay_hostname, &[(opted_out(enabled.clone()), None)])
         .await?;
     assert_eq!(
         (dispatch.connections_closed, dispatch.streams_reset),
@@ -551,7 +551,7 @@ async fn flipping_only_the_flag_changes_the_answer_but_not_https_routing_or_live
 
     let dispatch = relay
         .router
-        .replace_authorization(&relay_hostname, &[enabled])
+        .replace_authorization(&relay_hostname, &[(enabled, None)])
         .await?;
     assert_eq!(
         (dispatch.connections_closed, dispatch.streams_reset),

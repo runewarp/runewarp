@@ -35,16 +35,6 @@ use crate::endpoint::peer::{
 use crate::listener_socket::ListenerBindTarget;
 use crate::relay::authorization::{MAX_CALLERS_PER_RELAY, MAX_CALLERS_PER_TUNNEL};
 
-/// What the contract with peers adds to the command line.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct SharedArgs {
-    pub(crate) command: EndpointCommand,
-    /// `--forward` items. When any are given they replace the file's `[[forward]]` list.
-    pub(crate) forwards: Vec<String>,
-    /// `--peer` items, merged by name over `RUNEWARP_PEERS` and the file's `[peers]`.
-    pub(crate) peers: Vec<String>,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum EndpointCommand {
     #[default]
@@ -53,9 +43,10 @@ pub(crate) enum EndpointCommand {
     Connect(String),
 }
 
-/// What an Endpoint offers peers and reaches on them, ready for the runtime.
+/// What an Endpoint offers peers and reaches on them, ready for the runtime. The default has no
+/// pins, peer Services, Forwards or call.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct EndpointPeers {
+pub struct EndpointPeers {
     /// Local names, sorted.
     pub(crate) pins: Vec<(String, EndpointIdentity)>,
     /// The Services peers may reach. Those for Visitors are in [`super::EndpointConfig::services`].
@@ -168,13 +159,12 @@ pub(super) fn known_tables(
     messages: &mut Vec<String>,
 ) -> toml::Table {
     let mut endpoint = endpoint.clone();
-    if role == ConfigRole::SharedEndpoint {
-        endpoint.remove("peers");
-        let forwards = endpoint.remove(FORWARD_ITEMS.key);
-        for forward in forwards.iter().filter_map(toml::Value::as_array).flatten() {
-            if let Some(forward) = forward.as_table() {
-                super::push_unknown_table_fields(forward, FORWARD_ITEMS.fields, messages);
-            }
+    debug_assert_eq!(role, ConfigRole::Endpoint);
+    endpoint.remove("peers");
+    let forwards = endpoint.remove(FORWARD_ITEMS.key);
+    for forward in forwards.iter().filter_map(toml::Value::as_array).flatten() {
+        if let Some(forward) = forward.as_table() {
+            super::push_unknown_table_fields(forward, FORWARD_ITEMS.fields, messages);
         }
     }
     endpoint
@@ -194,30 +184,32 @@ impl Layer {
     pub(super) fn take(
         document: &mut toml::Table,
         runtime: &EndpointRuntimeArgs,
-    ) -> (EndpointRuntimeArgs, Option<Self>) {
+    ) -> (EndpointRuntimeArgs, Self) {
         let mut runtime = runtime.clone();
-        let Some(shared) = runtime.shared.clone() else {
-            return (runtime, None);
+        let command = match runtime.call.take() {
+            Some(target) => EndpointCommand::Connect(target),
+            None => EndpointCommand::Run,
         };
         let mut messages = Vec::new();
-        if matches!(shared.command, EndpointCommand::Connect(_)) {
+        if matches!(command, EndpointCommand::Connect(_)) {
             keep_call_inputs(document, &mut runtime, &mut messages);
         }
-        let pins = merge_pins(document, &shared.peers, &runtime, &mut messages);
+        let peers = std::mem::take(&mut runtime.peers);
+        let pins = merge_pins(document, &peers, &runtime, &mut messages);
         let forwards = take_items_override(
             runtime.role(),
             &FORWARD_ITEMS,
             document,
-            &shared.forwards,
+            &std::mem::take(&mut runtime.forwards),
             &runtime.environment,
         );
         let layer = Self {
-            command: shared.command,
+            command,
             pins,
             forwards,
             messages,
         };
-        (runtime, Some(layer))
+        (runtime, layer)
     }
 
     /// What a config without a file still lacks, given whether it has Services.
@@ -235,7 +227,6 @@ impl Layer {
         pins: BTreeMap<String, String>,
         forwards: Vec<RawForwardConfig>,
     ) {
-        prepared.role = ConfigRole::SharedEndpoint;
         let forwards_from_items = self.forwards.is_some();
         let forwards = match self.forwards {
             Some(replacing) => {
@@ -558,7 +549,7 @@ fn validate_service(
         )),
         _ => {}
     }
-    let proxy_key = ConfigRole::SharedEndpoint.service_proxy_key();
+    let proxy_key = ConfigRole::Endpoint.service_proxy_key();
     if service.proxy_protocol.is_some() && service.allow_peers.is_some() {
         messages.push(format!(
             "{} cannot be combined with {allow_peers}",
@@ -795,14 +786,15 @@ pub(super) fn validate_caller_total(tunnels: &[ValidatedRelayTunnel], messages: 
 }
 
 impl super::RelayConfig {
-    /// Each Tunnel with the callers it admits, as the Relay's index takes them.
-    pub(crate) fn shared_tunnels(
+    /// Each Tunnel with the callers it admits, as the Relay's index takes them. A Tunnel without
+    /// an entry in `callers` admits none.
+    pub(crate) fn tunnel_policies(
         &self,
     ) -> Vec<(
         super::RelayTunnelConfig,
         crate::relay::authorization::PeerPolicy,
     )> {
-        let callers = self.callers.iter().cloned();
+        let callers = self.callers.iter().cloned().chain(std::iter::repeat(None));
         self.tunnels.iter().cloned().zip(callers).collect()
     }
 }
@@ -814,15 +806,7 @@ pub(super) fn reject_retired_variables(
     environment: &super::ConfigEnvironment,
     messages: &mut Vec<String>,
 ) {
-    let names = |role: ConfigRole| {
-        let (protocol, trusted) = role.visitor_proxy_keys();
-        [protocol, trusted].map(|key| {
-            let key = role.key(key).expect("a PROXY key is in its role's table");
-            key.env_var(role)
-        })
-    };
-    let replacements = names(ConfigRole::SharedRelay);
-    for (retired, now) in names(ConfigRole::Relay).iter().zip(replacements) {
+    for (retired, now) in super::keys::RETIRED_VISITOR_PROXY_VARIABLES {
         if environment.get(retired).is_some() {
             messages.push(format!("{retired} is no longer read; use {now}"));
         }

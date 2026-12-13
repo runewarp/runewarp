@@ -129,7 +129,7 @@ fn a_service_edit_builds_a_candidate_with_the_new_services() {
 [[service]]
 visitor-hostnames = ["api.example.test"]
 backend = "tcp://127.0.0.1:9443"
-proxy-protocol = "v2"
+visitor-tcp-proxy-protocol = "v2"
 "#
             ),
         ))

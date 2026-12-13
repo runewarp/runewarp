@@ -276,7 +276,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].visitor-hostnames is required"),
+        stderr.contains("tunnel[] needs visitor-hostnames, allow-peers or both"),
         "{stderr}"
     );
     assert!(!stderr.contains("cert-file"));
@@ -313,7 +313,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].visitor-hostnames is required"),
+        stderr.contains("tunnel[] needs visitor-hostnames, allow-peers or both"),
         "{stderr}"
     );
     assert!(!stderr.contains("acme.state-dir"));

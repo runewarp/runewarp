@@ -16,7 +16,15 @@ fn localhost(port: u16) -> SocketAddr {
 #[tokio::test]
 async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
     let relay_address = RelayAddress::parse("localhost:9").unwrap();
+    let directory = tempdir().unwrap();
+    let identity_key = directory.path().join("identity.key");
+    fs::write(
+        &identity_key,
+        runewarp::IdentityKey::generate().unwrap().to_pem(),
+    )
+    .unwrap();
     let config = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -27,7 +35,7 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
         log_format: runewarp::LogFormat::Text,
         trace_export: None,
         relay_trust: runewarp::RelayTrust::System,
-        identity_key: "/missing/identity.key".into(),
+        identity_key,
         services: vec![ServiceConfig {
             public_hostnames: None,
             backend_address: "127.0.0.1:443".to_owned(),

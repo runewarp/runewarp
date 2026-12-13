@@ -9,15 +9,13 @@
 
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
-use serde_json::Value;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use super::assignment_convergence::EndpointAssignmentConvergenceTracker;
+use super::forwarding::Forwarding;
 use crate::RelayAddress;
 use crate::managed_session::{
     ApplyError, EndpointManagedInput, InputError, ManagedSessionLimits, RoleAdapter, RoleState,
-    StateFields, parse_endpoint_input,
+    parse_endpoint_input,
 };
 
 /// One assignment apply dispatched to the Address-controller owner.
@@ -31,41 +29,34 @@ pub(crate) struct EndpointAssignmentApply {
 #[derive(Debug)]
 pub struct EndpointAssignmentAdapter {
     apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
-    convergence: EndpointAssignmentConvergenceTracker,
+    /// Takes each revision's directory and reports what every assigned address joined.
+    forwarding: Option<Arc<Forwarding>>,
 }
 
 impl EndpointAssignmentAdapter {
-    pub(crate) fn new(
-        apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
-        convergence: EndpointAssignmentConvergenceTracker,
-    ) -> Self {
+    pub(crate) fn new(apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>) -> Self {
         Self {
             apply_tx,
-            convergence,
+            forwarding: None,
         }
     }
-}
 
-/// Facts a Managed Endpoint reports: the generations of the connections carrying Visitor credit
-/// for each assigned Relay address.
-struct EndpointReportedState {
-    convergence: EndpointAssignmentConvergenceTracker,
-    changed: Arc<Notify>,
-}
-
-impl RoleState for EndpointReportedState {
-    fn fields(&self) -> BoxFuture<'_, StateFields> {
-        let relays = self.convergence.reported_relays();
-        Box::pin(async move {
-            vec![(
-                "relays",
-                serde_json::to_value(relays).unwrap_or_else(|_| Value::Object(Default::default())),
-            )]
-        })
+    /// Apply each revision's Relay addresses and directory to `instance`'s Forwards and peer
+    /// Services too, and report the connections it joined. Without it, a revision only moves
+    /// the Address controller and the state document carries no `relays`.
+    pub fn with_instance(self, instance: &crate::EndpointInstancePrep) -> Self {
+        self.with_forwarding(instance.forwarding())
     }
 
-    fn changed(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.changed.notified())
+    pub(crate) fn with_forwarding(mut self, forwarding: Arc<Forwarding>) -> Self {
+        self.forwarding = Some(forwarding);
+        self
+    }
+}
+
+impl std::fmt::Debug for Forwarding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Forwarding").finish_non_exhaustive()
     }
 }
 
@@ -80,20 +71,22 @@ impl RoleAdapter for EndpointAssignmentAdapter {
         let (done_tx, done_rx) = oneshot::channel();
         self.apply_tx
             .send(EndpointAssignmentApply {
-                addresses: input.relays,
+                addresses: input.relays.clone(),
                 done: done_tx,
             })
             .map_err(|_| ApplyError::new("address controller closed"))?;
         done_rx
             .await
-            .map_err(|_| ApplyError::new("address controller dropped apply acknowledgment"))?
+            .map_err(|_| ApplyError::new("address controller dropped apply acknowledgment"))??;
+        if let Some(forwarding) = &self.forwarding {
+            forwarding.apply_managed(input.relays, input.peers);
+        }
+        Ok(())
     }
 
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
-        Some(Arc::new(EndpointReportedState {
-            convergence: self.convergence.clone(),
-            changed: self.convergence.reported_state_changed(),
-        }))
+        let forwarding = self.forwarding.as_ref()?;
+        Some(forwarding.relays.clone())
     }
 }
 
@@ -105,20 +98,14 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
-    use super::super::assignment_convergence::EndpointAssignmentConvergenceTracker;
-    use super::{EndpointAssignmentAdapter, EndpointAssignmentApply, EndpointReportedState};
-    use crate::RelayAddress;
-    use crate::managed_session::RoleState;
+    use super::{EndpointAssignmentAdapter, EndpointAssignmentApply};
+
     use crate::managed_session::{ApplyError, ManagedSessionLimits, RoleAdapter};
-    use crate::tunnel::RelayRuntimeGeneration;
 
     #[tokio::test]
     async fn apply_dispatches_addresses_and_awaits_acknowledgment() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut adapter = EndpointAssignmentAdapter::new(
-            tx,
-            super::super::assignment_convergence::EndpointAssignmentConvergenceTracker::new(),
-        );
+        let mut adapter = EndpointAssignmentAdapter::new(tx);
         let apply = tokio::spawn(async move {
             adapter
                 .apply(
@@ -147,10 +134,7 @@ mod tests {
     #[tokio::test]
     async fn apply_propagates_controller_failure() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut adapter = EndpointAssignmentAdapter::new(
-            tx,
-            super::super::assignment_convergence::EndpointAssignmentConvergenceTracker::new(),
-        );
+        let mut adapter = EndpointAssignmentAdapter::new(tx);
         let apply = tokio::spawn(async move {
             adapter
                 .apply(
@@ -178,10 +162,7 @@ mod tests {
     async fn apply_fails_when_controller_channel_is_closed() {
         let (tx, rx) = mpsc::unbounded_channel::<EndpointAssignmentApply>();
         drop(rx);
-        let mut adapter = EndpointAssignmentAdapter::new(
-            tx,
-            super::super::assignment_convergence::EndpointAssignmentConvergenceTracker::new(),
-        );
+        let mut adapter = EndpointAssignmentAdapter::new(tx);
         let error = adapter
             .apply(
                 EndpointAssignmentAdapter::parse_input(
@@ -196,47 +177,5 @@ mod tests {
             .await
             .expect_err("closed controller must reject apply");
         assert_eq!(error.to_string(), "address controller closed");
-    }
-
-    fn fixture_document(name: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/v0.4-managed")
-            .join(name);
-        serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
-            .expect("fixture is JSON")
-    }
-
-    #[tokio::test]
-    async fn reported_state_names_assigned_relays_as_in_the_state_fixtures() {
-        let tracker = EndpointAssignmentConvergenceTracker::new();
-        let state = EndpointReportedState {
-            convergence: tracker.clone(),
-            changed: tracker.reported_state_changed(),
-        };
-        let empty = fixture_document("endpoint-state-empty.json");
-        assert_eq!(
-            state.fields().await,
-            vec![("relays", empty["relays"].clone())]
-        );
-
-        let address = |value: &str| RelayAddress::parse(value).expect("valid Relay address");
-        let generation =
-            |value: &str| RelayRuntimeGeneration::parse(value).expect("canonical UUIDv7");
-        let [a, b, c] = [
-            address("relay-a.example.com"),
-            address("relay-b.example.com:8443"),
-            address("relay-c.example.com"),
-        ];
-        tracker.set_assigned(&[a.clone(), b.clone(), c]);
-        let _credit = [
-            tracker.carrying_credit(&a, generation("01928f3e-7b6a-7c3d-8e4f-0123456789ab")),
-            tracker.carrying_credit(&b, generation("01928f3e-9c1d-7fed-9cba-9876543210fe")),
-            tracker.carrying_credit(&b, generation("01928f3e-7b6a-7c3d-8e4f-0123456789ab")),
-        ];
-        let connected = fixture_document("endpoint-state.json");
-        assert_eq!(
-            state.fields().await,
-            vec![("relays", connected["relays"].clone())]
-        );
     }
 }

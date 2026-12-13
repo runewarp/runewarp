@@ -346,7 +346,7 @@ impl World {
             paths.push(path);
         }
         let (daemon, mut role) = Daemon::unassigned(key, &self.network, local);
-        let assignment = SharedEndpointInput {
+        let assignment = EndpointManagedInput {
             relays: relays.iter().map(|relay| address(NAMES[*relay])).collect(),
             peers: peer.into_iter().collect(),
         };

@@ -97,19 +97,12 @@ impl<I> ConnectionLifecycle<I> {
         tls: &ControlTlsMaterial,
         role: ManagedSessionRole,
         limits: ManagedSessionLimits,
-        #[cfg(test)] contract: bool,
     ) -> Result<Self, ManagedSessionError> {
         let connection_started_at = Instant::now();
         let first_snapshot_deadline = connection_started_at + FIRST_SNAPSHOT_DEADLINE;
         let connection = tokio::time::timeout_at(
             first_snapshot_deadline,
-            ManagedSessionConnection::connect(
-                address,
-                tls,
-                role,
-                #[cfg(test)]
-                contract,
-            ),
+            ManagedSessionConnection::connect(address, tls, role),
         )
         .await
         .map_err(|_| ManagedSessionError::FirstSnapshotTimeout)?

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 
-use super::{EndpointCommand, ForwardConfig, SharedArgs};
+use super::ForwardConfig;
 use crate::config::endpoint::{EndpointConfigResolutionError, EndpointRuntimeArgs};
 use crate::config::{ConfigReloadRejection, EndpointConfig, EndpointConfigSource};
 use crate::endpoint::peer::{PeerName, ServiceConfig};
@@ -71,40 +71,11 @@ fn messages(error: EndpointConfigResolutionError) -> Vec<String> {
 
 /// `runewarp run` under the new contract.
 pub(crate) fn run() -> EndpointRuntimeArgs {
-    EndpointRuntimeArgs {
-        shared: Some(SharedArgs::default()),
-        ..EndpointRuntimeArgs::default()
-    }
+    EndpointRuntimeArgs::default()
 }
 
 pub(crate) fn connect(target: &str) -> EndpointRuntimeArgs {
-    EndpointRuntimeArgs {
-        shared: Some(SharedArgs {
-            command: EndpointCommand::Connect(target.to_owned()),
-            ..SharedArgs::default()
-        }),
-        ..EndpointRuntimeArgs::default()
-    }
-}
-
-/// Flags as clap would hand them over.
-trait Flags {
-    fn forward(self, item: &str) -> Self;
-    fn peer(self, item: &str) -> Self;
-}
-
-impl Flags for EndpointRuntimeArgs {
-    fn forward(mut self, item: &str) -> Self {
-        let shared = self.shared.get_or_insert_default();
-        shared.forwards.push(item.to_owned());
-        self
-    }
-
-    fn peer(mut self, item: &str) -> Self {
-        let shared = self.shared.get_or_insert_default();
-        shared.peers.push(item.to_owned());
-        self
-    }
+    EndpointRuntimeArgs::connect(target)
 }
 
 fn file(toml: &str) -> Result<EndpointConfig, Vec<String>> {
@@ -121,7 +92,7 @@ fn service_item(item: &str) -> Result<EndpointConfig, Vec<String>> {
     site.resolve(
         run()
             .service(item)
-            .peer(&format!("laptop={LAPTOP}"))
+            .peer(format!("laptop={LAPTOP}"))
             .forward("tcp://:1=laptop/x"),
     )
 }
@@ -252,7 +223,7 @@ fn run_needs_services_forwards_or_both() {
         run()
             .flag("relays", "b.example.test,a.example.test")
             .flag("identity-key", key.clone())
-            .peer(&format!("home={HOME}"))
+            .peer(format!("home={HOME}"))
     };
     let resolve = |args| {
         crate::config::endpoint::resolve_selected_endpoint_config(
@@ -346,7 +317,7 @@ fn pins_merge_by_name_across_sources() {
     rejected(site.resolve(run()), "peers.office");
     let args = run()
         .env("RUNEWARP_PEERS", format!("home={LAPTOP} office={NAS}"))
-        .peer(&format!("home={NAS}"));
+        .peer(format!("home={NAS}"));
     let config = site.resolve(args).expect("merged");
     let pin = |name: &str, text: &str| (name.to_owned(), key(text));
     assert_eq!(
@@ -358,7 +329,7 @@ fn pins_merge_by_name_across_sources() {
     // The startup log says when the variable decides a pin, and when it hides one of the file's.
     let reported = |variable: &str, flag: &str| {
         let args = run().env("RUNEWARP_PEERS", variable);
-        let args = args.peer(flag).peer(&format!("office={NAS}"));
+        let args = args.peer(flag).peer(format!("office={NAS}"));
         let config = site.resolve(args).expect("merged");
         assert!(config.overrides.replaced_file_lists.is_empty());
         let keys = config.overrides.environment_keys.into_iter();
@@ -373,8 +344,8 @@ fn pins_merge_by_name_across_sources() {
 
     // Twice in one source is a mistake, even with one key.
     let twice = run()
-        .peer(&format!("home={HOME}"))
-        .peer(&format!("home={HOME}"));
+        .peer(format!("home={HOME}"))
+        .peer(format!("home={HOME}"));
     rejected(site.resolve(twice), "--peer home: given twice");
     let twice = run().env("RUNEWARP_PEERS", format!("home={HOME} home={NAS}"));
     rejected(site.resolve(twice), "RUNEWARP_PEERS home: given twice");
@@ -385,7 +356,7 @@ fn pins_need_a_local_name_and_a_whole_key() {
     let pin = |item: &str| {
         let site = Site::new();
         site.write("");
-        site.resolve(run().peer(item).forward(&format!("tcp://:1={HOME}/x")))
+        site.resolve(run().peer(item).forward(format!("tcp://:1={HOME}/x")))
     };
     pin(&format!("home={HOME}")).expect("valid");
     for (item, reason) in [
@@ -412,7 +383,7 @@ fn forwards_listen_on_loopback_unless_told_otherwise() {
     let forward = |listen: &str| {
         let site = Site::new();
         site.write("");
-        site.resolve(run().forward(&format!("{listen}={HOME}/x")))
+        site.resolve(run().forward(format!("{listen}={HOME}/x")))
     };
     let both = |port: u16| vec![format!("127.0.0.1:{port}"), format!("[::1]:{port}")];
     for (listen, tcp, udp, warnings) in [
@@ -466,7 +437,7 @@ fn forwards_never_share_an_address() {
         let site = Site::new();
         site.write("");
         let item = |listen: &str| format!("{listen}={HOME}/x");
-        site.resolve(run().forward(&item(first)).forward(&item(second)))
+        site.resolve(run().forward(item(first)).forward(item(second)))
     };
     two("tcp://:80", "udp://:80").expect("different transports");
     two("tcp://127.0.0.1:80", "tcp://[::1]:80").expect("different addresses");
@@ -842,7 +813,7 @@ target = "home/ssh"
 
     // The same names mean the same peers as for the daemon, with the same overrides.
     let config = site
-        .resolve(args("home/ssh").peer(&format!("home={NAS}")))
+        .resolve(args("home/ssh").peer(format!("home={NAS}")))
         .expect("valid");
     assert_eq!(config.peers.pins, [("home".to_owned(), key(NAS))]);
     let config = site
@@ -921,50 +892,6 @@ fn a_reload_moves_names_but_never_forwards() {
         panic!("must be rejected");
     };
     assert!(reason.contains("`home` is not in [peers]"), "{reason}");
-}
-
-#[test]
-fn todays_contract_knows_none_of_this() {
-    let site = Site::new();
-    let resolve = |toml: &str| {
-        site.write(toml);
-        site.resolve(EndpointRuntimeArgs::default())
-    };
-    let service =
-        "[[service]]\nvisitor-hostnames = [\"a.example.test\"]\nbackend = \"tcp://b:1\"\n";
-    for (toml, field) in [
-        (format!("[peers]\nhome = \"{HOME}\"\n{service}"), "peers"),
-        (
-            format!("{service}[[forward]]\nlisten = \"tcp://:1\"\ntarget = \"home/x\"\n"),
-            "forward",
-        ),
-        (format!("{service}name = \"x\"\n"), "name"),
-        (format!("{service}allow-peers = []\n"), "allow-peers"),
-        (
-            format!("{service}visitor-tcp-proxy-protocol = \"v2\"\n"),
-            "visitor-tcp-proxy-protocol",
-        ),
-    ] {
-        rejected(resolve(&toml), &format!("unknown field `{field}`"));
-    }
-    let config = resolve(&format!("{service}proxy-protocol = \"v2\"\n")).expect("today's key");
-    assert_eq!(
-        config.services[0].proxy_protocol,
-        Some(ProxyProtocolVersion::V2)
-    );
-    for item in [
-        "tcp://b:1,name=ssh,allow-peers=*",
-        "a.example.test=tcp://b:1,udp://b:1",
-    ] {
-        site.resolve(EndpointRuntimeArgs::default().service(item))
-            .expect_err(item);
-    }
-    let args = EndpointRuntimeArgs::default().env("RUNEWARP_FORWARDS", "x");
-    let config = site.resolve(args).expect("unknown variables only warn");
-    assert_eq!(
-        config.overrides.unknown_environment[0].name,
-        "RUNEWARP_FORWARDS"
-    );
 }
 
 #[test]

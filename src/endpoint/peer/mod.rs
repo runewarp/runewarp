@@ -26,10 +26,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) use bindings::{Bindings, ReloadError, Retire, Selected, ServiceConfig};
-pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
-pub(crate) use checks::{CheckDrop, CheckTiming, Health};
-pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services, TcpFlow};
-pub(crate) use forward::{ForwardTarget, Forwards, TcpForward, UdpForward};
+#[cfg(test)]
+pub(crate) use carriage::PAD_FROM;
+pub(crate) use carriage::SharedEndpoint;
+#[cfg(test)]
+pub(crate) use checks::Health;
+pub(crate) use checks::{CheckDrop, CheckTiming};
+#[cfg(test)]
+pub(crate) use flows::{AllowPeers, PeerService, REFUSED};
+pub(crate) use flows::{FlowError, Services, TcpFlow};
+pub(crate) use forward::Forwards;
+#[cfg(test)]
+pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
 pub(crate) use name::{
     INVALID_SERVICE_NAME, PeerName, TargetName, looks_like_key, valid_alias, valid_name,
@@ -122,14 +130,17 @@ pub(crate) struct PeerCounters {
 }
 
 impl PeerCounters {
+    #[cfg(test)]
     pub(crate) fn dropped(&self, reason: FlowDrop) -> u64 {
         self.drops[reason as usize].load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn refused(&self, reason: Refusal) -> u64 {
         self.refusals[reason as usize].load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn checks_dropped(&self, reason: CheckDrop) -> u64 {
         self.checks[reason as usize].load(Ordering::Relaxed)
     }

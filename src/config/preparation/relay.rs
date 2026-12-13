@@ -35,9 +35,6 @@ pub struct RelayRuntimeArgs {
     pub tunnels: Vec<String>,
     /// The `RUNEWARP_*` environment. Only `RUNEWARP_RELAY_*` variables are read.
     pub environment: ConfigEnvironment,
-    /// Selects the contract with peers.
-    #[cfg(test)]
-    pub(crate) shared: bool,
 }
 
 /// Which `relay.toml` `runewarp relay` reads, if any.
@@ -62,10 +59,6 @@ impl SelectedRelayConfig {
 
 impl RelayRuntimeArgs {
     pub(crate) fn role(&self) -> ConfigRole {
-        #[cfg(test)]
-        if self.shared {
-            return ConfigRole::SharedRelay;
-        }
         ConfigRole::Relay
     }
 
@@ -175,7 +168,6 @@ pub(crate) struct PreparedRelayConfig {
 pub(crate) struct PreparedRelayTunnelConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) allow_hosts: Option<Vec<String>>,
-    #[cfg(test)]
     pub(crate) allow_peers: Option<Vec<String>>,
     /// `None` defaults to `true` during validation.
     pub(crate) http_redirect: Option<bool>,
@@ -233,13 +225,10 @@ pub(crate) fn prepare_relay_config_from_cli(
         apply_tunnel_items(role, &mut prepared, tunnels.items);
     }
     prepared.role = role;
-    #[cfg(test)]
-    if role == ConfigRole::SharedRelay {
-        crate::config::peers::reject_retired_variables(
-            &runtime.environment,
-            &mut prepared.extra_messages,
-        );
-    }
+    crate::config::peers::reject_retired_variables(
+        &runtime.environment,
+        &mut prepared.extra_messages,
+    );
     prepared.without_file = path.is_none();
     prepared.create_missing_identity_key = true;
     Ok(prepared)
@@ -260,7 +249,6 @@ fn apply_tunnel_items(
                 Ok(tunnel) => Some(PreparedRelayTunnelConfig {
                     visitor_hostnames: tunnel.visitor_hostnames,
                     allow_hosts: Some(tunnel.allow_hosts),
-                    #[cfg(test)]
                     allow_peers: tunnel.allow_peers,
                     http_redirect: tunnel.http_redirect,
                     visitor_networks: tunnel.visitor_networks,
@@ -306,16 +294,6 @@ fn prepare_raw_relay_config_with_defaults(
     unknown_field_messages: Vec<String>,
     defaults: &RelayPreparationDefaults<'_>,
 ) -> PreparedRelayConfig {
-    #[cfg(test)]
-    let raw = RawRelayConfig {
-        visitor_proxy_protocol: raw
-            .visitor_proxy_protocol
-            .or(raw.visitor_tcp_proxy_protocol.clone()),
-        visitor_proxy_trusted_networks: raw
-            .visitor_proxy_trusted_networks
-            .or(raw.visitor_tcp_proxy_trusted_networks.clone()),
-        ..raw
-    };
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let manual_cert_present = raw.cert_file.is_some() || raw.key_file.is_some();
     let acme_present = raw.acme.is_some();
@@ -425,7 +403,6 @@ fn prepare_relay_tunnel(raw: RawRelayTunnelConfig) -> PreparedRelayTunnelConfig 
     PreparedRelayTunnelConfig {
         visitor_hostnames: raw.visitor_hostnames,
         allow_hosts: raw.allow_hosts,
-        #[cfg(test)]
         allow_peers: raw.allow_peers,
         http_redirect: raw.http_redirect,
         visitor_networks: raw.visitor_networks,
@@ -886,8 +863,6 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 graceful_shutdown_duration: None,
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                visitor_tcp_proxy_protocol: None,
-                visitor_tcp_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
                     allow_peers: None,
@@ -960,8 +935,6 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 graceful_shutdown_duration: None,
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                visitor_tcp_proxy_protocol: None,
-                visitor_tcp_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
                     allow_peers: None,
@@ -1024,8 +997,6 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 graceful_shutdown_duration: Some("45s".to_owned()),
                 visitor_proxy_protocol: None,
                 visitor_proxy_trusted_networks: None,
-                visitor_tcp_proxy_protocol: None,
-                visitor_tcp_proxy_trusted_networks: None,
                 tunnel: vec![RawRelayTunnelConfig {
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
                     allow_peers: None,

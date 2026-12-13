@@ -159,7 +159,12 @@ impl QuicRelayInstance {
         let mut adapter = self.adapter.clone();
         adapter
             .apply(runewarp::RelayManagedInput {
-                tunnels: self.tunnels.clone(),
+                tunnels: self
+                    .tunnels
+                    .iter()
+                    .cloned()
+                    .map(|tunnel| (tunnel, None))
+                    .collect(),
                 replacement_generation: replacement,
                 drain: false,
             })
@@ -211,6 +216,7 @@ impl ManagedEndpointHarness {
         fs::write(tempdir.path().join("relay-ca.pem"), &relay_cert_pem).unwrap();
 
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -281,7 +287,8 @@ impl ManagedEndpointHarness {
             })
         };
 
-        let (mut controller, mut adapter) = AddressController::for_managed(factory);
+        let (mut controller, adapter) = AddressController::for_managed(factory);
+        let mut adapter = adapter.with_instance(&instance);
         let controller_view = controller.view();
         let shutdown = controller.shutdown_handle();
 
@@ -511,7 +518,10 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
     wait_for_applied(&mut harness.event_rx, "cli-7").await;
     let expected = json!({
         "revision": "cli-7",
-        "relays": {addr_a.clone(): [generation_a], addr_fail.clone(): []},
+        "relays": {
+            addr_a.clone(): {"joined": [generation_a], "visitor": [generation_a], "peer": []},
+            addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
+        },
     });
     wait_until(|| {
         harness
@@ -530,7 +540,10 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
     relay_a.close_remotely().await;
     let disconnected = json!({
         "revision": "cli-7",
-        "relays": {addr_a.clone(): [], addr_fail.clone(): []},
+        "relays": {
+            addr_a.clone(): {"joined": [], "visitor": [], "peer": []},
+            addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
+        },
     });
     wait_until(|| {
         harness
@@ -613,7 +626,9 @@ async fn managed_endpoint_retires_re_adopts_and_preserves_assignment_through_con
                     );
                     // The first document on the new session carries the full current facts.
                     assert_eq!(
-                        last["relays"][addr_a.as_str()].as_array().map(Vec::len),
+                        last["relays"][addr_a.as_str()]["visitor"]
+                            .as_array()
+                            .map(Vec::len),
                         Some(1),
                         "{last}"
                     );
@@ -1071,6 +1086,7 @@ async fn handle_request(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
+            .header("runewarp-contract", "1")
             .header(
                 "runewarp-session-id",
                 "01928f3e-7b6a-7c3d-8e4f-0123456789ab",

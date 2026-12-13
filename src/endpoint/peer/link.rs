@@ -14,7 +14,9 @@ use tokio::time::{Instant, sleep_until};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
 use super::carriage::{SharedEndpoint, VirtualPeer};
-use super::checks::{self, CheckDrop, CheckMessage, CheckTally, Checks, Health, Step};
+#[cfg(test)]
+use super::checks::CheckTally;
+use super::checks::{self, CheckDrop, CheckMessage, Checks, Health, Step};
 use super::flows::{self, FlowError, FlowPlace, FlowTable, Services, TcpFlow, Transport, UdpFlow};
 use super::tls::ExactKey;
 use super::{
@@ -388,15 +390,18 @@ impl PeerLink {
     }
 
     /// The inner QUIC connection, to inspect its handshake.
+    #[cfg(test)]
     pub(crate) fn connection(&self) -> &quinn::Connection {
         &self.0.connection
     }
 
+    #[cfg(test)]
     pub(crate) fn check_tally(&self) -> CheckTally {
         self.0.checks().tally()
     }
 
     /// Counts each time this end's direction is proven.
+    #[cfg(test)]
     pub(crate) fn proofs(&self) -> watch::Receiver<u64> {
         self.0.proofs.subscribe()
     }
@@ -405,6 +410,7 @@ impl PeerLink {
         self.0.timing.idle
     }
 
+    #[cfg(test)]
     pub(crate) fn open_flows(&self) -> usize {
         self.0.flows().open()
     }
@@ -473,11 +479,13 @@ impl PeerLink {
     }
 
     /// Send a raw datagram as if it belonged to flow `id`.
+    #[cfg(test)]
     pub(crate) fn send_as(&self, id: u64, message: &[u8]) {
         self.send_raw(&[&super::encode_flow_id(id)[..], message].concat());
     }
 
     /// Send `datagram` in the link's session exactly as it is.
+    #[cfg(test)]
     pub(crate) fn send_raw(&self, datagram: &[u8]) {
         let _ = self
             .0
@@ -486,6 +494,7 @@ impl PeerLink {
     }
 
     /// Try to open a stream from this end, which only the caller may do.
+    #[cfg(test)]
     pub(crate) async fn open_stream(&self) -> bool {
         self.0.session.open_bi().await.is_ok()
     }

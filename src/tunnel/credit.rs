@@ -305,7 +305,6 @@ impl VisitorCredits {
 
     /// Keep idle credit while this connection hosts Visitors, and none while it does not. Has no
     /// effect once withdrawal, drain or close ended maintenance for good.
-    #[cfg(test)]
     pub(super) fn follow_role(&self, visitor: bool) {
         let mut state = self.state();
         if state.ended || state.maintaining == visitor {

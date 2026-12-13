@@ -40,6 +40,18 @@ pub(crate) enum ReloadError {
     UnknownInboundAlias,
 }
 
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownInboundAlias => {
+                formatter.write_str("a Service admits an alias that no local pin names")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {}
+
 /// Where one Forward leads now.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Selected {

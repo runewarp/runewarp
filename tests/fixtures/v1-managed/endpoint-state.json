@@ -3,18 +3,18 @@
   "relays": {
     "relay-a.example.com:443": {
       "joined": ["01928f3e-7b6a-7c3d-8e4f-0123456789ab", "01928f3e-9c1d-7fed-9cba-9876543210fe"],
-      "visitor": ["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],
-      "peer": ["01928f3e-9c1d-7fed-9cba-9876543210fe"]
+      "peer": ["01928f3e-9c1d-7fed-9cba-9876543210fe"],
+      "visitor": ["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]
     },
     "relay-b.example.com:8443": {
       "joined": ["01928f3e-a000-7000-8000-000000000001"],
-      "visitor": [],
-      "peer": []
+      "peer": [],
+      "visitor": []
     },
     "relay-c.example.com:443": {
       "joined": [],
-      "visitor": [],
-      "peer": []
+      "peer": [],
+      "visitor": []
     }
   }
 }

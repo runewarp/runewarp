@@ -134,7 +134,8 @@ async fn a_path_that_shrank_after_its_estimate_fails_the_attempt_before_any_back
         let ssh = TcpBackend::start(b"ssh:").await;
         let unused = UdpBackend::start(IpAddr::V4(Ipv4Addr::LOCALHOST), b"").await;
         let pair = Pair::new(IpAddr::V4(Ipv4Addr::LOCALHOST), unused.address, ssh.address).await;
-        // The inner handshake pads its first packets to a full link packet, so it fails here.
+        // The inner handshake pads its first packets to a full link packet, and the first checks
+        // are full link packets too, so it fails here.
         pair.sends().await[leg].discard_above(LINK_PACKET - 1);
         let started = Instant::now();
         assert!(
@@ -152,7 +153,7 @@ async fn a_path_that_shrank_after_its_estimate_fails_the_attempt_before_any_back
 }
 
 #[tokio::test]
-async fn a_wider_leg_probes_beyond_the_narrow_one_without_disturbing_the_link() {
+async fn a_wider_path_still_carries_nothing_above_the_proven_link_packet() {
     let backend = UdpBackend::start(IpAddr::V4(Ipv4Addr::LOCALHOST), b"").await;
     let ssh = TcpBackend::start(b"").await;
     let pair = Pair::new(
@@ -162,10 +163,9 @@ async fn a_wider_leg_probes_beyond_the_narrow_one_without_disturbing_the_link() 
     )
     .await;
     let sends = pair.sends().await;
-    // The host's leg carries a link packet and no more; the caller's carries what loopback does.
-    sends[2].limit_packets(LINK_PACKET);
-    sends[3].limit_packets(LINK_PACKET);
-    assert!(sends[0].max_packet() > LINK_PACKET);
+    // Every leg carries what loopback does, far more than a link packet.
+    assert!(sends.iter().all(|send| send.max_packet() > LINK_PACKET));
+    pair.caller.endpoint.record();
 
     let link = pair.caller.link(&pair.host_key).await.expect("a link");
     let watching = tokio::spawn({
@@ -181,7 +181,7 @@ async fn a_wider_leg_probes_beyond_the_narrow_one_without_disturbing_the_link() 
             }
         }
     });
-    // Bulk TCP both ways gives the caller's inner QUIC reason to look for larger packets.
+    // Bulk TCP both ways would give inner QUIC reason to look for larger packets.
     let tcp = pair.caller.forward_tcp(&pair.host_key, "ssh").await;
     let bulk = message(3, 512 * 1024);
     for _ in 0..3 {
@@ -193,8 +193,9 @@ async fn a_wider_leg_probes_beyond_the_narrow_one_without_disturbing_the_link() 
     let full = message(4, MESSAGE);
     assert_eq!(client.exchange(&full).await, full);
 
-    // Its probes died at the Relay without a notice, and the link never left Ready.
-    assert!(sends[3].dropped(DatagramDrop::Oversized) > 0);
+    // Only a size check proves a packet size, so nothing larger than the checks ever left.
+    let largest = pair.caller.endpoint.recorded().iter().map(Bytes::len).max();
+    assert_eq!(largest, Some(LINK_PACKET));
     assert!(!watching.is_finished(), "health changed");
     watching.abort();
     assert_eq!(

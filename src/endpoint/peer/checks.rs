@@ -1,9 +1,10 @@
 //! Size checks: proof that full-size packets cross a link in each direction.
 //!
-//! Each end sends a challenge padded to [`SESSION_PAYLOAD`] bytes under flow ID zero, and the
-//! other answers it with its nonce and whether its own direction is proven. A response is never
-//! answered. A link takes flows once this end's challenge came back and the other end said it is
-//! ready too. Small packets, such as keepalives, prove nothing.
+//! Each end sends a challenge of exactly [`LINK_PACKET`] bytes, the largest packet the link's QUIC
+//! ever sends, sealed with a key only the other end of its TLS session derives. The other answers
+//! with the nonce and whether its own direction is proven, in a small QUIC datagram under flow ID
+//! zero. A response is never answered. A link takes flows once this end's challenge came back and
+//! the other end said it is ready too. Smaller packets, such as keepalives, prove nothing.
 //!
 //! On an active link each end checks again at most [`CheckTiming::interval`] after its last
 //! proof. A challenge left unanswered for [`CheckTiming::unanswered`], a packet too large to send
@@ -16,11 +17,16 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::time::Instant;
 
-use super::{FLOW_ID, SESSION_PAYLOAD, encode_flow_id};
+use super::{FLOW_ID, encode_flow_id};
+use crate::tunnel::LINK_PACKET;
 
-const CHALLENGE: u8 = 1;
 const RESPONSE: u8 = 2;
 const NONCE: usize = 16;
+/// The bytes of a challenge's tag.
+pub(super) const TAG: usize = 16;
+/// The first byte of a challenge. Every QUIC packet has `QUIC_FIXED_BIT` set in its first byte.
+const CHALLENGE_MARK: u8 = 0;
+const QUIC_FIXED_BIT: u8 = 0x40;
 const RESPONSE_LENGTH: usize = FLOW_ID + 1 + NONCE + 1;
 
 /// How often a link checks, and how long it waits.
@@ -59,30 +65,53 @@ pub(crate) enum Health {
     Retired,
 }
 
-/// A size check message, after its flow ID.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum CheckMessage {
-    /// `recovery` names the sender's current recovery, or is zero.
-    Challenge {
-        nonce: [u8; NONCE],
-        recovery: u64,
-    },
-    Response {
-        nonce: [u8; NONCE],
-        ready: bool,
-    },
+/// Seals a challenge's body for the other end, or opens one from it: a tag from the link's TLS
+/// session, or `None` if there is none.
+pub(super) type Tagger<'a> = &'a dyn Fn(&[u8]) -> Option<[u8; TAG]>;
+
+/// A challenge: exactly a link packet that only the other end could have sealed, sent on the
+/// link's context beside QUIC rather than inside it. QUIC cannot fill a packet exactly with a
+/// datagram, and resends stream data in packets of any size. Its first byte has QUIC's fixed bit
+/// clear, which no inner QUIC packet has, so the receiving carriage tells it apart.
+pub(super) fn challenge(nonce: [u8; NONCE], recovery: u64, seal: Tagger<'_>) -> Option<Bytes> {
+    let mut packet = BytesMut::with_capacity(LINK_PACKET);
+    packet.put_u8(CHALLENGE_MARK);
+    packet.put_slice(&nonce);
+    packet.put_u64(recovery);
+    packet.resize(LINK_PACKET - TAG, 0);
+    let tag = seal(&packet)?;
+    packet.put_slice(&tag);
+    Some(packet.freeze())
 }
 
-pub(super) fn challenge(nonce: [u8; NONCE], recovery: u64) -> Bytes {
-    let mut message = BytesMut::with_capacity(SESSION_PAYLOAD);
-    message.put_slice(&encode_flow_id(0));
-    message.put_u8(CHALLENGE);
-    message.put_slice(&nonce);
-    message.put_u64(recovery);
-    message.resize(SESSION_PAYLOAD, 0);
-    message.freeze()
+/// The nonce and recovery of a challenge the other end sealed, if `packet` is exactly one.
+pub(super) fn open_challenge(packet: &[u8], open: Tagger<'_>) -> Option<([u8; NONCE], u64)> {
+    if packet.len() != LINK_PACKET || packet.first() != Some(&CHALLENGE_MARK) {
+        return None;
+    }
+    let (body, tag) = packet.split_at(LINK_PACKET - TAG);
+    let expected = open(body)?;
+    // Compared in full whatever differs, so timing tells nothing about the tag.
+    let differs = expected
+        .iter()
+        .zip(tag)
+        .fold(0, |differs, (a, b)| differs | (a ^ b));
+    if differs != 0 {
+        return None;
+    }
+    let nonce = body.get(1..1 + NONCE)?.try_into().ok()?;
+    let recovery = body.get(1 + NONCE..1 + NONCE + 8)?.try_into().ok()?;
+    Some((nonce, u64::from_be_bytes(recovery)))
 }
 
+/// Whether a packet on a link's context is a challenge rather than QUIC.
+pub(super) fn is_challenge(packet: &[u8]) -> bool {
+    packet
+        .first()
+        .is_some_and(|first| first & QUIC_FIXED_BIT == 0)
+}
+
+/// An answer, as a QUIC datagram under flow ID zero: small, so it proves nothing about size.
 pub(super) fn response(nonce: [u8; NONCE], ready: bool) -> Bytes {
     let mut message = BytesMut::with_capacity(RESPONSE_LENGTH);
     message.put_slice(&encode_flow_id(0));
@@ -92,28 +121,22 @@ pub(super) fn response(nonce: [u8; NONCE], ready: bool) -> Bytes {
     message.freeze()
 }
 
-/// Decode a whole datagram whose flow ID is zero. Anything but an exact challenge or response is
-/// `None`.
-pub(super) fn decode(datagram: &[u8], flow_id_length: usize) -> Option<CheckMessage> {
+/// The nonce and readiness of a whole datagram whose flow ID is zero, if it is exactly a response.
+pub(super) fn decode_response(
+    datagram: &[u8],
+    flow_id_length: usize,
+) -> Option<([u8; NONCE], bool)> {
+    if datagram.len() != flow_id_length + 1 + NONCE + 1 {
+        return None;
+    }
     let body = datagram.get(flow_id_length..)?;
-    let (&kind, rest) = body.split_first()?;
-    let nonce: [u8; NONCE] = rest.get(..NONCE)?.try_into().ok()?;
-    match kind {
-        CHALLENGE if datagram.len() == SESSION_PAYLOAD => {
-            let recovery = rest.get(NONCE..NONCE + 8)?.try_into().ok()?;
-            Some(CheckMessage::Challenge {
-                nonce,
-                recovery: u64::from_be_bytes(recovery),
-            })
-        }
-        RESPONSE if datagram.len() == flow_id_length + 1 + NONCE + 1 => match rest[NONCE] {
-            0 => Some(CheckMessage::Response {
-                nonce,
-                ready: false,
-            }),
-            1 => Some(CheckMessage::Response { nonce, ready: true }),
-            _ => None,
-        },
+    let (&RESPONSE, rest) = body.split_first()? else {
+        return None;
+    };
+    let nonce = rest.get(..NONCE)?.try_into().ok()?;
+    match rest[NONCE] {
+        0 => Some((nonce, false)),
+        1 => Some((nonce, true)),
         _ => None,
     }
 }
@@ -151,6 +174,9 @@ pub(super) struct Checks {
     stale_proofs: u64,
     /// This end takes flows rather than opens them.
     hosts: bool,
+    /// How many challenges this end sent, and how many recoveries it started.
+    challenges: u64,
+    recoveries: u64,
 }
 
 impl Checks {
@@ -168,6 +194,8 @@ impl Checks {
         Self {
             timing,
             hosts,
+            challenges: 0,
+            recoveries: 0,
             health: Health::Proving,
             outstanding: None,
             proven: None,
@@ -222,7 +250,13 @@ impl Checks {
         self.proven_both && matches!(self.health, Health::Ready | Health::Proving)
     }
 
+    /// How many challenges this end sent, and how many recoveries it started.
+    pub(super) fn tally(&self) -> (u64, u64) {
+        (self.challenges, self.recoveries)
+    }
+
     fn challenge(&mut self, now: Instant) -> Step {
+        self.challenges += 1;
         let nonce = rand::random();
         self.outstanding = Some((nonce, now));
         self.hold_until = None;
@@ -248,6 +282,7 @@ impl Checks {
             self.recovery = Some((now + self.timing.recovery, now));
             self.recovery_id = rand::random_range(1..=u64::MAX);
             self.stale_proofs = self.proofs;
+            self.recoveries += 1;
             self.health = Health::Recovering;
         }
     }
@@ -409,32 +444,60 @@ mod tests {
         checks
     }
 
-    #[test]
-    fn challenges_and_responses_have_exact_sizes() {
-        let nonce = [7; NONCE];
-        let sent = challenge(nonce, 5);
-        assert_eq!(sent.len(), 1_208);
-        assert_eq!(&sent[..9], b"\xc0\0\0\0\0\0\0\0\x01");
-        assert_eq!(&sent[25..33], &5_u64.to_be_bytes());
-        assert_eq!(
-            decode(&sent, 8),
-            Some(CheckMessage::Challenge { nonce, recovery: 5 })
-        );
-        // One byte short or long is no challenge.
-        assert_eq!(decode(&sent[..1_207], 8), None);
-        assert_eq!(decode(&[&sent[..], &[0]].concat(), 8), None);
+    /// A stand-in for one direction's key from the link's TLS session.
+    fn key(direction: u8) -> impl Fn(&[u8]) -> Option<[u8; TAG]> {
+        move |body| {
+            use sha2::Digest;
+            let digest = sha2::Sha256::new()
+                .chain_update([direction])
+                .chain_update(body)
+                .finalize();
+            digest[..TAG].try_into().ok()
+        }
+    }
 
+    #[test]
+    fn a_challenge_fills_a_link_packet_that_only_its_key_opens() {
+        let (nonce, mine, theirs) = ([7; NONCE], key(1), key(2));
+        let sent = challenge(nonce, 5, &mine).expect("sealed");
+        assert_eq!(sent.len(), LINK_PACKET);
+        assert!(is_challenge(&sent));
+        assert_eq!(&sent[1..17], &nonce);
+        assert_eq!(&sent[17..25], &5_u64.to_be_bytes());
+        assert_eq!(open_challenge(&sent, &mine), Some((nonce, 5)));
+        // Another key, a changed byte, or one byte short or long is no challenge.
+        assert_eq!(open_challenge(&sent, &theirs), None);
+        let mut changed = sent.to_vec();
+        changed[100] ^= 1;
+        assert_eq!(open_challenge(&changed, &mine), None);
+        assert_eq!(open_challenge(&sent[..LINK_PACKET - 1], &mine), None);
+        assert_eq!(open_challenge(&[&sent[..], &[0]].concat(), &mine), None);
+        // Without a key there is nothing to send or open.
+        assert_eq!(challenge(nonce, 5, &|_| None), None);
+        assert_eq!(open_challenge(&sent, &|_| None), None);
+        // Every QUIC packet has the fixed bit set.
+        assert!(!is_challenge(&[0x40]));
+        assert!(!is_challenge(&[0xc3]));
+    }
+
+    #[test]
+    fn a_response_is_exactly_its_nonce_and_readiness() {
+        let nonce = [7; NONCE];
         let answer = response(nonce, true);
         assert_eq!(answer.len(), 26);
+        assert_eq!(decode_response(&answer, 8), Some((nonce, true)));
         assert_eq!(
-            decode(&answer, 8),
-            Some(CheckMessage::Response { nonce, ready: true })
+            decode_response(&response(nonce, false), 8),
+            Some((nonce, false))
         );
-        // A padded response is not one.
+        // A padded or unknown response is not one.
         let mut padded = answer.to_vec();
         padded.resize(1_208, 0);
-        assert_eq!(decode(&padded, 8), None);
-        assert_eq!(decode(&[&answer[..25], &[2]].concat(), 8), None);
+        assert_eq!(decode_response(&padded, 8), None);
+        assert_eq!(decode_response(&[&answer[..25], &[2]].concat(), 8), None);
+        let mut kind = answer.to_vec();
+        kind[8] = 1;
+        assert_eq!(decode_response(&kind, 8), None);
     }
 
     #[test]

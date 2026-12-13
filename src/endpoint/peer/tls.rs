@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{MtuDiscoveryConfig, TransportConfig, VarInt};
+use quinn::{TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -205,13 +205,11 @@ impl Default for LinkTransport {
     }
 }
 
-/// The caller's QUIC for a link to exactly `destination`. `carriage` is the largest packet this
-/// side's Tunnel connection sends whole now; the link never discovers a larger one.
+/// The caller's QUIC for a link to exactly `destination`.
 pub(super) fn client_config(
     credentials: &Credentials,
     destination: &Arc<ExactKey>,
     timing: LinkTransport,
-    carriage: usize,
 ) -> Result<quinn::ClientConfig, QuicConfigError> {
     let mut crypto = crate::crypto::controlled_client_config_builder()
         .dangerous()
@@ -222,7 +220,7 @@ pub(super) fn client_config(
     crypto.enable_early_data = false;
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
     // The host opens nothing.
-    config.transport_config(Arc::new(transport(timing, carriage, 0)));
+    config.transport_config(Arc::new(transport(timing, 0)));
     Ok(config)
 }
 
@@ -231,7 +229,6 @@ pub(super) fn server_config(
     credentials: &Credentials,
     caller: &Arc<ExactKey>,
     timing: LinkTransport,
-    carriage: usize,
 ) -> Result<quinn::ServerConfig, QuicConfigError> {
     let mut crypto = crate::crypto::controlled_server_config_builder()
         .with_client_cert_verifier(caller.clone())
@@ -240,24 +237,23 @@ pub(super) fn server_config(
     crypto.max_early_data_size = 0;
     let mut config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto)?));
-    config.transport_config(Arc::new(transport(timing, carriage, MAX_CALLER_STREAMS)));
+    config.transport_config(Arc::new(transport(timing, MAX_CALLER_STREAMS)));
     config.migration(false);
     Ok(config)
 }
 
-fn transport(timing: LinkTransport, carriage: usize, peer_streams: u32) -> TransportConfig {
+fn transport(timing: LinkTransport, peer_streams: u32) -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
     transport.keep_alive_interval(Some(timing.keepalive));
     transport.max_idle_timeout(timing.idle_timeout.try_into().ok());
-    // A link exists only on a path that carries this much, so it starts there and never goes
-    // below. A 1,200-byte message then fits: 38 bytes of QUIC, one session byte, eight flow ID.
-    let floor = u16::try_from(LINK_PACKET).unwrap_or(u16::MAX);
-    transport.initial_mtu(floor);
-    transport.min_mtu(floor);
-    let mut discovery = MtuDiscoveryConfig::default();
-    discovery.upper_bound(u16::try_from(carriage).unwrap_or(u16::MAX).max(floor));
-    transport.mtu_discovery_config(Some(discovery));
+    // Every packet fits a link packet, which the size checks prove, and the handshake fills one.
+    // Nothing larger is ever sent, even where a path would carry it, as nothing proves it. A
+    // 1,200-byte message then fits: up to 38 bytes of QUIC, one session byte, eight flow ID.
+    let ceiling = u16::try_from(LINK_PACKET).unwrap_or(u16::MAX);
+    transport.initial_mtu(ceiling);
+    transport.min_mtu(ceiling);
+    transport.mtu_discovery_config(None);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(peer_streams));
     transport.max_concurrent_uni_streams(VarInt::from_u32(MAX_H3_UNI_STREAMS));
     transport.stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW));

@@ -21,11 +21,15 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::Owned;
+use super::checks;
 use super::tls::{Credentials, ExactKey, LinkTransport, SERVER_NAME, client_config, server_config};
-use crate::tunnel::{ContextSender, DatagramContext};
+use crate::tunnel::{ContextSender, DatagramContext, DatagramDrop};
 
 /// Packets from every link waiting for QUIC to read them.
 const INBOUND_PACKETS: usize = 1024;
+
+/// Challenges from one link waiting for its driver. Only one is outstanding per direction.
+const INBOUND_CHALLENGES: usize = 4;
 
 /// Hosted links waiting for their caller's first packet, by address.
 type Waiting = Arc<Mutex<HashMap<SocketAddr, oneshot::Sender<quinn::Incoming>>>>;
@@ -56,11 +60,13 @@ impl SharedEndpoint {
             &credentials,
             &ExactKey::new(crate::EndpointIdentity::from_subject_public_key_info(b"")),
             transport,
-            0,
         )
         .map_err(io::Error::other)?;
+        // Every inner QUIC packet keeps its fixed bit, which tells it from a size check.
+        let mut config = quinn::EndpointConfig::default();
+        config.grease_quic_bit(false);
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            config,
             Some(refuse_all),
             socket.clone(),
             Arc::new(quinn::TokioRuntime),
@@ -118,13 +124,8 @@ impl SharedEndpoint {
         peer: &VirtualPeer,
         destination: &Arc<ExactKey>,
     ) -> io::Result<quinn::Connecting> {
-        let config = client_config(
-            &self.credentials,
-            destination,
-            self.transport,
-            peer.sender.max_packet(),
-        )
-        .map_err(io::Error::other)?;
+        let config = client_config(&self.credentials, destination, self.transport)
+            .map_err(io::Error::other)?;
         self.endpoint
             .connect_with(config, peer.address, SERVER_NAME)
             .map_err(io::Error::other)
@@ -133,17 +134,11 @@ impl SharedEndpoint {
     /// Answer the handshake from exactly `caller`.
     pub(super) fn accept(
         &self,
-        peer: &VirtualPeer,
         incoming: quinn::Incoming,
         caller: &Arc<ExactKey>,
     ) -> io::Result<quinn::Connecting> {
-        let config = server_config(
-            &self.credentials,
-            caller,
-            self.transport,
-            peer.sender.max_packet(),
-        )
-        .map_err(io::Error::other)?;
+        let config =
+            server_config(&self.credentials, caller, self.transport).map_err(io::Error::other)?;
         incoming
             .accept_with(Arc::new(config))
             .map_err(io::Error::other)
@@ -154,8 +149,31 @@ impl SharedEndpoint {
         *lock(&self.socket.recorded) = Some(Vec::new());
     }
 
+    /// Keep nothing more.
+    pub(crate) fn stop_recording(&self) {
+        *lock(&self.socket.recorded) = None;
+    }
+
+    /// Every packet recorded, sent or received.
     pub(crate) fn recorded(&self) -> Vec<Bytes> {
-        lock(&self.socket.recorded).clone().unwrap_or_default()
+        self.recorded_where(|_| true)
+    }
+
+    pub(crate) fn sent(&self) -> Vec<Bytes> {
+        self.recorded_where(|sent| sent)
+    }
+
+    pub(crate) fn received(&self) -> Vec<Bytes> {
+        self.recorded_where(|sent| !sent)
+    }
+
+    fn recorded_where(&self, keep: impl Fn(bool) -> bool) -> Vec<Bytes> {
+        lock(&self.socket.recorded)
+            .iter()
+            .flatten()
+            .filter(|(sent, _)| keep(*sent))
+            .map(|(_, packet)| packet.clone())
+            .collect()
     }
 
     /// Packets dropped because QUIC read too slowly.
@@ -178,12 +196,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct VirtualPeer {
     address: SocketAddr,
     pub(super) sender: ContextSender,
+    /// Size checks from the other end, which QUIC never sees.
+    pub(super) challenges: mpsc::Receiver<Bytes>,
     pub(super) undersized: Arc<Notify>,
     /// Becomes true once the context ended.
     pub(super) ended: watch::Receiver<bool>,
     socket: Arc<VirtualSocket>,
     hosted: Option<Waiting>,
     _reading: Owned,
+}
+
+impl VirtualPeer {
+    /// Sends this link's size checks beside QUIC.
+    pub(super) fn challenger(&self) -> Challenger {
+        Challenger {
+            sender: self.sender.clone(),
+            socket: self.socket.clone(),
+        }
+    }
+}
+
+/// Sends a link's size checks on its context, as QUIC sends its packets.
+#[derive(Clone)]
+pub(super) struct Challenger {
+    sender: ContextSender,
+    socket: Arc<VirtualSocket>,
+}
+
+impl Challenger {
+    pub(super) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
+        self.socket.note(true, || Bytes::copy_from_slice(packet));
+        self.sender.send(packet)
+    }
 }
 
 impl Drop for VirtualPeer {
@@ -202,8 +246,9 @@ struct VirtualSocket {
     packets: Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
     next_address: AtomicU64,
     overrun: AtomicU64,
-    /// Every packet in either direction while a test records what the Relay sees.
-    recorded: Mutex<Option<Vec<Bytes>>>,
+    /// Every packet in either direction while a test records what the Relay sees, and whether this
+    /// side sent it.
+    recorded: Mutex<Option<Vec<(bool, Bytes)>>>,
 }
 
 impl fmt::Debug for VirtualSocket {
@@ -225,6 +270,13 @@ impl VirtualSocket {
         ))
     }
 
+    /// Keep `packet` while a test records.
+    fn note(&self, sent: bool, packet: impl FnOnce() -> Bytes) {
+        if let Some(recorded) = lock(&self.recorded).as_mut() {
+            recorded.push((sent, packet()));
+        }
+    }
+
     fn attach(self: &Arc<Self>, context: DatagramContext) -> VirtualPeer {
         let address = self.allocate();
         self.attach_at(address, context, None)
@@ -240,11 +292,16 @@ impl VirtualSocket {
         let undersized = context.undersized();
         lock(&self.peers).insert(address, sender.clone());
         let (ended, ended_watch) = watch::channel(false);
+        let (challenged, challenges) = mpsc::channel(INBOUND_CHALLENGES);
         let socket = self.clone();
         // Owns the context: it closes when the peer drops.
         let reading = Owned::spawn(async move {
             while let Some(packet) = context.recv().await {
-                if socket.inbound.try_send((address, packet)).is_err() {
+                if checks::is_challenge(&packet) {
+                    socket.note(false, || packet.clone());
+                    // One is outstanding at a time, so the rest are stale or forged.
+                    let _ = challenged.try_send(packet);
+                } else if socket.inbound.try_send((address, packet)).is_err() {
                     socket.overrun.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -255,6 +312,7 @@ impl VirtualSocket {
         VirtualPeer {
             address,
             sender,
+            challenges,
             undersized,
             ended: ended_watch,
             socket: self.clone(),
@@ -270,9 +328,7 @@ impl AsyncUdpSocket for VirtualSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if let Some(recorded) = lock(&self.recorded).as_mut() {
-            recorded.push(Bytes::copy_from_slice(transmit.contents));
-        }
+        self.note(true, || Bytes::copy_from_slice(transmit.contents));
         let peer = lock(&self.peers).get(&transmit.destination).cloned();
         // What does not go out is lost, and the context counts why.
         if let Some(peer) = peer {
@@ -295,9 +351,7 @@ impl AsyncUdpSocket for VirtualSocket {
                 // The socket holds a sender, so the channel never closes.
                 return Poll::Pending;
             };
-            if let Some(recorded) = lock(&self.recorded).as_mut() {
-                recorded.push(packet.clone());
-            }
+            self.note(false, || packet.clone());
             // Larger than QUIC's buffer: it would be cut, so it is lost instead.
             let Some(destination) = buffer.get_mut(..packet.len()) else {
                 continue;

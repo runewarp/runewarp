@@ -405,19 +405,11 @@ async fn a_received_message_over_1200_bytes_is_dropped_and_counted() {
     let client = UdpClient::new(forward.address()).await;
     assert_eq!(client.exchange(b"one").await, b"one");
     let link = caller.link(&host_key).await.expect("the link");
-    // The inner path grows beyond a link packet on loopback, so a larger datagram can cross.
-    let larger = 8 + crate::endpoint::peer::MESSAGE + 1;
-    timeout(STEP, async {
-        while link.connection().max_datagram_size().unwrap_or(0) <= larger {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the inner path grows");
     let received = game.received().len();
 
-    // The first flow is the link's first stream after CONNECT.
-    link.send_as(4, &[7; crate::endpoint::peer::MESSAGE + 1]);
+    // The first flow is the link's first stream after CONNECT. A one-byte flow ID leaves room for
+    // a message over 1,200 bytes in a session datagram this side's QUIC still sends.
+    link.send_raw(&[&[4][..], &[7; crate::endpoint::peer::MESSAGE + 1]].concat());
     timeout(STEP, async {
         while site.host.counters.dropped(FlowDrop::Oversized) == 0 {
             sleep(Duration::from_millis(1)).await;

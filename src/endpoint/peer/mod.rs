@@ -44,9 +44,6 @@ pub(crate) const MESSAGE: usize = 1_200;
 /// Bytes of flow ID in front of every UDP message: always the widest encoding of a stream ID.
 const FLOW_ID: usize = 8;
 
-/// A full-size datagram in the link's WebTransport session.
-const SESSION_PAYLOAD: usize = FLOW_ID + MESSAGE;
-
 /// How long a link and its flows may wait for things. Shortened only in tests that wait for them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PeerTiming {

@@ -53,7 +53,7 @@ pub(crate) use context::{LINK_PACKET, LinkRefusal};
 #[cfg(test)]
 pub(crate) use datagrams::{
     ContextOffer, ContextSender, Contexts, DatagramContext, DatagramDrop, HostLeg,
-    LINK_SETUP_BUDGET, LinkRequest, OpenContextError,
+    LINK_SETUP_BUDGET, LinkRequest, OpenContextError, PathConstraint,
 };
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,

@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::endpoint::peer::{FlowError, MESSAGE};
+use crate::tunnel::LINK_PACKET;
+use bytes::Bytes;
 
 /// Checks that only a signal, never a periodic check, can start recovery within a test.
 const SIGNALS_ONLY: CheckTiming = CheckTiming {
@@ -12,9 +14,10 @@ const SIGNALS_ONLY: CheckTiming = CheckTiming {
     reprobe: Duration::from_millis(20),
 };
 
-/// What a path that shrank under a live link still carries: keepalives and acknowledgements, but
-/// no size check. The inner handshake fills a link packet, so a link exists only on a wider path.
-const SHRUNK: usize = MESSAGE;
+/// What a path one byte short of a link packet still carries: keepalives, acknowledgements and even
+/// a datagram with a full 1,208-byte session payload, which QUIC frames in fewer than 1,247 bytes,
+/// but no full stream packet or size check.
+const SHRUNK: usize = LINK_PACKET - 1;
 
 /// A host serving `ssh` and `udp`, and its caller, both checking on `checks`.
 struct Pair {
@@ -377,4 +380,97 @@ async fn a_caller_resumes_after_its_host_recovers_only_once_the_host_takes_flows
     })
     .await
     .expect("the host took the flow");
+}
+
+#[tokio::test]
+async fn full_tcp_packets_stall_one_byte_short_of_a_link_packet_and_the_link_is_found_out() {
+    for toward_caller in [false, true] {
+        let pair = Pair::new(QUICK).await;
+        let (_forward, mut held) = pair.held_flow().await;
+        let link = pair.caller.link(&pair.host_key).await.expect("the link");
+        let udp = pair.caller.forward_udp(&pair.host_key, "udp").await;
+        let client = UdpClient::new(udp.address()).await;
+        let small = message(1, 100);
+        assert_eq!(client.exchange(&small).await, small);
+        let leg = match toward_caller {
+            false => pair.to_host().await,
+            true => pair.caller.relay_side(&pair.relay).await,
+        };
+
+        // Only small traffic runs, so nothing but a check can find the shrink.
+        next_proof(&link).await;
+        leg.discard_above(SHRUNK);
+        assert_eq!(client.exchange(&small).await, small, "{toward_caller}");
+        leaves(
+            &link,
+            Health::Ready,
+            2 * (QUICK.interval + QUICK.unanswered),
+        )
+        .await;
+        assert_eq!(client.exchange(&small).await, small, "{toward_caller}");
+
+        // A bulk echo over the flow that was already open stalls, and the link is retired.
+        let body = vec![7; 64 * 1024];
+        held.write_all(&body).await.expect("written");
+        held.shutdown().await.expect("FIN");
+        reaches(&link, Health::Retired, QUICK.recovery + STEP).await;
+        let mut echoed = Vec::new();
+        let _ = timeout(STEP, held.read_to_end(&mut echoed)).await;
+        assert!(echoed.len() < body.len(), "{toward_caller}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_carries_exactly_a_link_packet_keeps_its_link_and_its_traffic() {
+    let mut pair = Pair::new(QUICK).await;
+    let (_forward, _held) = pair.held_flow().await;
+    let link = pair.caller.link(&pair.host_key).await.expect("the link");
+    let hosted = pair.host.hosted().await;
+    let legs = [
+        pair.to_host().await,
+        pair.caller.relay_side(&pair.relay).await,
+    ];
+    for leg in &legs {
+        leg.discard_above(LINK_PACKET);
+    }
+
+    // With no application data, the only full-size packets are the checks, in both directions.
+    pair.caller.endpoint.record();
+    for _ in 0..2 {
+        next_proof(&link).await;
+        next_proof(&hosted).await;
+    }
+    let full = |packets: Vec<Bytes>| packets.iter().filter(|p| p.len() == LINK_PACKET).count();
+    assert!(full(pair.caller.endpoint.sent()) >= 2);
+    assert!(full(pair.caller.endpoint.received()) >= 2);
+
+    // A full UDP message, the largest datagram the session sends, takes a packet whose size
+    // depends on what QUIC bundles with it, so it cannot prove a link packet.
+    let udp = pair.caller.forward_udp(&pair.host_key, "udp").await;
+    let client = UdpClient::new(udp.address()).await;
+    pair.caller.endpoint.record();
+    let message = message(1, MESSAGE);
+    assert_eq!(client.exchange(&message).await, message);
+    let sent = pair.caller.endpoint.sent();
+    // QUIC packets only: a size check has QUIC's fixed bit clear.
+    let carried = sent
+        .iter()
+        .filter(|packet| packet[0] & 0x40 != 0)
+        .map(Bytes::len)
+        .filter(|&len| len > MESSAGE)
+        .max();
+    println!("a full UDP message took a {carried:?}-byte packet");
+    assert!(carried.is_some_and(|len| len <= LINK_PACKET));
+
+    // Bulk traffic fills link packets exactly, and never more.
+    let tcp = pair.caller.forward_tcp(&pair.host_key, "ssh").await;
+    let body = vec![7; 256 * 1024];
+    let echoed = tcp_exchange(tcp.address(), &body).await.expect("echoed");
+    assert_eq!(echoed.len(), b"ssh:".len() + body.len());
+    for _ in 0..2 {
+        next_proof(&link).await;
+    }
+    assert_eq!(link.health(), Health::Ready);
+    let recorded = pair.caller.endpoint.recorded();
+    assert_eq!(recorded.iter().map(Bytes::len).max(), Some(LINK_PACKET));
 }

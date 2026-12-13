@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
-use super::carriage::{SharedEndpoint, VirtualPeer};
-use super::checks::{self, CheckMessage, Checks, Health, Step};
+use super::carriage::{Challenger, SharedEndpoint, VirtualPeer};
+use super::checks::{self, Checks, Health, Step, TAG};
 use super::flows::{self, FlowError, FlowPlace, FlowTable, Services, TcpFlow, Transport, UdpFlow};
 use super::tls::ExactKey;
 use super::{
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::EndpointIdentity;
 use crate::endpoint::links::{Authenticate, AuthenticateError};
-use crate::tunnel::{ContextSender, DatagramContext, LINK_PACKET};
+use crate::tunnel::{DatagramContext, DatagramDrop};
 
 /// Closes a link that failed a size check for too long.
 const CLOSE_UNDERSIZED: u32 = 1;
@@ -31,6 +31,10 @@ const CLOSE_IDLE: u32 = 2;
 
 /// Closes a link whose setup was given up, or that was set up for nothing.
 const CLOSE_ABANDONED: u32 = 3;
+
+/// Labels for the keys that seal size checks, one per direction, from the link's TLS session.
+const SEALED_BY_CALLER: &[u8] = b"EXPORTER-runewarp-link-size-check-from-caller";
+const SEALED_BY_HOST: &[u8] = b"EXPORTER-runewarp-link-size-check-from-host";
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -86,9 +90,7 @@ impl PeerAuthenticator {
         let session = Session::connect(connection.clone(), request)
             .await
             .map_err(|_| AuthenticateError::Closed)?;
-        let checks = Checks::calling(self.timing.checks);
-        self.start(destination, connection, session, peer, checks)
-            .await
+        self.start(destination, connection, session, peer).await
     }
 
     async fn host_link(
@@ -101,7 +103,7 @@ impl PeerAuthenticator {
         let incoming = incoming.await.map_err(|_| AuthenticateError::Closed)?;
         let accepting = self
             .endpoint
-            .accept(&peer, incoming, &pin)
+            .accept(incoming, &pin)
             .map_err(|_| AuthenticateError::Closed)?;
         let connection = accepting.await.map_err(|_| mismatch_or_closed(&pin))?;
         let request = web_transport_quinn::Request::accept(connection.clone())
@@ -112,8 +114,7 @@ impl PeerAuthenticator {
             return Err(AuthenticateError::Closed);
         }
         let session = request.ok().await.map_err(|_| AuthenticateError::Closed)?;
-        let checks = Checks::hosting(self.timing.checks);
-        self.start(caller, connection, session, peer, checks).await
+        self.start(caller, connection, session, peer).await
     }
 
     /// Run the link and wait until both ends proved full-size packets cross.
@@ -123,13 +124,18 @@ impl PeerAuthenticator {
         connection: quinn::Connection,
         session: Session,
         peer: VirtualPeer,
-        checks: Checks,
     ) -> Result<PeerLink, AuthenticateError> {
+        let hosts = self.services.is_some();
+        let checks = match hosts {
+            true => Checks::hosting(self.timing.checks),
+            false => Checks::calling(self.timing.checks),
+        };
         let shared = Arc::new(LinkShared {
             peer: peer_key.clone(),
             session,
             connection,
-            carriage: peer.sender.clone(),
+            challenger: peer.challenger(),
+            hosts,
             counters: self.counters.clone(),
             timing: self.timing,
             checks: Mutex::new(checks),
@@ -214,7 +220,9 @@ pub(super) struct LinkShared {
     pub(super) peer: EndpointIdentity,
     pub(super) session: Session,
     connection: quinn::Connection,
-    carriage: ContextSender,
+    challenger: Challenger,
+    /// This end takes flows rather than opens them.
+    hosts: bool,
     pub(super) counters: Arc<PeerCounters>,
     pub(super) timing: PeerTiming,
     checks: Mutex<Checks>,
@@ -271,14 +279,12 @@ impl LinkShared {
             Step::Nothing => false,
             Step::Retire => true,
             Step::Challenge(nonce) => {
-                // A challenge this side cannot send whole is a signal in itself. Its wait then
-                // paces the next attempt.
-                let sent = self.carriage.max_packet() >= LINK_PACKET
-                    && self
-                        .session
-                        .send_datagram(checks::challenge(nonce, checks.recovery_id()))
-                        .is_ok();
-                if !sent {
+                let seal = |body: &[u8]| self.tag(self.hosts, body);
+                let sent = checks::challenge(nonce, checks.recovery_id(), &seal)
+                    .map(|challenge| self.challenger.send(&challenge));
+                // A challenge this side cannot send whole is a signal in itself. One lost for any
+                // other reason goes unanswered, and its wait paces the next attempt.
+                if let Some(Err(DatagramDrop::Oversized)) = sent {
                     let _ = checks.undersized(Instant::now());
                 }
                 false
@@ -314,25 +320,41 @@ impl LinkShared {
             }
             return;
         }
-        let now = Instant::now();
-        match checks::decode(&datagram, length) {
-            Some(CheckMessage::Challenge { nonce, recovery }) => {
-                let mut checks = self.checks();
-                let (ready, step) = checks.challenged(now, recovery);
-                let _ = self.session.send_datagram(checks::response(nonce, ready));
-                self.apply(&mut checks, step);
-            }
-            Some(CheckMessage::Response { nonce, ready }) => {
-                let mut checks = self.checks();
-                let before = checks.proven_count();
-                checks.answered(now, nonce, ready);
-                if checks.proven_count() != before {
-                    self.proofs.send_modify(|proofs| *proofs += 1);
-                }
-                self.publish(&checks);
-            }
-            None => self.counters.drop_for(FlowDrop::Malformed),
+        let Some((nonce, ready)) = checks::decode_response(&datagram, length) else {
+            return self.counters.drop_for(FlowDrop::Malformed);
+        };
+        let mut checks = self.checks();
+        let before = checks.proven_count();
+        checks.answered(Instant::now(), nonce, ready);
+        if checks.proven_count() != before {
+            self.proofs.send_modify(|proofs| *proofs += 1);
         }
+        self.publish(&checks);
+    }
+
+    /// Answer a challenge the other end sealed. Anything else that looked like one is dropped.
+    fn challenged(&self, packet: &[u8]) {
+        let open = |body: &[u8]| self.tag(!self.hosts, body);
+        let Some((nonce, recovery)) = checks::open_challenge(packet, &open) else {
+            return self.counters.drop_for(FlowDrop::Malformed);
+        };
+        let mut checks = self.checks();
+        let (ready, step) = checks.challenged(Instant::now(), recovery);
+        let _ = self.session.send_datagram(checks::response(nonce, ready));
+        self.apply(&mut checks, step);
+    }
+
+    /// A tag for a challenge's body under the key of the end that sent it.
+    fn tag(&self, by_host: bool, body: &[u8]) -> Option<[u8; TAG]> {
+        let label = match by_host {
+            true => SEALED_BY_HOST,
+            false => SEALED_BY_CALLER,
+        };
+        let mut tag = [0; TAG];
+        self.connection
+            .export_keying_material(&mut tag, label, body)
+            .ok()?;
+        Some(tag)
     }
 }
 
@@ -353,6 +375,11 @@ impl PeerLink {
     /// The inner QUIC connection, to inspect its handshake.
     pub(crate) fn connection(&self) -> &quinn::Connection {
         &self.0.connection
+    }
+
+    /// How many challenges this end sent, and how many recoveries it started.
+    pub(crate) fn check_tally(&self) -> (u64, u64) {
+        self.0.checks().tally()
     }
 
     /// Counts each time this end's direction is proven.
@@ -433,8 +460,15 @@ impl PeerLink {
 
     /// Send a raw datagram as if it belonged to flow `id`.
     pub(crate) fn send_as(&self, id: u64, message: &[u8]) {
-        let datagram = [&super::encode_flow_id(id)[..], message].concat();
-        let _ = self.0.session.send_datagram(datagram.into());
+        self.send_raw(&[&super::encode_flow_id(id)[..], message].concat());
+    }
+
+    /// Send `datagram` in the link's session exactly as it is.
+    pub(crate) fn send_raw(&self, datagram: &[u8]) {
+        let _ = self
+            .0
+            .session
+            .send_datagram(Bytes::copy_from_slice(datagram));
     }
 
     /// Try to open a stream from this end, which only the caller may do.
@@ -498,6 +532,7 @@ impl Driver {
                     let step = checks.undersized(Instant::now());
                     shared.apply(&mut checks, step);
                 }
+                Some(challenge) = self.peer.challenges.recv() => shared.challenged(&challenge),
                 datagram = session.read_datagram() => match datagram {
                     Ok(datagram) => shared.receive(datagram),
                     Err(SessionError::WebTransportError(WebTransportError::UnknownSession)) => {

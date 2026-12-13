@@ -311,6 +311,30 @@ struct TcpBackend {
 }
 
 impl TcpBackend {
+    /// A backend that sends back whatever arrives, as it arrives.
+    async fn echoing() -> Self {
+        let listener = TcpListener::bind(localhost()).await.expect("backend");
+        let address = listener.local_addr().expect("address");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let serving = tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let (mut from, mut to) = tcp.split();
+                        let _ = tokio::io::copy(&mut from, &mut to).await;
+                    });
+                }
+            }
+        });
+        Self {
+            address,
+            accepted,
+            _serving: serving,
+        }
+    }
+
     async fn start(reply: &'static [u8]) -> Self {
         let listener = TcpListener::bind(localhost()).await.expect("backend");
         let address = listener.local_addr().expect("address");

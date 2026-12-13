@@ -23,6 +23,27 @@ struct PoolMember {
     lifecycle: MemberLifecycle,
 }
 
+#[cfg(test)]
+impl PoolMember {
+    fn hosts(&self, identity: &EndpointIdentity) -> bool {
+        self.endpoint_identity == *identity && self.connection.accepts_peers()
+    }
+
+    fn can_host_link(&self) -> bool {
+        self.connection.contexts().can_host_link()
+    }
+
+    fn is_promising(&self) -> bool {
+        self.can_host_link() && !self.connection.contexts().is_suspect()
+    }
+
+    fn replaces(&self, tried: &SelectedTunnelConnection) -> bool {
+        !Arc::ptr_eq(&self.connection, &tried.connection)
+            && self.hosts(&tried.endpoint_identity)
+            && self.is_promising()
+    }
+}
+
 /// Why the Relay itself closed a member, set before the close so the watcher can report it.
 const CLOSE_CAUSE_NONE: u8 = 0;
 const CLOSE_CAUSE_SHUTDOWN: u8 = 1;
@@ -261,16 +282,42 @@ impl TunnelPool {
             .await
     }
 
-    /// The least active connection that hosts links to exactly `identity`.
+    /// The least active connection that hosts links to exactly `identity`. One that let an offer
+    /// time out comes after those that did not. One that cannot carry another link comes last, so
+    /// that the caller still learns why.
     #[cfg(test)]
     pub(crate) async fn select_host(
         &self,
         identity: &EndpointIdentity,
     ) -> Option<SelectedTunnelConnection> {
-        self.select(|member| {
-            member.endpoint_identity == *identity && member.connection.accepts_peers()
-        })
-        .await
+        let preferences = [
+            PoolMember::is_promising,
+            PoolMember::can_host_link,
+            |_: &PoolMember| true,
+        ];
+        for preferred in preferences {
+            let host = self.select(|member| member.hosts(identity) && preferred(member));
+            if let Some(host) = host.await {
+                return Some(host);
+            }
+        }
+        None
+    }
+
+    /// The least active other connection worth offering a link that `tried` left unanswered.
+    #[cfg(test)]
+    pub(crate) async fn select_other_host(
+        &self,
+        tried: &SelectedTunnelConnection,
+    ) -> Option<SelectedTunnelConnection> {
+        self.select(|member| member.replaces(tried)).await
+    }
+
+    /// Whether [`Self::select_other_host`] would find one now. It takes no turn.
+    #[cfg(test)]
+    pub(crate) async fn has_other_host(&self, tried: &SelectedTunnelConnection) -> bool {
+        let members = self.members.read().await;
+        members.iter().any(|member| member.replaces(tried))
     }
 
     async fn select(

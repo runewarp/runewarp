@@ -15,6 +15,7 @@ async fn a_caller_sharing_the_hosts_key_never_receives_its_work() {
     // A one-shot `connect` and a daemon with only Forwards look alike to the Relay.
     let mut one_shot = harness.join(&shared, NONE).await;
     let mut forwards = harness.join(&shared, NONE).await;
+    let other_peer = harness.join(&other, NONE).await;
     assert_eq!(one_shot.tunnel.availability(), NONE);
 
     // More placements than connections, so round robin would reach every candidate.
@@ -22,16 +23,16 @@ async fn a_caller_sharing_the_hosts_key_never_receives_its_work() {
         harness
             .visitor_reaches("home.example.test", &mut host, &[round; 3])
             .await;
-        harness.link_reaches(&other, &shared, &host).await;
+        other_peer.reaches(&shared, &host).await;
     }
     one_shot.receives_nothing().await;
     forwards.receives_nothing().await;
 
     // Still nothing while the host is away, though the callers hold credit-free sessions.
     host.tunnel.close();
-    harness.settled(2).await;
+    harness.settled(3).await;
     assert!(harness.visitor_route("home.example.test").await.is_none());
-    assert!(!harness.links_to(&other, &shared).await);
+    other_peer.cannot_reach(&shared).await;
     one_shot.receives_nothing().await;
     forwards.receives_nothing().await;
 
@@ -39,12 +40,12 @@ async fn a_caller_sharing_the_hosts_key_never_receives_its_work() {
     harness
         .visitor_reaches("home.example.test", &mut back, b"back")
         .await;
-    harness.link_reaches(&other, &shared, &back).await;
+    other_peer.reaches(&shared, &back).await;
 
     // Callers leave without disturbing the host.
     one_shot.tunnel.close();
     forwards.tunnel.close();
-    harness.settled(1).await;
+    harness.settled(2).await;
     harness
         .visitor_reaches("home.example.test", &mut back, b"still")
         .await;
@@ -71,8 +72,8 @@ async fn one_connection_hosts_visitors_and_links_while_it_calls() {
         "a peer-only Tunnel grants no Visitors"
     );
 
-    harness.link_reaches(&laptop, &home, &home_peer).await;
-    harness.link_reaches(&home, &laptop, &laptop_peer).await;
+    laptop_peer.reaches(&home, &home_peer).await;
+    home_peer.reaches(&laptop, &laptop_peer).await;
     harness
         .visitor_reaches("home.example.test", &mut home_peer, b"visitor")
         .await;
@@ -88,12 +89,12 @@ async fn permission_in_one_direction_grants_nothing_in_the_other() {
         tunnel("laptop", None, &[&laptop], Some(&[])),
     ]);
     let home_peer = harness.join(&home, PEER).await;
-    let _laptop_peer = harness.join(&laptop, PEER).await;
-    harness.link_reaches(&laptop, &home, &home_peer).await;
-    assert!(!harness.links_to(&home, &laptop).await, "denied");
-    assert!(!harness.links_to(&home, &home).await, "hosting is no call");
-    assert!(!harness.links_to(&laptop, &stranger).await, "unknown");
-    assert!(!harness.links_to(&stranger, &home).await, "unknown caller");
+    let laptop_peer = harness.join(&laptop, PEER).await;
+    laptop_peer.reaches(&home, &home_peer).await;
+    // Denied, no call though it hosts, and unknown.
+    home_peer.cannot_reach(&laptop).await;
+    home_peer.cannot_reach(&home).await;
+    laptop_peer.cannot_reach(&stranger).await;
 }
 
 #[tokio::test]
@@ -110,8 +111,9 @@ async fn an_offer_is_narrowed_to_what_the_key_may_host() {
     assert_eq!(peer_host.tunnel.availability(), PEER);
     assert_eq!(caller_peer.tunnel.availability(), NONE);
 
-    assert!(!harness.links_to(&caller, &web).await, "peers are disabled");
-    harness.link_reaches(&caller, &peers, &peer_host).await;
+    // Peers are disabled on the first.
+    caller_peer.cannot_reach(&web).await;
+    caller_peer.reaches(&peers, &peer_host).await;
     harness
         .visitor_reaches("web.example.test", &mut web_host, b"web")
         .await;
@@ -125,17 +127,17 @@ async fn links_reach_only_the_exact_key() {
     let harness = Harness::new(&[tunnel("shared", None, &[&first, &second], Some(&[&caller]))]);
     let mut first_host = harness.join(&first, PEER).await;
     let second_host = harness.join(&second, PEER).await;
+    let caller_peer = harness.join(&caller, NONE).await;
     for _ in 0..4 {
-        harness.link_reaches(&caller, &second, &second_host).await;
+        caller_peer.reaches(&second, &second_host).await;
     }
     first_host.receives_nothing().await;
 
     second_host.tunnel.close();
-    harness.settled(1).await;
-    assert!(
-        !harness.links_to(&caller, &second).await,
-        "another key on the same Tunnel is no substitute"
-    );
+    harness.settled(2).await;
+    // Another key on the same Tunnel is no substitute.
+    caller_peer.cannot_reach(&second).await;
+    first_host.receives_nothing().await;
 }
 
 #[tokio::test]
@@ -144,17 +146,12 @@ async fn endpoint_instances_with_one_key_share_its_links() {
     let harness = Harness::new(&[tunnel("home", None, &[&home], Some(&[&caller]))]);
     let first = harness.join(&home, PEER).await;
     let second = harness.join(&home, PEER).await;
+    let caller_peer = harness.join(&caller, NONE).await;
+    let calls = caller_peer.tunnel.contexts();
     let (first_offers, second_offers) = (first.tunnel.contexts(), second.tunnel.contexts());
     let mut received = [0; 2];
     for _ in 0..4 {
-        let connection = harness
-            .router
-            .select_host(&caller.endpoint_identity, &home.endpoint_identity)
-            .await
-            .expect("a placeable host")
-            .connection();
-        let contexts = connection.contexts();
-        let (opened, ()) = tokio::join!(contexts.open(STEP), async {
+        let (opened, hosted) = tokio::join!(open(&calls, &home, STEP), async {
             let (instance, offer) = timeout(STEP, async {
                 tokio::select! {
                     offer = first_offers.next_offer() => (0, offer),
@@ -163,17 +160,17 @@ async fn endpoint_instances_with_one_key_share_its_links() {
             })
             .await
             .expect("the offer arrives");
-            assert!(offer.expect("host connected").accept().is_some());
             received[instance] += 1;
+            offer.expect("host connected").accept().expect("wanted")
         });
-        assert!(opened.is_ok());
+        exchange(&mut opened.expect("the link opens"), &mut { hosted }).await;
     }
     assert_eq!(received, [2, 2]);
 
     // The other instance takes every link once one leaves.
     first.tunnel.close();
-    harness.settled(1).await;
-    harness.link_reaches(&caller, &home, &second).await;
+    harness.settled(2).await;
+    caller_peer.reaches(&home, &second).await;
 }
 
 #[tokio::test]

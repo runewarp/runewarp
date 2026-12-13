@@ -10,6 +10,8 @@ mod http_redirect;
 mod http_redirect_tests;
 #[cfg(test)]
 mod join;
+#[cfg(test)]
+mod links;
 mod managed_adapter;
 mod readiness;
 mod reaped_tasks;

@@ -39,17 +39,17 @@ async fn hosts_and_callers_share_the_relay_session_limit() {
     harness
         .visitor_reaches("home.example.test", &mut host_peer, b"kept")
         .await;
-    harness.link_reaches(&caller, &host, &host_peer).await;
+    caller_peer.reaches(&host, &host_peer).await;
     assert_eq!(harness.router.active_connection_count().await, 2);
 
     // A caller's slot admits a host, and a host's slot admits a caller.
     caller_peer.tunnel.close();
     harness.settled(1).await;
     let late_host = harness.join(&late, BOTH).await;
-    harness.link_reaches(&caller, &late, &late_host).await;
     host_peer.tunnel.close();
     harness.settled(1).await;
-    harness.join(&caller, NONE).await;
+    let caller_peer = harness.join(&caller, NONE).await;
+    caller_peer.reaches(&late, &late_host).await;
 }
 
 #[tokio::test]
@@ -75,8 +75,8 @@ async fn roles_of_one_key_share_its_limit() {
             AdmissionLimit::TunnelConnectionsPerIdentity
         );
     }
-    harness.link_reaches(&other, &shared, &host).await;
-    let _other = harness.join(&other, PEER).await;
+    let other_peer = harness.join(&other, PEER).await;
+    other_peer.reaches(&shared, &host).await;
 
     one_shot.tunnel.close();
     harness.settled(2).await;
@@ -136,7 +136,7 @@ async fn a_full_tunnel_refuses_hosts_but_not_callers() {
     // This key also calls. It keeps that role and is told it hosts nothing.
     let mut calling = harness.join(&dual, BOTH).await;
     assert_eq!(calling.tunnel.availability(), NONE);
-    harness.link_reaches(&dual, &first, &host).await;
+    calling.reaches(&first, &host).await;
     harness
         .visitor_reaches("home.example.test", &mut host, b"kept")
         .await;
@@ -254,7 +254,7 @@ impl PlacedVisitor {
 }
 
 #[tokio::test]
-async fn spent_descriptors_refuse_visitors_while_joins_and_links_continue() {
+async fn spent_descriptors_refuse_visitors_and_links_while_joins_continue() {
     let (host, caller) = (key(), key());
     let defaults = RelayAdmissionLimits::default();
     // What startup leaves Visitor sockets with two descriptors above its reserve.
@@ -296,9 +296,16 @@ async fn spent_descriptors_refuse_visitors_while_joins_and_links_continue() {
     );
     first.exchange().await;
 
-    // Sessions share the Relay's UDP socket, so neither joins nor links wait for a descriptor.
-    let _caller_peer = harness.join(&caller, NONE).await;
-    harness.link_reaches(&caller, &host, &host_peer).await;
+    // Sessions share the Relay's UDP socket, so joins need no descriptor. Link setups share the
+    // Visitors' stream-open permits and never take the last one.
+    assert!(sockets.pending_stream_opens <= 1);
+    let caller_peer = harness.join(&caller, NONE).await;
+    assert_eq!(
+        open(&caller_peer.tunnel.contexts(), &host, STEP)
+            .await
+            .err(),
+        Some(LinkRefusal::Busy)
+    );
 
     drop(second);
     let mut readmitted = PlacedVisitor::place(&harness, &mut host_peer)

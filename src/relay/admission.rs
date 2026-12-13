@@ -30,6 +30,9 @@ pub(crate) struct RelayAdmissionLimits {
     pub(crate) max_tunnel_connections_per_identity: usize,
     pub(crate) max_active_acme_challenges: usize,
     pub(crate) acme_challenge_timeout: Duration,
+    /// Links set up or live on this Relay at once.
+    #[cfg(test)]
+    pub(crate) max_links: usize,
 }
 
 impl Default for RelayAdmissionLimits {
@@ -47,6 +50,8 @@ impl Default for RelayAdmissionLimits {
             max_tunnel_connections_per_identity: 64,
             max_active_acme_challenges: MAX_ACTIVE_ACME_CHALLENGES,
             acme_challenge_timeout: ACME_CHALLENGE_TIMEOUT,
+            #[cfg(test)]
+            max_links: 16_384,
         }
     }
 }
@@ -139,6 +144,10 @@ pub(crate) struct RelayAdmissionPolicy {
     pending_visitors_by_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
     pending_handshakes: Arc<Semaphore>,
     pending_stream_opens: Arc<Semaphore>,
+    #[cfg(test)]
+    pending_links: Arc<Semaphore>,
+    #[cfg(test)]
+    links: Arc<Semaphore>,
     active_routed_streams: Arc<Semaphore>,
     active_acme_challenges: Arc<Semaphore>,
     tunnel_connections: TunnelConnectionAdmission,
@@ -152,6 +161,12 @@ impl RelayAdmissionPolicy {
             pending_visitors_by_source: Arc::new(Mutex::new(HashMap::new())),
             pending_handshakes: Arc::new(Semaphore::new(limits.max_pending_handshakes)),
             pending_stream_opens: Arc::new(Semaphore::new(limits.max_pending_stream_opens)),
+            #[cfg(test)]
+            pending_links: Arc::new(Semaphore::new(max_pending_links(
+                limits.max_pending_stream_opens,
+            ))),
+            #[cfg(test)]
+            links: Arc::new(Semaphore::new(limits.max_links)),
             active_routed_streams: Arc::new(Semaphore::new(limits.max_active_routed_streams)),
             active_acme_challenges: Arc::new(Semaphore::new(limits.max_active_acme_challenges)),
             tunnel_connections: TunnelConnectionAdmission::new(limits),
@@ -215,6 +230,19 @@ impl RelayAdmissionPolicy {
                 active_work: self.limits.max_pending_stream_opens
                     - self.pending_stream_opens.available_permits(),
             })
+    }
+
+    /// Take everything one link needs before anything is allocated for it, or nothing at all.
+    #[cfg(test)]
+    pub(super) fn try_admit_link(&self) -> Option<LinkPermits> {
+        let take = |semaphore: &Arc<Semaphore>| semaphore.clone().try_acquire_owned().ok();
+        Some(LinkPermits {
+            link: take(&self.links)?,
+            _setup: [
+                take(&self.pending_links)?,
+                take(&self.pending_stream_opens)?,
+            ],
+        })
     }
 
     pub(crate) fn try_admit_active_routed_stream(
@@ -373,6 +401,25 @@ impl RelayAdmissionPolicy {
             AdmissionLimit::AcmeChallenges => Some(self.limits.max_active_acme_challenges),
         }
     }
+}
+
+/// Link setups at once beside `pending_stream_opens` Visitor placements. Links share those
+/// permits, so they get a small part and always leave a Visitor one.
+#[cfg(test)]
+fn max_pending_links(pending_stream_opens: usize) -> usize {
+    pending_stream_opens
+        .div_ceil(16)
+        .min(pending_stream_opens.saturating_sub(1))
+        .min(256)
+}
+
+/// What one admitted link holds.
+#[cfg(test)]
+pub(super) struct LinkPermits {
+    /// Until the link ends.
+    pub(super) link: OwnedSemaphorePermit,
+    /// Until the link is committed or its setup fails.
+    _setup: [OwnedSemaphorePermit; 2],
 }
 
 #[derive(Debug)]

@@ -5,7 +5,7 @@ use super::*;
 use crate::tunnel::control::{KIND_VISITOR_TCP, MAX_CONTROL_LINE};
 
 /// How a test peer breaks the control stream it writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Violation {
     Fin,
     Reset,
@@ -56,7 +56,7 @@ async fn relay_closes_with_code_one_when_the_endpoint_breaks_the_control_stream(
             RawEndpoint::joined(endpoint_connection),
         );
         let relay = relay.expect("Relay");
-        violate(&mut endpoint.control, violation).await;
+        violate(&mut endpoint.control, violation.clone()).await;
         let closed = timeout(STEP, endpoint.session.closed())
             .await
             .expect("Relay closes");
@@ -79,7 +79,7 @@ async fn endpoint_closes_with_code_one_when_the_relay_breaks_the_control_stream(
             &current(RelayRuntimeGeneration::generate()),
         )
         .await;
-        violate(&mut relay.control, violation).await;
+        violate(&mut relay.control, violation.clone()).await;
         let closed = timeout(STEP, relay.session.closed())
             .await
             .expect("Endpoint closes");

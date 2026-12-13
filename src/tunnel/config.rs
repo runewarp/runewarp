@@ -26,6 +26,10 @@ const STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 /// control stream. Visitor streams are Relay-opened against the Endpoint's own limit.
 pub(crate) const MAX_ENDPOINT_BIDI_STREAMS: u32 = 2;
 
+/// Bytes of outgoing datagrams one connection buffers.
+#[cfg(test)]
+pub(super) const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
+
 /// Unidirectional streams each peer admits: the HTTP/3 control stream, both QPACK streams, and
 /// headroom for reserved stream types that peers may send and receivers must ignore.
 const MAX_H3_UNI_STREAMS: u32 = 8;
@@ -85,7 +89,7 @@ pub fn make_endpoint_tunnel_h3_config(
     Ok(endpoint_config)
 }
 
-fn server_transport_config() -> TransportConfig {
+pub(super) fn server_transport_config() -> TransportConfig {
     let mut transport_config = base_transport_config();
     transport_config.max_concurrent_bidi_streams(MAX_ENDPOINT_BIDI_STREAMS.into());
     // Only the Endpoint sends keepalives; the Relay relies on received traffic and idle timeout.
@@ -93,7 +97,7 @@ fn server_transport_config() -> TransportConfig {
     transport_config
 }
 
-fn client_transport_config() -> TransportConfig {
+pub(super) fn client_transport_config() -> TransportConfig {
     let mut transport_config = base_transport_config();
     // Grant no Relay stream credit until an established session reserves handler permits.
     transport_config.max_concurrent_bidi_streams(0_u8.into());
@@ -111,6 +115,8 @@ fn base_transport_config() -> TransportConfig {
             .try_into()
             .expect("the fixed idle timeout should fit quinn's idle timeout type"),
     ));
+    #[cfg(test)]
+    transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport_config
 }
 

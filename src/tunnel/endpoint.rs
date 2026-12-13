@@ -55,6 +55,10 @@ pub struct EndpointTunnel {
     /// the control stream, which the Relay treats as a protocol error.
     control: Arc<Mutex<VisitorSend>>,
     _control_reader: OwnedTask,
+    #[cfg(test)]
+    contexts: Arc<super::datagrams::Contexts>,
+    #[cfg(test)]
+    _context_writer: OwnedTask,
     credits: Arc<super::credit::VisitorCredits>,
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
@@ -235,13 +239,20 @@ impl EndpointTunnel {
         let (hint_sender, hint) = watch::channel(ReplacementHint {
             generation: initial.hinted_replacement(),
         });
+        #[cfg(test)]
+        let contexts = super::datagrams::Contexts::endpoint(connection.clone(), session.clone());
+        let control = Arc::new(Mutex::new(control));
         let control_task = OwnedTask::spawn(follow_control(
             control_reader,
             session.clone(),
             state_sender,
             hint_sender,
             signals.clone(),
+            #[cfg(test)]
+            contexts.clone(),
         ));
+        #[cfg(test)]
+        let context_writer = OwnedTask::spawn(write_contexts(control.clone(), contexts.clone()));
 
         // Intake never waits for handlers. Every queued stream owns a budget permit, which
         // bounds this queue by the Endpoint-instance budget despite its unbounded channel API.
@@ -278,8 +289,12 @@ impl EndpointTunnel {
             hint,
             assigned,
             signals,
-            control: Arc::new(Mutex::new(control)),
+            control,
             _control_reader: control_task,
+            #[cfg(test)]
+            contexts,
+            #[cfg(test)]
+            _context_writer: context_writer,
             credits,
             _session: session_task,
             credit_release,
@@ -318,6 +333,8 @@ impl EndpointTunnel {
     pub fn withdrawal(&self) -> impl Future<Output = WithdrawalOutcome> + Send + 'static + use<> {
         self.credits.stop_replenishing();
         self.signals.withdrawing.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        self.contexts.seal();
         let connection = self.connection.clone();
         let session = self.session.clone();
         let credits = self.credits.clone();
@@ -402,6 +419,12 @@ impl EndpointTunnel {
             .write_all(bytes)
             .await
             .map_err(std::io::Error::other)
+    }
+
+    /// Datagram contexts on this connection.
+    #[cfg(test)]
+    pub(crate) fn contexts(&self) -> Arc<super::datagrams::Contexts> {
+        self.contexts.clone()
     }
 
     #[cfg(test)]
@@ -541,6 +564,11 @@ async fn open_control(
                 return Ok((session, send, recv, state));
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
+            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Context(_)) => {
+                let reason = "unexpected-control-message";
+                break (reason, TunnelError::Incompatible(reason));
+            }
             ControlRead::Message(ControlMessage::Drain | ControlMessage::Withdraw) => {
                 let reason = "unexpected-control-message";
                 break (reason, TunnelError::Incompatible(reason));
@@ -576,6 +604,7 @@ async fn follow_control(
     state: watch::Sender<TunnelEventState>,
     hint: watch::Sender<ReplacementHint>,
     signals: Arc<Signals>,
+    #[cfg(test)] contexts: Arc<super::datagrams::Contexts>,
 ) {
     let mut line = Vec::new();
     let reason = loop {
@@ -594,6 +623,12 @@ async fn follow_control(
                 signals.drain.send_replace(true);
             }
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
+            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Context(message)) => {
+                if let Err(reason) = contexts.receive(message) {
+                    break reason;
+                }
+            }
             ControlRead::Message(ControlMessage::Unknown) => {}
             ControlRead::Invalid(error) => break error.as_str(),
             ControlRead::Ended | ControlRead::Failed => {
@@ -607,6 +642,21 @@ async fn follow_control(
     };
     let _ = signals.protocol_error.set(reason);
     session.close(CLOSE_PROTOCOL, reason.as_bytes());
+}
+
+/// Write queued context lines between whole `withdraw` writes. A failed write ends the control
+/// stream, which the reader or the Relay turns into the connection's end.
+#[cfg(test)]
+async fn write_contexts(
+    control: Arc<Mutex<VisitorSend>>,
+    contexts: Arc<super::datagrams::Contexts>,
+) {
+    loop {
+        let line = ControlMessage::Context(contexts.next_line().await).encode();
+        if control.lock().await.write_all(&line).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Offer credit and accept Relay-opened streams until the session ends, then close it.

@@ -48,23 +48,7 @@ async fn a_blocked_control_stream_receives_only_the_latest_snapshot() {
     // control while nothing reads it.
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(512_u32.into());
-    let mut endpoint_config = make_endpoint_tunnel_h3_config(
-        {
-            let mut roots = RootCertStore::empty();
-            roots
-                .add(
-                    certificate_chain_from_pem(fixture.relay_certificate_pem.as_bytes())
-                        .expect("relay certificate")
-                        .remove(0),
-                )
-                .expect("root");
-            roots
-        },
-        certificate_chain_from_pem(fixture.endpoint_certificate_pem.as_bytes()).expect("chain"),
-        private_key_from_pem(fixture.endpoint_key_pem.as_bytes()).expect("key"),
-    )
-    .expect("endpoint config");
-    endpoint_config.transport_config(Arc::new(transport));
+    let endpoint_config = fixture.endpoint_config(transport);
     let (relay_connection, endpoint_connection) = fixture
         .connect_with(endpoint_config)
         .await

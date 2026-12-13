@@ -20,10 +20,16 @@
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
 mod config;
+#[cfg(test)]
+mod context;
 mod control;
 mod credit;
+#[cfg(test)]
+mod datagrams;
 mod endpoint;
 mod events;
+#[cfg(test)]
+mod pacer;
 mod relay;
 mod stream;
 #[cfg(test)]

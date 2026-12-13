@@ -1,16 +1,16 @@
 # What size checks on peer links cost
 
-Evidence for [#567](https://github.com/runewarp/runewarp/issues/567), measured on 13 December 2026 from one source version. Before a peer link carries flows, it proves that its largest packet crosses in each direction: 1,247 bytes before the context ID. While active, it checks again at most every five seconds. This note covers how a check reaches exactly that size inside the link's QUIC, what checks cost on real links and at the Relay's 16,384-link limit, and how they behave beside sustained traffic on a shaped path. Links exist only in test builds. Production sends no datagrams.
+Evidence for [#567](https://github.com/runewarp/runewarp/issues/567), measured on 13 December 2026. Every figure comes from one source version, except the synthetic Relay load, which comes from the previous one and does not use the link's check timing. Before a peer link carries flows, it proves that its largest packet crosses in each direction: 1,247 bytes before the context ID. While active, it checks again at most every five seconds. This note covers how a check reaches exactly that size inside the link's QUIC, what checks cost on real links and at the Relay's 16,384-link limit, and how they behave beside sustained traffic on a shaped path. Links exist only in test builds. Production sends no datagrams.
 
 ## Answer
 
 - A check is a full-size datagram inside the link's encrypted QUIC. The carriage sends every inner packet that could hold one as exactly a link packet, and receivers drop any other form. No packet on a context is ever larger than 1,247 bytes.
-- At production timings, a silent one-way shrink just after a check was found at both ends within 5.2–6.0 seconds. Both ends retired 5.0 seconds later, 10.2–11.0 seconds after the shrink, in each direction. Without load, the end that did not find it stopped new flows within 3 ms, through a small recovery notice.
-- 256 real active links cost 0.68 Mbit/s into the host, 1.1 proofs per link every five seconds and about 226 KiB of memory per link. Nothing dropped.
-- The [spec's](https://github.com/runewarp/runewarp/issues/563) estimate for 16,384 active links is 65.4 Mbit/s into the Relay. Spreading checks evenly offered 66.4 Mbit/s, and the Relay delivered 99.98% of challenges. When every link challenged at once, 56% arrived with the pacer and 66% without.
-- On a shaped 8 Mbit/s path with no loss and no shrink, nothing retired. With a shrink that stayed, every link end retired 6.5–8.3 seconds after it. With a shrink restored two seconds after the first end found it, the links resumed in 4 of 6 runs. In 2 runs at 0% loss, one link retired: inner QUIC was still backing off from the blackhole when its recovery deadline passed.
+- At production timings, a silent one-way shrink just after a check was found at both ends within 5.0–5.7 seconds in 12 runs. Both ends retired 5.0 seconds later, 10.0–10.7 seconds after the shrink, in each direction. In these runs without load, the end that did not find it stopped new flows within 4 ms, through a small recovery notice. Under load that notice can be delayed (see [Freshness and bounds](#freshness-and-bounds)).
+- 256 real active links cost 0.70 Mbit/s into the host, 1.14 proofs per link every five seconds and about 223 KiB of memory per link. Nothing dropped.
+- The [spec's](https://github.com/runewarp/runewarp/issues/563) estimate for 16,384 active links is 65.4 Mbit/s into the Relay. In a synthetic run with a fixed five-second period, spreading checks evenly offered 66.4 Mbit/s, and the Relay delivered 99.98% of challenges. When every link challenged at once, 56% arrived with the pacer and 66% without.
+- On a shaped 8 Mbit/s path with no shrink, nothing retired, with or without loss. With a shrink that stayed, every link end had retired 6.9–9.9 seconds after it. With a shrink restored two seconds after the first end found it, all links resumed with fresh proof in 5 of 6 runs. In 1 run at 1% loss, three of the four links retired at their deadlines, about three seconds after the restore. The contract is fresh proof or retirement by the deadline, and these runs met it. Retiring on a path that came back is a reliability limit.
 
-Real links already spread their checks: each waits a random 80–100% of the interval after its last proof, and links start at different times. Nothing here argues for a different production cadence.
+Real links already spread their checks: each waits a random 80–95% of the interval after its last proof, and links start at different times. Capping the wait at 95% leaves a quarter second within the six-second detection bound for scheduling and for the notice to cross. Nothing here argues for a different production cadence.
 
 ## A check of exactly a link packet
 
@@ -66,12 +66,13 @@ Throughout this note, "inner packet" means the raw QUIC packet and "wire" means 
   - A response is 26 bytes with the nonce and a ready flag.
   - A notice is 17 bytes with the recovery number.
 - **Ordering.** Numbers only increase. A challenge numbered no higher than one already seen is neither answered nor acted on, so a datagram that QUIC delivers out of order cannot undo newer state. A recovery number already heard changes nothing.
-- **One outstanding challenge per direction.** A response to anything but the outstanding challenge is dropped and counted as stale.
+- **One outstanding challenge per direction.** A response to anything but the outstanding challenge is dropped and counted as stale. So is a response that arrives once the challenge's one-second wait or the recovery deadline has run out, even before the link's timer fires. The link then recovers or retires as if it never came.
 - **Answer rate.** Answers are limited to a burst of four, then one per half reprobe interval (50 ms in production). An honest peer sends at most one per reprobe interval.
-- **Retry rate.** Retries are paced by the one-second unanswered wait and the 100 ms reprobe. In every run below, no link end sent more than six challenges in any second.
-- **Recovery notices.** A recovering end sends a notice beside each challenge. It crosses where full packets do not, so the other end stops new flows at once and shares the recovery deadline.
+- **Retry rate.** Retries are paced by the one-second unanswered wait and the 100 ms reprobe. In every run below, no link end sent more than seven challenges in any second.
+- **Recovery notices.** A recovering end sends a notice beside each challenge. It crosses where full packets do not, so the other end stops new flows at once and starts its own deadline. A not-ready answer to its own check does the same, without counting or announcing a recovery of its own.
+- **Peer-requested checks.** A new recovery named by the other end, in a notice or a challenge, stops new flows at once and voids any proof this end had or had in flight. The challenge it asks for goes out no sooner than one reprobe interval after this end's last, so a peer naming new recoveries quickly gets at most ten challenges a second in production. It cannot postpone that challenge or move the deadline. A notice naming a new recovery within one reprobe interval of the last is counted as excess. In a test, a caller sent about 60 notices in 200 ms, each naming a new recovery. Its host sent 10 challenges at the test's 20 ms reprobe interval, and both ends were Ready again once the notices stopped.
 
-The notice rides inner QUIC too. When inner congestion control is blocked by full packets lost in a blackhole, the notice waits behind them. The other end then finds the shrink with its own check, which is still due within six seconds of the shrink on an active link.
+The notice rides inner QUIC too. When inner congestion control is blocked by full packets lost in a blackhole, the notice waits behind them. The other end may then learn of the recovery only from a not-ready answer to its own next check, from the notice once QUIC sends again, or when the link closes. If its own check passed just before the shrink, that can be later than six seconds after the shrink. The bounds that always hold are at the end that found the shrink: it stops new flows from the moment it finds it, a host there refuses every new flow, nothing counts but fresh proof both ways, and the link retires at its deadline.
 
 Live tests with real TLS change packets on their way to the caller:
 
@@ -82,12 +83,12 @@ Live tests with real TLS change packets on their way to the caller:
 
 ## Silent shrink at production timings
 
-One leg drops every packet over 1,246 bytes just after the check that proves its direction, while small UDP traffic keeps crossing. Each direction was measured on an idle link with one open TCP flow, over two runs:
+One leg drops every packet over 1,246 bytes just after the check that proves its direction, while small UDP traffic keeps crossing. Each direction was measured on an idle link with one open TCP flow, over six runs:
 
 | Shrinks toward | Found, both ends | Retired after finding | Retired after shrink | Other end stopped new flows |
 | --- | --- | --- | --- | --- |
-| The host | 5.44, 5.76 s | 4.999–5.003 s | 10.44, 10.76 s | within 3 ms |
-| The caller | 5.23, 5.96 s | 4.999–5.002 s | 10.24, 10.96 s | within 3 ms |
+| The host | 5.12, 5.13, 5.21, 5.46, 5.53, 5.65 s | 5.000–5.004 s | 10.12–10.65 s | within 3 ms |
+| The caller | 5.01, 5.33, 5.36, 5.37, 5.46, 5.49 s | 4.999–5.003 s | 10.01–10.49 s | within 4 ms |
 
 New flows opened during recovery failed when the link retired without reaching the backend, and the open local TCP connection ended.
 
@@ -97,20 +98,21 @@ Each run starts one Relay, one host and N callers in one process. Every caller h
 
 | Links | Setup | Memory per link | CPU, whole process | Proofs per link per 5 s | Into the host | Packets into the host | Drops |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 16 | 3.6 s | 389 KiB | 2.7% | 1.09 | 0.043 Mbit/s | 18/s | 0 |
-| 64 | 14.3 s | 205 KiB | 8.1% | 1.11 | 0.171 Mbit/s | 67/s | 0 |
-| 256 | 55.5 s | 226 KiB | 27.8% | 1.11 | 0.676 Mbit/s | 226/s | 0 |
+| 16 | 3.6 s | 376 KiB | 2.8% | 1.15 | 0.045 Mbit/s | 19/s | 0 |
+| 64 | 14.3 s | 202 KiB | 8.8% | 1.12 | 0.175 Mbit/s | 70/s | 0 |
+| 256 | 55.4 s | 223 KiB | 28.1% | 1.14 | 0.697 Mbit/s | 232/s | 0 |
 
 - **Memory per link** is the growth in resident memory from all nodes joined to all links set up, divided by N. It covers both ends' inner QUIC and WebTransport state, the flow and the host's backend connection.
 - **CPU** is the whole process: the Relay, the host, every caller and the backend. Percent is of one core.
 - **Into the host** is every UDP byte the host's Tunnel connection received. That includes inner keepalives, acknowledgements and Tunnel keepalives, not only checks.
 - **Setup** grows with N because the callers set up one after another, each with a hybrid post-quantum handshake and its first two-way proof.
+- **Proofs per link** were 1.12–1.15 every five seconds. Each check waits 87.5% of the interval on average, which predicts 1.14.
 
-Scaling 256 links linearly to 16,384 gives about 43 Mbit/s into one host. That is an estimate, not a measurement: one destination connection carries at most 1,024 links.
+Scaling 256 links linearly to 16,384 gives about 45 Mbit/s into one host. That is an estimate, not a measurement: one destination connection carries at most 1,024 links.
 
 ## The Relay at its link limit
 
-Real inner QUIC for 16,384 links would not fit one test process. This measurement is synthetic: it uses raw contexts with no inner QUIC, TLS or carriage. 16 hosts and 256 callers join one Relay. Each caller opens 64 links spread over the hosts, for 1,024 per host connection and 16,384 in all. Each end of every link sends one 1,247-byte packet every five seconds, and the other end answers each one it receives with 64 bytes. These are the wire sizes of a padded challenge and of a response with its inner QUIC. The window is 30 seconds per row.
+Real inner QUIC for 16,384 links would not fit one test process. This measurement is synthetic and does not use the link's check timing, so it was not repeated for the final check pacing: it uses raw contexts with no inner QUIC, TLS or carriage. 16 hosts and 256 callers join one Relay. Each caller opens 64 links spread over the hosts, for 1,024 per host connection and 16,384 in all. Each end of every link sends one 1,247-byte packet every five seconds, and the other end answers each one it receives with 64 bytes. These are the wire sizes of a padded challenge and of a response with its inner QUIC. The window is 30 seconds per row.
 
 | Schedule | Pacer | Offered | Into the Relay | Challenges delivered | Responses delivered | Refused at the sender | CPU, whole process | Peak memory |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -148,53 +150,55 @@ A run lasts 30 seconds, with production check timings. At 12 seconds, the Relay'
 
 | Run | Path loss | TCP echoed | UDP answered | Needless recoveries | Recoveries after shrink | Link ends retired | Found, first and all | All retired | Resumed after restore | Longest TCP stall while alive |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| No shrink | 0% | 3.98–4.07 Mbit/s | 98–99% | 1, 0, 0 | – | 0, 0, 0 | – | – | – | 0.21–0.26 s |
-| Restored | 0% | 3.05–3.65 Mbit/s | 89–91% | 0, 0, 0 | 5, 7, 8 | 2, 0, 2 | 1.08–1.14 s; 2.49–4.98 s | – | 3.29 s in one run; none in two | 5.49–6.06 s |
-| Kept | 0% | 1.60–1.62 Mbit/s | 39–40% | 0, 0, 0 | 7–8 | 8, 8, 8 | 1.08–1.19 s; 2.70–5.64 s | 6.54, 7.22, 7.35 s | – | 6.33–7.29 s |
-| No shrink | 1% | 2.53–2.73 Mbit/s | 94–95% | 3, 1, 2 | – | 0, 0, 0 | – | – | – | 0.36–0.46 s |
-| Restored | 1% | 2.11–2.31 Mbit/s | 86–91% | 0, 1, 2 | 4–9 | 0, 0, 0 | 0.86–1.95 s; 4.57 s in one run, not before restore in two | – | 2.27, 2.76, 4.38 s | 3.94–4.57 s |
-| Kept | 1% | 1.04–1.06 Mbit/s | 37–38% | 1, 0, 1 | 7–8 | 8, 8, 8 | 1.07–1.44 s; 3.59–5.78 s | 8.15, 8.18, 8.26 s | – | 6.82–8.15 s |
+| No shrink | 0% | 3.90–4.05 Mbit/s | 98–99% | 0, 0, 1 | – | 0, 0, 0 | – | – | – | 0.21–0.31 s |
+| Restored | 0% | 3.52–3.75 Mbit/s | 92–93% | 0, 0, 0 | 7, 8, 5 | 0, 0, 0 | 1.07–1.32 s; 2.57, 4.00 s in two runs, not before restore in one | – | 3.78, 2.27, 3.12 s | 3.63–5.12 s |
+| Kept | 0% | 1.55–1.65 Mbit/s | 39% | 0, 0, 0 | 8, 4, 8 | 8, 8, 8 | 1.07–1.23 s; 2.86–5.04 s | 6.92, 7.19, 7.88 s | – | 6.27–7.83 s |
+| No shrink | 1% | 2.58–2.67 Mbit/s | 93–95% | 2, 3, 1 | – | 0, 0, 0 | – | – | – | 0.46–0.62 s |
+| Restored | 1% | 1.48–2.31 Mbit/s | 80–91% | 1, 2, 0 | 7, 8, 5 | 0, 6, 0 | 0.00–1.96 s; 3.27 s in one run, not before restore in two | – | 4.13 s, none, 2.17 s | 2.68–6.87 s |
+| Kept | 1% | 1.02–1.05 Mbit/s | 37% | 0, 3, 0 | 7, 6, 8 | 8, 8, 8 | 0.00–1.32 s; 3.41–5.53 s | 8.06, 9.14, 9.93 s | – | 6.48–9.87 s |
 
-Times are from the shrink, except resumption, which is from the restore. Sampling every 50 ms adds up to 50 ms.
+Times are from the shrink, except resumption, which is from the restore. Sampling every 50 ms adds up to 50 ms. A first end found at 0.00 s was already recovering from loss when the shrink began.
 
 What each run sent and dropped:
 
 | Run | Path loss | Path: queue full | Inner packets sent | At 1,247 bytes | Padded | Largest | Pacer refused: Endpoints, Relay | Other drops | Carriage drops | Missed checks | Stale and excess | Most challenges by one link end in a second |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| No shrink | 0% | 0 | 35,555–37,845 | 30,921–31,502 | 5,084–5,355 | 1,247 | 1,459–1,654; 210–395 | 0 | 0 | 0–1 | 0 | 1–3 |
-| Restored | 0% | 0 | 27,354–33,101 | 25,137–28,362 | 4,751–5,088 | 1,247 | 1,036–1,198; 182–383 | 0 | 0 | 31–36 | 17–21 stale | 3–4 |
-| Kept | 0% | 0 | 15,059–16,548 | 12,622–12,707 | 2,170–2,418 | 1,247 | 466–625; 160–318 | 0 | 0 | 39–41 | 0 | 2–3 |
-| No shrink | 1% | 0 | 23,990–25,004 | 23,714–24,687 | 4,872–4,903 | 1,247 | 1,592–1,617; 207–262 | 0 | 0 | 1–3 | 0 | 3–5 |
-| Restored | 1% | 0 | 20,506–21,555 | 20,234–21,395 | 4,497–4,791 | 1,247 | 1,286–1,497; 201–213 | 0 | 0 | 16–32 | 10–18 stale | 3–6 |
-| Kept | 1% | 0 | 10,007–10,302 | 9,751–10,110 | 2,007–2,032 | 1,247 | 635–658; 102–119 | 0 | 0 | 40–43 | 0 | 2–4 |
+| No shrink | 0% | 0 | 34,374–38,565 | 31,227–31,498 | 5,021–5,459 | 1,247 | 1,334–1,771; 144–457 | 0 | 0 | 0–1 | 0 | 1–2 |
+| Restored | 0% | 0 | 30,065–33,579 | 28,026–29,486 | 4,721–5,126 | 1,247 | 1,265–1,484; 68–275 | 0 | 0 | 26–35 | 17–25 stale | 3–4 |
+| Kept | 0% | 0 | 14,649–16,260 | 12,397–12,802 | 2,146–2,374 | 1,247 | 531–671; 140–280 | 0 | 0 | 38–41 | 0 | 2 |
+| No shrink | 1% | 0 | 24,156–24,616 | 23,988–24,467 | 4,844–4,872 | 1,247 | 1,615–1,709; 218–251 | 0 | 0 | 3–4 | 0–1 stale | 3–4 |
+| Restored | 1% | 0 | 15,081–21,991 | 14,740–21,820 | 4,190–4,829 | 1,247 | 828–1,466; 131–196 | 0–1 | 0 | 21–42 | 12–14 stale | 3–5 |
+| Kept | 1% | 0 | 10,075–10,240 | 9,830–9,966 | 1,984–2,036 | 1,247 | 614–643; 107–125 | 0 | 0 | 40–45 | 0 | 2–7 |
 
 Column definitions:
 
 - **Path loss** is the configured random loss. The queue never overflowed: the offered load stays below the path rate.
-- **TCP echoed** is the echo rate the callers received over the window. They offered 4.19–4.20 Mbit/s, or 2.57–4.18 Mbit/s where writes blocked during a shrink. At 1% loss, two layers of congestion control cut the echo to 60–65% of what was offered.
+- **TCP echoed** is the echo rate the callers received over the window. They offered 4.18–4.20 Mbit/s, or 2.58–3.07 Mbit/s where writes blocked during a shrink. At 1% loss, two layers of congestion control cut the echo to 60–65% of what was offered.
 - **Inner packets** count what every Endpoint's carriage sent on its contexts. "At 1,247 bytes" counts wire packets of exactly a link packet, and "Padded" those the carriage padded to reach it.
-- **Pacer refused** counts sends each Tunnel connection's pacer refused. That was every sender drop: no send found a full queue, no packet was too large, and no reader overran. Packets refused this way are lost to the inner connection, which resends or backs off.
+- **Pacer refused** counts sends each Tunnel connection's pacer refused. Packets refused this way are lost to the inner connection, which resends or backs off.
+- **Other drops** are every other sender drop. One send in one run found a full queue. No packet was too large, and no reader overran.
 - **Carriage drops** are packets the virtual socket dropped, for an overrun or a wrong form.
 - **Missed checks** are challenges sent in the window, less proofs, less challenges still outstanding at its end. Each missed check was lost, its answer was lost, or it was answered after a newer one replaced it. No check message was ever refused by QUIC.
 - **Needless recoveries** are recoveries a link end started without any shrink: before it, or in a run that never shrank. Recoveries after a shrink may also include a few caused by loss.
 - **Found** gives when the first link end left Ready and when all eight had. In restored runs some ends never did, because the path came back before their next check.
 - **Longest TCP stall** is the longest time a caller's echo made no progress while its link was not yet retired. Time after retirement is excluded.
 
-When the shrink stayed, every end retired within 6.5–8.3 seconds of it, inside the eleven-second bound, and needed no retry storm.
+When the shrink stayed, every end had retired 6.9–9.9 seconds after it, inside the eleven-second bound, with no retry storm. One end, already recovering from loss, retired 4.9 seconds after the shrink.
 
-When the shrink was restored, all 8 ends were Ready again 2.3–4.4 seconds after the restore in four runs. In two runs at 0% loss, one link (two ends) retired, 6.1 and 6.8 seconds after the shrink. Its deadline ran out before fresh proof crossed.
+When the shrink was restored, all 8 ends were Ready again 2.2–4.1 seconds after the restore in five runs. In one run at 1% loss, three links (six ends) retired 7.0 seconds after the shrink, five seconds after the first end found it. Their deadlines ran out before fresh proof crossed. In the previous source version, two runs at 0% loss each retired one link in the same way, and the 1% runs retired none. Three runs per row cannot tell those versions apart.
 
-A trace of one such run shows why. While full packets vanish, the inner sender's congestion window stays full of packets that are never acknowledged. Inner QUIC sends only probe timeouts with exponential backoff, and its 64 KiB datagram queue fills. After the restore, nothing crosses until the next probe, about 0.85 seconds later in the trace. Queued older challenges then go first, and their answers arrive as stale. With only three seconds of recovery left, a link can run out of time. The behaviour is inner QUIC's response to a blackhole, not a check retry storm. A retired link is set up again on new demand and replays nothing.
+A trace of one such run, from the previous source version, shows why. While full packets vanish, the inner sender's congestion window stays full of packets that are never acknowledged. Inner QUIC sends only probe timeouts with exponential backoff, and its 64 KiB datagram queue fills. After the restore, nothing crosses until the next probe, about 0.85 seconds later in the trace. Queued older challenges then go first, and their answers arrive as stale. With only three seconds of recovery left, a link can run out of time. The behaviour is inner QUIC's response to a blackhole, not a check retry storm. A retired link is set up again on new demand and replays nothing.
 
 ## Limits
 
-- **Environment.** Every measurement ran in one debug build, in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1, over loopback. The load average was 1.0–1.5 from other work on the machine. Release builds, other machines and real network paths were not measured; [#569](https://github.com/runewarp/runewarp/issues/569) repeats them on real paths.
+- **Environment.** Every measurement ran in one debug build, in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1, over loopback. The load average was 1.1–1.8 from other work on the machine. Release builds, other machines and real network paths were not measured; [#569](https://github.com/runewarp/runewarp/issues/569) repeats them on real paths.
 - **CPU and memory** cover every peer in the process. They do not separate the Relay from the Endpoints.
 - **The Relay limit is synthetic.** The raw-context load shows the Tunnel and Relay forwarding cost, not the cost of 16,384 inner connections, their TLS or their carriage.
 - **The shaped path** is deterministic and small: five Endpoints, one bottleneck per Endpoint, one rate, one delay and one loss rate. The shrink is a separate fault injected at the Relay, not a path MTU change. Real paths queue, reorder and change differently.
 - **Check cost** grows with active links, whatever the flows carry. Reusing recent full-size proof instead of a challenge, which the spec allows, is not implemented.
 - **Pacer refusals** in the no-loss baseline show that each Tunnel connection's pacer refuses bursts of inner QUIC that the path itself would have carried.
-- **Recovery after a restored path** depends on inner QUIC leaving its blackhole backoff. A link that cannot prove itself within its five seconds retires, as the bound requires.
+- **Recovery after a restored path** depends on inner QUIC leaving its blackhole backoff. A link that cannot prove itself within its five seconds retires, as the bound requires. That happened in 1 of 6 restored runs here; real paths in #569 should show how often.
+- **The other end's view** of a recovery depends on the notice crossing. Only the end that found a shrink is bound to stop new flows within six seconds of it.
 
 ## Run it again
 

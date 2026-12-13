@@ -345,7 +345,13 @@ impl LinkShared {
                 }
                 Step::Nothing
             }
-            CheckMessage::Recovering { recovery } => checks.peer_recovering(now, recovery),
+            CheckMessage::Recovering { recovery } => {
+                // Its check goes out when the driver next polls, at its pace.
+                if let Some(reason) = checks.peer_recovering(now, recovery) {
+                    self.counters.drop_check(reason);
+                }
+                Step::Nothing
+            }
         };
         self.apply(&mut checks, step);
     }

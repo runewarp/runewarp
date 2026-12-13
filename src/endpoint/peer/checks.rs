@@ -7,16 +7,20 @@
 //! datagram. A response is never answered. A link takes flows once this end's challenge came back
 //! and the other end said it is ready too. Smaller packets, such as keepalives, prove nothing.
 //!
-//! On an active link each end checks again at most [`CheckTiming::interval`] after its last
-//! proof. A challenge left unanswered for [`CheckTiming::unanswered`], a packet too large to send
-//! or a Relay notice starts one recovery deadline. A recovering end sends a small notice beside
-//! each challenge, which crosses even where its challenges do not, and names its recovery in both,
-//! so the other end stops new flows at once and proves its own direction again too. Until fresh
-//! proof arrives both ways no new flow starts, and at the deadline the link is retired.
+//! On an active link each end checks again a random 80–95% of [`CheckTiming::interval`] after its
+//! last proof. A challenge left unanswered for [`CheckTiming::unanswered`], a packet too large to
+//! send or a Relay notice starts one recovery deadline. A recovering end sends a small notice
+//! beside each challenge, which crosses even where its challenges do not, and names its recovery in
+//! both, so the other end stops new flows at once and proves its own direction again too. Until
+//! fresh proof arrives both ways no new flow starts, and at the deadline the link is retired. An
+//! answer that arrives once its wait or the deadline has run out counts for nothing.
 //!
 //! Each end numbers its challenges and recoveries in order. A challenge numbered no higher than
 //! one already seen, or a recovery already heard of, changes nothing and is not answered, so
-//! datagrams that QUIC delivers out of order cannot undo newer state.
+//! datagrams that QUIC delivers out of order cannot undo newer state. A new recovery from the other
+//! end voids any proof here, but the challenge it asks for goes out no sooner than one
+//! [`CheckTiming::reprobe`] after the last, so a peer naming new recoveries quickly cannot make
+//! this end send a burst, put off its next check or move its deadline.
 
 use std::time::Duration;
 
@@ -32,6 +36,11 @@ const CHALLENGE: u8 = 1;
 const RESPONSE: u8 = 2;
 const RECOVERING: u8 = 3;
 pub(super) const NONCE: usize = 16;
+
+/// When an active link checks again after a proof, as a fraction of [`CheckTiming::interval`]:
+/// staggered, and early enough that an unanswered check is found within six seconds of the last
+/// proof at production timings, with a quarter second to spare.
+const NEXT_CHECK: std::ops::RangeInclusive<f64> = 0.8..=0.95;
 
 /// Challenges one end answers in a burst. Beyond it, one more every half [`CheckTiming::reprobe`]:
 /// twice what an honest peer sends while it waits for the other end to be ready.
@@ -162,10 +171,11 @@ pub(super) fn decode(datagram: &[u8], flow_id_length: usize) -> Option<CheckMess
 /// Why a check message did nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CheckDrop {
-    /// Received: a challenge older than one already seen, or a response to no outstanding
-    /// challenge.
+    /// Received: a challenge older than one already seen, a response to no outstanding
+    /// challenge, or anything that came once the wait for it or the recovery deadline ran out.
     Stale,
-    /// Received: a challenge beyond what this end answers in a burst.
+    /// Received: a challenge beyond what this end answers in a burst, or a notice naming a new
+    /// recovery within one reprobe of the last, whose check waits for the next reprobe.
     Excess,
     /// Sending: QUIC would not take it, as the link was closing.
     Unsent,
@@ -208,6 +218,10 @@ pub(super) struct Checks {
     timing: CheckTiming,
     health: Health,
     outstanding: Option<([u8; NONCE], Instant)>,
+    /// When this end last sent a challenge, which paces those the other end asks for.
+    last_challenge: Option<Instant>,
+    /// When the other end last named a new recovery.
+    heard_recovery: Option<Instant>,
     /// When this end's direction was last proven, and when the next check is due after it.
     proven: Option<(Instant, Instant)>,
     recovery: Option<Recovery>,
@@ -252,6 +266,8 @@ impl Checks {
             hosts,
             health: Health::Proving,
             outstanding: None,
+            last_challenge: None,
+            heard_recovery: None,
             proven: None,
             recovery: None,
             hold_until: None,
@@ -324,6 +340,7 @@ impl Checks {
         self.challenges += 1;
         let nonce = rand::random();
         self.outstanding = Some((nonce, now));
+        self.last_challenge = Some(now);
         self.hold_until = None;
         Step::Challenge(nonce)
     }
@@ -331,6 +348,9 @@ impl Checks {
     /// Something said full-size packets do not get through now. The first such signal starts the
     /// only deadline; later ones change nothing.
     pub(super) fn undersized(&mut self, now: Instant) -> Step {
+        if self.expired(now) {
+            return Step::Nothing;
+        }
         match self.health {
             Health::Retired | Health::Recovering => Step::Nothing,
             Health::Proving if self.proven.is_none() => Step::Nothing,
@@ -340,6 +360,14 @@ impl Checks {
                 self.challenge(now)
             }
         }
+    }
+
+    /// Retired, or past the recovery deadline: whatever arrives now, the next poll retires the link.
+    fn expired(&self, now: Instant) -> bool {
+        self.health == Health::Retired
+            || self
+                .recovery
+                .is_some_and(|recovery| now >= recovery.deadline)
     }
 
     /// Start the only deadline, unless one runs already. Proof from before it no longer counts.
@@ -360,10 +388,12 @@ impl Checks {
     }
 
     /// The other end named recovery `recovery`. A new one stops new flows here too, at once, and
-    /// makes this end prove its own direction again. One heard of before changes nothing.
-    pub(super) fn peer_recovering(&mut self, now: Instant, recovery: u64) -> Step {
-        if recovery <= self.peer_recovery || self.health == Health::Retired {
-            return Step::Nothing;
+    /// makes this end prove its own direction again: at the next [`Self::poll`], but no sooner
+    /// than one reprobe after its last challenge. One heard of before changes nothing. A new one
+    /// within one reprobe of the last is counted as excess.
+    pub(super) fn peer_recovering(&mut self, now: Instant, recovery: u64) -> Option<CheckDrop> {
+        if recovery <= self.peer_recovery || self.expired(now) {
+            return None;
         }
         self.peer_recovery = recovery;
         self.stale_proofs = self.proofs;
@@ -374,24 +404,36 @@ impl Checks {
             None => self.health = Health::Proving,
         }
         // Whatever is in flight was sent before and proves nothing now.
-        self.challenge(now)
+        self.outstanding = None;
+        self.hold_until = self
+            .last_challenge
+            .map(|sent| sent + self.timing.reprobe)
+            .filter(|at| *at > now);
+        let excess = self
+            .heard_recovery
+            .is_some_and(|heard| now < heard + self.timing.reprobe);
+        self.heard_recovery = Some(now);
+        excess.then_some(CheckDrop::Excess)
     }
 
     /// Answer challenge `sequence` from the other end, which names its recovery `recovery`: with
     /// whether this end is ready, which for a host also means it takes flows, as its caller opens
     /// them as soon as it hears so. A challenge older than one already answered, or beyond the
-    /// burst, gets no answer. One that names a new recovery, or arrives while this end's proof is
-    /// stale, makes it check its own direction too.
+    /// burst, gets no answer. One that names a new recovery stops new flows here, answered or not,
+    /// and makes this end check its own direction as [`Self::peer_recovering`] does. One that
+    /// arrives while this end's proof is stale makes it check at once.
     pub(super) fn challenged(
         &mut self,
         now: Instant,
         sequence: u64,
         recovery: u64,
     ) -> Result<(bool, Step), CheckDrop> {
-        if sequence <= self.peer_challenge || self.health == Health::Retired {
+        if sequence <= self.peer_challenge || self.expired(now) {
             return Err(CheckDrop::Stale);
         }
         self.peer_challenge = sequence;
+        // Its pace is the answer rate's to bound, not counted twice.
+        let _ = self.peer_recovering(now, recovery);
         let gap = self.timing.reprobe / 2;
         let earliest = self.answer_at.map_or(now, |at| at.max(now));
         if earliest > now + gap * (ANSWER_BURST - 1) {
@@ -399,10 +441,6 @@ impl Checks {
         }
         self.answer_at = Some(earliest + gap);
         self.answers += 1;
-        let step = self.peer_recovering(now, recovery);
-        if step != Step::Nothing {
-            return Ok((false, step));
-        }
         let ready = self.ready(now) && (!self.hosts || self.accepts_flows());
         let step = if self.health == Health::Ready && self.stale(now) && self.outstanding.is_none()
         {
@@ -414,7 +452,8 @@ impl Checks {
         Ok((ready, step))
     }
 
-    /// The other end answered. Only the outstanding challenge counts.
+    /// The other end answered. Only the outstanding challenge counts, and only within its wait and
+    /// before the deadline: a later answer leaves both for the next [`Self::poll`].
     pub(super) fn answered(
         &mut self,
         now: Instant,
@@ -424,7 +463,10 @@ impl Checks {
         let Some((outstanding, sent)) = self.outstanding else {
             return Err(CheckDrop::Stale);
         };
-        if outstanding != nonce || self.health == Health::Retired {
+        if outstanding != nonce
+            || self.expired(now)
+            || now.duration_since(sent) >= self.timing.unanswered
+        {
             return Err(CheckDrop::Stale);
         }
         self.outstanding = None;
@@ -435,11 +477,12 @@ impl Checks {
             return Err(CheckDrop::Stale);
         }
         if !ready && self.health == Health::Ready {
-            // The other end lost its proof: no new flows here either. This answer still proves
-            // this direction now.
-            self.recover(now, true);
+            // The other end lost its proof, perhaps before its notice arrived: no new flows here
+            // either, under a deadline of its own. The recovery is the other end's, so this end
+            // neither counts nor names one. This answer still proves this direction now.
+            self.recover(now, false);
         }
-        let period = self.timing.interval.mul_f64(rand::random_range(0.8..=1.0));
+        let period = self.timing.interval.mul_f64(rand::random_range(NEXT_CHECK));
         self.proven = Some((now, now + period));
         self.proofs += 1;
         if ready {
@@ -630,9 +673,16 @@ mod tests {
     #[test]
     fn an_active_link_checks_within_the_interval_and_an_idle_one_does_not() {
         let start = Instant::now();
+        // Staggered, and early enough that an unanswered check is found well within six seconds.
+        let dues: Vec<Duration> = (0..200)
+            .map(|_| ready(start).next_wake(true).expect("a check is due") - start)
+            .collect();
+        let (earliest, latest) = (TIMING.interval.mul_f64(0.8), TIMING.interval.mul_f64(0.95));
+        assert!(dues.iter().all(|due| (earliest..=latest).contains(due)));
+        assert!(dues.iter().any(|due| *due < TIMING.interval.mul_f64(0.85)));
+        assert!(dues.iter().any(|due| *due > TIMING.interval.mul_f64(0.9)));
         let mut checks = ready(start);
         let due = checks.next_wake(true).expect("a check is due");
-        assert!(due > start + TIMING.interval.mul_f64(0.79) && due <= start + TIMING.interval);
         assert_eq!(checks.next_wake(false), None);
         assert_eq!(checks.poll(start + TIMING.interval, false), Step::Nothing);
         nonce(checks.poll(due, true));
@@ -647,7 +697,8 @@ mod tests {
         let detected = checks.next_wake(true).expect("unanswered");
         assert!(matches!(checks.poll(detected, true), Step::Challenge(_)));
         assert_eq!(checks.health(), Health::Recovering);
-        assert!(detected <= start + Duration::from_secs(6));
+        // A quarter second within six, for scheduling and for the notice to cross.
+        assert!(detected <= start + Duration::from_millis(5_750));
         // Reprobes go out once a second, and duplicates do not extend the deadline.
         let mut now = detected;
         loop {
@@ -752,13 +803,15 @@ mod tests {
         assert!(host.accepts_flows());
         // A small notice crosses where the caller's challenges may not.
         let heard = start + Duration::from_millis(100);
-        let fresh = nonce(host.peer_recovering(heard, 1));
+        assert_eq!(host.peer_recovering(heard, 1), None);
         assert!(!host.accepts_flows());
+        let fresh = nonce(host.poll(heard, true));
         assert_eq!(host.health(), Health::Recovering);
         // Heard of, not found here: nothing to tell the other end.
         assert_eq!(host.own_recovery(), None);
         // The same recovery again, by notice or challenge, changes nothing.
-        assert_eq!(host.peer_recovering(heard, 1), Step::Nothing);
+        assert_eq!(host.peer_recovering(heard, 1), None);
+        assert_eq!(host.poll(heard, true), Step::Nothing);
         assert_eq!(host.challenged(heard, 1, 1), Ok((false, Step::Nothing)));
         host.answered(heard + Duration::from_millis(10), fresh, true)
             .expect("answered");
@@ -766,7 +819,8 @@ mod tests {
 
         // Without fresh proof both ways, it retires with the other end.
         let again = start + Duration::from_secs(1);
-        nonce(host.peer_recovering(again, 2));
+        host.peer_recovering(again, 2);
+        nonce(host.poll(again, true));
         let retired = loop {
             let now = host.next_wake(true).expect("a deadline");
             if host.poll(now, true) == Step::Retire {
@@ -782,12 +836,12 @@ mod tests {
         let mut checks = ready(start);
         let signal = start + Duration::from_millis(100);
         // Its proof is recent, but the other end started a recovery after it.
-        let (ready_now, step) = checks.challenged(signal, 1, 1).expect("answered");
-        assert!(!ready_now);
-        let fresh = nonce(step);
+        assert_eq!(checks.challenged(signal, 1, 1), Ok((false, Step::Nothing)));
+        let fresh = nonce(checks.poll(signal, true));
         assert_eq!(checks.health(), Health::Recovering);
         // The same recovery asks again: still not ready, and no second challenge.
         assert_eq!(checks.challenged(signal, 2, 1), Ok((false, Step::Nothing)));
+        assert_eq!(checks.poll(signal, true), Step::Nothing);
         let proven = signal + Duration::from_millis(10);
         checks.answered(proven, fresh, true).expect("answered");
         assert_eq!(checks.health(), Health::Ready);
@@ -806,7 +860,8 @@ mod tests {
         assert_eq!(checks.challenged(later, 5, 0), Err(CheckDrop::Stale));
         assert_eq!(checks.health(), Health::Ready);
         // A newer one naming an older recovery than one already heard starts nothing either.
-        nonce(checks.peer_recovering(later, 3));
+        checks.peer_recovering(later, 3);
+        nonce(checks.poll(later, true));
         assert_eq!(checks.challenged(later, 6, 2), Ok((false, Step::Nothing)));
         assert_eq!(checks.health(), Health::Recovering);
     }
@@ -835,7 +890,7 @@ mod tests {
         let start = Instant::now();
         // Heard from the other end, on the same clock tick as the last proof.
         let mut checks = ready(start);
-        nonce(checks.peer_recovering(start, 1));
+        checks.peer_recovering(start, 1);
         assert!(!checks.challenged(start, 1, 1).expect("answered").0);
         // Started here.
         let mut checks = ready(start);
@@ -862,5 +917,193 @@ mod tests {
         // The next one has the next number, which every challenge carries from then on.
         nonce(checks.undersized(again + TIMING.unanswered * 3));
         assert_eq!(checks.own_recovery(), Some(2));
+    }
+
+    #[test]
+    fn new_recoveries_named_quickly_stop_flows_at_once_and_get_one_challenge_per_reprobe() {
+        let start = Instant::now();
+        let mut checks = ready(start);
+        let before = checks.tally().challenges;
+        // For a second, a notice or a challenge naming a new recovery every millisecond, each
+        // followed by what the link does next.
+        let mut sequence = 0;
+        for at in 1..=1_000 {
+            let now = start + Duration::from_millis(at);
+            match at % 2 {
+                0 => {
+                    let _ = checks.peer_recovering(now, at);
+                }
+                _ => {
+                    sequence += 1;
+                    let _ = checks.challenged(now, sequence, at);
+                }
+            }
+            assert!(!checks.accepts_flows(), "{at}");
+            assert_eq!(checks.health(), Health::Recovering, "{at}");
+            assert_ne!(checks.poll(now, true), Step::Retire);
+        }
+        // One challenge every reprobe after the last, never more, and never put off.
+        let sent = checks.tally().challenges - before;
+        assert_eq!(sent, 10);
+    }
+
+    #[test]
+    fn new_recoveries_named_until_the_deadline_never_move_it() {
+        let start = Instant::now();
+        let mut checks = ready(start);
+        let first = start + Duration::from_millis(10);
+        let mut recovery = 0;
+        let retired = loop {
+            recovery += 1;
+            let now = start + Duration::from_millis(10 * recovery);
+            let _ = checks.peer_recovering(now, recovery);
+            if checks.poll(now, true) == Step::Retire {
+                break now;
+            }
+        };
+        assert_eq!(retired, first + TIMING.recovery);
+    }
+
+    #[test]
+    fn an_answer_to_a_challenge_sent_before_a_new_recovery_proves_nothing() {
+        let start = Instant::now();
+        let mut checks = ready(start);
+        let due = checks.next_wake(true).expect("due");
+        let in_flight = nonce(checks.poll(due, true));
+        let heard = due + Duration::from_millis(10);
+        let _ = checks.peer_recovering(heard, 1);
+        assert_eq!(checks.health(), Health::Recovering);
+        assert_eq!(
+            checks.answered(heard + Duration::from_millis(1), in_flight, true),
+            Err(CheckDrop::Stale)
+        );
+        assert_eq!(checks.health(), Health::Recovering);
+        // Another new recovery before the next reprobe neither sends one nor puts it off.
+        let again = heard + Duration::from_millis(50);
+        assert_eq!(checks.peer_recovering(again, 2), Some(CheckDrop::Excess));
+        assert_eq!(checks.poll(again, true), Step::Nothing);
+        let reprobe = due + TIMING.reprobe;
+        assert_eq!(checks.next_wake(true), Some(reprobe));
+        let fresh = nonce(checks.poll(reprobe, true));
+        checks
+            .answered(reprobe + Duration::from_millis(1), fresh, true)
+            .expect("answered");
+        assert_eq!(checks.health(), Health::Ready);
+    }
+
+    #[test]
+    fn a_peer_not_ready_before_its_notice_stops_flows_here_without_a_recovery_of_its_own() {
+        let start = Instant::now();
+        let mut checks = ready(start);
+        let due = checks.next_wake(true).expect("due");
+        let next = nonce(checks.poll(due, true));
+        checks.answered(due, next, false).expect("answered");
+        assert_eq!(checks.health(), Health::Recovering);
+        assert!(!checks.accepts_flows());
+        // Not found here: nothing to tell the other end, and nothing counted.
+        assert_eq!(checks.own_recovery(), None);
+        assert_eq!(checks.tally().recoveries, 0);
+        // Its notice comes after. This end proves itself again for it, naming no recovery.
+        let heard = due + Duration::from_millis(10);
+        let _ = checks.peer_recovering(heard, 1);
+        assert!(!checks.challenged(heard, 1, 1).expect("answered").0);
+        let reprobe = due + TIMING.reprobe;
+        let fresh = nonce(checks.poll(reprobe, true));
+        assert_eq!(checks.numbers().1, 0);
+        let proven = reprobe + Duration::from_millis(1);
+        checks.answered(proven, fresh, true).expect("answered");
+        assert_eq!(checks.health(), Health::Ready);
+        assert_eq!(checks.challenged(proven, 2, 1), Ok((true, Step::Nothing)));
+        assert_eq!(checks.tally().recoveries, 0);
+    }
+
+    #[test]
+    fn a_peer_not_ready_without_a_notice_resumes_on_fresh_proof_both_ways() {
+        let start = Instant::now();
+        let mut checks = ready(start);
+        let due = checks.next_wake(true).expect("due");
+        let next = nonce(checks.poll(due, true));
+        checks.answered(due, next, false).expect("answered");
+        // This direction was just proven, so the other end hears this end is ready.
+        assert_eq!(checks.challenged(due, 1, 0), Ok((true, Step::Nothing)));
+        let reprobe = due + TIMING.reprobe;
+        let again = nonce(checks.poll(reprobe, true));
+        assert_eq!(checks.numbers().1, 0);
+        checks.answered(reprobe, again, true).expect("answered");
+        assert_eq!(checks.health(), Health::Ready);
+        assert_eq!(checks.own_recovery(), None);
+        assert_eq!(checks.tally().recoveries, 0);
+    }
+
+    #[test]
+    fn proof_at_or_after_the_deadline_is_too_late_even_before_the_link_is_polled() {
+        // A long wait, so only the deadline decides.
+        let timing = CheckTiming {
+            unanswered: Duration::from_secs(10),
+            ..TIMING
+        };
+        let start = Instant::now();
+        for (after, in_time) in [(-1, true), (0, false), (1, false)] {
+            let mut checks = Checks::calling(timing);
+            let first = nonce(checks.poll(start, true));
+            checks.answered(start, first, true).expect("answered");
+            let signal = start + Duration::from_millis(10);
+            let fresh = nonce(checks.undersized(signal));
+            let deadline = signal + timing.recovery;
+            let at = match after {
+                -1 => deadline - Duration::from_millis(1),
+                0 => deadline,
+                _ => deadline + Duration::from_millis(1),
+            };
+            match in_time {
+                true => {
+                    checks.answered(at, fresh, true).expect("answered");
+                    assert_eq!(checks.health(), Health::Ready);
+                    assert_ne!(checks.poll(at, true), Step::Retire);
+                }
+                false => {
+                    assert_eq!(
+                        checks.answered(at, fresh, true),
+                        Err(CheckDrop::Stale),
+                        "{after}"
+                    );
+                    assert_eq!(checks.health(), Health::Recovering);
+                    assert_eq!(checks.poll(at, true), Step::Retire);
+                    assert_eq!(checks.health(), Health::Retired);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_after_the_wait_does_not_count_even_before_the_link_is_polled() {
+        let start = Instant::now();
+        for (after, in_time) in [(-1, true), (0, false), (1, false)] {
+            let mut checks = ready(start);
+            let due = checks.next_wake(true).expect("due");
+            let sent = nonce(checks.poll(due, true));
+            let waited = due + TIMING.unanswered;
+            let at = match after {
+                -1 => waited - Duration::from_millis(1),
+                0 => waited,
+                _ => waited + Duration::from_millis(1),
+            };
+            match in_time {
+                true => {
+                    checks.answered(at, sent, true).expect("answered");
+                    assert_eq!(checks.health(), Health::Ready);
+                }
+                false => {
+                    assert_eq!(
+                        checks.answered(at, sent, true),
+                        Err(CheckDrop::Stale),
+                        "{after}"
+                    );
+                    // The wait ran out: the link recovers and asks again.
+                    nonce(checks.poll(at, true));
+                    assert_eq!(checks.health(), Health::Recovering);
+                }
+            }
+        }
     }
 }

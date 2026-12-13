@@ -448,6 +448,55 @@ async fn a_caller_resumes_after_its_host_recovers_only_once_the_host_takes_flows
     .expect("the host took the flow");
 }
 
+/// A recovery notice naming `recovery`, as a peer sends it.
+fn notice(recovery: u64) -> Vec<u8> {
+    [&[3][..], &recovery.to_be_bytes()].concat()
+}
+
+#[tokio::test]
+async fn a_caller_naming_new_recoveries_quickly_gets_paced_checks_and_the_link_resumes() {
+    let mut pair = Pair::new(QUICK).await;
+    let link = pair.caller.link(&pair.host_key).await.expect("the link");
+    let hosted = pair.host.hosted().await;
+    let before = hosted.check_tally().challenges;
+    let mut proofs = hosted.proofs();
+    proofs.borrow_and_update();
+
+    // About two hundred notices, each naming a new recovery, one every millisecond. The host
+    // stops new flows on each, which the unit tests show, and proves its direction again.
+    let burst = Duration::from_millis(200);
+    let started = Instant::now();
+    let mut recovery = 0;
+    while started.elapsed() < burst {
+        recovery += 1;
+        link.send_as(0, &notice(recovery));
+        sleep(Duration::from_millis(1)).await;
+    }
+    let sent = hosted.check_tally().challenges - before;
+    println!(
+        "{recovery} notices over {:?}: {sent} challenges",
+        started.elapsed()
+    );
+    assert!(
+        proofs.has_changed().expect("alive"),
+        "the host never checked"
+    );
+    // About one challenge every reprobe, not one per notice.
+    let paced = (started.elapsed().as_millis() / QUICK.reprobe.as_millis()) as u64 + 2;
+    assert!(sent <= paced, "{sent} challenges for {recovery} notices");
+    assert!(
+        pair.host
+            .counters
+            .checks_dropped(crate::endpoint::peer::CheckDrop::Excess)
+            > 0
+    );
+
+    // Once the notices stop, fresh proof both ways brings both ends back.
+    reaches(&hosted, Health::Ready, QUICK.recovery).await;
+    reaches(&link, Health::Ready, QUICK.recovery).await;
+    let _flow = link.open_tcp("ssh").await.expect("opened");
+}
+
 #[tokio::test]
 async fn full_tcp_packets_stall_one_byte_short_of_a_link_packet_and_the_link_is_found_out() {
     for toward_caller in [false, true] {

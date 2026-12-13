@@ -61,7 +61,7 @@ pub struct EndpointTunnel {
     _context_writer: OwnedTask,
     /// What the Relay acknowledged, on a connection joined under the Tunnel contract.
     #[cfg(test)]
-    availability: super::join::Availability,
+    availability: watch::Sender<super::join::Availability>,
     credits: Arc<super::credit::VisitorCredits>,
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
@@ -78,6 +78,9 @@ struct Signals {
     withdraw_sent: AtomicBool,
     /// Why the Endpoint closed the connection as a protocol error, if it did.
     protocol_error: OnceLock<&'static str>,
+    /// Takes the acknowledgement of a new offer. A `joined` nobody waits for is a protocol error.
+    #[cfg(test)]
+    reoffer: std::sync::Mutex<Option<oneshot::Sender<super::join::Availability>>>,
 }
 
 impl EndpointTunnel {
@@ -265,6 +268,8 @@ impl EndpointTunnel {
             withdrawing: AtomicBool::new(false),
             withdraw_sent: AtomicBool::new(false),
             protocol_error: OnceLock::new(),
+            #[cfg(test)]
+            reoffer: std::sync::Mutex::new(None),
         });
         let (state_sender, state) = watch::channel(initial);
         let (hint_sender, hint) = watch::channel(ReplacementHint {
@@ -332,7 +337,7 @@ impl EndpointTunnel {
             #[cfg(test)]
             _context_writer: context_writer,
             #[cfg(test)]
-            availability: availability.unwrap_or_default(),
+            availability: watch::Sender::new(availability.unwrap_or_default()),
             credits,
             _session: session_task,
             credit_release,
@@ -471,10 +476,35 @@ impl EndpointTunnel {
         self.contexts.clone()
     }
 
-    /// What the Relay acknowledged when this connection joined.
+    /// What the Relay acknowledged last: when this connection joined, or for its latest offer.
     #[cfg(test)]
     pub(crate) fn availability(&self) -> super::join::Availability {
-        self.availability
+        *self.availability.borrow()
+    }
+
+    /// Offer what this Endpoint hosts now, after a live change, and return what the Relay
+    /// acknowledges. Roles it gains take placement only from then on; roles it drops leave at
+    /// once. One offer at a time.
+    #[cfg(test)]
+    pub(crate) async fn reoffer(
+        &self,
+        offer: super::join::Availability,
+    ) -> Result<super::join::Availability, TunnelError> {
+        let (answer, answered) = oneshot::channel();
+        *self
+            .signals
+            .reoffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+        let line = super::join::encode_join(self.relay_generation(), offer);
+        let written = self.control.lock().await.write_all(&line).await;
+        written.map_err(|_| TunnelError::ControlStreamEnded)?;
+        let effective = tokio::select! {
+            effective = answered => effective.map_err(|_| TunnelError::ControlStreamEnded)?,
+            error = self.connection.closed() => return Err(TunnelError::Transport(error)),
+        };
+        self.availability.send_replace(effective);
+        Ok(effective)
     }
 
     #[cfg(test)]
@@ -774,7 +804,21 @@ async fn follow_control(
             }
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
             #[cfg(test)]
-            ControlRead::Message(ControlMessage::Join { .. } | ControlMessage::Joined(_)) => {
+            ControlRead::Message(ControlMessage::Joined(effective)) => {
+                let waiting = signals
+                    .reoffer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match waiting {
+                    Some(answer) => {
+                        let _ = answer.send(effective);
+                    }
+                    None => break "unexpected-control-message",
+                }
+            }
+            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Join { .. }) => {
                 break "unexpected-control-message";
             }
             #[cfg(test)]

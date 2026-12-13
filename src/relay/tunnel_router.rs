@@ -698,6 +698,12 @@ impl TunnelRouter {
         }
     }
 
+    /// Joined connections that host nothing.
+    #[cfg(test)]
+    pub(super) fn callers(&self) -> &TunnelPool {
+        &self.callers
+    }
+
     /// The pools with the policy they were built for. The guard keeps both current.
     #[cfg(test)]
     pub(super) async fn pools_and_authorization(

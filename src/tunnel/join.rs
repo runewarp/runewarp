@@ -89,6 +89,18 @@ enum Stage {
     Admitted(Availability),
     /// `joined` is written, so work may follow it.
     Joined(Availability),
+    /// A joined connection offers again, for a live change of what its Endpoint hosts. What it
+    /// joined with still holds meanwhile.
+    Reoffered {
+        joined: Availability,
+        offered: Availability,
+    },
+    /// The Relay decided on a new offer; its `joined` is not written yet. Only what both allow
+    /// may be placed until it is: a role leaves at once and arrives with the acknowledgement.
+    Updating {
+        joined: Availability,
+        next: Availability,
+    },
 }
 
 /// The Relay side of one connection's join, shared by its control tasks and its owner.
@@ -99,51 +111,85 @@ impl RelayJoin {
         Self(watch::Sender::new(Stage::Waiting))
     }
 
-    /// A `join` from the Endpoint. An error breaks the control protocol.
+    /// A `join` from the Endpoint: the first, or a new offer once the last one is acknowledged.
+    /// An error breaks the control protocol.
     pub(super) fn receive(&self, offer: Availability) -> Result<(), &'static str> {
-        let first = self.0.send_if_modified(|stage| {
-            let waiting = matches!(stage, Stage::Waiting);
-            if waiting {
+        let accepted = self.0.send_if_modified(|stage| match *stage {
+            Stage::Waiting => {
                 *stage = Stage::Offered(offer);
+                true
             }
-            waiting
+            Stage::Joined(joined) => {
+                *stage = Stage::Reoffered {
+                    joined,
+                    offered: offer,
+                };
+                true
+            }
+            _ => false,
         });
-        first.then_some(()).ok_or("duplicate-join")
+        accepted.then_some(()).ok_or("duplicate-join")
     }
 
-    /// The acknowledgement to write, once. `None` when it is already written.
+    /// The next acknowledgement to write. `None` when it is already written.
     pub(super) async fn acknowledgement(&self) -> Option<Availability> {
         let mut stage = self.0.subscribe();
         // The sender lives as long as `self`, so waiting never fails.
         let stage = stage
-            .wait_for(|stage| matches!(stage, Stage::Admitted(_) | Stage::Joined(_)))
+            .wait_for(|stage| !matches!(stage, Stage::Waiting | Stage::Offered(_)))
             .await;
         match stage.as_deref() {
-            Ok(Stage::Admitted(effective)) => Some(*effective),
+            Ok(
+                Stage::Admitted(effective)
+                | Stage::Updating {
+                    next: effective, ..
+                },
+            ) => Some(*effective),
             _ => None,
+        }
+    }
+
+    /// The acknowledgement of the next new offer, once the Relay decided on it.
+    pub(super) async fn update(&self) -> Availability {
+        let mut stage = self.0.subscribe();
+        let stage = stage
+            .wait_for(|stage| matches!(stage, Stage::Updating { .. }))
+            .await;
+        match stage.as_deref() {
+            Ok(Stage::Updating { next, .. }) => *next,
+            // The sender lives as long as `self`, so waiting never fails.
+            _ => Availability::default(),
         }
     }
 
     /// Whether the Relay accepted the join. The Endpoint may read `joined` a moment before this
     /// side notes that it is written.
     pub(super) fn is_admitted(&self) -> bool {
-        matches!(*self.0.borrow(), Stage::Admitted(_) | Stage::Joined(_))
+        !matches!(*self.0.borrow(), Stage::Waiting | Stage::Offered(_))
     }
 
     /// `joined` is written. Grants withdrawn during the write stay withdrawn.
     pub(super) fn acknowledged(&self) {
         self.0.send_modify(|stage| {
-            if let Stage::Admitted(effective) = *stage {
+            if let Stage::Admitted(effective)
+            | Stage::Updating {
+                next: effective, ..
+            } = *stage
+            {
                 *stage = Stage::Joined(effective);
             }
         });
     }
 
-    /// What may be placed here now. `None` before `joined` is written.
+    /// What may be placed here now. `None` before the first `joined` is written.
     pub(super) fn joined(&self) -> Option<Availability> {
         match *self.0.borrow() {
-            Stage::Joined(effective) => Some(effective),
-            _ => None,
+            Stage::Joined(effective)
+            | Stage::Reoffered {
+                joined: effective, ..
+            } => Some(effective),
+            Stage::Updating { joined, next } => Some(joined.intersect(next)),
+            Stage::Waiting | Stage::Offered(_) | Stage::Admitted(_) => None,
         }
     }
 }
@@ -202,13 +248,57 @@ impl RelayTunnel {
     /// from before the contract.
     pub(crate) fn restrict(&self, grants: Availability) -> Option<Availability> {
         let mut left = Availability::default();
-        self.join_state()?.0.send_modify(|stage| {
-            if let Stage::Admitted(effective) | Stage::Joined(effective) = stage {
+        self.join_state()?.0.send_modify(|stage| match stage {
+            Stage::Admitted(effective) | Stage::Joined(effective) => {
                 *effective = effective.intersect(grants);
                 left = *effective;
             }
+            Stage::Reoffered { joined, .. } => {
+                *joined = joined.intersect(grants);
+                left = *joined;
+            }
+            Stage::Updating { joined, next } => {
+                *joined = joined.intersect(grants);
+                *next = next.intersect(grants);
+                left = *next;
+            }
+            Stage::Waiting | Stage::Offered(_) => {}
         });
         Some(left)
+    }
+
+    /// The next offer this joined connection makes after its first, or `None` once it closed.
+    pub(crate) async fn next_offer(&self) -> Option<Availability> {
+        let mut stage = self.join_state()?.0.subscribe();
+        let offered = async {
+            let stage = stage
+                .wait_for(|stage| matches!(stage, Stage::Reoffered { .. }))
+                .await;
+            match stage.as_deref() {
+                Ok(Stage::Reoffered { offered, .. }) => Some(*offered),
+                _ => None,
+            }
+        };
+        tokio::select! {
+            offered = offered => offered,
+            _ = self.closed() => None,
+        }
+    }
+
+    /// Accept a new offer with `effective` availability, which may grant roles the connection
+    /// did not join with. They arrive once the acknowledgement is written, behind any work
+    /// already on the wire.
+    pub(crate) fn readmit(&self, effective: Availability) {
+        if let Some(join) = self.join_state() {
+            join.0.send_modify(|stage| {
+                if let Stage::Reoffered { joined, offered } = *stage {
+                    *stage = Stage::Updating {
+                        joined,
+                        next: offered.intersect(effective),
+                    };
+                }
+            });
+        }
     }
 
     /// Whether the acknowledgement is written.

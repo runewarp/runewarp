@@ -13,7 +13,9 @@ use super::authorization::{AuthorizationSnapshot, PeerPolicy};
 use super::tunnel_pool::TakenPoolMember;
 use super::tunnel_router::{LiveWorkDispatch, TunnelRouter};
 use crate::quic::with_handshake_timeout;
-use crate::tunnel::{JoiningTunnel, RelayTunnel, RelayTunnelEvents, TunnelError, TunnelTiming};
+use crate::tunnel::{
+    Availability, JoiningTunnel, RelayTunnel, RelayTunnelEvents, TunnelError, TunnelTiming,
+};
 use crate::{HANDSHAKE_TIMEOUT, RelayHostname, RelayTunnelConfig};
 
 /// Why a connection did not join.
@@ -56,6 +58,7 @@ pub(crate) async fn accept_join(
         .await
         .map_err(JoinRefusal::Failed)?;
     let tunnel = router.join(joining).await?;
+    tokio::spawn(serve_offers(router.clone(), tunnel.clone()));
     tokio::spawn(super::links::serve_links(
         router.clone(),
         policy.clone(),
@@ -63,6 +66,13 @@ pub(crate) async fn accept_join(
         tunnel.contexts(),
     ));
     Ok(tunnel)
+}
+
+/// Decide each new offer a joined connection makes, until it closes.
+async fn serve_offers(router: TunnelRouter, connection: Arc<RelayTunnel>) {
+    while let Some(offered) = connection.next_offer().await {
+        router.readmit(&connection, offered).await;
+    }
 }
 
 /// What a member may still do under a new policy.
@@ -124,6 +134,47 @@ impl TunnelRouter {
         tunnel.joined(deadline).await.map_err(JoinRefusal::Failed)?;
         self.report_joined(&tunnel);
         Ok(tunnel)
+    }
+
+    /// Decide a new offer from a joined connection as admission decides a first one: grants
+    /// narrow it, a host that offers nothing granted leaves its Tunnel, and a caller joins its
+    /// Tunnel only while that has room. A connection left with no role closes.
+    pub(crate) async fn readmit(&self, connection: &Arc<RelayTunnel>, offered: Availability) {
+        let (pools, snapshot) = self.pools_and_authorization().await;
+        let identity = connection.endpoint_identity();
+        let index = snapshot.tunnel_index_for_endpoint_identity(identity);
+        let wanted = index
+            .map(|index| offered.intersect(snapshot.hosted_work(index)))
+            .unwrap_or_default();
+        let pool = index.and_then(|index| pools.get(index));
+        let hosting = match pool {
+            Some(pool) => pool.has_member(connection).await,
+            None => false,
+        };
+        let effective = match (hosting, pool) {
+            (true, Some(_)) if !wanted.is_empty() => wanted,
+            (true, Some(pool)) => {
+                if !snapshot.is_caller(identity) {
+                    connection.close(b"no role left");
+                    return;
+                }
+                if let Some(member) = pool.take_member(connection).await {
+                    self.callers().adopt_member(member).await;
+                }
+                Availability::default()
+            }
+            (false, Some(pool)) if !wanted.is_empty() && pool.has_room().await => {
+                match self.callers().take_member(connection).await {
+                    Some(member) => {
+                        pool.adopt_member(member).await;
+                        wanted
+                    }
+                    None => Availability::default(),
+                }
+            }
+            _ => Availability::default(),
+        };
+        connection.readmit(effective);
     }
 
     /// Replace the policy of every Tunnel, peer policies included. An invalid one changes nothing.

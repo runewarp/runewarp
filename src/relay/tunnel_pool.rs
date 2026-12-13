@@ -478,6 +478,45 @@ impl TunnelPool {
             .collect()
     }
 
+    /// Remove `connection`'s membership without closing it.
+    #[cfg(test)]
+    pub(crate) async fn take_member(
+        &self,
+        connection: &Arc<RelayTunnel>,
+    ) -> Option<TakenPoolMember> {
+        let mut members = self.members.write().await;
+        let index = members
+            .iter()
+            .position(|member| Arc::ptr_eq(&member.connection, connection))?;
+        let before = members.len();
+        let member = members.remove(index);
+        self.metrics.tunnel_pool_resized(before, members.len());
+        Some(TakenPoolMember {
+            endpoint_identity: member.endpoint_identity,
+            connection: member.connection,
+            active_streams: member.active_streams,
+            close_watcher: member.close_watcher,
+            admission_permit: member._admission_permit,
+            lifecycle: member.lifecycle,
+        })
+    }
+
+    /// Whether `connection` is a member here.
+    #[cfg(test)]
+    pub(crate) async fn has_member(&self, connection: &Arc<RelayTunnel>) -> bool {
+        self.members
+            .read()
+            .await
+            .iter()
+            .any(|member| Arc::ptr_eq(&member.connection, connection))
+    }
+
+    /// Whether another member fits under this pool's limit.
+    #[cfg(test)]
+    pub(crate) async fn has_room(&self) -> bool {
+        self.members.read().await.len() < self.max_members
+    }
+
     /// Place a previously taken member into this pool with exactly one close watcher.
     ///
     /// Aborts the watcher from the previous pool and starts a new one bound to

@@ -31,6 +31,7 @@ mod calls;
 mod link_limits;
 mod link_placement;
 mod link_wire;
+mod offers;
 mod peers;
 mod policy;
 mod replacement;

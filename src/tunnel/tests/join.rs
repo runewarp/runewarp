@@ -484,8 +484,9 @@ async fn an_invalid_join_closes_the_connection_unjoined() {
     }
 }
 
+/// A later `join` offers again once the last one is acknowledged. One sooner is a duplicate.
 #[tokio::test]
-async fn a_second_join_breaks_the_protocol() {
+async fn a_join_before_the_last_is_acknowledged_breaks_the_protocol() {
     let fixture = Fixture::new().expect("fixture");
     let generation = RelayRuntimeGeneration::generate();
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
@@ -496,8 +497,6 @@ async fn a_second_join_breaks_the_protocol() {
         .write(join_line(generation, PEER).as_bytes())
         .await;
     let relay = finish(relay).await;
-    relay.tunnel.admit(PEER);
-    relay.joined().await.expect("joined is written");
     endpoint
         .control
         .write(join_line(generation, BOTH).as_bytes())
@@ -506,6 +505,7 @@ async fn a_second_join_breaks_the_protocol() {
         .await
         .expect("Relay closes");
     assert_eq!(session_code(&closed), Some(1), "{closed:?}");
+    relay.tunnel.admit(PEER);
     assert!(!relay.tunnel.accepts_peers());
 }
 

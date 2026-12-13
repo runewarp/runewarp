@@ -48,6 +48,13 @@ pub use config::{
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
     make_relay_tunnel_h3_config_with_resolver,
 };
+#[cfg(test)]
+pub(crate) use context::{LINK_PACKET, LinkRefusal};
+#[cfg(test)]
+pub(crate) use datagrams::{
+    ContextOffer, Contexts, DatagramContext, DatagramDrop, HostLeg, LINK_SETUP_BUDGET, LinkRequest,
+    OpenContextError,
+};
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };

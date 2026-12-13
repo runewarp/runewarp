@@ -25,7 +25,7 @@ async fn a_peer_that_never_joins_holds_the_permit_until_the_deadline() {
         deadline(1_000),
     );
     let (_quic, connection) = harness.dial(&host, None).await.expect("handshake");
-    let stalled = StalledJoin::connect(connection, &relay_hostname()).await;
+    let stalled = RawJoin::connect(connection, &relay_hostname()).await;
     assert_eq!(
         saturated(harness.refused(&host, VISITOR).await),
         AdmissionLimit::Handshakes
@@ -57,10 +57,11 @@ async fn an_unwritten_acknowledgement_keeps_the_connection_unjoined() {
         one_at_a_time(),
         deadline(1_000),
     );
+    let caller_peer = harness.join(&caller, NONE).await;
     let (_quic, stalled) = unread_acknowledgement(&harness, &host, BOTH).await;
 
     assert!(harness.visitor_route("home.example.test").await.is_none());
-    assert!(!harness.links_to(&caller, &host).await);
+    caller_peer.cannot_reach(&host).await;
     assert_eq!(
         harness.router.reported_tunnel_connections().await,
         [("home".to_owned(), 0)]
@@ -76,7 +77,7 @@ async fn an_unwritten_acknowledgement_keeps_the_connection_unjoined() {
         JoinRefusal::Failed(TunnelError::InitialStateTimeout)
     ));
     stalled.closed().await;
-    harness.settled(0).await;
+    harness.settled(1).await;
     let mut joined = harness.join(&host, BOTH).await;
     harness
         .visitor_reaches("home.example.test", &mut joined, b"recovered")
@@ -115,5 +116,8 @@ async fn narrowing_a_grant_before_the_acknowledgement_narrows_placement() {
     })
     .await
     .expect("still a joined Visitor host");
-    assert!(!harness.links_to(&caller, &host).await);
+    assert!(matches!(
+        harness.refused(&caller, NONE).await,
+        JoinRefusal::Handshake
+    ));
 }

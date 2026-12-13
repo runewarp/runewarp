@@ -75,7 +75,11 @@ async fn the_policy_current_at_admission_decides() {
     harness.router.join(joining).await.expect("still hosts");
     let endpoint = ended(endpoint).await.expect("joins");
     assert_eq!(endpoint.availability(), VISITOR);
-    assert!(!harness.links_to(&caller, &host).await);
+    // The same policy admits no caller either.
+    assert!(matches!(
+        harness.refused(&caller, NONE).await,
+        JoinRefusal::Handshake
+    ));
 }
 
 #[tokio::test]
@@ -135,9 +139,9 @@ async fn losing_hosting_keeps_an_authorized_call_on_the_same_connection() {
 
     harness.replace(&policy(&[&other], &[&dual])).await;
     assert!(harness.visitor_route("dual.example.test").await.is_none());
-    assert!(!harness.links_to(&target, &dual).await);
+    target_peer.cannot_reach(&dual).await;
     dual_peer.receives_nothing().await;
-    harness.link_reaches(&dual, &target, &target_peer).await;
+    dual_peer.reaches(&target, &target_peer).await;
 
     // Granted again: the open connection stays a caller until it offers afresh.
     harness.replace(&policy(&[&dual], &[&dual])).await;
@@ -154,7 +158,7 @@ async fn losing_hosting_keeps_an_authorized_call_on_the_same_connection() {
     harness
         .visitor_reaches("dual.example.test", &mut fresh, b"unharmed")
         .await;
-    harness.link_reaches(&target, &dual, &fresh).await;
+    target_peer.reaches(&dual, &fresh).await;
 }
 
 #[tokio::test]
@@ -165,12 +169,15 @@ async fn revoking_one_callers_grant_leaves_the_host_and_other_callers() {
     let harness = Harness::new(&policy(&[&first, &second]));
     let host_peer = harness.join(&host, PEER).await;
     let first_peer = harness.join(&first, NONE).await;
-    let _second_peer = harness.join(&second, NONE).await;
+    let second_peer = harness.join(&second, NONE).await;
     harness.replace(&policy(&[&second])).await;
     first_peer.closed().await;
     harness.settled(2).await;
-    assert!(!harness.links_to(&first, &host).await);
-    harness.link_reaches(&second, &host, &host_peer).await;
+    assert!(matches!(
+        harness.refused(&first, NONE).await,
+        JoinRefusal::Handshake
+    ));
+    second_peer.reaches(&host, &host_peer).await;
 }
 
 #[tokio::test]
@@ -179,6 +186,7 @@ async fn an_invalid_replacement_keeps_the_prior_policy() {
     let valid = tunnel("home", None, &[&host], Some(&[&caller]));
     let harness = Harness::new(std::slice::from_ref(&valid));
     let host_peer = harness.join(&host, PEER).await;
+    let caller_peer = harness.join(&caller, NONE).await;
     let mut oversized = valid.clone();
     oversized.1 = Some(
         (0..257_usize)
@@ -197,6 +205,6 @@ async fn an_invalid_replacement_keeps_the_prior_policy() {
                 .await
                 .is_err()
         );
-        harness.link_reaches(&caller, &host, &host_peer).await;
+        caller_peer.reaches(&host, &host_peer).await;
     }
 }

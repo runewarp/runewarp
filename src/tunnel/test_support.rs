@@ -1,13 +1,26 @@
 //! Shared Tunnel peers for runtime tests. Every fixture uses the production gate and WebTransport
 //! Visitor carrier.
 
-pub(crate) use super::datagrams::Contexts;
 use super::{
-    EndpointTunnel, EndpointTunnelStream, RelayRuntimeGeneration, RelayTunnel, TunnelReadHalf,
-    TunnelWriteHalf,
+    Contexts, DatagramContext, EndpointTunnel, EndpointTunnelStream, OpenContextError,
+    RelayRuntimeGeneration, RelayTunnel, TunnelReadHalf, TunnelWriteHalf,
 };
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
+
+impl Contexts {
+    /// Open a context that ends at the Relay, to exercise one Tunnel connection alone.
+    pub(crate) async fn open(
+        self: &Arc<Self>,
+        deadline: Duration,
+    ) -> Result<DatagramContext, OpenContextError> {
+        let caller = crate::EndpointIdentity::from_subject_public_key_info(b"caller");
+        let leg = self
+            .offer(&caller, tokio::time::Instant::now() + deadline)
+            .await?;
+        Ok(leg.terminate())
+    }
+}
 
 pub(crate) type RelayRead = TunnelReadHalf<super::stream::VisitorRecv>;
 pub(crate) type RelayWrite = TunnelWriteHalf<super::stream::VisitorSend>;
@@ -173,15 +186,17 @@ pub(crate) async fn connect_quic(
     )
 }
 
-/// An Endpoint that opens its control stream under the Tunnel contract, then reads nothing and
-/// sends only what a test asks for.
-pub(crate) struct StalledJoin {
+/// An Endpoint that opens its control stream under the Tunnel contract, then reads and sends only
+/// what a test asks for.
+pub(crate) struct RawJoin {
     session: web_transport_quinn::Session,
     send: web_transport_quinn::SendStream,
     recv: tokio::io::BufReader<web_transport_quinn::RecvStream>,
+    /// What has arrived of the next line, so a dropped [`Self::line`] loses nothing.
+    partial: Vec<u8>,
 }
 
-impl StalledJoin {
+impl RawJoin {
     pub(crate) async fn connect(
         connection: quinn::Connection,
         relay_hostname: &crate::RelayHostname,
@@ -201,6 +216,7 @@ impl StalledJoin {
             session,
             send,
             recv: tokio::io::BufReader::new(recv),
+            partial: Vec::new(),
         }
     }
 
@@ -230,9 +246,42 @@ impl StalledJoin {
         }
     }
 
-    pub(crate) async fn closed(&self) {
+    /// Send `lines`, whole or not.
+    pub(crate) async fn send(&mut self, lines: &str) {
+        self.send
+            .write_all(lines.as_bytes())
+            .await
+            .expect("control bytes");
+    }
+
+    /// The next control line as it arrived, without its LF.
+    pub(crate) async fn line(&mut self) -> String {
+        use tokio::io::AsyncBufReadExt as _;
+        let read = self.recv.read_until(b'\n', &mut self.partial);
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("a control line arrives")
+            .expect("control stream");
+        assert_eq!(self.partial.pop(), Some(b'\n'), "a whole line");
+        String::from_utf8(std::mem::take(&mut self.partial)).expect("text")
+    }
+
+    pub(crate) fn send_datagram(&self, datagram: &[u8]) {
+        self.session
+            .send_datagram(bytes::Bytes::copy_from_slice(datagram))
+            .expect("datagram");
+    }
+
+    /// The next datagram, or `None` when none arrives within `wait`.
+    pub(crate) async fn datagram(&self, wait: Duration) -> Option<bytes::Bytes> {
+        let datagram = tokio::time::timeout(wait, self.session.read_datagram()).await;
+        Some(datagram.ok()?.expect("session"))
+    }
+
+    /// Wait until the Relay closes the connection.
+    pub(crate) async fn closed(&self) -> web_transport_quinn::SessionError {
         tokio::time::timeout(Duration::from_secs(5), self.session.closed())
             .await
-            .expect("the Relay closes the connection");
+            .expect("the Relay closes the connection")
     }
 }

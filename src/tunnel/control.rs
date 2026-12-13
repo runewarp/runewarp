@@ -22,7 +22,7 @@ pub(super) const KIND_VISITOR_TCP: u64 = 0x01;
 pub(super) const MAX_CONTROL_LINE: usize = 4 * 1024;
 
 /// One control-stream message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ControlMessage {
     /// Relay to Endpoint: the full current Relay state.
     Snapshot(TunnelEventState),
@@ -30,7 +30,7 @@ pub(super) enum ControlMessage {
     Drain,
     /// Endpoint to Relay: withdraw this connection from placement.
     Withdraw,
-    /// Either direction: the state of one datagram context.
+    /// Either direction: one step of a link or its context.
     #[cfg(test)]
     Context(super::context::ContextMessage),
     /// Endpoint to Relay, once: the generation it read and the work it can host.
@@ -171,9 +171,11 @@ impl ControlMessage {
             "drain" => Ok(Self::Drain),
             "withdraw" => Ok(Self::Withdraw),
             #[cfg(test)]
-            "offer" | "accept" | "reject" | "close" => super::context::ContextMessage::decode(line)
-                .map(Self::Context)
-                .ok_or(ControlError::Malformed),
+            "open" | "opened" | "failed" | "cancel" | "offer" | "accept" | "reject" | "close" => {
+                super::context::ContextMessage::decode(line)
+                    .map(Self::Context)
+                    .ok_or(ControlError::Malformed)
+            }
             #[cfg(test)]
             "join" => super::join::decode_join(line)
                 .map(|(generation, offer)| Self::Join { generation, offer })

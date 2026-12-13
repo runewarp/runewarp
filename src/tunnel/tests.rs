@@ -39,6 +39,7 @@ mod contention;
 mod contexts;
 mod control;
 mod join;
+mod links;
 mod sessions;
 mod snapshots;
 mod stalled;
@@ -238,6 +239,11 @@ fn session_code(error: &SessionError) -> Option<u32> {
         SessionError::ConnectionError(error) => connection_code(error),
         _ => None,
     }
+}
+
+async fn wait_for_code(session: &web_transport_quinn::Session, code: u32) {
+    let closed = timeout(STEP, session.closed()).await.expect("peer closes");
+    assert_eq!(session_code(&closed), Some(code), "{closed:?}");
 }
 
 /// WebTransport session close code carried by a peer's mapped QUIC application close.

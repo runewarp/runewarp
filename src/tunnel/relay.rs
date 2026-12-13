@@ -585,8 +585,8 @@ async fn serve_connection(
                     break Some(&b"unexpected control message"[..]);
                 }
                 #[cfg(test)]
-                ControlRead::Message(ControlMessage::Withdraw)
-                    if shared.join.as_ref().is_some_and(|join| join.joined().is_none()) =>
+                ControlRead::Message(ControlMessage::Withdraw | ControlMessage::Context(_))
+                    if shared.join.as_ref().is_some_and(|join| !join.is_admitted()) =>
                 {
                     break Some(&b"unexpected control message"[..]);
                 }
@@ -678,7 +678,7 @@ async fn write_control(
             .control_writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
-        if let (ControlMessage::Joined(_), Some(join)) = (message, &shared.join) {
+        if let (ControlMessage::Joined(_), Some(join)) = (&message, &shared.join) {
             join.acknowledged();
         }
         if message == ControlMessage::Drain {

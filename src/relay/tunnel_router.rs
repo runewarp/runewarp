@@ -101,7 +101,7 @@ struct ActiveVisitorWorkSet {
     sealed: bool,
 }
 
-struct ActiveVisitorAdmission {
+pub(super) struct ActiveVisitorAdmission {
     state: Arc<ActiveVisitorWorkState>,
     pending: bool,
 }
@@ -252,7 +252,7 @@ impl TunnelRouter {
         self.begin_active_visitor_admission().is_some()
     }
 
-    fn begin_active_visitor_admission(&self) -> Option<ActiveVisitorAdmission> {
+    pub(super) fn begin_active_visitor_admission(&self) -> Option<ActiveVisitorAdmission> {
         let mut inner = self
             .visitor_work
             .inner
@@ -946,6 +946,21 @@ impl TunnelRouter {
             active += pool.connection_count().await;
         }
         active
+    }
+
+    /// Every connection that joined as `identity`, hosts and callers alike.
+    #[cfg(test)]
+    pub(crate) async fn connections_of(
+        &self,
+        identity: &EndpointIdentity,
+    ) -> Vec<Arc<RelayTunnel>> {
+        let pools = self.every_pool().await;
+        let mut connections = Vec::new();
+        for pool in pools.iter() {
+            connections.extend(pool.connections().await);
+        }
+        connections.retain(|connection| connection.endpoint_identity() == identity);
+        connections
     }
 
     #[cfg(test)]

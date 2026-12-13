@@ -10,11 +10,11 @@ use tokio::time::timeout_at;
 
 use super::admission::{AdmissionRejection, RelayAdmissionPolicy};
 use super::authorization::{AuthorizationSnapshot, PeerPolicy};
-use super::tunnel_pool::{SelectedTunnelConnection, TakenPoolMember};
+use super::tunnel_pool::TakenPoolMember;
 use super::tunnel_router::{LiveWorkDispatch, TunnelRouter};
 use crate::quic::with_handshake_timeout;
 use crate::tunnel::{JoiningTunnel, RelayTunnel, RelayTunnelEvents, TunnelError, TunnelTiming};
-use crate::{EndpointIdentity, HANDSHAKE_TIMEOUT, RelayHostname, RelayTunnelConfig};
+use crate::{HANDSHAKE_TIMEOUT, RelayHostname, RelayTunnelConfig};
 
 /// Why a connection did not join.
 #[derive(Debug)]
@@ -31,7 +31,8 @@ pub(crate) enum JoinRefusal {
 }
 
 /// Accept one connection through its acknowledged join, holding its establishment permit for that
-/// whole time. A failure releases everything it took.
+/// whole time. A failure releases everything it took. From then on the Relay sets up the links the
+/// connection's Endpoint asks for.
 pub(crate) async fn accept_join(
     router: &TunnelRouter,
     policy: &RelayAdmissionPolicy,
@@ -54,7 +55,14 @@ pub(crate) async fn accept_join(
     let joining = RelayTunnel::accept_join_with_timing(connection, relay_hostname, events, timing)
         .await
         .map_err(JoinRefusal::Failed)?;
-    router.join(joining).await
+    let tunnel = router.join(joining).await?;
+    tokio::spawn(super::links::serve_links(
+        router.clone(),
+        policy.clone(),
+        tunnel.endpoint_identity().clone(),
+        tunnel.contexts(),
+    ));
+    Ok(tunnel)
 }
 
 /// What a member may still do under a new policy.
@@ -116,24 +124,6 @@ impl TunnelRouter {
         tunnel.joined(deadline).await.map_err(JoinRefusal::Failed)?;
         self.report_joined(&tunnel);
         Ok(tunnel)
-    }
-
-    /// The least active connection that hosts `target`, if `caller` may call its Tunnel. An
-    /// unknown, denied and offline target all give `None`.
-    pub(crate) async fn select_host(
-        &self,
-        caller: &EndpointIdentity,
-        target: &EndpointIdentity,
-    ) -> Option<SelectedTunnelConnection> {
-        let pool = {
-            let (pools, snapshot) = self.pools_and_authorization().await;
-            let tunnel_index = snapshot.tunnel_index_for_endpoint_identity(target)?;
-            if !snapshot.allows_caller(tunnel_index, caller) {
-                return None;
-            }
-            pools.get(tunnel_index)?.clone()
-        };
-        pool.select_host(target).await
     }
 
     /// Replace the policy of every Tunnel, peer policies included. An invalid one changes nothing.

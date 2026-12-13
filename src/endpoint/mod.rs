@@ -4,6 +4,8 @@ mod address_worker;
 mod assignment_convergence;
 mod config_reload;
 pub(crate) mod dial;
+#[cfg(test)]
+pub(crate) mod links;
 mod managed_adapter;
 mod service;
 mod stream_limits;

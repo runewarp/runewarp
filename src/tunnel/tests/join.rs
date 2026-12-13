@@ -517,7 +517,7 @@ async fn an_invalid_acknowledgement_fails_the_endpoint_without_credit() {
         ("{\"type\":\"joined\",\"visitor\":true,\"peer\":true}\n", 1),
         ("{\"type\":\"joined\",\"peer\":true}\n", 1),
         ("{\"type\":\"joined\",\"visitor\":false,\"peer\":null}\n", 1),
-        ("{\"type\":\"offer\",\"context\":1}\n", 1),
+        ("{\"type\":\"close\",\"context\":1}\n", 1),
         ("{\"type\":\"drain\"}\n", 0),
     ] {
         let fixture = Fixture::new().expect("fixture");

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::future::BoxFuture;
 
+use super::calls::{Caller, Host};
 use super::*;
 use crate::managed_session::{EndpointManagedInput, RoleAdapter as _};
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
 struct Running {
     generation: RelayRuntimeGeneration,
     availability: Availability,
-    contexts: Arc<crate::tunnel::test_support::Contexts>,
+    contexts: Arc<crate::tunnel::Contexts>,
     visitors: mpsc::UnboundedReceiver<crate::tunnel::EndpointTunnelStream>,
 }
 
@@ -236,29 +237,6 @@ async fn visitor_reaches(relay: &Harness, host: &mut Running) {
     assert_eq!(&bytes, b"visitor");
 }
 
-async fn link_reaches(
-    relay: &Harness,
-    caller: &GeneratedEndpointIdentity,
-    target: &GeneratedEndpointIdentity,
-    host: &Running,
-) {
-    let connection = relay
-        .router
-        .select_host(&caller.endpoint_identity, &target.endpoint_identity)
-        .await
-        .expect("a placeable host")
-        .connection();
-    let contexts = connection.contexts();
-    let (opened, offer) = tokio::join!(contexts.open(STEP), async {
-        timeout(STEP, host.contexts.next_offer())
-            .await
-            .expect("the offer arrives")
-            .expect("running")
-            .accept()
-    });
-    assert!(opened.is_ok() && offer.is_some());
-}
-
 #[tokio::test]
 async fn one_connection_per_address_carries_every_role_through_a_replacement() {
     let (home, laptop) = (key(), key());
@@ -272,11 +250,12 @@ async fn one_connection_per_address_carries_every_role_through_a_replacement() {
     let mut primary = rollout.next_running().await;
     assert_eq!(primary.availability, BOTH);
     visitor_reaches(&rollout.old, &mut primary).await;
-    link_reaches(&rollout.old, &laptop, &home, &primary).await;
+    let caller = rollout.old.join(&laptop, NONE).await;
+    caller.reaches_on(&home, &primary.contexts).await;
     assert_eq!(
         rollout.old.router.active_connection_count().await,
-        1,
-        "Visitors, links and calls share one primary"
+        2,
+        "Visitors and links share one primary beside the caller"
     );
 
     rollout
@@ -288,7 +267,8 @@ async fn one_connection_per_address_carries_every_role_through_a_replacement() {
     // Both carry work during the overlap, and each takes a slot.
     visitor_reaches(&rollout.old, &mut primary).await;
     visitor_reaches(&rollout.new, &mut joined).await;
-    link_reaches(&rollout.new, &laptop, &home, &joined).await;
+    let caller = rollout.new.join(&laptop, NONE).await;
+    caller.reaches_on(&home, &joined.contexts).await;
     let mut both = [rollout.old.generation, rollout.new.generation].map(|g| g.to_string());
     both.sort_unstable();
     assert_eq!(rollout.reported().await, both);
@@ -306,7 +286,7 @@ async fn one_connection_per_address_carries_every_role_through_a_replacement() {
     assert!(rollout.converged());
     assert_eq!(rollout.primary_dials(), 1);
     visitor_reaches(&rollout.new, &mut joined).await;
-    link_reaches(&rollout.new, &laptop, &home, &joined).await;
+    caller.reaches_on(&home, &joined.contexts).await;
 }
 
 #[tokio::test]
@@ -358,11 +338,57 @@ async fn a_caller_is_replaced_the_same_way_and_hosts_nothing() {
         (rollout.new.generation, NONE)
     );
     let host = rollout.new.join(&home, PEER).await;
-    rollout.new.link_reaches(&laptop, &home, &host).await;
+    let caller = rollout.new.join(&laptop, NONE).await;
+    caller.reaches(&home, &host).await;
     assert_eq!(
         rollout.new.router.reported_tunnel_connections().await,
         [("home".to_owned(), 1)]
     );
+}
+
+/// Wait until both ends of `key`'s one connection to `relay` carry links.
+async fn links_ready(relay: &Harness, key: &GeneratedEndpointIdentity, endpoint: &Contexts) {
+    carries_links(endpoint).await;
+    for connection in relay.router.connections_of(&key.endpoint_identity).await {
+        carries_links(&connection.contexts()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_follows_its_address_to_the_replacement() {
+    let (home, laptop) = (key(), key());
+    let tunnels = [tunnel("home", None, &[&home], Some(&[&laptop]))];
+    let mut rollout = Rollout::start(&tunnels, &laptop, NONE).await;
+    let mut on_old = Host::honest(&rollout.old, &home).await;
+    let mut on_new = Host::honest(&rollout.new, &home).await;
+    let caller = Caller::new(&laptop);
+    caller.assign(&[RELAY_NAME]);
+    let primary = rollout.next_running().await;
+    let _primary = caller
+        .relays
+        .join(address(), primary.generation, primary.contexts.clone());
+    links_ready(&rollout.old, &laptop, &primary.contexts).await;
+    let first = caller.link(&home).await.expect("through the primary");
+    let hosted = on_old.link().await;
+
+    rollout
+        .old
+        .events
+        .set_replacement_generation(Some(rollout.new.generation));
+    let joined = rollout.next_running().await;
+    let _joined = caller
+        .relays
+        .join(address(), joined.generation, joined.contexts.clone());
+    links_ready(&rollout.new, &laptop, &joined.contexts).await;
+    let shared = caller.link(&home).await.expect("ready");
+    assert!(Arc::ptr_eq(&first, &shared), "the primary still works");
+    first.exchanges_with(&hosted).await;
+
+    rollout.old.router.close_all(b"replaced").await;
+    first.ended().await;
+    let second = caller.link(&home).await.expect("through the replacement");
+    second.exchanges_with(&on_new.link().await).await;
+    assert_eq!(rollout.primary_dials(), 1);
 }
 
 #[tokio::test]

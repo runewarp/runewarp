@@ -124,6 +124,12 @@ impl RelayJoin {
         }
     }
 
+    /// Whether the Relay accepted the join. The Endpoint may read `joined` a moment before this
+    /// side notes that it is written.
+    pub(super) fn is_admitted(&self) -> bool {
+        matches!(*self.0.borrow(), Stage::Admitted(_) | Stage::Joined(_))
+    }
+
     /// `joined` is written. Grants withdrawn during the write stay withdrawn.
     pub(super) fn acknowledged(&self) {
         self.0.send_modify(|stage| {

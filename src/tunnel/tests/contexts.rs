@@ -2,10 +2,26 @@
 //! namespace, counted drops, retirement and replacement at exhaustion.
 
 use super::*;
+use crate::tunnel::LinkRefusal;
 use crate::tunnel::context::ContextMessage;
 use crate::tunnel::datagrams::{
     ContextOffer, Contexts, DatagramContext, DatagramDrop, OpenContextError,
 };
+
+/// The Relay's offer of `context` for [`Contexts::open`].
+fn offer_line(context: u64) -> ContextMessage {
+    ContextMessage::Offer {
+        context,
+        caller: EndpointIdentity::from_subject_public_key_info(b"caller"),
+    }
+}
+
+fn reject_line(context: u64) -> ContextMessage {
+    ContextMessage::Reject {
+        context,
+        reason: LinkRefusal::Unavailable,
+    }
+}
 
 async fn pair() -> (Fixture, RelayTunnel, EndpointTunnel) {
     let fixture = Fixture::new().expect("fixture");
@@ -122,11 +138,6 @@ async fn next_offer(endpoint: &EndpointTunnel) -> ContextOffer {
         .expect("connection open")
 }
 
-async fn wait_for_code(session: &web_transport_quinn::Session, code: u32) {
-    let closed = timeout(STEP, session.closed()).await.expect("peer closes");
-    assert_eq!(session_code(&closed), Some(code), "{closed:?}");
-}
-
 #[tokio::test]
 async fn the_endpoint_counts_and_drops_every_datagram_without_a_live_context() {
     let fixture = Fixture::new().expect("fixture");
@@ -135,7 +146,7 @@ async fn the_endpoint_counts_and_drops_every_datagram_without_a_live_context() {
 
     relay
         .control
-        .write(b"{\"type\":\"offer\",\"context\":1}\n")
+        .send(&ControlMessage::Context(offer_line(1)))
         .await;
     let offer = next_offer(&endpoint).await;
     drops(
@@ -148,7 +159,7 @@ async fn the_endpoint_counts_and_drops_every_datagram_without_a_live_context() {
     drop(offer);
     assert_eq!(
         relay.control.read_message().await,
-        ControlMessage::Context(ContextMessage::Reject(1))
+        ControlMessage::Context(reject_line(1))
     );
     drops(
         &relay.session,
@@ -161,12 +172,12 @@ async fn the_endpoint_counts_and_drops_every_datagram_without_a_live_context() {
     // The Relay may skip IDs. A skipped one is spent, like a refused one.
     relay
         .control
-        .write(b"{\"type\":\"offer\",\"context\":5}\n")
+        .send(&ControlMessage::Context(offer_line(5)))
         .await;
     let mut live = next_offer(&endpoint).await.accept().expect("offered");
     assert_eq!(
         relay.control.read_message().await,
-        ControlMessage::Context(ContextMessage::Accept(5))
+        ControlMessage::Context(ContextMessage::Accept { context: 5 })
     );
     drops(
         &relay.session,
@@ -226,12 +237,12 @@ async fn an_announced_context_is_never_offered_again() {
         let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
         relay
             .control
-            .write(b"{\"type\":\"offer\",\"context\":4}\n")
+            .send(&ControlMessage::Context(offer_line(4)))
             .await;
         next_offer(&endpoint).await;
         relay
             .control
-            .send(&ControlMessage::Context(ContextMessage::Offer(reused)))
+            .send(&ControlMessage::Context(offer_line(reused)))
             .await;
         wait_for_code(&relay.session, 1).await;
     }
@@ -243,14 +254,14 @@ async fn an_offer_that_crosses_withdrawal_is_refused_and_spends_its_id() {
     let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
     relay
         .control
-        .write(b"{\"type\":\"offer\",\"context\":1}\n")
+        .send(&ControlMessage::Context(offer_line(1)))
         .await;
     let unanswered = next_offer(&endpoint).await;
     let withdrawal = tokio::spawn(endpoint.withdrawal());
     assert!(unanswered.accept().is_none(), "withdrawal refused it");
     relay
         .control
-        .write(b"{\"type\":\"offer\",\"context\":2}\n")
+        .send(&ControlMessage::Context(offer_line(2)))
         .await;
 
     let mut answers = vec![
@@ -261,7 +272,7 @@ async fn an_offer_that_crosses_withdrawal_is_refused_and_spends_its_id() {
     answers.retain(|answer| *answer != ControlMessage::Withdraw);
     assert_eq!(
         answers,
-        [1, 2].map(|id| ControlMessage::Context(ContextMessage::Reject(id)))
+        [1, 2].map(|id| ControlMessage::Context(reject_line(id)))
     );
     drops(
         &relay.session,
@@ -288,15 +299,15 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
     );
     assert_eq!(
         endpoint.control.read_message().await,
-        message(ContextMessage::Offer(1))
+        message(offer_line(1))
     );
     assert_eq!(
         endpoint.control.read_message().await,
-        message(ContextMessage::Close(1))
+        message(ContextMessage::Close { context: 1 })
     );
     endpoint
         .control
-        .send(&message(ContextMessage::Accept(1)))
+        .send(&message(ContextMessage::Accept { context: 1 }))
         .await;
 
     // Refused.
@@ -306,7 +317,7 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
     });
     assert_eq!(
         endpoint.control.read_message().await,
-        message(ContextMessage::Offer(2))
+        message(offer_line(2))
     );
     drops(
         &endpoint.session,
@@ -315,13 +326,10 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
         DatagramDrop::Pending,
     )
     .await;
-    endpoint
-        .control
-        .send(&message(ContextMessage::Reject(2)))
-        .await;
+    endpoint.control.send(&message(reject_line(2))).await;
     assert_eq!(
         refused.await.expect("task"),
-        Some(OpenContextError::Rejected)
+        Some(OpenContextError::Rejected(LinkRefusal::Unavailable))
     );
     drops(
         &endpoint.session,
@@ -345,11 +353,11 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
     });
     assert_eq!(
         endpoint.control.read_message().await,
-        message(ContextMessage::Offer(3))
+        message(offer_line(3))
     );
     endpoint
         .control
-        .send(&message(ContextMessage::Accept(3)))
+        .send(&message(ContextMessage::Accept { context: 3 }))
         .await;
     let mut live = opening.await.expect("task").expect("context opens");
     endpoint
@@ -368,7 +376,7 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
     drop(live);
     assert_eq!(
         endpoint.control.read_message().await,
-        message(ContextMessage::Close(3))
+        message(ContextMessage::Close { context: 3 })
     );
     drops(
         &endpoint.session,
@@ -383,9 +391,9 @@ async fn the_relay_spends_an_id_on_every_refused_and_expired_offer() {
 async fn an_answer_to_an_id_never_offered_breaks_the_protocol() {
     for line in [
         &b"{\"type\":\"accept\",\"context\":1}\n"[..],
-        b"{\"type\":\"reject\",\"context\":1}\n",
+        b"{\"type\":\"reject\",\"context\":1,\"reason\":\"busy\"}\n",
         b"{\"type\":\"close\",\"context\":1}\n",
-        b"{\"type\":\"offer\",\"context\":1}\n",
+        b"{\"type\":\"opened\",\"request\":1,\"context\":1}\n",
         b"{\"type\":\"accept\",\"context\":0}\n",
     ] {
         let fixture = Fixture::new().expect("fixture");
@@ -524,14 +532,14 @@ async fn unanswered_offers_are_bounded_and_their_places_come_back() {
     for id in 1..=1_024 {
         assert_eq!(
             endpoint.control.read_message().await,
-            ControlMessage::Context(ContextMessage::Offer(id))
+            ControlMessage::Context(offer_line(id))
         );
     }
     drop(opens);
     for _ in 0..1_024 {
         assert!(matches!(
             endpoint.control.read_message().await,
-            ControlMessage::Context(ContextMessage::Close(_))
+            ControlMessage::Context(ContextMessage::Close { .. })
         ));
     }
     assert_eq!(
@@ -545,7 +553,7 @@ async fn unanswered_offers_are_bounded_and_their_places_come_back() {
     for id in 1..=1_025 {
         relay
             .control
-            .send(&ControlMessage::Context(ContextMessage::Offer(id)))
+            .send(&ControlMessage::Context(offer_line(id)))
             .await;
     }
     wait_for_code(&relay.session, 1).await;
@@ -610,8 +618,10 @@ async fn an_expired_last_offer_still_tells_the_endpoint() {
         assert!(futures_util::poll!(&mut open).is_pending());
     }
     for expected in [
-        ContextMessage::Offer(1_073_741_823),
-        ContextMessage::Close(1_073_741_823),
+        offer_line(1_073_741_823),
+        ContextMessage::Close {
+            context: 1_073_741_823,
+        },
     ] {
         assert_eq!(
             endpoint.control.read_message().await,
@@ -631,7 +641,7 @@ async fn drain_waits_for_live_contexts_and_withdrawal_ends_unanswered_offers() {
     let withdrawal = tokio::spawn(endpoint.withdrawal());
     assert!(matches!(
         unanswered.await.expect("task"),
-        Some(OpenContextError::Rejected | OpenContextError::Closed)
+        Some(OpenContextError::Rejected(_) | OpenContextError::Closed)
     ));
     assert!(offer.accept().is_none());
     timeout(STEP, async {

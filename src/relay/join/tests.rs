@@ -8,17 +8,18 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Semaphore, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::{JoinRefusal, accept_join};
 use crate::relay::admission::{AdmissionLimit, RelayAdmissionLimits, RelayAdmissionPolicy};
 use crate::relay::authorization::PeerPolicy;
 use crate::relay::tunnel_router::{TunnelRouteOutcome, TunnelRouter};
 use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
-use crate::tunnel::test_support::StalledJoin;
+use crate::tunnel::test_support::RawJoin;
 use crate::tunnel::{
-    Availability, EndpointTunnel, RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents,
-    TunnelError, TunnelTiming,
+    Availability, Contexts, DatagramContext, DatagramDrop, EndpointTunnel, LINK_PACKET,
+    LINK_SETUP_BUDGET, LinkRefusal, OpenContextError, RelayRuntimeGeneration, RelayTunnel,
+    RelayTunnelEvents, TunnelError, TunnelTiming,
 };
 use crate::{
     EndpointIdentity, GeneratedEndpointIdentity, PublicHostname, PublicHostnamePattern,
@@ -26,6 +27,10 @@ use crate::{
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
 };
 
+mod calls;
+mod link_limits;
+mod link_placement;
+mod link_wire;
 mod policy;
 mod replacement;
 mod roles;
@@ -263,6 +268,15 @@ impl Harness {
         self.try_join(key, offer).await.expect("joins")
     }
 
+    /// Join and wait until both ends found that the path carries links.
+    async fn join_ready(&self, key: &GeneratedEndpointIdentity, offer: Availability) -> Peer {
+        let peer = self.join(key, offer).await;
+        carries_links(&peer.tunnel.contexts()).await;
+        let relay_side = self.relay_side(key, &peer._quic).await;
+        carries_links(&relay_side).await;
+        peer
+    }
+
     async fn refused(&self, key: &GeneratedEndpointIdentity, offer: Availability) -> JoinRefusal {
         assert!(self.try_join(key, offer).await.is_err());
         self.refusal().await
@@ -284,6 +298,45 @@ impl Harness {
         })
         .await
         .expect("closed connections leave");
+    }
+
+    /// The Relay's side of the links on the connection that `key` made from `quic`.
+    async fn relay_side(
+        &self,
+        key: &GeneratedEndpointIdentity,
+        quic: &quinn::Endpoint,
+    ) -> Arc<Contexts> {
+        let address = quic.local_addr().expect("address");
+        let connections = self.router.connections_of(&key.endpoint_identity).await;
+        connections
+            .iter()
+            .find(|connection| connection.remote_address() == address)
+            .expect("joined")
+            .contexts()
+    }
+
+    /// Join as an Endpoint that speaks the wire itself, and wait until its path carries links.
+    async fn join_raw(&self, key: &GeneratedEndpointIdentity, offer: Availability) -> RawPeer {
+        self.join_raw_with(key, offer, None).await
+    }
+
+    async fn join_raw_with(
+        &self,
+        key: &GeneratedEndpointIdentity,
+        offer: Availability,
+        transport: Option<quinn::TransportConfig>,
+    ) -> RawPeer {
+        let (quic, connection) = self.dial(key, transport).await.expect("handshake");
+        let mut wire = RawJoin::connect(connection, &relay_hostname()).await;
+        wire.offer(self.generation, offer).await;
+        wire.read_acknowledgement().await;
+        let relay_side = self.relay_side(key, &quic).await;
+        carries_links(&relay_side).await;
+        RawPeer {
+            wire,
+            relay_side,
+            _quic: quic,
+        }
     }
 
     /// The connection the next Visitor for `hostname` is placed on.
@@ -318,41 +371,73 @@ impl Harness {
         received.read_exact(&mut bytes).await.expect("payload");
         assert_eq!(bytes, payload);
     }
+}
 
-    /// Place one link from `caller` on `target` and require `host` to receive its offer.
-    async fn link_reaches(
-        &self,
-        caller: &GeneratedEndpointIdentity,
-        target: &GeneratedEndpointIdentity,
-        host: &Peer,
-    ) {
-        let connection = self
-            .router
-            .select_host(&caller.endpoint_identity, &target.endpoint_identity)
-            .await
-            .expect("a placeable host")
-            .connection();
-        let (contexts, offers) = (connection.contexts(), host.tunnel.contexts());
-        let (opened, accepted) = tokio::join!(contexts.open(STEP), async {
-            timeout(STEP, offers.next_offer())
-                .await
-                .expect("the offer arrives")
-                .expect("host connected")
-                .accept()
-        });
-        assert!(opened.is_ok() && accepted.is_some());
-    }
+/// A joined Endpoint that speaks the wire itself.
+struct RawPeer {
+    wire: RawJoin,
+    relay_side: Arc<Contexts>,
+    _quic: quinn::Endpoint,
+}
 
-    async fn links_to(
-        &self,
-        caller: &GeneratedEndpointIdentity,
-        target: &GeneratedEndpointIdentity,
-    ) -> bool {
-        self.router
-            .select_host(&caller.endpoint_identity, &target.endpoint_identity)
+/// Wait until this side of a connection found that its path takes a link's largest packets.
+async fn carries_links(contexts: &Contexts) {
+    timeout(STEP, async {
+        while contexts.check_packets().is_err() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the path carries links");
+}
+
+/// Open a link from one joined connection to `target`, hosted by another.
+async fn linked(
+    caller: &Arc<Contexts>,
+    target: &GeneratedEndpointIdentity,
+    host: &Arc<Contexts>,
+) -> (DatagramContext, DatagramContext) {
+    let (called, hosted) = tokio::join!(open(caller, target, STEP), async {
+        let offer = timeout(STEP, host.next_offer())
             .await
-            .is_some()
+            .expect("the offer arrives")
+            .expect("host connected");
+        offer.accept().expect("the link is still wanted")
+    });
+    (called.expect("the link opens"), hosted)
+}
+
+/// Ask for a link within `budget`. A connection carries one only once it found that its path takes
+/// the packets, which is a moment after it joined.
+async fn open(
+    caller: &Arc<Contexts>,
+    target: &GeneratedEndpointIdentity,
+    budget: Duration,
+) -> Result<DatagramContext, LinkRefusal> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let opened = caller.open_link(&target.endpoint_identity, deadline).await;
+        match opened.map_err(OpenContextError::refusal) {
+            Err(LinkRefusal::TooSmall) => sleep(Duration::from_millis(5)).await,
+            opened => return opened,
+        }
     }
+}
+
+/// Require the largest packet to arrive whole and unchanged both ways.
+async fn exchange(called: &mut DatagramContext, hosted: &mut DatagramContext) {
+    let packet: Vec<u8> = (0..LINK_PACKET).map(|byte| byte as u8).collect();
+    called.send(&packet).expect("the caller sends");
+    assert_eq!(received(hosted).await, packet);
+    hosted.send(&packet[1..]).expect("the host sends");
+    assert_eq!(received(called).await, packet[1..]);
+}
+
+async fn received(context: &mut DatagramContext) -> bytes::Bytes {
+    timeout(STEP, context.recv())
+        .await
+        .expect("the packet arrives")
+        .expect("the link is open")
 }
 
 /// A connection whose window takes the first snapshot and then blocks `joined` behind it until the
@@ -361,12 +446,12 @@ async fn unread_acknowledgement(
     harness: &Harness,
     key: &GeneratedEndpointIdentity,
     offer: Availability,
-) -> (quinn::Endpoint, StalledJoin) {
+) -> (quinn::Endpoint, RawJoin) {
     let sessions = harness.router.active_connection_count().await;
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(96_u32.into());
     let (quic, connection) = harness.dial(key, Some(transport)).await.expect("handshake");
-    let mut stalled = StalledJoin::connect(connection, &relay_hostname()).await;
+    let mut stalled = RawJoin::connect(connection, &relay_hostname()).await;
     stalled.offer(harness.generation, offer).await;
     // The place and the slot are reserved as soon as the offer is accepted.
     harness.settled(sessions + 1).await;
@@ -380,6 +465,24 @@ struct Peer {
 }
 
 impl Peer {
+    /// Call `target`, and require `host` to receive the link and a packet each way.
+    async fn reaches(&self, target: &GeneratedEndpointIdentity, host: &Peer) {
+        self.reaches_on(target, &host.tunnel.contexts()).await;
+    }
+
+    async fn reaches_on(&self, target: &GeneratedEndpointIdentity, host: &Arc<Contexts>) {
+        let (mut called, mut hosted) = linked(&self.tunnel.contexts(), target, host).await;
+        exchange(&mut called, &mut hosted).await;
+    }
+
+    /// Require the answer that an unknown, a denied and an offline target share.
+    async fn cannot_reach(&self, target: &GeneratedEndpointIdentity) {
+        assert_eq!(
+            open(&self.tunnel.contexts(), target, STEP).await.err(),
+            Some(LinkRefusal::Unavailable)
+        );
+    }
+
     /// Require that no Visitor and no link offer is waiting or arrives soon.
     async fn receives_nothing(&mut self) {
         let offers = self.tunnel.contexts();

@@ -23,6 +23,23 @@ struct PoolMember {
     lifecycle: MemberLifecycle,
 }
 
+#[cfg(test)]
+impl PoolMember {
+    fn hosts(&self, identity: &EndpointIdentity) -> bool {
+        self.endpoint_identity == *identity && self.connection.accepts_peers()
+    }
+
+    fn is_suspect(&self) -> bool {
+        self.connection.contexts().is_suspect()
+    }
+
+    fn replaces(&self, tried: &SelectedTunnelConnection) -> bool {
+        !Arc::ptr_eq(&self.connection, &tried.connection)
+            && self.hosts(&tried.endpoint_identity)
+            && !self.is_suspect()
+    }
+}
+
 /// Why the Relay itself closed a member, set before the close so the watcher can report it.
 const CLOSE_CAUSE_NONE: u8 = 0;
 const CLOSE_CAUSE_SHUTDOWN: u8 = 1;
@@ -261,16 +278,36 @@ impl TunnelPool {
             .await
     }
 
-    /// The least active connection that hosts links to exactly `identity`.
+    /// The least active connection that hosts links to exactly `identity`. One that let an offer
+    /// time out comes last.
     #[cfg(test)]
     pub(crate) async fn select_host(
         &self,
         identity: &EndpointIdentity,
     ) -> Option<SelectedTunnelConnection> {
-        self.select(|member| {
-            member.endpoint_identity == *identity && member.connection.accepts_peers()
-        })
-        .await
+        match self
+            .select(|member| member.hosts(identity) && !member.is_suspect())
+            .await
+        {
+            None => self.select(|member| member.hosts(identity)).await,
+            host => host,
+        }
+    }
+
+    /// The least active other connection worth offering a link that `tried` left unanswered.
+    #[cfg(test)]
+    pub(crate) async fn select_other_host(
+        &self,
+        tried: &SelectedTunnelConnection,
+    ) -> Option<SelectedTunnelConnection> {
+        self.select(|member| member.replaces(tried)).await
+    }
+
+    /// Whether [`Self::select_other_host`] would find one now. It takes no turn.
+    #[cfg(test)]
+    pub(crate) async fn has_other_host(&self, tried: &SelectedTunnelConnection) -> bool {
+        let members = self.members.read().await;
+        members.iter().any(|member| member.replaces(tried))
     }
 
     async fn select(

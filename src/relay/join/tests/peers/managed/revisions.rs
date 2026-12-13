@@ -280,3 +280,95 @@ async fn an_outage_keeps_the_last_policy_and_each_new_session_reports_for_itself
     );
     Echo::open(&world.to_ssh).await;
 }
+
+#[tokio::test]
+async fn an_input_over_a_limit_ends_its_session_and_keeps_the_last_policy() {
+    let world = World::start().await;
+    let mut echo = Echo::open(&world.to_ssh).await;
+    let spread = |input: &Value| serde_json::to_string_pretty(input).expect("JSON");
+    let over = |session: &Session, revision: &str| {
+        let events = session.events.lock().expect("events");
+        let named = |event: &ManagedSessionEvent| match event {
+            ManagedSessionEvent::Applied { revision: seen }
+            | ManagedSessionEvent::Rejected { revision: seen } => seen == revision,
+            _ => false,
+        };
+        let ended = |event| matches!(event, &ManagedSessionEvent::Reconnecting { .. });
+        assert!(!events.iter().any(named), "{events:?}");
+        events.iter().any(ended)
+    };
+    let until_over = async |session: &Session, revision: &str| {
+        let ends = async {
+            while !over(session, revision) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(STEP, ends).await.expect("the session ends");
+    };
+
+    // Both inputs would also take away what the flow needs.
+    let callers: Vec<_> = (0..257).map(|_| key()).collect();
+    let callers: Vec<_> = callers.iter().collect();
+    let crowded = granted("home", Some(APP), &[&world.home_key], Some(&callers));
+    let relay = &world.relay;
+    let revision = (relay.control).publish(&spread(&json!({"tunnels": [crowded]})));
+    until_over(&relay.session, &revision).await;
+
+    let other = key().endpoint_identity.to_string();
+    let mut directory = assigned(&[], &[]);
+    directory["peers"] = (0..4_096)
+        .map(|index| (format!("n{index}"), json!(other)))
+        .chain([("home".to_owned(), json!(other))])
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let revision = world.laptop_control.publish(&spread(&directory));
+    until_over(world.laptop.session(), &revision).await;
+
+    echo.round(b"unharmed").await;
+    Echo::open(&world.to_ssh).await;
+
+    // Both sessions come back for the next input.
+    let closed = granted("home", Some(APP), &[&world.home_key], Some(&[]));
+    relay.apply(&[closed]).await;
+    echo.ends().await;
+    let last = world
+        .laptop_control
+        .publish(&assigned(&["r.test"], &[]).to_string());
+    world.laptop.session().applied(&last).await;
+}
+
+#[tokio::test]
+async fn a_directory_that_names_a_caller_admits_nobody() {
+    let world = World::start().await;
+    let ssh = TcpBackend::echoing().await;
+    let host = |callers: &[&GeneratedEndpointIdentity]| {
+        Local::hosting(vec![offered("ssh", &ssh, callers)], false).config()
+    };
+    let reload = |local| world.home.forwarding.reload(local).expect("valid");
+    let stranger = key();
+
+    // The Relay lets laptop call, and Control tells home its name. Home's own config does not.
+    let named = assigned(&["r.test"], &[("laptop", &world.laptop_key)]);
+    let revision = world.home_control.publish(&named.to_string());
+    world.home.session().applied(&revision).await;
+    for callers in [&[][..], &[&stranger]] {
+        reload(host(callers));
+        Echo::connect(&world.to_ssh).await.refuses().await;
+    }
+    // Nor may it use that name for a caller.
+    let mut by_name = host(&[]);
+    by_name.services[0].allow = Some(vec![alias("laptop")]);
+    assert!(world.home.forwarding.reload(by_name).is_err());
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    assert_eq!(ssh.accepted(), 0);
+
+    reload(host(&[&world.laptop_key]));
+    Echo::soon(&world.to_ssh).await;
+    // The Relay's grant is as necessary: the names on both sides replace neither.
+    let [_, laptop] = world.policy();
+    let closed = granted("home", None, &[&world.home_key], Some(&[]));
+    world.relay.apply(&[closed, laptop]).await;
+    let accepted = ssh.accepted();
+    Echo::connect(&world.to_ssh).await.refuses().await;
+    assert_eq!(ssh.accepted(), accepted);
+}

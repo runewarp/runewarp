@@ -105,6 +105,13 @@ impl ConfigEnvironment {
             .filter(|value| !value.is_empty())
     }
 
+    /// The snapshot without the variables `drop` picks.
+    #[cfg(test)]
+    pub(crate) fn without(mut self, drop: impl Fn(&str) -> bool) -> Self {
+        self.variables.retain(|name, _| !drop(name));
+        self
+    }
+
     /// The role's `-c` mirror (`RUNEWARP_CONFIG` or `RUNEWARP_RELAY_CONFIG`), resolved against
     /// the working directory.
     pub fn config_path(&self, role: ConfigRole) -> Option<PathBuf> {
@@ -128,14 +135,14 @@ impl ConfigEnvironment {
     }
 }
 
-/// Every variable `role` reads: its keys, its table-array items and its config-path variable.
+/// Every variable `role` reads: its keys, its compact items and its config-path variable.
 pub fn known_variables(role: ConfigRole) -> Vec<String> {
     let mut known = role
         .keys()
         .iter()
         .map(|key| key.env_var(role))
         .collect::<Vec<_>>();
-    known.push(role.items().env_var(role));
+    known.extend(role.tables().iter().map(|table| table.env_var(role)));
     known.push(role.config_env_var().to_owned());
     known
 }
@@ -146,6 +153,10 @@ fn in_namespace(role: ConfigRole, name: &str) -> bool {
     match role {
         ConfigRole::Endpoint => name.starts_with(ALL_PREFIX) && !name.starts_with(relay),
         ConfigRole::Relay => name.starts_with(relay),
+        #[cfg(test)]
+        ConfigRole::SharedEndpoint => in_namespace(ConfigRole::Endpoint, name),
+        #[cfg(test)]
+        ConfigRole::SharedRelay => in_namespace(ConfigRole::Relay, name),
     }
 }
 

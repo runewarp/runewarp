@@ -1,0 +1,26 @@
+{
+  "revision": "rly-42",
+  "input": {
+    "tunnels": [
+      {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "visitor_hostnames": ["app.example.com", "*.api.example.com"],
+        "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a", "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
+      },
+      {
+        "id": "tun-home",
+        "visitor_hostnames": ["home.example.com"],
+        "allow_hosts": ["rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"],
+        "allow_peers": ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md", "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"],
+        "http_redirect": false,
+        "visitor_networks": ["203.0.113.0/24", "2001:db8::/32"]
+      },
+      {
+        "id": "tun-laptop",
+        "allow_hosts": ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"],
+        "allow_peers": []
+      }
+    ],
+    "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"
+  }
+}

@@ -72,7 +72,21 @@ pub(crate) fn is_ipv6_unavailable(error: &io::Error) -> bool {
 pub(crate) fn bind_listeners_with<T, F>(
     config_key: &'static str,
     targets: &[ListenerBindTarget],
+    bind: F,
+) -> io::Result<Vec<T>>
+where
+    F: FnMut(SocketAddr) -> io::Result<T>,
+{
+    let skipped = crate::runtime_log::relay_default_ipv6_listener_skipped;
+    bind_listeners(config_key, targets, bind, skipped)
+}
+
+/// [`bind_listeners_with`] for a role that logs a skipped address in its own words.
+pub(crate) fn bind_listeners<T, F>(
+    config_key: &'static str,
+    targets: &[ListenerBindTarget],
     mut bind: F,
+    skipped: impl Fn(&str, SocketAddr, &io::Error),
 ) -> io::Result<Vec<T>>
 where
     F: FnMut(SocketAddr) -> io::Result<T>,
@@ -86,11 +100,7 @@ where
                     && target.address.is_ipv6()
                     && is_ipv6_unavailable(&source) =>
             {
-                crate::runtime_log::relay_default_ipv6_listener_skipped(
-                    config_key,
-                    target.address,
-                    &source,
-                );
+                skipped(config_key, target.address, &source);
             }
             Err(source) => {
                 return Err(io::Error::new(

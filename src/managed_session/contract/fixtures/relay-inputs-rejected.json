@@ -1,0 +1,18 @@
+{
+  "no tunnels": {},
+  "null tunnels": {"tunnels": null},
+  "neither Visitors nor peers": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]}]},
+  "empty hostnames beside peers": {"tunnels": [{"id": "t", "visitor_hostnames": [], "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}]},
+  "null hostnames beside peers": {"tunnels": [{"id": "t", "visitor_hostnames": null, "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}]},
+  "no hosts": {"tunnels": [{"id": "t", "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}]},
+  "empty hosts": {"tunnels": [{"id": "t", "allow_hosts": [], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}]},
+  "null callers": {"tunnels": [{"id": "t", "visitor_hostnames": ["a.example.com"], "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": null}]},
+  "one caller without a list": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"}]},
+  "any caller": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["*"]}]},
+  "a caller by name": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["laptop"]}]},
+  "a caller in upper case": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["RW1QY352EUF40X77QFRG4NCN27DAUQJX3T83X4UMMCPYDZK0ZDTEHHS2RL57E"]}]},
+  "a redirect without hostnames": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"], "http_redirect": false}]},
+  "Visitor networks without hostnames": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"], "visitor_networks": []}]},
+  "one host in two Tunnels": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}, {"id": "u", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": []}]},
+  "one ID for two Tunnels": {"tunnels": [{"id": "t", "allow_hosts": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"], "allow_peers": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]}, {"id": "t", "allow_hosts": ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"], "allow_peers": []}]}
+}

@@ -9,9 +9,12 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::endpoint::forwarding::{Forwarding, LocalConfig};
-use crate::endpoint::peer::{PeerName, ServiceConfig};
+use crate::endpoint::peer::{Forwards, PeerName, ServiceConfig};
 use crate::endpoint::{connected_session_until, production_address_worker_factory};
 use crate::managed_session::contract::tests::Fixture;
+use crate::managed_session::input::{
+    SharedEndpointInput, SharedRelayInput, parse_shared_endpoint_input, parse_shared_relay_input,
+};
 use crate::managed_session::{
     ApplyError, EndpointManagedInput, InputError, ManagedSession, ManagedSessionEvent,
     ManagedSessionLimits, ManagedSessionRole, RoleAdapter, RoleState,
@@ -21,11 +24,12 @@ use crate::relay::managed_adapter::RelayAuthorizationAdapter;
 use crate::tunnel::EndpointTunnelStream;
 use crate::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerDial,
-    AddressWorkerFactory, EndpointAssignmentAdapter, OrderlyShutdown, ShutdownMode,
+    AddressWorkerFactory, EndpointAssignmentAdapter, EndpointConfig, OrderlyShutdown, ShutdownMode,
     SilentAddressWorkerHooks, TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd,
 };
 
 mod addresses;
+mod config;
 mod drain;
 mod oneshot;
 mod reload;
@@ -37,17 +41,6 @@ mod revisions;
 const GRACE: Duration = Duration::from_secs(30);
 
 const APP: &str = "app.example.test";
-
-/// Reads input fields as Control sends them. Full validation of peer input arrives with the
-/// operator-facing contract; what matters here is what a revision does once it is valid.
-fn fields<T: serde::de::DeserializeOwned>(input: &str) -> Result<T, InputError> {
-    serde_json::from_str(input).map_err(|_| InputError::InvalidShape("invalid input".to_owned()))
-}
-
-fn identity(text: &str) -> Result<EndpointIdentity, InputError> {
-    text.parse()
-        .map_err(|_| InputError::InvalidShape("invalid identity".to_owned()))
-}
 
 /// A running Managed session of either role.
 struct Session {
@@ -152,64 +145,21 @@ fn granted(
     tunnel
 }
 
-struct RelayPolicy {
-    tunnels: Vec<(RelayTunnelConfig, PeerPolicy)>,
-    replacement: Option<RelayRuntimeGeneration>,
-    drain: bool,
-}
-
 struct RelayRole(RelayAuthorizationAdapter);
 
 impl RoleAdapter for RelayRole {
-    type Input = RelayPolicy;
+    type Input = SharedRelayInput;
 
-    fn parse_input(input: &str, _: &ManagedSessionLimits) -> Result<RelayPolicy, InputError> {
-        #[derive(serde::Deserialize)]
-        struct Input {
-            tunnels: Vec<Tunnel>,
-            replacement_generation: Option<String>,
-            #[serde(default)]
-            drain: bool,
-        }
-        #[derive(serde::Deserialize)]
-        struct Tunnel {
-            id: String,
-            #[serde(default)]
-            visitor_hostnames: Vec<String>,
-            allow_hosts: Vec<String>,
-            allow_peers: Option<Vec<String>>,
-        }
-        let input: Input = fields(input)?;
-        let invalid = || InputError::InvalidShape("invalid tunnel".to_owned());
-        let identities = |keys: Vec<String>| keys.iter().map(|key| identity(key)).collect();
-        let mut tunnels = Vec::new();
-        for tunnel in input.tunnels {
-            let config = RelayTunnelConfig {
-                id: Some(TunnelId::parse(&tunnel.id).map_err(|_| invalid())?),
-                public_hostnames: tunnel
-                    .visitor_hostnames
-                    .iter()
-                    .map(|name| PublicHostnamePattern::try_from(name.as_str()))
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| invalid())?,
-                authorized_endpoint_identities: identities(tunnel.allow_hosts)?,
-                http_redirect: true,
-                visitor_networks: None,
-            };
-            tunnels.push((config, tunnel.allow_peers.map(identities).transpose()?));
-        }
-        Ok(RelayPolicy {
-            tunnels,
-            replacement: input
-                .replacement_generation
-                .and_then(|generation| RelayRuntimeGeneration::parse(&generation)),
-            drain: input.drain,
-        })
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<SharedRelayInput, InputError> {
+        parse_shared_relay_input(input, limits)
     }
 
-    async fn apply(&mut self, input: RelayPolicy) -> Result<(), ApplyError> {
+    async fn apply(&mut self, input: SharedRelayInput) -> Result<(), ApplyError> {
         self.0
-            .apply_shared(&input.tunnels, input.replacement, input.drain)
+            .apply_shared(&input.tunnels, input.replacement_generation, input.drain)
             .await
     }
 
@@ -295,36 +245,6 @@ fn graceful(seconds: u64) -> OrderlyShutdown {
     OrderlyShutdown::new(Duration::from_secs(seconds), Duration::ZERO)
 }
 
-struct Assignment {
-    relays: Vec<RelayAddress>,
-    peers: Vec<(String, EndpointIdentity)>,
-}
-
-impl Assignment {
-    fn parse(input: &str) -> Result<Self, InputError> {
-        #[derive(serde::Deserialize)]
-        struct Input {
-            relays: Vec<String>,
-            #[serde(default)]
-            peers: std::collections::BTreeMap<String, String>,
-        }
-        let input: Input = fields(input)?;
-        Ok(Self {
-            relays: input
-                .relays
-                .iter()
-                .map(|relay| RelayAddress::parse(relay))
-                .collect::<Result<_, _>>()
-                .map_err(|_| InputError::InvalidShape("invalid relay".to_owned()))?,
-            peers: input
-                .peers
-                .into_iter()
-                .map(|(name, key)| Ok((name, identity(&key)?)))
-                .collect::<Result<_, InputError>>()?,
-        })
-    }
-}
-
 /// A daemon's Endpoint role.
 struct DaemonRole {
     controller: EndpointAssignmentAdapter,
@@ -332,13 +252,16 @@ struct DaemonRole {
 }
 
 impl RoleAdapter for DaemonRole {
-    type Input = Assignment;
+    type Input = SharedEndpointInput;
 
-    fn parse_input(input: &str, _: &ManagedSessionLimits) -> Result<Assignment, InputError> {
-        Assignment::parse(input)
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<SharedEndpointInput, InputError> {
+        parse_shared_endpoint_input(input, limits)
     }
 
-    async fn apply(&mut self, input: Assignment) -> Result<(), ApplyError> {
+    async fn apply(&mut self, input: SharedEndpointInput) -> Result<(), ApplyError> {
         let relays = input.relays.clone();
         // Its only error is a process that is already stopping.
         self.controller
@@ -522,6 +445,22 @@ impl Local {
         }
     }
 
+    /// Everything a validated config says, except where it binds.
+    fn of(config: &EndpointConfig) -> Self {
+        let LocalConfig {
+            pins,
+            services,
+            visitors,
+        } = LocalConfig::of(config);
+        Self {
+            pins,
+            services,
+            visitors,
+            forwards: config.peers.names(),
+            paths: HashMap::new(),
+        }
+    }
+
     fn config(&self) -> LocalConfig {
         LocalConfig {
             pins: self.pins.clone(),
@@ -544,7 +483,7 @@ fn offered(
     let callers = callers.iter().map(|key| key.endpoint_identity.clone());
     ServiceConfig {
         name: name.to_owned(),
-        tcp: Some(backend.address),
+        tcp: Some(backend.address.to_string()),
         udp: None,
         allow: Some(callers.map(PeerName::Key).collect()),
     }
@@ -680,6 +619,17 @@ impl Daemon {
             .filter(|(_, _, event)| *event == Event::Dialed)
             .map(|(_, address, _)| address)
             .collect()
+    }
+
+    /// Bind every Forward of a config.
+    fn bind(&self, config: &EndpointConfig) -> std::io::Result<Forwards> {
+        Forwards::bind(
+            &config.peers.forwards,
+            &self.forwarding.bindings,
+            &self.forwarding.links,
+            &self.counters,
+            &self.descriptors,
+        )
     }
 
     async fn forward(&self, name: &str, service: &str) -> TcpForward {

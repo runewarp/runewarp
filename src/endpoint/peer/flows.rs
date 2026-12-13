@@ -19,6 +19,7 @@ use tokio::time::{Instant, timeout};
 use web_transport_quinn::{RecvStream, SendStream};
 
 use super::link::LinkShared;
+use super::name::valid_name;
 use super::{Activity, FLOW_ID, FlowDrop, MAX_FLOWS, MESSAGE, Refusal, encode_flow_id};
 use crate::EndpointIdentity;
 use crate::proxy::{TcpByteCounters, proxy_tcp_over_tunnel};
@@ -26,9 +27,6 @@ use crate::tunnel::LINK_SETUP_BUDGET;
 
 /// The one reset a refused flow gets, whatever the reason.
 pub(crate) const REFUSED: u32 = 1;
-
-/// The longest Service name.
-const MAX_NAME: usize = 63;
 
 /// How long a backend may take to answer a TCP connect.
 const BACKEND_CONNECT: Duration = Duration::from_secs(5);
@@ -59,17 +57,6 @@ pub(super) fn header(transport: Transport, service: &str) -> Option<Bytes> {
     header.put_u8(service.len() as u8);
     header.put_slice(service.as_bytes());
     Some(header.freeze())
-}
-
-/// 1–63 lowercase ASCII letters, digits or interior hyphens.
-fn valid_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=MAX_NAME).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-        && bytes.first() != Some(&b'-')
-        && bytes.last() != Some(&b'-')
 }
 
 async fn read_header(recv: &mut RecvStream) -> Option<(Transport, String)> {
@@ -107,8 +94,9 @@ impl AllowPeers {
 #[derive(Clone, Debug)]
 pub(crate) struct PeerService {
     pub(crate) name: String,
-    pub(crate) tcp: Option<SocketAddr>,
-    pub(crate) udp: Option<SocketAddr>,
+    /// Backends as `HOST:PORT`, resolved for every flow.
+    pub(crate) tcp: Option<String>,
+    pub(crate) udp: Option<String>,
     pub(crate) allow: AllowPeers,
 }
 
@@ -163,15 +151,15 @@ impl Services {
         caller: &EndpointIdentity,
         name: &str,
         transport: Transport,
-    ) -> Result<SocketAddr, Refusal> {
+    ) -> Result<String, Refusal> {
         let services = self.current();
         let service = services.get(name).ok_or(Refusal::UnknownService)?;
         if !service.allow.allows(caller) {
             return Err(Refusal::Denied);
         }
         match transport {
-            Transport::Tcp => service.tcp,
-            Transport::Udp => service.udp,
+            Transport::Tcp => service.tcp.clone(),
+            Transport::Udp => service.udp.clone(),
         }
         .ok_or(Refusal::MissingTransport)
     }
@@ -485,7 +473,7 @@ pub(super) async fn serve(
                 biased;
                 () = &mut retired => return,
                 () = &mut revoked => return refuse(&mut send, &mut recv, Refusal::Revoked),
-                connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)) => {
+                connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(&backend)) => {
                     connected
                 }
             };
@@ -514,7 +502,14 @@ pub(super) async fn serve(
             drop(descriptor);
         }
         Transport::Udp => {
-            let Ok(socket) = connected_udp(backend).await else {
+            tokio::pin!(revoked);
+            let connected = tokio::select! {
+                biased;
+                () = link.retired_future() => return,
+                () = &mut revoked => return refuse(&mut send, &mut recv, Refusal::Revoked),
+                connected = timeout(BACKEND_CONNECT, connected_udp(&backend)) => connected,
+            };
+            let Ok(Ok(socket)) = connected else {
                 return refuse(&mut send, &mut recv, Refusal::Backend);
             };
             serve_udp(link, place, send, recv, socket, descriptor, revoked).await;
@@ -523,14 +518,25 @@ pub(super) async fn serve(
 }
 
 /// A socket of this flow's own, so replies from the backend belong to it alone.
-async fn connected_udp(backend: SocketAddr) -> std::io::Result<UdpSocket> {
-    let local: SocketAddr = match backend {
-        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let socket = UdpSocket::from_std(crate::listener_socket::bind_udp_socket(local)?)?;
-    socket.connect(backend).await?;
-    Ok(socket)
+///
+/// Nothing tells which address of a name answers UDP, so IPv4 goes first: a backend bound to the
+/// IPv6 wildcard usually takes it too.
+async fn connected_udp(backend: &str) -> std::io::Result<UdpSocket> {
+    let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host(backend).await?.collect();
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    let mut failed = std::io::ErrorKind::NotFound.into();
+    for address in addresses {
+        let local: SocketAddr = match address {
+            SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let socket = UdpSocket::from_std(crate::listener_socket::bind_udp_socket(local)?)?;
+        match socket.connect(address).await {
+            Ok(()) => return Ok(socket),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
 }
 
 async fn serve_udp(

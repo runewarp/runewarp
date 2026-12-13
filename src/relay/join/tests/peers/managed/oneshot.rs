@@ -23,13 +23,16 @@ struct CallRole {
 }
 
 impl RoleAdapter for CallRole {
-    type Input = Assignment;
+    type Input = SharedEndpointInput;
 
-    fn parse_input(input: &str, _: &ManagedSessionLimits) -> Result<Assignment, InputError> {
-        Assignment::parse(input)
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<SharedEndpointInput, InputError> {
+        parse_shared_endpoint_input(input, limits)
     }
 
-    async fn apply(&mut self, input: Assignment) -> Result<(), ApplyError> {
+    async fn apply(&mut self, input: SharedEndpointInput) -> Result<(), ApplyError> {
         self.relays.assign(input.relays);
         self.bindings.apply_managed(input.peers);
         self.fresh.send_replace(true);
@@ -42,14 +45,14 @@ impl RoleAdapter for CallRole {
 }
 
 /// A `connect` process: one session, one target, and no daemon beside it in this process.
-struct OneShot {
+pub(super) struct OneShot {
     key: GeneratedEndpointIdentity,
     network: Network,
     relays: Arc<CallRelays>,
     bindings: Arc<Bindings>,
     fresh: watch::Receiver<bool>,
     dialed: StdMutex<Vec<RelayAddress>>,
-    _session: Session,
+    _session: Option<Session>,
 }
 
 impl OneShot {
@@ -59,45 +62,74 @@ impl OneShot {
         network: &Network,
         name: &str,
     ) -> Self {
-        let relays = CallRelays::new(Vec::new());
-        let services = Services::new(Vec::new(), Arc::new(Semaphore::new(1)));
-        let bindings = Arc::new(Bindings::start(
-            Vec::new(),
-            Vec::new(),
-            &[alias(name)],
-            services,
-            Arc::new(NoLinks),
-        ));
         let (applied, fresh) = watch::channel(false);
+        let mut one_shot = Self::with(key, network, Vec::new(), Vec::new(), alias(name), fresh);
         let role = CallRole {
-            relays: relays.clone(),
-            bindings: bindings.clone(),
+            relays: one_shot.relays.clone(),
+            bindings: one_shot.bindings.clone(),
             fresh: applied,
         };
+        let session = control.session(ManagedSessionRole::Endpoint);
+        one_shot._session = Some(Session::start(session, role));
+        one_shot
+    }
+
+    /// A process that has all its input from a Static `connect` config.
+    pub(super) fn configured(
+        key: &GeneratedEndpointIdentity,
+        network: &Network,
+        config: &EndpointConfig,
+    ) -> Self {
+        let peer = config.peers.call.as_ref().expect("connect").peer.clone();
+        let (_, fresh) = watch::channel(true);
+        let (relays, pins) = (config.relay_addresses.clone(), config.peers.pins.clone());
+        Self::with(key, network, relays, pins, peer, fresh)
+    }
+
+    fn with(
+        key: &GeneratedEndpointIdentity,
+        network: &Network,
+        relays: Vec<RelayAddress>,
+        pins: Vec<(String, EndpointIdentity)>,
+        peer: PeerName,
+        fresh: watch::Receiver<bool>,
+    ) -> Self {
+        let services = Services::new(Vec::new(), Arc::new(Semaphore::new(1)));
+        let bindings = Bindings::start(pins, Vec::new(), &[peer], services, Arc::new(NoLinks));
         Self {
             key: key.clone(),
             network: network.clone(),
-            relays,
-            bindings,
+            relays: CallRelays::new(relays),
+            bindings: Arc::new(bindings),
             fresh,
             dialed: StdMutex::default(),
-            _session: Session::start(control.session(ManagedSessionRole::Endpoint), role),
+            _session: None,
         }
     }
 
     /// Wait for input from this process's own session, then call `service` on the name.
     async fn call(&self, name: &str, service: &str) -> Result<Call, CallError> {
+        self.call_peer(&alias(name), service).await
+    }
+
+    /// Call what its config names.
+    pub(super) async fn call_configured(&self, config: &EndpointConfig) -> Result<Call, CallError> {
+        let target = config.peers.call.as_ref().expect("connect");
+        self.call_peer(&target.peer, &target.service).await
+    }
+
+    async fn call_peer(&self, peer: &PeerName, service: &str) -> Result<Call, CallError> {
         let mut fresh = self.fresh.clone();
         fresh.wait_for(|fresh| *fresh).await.expect("session runs");
         let endpoint = SharedEndpoint::new(credentials(&self.key), LinkTransport::default())
             .expect("endpoint");
         let caller = PeerAuthenticator::caller(endpoint, PeerTiming::default(), Arc::default());
-        let pin = self.bindings.target(&alias(name), service);
+        let pin = self.bindings.target(peer, service);
         let pin = pin.expect("configured").binding;
         call(self.relays.clone(), pin, service, self, Arc::new(caller)).await
     }
 
-    fn dialed(&self) -> Vec<RelayAddress> {
+    pub(super) fn dialed(&self) -> Vec<RelayAddress> {
         self.dialed.lock().expect("dialed").clone()
     }
 }

@@ -18,18 +18,22 @@ mod checks;
 mod flows;
 mod forward;
 mod link;
+mod name;
 mod tls;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub(crate) use bindings::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
+pub(crate) use bindings::{Bindings, ReloadError, Retire, Selected, ServiceConfig};
 pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
 pub(crate) use checks::{CheckDrop, CheckTiming, Health};
 pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services, TcpFlow};
-pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
+pub(crate) use forward::{ForwardTarget, Forwards, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
+pub(crate) use name::{
+    INVALID_SERVICE_NAME, PeerName, TargetName, looks_like_key, valid_alias, valid_name,
+};
 pub(crate) use tls::{Credentials, LinkTransport};
 
 /// The WebTransport resource a caller opens inside a link.

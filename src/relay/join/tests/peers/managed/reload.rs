@@ -4,7 +4,7 @@ use super::*;
 use crate::endpoint::StaticRelays;
 
 /// A Static process that uses the Relays in `relays`.
-fn fixed(
+pub(super) fn fixed(
     key: &GeneratedEndpointIdentity,
     network: &Network,
     local: Local,

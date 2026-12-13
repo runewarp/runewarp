@@ -11,6 +11,12 @@
 pub enum ConfigRole {
     Endpoint,
     Relay,
+    /// [`Endpoint`](Self::Endpoint) with peers: Services they reach, `[[forward]]` and `[peers]`.
+    #[cfg(test)]
+    SharedEndpoint,
+    /// [`Relay`](Self::Relay) with caller grants and the Visitor TCP PROXY keys.
+    #[cfg(test)]
+    SharedRelay,
 }
 
 impl ConfigRole {
@@ -19,6 +25,10 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "RUNEWARP_",
             Self::Relay => "RUNEWARP_RELAY_",
+            #[cfg(test)]
+            Self::SharedEndpoint => Self::Endpoint.env_prefix(),
+            #[cfg(test)]
+            Self::SharedRelay => Self::Relay.env_prefix(),
         }
     }
 
@@ -27,6 +37,10 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "RUNEWARP_CONFIG",
             Self::Relay => "RUNEWARP_RELAY_CONFIG",
+            #[cfg(test)]
+            Self::SharedEndpoint => Self::Endpoint.config_env_var(),
+            #[cfg(test)]
+            Self::SharedRelay => Self::Relay.config_env_var(),
         }
     }
 
@@ -35,6 +49,10 @@ impl ConfigRole {
         match self {
             Self::Endpoint => ENDPOINT_KEYS,
             Self::Relay => RELAY_KEYS,
+            #[cfg(test)]
+            Self::SharedEndpoint => ENDPOINT_KEYS,
+            #[cfg(test)]
+            Self::SharedRelay => shared::RELAY_KEYS,
         }
     }
 
@@ -43,6 +61,10 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "endpoint config",
             Self::Relay => "relay config",
+            #[cfg(test)]
+            Self::SharedEndpoint => Self::Endpoint.log_label(),
+            #[cfg(test)]
+            Self::SharedRelay => Self::Relay.log_label(),
         }
     }
 
@@ -56,6 +78,40 @@ impl ConfigRole {
         match self {
             Self::Endpoint => &SERVICE_ITEMS,
             Self::Relay => &TUNNEL_ITEMS,
+            #[cfg(test)]
+            Self::SharedEndpoint => &shared::SERVICE_ITEMS,
+            #[cfg(test)]
+            Self::SharedRelay => &shared::TUNNEL_ITEMS,
+        }
+    }
+
+    /// Every table this role writes as compact items.
+    pub(crate) fn tables(self) -> Vec<&'static ItemTable> {
+        match self {
+            #[cfg(test)]
+            Self::SharedEndpoint => vec![self.items(), &FORWARD_ITEMS, &PEER_ITEMS],
+            _ => vec![self.items()],
+        }
+    }
+
+    /// The Relay keys that require and trust a Visitor PROXY header.
+    pub(crate) const fn visitor_proxy_keys(self) -> (&'static str, &'static str) {
+        match self {
+            #[cfg(test)]
+            Self::SharedRelay => (
+                "visitor-tcp-proxy-protocol",
+                "visitor-tcp-proxy-trusted-networks",
+            ),
+            _ => ("visitor-proxy-protocol", "visitor-proxy-trusted-networks"),
+        }
+    }
+
+    /// The Service key that sends a PROXY header to the Local backend.
+    pub(crate) const fn service_proxy_key(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Self::SharedEndpoint => "visitor-tcp-proxy-protocol",
+            _ => "proxy-protocol",
         }
     }
 }
@@ -162,6 +218,110 @@ const TUNNEL_ITEMS: ItemTable = ItemTable {
     value_name: "HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]",
     help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
 };
+
+#[cfg(test)]
+pub(crate) use shared::{FORWARD_ITEMS, PEER_ITEMS};
+
+/// The tables of the contract with peers.
+#[cfg(test)]
+mod shared {
+    use super::{ConfigKey, ItemOption, ItemOptionKind, ItemTable, KeyGroup, KeyKind, key};
+
+    const fn option(key: &'static str, kind: ItemOptionKind) -> ItemOption {
+        ItemOption { key, kind }
+    }
+
+    pub(super) const SERVICE_ITEMS: ItemTable = ItemTable {
+        key: "service",
+        fields: &[
+            "visitor-hostnames",
+            "backend",
+            "name",
+            "allow-peers",
+            "visitor-tls",
+            "visitor-tcp-proxy-protocol",
+            "cert-file",
+            "key-file",
+        ],
+        options: &[
+            option("name", ItemOptionKind::Text),
+            option("allow-peers", ItemOptionKind::List),
+            option("visitor-tls", ItemOptionKind::Text),
+            option("visitor-tcp-proxy-protocol", ItemOptionKind::Text),
+            option("cert-file", ItemOptionKind::Text),
+            option("key-file", ItemOptionKind::Text),
+        ],
+        group: KeyGroup::Routing,
+        value_name: "[HOST[,HOST...]=]TARGET[,TARGET][,key=value...]",
+        help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
+    };
+
+    pub(crate) const FORWARD_ITEMS: ItemTable = ItemTable {
+        key: "forward",
+        fields: &["listen", "target"],
+        options: &[],
+        group: KeyGroup::Routing,
+        value_name: "LISTEN[,LISTEN]=PEER/SERVICE",
+        help: "Add a Forward; repeat for more. Replaces every [[forward]] in config.toml",
+    };
+
+    /// `[peers]` is one table of names, so its flag and variable merge by name instead of
+    /// replacing it.
+    pub(crate) const PEER_ITEMS: ItemTable = ItemTable {
+        key: "peer",
+        fields: &[],
+        options: &[],
+        group: KeyGroup::Trust,
+        value_name: "NAME=IDENTITY",
+        help: "Name a peer's key; repeat for more. Replaces that name in config.toml's [peers]",
+    };
+
+    pub(super) const TUNNEL_ITEMS: ItemTable = ItemTable {
+        key: "tunnel",
+        fields: &[
+            "visitor-hostnames",
+            "allow-hosts",
+            "allow-peers",
+            "http-redirect",
+            "visitor-networks",
+        ],
+        options: &[
+            option("allow-peers", ItemOptionKind::List),
+            option("http-redirect", ItemOptionKind::Bool),
+            option("visitor-networks", ItemOptionKind::List),
+        ],
+        group: KeyGroup::Routing,
+        value_name: "[HOST[,HOST...]=]IDENTITY[,IDENTITY...][,key=value...]",
+        help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
+    };
+
+    /// Where the two Visitor PROXY keys sit in [`super::RELAY_KEYS`].
+    const VISITOR_PROXY: usize = 16;
+
+    pub(super) const RELAY_KEYS: &[ConfigKey] = &{
+        let mut keys = [super::CONTROL; super::RELAY_KEYS.len()];
+        let mut index = 0;
+        while index < keys.len() {
+            keys[index] = super::RELAY_KEYS[index];
+            index += 1;
+        }
+        keys[VISITOR_PROXY] = key(
+            "visitor-tcp-proxy-protocol",
+            KeyKind::Text,
+            KeyGroup::Listeners,
+            "VERSION",
+            "Require PROXY protocol (v2) on every Visitor TCP connection",
+        );
+        keys[VISITOR_PROXY + 1] = key(
+            "visitor-tcp-proxy-trusted-networks",
+            KeyKind::List,
+            KeyGroup::Listeners,
+            "CIDR[,...]",
+            "Networks allowed to send Visitor PROXY protocol headers",
+        );
+        keys
+    };
+}
 
 /// How a flag or environment value is read before it joins the config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -498,7 +658,43 @@ pub const RELAY_KEYS: &[ConfigKey] = &[
 mod tests {
     use super::{ConfigRole, KeyKind};
 
-    const ROLES: [ConfigRole; 2] = [ConfigRole::Endpoint, ConfigRole::Relay];
+    const ROLES: [ConfigRole; 4] = [
+        ConfigRole::Endpoint,
+        ConfigRole::Relay,
+        ConfigRole::SharedEndpoint,
+        ConfigRole::SharedRelay,
+    ];
+
+    #[test]
+    fn the_contract_with_peers_only_renames_the_visitor_proxy_keys() {
+        let names = |role: ConfigRole| role.keys().iter().map(|key| key.key).collect::<Vec<_>>();
+        assert_eq!(
+            names(ConfigRole::SharedEndpoint),
+            names(ConfigRole::Endpoint)
+        );
+        let renamed: Vec<_> = names(ConfigRole::Relay)
+            .into_iter()
+            .map(|name| match name {
+                "visitor-proxy-protocol" => "visitor-tcp-proxy-protocol",
+                "visitor-proxy-trusted-networks" => "visitor-tcp-proxy-trusted-networks",
+                name => name,
+            })
+            .collect();
+        assert_eq!(names(ConfigRole::SharedRelay), renamed);
+        let variables: Vec<_> = ConfigRole::SharedEndpoint
+            .tables()
+            .iter()
+            .map(|table| (table.flag(), table.env_var(ConfigRole::SharedEndpoint)))
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                ("service", "RUNEWARP_SERVICES".to_owned()),
+                ("forward", "RUNEWARP_FORWARDS".to_owned()),
+                ("peer", "RUNEWARP_PEERS".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn flags_and_variables_follow_the_naming_rule() {

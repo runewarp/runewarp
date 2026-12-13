@@ -1,0 +1,16 @@
+{
+  "no relays": {"peers": {"home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}},
+  "null relays": {"relays": null},
+  "a relay by address": {"relays": ["192.0.2.1"], "peers": {}},
+  "null directory": {"relays": [], "peers": null},
+  "a directory list": {"relays": [], "peers": ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]},
+  "a key that is no string": {"relays": [], "peers": {"home": 5}},
+  "a null key": {"relays": [], "peers": {"home": null}},
+  "a name for a name": {"relays": [], "peers": {"home": "nas"}},
+  "a truncated key": {"relays": [], "peers": {"home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7"}},
+  "an upper-case name": {"relays": [], "peers": {"Home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}},
+  "a dotted name": {"relays": [], "peers": {"home.lan": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}},
+  "an empty name": {"relays": [], "peers": {"": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}},
+  "a name like a key": {"relays": [], "peers": {"rw1home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}},
+  "one name twice": {"relays": [], "peers": {"home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a", "home": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"}}
+}

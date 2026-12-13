@@ -196,7 +196,7 @@ impl RelayConfigSource {
         let candidate =
             validate_prepared_relay_config(path.unwrap_or_else(|| Path::new(".")), prepared)
                 .map_err(|error| ConfigReloadRejection::invalid(&error))?;
-        relay_restart_only_keys(running, &candidate).into_result()?;
+        relay_restart_only_keys(self.runtime.role(), running, &candidate).into_result()?;
         let certificate = match &candidate.certificate {
             RelayCertificateConfig::Manual {
                 cert_file,
@@ -216,7 +216,11 @@ impl RelayConfigSource {
 }
 
 /// Every Relay key except `[[tunnel]]` and the manual `cert-file`/`key-file` needs a restart. Keys are named as in `relay.toml`.
-fn relay_restart_only_keys(running: &RelayConfig, candidate: &RelayConfig) -> RestartOnlyKeys {
+fn relay_restart_only_keys(
+    role: ConfigRole,
+    running: &RelayConfig,
+    candidate: &RelayConfig,
+) -> RestartOnlyKeys {
     let mut keys = RestartOnlyKeys::default();
     keys.check(
         "control",
@@ -271,13 +275,14 @@ fn relay_restart_only_keys(running: &RelayConfig, candidate: &RelayConfig) -> Re
         &running.graceful_shutdown_duration,
         &candidate.graceful_shutdown_duration,
     );
+    let (proxy_key, trusted_key) = role.visitor_proxy_keys();
     keys.check(
-        "visitor-proxy-protocol",
+        proxy_key,
         &running.visitor_proxy_protocol,
         &candidate.visitor_proxy_protocol,
     );
     keys.check(
-        "visitor-proxy-trusted-networks",
+        trusted_key,
         &running.visitor_proxy_trusted_networks,
         &candidate.visitor_proxy_trusted_networks,
     );
@@ -488,5 +493,11 @@ fn endpoint_restart_only_keys(
         (None, None) => {}
         _ => keys.check("acme", &true, &false),
     }
+    #[cfg(test)]
+    keys.check(
+        "forward",
+        &running.peers.forwards,
+        &candidate.peers.forwards,
+    );
     keys
 }

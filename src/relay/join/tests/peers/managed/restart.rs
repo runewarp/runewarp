@@ -302,7 +302,7 @@ impl World {
         for (relays, host, caller) in &keyed {
             let service = ServiceConfig {
                 name: "bulk".to_owned(),
-                tcp: Some(world.backend.address),
+                tcp: Some(world.backend.address.to_string()),
                 udp: None,
                 allow: None,
             };
@@ -346,7 +346,7 @@ impl World {
             paths.push(path);
         }
         let (daemon, mut role) = Daemon::unassigned(key, &self.network, local);
-        let assignment = Assignment {
+        let assignment = SharedEndpointInput {
             relays: relays.iter().map(|relay| address(NAMES[*relay])).collect(),
             peers: peer.into_iter().collect(),
         };

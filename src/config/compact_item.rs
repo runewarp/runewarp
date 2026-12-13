@@ -1,4 +1,5 @@
-//! The compact item grammar shared by `--service`/`RUNEWARP_SERVICES` and
+//! The compact item grammar of every table flag and variable, such as
+//! `--service`/`RUNEWARP_SERVICES` and
 //! `--tunnel`/`RUNEWARP_RELAY_TUNNELS`.
 //!
 //! An item is `NAME[,NAME...]=VALUE[,VALUE...][,key=value...]`. Commas are the only
@@ -42,6 +43,14 @@ impl CompactItem {
             .find(|(option, _)| *option == key)
             .map(|(_, value)| value)
     }
+
+    /// A list option's entries; an empty value is an empty list.
+    pub(crate) fn list(&self, key: &str) -> Option<Vec<String>> {
+        match self.option(key) {
+            Some(OptionValue::List(values)) => Some(values.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// How errors describe an item: its whole shape and what its names and values are.
@@ -62,22 +71,7 @@ pub(crate) fn parse_compact_item(
     options: &[ItemOption],
     shape: ItemShape,
 ) -> Result<CompactItem, String> {
-    if item.chars().any(char::is_whitespace) {
-        return Err("values cannot contain whitespace".to_owned());
-    }
-    if let Some(character) = item
-        .chars()
-        .find(|character| SHELL_METACHARACTERS.contains(character))
-    {
-        return Err(format!(
-            "`{character}` is not accepted; add options as ,key=value and keep shell metacharacters out of values"
-        ));
-    }
-    let pieces = item.split(',').collect::<Vec<_>>();
-    if pieces.iter().any(|piece| piece.is_empty()) {
-        return Err("empty piece between commas".to_owned());
-    }
-
+    let pieces = split_pieces(item)?;
     let Some(index) = pieces.iter().position(|piece| piece.contains('=')) else {
         return Err(format!("expected {}", shape.usage));
     };
@@ -98,15 +92,63 @@ pub(crate) fn parse_compact_item(
         return Err(format!("values cannot contain `=`: `{first_value}`"));
     }
 
-    let continued = rest.iter().take_while(|piece| !piece.contains('=')).count();
+    let (continued, rest) = split_values(rest);
     let mut values = vec![first_value.to_owned()];
-    values.extend(rest[..continued].iter().map(|&value| value.to_owned()));
-
+    values.extend(continued);
     Ok(CompactItem {
         names,
         values,
-        options: parse_options(&rest[continued..], options)?,
+        options: parse_options(rest, options)?,
     })
+}
+
+/// Splits an item that starts with its values because it has no names: `VALUE[,VALUE...]` and
+/// options. Callers tell it from a named item by its first piece alone.
+#[cfg(test)]
+pub(crate) fn parse_unnamed_item(
+    item: &str,
+    options: &[ItemOption],
+) -> Result<CompactItem, String> {
+    let pieces = split_pieces(item)?;
+    if let Some((_, value)) = pieces[0].split_once('=') {
+        return Err(format!("values cannot contain `=`: `{value}`"));
+    }
+    let (values, rest) = split_values(&pieces);
+    Ok(CompactItem {
+        names: Vec::new(),
+        values,
+        options: parse_options(rest, options)?,
+    })
+}
+
+/// The comma-separated pieces of an item, none of them empty.
+fn split_pieces(item: &str) -> Result<Vec<&str>, String> {
+    if item.chars().any(char::is_whitespace) {
+        return Err("values cannot contain whitespace".to_owned());
+    }
+    if let Some(character) = item
+        .chars()
+        .find(|character| SHELL_METACHARACTERS.contains(character))
+    {
+        return Err(format!(
+            "`{character}` is not accepted; add options as ,key=value and keep shell metacharacters out of values"
+        ));
+    }
+    let pieces = item.split(',').collect::<Vec<_>>();
+    if pieces.iter().any(|piece| piece.is_empty()) {
+        return Err("empty piece between commas".to_owned());
+    }
+    Ok(pieces)
+}
+
+/// The values before the first option, and the options.
+fn split_values<'a, 'b>(pieces: &'a [&'b str]) -> (Vec<String>, &'a [&'b str]) {
+    let count = pieces
+        .iter()
+        .take_while(|piece| !piece.contains('='))
+        .count();
+    let (values, rest) = pieces.split_at(count);
+    (values.iter().map(|&value| value.to_owned()).collect(), rest)
 }
 
 /// Parses `key=value` pieces; the first piece always contains `=`.
@@ -139,6 +181,10 @@ fn parse_options(
             return Err(format!("option values cannot contain `=`: `{piece}`"));
         }
         let Some(option) = options.iter().find(|option| option.key == key) else {
+            #[cfg(test)]
+            if options.is_empty() {
+                return Err(format!("unexpected `{piece}`"));
+            }
             let known = options
                 .iter()
                 .map(|option| option.key)

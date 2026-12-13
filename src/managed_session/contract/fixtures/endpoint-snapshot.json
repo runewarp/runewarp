@@ -1,0 +1,11 @@
+{
+  "revision": "ep-7",
+  "input": {
+    "relays": ["relay-b.example.com:8443", "relay-a.example.com", "relay-c.example.com"],
+    "peers": {
+      "home": "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw",
+      "nas-2": "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a",
+      "also-home": "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"
+    }
+  }
+}

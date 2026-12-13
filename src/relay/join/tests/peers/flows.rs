@@ -453,3 +453,25 @@ async fn forwards_on_ipv6_leave_the_same_ipv4_port_to_others() {
     std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port()))
         .expect("the IPv4 port is free");
 }
+
+#[tokio::test]
+async fn backends_are_dialed_by_name() {
+    let (caller_key, host_key) = (key(), key());
+    // Both listen on IPv4 alone, whatever order the resolver answers in.
+    let tcp = TcpBackend::start(b"tcp:").await;
+    let udp = UdpBackend::start(Ipv4Addr::LOCALHOST.into(), b"udp:").await;
+    let game = PeerService {
+        tcp: Some(format!("localhost:{}", tcp.address.port())),
+        udp: Some(format!("localhost:{}", udp.address.port())),
+        ..service("game", None, None, &[])
+    };
+    let site = Site::new(&host_key, &[&caller_key], vec![game]).await;
+    let caller = site.caller(&caller_key).await;
+
+    let forward = caller.forward_tcp(&host_key, "game").await;
+    let answer = tcp_exchange(forward.address(), b"hello").await;
+    assert_eq!(answer.expect("answer"), b"tcp:hello");
+    let forward = caller.forward_udp(&host_key, "game").await;
+    let client = UdpClient::new(forward.address()).await;
+    assert_eq!(client.exchange(b"hello").await, b"udp:hello");
+}

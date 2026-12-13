@@ -15,7 +15,7 @@ fn pin(name: &str, key: &GeneratedEndpointIdentity) -> (String, EndpointIdentity
 fn db(allow: Vec<PeerName>) -> ServiceConfig {
     ServiceConfig {
         name: "db".to_owned(),
-        tcp: Some(localhost()),
+        tcp: Some(localhost().to_string()),
         udp: None,
         allow: Some(allow),
     }
@@ -249,4 +249,69 @@ async fn a_directory_change_moves_a_forward_no_pin_covers() {
     Echo::connect(&to_home).await.refuses().await;
     bindings.apply_managed(vec![pin("home", &world.shadowed)]);
     Echo::connect(&to_home).await.round(b"back").await;
+}
+
+#[test]
+fn names_that_local_pins_shadow_are_counted_in_a_warning_and_never_written() {
+    struct NoLinks;
+    impl Retire for NoLinks {
+        fn retire(&self, _key: &EndpointIdentity) {}
+    }
+    let (mine, theirs) = (key(), key());
+    let services = Services::new(Vec::new(), Arc::new(Semaphore::new(1)));
+    let mut bindings = None;
+    let mut warned = |action: &mut dyn FnMut(&mut Option<Bindings>)| {
+        let logs = crate::quic::tests::capture_logs(|| action(&mut bindings));
+        let secrets = [
+            "home".to_owned(),
+            "office".to_owned(),
+            mine.endpoint_identity.to_string(),
+            theirs.endpoint_identity.to_string(),
+        ];
+        for secret in secrets {
+            assert!(!logs.contains(&secret), "{logs}");
+        }
+        logs.lines()
+            .filter(|line| line.contains("WARN") && line.contains("[peers]"))
+            .map(|line| line.split_once("names=").expect("a count").1.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let local = vec![pin("home", &mine), pin("office", &mine)];
+    let managed = vec![pin("home", &theirs), pin("office", &mine)];
+    // `office` is the same key either way, so there is nothing to choose between.
+    assert_eq!(
+        warned(&mut |bindings| {
+            *bindings = Some(Bindings::start(
+                local.clone(),
+                managed.clone(),
+                &[],
+                services.clone(),
+                Arc::new(NoLinks),
+            ));
+        }),
+        ["1"]
+    );
+    let apply = |managed: Vec<(String, EndpointIdentity)>| {
+        move |bindings: &mut Option<Bindings>| {
+            let bindings = bindings.as_ref().expect("started");
+            bindings.apply_managed(managed.clone());
+        }
+    };
+    let silent = Vec::<String>::new();
+    assert_eq!(
+        warned(&mut apply(managed.clone())),
+        silent,
+        "once is enough"
+    );
+    let both = vec![pin("home", &theirs), pin("office", &theirs)];
+    assert_eq!(warned(&mut apply(both.clone())), ["2"]);
+    assert_eq!(warned(&mut apply(Vec::new())), silent);
+    assert_eq!(warned(&mut apply(both)), ["2"]);
+    let mut unpinned = |bindings: &mut Option<Bindings>| {
+        let bindings = bindings.as_ref().expect("started");
+        bindings
+            .reload(vec![pin("office", &mine)], Vec::new())
+            .expect("valid");
+    };
+    assert_eq!(warned(&mut unpinned), ["1"]);
 }

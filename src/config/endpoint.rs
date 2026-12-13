@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::keys::ConfigRole;
 use super::preparation::endpoint::{PreparedEndpointConfig, prepare_selected_endpoint_config};
 pub use super::{
     ConfigEnvironment, ConfigFileError, ConfigFlags, EndpointAcmeConfig, EndpointConfig,
@@ -20,9 +21,20 @@ pub struct EndpointRuntimeArgs {
     pub services: Vec<String>,
     /// The `RUNEWARP_*` environment. Only Endpoint variables are read.
     pub environment: ConfigEnvironment,
+    /// Selects the contract with peers and carries what it adds.
+    #[cfg(test)]
+    pub(crate) shared: Option<super::peers::SharedArgs>,
 }
 
 impl EndpointRuntimeArgs {
+    pub(crate) fn role(&self) -> ConfigRole {
+        #[cfg(test)]
+        if self.shared.is_some() {
+            return ConfigRole::SharedEndpoint;
+        }
+        ConfigRole::Endpoint
+    }
+
     /// Sets the flag for `key` (a TOML key such as `relays` or `acme.email`).
     pub fn flag(mut self, key: &'static str, value: impl Into<String>) -> Self {
         self.flags.insert(key, value.into());

@@ -355,6 +355,22 @@ fn pins_merge_by_name_across_sources() {
     );
     assert!(config.overrides.unknown_environment.is_empty());
 
+    // The startup log says when the variable decides a pin, and when it hides one of the file's.
+    let reported = |variable: &str, flag: &str| {
+        let args = run().env("RUNEWARP_PEERS", variable);
+        let args = args.peer(flag).peer(&format!("office={NAS}"));
+        let config = site.resolve(args).expect("merged");
+        assert!(config.overrides.replaced_file_lists.is_empty());
+        let keys = config.overrides.environment_keys.into_iter();
+        keys.map(|key| (key.key, key.variable, key.shadows_file))
+            .collect::<Vec<_>>()
+    };
+    let peers = |shadows| vec![("peers", "RUNEWARP_PEERS".to_owned(), shadows)];
+    let (home, other) = (format!("home={HOME}"), format!("other={HOME}"));
+    assert_eq!(reported(&home, &other), peers(true));
+    assert_eq!(reported(&other, &home), peers(false));
+    assert_eq!(reported(&home, &home), []);
+
     // Twice in one source is a mistake, even with one key.
     let twice = run()
         .peer(&format!("home={HOME}"))

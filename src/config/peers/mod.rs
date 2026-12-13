@@ -19,7 +19,7 @@ use super::compact_item::{ItemShape, parse_compact_item};
 use super::endpoint::EndpointRuntimeArgs;
 use super::keys::{ConfigRole, FORWARD_ITEMS, PEER_ITEMS};
 use super::overrides::{
-    ItemsOverride, LabeledItem, environment_items, flag_items, take_items_override,
+    EnvironmentKey, ItemsOverride, LabeledItem, environment_items, flag_items, take_items_override,
 };
 use super::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServiceConfig};
 use super::preparation::relay::PreparedRelayTunnelConfig;
@@ -183,7 +183,7 @@ pub(super) fn known_tables(
 /// The flags and environment of the contract with peers, taken before anything checks the file.
 pub(super) struct Layer {
     command: EndpointCommand,
-    pin_labels: HashMap<String, String>,
+    pins: MergedPins,
     forwards: Option<ItemsOverride>,
     messages: Vec<String>,
 }
@@ -203,7 +203,7 @@ impl Layer {
         if matches!(shared.command, EndpointCommand::Connect(_)) {
             keep_call_inputs(document, &mut runtime, &mut messages);
         }
-        let pin_labels = merge_pins(document, &shared.peers, &runtime, &mut messages);
+        let pins = merge_pins(document, &shared.peers, &runtime, &mut messages);
         let forwards = take_items_override(
             runtime.role(),
             &FORWARD_ITEMS,
@@ -213,7 +213,7 @@ impl Layer {
         );
         let layer = Self {
             command: shared.command,
-            pin_labels,
+            pins,
             forwards,
             messages,
         };
@@ -257,7 +257,7 @@ impl Layer {
         let pins = pins
             .into_iter()
             .map(|(name, key)| {
-                let item_label = self.pin_labels.remove(&name);
+                let item_label = self.pins.labels.remove(&name);
                 (name, PreparedPin { key, item_label })
             })
             .collect();
@@ -267,6 +267,10 @@ impl Layer {
             forwards,
             forwards_from_items,
         });
+        prepared
+            .overrides
+            .environment_keys
+            .extend(self.pins.environment_key);
         prepared.extra_messages.append(&mut self.messages);
     }
 }
@@ -301,20 +305,30 @@ fn keep_call_inputs(
     runtime.environment = environment.without(|name| variables.contains(name));
 }
 
-/// Write each pin of the environment and then of the flags over the file's. Returns how to name
-/// the item each came from.
+/// Where the pins that no file decides came from.
+struct MergedPins {
+    /// How to name the item behind each one.
+    labels: HashMap<String, String>,
+    /// For the startup log, when the variable decides any of them.
+    environment_key: Option<EnvironmentKey>,
+}
+
+/// Write each pin of the environment and then of the flags over the file's.
 fn merge_pins(
     document: &mut toml::Table,
     flags: &[String],
     runtime: &EndpointRuntimeArgs,
     messages: &mut Vec<String>,
-) -> HashMap<String, String> {
+) -> MergedPins {
     let variable = PEER_ITEMS.env_var(runtime.role());
+    let from_variable = environment_items(&variable, &runtime.environment);
     let layers = [
-        (environment_items(&variable, &runtime.environment), variable),
-        (flag_items(&PEER_ITEMS, flags), "--peer".to_owned()),
+        (from_variable, variable.as_str()),
+        (flag_items(&PEER_ITEMS, flags), "--peer"),
     ];
     let mut labels = HashMap::new();
+    // Each pin the variable decides, and whether the file has that name too.
+    let mut decided = HashMap::new();
     for (items, source) in layers {
         let mut seen = HashSet::new();
         for LabeledItem { item, label } in items {
@@ -338,12 +352,25 @@ fn merge_pins(
                 .or_insert_with(|| toml::Value::Table(toml::Table::new()));
             // A file that set `peers` to a non-table already fails to parse; leave it as is.
             if let Some(pins) = pins.as_table_mut() {
-                pins.insert(name.clone(), toml::Value::String(key));
+                let replaced = pins.insert(name.clone(), toml::Value::String(key));
+                if source == variable {
+                    decided.insert(name.clone(), replaced.is_some());
+                } else {
+                    decided.remove(&name);
+                }
                 labels.insert(name, label);
             }
         }
     }
-    labels
+    let shadows_file = decided.values().any(|in_file| *in_file);
+    MergedPins {
+        labels,
+        environment_key: (!decided.is_empty()).then_some(EnvironmentKey {
+            key: "peers",
+            variable,
+            shadows_file,
+        }),
+    }
 }
 
 const PEER_SHAPE: ItemShape = ItemShape {

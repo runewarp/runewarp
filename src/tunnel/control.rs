@@ -30,6 +30,9 @@ pub(super) enum ControlMessage {
     Drain,
     /// Endpoint to Relay: withdraw this connection from placement.
     Withdraw,
+    /// Either direction: the state of one datagram context.
+    #[cfg(test)]
+    Context(super::context::ContextMessage),
     /// A message type this build does not know; ignored.
     Unknown,
 }
@@ -104,6 +107,12 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 impl ControlMessage {
     /// One complete control line, LF included.
     pub(super) fn encode(&self) -> Vec<u8> {
+        #[cfg(test)]
+        if let Self::Context(message) = self {
+            let mut line = serde_json::to_vec(message).expect("context messages serialize");
+            line.push(b'\n');
+            return line;
+        }
         let wire = match self {
             Self::Snapshot(state) => WireOut {
                 kind: "snapshot",
@@ -122,6 +131,8 @@ impl ControlMessage {
                 generation: None,
                 replacement_generation: None,
             },
+            #[cfg(test)]
+            Self::Context(_) => unreachable!("encoded above"),
             Self::Unknown => unreachable!("unknown messages are never sent"),
         };
         let mut line = serde_json::to_vec(&wire).expect("control messages serialize");
@@ -141,6 +152,10 @@ impl ControlMessage {
             "snapshot" => decode_snapshot(line).map(Self::Snapshot),
             "drain" => Ok(Self::Drain),
             "withdraw" => Ok(Self::Withdraw),
+            #[cfg(test)]
+            "offer" | "accept" | "reject" | "close" => super::context::ContextMessage::decode(line)
+                .map(Self::Context)
+                .ok_or(ControlError::Malformed),
             _ => Ok(Self::Unknown),
         }
     }

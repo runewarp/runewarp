@@ -35,9 +35,12 @@ use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
 use crate::{EndpointIdentity, RelayHostname, generate_endpoint_identity};
 
 mod candidates;
+mod contention;
+mod contexts;
 mod control;
 mod sessions;
 mod snapshots;
+mod stalled;
 mod streams;
 mod withdrawal;
 
@@ -132,6 +135,24 @@ impl Fixture {
             endpoint_certificate_pem: generated.certificate_pem,
             endpoint_key_pem: generated.private_key_pem,
         })
+    }
+
+    /// The fixture Endpoint's QUIC configuration with a test-specific transport.
+    fn endpoint_config(&self, transport: quinn::TransportConfig) -> quinn::ClientConfig {
+        let mut roots = RootCertStore::empty();
+        for certificate in
+            certificate_chain_from_pem(self.relay_certificate_pem.as_bytes()).expect("certificate")
+        {
+            roots.add(certificate).expect("root");
+        }
+        let mut config = make_endpoint_tunnel_h3_config(
+            roots,
+            certificate_chain_from_pem(self.endpoint_certificate_pem.as_bytes()).expect("chain"),
+            private_key_from_pem(self.endpoint_key_pem.as_bytes()).expect("key"),
+        )
+        .expect("endpoint config");
+        config.transport_config(Arc::new(transport));
+        config
     }
 
     /// Complete one authenticated QUIC handshake: `(Relay side, Endpoint side)`.

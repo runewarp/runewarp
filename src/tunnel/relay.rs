@@ -106,9 +106,21 @@ struct Shared {
     /// Published once a `withdraw` commits. Placement commitment reads it under the same lock,
     /// so a Visitor either commits before withdrawal or is never placed.
     withdrawn: watch::Sender<bool>,
+    #[cfg(test)]
+    contexts: Arc<super::datagrams::Contexts>,
     /// Completed control-line writes, so tests can witness a blocked write.
     #[cfg(test)]
     control_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    /// Refuse new placement for good.
+    fn seal(&self) {
+        // Contexts first: nothing lands after a caller sees the seal.
+        #[cfg(test)]
+        self.contexts.seal();
+        self.sealed.send_replace(true);
+    }
 }
 
 impl RelayTunnel {
@@ -158,9 +170,16 @@ impl RelayTunnel {
             }
         };
 
+        let visitor_work = Arc::new(watch::Sender::new(0));
         let shared = Arc::new(Shared {
             sealed: watch::Sender::new(false),
-            visitor_work: Arc::new(watch::Sender::new(0)),
+            #[cfg(test)]
+            contexts: super::datagrams::Contexts::relay(
+                connection.clone(),
+                session.clone(),
+                visitor_work.clone(),
+            ),
+            visitor_work,
             withdrawn: watch::Sender::new(false),
             #[cfg(test)]
             control_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -308,6 +327,12 @@ impl RelayTunnel {
         Arc::downgrade(&self.shared)
     }
 
+    /// Datagram contexts on this connection.
+    #[cfg(test)]
+    pub(crate) fn contexts(&self) -> Arc<super::datagrams::Contexts> {
+        self.shared.contexts.clone()
+    }
+
     /// Completed control-line writes on this connection.
     #[cfg(test)]
     pub(crate) fn control_writes(&self) -> usize {
@@ -429,7 +454,7 @@ async fn serve_connection(
         tokio::select! {
             _ = &mut shutdown_requested, if !shutting_down => {
                 shutting_down = true;
-                shared.sealed.send_replace(true);
+                shared.seal();
             }
             _ = visitor_work.wait_for(|work| *work == 0),
                 if (shutting_down || withdrawn) && !*drain.borrow() => {
@@ -442,12 +467,20 @@ async fn serve_connection(
             read = read_control(&mut recv, &mut line) => match read {
                 ControlRead::Message(ControlMessage::Withdraw) if !withdrawn => {
                     withdrawn = true;
+                    #[cfg(test)]
+                    shared.contexts.seal();
                     // Commit on receipt, serialized against placement commitment.
                     shared.withdrawn.send_replace(true);
                 }
                 ControlRead::Message(ControlMessage::Withdraw) => break Some(&b"duplicate withdraw"[..]),
                 ControlRead::Message(ControlMessage::Snapshot(_) | ControlMessage::Drain) => {
                     break Some(&b"unexpected control message"[..]);
+                }
+                #[cfg(test)]
+                ControlRead::Message(ControlMessage::Context(message)) => {
+                    if let Err(reason) = shared.contexts.receive(message) {
+                        break Some(reason.as_bytes());
+                    }
                 }
                 ControlRead::Message(ControlMessage::Unknown) => {}
                 ControlRead::Ended | ControlRead::Failed => break Some(&b"control stream ended"[..]),
@@ -472,7 +505,7 @@ async fn serve_connection(
         }
     };
     // A closing session places nothing more, even while its close capsule is in flight.
-    shared.sealed.send_replace(true);
+    shared.seal();
     // Every exit closes the session, so the control stream's FIN when the writer drops is moot.
     if let Some(reason) = protocol_error {
         session.close(CLOSE_PROTOCOL, reason);
@@ -493,14 +526,26 @@ async fn write_control(
     loop {
         let message = match next.take() {
             Some(message) => message,
-            None => tokio::select! {
-                biased;
-                _ = drain.wait_for(|queued| *queued) => ControlMessage::Drain,
-                // `events` holds the source, so this never fails while the writer runs.
-                Ok(()) = snapshots.changed() => {
-                    ControlMessage::Snapshot(*snapshots.borrow_and_update())
-                }
-            },
+            None => {
+                let next = async {
+                    tokio::select! {
+                        biased;
+                        _ = drain.wait_for(|queued| *queued) => ControlMessage::Drain,
+                        // `events` holds the source, so this never fails while the writer runs.
+                        Ok(()) = snapshots.changed() => {
+                            ControlMessage::Snapshot(*snapshots.borrow_and_update())
+                        }
+                    }
+                };
+                #[cfg(test)]
+                let next = async {
+                    tokio::select! {
+                        message = next => message,
+                        message = shared.contexts.next_line() => ControlMessage::Context(message),
+                    }
+                };
+                next.await
+            }
         };
         send.write_all(&message.encode()).await?;
         #[cfg(test)]
@@ -516,12 +561,12 @@ async fn write_control(
 
 /// Accounting for one pending or committed Visitor, retained through both active Tunnel stream
 /// halves.
-struct VisitorWork {
+pub(super) struct VisitorWork {
     count: Arc<watch::Sender<usize>>,
 }
 
 impl VisitorWork {
-    fn start(count: &Arc<watch::Sender<usize>>) -> Self {
+    pub(super) fn start(count: &Arc<watch::Sender<usize>>) -> Self {
         count.send_modify(|count| *count += 1);
         Self {
             count: count.clone(),

@@ -232,6 +232,41 @@ async fn a_call_dials_the_first_address_that_works_and_stops() {
 }
 
 #[tokio::test]
+async fn no_address_or_none_that_works_ends_the_call_at_once() {
+    let world = World::start(&[1]).await;
+    let none = Dialer::new(&world, Vec::new());
+    let started = Instant::now();
+    let failed = call(assigned(&[]), world.pin(), "ssh", &none, world.caller()).await;
+    assert_eq!(failed.err(), Some(CallError::Exhausted));
+    assert!(none.dials().is_empty());
+
+    let refusing = Dialer::new(
+        &world,
+        vec![("b.test", Behind::Refused), ("a.test", Behind::Refused)],
+    );
+    let report = assigned(&["b.test", "a.test"]);
+    let failed = call(
+        report.clone(),
+        world.pin(),
+        "ssh",
+        &refusing,
+        world.caller(),
+    )
+    .await;
+    assert_eq!(failed.err(), Some(CallError::Exhausted));
+    assert_eq!(
+        refusing.dials(),
+        ["b.test", "a.test"],
+        "each once, in order"
+    );
+    assert!(started.elapsed() < BRIEF, "no wait for the budget");
+    assert_eq!(
+        report.reported(),
+        json!({"a.test:443": empty(), "b.test:443": empty()})
+    );
+}
+
+#[tokio::test]
 async fn a_failed_link_closes_its_connection_before_the_next_address() {
     // Home is not on the first Relay, so the link there is unavailable.
     let world = World::start(&[2]).await;

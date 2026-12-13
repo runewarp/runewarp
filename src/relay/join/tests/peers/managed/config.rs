@@ -264,7 +264,7 @@ async fn a_call_reads_the_daemons_file_and_dials_its_relays_in_order() {
         .resolve()
         .expect("valid config");
     let one_shot = OneShot::configured(&laptop_key, &network, &config);
-    let called = one_shot.call_configured(&config).await.expect("a flow");
+    let called = one_shot.call().await.expect("a flow");
     assert_eq!(one_shot.dialed(), [address("gone.test"), address("z.test")]);
     // It binds nothing its config's Forwards name and hosts nothing its Services do.
     assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());

@@ -325,6 +325,29 @@ impl TcpFlow {
             link.retired(),
         )
         .await
+        .map_err(named_refusal)
+    }
+}
+
+/// Name a host's refusal, which arrives as a reset with [`REFUSED`]. It says no more than that:
+/// whether the Service is missing or closed to this key is the host's to know.
+fn named_refusal(error: std::io::Error) -> std::io::Error {
+    let code = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<quinn::ReadError>())
+        .and_then(|read| match read {
+            quinn::ReadError::Reset(code) => {
+                web_transport_quinn::proto::error_from_http3(code.into_inner())
+            }
+            _ => None,
+        });
+    if code == Some(REFUSED) {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "the peer refused the Service",
+        )
+    } else {
+        error
     }
 }
 

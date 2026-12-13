@@ -221,9 +221,25 @@ impl OneShot {
             true => Vec::new(),
             false => config.relay_addresses.clone(),
         };
+        Some(Self::new(
+            target,
+            config.peers.pins.clone(),
+            relays,
+            managed,
+        ))
+    }
+
+    /// A call to `target` with these pins. Static, it calls through `relays` at once. Managed, it
+    /// waits for its session's first revision, which the returned role applies.
+    pub(crate) fn new(
+        target: TargetName,
+        pins: Vec<(String, crate::EndpointIdentity)>,
+        relays: Vec<RelayAddress>,
+        managed: bool,
+    ) -> (Self, Option<CallRole>) {
         let services = Services::new(Vec::new(), Arc::new(tokio::sync::Semaphore::new(1)));
         let bindings = Bindings::start(
-            config.peers.pins.clone(),
+            pins,
             Vec::new(),
             std::slice::from_ref(&target.peer),
             services,
@@ -241,7 +257,7 @@ impl OneShot {
             bindings: one_shot.bindings.clone(),
             fresh: applied,
         });
-        Some((one_shot, role))
+        (one_shot, role)
     }
 
     /// Wait for this process's own input, then open the call's one flow.

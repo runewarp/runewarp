@@ -12,10 +12,8 @@ use crate::endpoint::forwarding::{Forwarding, LocalConfig};
 use crate::endpoint::peer::{Forwards, PeerName, ServiceConfig};
 use crate::endpoint::{connected_session_until, production_address_worker_factory};
 use crate::managed_session::contract::tests::Fixture;
-use crate::managed_session::input::parse_endpoint_input;
 use crate::managed_session::{
-    ApplyError, EndpointManagedInput, InputError, ManagedSession, ManagedSessionEvent,
-    ManagedSessionLimits, ManagedSessionRole, RoleAdapter, RoleState,
+    EndpointManagedInput, ManagedSession, ManagedSessionEvent, ManagedSessionRole, RoleAdapter,
 };
 use crate::relay::drain::RelayDrain;
 use crate::relay::managed_adapter::RelayAuthorizationAdapter;

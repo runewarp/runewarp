@@ -1,6 +1,8 @@
 //! What each role reports while its Services, grants and Relay runtimes change.
 
 use super::*;
+use crate::managed_session::contract::fixtures;
+use crate::relay::tunnel_router::TunnelRouteOutcome;
 
 /// `home` hosts `ssh` for laptop and takes Visitors at one address, behind which any number of
 /// Relays may stand. `laptop` only calls.
@@ -256,4 +258,46 @@ async fn each_address_reports_the_roles_its_own_relay_grants() {
     for relay in [&visited, &called] {
         relay.reports("rev-1", false, json!({"home": 1}), 0).await;
     }
+}
+
+#[tokio::test]
+async fn a_relay_reports_the_documents_of_the_contract() {
+    let [home_key, laptop_key] = [key(), key()];
+    let tunnels = [
+        granted("tun-home", Some(APP), &[&home_key], Some(&[&laptop_key])),
+        granted("tun-laptop", None, &[&laptop_key], Some(&[])),
+    ];
+    let limits = RelayAdmissionLimits::default();
+    let relay = ManagedRelay::with(&tunnels, limits, graceful(1)).await;
+    let world = World::behind(&[&relay], [home_key, laptop_key]).await;
+    // The files as written, but for what only a running process knows.
+    let documented = async |name: &str, revision: &str| {
+        let mut body = fixtures::json(name);
+        body["revision"] = json!(revision);
+        body["generation"] = json!(relay.harness.generation.to_string());
+        reports(&relay.control, 0, body).await;
+    };
+
+    // One link, charged on both its legs, beside one Visitor.
+    let echo = Echo::open(&world.to_ssh).await;
+    let hostname = crate::PublicHostname::try_from(APP).expect("valid hostname");
+    let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let router = &relay.harness.router;
+    let permit = (relay.harness.admission)
+        .try_admit_active_routed_stream()
+        .unwrap_or_else(|rejection| panic!("{:?}", rejection.limit));
+    let TunnelRouteOutcome::Connected(route) =
+        router.route_tunnel_connection(&hostname, source).await
+    else {
+        panic!("a placeable host");
+    };
+    let visitor = router
+        .register_active_visitor_work(&hostname, source, route, permit)
+        .expect("still authorized");
+    documented("relay-state.json", "rev-1").await;
+
+    drop((echo, visitor));
+    let drained = relay.drain(&tunnels).await;
+    // The idle link ends with the drain.
+    documented("relay-state-drained.json", &drained).await;
 }

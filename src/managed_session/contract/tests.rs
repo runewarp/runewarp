@@ -34,7 +34,7 @@ const BOTH_ROLES: [ManagedSessionRole; 2] =
 #[derive(Clone)]
 enum Control {
     /// Requires the marker and answers with these response markers.
-    New(Vec<&'static str>),
+    New(Vec<String>),
     /// Requires the marker and answers with it, but with these session IDs.
     NewWithSessionIds(Vec<&'static str>),
     /// Knows no marker: it ignores one in the request and answers without.
@@ -109,7 +109,7 @@ impl Drop for Fixture {
 impl Fixture {
     /// A Control that speaks the contract.
     pub(crate) async fn speaking() -> Self {
-        Self::start(Control::New(vec![CONTRACT])).await
+        Self::start(Control::New(vec![CONTRACT.to_owned()])).await
     }
 
     async fn start(control: Control) -> Self {
@@ -342,7 +342,7 @@ fn respond(
         _ if !marked(&request.headers) => return empty(StatusCode::BAD_REQUEST),
         Control::New(markers) => {
             for marker in markers {
-                response = response.header(CONTRACT_HEADER, *marker);
+                response = response.header(CONTRACT_HEADER, marker);
             }
         }
         Control::NewWithSessionIds(ids) => {
@@ -453,7 +453,7 @@ impl Running {
 #[tokio::test]
 async fn matching_peers_exchange_one_marker_before_data() {
     for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1"])).await;
+        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
         let mut running = Running::start(fixture.session(role).with_contract());
         let applied = timeout(STEP, running.applied.recv())
             .await
@@ -469,17 +469,22 @@ async fn matching_peers_exchange_one_marker_before_data() {
 
 #[tokio::test]
 async fn core_rejects_a_response_without_exactly_one_matching_marker() {
-    for markers in [
-        vec![],
-        vec!["2"],
-        vec!["1", "1"],
-        vec!["1", "2"],
-        vec!["2", "1"],
-        vec!["1, 1"],
-        vec!["1,2"],
-        vec!["01"],
-        vec![""],
-    ] {
+    let fixture = super::fixtures::json("contract-markers.json");
+    assert_eq!(fixture["header"], CONTRACT_HEADER);
+    let markers = |case: &str| -> Vec<Vec<String>> {
+        serde_json::from_value(fixture[case].clone()).expect("markers")
+    };
+    for markers in markers("accepted") {
+        for role in BOTH_ROLES {
+            let fixture = Fixture::start(Control::New(markers.clone())).await;
+            let mut running = Running::start(fixture.session(role).with_contract());
+            let applied = timeout(STEP, running.applied.recv()).await;
+            assert!(applied.expect("applied").is_some(), "{role:?} {markers:?}");
+        }
+    }
+    let rejected = markers("rejected");
+    assert!(!rejected.is_empty());
+    for markers in rejected {
         for role in BOTH_ROLES {
             let case = format!("{role:?} {markers:?}");
             let fixture = Fixture::start(Control::New(markers.clone())).await;
@@ -512,7 +517,7 @@ async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
 #[tokio::test]
 async fn an_old_core_is_refused_by_a_new_control() {
     for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1"])).await;
+        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
         // The session as it ships today.
         Running::start(fixture.session(role))
             .is_refused(&fixture, "old Core")
@@ -551,7 +556,7 @@ async fn the_marker_does_not_replace_the_session_id() {
 #[tokio::test]
 async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
     for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1"])).await;
+        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
         let _running = Running::start(fixture.session(role).with_contract());
         fixture.wait_for(Method::PUT, 1).await;
         fixture.end_downlinks();

@@ -14,7 +14,7 @@ use crate::config::preparation::{
 use crate::config::service_item::parse_service_item;
 use crate::config::{
     ConfigEnvironment, ConfigFileError, LogFormat, LogLevel, RawEndpointConfig, RawServiceConfig,
-    collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
+    RawUrls, collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
     parse_trace_export_config,
 };
 use crate::{
@@ -24,6 +24,11 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedEndpointConfig {
+    /// Which contract the config follows.
+    pub(crate) role: ConfigRole,
+    /// What the contract with peers adds; always set under it.
+    #[cfg(test)]
+    pub(crate) peers: Option<crate::config::peers::PreparedPeers>,
     pub(crate) max_visitor_streams: usize,
     pub(crate) graceful_shutdown_duration: String,
     pub(crate) metrics_listeners: Option<Vec<String>>,
@@ -59,7 +64,11 @@ pub(crate) struct PreparedEndpointConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedEndpointServiceConfig {
     pub(crate) visitor_hostnames: Option<Vec<String>>,
-    pub(crate) backend: Option<String>,
+    pub(crate) backend: Option<RawUrls>,
+    #[cfg(test)]
+    pub(crate) name: Option<String>,
+    #[cfg(test)]
+    pub(crate) allow_peers: Option<Vec<String>>,
     pub(crate) visitor_tls: Option<String>,
     pub(crate) proxy_protocol: Option<String>,
     pub(crate) cert_file: Option<PathBuf>,
@@ -118,7 +127,8 @@ pub(crate) fn prepare_endpoint_config_from_path(
     path: &Path,
 ) -> Result<PreparedEndpointConfig, ConfigFileError> {
     let document = load_config_document(path, "endpoint")?;
-    let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
+    let unknown_field_messages =
+        collect_endpoint_unknown_field_messages(ConfigRole::Endpoint, &document);
     let raw = deserialize_document::<RawEndpointConfig>(path, "endpoint", &document)?;
     Ok(prepare_raw_endpoint_config(
         Some(path.to_path_buf()),
@@ -143,28 +153,37 @@ pub(crate) fn prepare_selected_endpoint_config(
             (Some(path), document)
         }
     };
+    let role = runtime.role();
+    #[cfg(test)]
+    let (runtime, layer) = &mut crate::config::peers::Layer::take(&mut document, runtime);
     // `--service` or `RUNEWARP_SERVICES` replaces the file's Services before any check, so the
     // shadowed list is never validated, even when it would not deserialize.
     let services = take_items_override(
-        ConfigRole::Endpoint,
+        role,
+        role.items(),
         &mut document,
         &runtime.services,
         &runtime.environment,
     );
-    let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
-    let applied = apply_overrides(
-        ConfigRole::Endpoint,
-        &mut document,
-        &runtime.flags,
-        &runtime.environment,
-    );
+    let unknown_field_messages = collect_endpoint_unknown_field_messages(role, &document);
+    let applied = apply_overrides(role, &mut document, &runtime.flags, &runtime.environment);
     let parse_path = path.clone().unwrap_or_else(|| PathBuf::from("."));
     let raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
+    #[cfg(test)]
+    let (pins, forwards) = (raw.peers.clone(), raw.forward.clone());
 
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
-    if path.is_none() && (missing_dialing || services.is_none()) {
+    let missing_services = services.is_none().then_some(
+        "--service or RUNEWARP_SERVICES is required when no endpoint config is selected",
+    );
+    #[cfg(test)]
+    let missing_services = match &*layer {
+        Some(layer) => layer.missing(services.is_some()),
+        None => missing_services,
+    };
+    if path.is_none() && (missing_dialing || missing_services.is_some()) {
         let mut messages = applied.messages;
         if missing_dialing {
             messages.push(
@@ -172,12 +191,7 @@ pub(crate) fn prepare_selected_endpoint_config(
                     .to_owned(),
             );
         }
-        if services.is_none() {
-            messages.push(
-                "--service or RUNEWARP_SERVICES is required when no endpoint config is selected"
-                    .to_owned(),
-            );
-        }
+        messages.extend(missing_services.map(str::to_owned));
         return Err(EndpointConfigResolutionError::Validation {
             path: None,
             messages,
@@ -195,7 +209,11 @@ pub(crate) fn prepare_selected_endpoint_config(
     prepared.override_sources = applied.sources;
     if let Some(services) = services {
         services.record(&mut prepared.overrides);
-        apply_service_items(&mut prepared, services.items);
+        apply_service_items(role, &mut prepared, services.items);
+    }
+    #[cfg(test)]
+    if let Some(layer) = layer.take() {
+        layer.apply(&mut prepared, pins, forwards);
     }
     prepared.create_missing_identity_key = true;
     Ok(prepared)
@@ -204,15 +222,23 @@ pub(crate) fn prepare_selected_endpoint_config(
 /// Replaces the prepared Services with `--service` or `RUNEWARP_SERVICES` items. A malformed
 /// item reports its error and contributes no Service. Paths stay relative to the working
 /// directory.
-fn apply_service_items(prepared: &mut PreparedEndpointConfig, items: Vec<LabeledItem>) {
+fn apply_service_items(
+    role: ConfigRole,
+    prepared: &mut PreparedEndpointConfig,
+    items: Vec<LabeledItem>,
+) {
     prepared.services_from_items = true;
     prepared.services = items
         .into_iter()
         .filter_map(
-            |LabeledItem { item, label }| match parse_service_item(&item) {
+            |LabeledItem { item, label }| match parse_service_item(role, &item) {
                 Ok(service) => Some(PreparedEndpointServiceConfig {
-                    visitor_hostnames: Some(service.visitor_hostnames),
+                    visitor_hostnames: service.visitor_hostnames,
                     backend: Some(service.backend),
+                    #[cfg(test)]
+                    name: service.name,
+                    #[cfg(test)]
+                    allow_peers: service.allow_peers,
                     visitor_tls: service.visitor_tls,
                     proxy_protocol: service.proxy_protocol,
                     cert_file: service.cert_file,
@@ -282,6 +308,9 @@ fn prepare_raw_endpoint_config_with_defaults(
     let identity_key_defaulted = raw.identity_key.is_none();
 
     PreparedEndpointConfig {
+        role: ConfigRole::Endpoint,
+        #[cfg(test)]
+        peers: None,
         max_visitor_streams: raw
             .max_visitor_streams
             .unwrap_or(crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY),
@@ -325,9 +354,20 @@ fn prepare_endpoint_service(
     raw: RawServiceConfig,
     config_dir: &Path,
 ) -> PreparedEndpointServiceConfig {
+    #[cfg(test)]
+    let raw = RawServiceConfig {
+        proxy_protocol: raw
+            .proxy_protocol
+            .or(raw.visitor_tcp_proxy_protocol.clone()),
+        ..raw
+    };
     PreparedEndpointServiceConfig {
         visitor_hostnames: raw.visitor_hostnames,
         backend: raw.backend,
+        #[cfg(test)]
+        name: raw.name,
+        #[cfg(test)]
+        allow_peers: raw.allow_peers,
         visitor_tls: raw.visitor_tls,
         item_label: None,
         proxy_protocol: raw.proxy_protocol,
@@ -371,7 +411,8 @@ fn default_identity_key_path() -> Result<PathBuf, XdgPathError> {
 
 fn load_raw_endpoint_document(path: &Path) -> Result<RawEndpointConfig, ConfigFileError> {
     let document = load_config_document(path, "endpoint")?;
-    let unknown_field_messages = collect_endpoint_unknown_field_messages(&document);
+    let unknown_field_messages =
+        collect_endpoint_unknown_field_messages(ConfigRole::Endpoint, &document);
     if !unknown_field_messages.is_empty() {
         return Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
@@ -451,7 +492,9 @@ mod tests {
 
     use super::{EndpointPreparationDefaults, PreparedValue, prepare_selected_endpoint_config};
     use crate::config::endpoint::{EndpointRuntimeArgs, SelectedEndpointConfig};
-    use crate::config::{LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig};
+    use crate::config::{
+        LogFormat, LogLevel, RawAcmeConfig, RawEndpointConfig, RawServiceConfig, RawUrls,
+    };
 
     #[test]
     fn endpoint_config_selection_discovers_the_default_config_path()
@@ -497,7 +540,7 @@ mod tests {
         );
         assert_eq!(
             prepared.services[0].backend,
-            Some("tcp://backend.internal:443".to_owned())
+            Some(RawUrls::One("tcp://backend.internal:443".to_owned()))
         );
         Ok(())
     }
@@ -532,12 +575,17 @@ mod tests {
                 }),
                 service: vec![RawServiceConfig {
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
-                    backend: Some("tcp://127.0.0.1:8080".to_owned()),
+                    backend: Some(RawUrls::One("tcp://127.0.0.1:8080".to_owned())),
+                    name: None,
+                    allow_peers: None,
                     visitor_tls: Some("terminate".to_owned()),
                     proxy_protocol: None,
+                    visitor_tcp_proxy_protocol: None,
                     cert_file: None,
                     key_file: None,
                 }],
+                forward: Vec::new(),
+                peers: std::collections::BTreeMap::new(),
             },
             Vec::new(),
             Vec::new(),

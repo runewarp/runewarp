@@ -484,6 +484,10 @@ fn config_override_lines(
         let subject = match role {
             crate::ConfigRole::Endpoint => "endpoint",
             crate::ConfigRole::Relay => "relay",
+            #[cfg(test)]
+            crate::ConfigRole::SharedEndpoint => "endpoint",
+            #[cfg(test)]
+            crate::ConfigRole::SharedRelay => "relay",
         };
         lines.push((
             EventLevel::Info,
@@ -831,6 +835,36 @@ pub fn relay_default_ipv6_listener_skipped(
             ],
             &format!("IPv6 unavailable: {error}"),
         ),
+    );
+}
+
+/// A Forward on `localhost` listens on IPv4 alone because IPv6 is unavailable on this host.
+#[cfg(test)]
+pub(crate) fn forward_ipv6_loopback_skipped(
+    config_key: &str,
+    bind_address: SocketAddr,
+    error: &io::Error,
+) {
+    emit(
+        EventLevel::Warn,
+        &event_line_with_summary(
+            "Forward IPv6 loopback listener skipped",
+            [
+                ("config-key", Cow::Borrowed(config_key)),
+                ("bind-address", Cow::Owned(bind_address.to_string())),
+            ],
+            &format!("IPv6 unavailable: {error}"),
+        ),
+    );
+}
+
+/// Control's directory names peers that local `[peers]` gives another key. The local keys win.
+/// Neither the names nor the keys are logged.
+#[cfg(test)]
+pub(crate) fn directory_names_shadowed(names: usize) {
+    emit(
+        EventLevel::Warn,
+        &format!("local [peers] override different keys from Control: names={names}"),
     );
 }
 

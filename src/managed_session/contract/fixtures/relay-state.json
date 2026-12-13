@@ -1,0 +1,10 @@
+{
+  "revision": "rly-42",
+  "generation": "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
+  "draining": false,
+  "tunnels": {
+    "tun-home": 1,
+    "tun-laptop": 0
+  },
+  "visitors": 3
+}

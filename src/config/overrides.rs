@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use super::compact_item::split_items;
 use super::environment::{ConfigEnvironment, UnknownVariable};
-use super::keys::{ConfigKey, ConfigRole, KeyKind};
+use super::keys::{ConfigKey, ConfigRole, ItemTable, KeyKind};
 
 /// Flag values keyed by TOML key (`relays`, `acme.email`), as given on the command line. A
 /// switch holds `true` (`--acme`) or `false` (`--no-acme`).
@@ -239,38 +239,24 @@ impl ItemsOverride {
     }
 }
 
-/// Picks `role`'s table-array items: repeated flags, else the plural variable's
+/// Picks the items of one of `role`'s table arrays: repeated flags, else the plural variable's
 /// whitespace-separated items, else none (the file's list stands). An override removes the
 /// file's list from `document` before any check, so a shadowed list is never validated.
 pub(crate) fn take_items_override(
     role: ConfigRole,
+    table: &'static ItemTable,
     document: &mut toml::Table,
     flags: &[String],
     environment: &ConfigEnvironment,
 ) -> Option<ItemsOverride> {
-    let table = role.items();
     let variable = table.env_var(role);
     let (items, source) = if !flags.is_empty() {
-        let items = flags
-            .iter()
-            .map(|item| LabeledItem {
-                item: item.clone(),
-                label: format!("--{} {item:?}", table.flag()),
-            })
-            .collect();
-        (items, Source::Flag)
+        (flag_items(table, flags), Source::Flag)
     } else {
-        let items = split_items(environment.get(&variable)?);
+        let items = environment_items(&variable, environment);
         if items.is_empty() {
             return None;
         }
-        let items = items
-            .into_iter()
-            .map(|item| LabeledItem {
-                label: format!("{variable} item {item:?}"),
-                item,
-            })
-            .collect();
         (items, Source::Environment(variable))
     };
     let in_file = document.remove(table.key).is_some();
@@ -293,6 +279,31 @@ pub(crate) fn take_items_override(
             Source::Flag => None,
         },
     })
+}
+
+/// `table`'s repeated flag, one item each.
+pub(crate) fn flag_items(table: &ItemTable, flags: &[String]) -> Vec<LabeledItem> {
+    flags
+        .iter()
+        .map(|item| LabeledItem {
+            item: item.clone(),
+            label: format!("--{} {item:?}", table.flag()),
+        })
+        .collect()
+}
+
+/// The whitespace-separated items of `variable`; none when it is unset.
+pub(crate) fn environment_items(
+    variable: &str,
+    environment: &ConfigEnvironment,
+) -> Vec<LabeledItem> {
+    split_items(environment.get(variable).unwrap_or_default())
+        .into_iter()
+        .map(|item| LabeledItem {
+            label: format!("{variable} item {item:?}"),
+            item,
+        })
+        .collect()
 }
 
 fn flag_label(key: &ConfigKey, raw: &str) -> String {

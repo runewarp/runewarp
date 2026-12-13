@@ -137,7 +137,7 @@ impl CallRelays {
         self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_current(&self, current: Option<(RelayAddress, RelayRuntimeGeneration)>) {
+    pub(crate) fn set_current(&self, current: Option<(RelayAddress, RelayRuntimeGeneration)>) {
         *self.current() = current;
         self.changed.notify_one();
     }

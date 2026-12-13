@@ -274,7 +274,7 @@ pub(crate) fn require_identity_signature_scheme(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::pending;
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
@@ -427,7 +427,7 @@ mod tests {
         }
     }
 
-    fn capture_logs(action: impl FnOnce()) -> String {
+    pub(crate) fn capture_logs(action: impl FnOnce()) -> String {
         let buffer = SharedBuffer::default();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()

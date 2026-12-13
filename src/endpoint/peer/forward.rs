@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
@@ -19,14 +19,17 @@ use std::future::Future;
 
 use tokio::sync::watch;
 
-use super::bindings::{Binding, Selected};
+use super::bindings::{Binding, Bindings, Selected};
 use super::flows::FlowSender;
 use super::{
     FlowDrop, MAX_CONVERSATIONS, MESSAGE, Owned, PeerAuthenticator, PeerCounters, Refusal,
 };
 use crate::EndpointIdentity;
+use crate::config::peers::ForwardConfig;
 use crate::endpoint::links::Links;
-use crate::listener_socket::{DEFAULT_TCP_BACKLOG, bind_tcp_listener, bind_udp_socket};
+use crate::listener_socket::{
+    DEFAULT_TCP_BACKLOG, bind_listeners, bind_tcp_listener, bind_udp_socket,
+};
 use crate::relay::AcceptBackoff;
 
 /// What a Forward reaches: one Service on exactly the key its binding selects now.
@@ -71,6 +74,90 @@ fn descriptor(descriptors: &Arc<Semaphore>) -> io::Result<OwnedSemaphorePermit> 
         .map_err(|_| io::Error::other("no descriptor left for a Forward"))
 }
 
+/// Every Forward of one process. Dropping it closes them all.
+pub(crate) struct Forwards {
+    pub(crate) tcp: Vec<TcpForward>,
+    pub(crate) udp: Vec<UdpForward>,
+}
+
+impl Forwards {
+    /// Bind every address of `forwards`, each to what `bindings` selects for its peer, or none of
+    /// them. Nothing is accepted before all have bound.
+    pub(crate) fn bind(
+        forwards: &[ForwardConfig],
+        bindings: &Bindings,
+        links: &PeerLinks,
+        counters: &Arc<PeerCounters>,
+        descriptors: &Arc<Semaphore>,
+    ) -> io::Result<Self> {
+        const KEY: &str = "forward[].listen";
+        let skipped = crate::runtime_log::forward_ipv6_loopback_skipped;
+        let (mut tcp, mut udp) = (Vec::new(), Vec::new());
+        for forward in forwards {
+            let target = bindings
+                .target(&forward.target.peer, &forward.target.service)
+                .ok_or_else(|| io::Error::other("a Forward has no binding"))?;
+            if let Some(listen) = &forward.tcp {
+                let bind = |address| Reserved::tcp(address, descriptors);
+                for listener in bind_listeners(KEY, &listen.addresses(), bind, skipped)? {
+                    tcp.push((listener, target.clone()));
+                }
+            }
+            if let Some(listen) = &forward.udp {
+                let bind = |address| Reserved::udp(address, descriptors);
+                for socket in bind_listeners(KEY, &listen.addresses(), bind, skipped)? {
+                    udp.push((socket, target.clone()));
+                }
+            }
+        }
+        let shared = || (links.clone(), counters.clone(), descriptors.clone());
+        Ok(Self {
+            tcp: tcp
+                .into_iter()
+                .map(|(listener, target)| TcpForward::start(listener, target, shared()))
+                .collect(),
+            udp: udp
+                .into_iter()
+                .map(|(socket, target)| UdpForward::start(socket, target, shared()))
+                .collect(),
+        })
+    }
+}
+
+/// A bound socket that nothing serves yet, and its descriptor.
+struct Reserved<S> {
+    socket: S,
+    address: SocketAddr,
+    descriptor: OwnedSemaphorePermit,
+}
+
+impl Reserved<TcpListener> {
+    fn tcp(listen: SocketAddr, descriptors: &Arc<Semaphore>) -> io::Result<Self> {
+        let descriptor = descriptor(descriptors)?;
+        let socket = bind_tcp_listener(listen, DEFAULT_TCP_BACKLOG)?;
+        Ok(Self {
+            address: socket.local_addr()?,
+            socket,
+            descriptor,
+        })
+    }
+}
+
+impl Reserved<UdpSocket> {
+    fn udp(listen: SocketAddr, descriptors: &Arc<Semaphore>) -> io::Result<Self> {
+        let descriptor = descriptor(descriptors)?;
+        let socket = UdpSocket::from_std(bind_udp_socket(listen)?)?;
+        Ok(Self {
+            address: socket.local_addr()?,
+            socket,
+            descriptor,
+        })
+    }
+}
+
+/// What every Forward of a process shares.
+type Shared = (PeerLinks, Arc<PeerCounters>, Arc<Semaphore>);
+
 /// A TCP Forward. Dropping it closes the listener and every connection it carries.
 pub(crate) struct TcpForward {
     address: SocketAddr,
@@ -85,9 +172,21 @@ impl TcpForward {
         counters: Arc<PeerCounters>,
         descriptors: Arc<Semaphore>,
     ) -> io::Result<Self> {
-        let listening = descriptor(&descriptors)?;
-        let listener = bind_tcp_listener(listen, DEFAULT_TCP_BACKLOG)?;
-        let address = listener.local_addr()?;
+        let listener = Reserved::tcp(listen, &descriptors)?;
+        Ok(Self::start(
+            listener,
+            target,
+            (links, counters, descriptors),
+        ))
+    }
+
+    fn start(
+        reserved: Reserved<TcpListener>,
+        target: ForwardTarget,
+        (links, counters, descriptors): Shared,
+    ) -> Self {
+        let (listener, address) = (reserved.socket, reserved.address);
+        let listening = reserved.descriptor;
         let accepting = Owned::spawn(async move {
             let _listening = listening;
             let mut connections = JoinSet::new();
@@ -120,10 +219,10 @@ impl TcpForward {
                 connections.spawn(forward_tcp(tcp, permit, target, links));
             }
         });
-        Ok(Self {
+        Self {
             address,
             _accepting: accepting,
-        })
+        }
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
@@ -189,9 +288,17 @@ impl UdpForward {
         counters: Arc<PeerCounters>,
         descriptors: Arc<Semaphore>,
     ) -> io::Result<Self> {
-        let listening = descriptor(&descriptors)?;
-        let socket = Arc::new(UdpSocket::from_std(bind_udp_socket(listen)?)?);
-        let address = socket.local_addr()?;
+        let socket = Reserved::udp(listen, &descriptors)?;
+        Ok(Self::start(socket, target, (links, counters, descriptors)))
+    }
+
+    fn start(
+        reserved: Reserved<UdpSocket>,
+        target: ForwardTarget,
+        (links, counters, _): Shared,
+    ) -> Self {
+        let (socket, address) = (Arc::new(reserved.socket), reserved.address);
+        let listening = reserved.descriptor;
         let conversations = Arc::new(Mutex::new(Conversations::default()));
         let serving = Owned::spawn({
             let conversations = conversations.clone();
@@ -207,11 +314,11 @@ impl UdpForward {
                 forward.serve().await;
             }
         });
-        Ok(Self {
+        Self {
             address,
             conversations,
             _serving: serving,
-        })
+        }
     }
 
     pub(crate) fn address(&self) -> SocketAddr {

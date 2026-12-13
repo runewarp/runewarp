@@ -67,8 +67,8 @@ fn service(
     };
     PeerService {
         name: name.to_owned(),
-        tcp,
-        udp,
+        tcp: tcp.map(|backend| backend.to_string()),
+        udp: udp.map(|backend| backend.to_string()),
         allow,
     }
 }

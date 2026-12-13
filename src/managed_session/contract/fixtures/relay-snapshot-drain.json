@@ -1,0 +1,13 @@
+{
+  "revision": "rly-43",
+  "input": {
+    "tunnels": [
+      {
+        "id": "tun-home",
+        "allow_hosts": ["rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"],
+        "allow_peers": ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+      }
+    ],
+    "drain": true
+  }
+}

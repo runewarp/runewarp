@@ -14,7 +14,7 @@ use super::peer::{
 use crate::tunnel::{
     Availability, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET, WithdrawalOutcome,
 };
-use crate::{EndpointIdentity, OrderlyShutdown, RelayAddress};
+use crate::{EndpointConfig, EndpointIdentity, OrderlyShutdown, RelayAddress};
 
 /// The part of the local config that reloads live.
 pub(crate) struct LocalConfig {
@@ -25,6 +25,14 @@ pub(crate) struct LocalConfig {
 }
 
 impl LocalConfig {
+    pub(crate) fn of(config: &EndpointConfig) -> Self {
+        Self {
+            pins: config.peers.pins.clone(),
+            services: config.peers.services.clone(),
+            visitors: !config.services.is_empty(),
+        }
+    }
+
     /// What this process can host. A Service that admits nobody hosts nothing.
     fn offer(&self) -> Availability {
         Availability {

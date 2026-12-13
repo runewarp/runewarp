@@ -9,31 +9,26 @@
 //! directory names the very same key. Whenever a Forward
 //! leaves a key, its flows to that key end, and so do the links and setups no Forward still needs.
 //!
-//! Nothing here logs aliases or keys.
+//! A pin that overrides a different key from the directory is warned about by count. Nothing here
+//! logs aliases or keys.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
 
 use super::flows::{AllowPeers, PeerService, Services};
 use super::forward::ForwardTarget;
+use super::name::PeerName;
 use crate::EndpointIdentity;
 
-/// A peer as a Forward or an inbound policy names it.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum PeerName {
-    Key(EndpointIdentity),
-    Alias(String),
-}
-
 /// A local Service as configured, before its inbound names are resolved.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ServiceConfig {
     pub(crate) name: String,
-    pub(crate) tcp: Option<SocketAddr>,
-    pub(crate) udp: Option<SocketAddr>,
+    /// Backends as `HOST:PORT`.
+    pub(crate) tcp: Option<String>,
+    pub(crate) udp: Option<String>,
     /// `None` admits any caller the Relay admits, as `["*"]` does.
     pub(crate) allow: Option<Vec<PeerName>>,
 }
@@ -83,6 +78,8 @@ struct State {
     local: HashMap<String, EndpointIdentity>,
     managed: HashMap<String, EndpointIdentity>,
     forwards: HashMap<PeerName, Forward>,
+    /// The names already warned about because their pins override another key.
+    shadowed: HashSet<String>,
 }
 
 struct Forward {
@@ -105,7 +102,9 @@ impl Bindings {
             local: local.into_iter().collect(),
             managed: managed.into_iter().collect(),
             forwards: HashMap::new(),
+            shadowed: HashSet::new(),
         };
+        state.warn_shadowed();
         for name in forwards {
             let (selected, pinned) = state.resolve(name);
             let forward = Forward {
@@ -145,6 +144,7 @@ impl Bindings {
         let mut state = self.lock();
         let before = state.selected_keys();
         let previous = std::mem::replace(&mut state.local, local);
+        state.warn_shadowed();
         let names: Vec<PeerName> = state.forwards.keys().cloned().collect();
         for name in names {
             let PeerName::Alias(alias) = &name else {
@@ -182,6 +182,7 @@ impl Bindings {
         let mut state = self.lock();
         let before = state.selected_keys();
         state.managed = managed.into_iter().collect();
+        state.warn_shadowed();
         let names: Vec<PeerName> = state.forwards.keys().cloned().collect();
         for name in names {
             let PeerName::Alias(alias) = &name else {
@@ -210,6 +211,21 @@ impl Bindings {
 }
 
 impl State {
+    /// Warn when the pins that override a different key from the directory change. A pin for the
+    /// very same key overrides nothing: it only confirms what Control says.
+    fn warn_shadowed(&mut self) {
+        let shadowed: HashSet<String> = self
+            .local
+            .iter()
+            .filter(|(name, key)| self.managed.get(*name).is_some_and(|other| other != *key))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if shadowed != self.shadowed && !shadowed.is_empty() {
+            crate::runtime_log::directory_names_shadowed(shadowed.len());
+        }
+        self.shadowed = shadowed;
+    }
+
     fn resolve(&self, name: &PeerName) -> (Selected, bool) {
         match name {
             PeerName::Key(key) => (Selected::Key(key.clone()), true),

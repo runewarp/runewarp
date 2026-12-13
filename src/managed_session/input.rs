@@ -15,6 +15,10 @@ use crate::config::RelayTunnelConfig;
 use crate::hostname::PublicHostnameMap;
 use crate::tunnel::RelayRuntimeGeneration;
 use crate::{EndpointIdentity, PublicHostnamePattern, RelayAddress, TunnelId};
+#[cfg(test)]
+use crate::{
+    ParseEndpointIdentityError, endpoint::peer::valid_alias, relay::authorization::PeerPolicy,
+};
 
 /// Validated Relay role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +34,24 @@ pub struct RelayManagedInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointManagedInput {
     pub relays: Vec<RelayAddress>,
+}
+
+/// [`RelayManagedInput`] whose Tunnels may admit peers.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SharedRelayInput {
+    pub(crate) tunnels: Vec<(RelayTunnelConfig, PeerPolicy)>,
+    pub(crate) replacement_generation: Option<RelayRuntimeGeneration>,
+    pub(crate) drain: bool,
+}
+
+/// [`EndpointManagedInput`] with this caller's directory. It only resolves what this Endpoint
+/// calls and never admits anyone.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SharedEndpointInput {
+    pub(crate) relays: Vec<RelayAddress>,
+    pub(crate) peers: Vec<(String, EndpointIdentity)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,24 +98,61 @@ struct RawRelayInput {
 #[derive(Debug, Deserialize)]
 struct RawRelayTunnel {
     id: Option<String>,
+    // `null` must not pass for a Tunnel without Visitors.
+    #[cfg_attr(test, serde(default, deserialize_with = "present"))]
     visitor_hostnames: Option<Vec<String>>,
     allow_hosts: Option<Vec<String>>,
+    #[cfg(test)]
+    #[serde(default, deserialize_with = "present")]
+    allow_peers: Option<Vec<String>>,
     /// Absent keeps the behaviour from before the field existed, like the Static default.
-    #[serde(default = "http_redirect_default")]
-    http_redirect: bool,
+    #[serde(default, deserialize_with = "present")]
+    http_redirect: Option<bool>,
     /// Absent allows every Visitor source; explicit `null` is rejected by `present`.
     #[serde(default, deserialize_with = "present")]
     visitor_networks: Option<Vec<String>>,
-}
-
-fn http_redirect_default() -> bool {
-    true
 }
 
 #[derive(Debug, Deserialize)]
 struct RawEndpointInput {
     #[serde(default, deserialize_with = "present")]
     relays: Option<Vec<String>>,
+    #[cfg(test)]
+    #[serde(default)]
+    peers: RawDirectory,
+}
+
+/// `peers` as given, so a repeated name is seen before anything is keyed by it.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct RawDirectory(Vec<(String, String)>);
+
+#[cfg(test)]
+impl<'de> Deserialize<'de> for RawDirectory {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = RawDirectory;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object of names and keys")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(RawDirectory(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Entries)
+    }
 }
 
 /// Keep a present field present, so an explicit `null` is rejected rather than read as absent.
@@ -115,27 +174,32 @@ fn limit_exceeded(limit: ManagedSessionLimitKind, value: usize, max: usize) -> I
     InputError::LimitExceeded { limit, value, max }
 }
 
-/// Parse and validate Relay snapshot `input`, given as the raw JSON text of that object.
-///
+/// What every Relay input holds once its counts are known to be bounded.
+struct RelayEnvelope {
+    tunnels: Vec<RawRelayTunnel>,
+    replacement_generation: Option<RelayRuntimeGeneration>,
+    drain: bool,
+}
+
 /// Unknown fields are skipped and a repeated known field is rejected. A decode error maps to
 /// a fixed reason: serde's message can quote the input, and rejection reasons are logged.
-pub fn parse_relay_input(
+fn decode_relay_input(
     input: &str,
     limits: &ManagedSessionLimits,
-) -> Result<RelayManagedInput, InputError> {
+) -> Result<RelayEnvelope, InputError> {
     if !is_object(input) {
         return Err(InputError::MissingTunnels);
     }
     let raw: RawRelayInput = serde_json::from_str(input).map_err(|_| {
         InputError::InvalidShape("relay input was not a JSON object with tunnel entries".into())
     })?;
-    let Some(raw_tunnels) = raw.tunnels else {
+    let Some(tunnels) = raw.tunnels else {
         return Err(InputError::MissingTunnels);
     };
-    if raw_tunnels.len() > limits.max_tunnels {
+    if tunnels.len() > limits.max_tunnels {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::Tunnels,
-            raw_tunnels.len(),
+            tunnels.len(),
             limits.max_tunnels,
         ));
     }
@@ -151,46 +215,200 @@ pub fn parse_relay_input(
             })
         })
         .transpose()?;
-
-    let mut tunnels = Vec::with_capacity(raw_tunnels.len());
-    let mut total_public_hostnames = 0usize;
-    let mut total_endpoint_identities = 0usize;
-    let mut total_visitor_networks = 0usize;
-    for (index, tunnel) in raw_tunnels.into_iter().enumerate() {
-        tunnels.push(parse_relay_tunnel(
-            index,
-            tunnel,
-            limits,
-            &mut total_public_hostnames,
-            &mut total_endpoint_identities,
-            &mut total_visitor_networks,
-        )?);
-    }
-
-    validate_unique_tunnel_ids(&tunnels)?;
-    validate_unique_public_hostnames(&tunnels)?;
-    validate_unique_endpoint_identities(&tunnels)?;
-
-    Ok(RelayManagedInput {
+    Ok(RelayEnvelope {
         tunnels,
         replacement_generation,
         drain: raw.drain,
     })
 }
 
+/// Entries counted across all tunnels of one input.
+#[derive(Default)]
+struct RelayTotals {
+    public_hostnames: usize,
+    endpoint_identities: usize,
+    visitor_networks: usize,
+}
+
+/// Parse and validate Relay snapshot `input`, given as the raw JSON text of that object.
+pub fn parse_relay_input(
+    input: &str,
+    limits: &ManagedSessionLimits,
+) -> Result<RelayManagedInput, InputError> {
+    let raw = decode_relay_input(input, limits)?;
+    let mut tunnels = Vec::with_capacity(raw.tunnels.len());
+    let mut totals = RelayTotals::default();
+    for (index, tunnel) in raw.tunnels.into_iter().enumerate() {
+        if tunnel.id.is_some() && tunnel.visitor_hostnames.is_none() {
+            return Err(InputError::InvalidShape(format!(
+                "tunnels[{index}] omitted visitor_hostnames"
+            )));
+        }
+        tunnels.push(parse_relay_tunnel(index, tunnel, limits, &mut totals)?);
+    }
+    validate_unique_tunnels(&tunnels)?;
+
+    Ok(RelayManagedInput {
+        tunnels,
+        replacement_generation: raw.replacement_generation,
+        drain: raw.drain,
+    })
+}
+
+/// [`parse_relay_input`] for Tunnels that may admit peers, with or without Visitors.
+#[cfg(test)]
+pub(crate) fn parse_shared_relay_input(
+    input: &str,
+    limits: &ManagedSessionLimits,
+) -> Result<SharedRelayInput, InputError> {
+    let raw = decode_relay_input(input, limits)?;
+    let mut tunnels = Vec::with_capacity(raw.tunnels.len());
+    let mut policies = Vec::with_capacity(raw.tunnels.len());
+    let mut totals = RelayTotals::default();
+    let mut total_callers = 0;
+    for (index, mut tunnel) in raw.tunnels.into_iter().enumerate() {
+        let callers = tunnel
+            .allow_peers
+            .take()
+            .map(|callers| parse_callers(index, &callers, limits, &mut total_callers))
+            .transpose()?;
+        if tunnel.visitor_hostnames.is_none() {
+            let reason = if callers.is_none() {
+                Some(" needs visitor_hostnames, allow_peers or both")
+            } else if tunnel.http_redirect.is_some() {
+                Some(".http_redirect requires visitor_hostnames")
+            } else if tunnel.visitor_networks.is_some() {
+                Some(".visitor_networks requires visitor_hostnames")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(InputError::InvalidShape(format!(
+                    "tunnels[{index}]{reason}"
+                )));
+            }
+        }
+        tunnels.push(parse_relay_tunnel(index, tunnel, limits, &mut totals)?);
+        policies.push(callers);
+    }
+    validate_unique_tunnels(&tunnels)?;
+
+    Ok(SharedRelayInput {
+        tunnels: tunnels.into_iter().zip(policies).collect(),
+        replacement_generation: raw.replacement_generation,
+        drain: raw.drain,
+    })
+}
+
+/// The distinct caller keys of one tunnel, in the order given.
+#[cfg(test)]
+fn parse_callers(
+    index: usize,
+    raw_callers: &[String],
+    limits: &ManagedSessionLimits,
+    total_callers: &mut usize,
+) -> Result<Vec<EndpointIdentity>, InputError> {
+    let mut seen = HashSet::new();
+    let mut callers = Vec::new();
+    for (position, caller) in raw_callers.iter().enumerate() {
+        let caller = caller.parse::<EndpointIdentity>().map_err(|error| {
+            InputError::InvalidShape(format!(
+                "tunnels[{index}].allow_peers[{position}] is invalid: {error}"
+            ))
+        })?;
+        if seen.insert(caller.clone()) {
+            callers.push(caller);
+        }
+    }
+    if callers.len() > limits.max_allow_peers_per_tunnel {
+        return Err(limit_exceeded(
+            ManagedSessionLimitKind::AllowPeersPerTunnel,
+            callers.len(),
+            limits.max_allow_peers_per_tunnel,
+        ));
+    }
+    *total_callers += callers.len();
+    if *total_callers > limits.max_allow_peers_total {
+        return Err(limit_exceeded(
+            ManagedSessionLimitKind::AllowPeersTotal,
+            *total_callers,
+            limits.max_allow_peers_total,
+        ));
+    }
+    Ok(callers)
+}
+
+/// Decodes like [`decode_relay_input`].
+fn decode_endpoint_input(input: &str) -> Result<RawEndpointInput, InputError> {
+    if !is_object(input) {
+        return Err(InputError::MissingRelays);
+    }
+    serde_json::from_str(input).map_err(|_| {
+        InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
+    })
+}
+
 /// Parse and validate Endpoint snapshot `input`, given as the raw JSON text of that object.
-/// Decoding follows [`parse_relay_input`].
 pub fn parse_endpoint_input(
     input: &str,
     limits: &ManagedSessionLimits,
 ) -> Result<EndpointManagedInput, InputError> {
-    if !is_object(input) {
-        return Err(InputError::MissingRelays);
+    let raw = decode_endpoint_input(input)?;
+    Ok(EndpointManagedInput {
+        relays: parse_relays(raw.relays, limits)?,
+    })
+}
+
+/// [`parse_endpoint_input`] with the directory of peers this Endpoint may call by name.
+#[cfg(test)]
+pub(crate) fn parse_shared_endpoint_input(
+    input: &str,
+    limits: &ManagedSessionLimits,
+) -> Result<SharedEndpointInput, InputError> {
+    let raw = decode_endpoint_input(input)?;
+    Ok(SharedEndpointInput {
+        relays: parse_relays(raw.relays, limits)?,
+        peers: parse_directory(raw.peers, limits)?,
+    })
+}
+
+#[cfg(test)]
+fn parse_directory(
+    raw: RawDirectory,
+    limits: &ManagedSessionLimits,
+) -> Result<Vec<(String, EndpointIdentity)>, InputError> {
+    let RawDirectory(entries) = raw;
+    if entries.len() > limits.max_peers {
+        return Err(limit_exceeded(
+            ManagedSessionLimitKind::Peers,
+            entries.len(),
+            limits.max_peers,
+        ));
     }
-    let raw: RawEndpointInput = serde_json::from_str(input).map_err(|_| {
-        InputError::InvalidShape("endpoint input was not a JSON object with relays".into())
-    })?;
-    let Some(raw_addresses) = raw.relays else {
+    let mut names = HashSet::new();
+    let mut peers = Vec::with_capacity(entries.len());
+    for (position, (name, key)) in entries.into_iter().enumerate() {
+        let invalid =
+            |reason: &str| InputError::InvalidShape(format!("peers[{position}] {reason}"));
+        if !valid_alias(&name) {
+            return Err(invalid("has an invalid name"));
+        }
+        if !names.insert(name.clone()) {
+            return Err(invalid("repeats a name"));
+        }
+        let key = key.parse().map_err(|error: ParseEndpointIdentityError| {
+            invalid(&format!("is invalid: {error}"))
+        })?;
+        peers.push((name, key));
+    }
+    Ok(peers)
+}
+
+fn parse_relays(
+    raw_addresses: Option<Vec<String>>,
+    limits: &ManagedSessionLimits,
+) -> Result<Vec<RelayAddress>, InputError> {
+    let Some(raw_addresses) = raw_addresses else {
         return Err(InputError::MissingRelays);
     };
     if raw_addresses.len() > limits.max_relay_addresses {
@@ -210,16 +428,16 @@ pub fn parse_endpoint_input(
     }
 
     validate_unique_relays(&relays)?;
-    Ok(EndpointManagedInput { relays })
+    Ok(relays)
 }
 
+/// Parses one tunnel. Omitted `visitor_hostnames` read as none; callers decide whether the
+/// tunnel may go without.
 fn parse_relay_tunnel(
     index: usize,
     tunnel: RawRelayTunnel,
     limits: &ManagedSessionLimits,
-    total_public_hostnames: &mut usize,
-    total_endpoint_identities: &mut usize,
-    total_visitor_networks: &mut usize,
+    totals: &mut RelayTotals,
 ) -> Result<RelayTunnelConfig, InputError> {
     let Some(raw_id) = tunnel.id else {
         return Err(InputError::InvalidShape(format!(
@@ -230,16 +448,12 @@ fn parse_relay_tunnel(
         InputError::InvalidShape(format!("tunnels[{index}].id is invalid: {error}"))
     })?;
 
-    let Some(raw_hostnames) = tunnel.visitor_hostnames else {
-        return Err(InputError::InvalidShape(format!(
-            "tunnels[{index}] omitted visitor_hostnames"
-        )));
-    };
-    if raw_hostnames.is_empty() {
+    if tunnel.visitor_hostnames.as_ref().is_some_and(Vec::is_empty) {
         return Err(InputError::InvalidShape(format!(
             "tunnels[{index}].visitor_hostnames must not be empty"
         )));
     }
+    let raw_hostnames = tunnel.visitor_hostnames.unwrap_or_default();
 
     let Some(raw_identities) = tunnel.allow_hosts else {
         return Err(InputError::InvalidShape(format!(
@@ -267,7 +481,7 @@ fn parse_relay_tunnel(
         ));
     }
 
-    let new_public_hostnames_total = total_public_hostnames.saturating_add(raw_hostnames.len());
+    let new_public_hostnames_total = totals.public_hostnames.saturating_add(raw_hostnames.len());
     if new_public_hostnames_total > limits.max_public_hostnames_total {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::PublicHostnamesTotal,
@@ -275,8 +489,9 @@ fn parse_relay_tunnel(
             limits.max_public_hostnames_total,
         ));
     }
-    let new_endpoint_identities_total =
-        total_endpoint_identities.saturating_add(raw_identities.len());
+    let new_endpoint_identities_total = totals
+        .endpoint_identities
+        .saturating_add(raw_identities.len());
     if new_endpoint_identities_total > limits.max_endpoint_identities_total {
         return Err(limit_exceeded(
             ManagedSessionLimitKind::EndpointIdentitiesTotal,
@@ -314,7 +529,7 @@ fn parse_relay_tunnel(
                     limits.max_visitor_networks_per_tunnel,
                 ));
             }
-            let total = total_visitor_networks.saturating_add(raw_networks.len());
+            let total = totals.visitor_networks.saturating_add(raw_networks.len());
             if total > limits.max_visitor_networks_total {
                 return Err(limit_exceeded(
                     ManagedSessionLimitKind::VisitorNetworksTotal,
@@ -324,7 +539,7 @@ fn parse_relay_tunnel(
             }
             total
         }
-        None => *total_visitor_networks,
+        None => totals.visitor_networks,
     };
 
     let visitor_networks = match tunnel.visitor_networks {
@@ -343,17 +558,23 @@ fn parse_relay_tunnel(
         None => None,
     };
 
-    *total_public_hostnames = new_public_hostnames_total;
-    *total_endpoint_identities = new_endpoint_identities_total;
-    *total_visitor_networks = new_visitor_networks_total;
+    totals.public_hostnames = new_public_hostnames_total;
+    totals.endpoint_identities = new_endpoint_identities_total;
+    totals.visitor_networks = new_visitor_networks_total;
 
     Ok(RelayTunnelConfig {
         id: Some(id),
         public_hostnames,
         authorized_endpoint_identities,
-        http_redirect: tunnel.http_redirect,
+        http_redirect: tunnel.http_redirect.unwrap_or(true),
         visitor_networks,
     })
+}
+
+fn validate_unique_tunnels(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
+    validate_unique_tunnel_ids(tunnels)?;
+    validate_unique_public_hostnames(tunnels)?;
+    validate_unique_endpoint_identities(tunnels)
 }
 
 fn validate_unique_tunnel_ids(tunnels: &[RelayTunnelConfig]) -> Result<(), InputError> {
@@ -416,6 +637,9 @@ fn validate_unique_relays(addresses: &[RelayAddress]) -> Result<(), InputError> 
 }
 
 #[cfg(test)]
+mod peer_tests;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -423,18 +647,20 @@ mod tests {
     use crate::managed_session::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
     use crate::{EndpointIdentity, PublicHostname, RelayAddress, RelayTunnelConfig, TunnelId};
 
-    const IDENTITY_A: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
-    const IDENTITY_B: &str = "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e";
+    pub(super) const IDENTITY_A: &str =
+        "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+    pub(super) const IDENTITY_B: &str =
+        "rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e";
 
     /// A distinct, valid `rw1` Endpoint identity for each index.
-    fn indexed_identity_text(index: usize) -> String {
+    pub(super) fn indexed_identity_text(index: usize) -> String {
         let mut fingerprint = [0_u8; 32];
         fingerprint[24..].copy_from_slice(&(index as u64).to_be_bytes());
         bech32::encode_lower::<bech32::Bech32m>(bech32::Hrp::parse_unchecked("rw"), &fingerprint)
             .unwrap()
     }
 
-    fn default_limits() -> ManagedSessionLimits {
+    pub(super) fn default_limits() -> ManagedSessionLimits {
         ManagedSessionLimits::default()
     }
 

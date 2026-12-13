@@ -2,7 +2,7 @@
 mod listener_tests;
 
 mod admission;
-mod authorization;
+pub(crate) mod authorization;
 mod config_reload;
 mod drain;
 mod http_redirect;

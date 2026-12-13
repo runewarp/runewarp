@@ -1710,6 +1710,7 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let state_directory = tempdir.path().join("acme");
         let settings = RelayConfig {
+            callers: Vec::new(),
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
             log_format: crate::LogFormat::Text,
@@ -1752,6 +1753,7 @@ mod tests {
     #[test]
     fn non_standard_relay_acme_visitor_port_warning_only_applies_to_relay_acme() {
         let acme_settings = RelayConfig {
+            callers: Vec::new(),
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
             log_format: crate::LogFormat::Text,
@@ -1785,6 +1787,7 @@ mod tests {
             overrides: Default::default(),
         };
         let manual_settings = RelayConfig {
+            callers: Vec::new(),
             certificate: RelayCertificateConfig::Manual {
                 cert_file: PathBuf::from("/tmp/relay.crt"),
                 key_file: PathBuf::from("/tmp/relay.key"),
@@ -1810,6 +1813,7 @@ mod tests {
     async fn endpoint_acme_builds_one_runtime_per_terminating_hostname() {
         let tempdir = tempfile::tempdir().unwrap();
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -1883,6 +1887,7 @@ mod tests {
         fs::write(&key_file, key.serialize_pem()).unwrap();
 
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -1998,6 +2003,7 @@ mod tests {
         fs::write(&key_file, key.serialize_pem()).unwrap();
 
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -2037,6 +2043,7 @@ mod tests {
 
     fn acme_endpoint_settings(tempdir: &tempfile::TempDir, hostname: &str) -> EndpointConfig {
         EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -2208,6 +2215,7 @@ mod tests {
         state_directory: std::path::PathBuf,
     ) -> EndpointConfig {
         EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -2330,6 +2338,7 @@ mod tests {
         fs::write(&blocked_parent, "not a directory")?;
         let state_directory = blocked_parent.join("acme");
         let settings = RelayConfig {
+            callers: Vec::new(),
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
             log_format: crate::LogFormat::Text,
@@ -2387,6 +2396,7 @@ mod tests {
         fs::write(&blocked_parent, "not a directory")?;
         let state_directory = blocked_parent.join("acme");
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -2518,6 +2528,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_endpoint_connect_rejects_empty_relay_addresses_without_panicking() {
         let settings = EndpointConfig {
+            peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
             metrics_bind_addresses: Vec::new(),
@@ -2576,6 +2587,7 @@ mod tests {
 
     fn relay_settings(certificate_directory: &Path) -> RelayConfig {
         RelayConfig {
+            callers: Vec::new(),
             hostname: relay_hostname("tunnel.example.test"),
             log_level: LogLevel::Info,
             log_format: crate::LogFormat::Text,

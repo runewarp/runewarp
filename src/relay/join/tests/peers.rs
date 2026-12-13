@@ -22,6 +22,7 @@ mod limits;
 mod links;
 mod load;
 mod path;
+mod revoke;
 mod sizes;
 mod wire;
 

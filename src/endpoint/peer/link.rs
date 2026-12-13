@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
+use futures_util::FutureExt as _;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
@@ -31,6 +32,9 @@ const CLOSE_IDLE: u32 = 2;
 
 /// Closes a link whose setup was given up, or that was set up for nothing.
 const CLOSE_ABANDONED: u32 = 3;
+
+/// Closes a hosted link whose caller no Service admits any more.
+const CLOSE_REVOKED: u32 = 4;
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -497,6 +501,11 @@ impl Driver {
         let mut ended = self.peer.ended.clone();
         let undersized = self.peer.undersized.clone();
         let mut code = 0;
+        let shut_out = match &self.services {
+            Some(services) => services.shut_out(&shared.peer).boxed(),
+            None => std::future::pending().boxed(),
+        };
+        tokio::pin!(shut_out);
         loop {
             let now = Instant::now();
             let active = shared.flows().open() > 0;
@@ -525,6 +534,10 @@ impl Driver {
             tokio::select! {
                 _ = connection.closed() => break,
                 _ = ended.wait_for(|ended| *ended) => break,
+                () = &mut shut_out => {
+                    code = CLOSE_REVOKED;
+                    break;
+                }
                 () = undersized.notified() => {
                     let mut checks = shared.checks();
                     let step = checks.undersized(Instant::now());

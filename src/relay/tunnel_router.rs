@@ -586,6 +586,10 @@ impl TunnelRouter {
                 pool.adopt_member(member).await;
             }
         }
+        // In the same step, under the same lock as link commits: nothing the old policy allowed
+        // and the new one does not outlives this commit.
+        #[cfg(test)]
+        self.revoke_calls(&pools, &next).await;
         drop(pools);
 
         let streams_reset =
@@ -678,6 +682,20 @@ impl TunnelRouter {
             .map_err(JoinRefusal::Saturated)?;
         connection.admit(crate::tunnel::Availability::default());
         Ok(())
+    }
+
+    /// End every link and link request whose caller may no longer call its target under `next`.
+    #[cfg(test)]
+    async fn revoke_calls(&self, pools: &[TunnelPool], next: &AuthorizationSnapshot) {
+        for pool in pools.iter().chain([&self.callers]) {
+            for connection in pool.connections().await {
+                let caller = connection.endpoint_identity();
+                connection.contexts().revoke_calls(|target| {
+                    next.tunnel_index_for_endpoint_identity(target)
+                        .is_some_and(|index| next.allows_caller(index, caller))
+                });
+            }
+        }
     }
 
     /// The pools with the policy they were built for. The guard keeps both current.

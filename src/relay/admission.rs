@@ -245,6 +245,16 @@ impl RelayAdmissionPolicy {
         })
     }
 
+    /// Links committed or being set up, and setups still unanswered.
+    #[cfg(test)]
+    pub(crate) fn links_held(&self) -> (usize, usize) {
+        (
+            self.limits.max_links - self.links.available_permits(),
+            max_pending_links(self.limits.max_pending_stream_opens)
+                - self.pending_links.available_permits(),
+        )
+    }
+
     pub(crate) fn try_admit_active_routed_stream(
         &self,
     ) -> Result<OwnedSemaphorePermit, AdmissionRejection> {

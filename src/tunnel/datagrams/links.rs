@@ -34,6 +34,8 @@ pub(super) struct Requests {
 struct Place {
     state: Request,
     work: Option<VisitorWork>,
+    /// Relay: the key the request asks for, so a policy change can end it.
+    target: Option<EndpointIdentity>,
 }
 
 enum Request {
@@ -124,6 +126,45 @@ impl Table {
 }
 
 impl Contexts {
+    /// Relay: end every link and request this connection's Endpoint made to a key that `allowed`
+    /// no longer admits, in one step. Both legs of each link end before this returns, and lines
+    /// still queued for them are dropped. A request whose setup runs stops it, and an offer its
+    /// host has yet to answer is withdrawn. Returns how many links and requests ended.
+    pub(crate) fn revoke_calls(&self, allowed: impl Fn(&EndpointIdentity) -> bool) -> usize {
+        let revoked =
+            |target: &Option<EndpointIdentity>| target.as_ref().is_some_and(|key| !allowed(key));
+        let mut table = self.table();
+        let links: Vec<u64> = table
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(&entry.phase, Phase::Live(Delivery::Forward(route)) if revoked(&route.target))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let requests: Vec<u64> = table
+            .requests
+            .places
+            .iter()
+            .filter(|(_, place)| {
+                matches!(place.state, Request::Serving { .. }) && revoked(&place.target)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut routes = Vec::new();
+        for id in &links {
+            table.outbox.retain(|queued| queued.context() != Some(*id));
+            routes.extend(table.retire(*id, &self.role, LinkRefusal::Unavailable));
+        }
+        for id in &requests {
+            table.fail_request(*id, LinkRefusal::Unavailable);
+        }
+        drop(table);
+        self.lines_ready.notify_one();
+        routes.into_iter().for_each(Route::retire);
+        links.len() + requests.len()
+    }
+
     /// Whether this connection stopped taking links. Those it carries go on.
     pub(crate) fn is_sealed(&self) -> bool {
         self.table().sealed
@@ -187,6 +228,7 @@ impl Contexts {
             Place {
                 state: Request::Waiting(answer),
                 work: None,
+                target: None,
             },
         );
         table.outbox.push_back(ContextMessage::Open {
@@ -279,6 +321,7 @@ impl Contexts {
             let ended = Place {
                 state: Request::Ended,
                 work: None,
+                target: None,
             };
             table.requests.places.insert(id, ended);
             table.outbox.push_back(ContextMessage::Failed {
@@ -295,6 +338,7 @@ impl Contexts {
             Place {
                 state: Request::Serving { _abandoned: sender },
                 work: Some(VisitorWork::start(placed_work)),
+                target: Some(target.clone()),
             },
         );
         table.requests.arrived.push_back(Arrived {
@@ -441,6 +485,7 @@ impl LinkRequest {
                 phase: Phase::Live(Delivery::Forward(Route {
                     contexts: host.contexts.clone(),
                     id: host.id,
+                    target: Some(self.target.clone()),
                     next_notice: None,
                     notice_waiting: false,
                     _charge: charge.clone(),
@@ -456,6 +501,7 @@ impl LinkRequest {
             entry.phase = Phase::Live(Delivery::Forward(Route {
                 contexts: self.contexts.clone(),
                 id,
+                target: None,
                 next_notice: None,
                 notice_waiting: false,
                 _charge: charge,
@@ -594,6 +640,8 @@ impl Drop for HostLeg {
 pub(super) struct Route {
     contexts: Arc<Contexts>,
     id: u64,
+    /// On the caller's leg: the key it called.
+    target: Option<EndpointIdentity>,
     /// When this leg's sender may next hear that its packets do not fit the other leg.
     next_notice: Option<Instant>,
     /// A notice is queued and not yet written, so another would say nothing new.

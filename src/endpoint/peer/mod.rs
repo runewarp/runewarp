@@ -99,9 +99,11 @@ pub(crate) enum Refusal {
     Busy,
     /// The backend could not be reached.
     Backend,
+    /// A replaced policy took away a flow that was already open.
+    Revoked,
 }
 
-const REFUSAL_REASONS: usize = Refusal::Backend as usize + 1;
+const REFUSAL_REASONS: usize = Refusal::Revoked as usize + 1;
 
 /// Counters for every link of one process. They hold reasons and counts only.
 #[derive(Default)]

@@ -11,6 +11,7 @@ use crate::endpoint::links::{
     Authenticate, AuthenticateError, JoinedGuard, JoinedRelays, LinkError, Links,
     MAX_LINK_HANDSHAKES, host_links,
 };
+use crate::endpoint::peer::Retire as _;
 
 /// How one end behaves once a link is open.
 #[derive(Clone)]
@@ -217,6 +218,7 @@ impl Caller {
             address(name),
             peer.tunnel.relay_generation(),
             peer.tunnel.contexts(),
+            peer.tunnel.hosting().availability(),
         );
         self.joined.push((peer, guard));
     }
@@ -470,6 +472,37 @@ async fn a_relay_that_leaves_during_the_handshake_carries_no_flows() {
     link.exchanges_with(&on_second.link().await).await;
     on_first.link().await.ended().await;
     assert_eq!(caller.abandoned(), 1);
+}
+
+#[tokio::test]
+async fn a_link_to_a_key_retired_during_the_handshake_carries_no_flows() {
+    let (caller_key, host_key) = (key(), key());
+    let [relay, second] = relays(&caller_key, &[&host_key]);
+    let cue = Arc::new(Notify::new());
+    let witness = Witness::OnCue(host_key.endpoint_identity.clone(), cue.clone());
+    let mut host = Host::join(&relay, &host_key, witness).await;
+    let on_second = Host::honest(&second, &host_key).await;
+    let mut caller = Caller::new(&caller_key);
+    caller.assign(&["a.test", "b.test"]);
+    caller.join(&relay, "a.test").await;
+    caller.join(&second, "b.test").await;
+    // Its user has yet to notice that the binding moved.
+    let late = caller.linking(&host_key);
+    host.offered(1).await;
+
+    caller.links.retire(&host_key.endpoint_identity);
+    // The binding comes back, and new demand with it.
+    let fresh = caller.linking(&host_key);
+    host.offered(2).await;
+    cue.notify_waiters();
+
+    assert_eq!(refused(late.await.expect("task")), LinkRefusal::Unavailable);
+    assert_eq!(caller.abandoned(), 1);
+    let fresh = fresh.await.expect("task").expect("a new link");
+    let ready = caller.link(&host_key).await.expect("ready");
+    assert!(Arc::ptr_eq(&fresh, &ready));
+    assert_eq!((host.offers(), on_second.offers()), (2, 0));
+    let _ = (host.link().await, host.link().await);
 }
 
 #[tokio::test]

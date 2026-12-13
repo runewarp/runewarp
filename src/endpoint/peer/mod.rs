@@ -12,6 +12,7 @@
 //! packets as datagrams prefixed with the stream's ID, and the stream marks its lifetime.
 //! Forwards turn local TCP connections and UDP conversations into flows ([`forward`]).
 
+mod bindings;
 mod carriage;
 mod checks;
 mod flows;
@@ -23,9 +24,10 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub(crate) use bindings::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
 pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
 pub(crate) use checks::{CheckDrop, CheckTiming, Health};
-pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services};
+pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services, TcpFlow};
 pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
 pub(crate) use tls::{Credentials, LinkTransport};
@@ -93,15 +95,17 @@ pub(crate) enum Refusal {
     MissingTransport,
     /// The header was malformed or did not arrive in time.
     Header,
-    /// The link was not ready: unproven, or recovering.
+    /// The link was not ready: unproven, recovering or withdrawn.
     Unready,
     /// A limit was full.
     Busy,
     /// The backend could not be reached.
     Backend,
+    /// A replaced policy took away a flow that was already open.
+    Revoked,
 }
 
-const REFUSAL_REASONS: usize = Refusal::Backend as usize + 1;
+const REFUSAL_REASONS: usize = Refusal::Revoked as usize + 1;
 
 /// Counters for every link of one process. They hold reasons and counts only.
 #[derive(Default)]

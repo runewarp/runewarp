@@ -7,6 +7,7 @@
 //! get the same reset.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,7 +114,10 @@ pub(crate) struct PeerService {
 
 /// The Services this host offers peers, and the descriptors their backends may use.
 pub(crate) struct Services {
-    services: HashMap<String, PeerService>,
+    /// Replaced whole, so every check sees one policy or the next.
+    services: std::sync::RwLock<Arc<HashMap<String, PeerService>>>,
+    /// Bumped after each replacement, to wake the flows and links it may end.
+    replaced: tokio::sync::watch::Sender<u64>,
     descriptors: Arc<Semaphore>,
     /// Holds new flows before their header is read, to let a datagram overtake it at will.
     pub(crate) hold: tokio::sync::RwLock<()>,
@@ -122,18 +126,34 @@ pub(crate) struct Services {
 impl Services {
     pub(crate) fn new(services: Vec<PeerService>, descriptors: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
-            services: services
-                .into_iter()
-                .map(|service| (service.name.clone(), service))
-                .collect(),
+            services: std::sync::RwLock::new(Arc::new(by_name(services))),
+            replaced: tokio::sync::watch::Sender::new(0),
             descriptors,
             hold: tokio::sync::RwLock::new(()),
         })
     }
 
+    /// Replace every Service at once. A flow whose Service, transport or caller permission is
+    /// gone ends now, and so does a link whose caller no Service admits any more. A flow whose
+    /// Service only moved to another backend keeps the one it has.
+    pub(crate) fn replace(&self, services: Vec<PeerService>) {
+        *self
+            .services
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(by_name(services));
+        self.replaced.send_modify(|replaced| *replaced += 1);
+    }
+
+    fn current(&self) -> Arc<HashMap<String, PeerService>> {
+        self.services
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether any Service could admit `caller`.
     pub(crate) fn admits(&self, caller: &EndpointIdentity) -> bool {
-        self.services
+        self.current()
             .values()
             .any(|service| service.allow.allows(caller))
     }
@@ -144,7 +164,8 @@ impl Services {
         name: &str,
         transport: Transport,
     ) -> Result<SocketAddr, Refusal> {
-        let service = self.services.get(name).ok_or(Refusal::UnknownService)?;
+        let services = self.current();
+        let service = services.get(name).ok_or(Refusal::UnknownService)?;
         if !service.allow.allows(caller) {
             return Err(Refusal::Denied);
         }
@@ -154,6 +175,47 @@ impl Services {
         }
         .ok_or(Refusal::MissingTransport)
     }
+
+    /// Resolves once a replacement leaves `caller` without `transport` on Service `name`.
+    pub(super) fn revoked(
+        self: &Arc<Self>,
+        caller: &EndpointIdentity,
+        name: &str,
+        transport: Transport,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let (services, caller, name) = (self.clone(), caller.clone(), name.to_owned());
+        let mut replaced = self.replaced.subscribe();
+        async move {
+            while services.authorize(&caller, &name, transport).is_ok() {
+                if replaced.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// Resolves once a replacement leaves no Service that admits `caller`.
+    pub(super) fn shut_out(
+        self: &Arc<Self>,
+        caller: &EndpointIdentity,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let (services, caller) = (self.clone(), caller.clone());
+        let mut replaced = self.replaced.subscribe();
+        async move {
+            while services.admits(&caller) {
+                if replaced.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+fn by_name(services: Vec<PeerService>) -> HashMap<String, PeerService> {
+    services
+        .into_iter()
+        .map(|service| (service.name.clone(), service))
+        .collect()
 }
 
 /// Where the UDP messages of each flow on one link go, and which flow IDs were ever used.
@@ -204,15 +266,19 @@ pub(super) struct FlowPlace {
 }
 
 impl FlowPlace {
-    pub(super) fn take(link: &Arc<LinkShared>, limit: usize) -> Option<Self> {
+    pub(super) fn take(link: &Arc<LinkShared>, limit: usize) -> Result<Self, FlowError> {
         let mut flows = link.flows();
+        // Under the lock the link closes by, so it never closes on a flow it just took.
+        if link.is_withdrawn() {
+            return Err(FlowError::Retired);
+        }
         if flows.open >= limit {
-            return None;
+            return Err(FlowError::Busy);
         }
         flows.open += 1;
         drop(flows);
         link.wake();
-        Some(Self {
+        Ok(Self {
             link: link.clone(),
             id: None,
         })
@@ -386,8 +452,10 @@ pub(super) async fn serve(
         let _ = send.reset(REFUSED);
         let _ = recv.stop(REFUSED);
     };
-    let Some(mut place) = FlowPlace::take(&link, MAX_FLOWS) else {
-        return refuse(&mut send, &mut recv, Refusal::Busy);
+    let mut place = match FlowPlace::take(&link, MAX_FLOWS) {
+        Ok(place) => place,
+        Err(FlowError::Busy) => return refuse(&mut send, &mut recv, Refusal::Busy),
+        Err(_) => return refuse(&mut send, &mut recv, Refusal::Unready),
     };
     // Held only while a test lets a datagram overtake this header.
     drop(services.hold.read().await);
@@ -398,6 +466,8 @@ pub(super) async fn serve(
     if !link.accepts_flows() {
         return refuse(&mut send, &mut recv, Refusal::Unready);
     }
+    // Watched from before the check, so a replacement in between still ends the flow.
+    let revoked = services.revoked(&link.peer, &name, transport);
     let backend = match services.authorize(&link.peer, &name, transport) {
         Ok(backend) => backend,
         Err(reason) => return refuse(&mut send, &mut recv, reason),
@@ -408,27 +478,46 @@ pub(super) async fn serve(
     match transport {
         Transport::Tcp => {
             place.note(id);
-            let connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)).await;
+            let retired = link.retired_future();
+            tokio::pin!(retired, revoked);
+            // Nothing reaches a backend that answers after the flow lost its Service.
+            let connected = tokio::select! {
+                biased;
+                () = &mut retired => return,
+                () = &mut revoked => return refuse(&mut send, &mut recv, Refusal::Revoked),
+                connected = timeout(BACKEND_CONNECT, tokio::net::TcpStream::connect(backend)) => {
+                    connected
+                }
+            };
             let Ok(Ok(tcp)) = connected else {
                 return refuse(&mut send, &mut recv, Refusal::Backend);
             };
-            let closed = link.retired_future();
+            let mut lost = false;
+            let ended = async {
+                tokio::select! {
+                    () = retired => {}
+                    () = revoked => lost = true,
+                }
+            };
             let _ = proxy_tcp_over_tunnel(
                 tcp,
                 Vec::new(),
-                send,
-                recv,
+                &mut send,
+                &mut recv,
                 TcpByteCounters::default(),
-                closed,
+                ended,
             )
             .await;
+            if lost {
+                refuse(&mut send, &mut recv, Refusal::Revoked);
+            }
             drop(descriptor);
         }
         Transport::Udp => {
             let Ok(socket) = connected_udp(backend).await else {
                 return refuse(&mut send, &mut recv, Refusal::Backend);
             };
-            serve_udp(link, place, send, recv, socket, descriptor).await;
+            serve_udp(link, place, send, recv, socket, descriptor, revoked).await;
         }
     }
 }
@@ -451,6 +540,7 @@ async fn serve_udp(
     mut recv: RecvStream,
     socket: UdpSocket,
     _descriptor: OwnedSemaphorePermit,
+    revoked: impl Future<Output = ()>,
 ) {
     let id = u64::from(recv.quic_id());
     let socket = Arc::new(socket);
@@ -466,9 +556,16 @@ async fn serve_udp(
     let idle = link.timing.idle;
     let mut message = vec![0; MESSAGE + 1];
     let mut byte = [0; 1];
+    tokio::pin!(revoked);
     loop {
         let expiry = activity.last() + idle;
         tokio::select! {
+            () = &mut revoked => {
+                link.counters.refuse(Refusal::Revoked);
+                let _ = send.reset(REFUSED);
+                let _ = recv.stop(REFUSED);
+                return;
+            }
             // The caller ended the flow, or the link ended.
             _ = recv.read(&mut byte) => break,
             received = socket.recv(&mut message) => {

@@ -478,6 +478,62 @@ impl TunnelPool {
             .collect()
     }
 
+    /// Keep the members as they are until the guard goes, which stops a policy change there.
+    #[cfg(test)]
+    pub(crate) async fn hold_members(&self) -> impl Sized + use<> {
+        self.members.clone().read_owned().await
+    }
+
+    /// Remove `connection`'s membership without closing it.
+    #[cfg(test)]
+    pub(crate) async fn take_member(
+        &self,
+        connection: &Arc<RelayTunnel>,
+    ) -> Option<TakenPoolMember> {
+        let mut members = self.members.write().await;
+        let index = members
+            .iter()
+            .position(|member| Arc::ptr_eq(&member.connection, connection))?;
+        let before = members.len();
+        let member = members.remove(index);
+        self.metrics.tunnel_pool_resized(before, members.len());
+        Some(TakenPoolMember {
+            endpoint_identity: member.endpoint_identity,
+            connection: member.connection,
+            active_streams: member.active_streams,
+            close_watcher: member.close_watcher,
+            admission_permit: member._admission_permit,
+            lifecycle: member.lifecycle,
+        })
+    }
+
+    /// Whether `connection` is a member here.
+    #[cfg(test)]
+    pub(crate) async fn has_member(&self, connection: &Arc<RelayTunnel>) -> bool {
+        self.members
+            .read()
+            .await
+            .iter()
+            .any(|member| Arc::ptr_eq(&member.connection, connection))
+    }
+
+    /// Move `connection` here from `other` if it is a member there and another member fits under
+    /// this pool's limit. Returns whether it moved.
+    #[cfg(test)]
+    pub(crate) async fn adopt_from(&self, other: &Self, connection: &Arc<RelayTunnel>) -> bool {
+        // Held throughout, so that several moves at once share the room there is.
+        let mut members = self.members.write().await;
+        if members.len() >= self.max_members {
+            return false;
+        }
+        let Some(member) = other.take_member(connection).await else {
+            return false;
+        };
+        member.close_watcher.abort();
+        self.place(&mut members, member);
+        true
+    }
+
     /// Place a previously taken member into this pool with exactly one close watcher.
     ///
     /// Aborts the watcher from the previous pool and starts a new one bound to
@@ -486,20 +542,24 @@ impl TunnelPool {
     /// pools temporarily exceeds the per-Tunnel admission limit; subsequent
     /// registrations remain rejected until churn restores capacity.
     pub(crate) async fn adopt_member(&self, member: TakenPoolMember) {
+        member.close_watcher.abort();
+        // Hold the destination lock first, as registration does: a watcher that observes an
+        // early close must find this member to remove.
+        let mut members = self.members.write().await;
+        self.place(&mut members, member);
+    }
+
+    /// Add a member whose previous close watcher was aborted.
+    fn place(&self, members: &mut Vec<PoolMember>, member: TakenPoolMember) {
         let TakenPoolMember {
             endpoint_identity,
             connection,
             active_streams,
-            close_watcher,
             admission_permit,
             lifecycle,
+            ..
         } = member;
-        close_watcher.abort();
-
         let member_id = self.next_member_id.fetch_add(1, Ordering::Relaxed);
-        // Hold the destination lock first, as registration does: a watcher that observes an
-        // early close must find this member to remove.
-        let mut members = self.members.write().await;
         let close_watcher = self.spawn_close_watcher(
             member_id,
             endpoint_identity.clone(),

@@ -276,7 +276,7 @@ async fn one_run(run: usize, loss_per_thousand: u64, shrink: Shrink) {
     };
     let path_tally = || {
         paths.iter().fold([0_u64; 3], |total, path| {
-            let tally = path.tally();
+            let tally = path.line.tally();
             [0, 1, 2].map(|index| total[index] + tally[index])
         })
     };

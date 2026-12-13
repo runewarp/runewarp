@@ -181,6 +181,8 @@ pub(super) struct VirtualPeer {
     pub(super) undersized: Arc<Notify>,
     /// Becomes true once the context ended.
     pub(super) ended: watch::Receiver<bool>,
+    /// Becomes true once the Tunnel connection below takes no more links.
+    pub(super) sealed: watch::Receiver<bool>,
     socket: Arc<VirtualSocket>,
     hosted: Option<Waiting>,
     _reading: Owned,
@@ -238,7 +240,7 @@ impl VirtualSocket {
         hosted: Option<Waiting>,
     ) -> VirtualPeer {
         let sender = context.sender();
-        let undersized = context.undersized();
+        let (undersized, sealed) = (context.undersized(), context.sealed());
         lock(&self.peers).insert(address, sender);
         let (ended, ended_watch) = watch::channel(false);
         let socket = self.clone();
@@ -261,6 +263,7 @@ impl VirtualSocket {
             address,
             undersized,
             ended: ended_watch,
+            sealed,
             socket: self.clone(),
             hosted,
             _reading: reading,

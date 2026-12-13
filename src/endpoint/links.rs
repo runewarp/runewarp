@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, WeakShared};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinSet;
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 
+use crate::managed_session::{RoleState, StateFields};
 use crate::tunnel::{
-    ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, OpenContextError,
-    RelayRuntimeGeneration,
+    Availability, ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal,
+    OpenContextError, RelayRuntimeGeneration,
 };
 use crate::{EndpointIdentity, RelayAddress};
 
@@ -62,7 +63,11 @@ pub(crate) enum LinkError {
 
 /// The Relays this Endpoint has joined, in the order new links try them.
 #[derive(Default)]
-pub(crate) struct JoinedRelays(Mutex<Relays>);
+pub(crate) struct JoinedRelays {
+    relays: Mutex<Relays>,
+    /// Keeps a change to what [`Self::reported`] says until the next report waits for it.
+    changed: Arc<Notify>,
+}
 
 #[derive(Default)]
 struct Relays {
@@ -77,34 +82,67 @@ struct JoinedRelay {
     address: RelayAddress,
     generation: RelayRuntimeGeneration,
     contexts: Arc<Contexts>,
+    /// What this connection hosts.
+    availability: watch::Receiver<Availability>,
 }
 
 impl JoinedRelays {
     fn lock(&self) -> MutexGuard<'_, Relays> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.relays.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Replace the addresses to maintain.
     pub(crate) fn assign(&self, addresses: Vec<RelayAddress>) {
         self.lock().assigned = addresses;
+        self.changed.notify_one();
     }
 
-    /// Offer a joined connection for links until the guard drops.
+    /// Offer a joined connection for links until the guard drops. `availability` follows what it
+    /// hosts.
     pub(crate) fn join(
         self: &Arc<Self>,
         address: RelayAddress,
         generation: RelayRuntimeGeneration,
         contexts: Arc<Contexts>,
+        availability: watch::Receiver<Availability>,
     ) -> JoinedGuard {
+        let watching = tokio::spawn({
+            let (changed, mut availability) = (self.changed.clone(), availability.clone());
+            let mut sealed = contexts.sealed();
+            async move {
+                loop {
+                    tokio::select! {
+                        Ok(()) = availability.changed() => changed.notify_one(),
+                        Ok(()) = sealed.changed() => changed.notify_one(),
+                        else => return,
+                    }
+                }
+            }
+        });
         self.lock().joined.push(JoinedRelay {
             address,
             generation,
             contexts: contexts.clone(),
+            availability,
         });
+        self.changed.notify_one();
         JoinedGuard {
             relays: self.clone(),
             contexts,
+            watching,
         }
+    }
+
+    /// The `relays` of this Endpoint's Managed state: every assigned address, Retiring ones left
+    /// out, each with the generations joined there and the subsets that host Visitors and links.
+    /// A connection that is draining or withdrawn still counts as joined but hosts nothing new.
+    pub(crate) fn reported(&self) -> serde_json::Value {
+        let relays = self.lock();
+        let joined = relays
+            .joined
+            .iter()
+            .map(|relay| (&relay.address, relay.generation, relay.hosts()));
+        reported_relays(&relays.assigned, joined)
     }
 
     /// Every joined connection on a maintained address, in the order to try them.
@@ -139,7 +177,24 @@ impl JoinedRelays {
     }
 }
 
+impl RoleState for JoinedRelays {
+    fn fields(&self) -> BoxFuture<'_, StateFields> {
+        Box::pin(std::future::ready(vec![("relays", self.reported())]))
+    }
+
+    fn changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.changed.notified())
+    }
+}
+
 impl JoinedRelay {
+    fn hosts(&self) -> Availability {
+        match self.contexts.is_sealed() {
+            true => Availability::default(),
+            false => *self.availability.borrow(),
+        }
+    }
+
     fn is(&self, contexts: &Arc<Contexts>) -> bool {
         Arc::ptr_eq(&self.contexts, contexts)
     }
@@ -149,12 +204,57 @@ impl JoinedRelay {
 pub(crate) struct JoinedGuard {
     relays: Arc<JoinedRelays>,
     contexts: Arc<Contexts>,
+    watching: JoinHandle<()>,
+}
+
+/// Build the `relays` object of an Endpoint's Managed state from what is `assigned` and what is
+/// `joined`. Each assigned address, normalized, maps to three sorted, duplicate-free arrays of
+/// generations: every joined connection, those that host Visitors and those that host links. A
+/// connection reports what the Relay acknowledged, whatever credit it holds at the moment. An
+/// address with nothing joined reports three empty arrays, and no assignment an empty object.
+pub(crate) fn reported_relays<'a>(
+    assigned: &[RelayAddress],
+    joined: impl Iterator<Item = (&'a RelayAddress, RelayRuntimeGeneration, Availability)>,
+) -> serde_json::Value {
+    let mut relays: std::collections::BTreeMap<String, [std::collections::BTreeSet<String>; 3]> =
+        assigned
+            .iter()
+            .map(|address| (normalized(address), Default::default()))
+            .collect();
+    for (address, generation, availability) in joined {
+        let Some([all, visitor, peer]) = relays.get_mut(&normalized(address)) else {
+            continue;
+        };
+        let generation = generation.to_string();
+        all.insert(generation.clone());
+        if availability.visitor {
+            visitor.insert(generation.clone());
+        }
+        if availability.peer {
+            peer.insert(generation);
+        }
+    }
+    let relays = relays
+        .into_iter()
+        .map(|(address, [joined, visitor, peer])| {
+            let value = serde_json::json!({"joined": joined, "visitor": visitor, "peer": peer});
+            (address, value)
+        })
+        .collect();
+    serde_json::Value::Object(relays)
+}
+
+fn normalized(address: &RelayAddress) -> String {
+    format!("{}:{}", address.hostname().as_str(), address.port())
 }
 
 impl Drop for JoinedGuard {
     fn drop(&mut self) {
         let mut relays = self.relays.lock();
         relays.joined.retain(|joined| !joined.is(&self.contexts));
+        drop(relays);
+        self.watching.abort();
+        self.relays.changed.notify_one();
     }
 }
 
@@ -172,7 +272,22 @@ pub(crate) struct Links<A: Authenticate> {
 struct State<L> {
     ready: Vec<ReadyLink<L>>,
     /// The one running setup per destination. It runs only while someone waits for it.
-    setups: HashMap<EndpointIdentity, WeakShared<BoxFuture<'static, Outcome<L>>>>,
+    setups: HashMap<EndpointIdentity, Setup<L>>,
+    /// Numbers the setups.
+    next_setup: u64,
+}
+
+struct Setup<L> {
+    /// Tells this setup from an earlier one to the same key that was retired.
+    id: u64,
+    running: WeakShared<BoxFuture<'static, Outcome<L>>>,
+}
+
+impl<L> State<L> {
+    /// Whether setup `id` is still the one to `target`, so that nobody retired that key since.
+    fn wants(&self, target: &EndpointIdentity, id: u64) -> bool {
+        self.setups.get(target).is_some_and(|setup| setup.id == id)
+    }
 }
 
 struct ReadyLink<L> {
@@ -197,6 +312,7 @@ impl<A: Authenticate> Links<A> {
             state: Mutex::new(State {
                 ready: Vec::new(),
                 setups: HashMap::new(),
+                next_setup: 0,
             }),
         })
     }
@@ -210,23 +326,31 @@ impl<A: Authenticate> Links<A> {
     pub(crate) async fn link(self: &Arc<Self>, target: &EndpointIdentity) -> Outcome<A::Link> {
         let setup = {
             let mut state = self.state();
-            state
-                .ready
-                .retain(|ready| A::is_open(&ready.link) && self.relays.is_usable(&ready.relay));
-            if let Some(ready) = state.ready.iter().find(|ready| ready.target == *target) {
+            // A link over a Retiring address takes no new flow, but it stays known: the address
+            // may come back, and a binding that leaves its key still has to end it.
+            state.ready.retain(|ready| A::is_open(&ready.link));
+            let usable = |ready: &&ReadyLink<A::Link>| {
+                ready.target == *target && self.relays.is_usable(&ready.relay)
+            };
+            if let Some(ready) = state.ready.iter().find(usable) {
                 return Ok(ready.link.clone());
             }
-            state.setups.retain(|_, setup| setup.upgrade().is_some());
-            let running = state.setups.get(target).and_then(WeakShared::upgrade);
+            state
+                .setups
+                .retain(|_, setup| setup.running.upgrade().is_some());
+            let running = state.setups.get(target);
+            let running = running.and_then(|setup| setup.running.upgrade());
             // A finished setup that someone still holds is an old answer.
             match running.filter(|setup| setup.peek().is_none()) {
                 Some(running) => running,
                 None => {
                     let deadline = Instant::now() + self.budget;
-                    let setup = self.clone().set_up(target.clone(), deadline);
+                    let id = state.next_setup;
+                    state.next_setup += 1;
+                    let setup = self.clone().set_up(id, target.clone(), deadline);
                     let setup = setup.boxed().shared();
                     if let Some(running) = setup.downgrade() {
-                        state.setups.insert(target.clone(), running);
+                        state.setups.insert(target.clone(), Setup { id, running });
                     }
                     setup
                 }
@@ -238,6 +362,7 @@ impl<A: Authenticate> Links<A> {
     /// Try each eligible Relay instance once, one at a time, until `deadline`.
     async fn set_up(
         self: Arc<Self>,
+        id: u64,
         target: EndpointIdentity,
         deadline: Instant,
     ) -> Outcome<A::Link> {
@@ -254,6 +379,9 @@ impl<A: Authenticate> Links<A> {
                 continue;
             }
             tried.insert(relay.generation);
+            if !self.state().wants(&target, id) {
+                break;
+            }
             let now = Instant::now();
             if now >= deadline {
                 refusal = refusal.max(LinkRefusal::Timeout);
@@ -266,7 +394,7 @@ impl<A: Authenticate> Links<A> {
                 true => now + deadline.saturating_duration_since(now) / 2,
                 false => deadline,
             };
-            match self.attempt(relay, &target, attempt_deadline).await {
+            match self.attempt(id, relay, &target, attempt_deadline).await {
                 Ok(link) => return Ok(link),
                 Err(LinkError::Refused(reason)) => refusal = refusal.max(reason),
                 Err(LinkError::Mismatch) => return Err(LinkError::Mismatch),
@@ -277,6 +405,7 @@ impl<A: Authenticate> Links<A> {
 
     async fn attempt(
         &self,
+        id: u64,
         relay: &JoinedRelay,
         target: &EndpointIdentity,
         deadline: Instant,
@@ -296,17 +425,36 @@ impl<A: Authenticate> Links<A> {
             }
             Err(_) => return Err(LinkError::Refused(LinkRefusal::Timeout)),
         };
-        // A Relay that left while the peer answered gets no flows.
-        if !self.relays.is_usable(relay) {
+        let mut state = self.state();
+        // A Relay that left while the peer answered gets no flows, nor does a key that did.
+        if !state.wants(target, id) || !self.relays.is_usable(relay) {
+            drop(state);
             A::abandon(&link);
             return Err(LinkError::Refused(LinkRefusal::Unavailable));
         }
-        self.state().ready.push(ReadyLink {
+        state.ready.push(ReadyLink {
             target: target.clone(),
             relay: relay.clone(),
             link: link.clone(),
         });
         Ok(link)
+    }
+}
+
+/// A binding left `key`: stop setting up links to it and end the ready ones. Flows on them end
+/// with them.
+impl<A: Authenticate> crate::endpoint::peer::Retire for Links<A> {
+    fn retire(&self, key: &EndpointIdentity) {
+        let mut state = self.state();
+        state.setups.remove(key);
+        let (gone, kept) = std::mem::take(&mut state.ready)
+            .into_iter()
+            .partition(|ready| ready.target == *key);
+        state.ready = kept;
+        drop(state);
+        for ready in gone {
+            A::abandon(&ready.link);
+        }
     }
 }
 

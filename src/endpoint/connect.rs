@@ -1,0 +1,300 @@
+//! A one-shot call: one TCP flow to one Service on one pinned key, through the first assigned
+//! Relay address that carries it.
+//!
+//! It tries the addresses in the order it was given, one at a time, and closes an attempt before
+//! it starts the next. Every dial, join and link setup shares one five-second budget, which starts
+//! before the first dial, and an attempt with another address after it gets at most half of what
+//! is left. An address that leaves the assignment is skipped, or abandoned mid-attempt. A changed
+//! pin or another key answering ends the call. The first link that is ready carries the flow or
+//! fails it: nothing is ever retried elsewhere once a flow may have left. The call joins as a
+//! caller only and never offers to host, so it can never take hosted work or promote itself later.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use futures_util::future::BoxFuture;
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, timeout_at};
+
+use super::links::{Authenticate, AuthenticateError, reported_relays};
+use super::peer::{FlowError, PeerAuthenticator, PeerLink, Selected, TcpFlow};
+use crate::managed_session::{RoleState, StateFields};
+use crate::tunnel::{Availability, Contexts, LINK_SETUP_BUDGET, RelayRuntimeGeneration};
+use crate::{EndpointIdentity, RelayAddress};
+
+/// One joined, caller-only Tunnel connection. Dropping it closes the connection.
+pub(crate) struct Joined {
+    generation: RelayRuntimeGeneration,
+    contexts: Arc<Contexts>,
+    _connection: Box<dyn Send + Sync>,
+}
+
+impl Joined {
+    /// `connection` closes the Tunnel connection when it drops.
+    pub(crate) fn new(
+        generation: RelayRuntimeGeneration,
+        contexts: Arc<Contexts>,
+        connection: Box<dyn Send + Sync>,
+    ) -> Self {
+        Self {
+            generation,
+            contexts,
+            _connection: connection,
+        }
+    }
+}
+
+/// Dials one Relay address and joins it offering nothing to host.
+pub(crate) trait Dial: Send + Sync {
+    fn dial(
+        &self,
+        address: &RelayAddress,
+        deadline: Instant,
+    ) -> impl Future<Output = Option<Joined>> + Send;
+}
+
+/// Why a call got no flow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallError {
+    /// No pin or directory entry selects a key.
+    Unresolved,
+    /// The effective pin changed during setup.
+    PinChanged,
+    /// Another key answered for the pin.
+    Mismatch,
+    /// Every assigned address was tried, or the budget ran out.
+    Exhausted,
+    /// The link was ready but the flow could not be opened. It may have left, so nothing retries.
+    Flow(FlowError),
+}
+
+/// A call whose flow is open. Its Tunnel connection stays until this drops.
+pub(crate) struct Call {
+    flow: TcpFlow,
+    linked: Linked,
+    /// The link's QUIC endpoint stops carrying packets once its last owner drops.
+    _authenticator: Arc<PeerAuthenticator>,
+}
+
+/// The one link of a call, ready for its flow, and the connection that carries it.
+struct Linked {
+    link: PeerLink,
+    address: RelayAddress,
+    _joined: Joined,
+    _current: Current,
+}
+
+impl Call {
+    /// The Relay address that carries it.
+    pub(crate) fn address(&self) -> &RelayAddress {
+        &self.linked.address
+    }
+
+    /// Carry `stdio` over the flow until both directions finish, then close the connection.
+    pub(crate) async fn proxy(self, stdio: tokio::net::TcpStream) {
+        self.flow.proxy(stdio, &self.linked.link).await;
+    }
+
+    /// The code the host reset the flow with, if it refused it.
+    pub(crate) async fn reset_code(self) -> Option<u32> {
+        self.flow.reset_code().await
+    }
+}
+
+/// The Relay addresses assigned to a one-shot call, and what it reports of them: every assigned
+/// address, the current joined connection's generation alone in `joined`, and nothing else.
+pub(crate) struct CallRelays {
+    assigned: watch::Sender<Vec<RelayAddress>>,
+    current: Mutex<Option<(RelayAddress, RelayRuntimeGeneration)>>,
+    /// Keeps a change to the report until the next one waits for it.
+    changed: Notify,
+}
+
+impl CallRelays {
+    pub(crate) fn new(assigned: Vec<RelayAddress>) -> Arc<Self> {
+        Arc::new(Self {
+            assigned: watch::Sender::new(assigned),
+            current: Mutex::default(),
+            changed: Notify::new(),
+        })
+    }
+
+    /// Replace the assignment. The running call skips or abandons an address that left and never
+    /// tries one that came.
+    pub(crate) fn assign(&self, addresses: Vec<RelayAddress>) {
+        self.assigned.send_replace(addresses);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn reported(&self) -> serde_json::Value {
+        let current = self.current();
+        let joined = current
+            .iter()
+            .map(|(address, generation)| (address, *generation, Availability::default()));
+        reported_relays(&self.assigned.borrow(), joined)
+    }
+
+    fn current(&self) -> MutexGuard<'_, Option<(RelayAddress, RelayRuntimeGeneration)>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_current(&self, current: Option<(RelayAddress, RelayRuntimeGeneration)>) {
+        *self.current() = current;
+        self.changed.notify_one();
+    }
+}
+
+impl RoleState for CallRelays {
+    fn fields(&self) -> BoxFuture<'_, StateFields> {
+        Box::pin(std::future::ready(vec![("relays", self.reported())]))
+    }
+
+    fn changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.changed.notified())
+    }
+}
+
+/// Clears the current address from the report when the attempt or the call ends.
+struct Current(Arc<CallRelays>);
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        self.0.set_current(None);
+    }
+}
+
+/// Open one TCP flow to `service` on the key `pin` selects, through the addresses assigned to
+/// `relays` now, in their order.
+pub(crate) async fn call(
+    relays: Arc<CallRelays>,
+    mut pin: watch::Receiver<Selected>,
+    service: &str,
+    dial: &impl Dial,
+    authenticator: Arc<PeerAuthenticator>,
+) -> Result<Call, CallError> {
+    let deadline = Instant::now() + LINK_SETUP_BUDGET;
+    let assigned = relays.assigned.subscribe();
+    let addresses = assigned.borrow().clone();
+    let key = pin
+        .borrow_and_update()
+        .key()
+        .cloned()
+        .ok_or(CallError::Unresolved)?;
+    let still_assigned = |address: &RelayAddress| assigned.borrow().contains(address);
+    for (index, address) in addresses.iter().enumerate() {
+        if !still_assigned(address) {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let another = addresses[index + 1..].iter().any(still_assigned);
+        let attempt_deadline = match another {
+            true => now + deadline.saturating_duration_since(now) / 2,
+            false => deadline,
+        };
+        let attempt = Attempt {
+            address,
+            key: &key,
+            deadline: attempt_deadline,
+            relays: &relays,
+        };
+        let mut removed = assigned.clone();
+        // A closed channel never changes again, so it neither removes nor repins.
+        let removed = async {
+            if removed
+                .wait_for(|now| !now.contains(address))
+                .await
+                .is_err()
+            {
+                std::future::pending::<()>().await;
+            }
+        };
+        let repinned = async {
+            if pin.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(repinned);
+        let outcome = tokio::select! {
+            outcome = attempt.run(dial, &authenticator) => outcome,
+            () = removed => Outcome::Retry,
+            () = &mut repinned => return Err(CallError::PinChanged),
+        };
+        let linked = match outcome {
+            Outcome::Linked(linked) => linked,
+            Outcome::Stop(error) => return Err(error),
+            // The attempt and its connection are gone before the next starts.
+            Outcome::Retry => continue,
+        };
+        let opened = tokio::select! {
+            opened = timeout_at(deadline, linked.link.open_tcp(service)) => opened,
+            () = repinned => return Err(CallError::PinChanged),
+        };
+        return match opened {
+            Ok(Ok(flow)) => Ok(Call {
+                flow,
+                linked: *linked,
+                _authenticator: authenticator,
+            }),
+            Ok(Err(error)) => Err(CallError::Flow(error)),
+            Err(_) => Err(CallError::Exhausted),
+        };
+    }
+    Err(CallError::Exhausted)
+}
+
+/// Wait until path discovery on a fresh connection lets one datagram carry a link packet whole.
+/// Quinn starts below that size and gives no event when it grows, so this looks every few
+/// milliseconds, never past `deadline`.
+async fn carries_links(contexts: &Contexts, deadline: Instant) -> bool {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(5);
+    while contexts.check_packets().is_err() {
+        if Instant::now() + LOOK > deadline {
+            return false;
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+    true
+}
+
+enum Outcome {
+    Linked(Box<Linked>),
+    Retry,
+    Stop(CallError),
+}
+
+struct Attempt<'a> {
+    address: &'a RelayAddress,
+    key: &'a EndpointIdentity,
+    deadline: Instant,
+    relays: &'a Arc<CallRelays>,
+}
+
+impl Attempt<'_> {
+    async fn run(self, dial: &impl Dial, authenticator: &Arc<PeerAuthenticator>) -> Outcome {
+        let Some(joined) = dial.dial(self.address, self.deadline).await else {
+            return Outcome::Retry;
+        };
+        let address = self.address.clone();
+        self.relays.set_current(Some((address, joined.generation)));
+        let current = Current(self.relays.clone());
+        if !carries_links(&joined.contexts, self.deadline).await {
+            return Outcome::Retry;
+        }
+        let Ok(context) = joined.contexts.open_link(self.key, self.deadline).await else {
+            return Outcome::Retry;
+        };
+        let authenticated = authenticator.authenticate(self.key, context);
+        match timeout_at(self.deadline, authenticated).await {
+            Ok(Ok(link)) => Outcome::Linked(Box::new(Linked {
+                link,
+                address: self.address.clone(),
+                _joined: joined,
+                _current: current,
+            })),
+            Ok(Err(AuthenticateError::Mismatch)) => Outcome::Stop(CallError::Mismatch),
+            Ok(Err(AuthenticateError::Closed)) | Err(_) => Outcome::Retry,
+        }
+    }
+}

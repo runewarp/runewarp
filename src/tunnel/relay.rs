@@ -129,12 +129,19 @@ impl Shared {
     /// The next line behind the snapshots: the join acknowledgement first, then context lines.
     #[cfg(test)]
     async fn work_line(&self) -> ControlMessage {
-        if let Some(join) = &self.join
-            && let Some(effective) = join.acknowledgement().await
-        {
+        let Some(join) = &self.join else {
+            return ControlMessage::Context(self.contexts.next_line().await);
+        };
+        if let Some(effective) = join.acknowledgement().await {
             return ControlMessage::Joined(effective);
         }
-        ControlMessage::Context(self.contexts.next_line().await)
+        // Neither waiting loses a line.
+        tokio::select! {
+            biased;
+            effective = join.update() => ControlMessage::Joined(effective),
+            grants = join.changed_grants() => ControlMessage::Grants(grants),
+            message = self.contexts.next_line() => ControlMessage::Context(message),
+        }
     }
 }
 
@@ -581,7 +588,7 @@ async fn serve_connection(
                     }
                 }
                 #[cfg(test)]
-                ControlRead::Message(ControlMessage::Joined(_)) => {
+                ControlRead::Message(ControlMessage::Joined(_) | ControlMessage::Grants(_)) => {
                     break Some(&b"unexpected control message"[..]);
                 }
                 #[cfg(test)]

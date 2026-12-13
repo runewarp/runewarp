@@ -327,6 +327,54 @@ async fn the_join_acknowledgement_precedes_work_on_the_wire() {
 }
 
 #[tokio::test]
+async fn only_grants_that_are_news_to_the_endpoint_are_written() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let generation = RelayRuntimeGeneration::generate();
+    let relay = tokio::spawn(joining(relay_connection, generation));
+    let mut endpoint = raw_joining(endpoint_connection).await;
+    assert_eq!(endpoint.control.read_message().await, current(generation));
+    endpoint
+        .control
+        .write(join_line(generation, BOTH).as_bytes())
+        .await;
+    let relay = finish(relay).await;
+    relay.tunnel.admit(BOTH);
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Joined(BOTH)
+    );
+    relay.joined().await.expect("joined");
+
+    assert_eq!(relay.tunnel.restrict(BOTH), Some(BOTH));
+    assert_eq!(relay.tunnel.restrict(VISITOR), Some(VISITOR));
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Grants(VISITOR),
+        "unchanged grants say nothing"
+    );
+    // Granted again, the role waits for the offer that this invites.
+    assert_eq!(relay.tunnel.restrict(BOTH), Some(VISITOR));
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Grants(BOTH)
+    );
+    // Nor does an Endpoint miss a role that went and came back before any of it was written.
+    assert_eq!(relay.tunnel.restrict(PEER), Some(NONE));
+    assert_eq!(relay.tunnel.restrict(BOTH), Some(NONE));
+    for grants in [PEER, BOTH] {
+        assert_eq!(
+            endpoint.control.read_message().await,
+            ControlMessage::Grants(grants)
+        );
+    }
+    assert_eq!(
+        ControlMessage::Grants(VISITOR).encode(),
+        b"{\"type\":\"grants\",\"visitor\":true,\"peer\":false}\n"
+    );
+}
+
+#[tokio::test]
 async fn only_an_effective_visitor_host_offers_visitor_credit() {
     for (offer, effective) in [(PEER, PEER), (NONE, NONE), (BOTH, PEER), (VISITOR, NONE)] {
         let fixture = Fixture::new().expect("fixture");
@@ -484,8 +532,9 @@ async fn an_invalid_join_closes_the_connection_unjoined() {
     }
 }
 
+/// A later `join` offers again once the last one is acknowledged. One sooner is a duplicate.
 #[tokio::test]
-async fn a_second_join_breaks_the_protocol() {
+async fn a_join_before_the_last_is_acknowledged_breaks_the_protocol() {
     let fixture = Fixture::new().expect("fixture");
     let generation = RelayRuntimeGeneration::generate();
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
@@ -496,8 +545,6 @@ async fn a_second_join_breaks_the_protocol() {
         .write(join_line(generation, PEER).as_bytes())
         .await;
     let relay = finish(relay).await;
-    relay.tunnel.admit(PEER);
-    relay.joined().await.expect("joined is written");
     endpoint
         .control
         .write(join_line(generation, BOTH).as_bytes())
@@ -506,6 +553,7 @@ async fn a_second_join_breaks_the_protocol() {
         .await
         .expect("Relay closes");
     assert_eq!(session_code(&closed), Some(1), "{closed:?}");
+    relay.tunnel.admit(PEER);
     assert!(!relay.tunnel.accepts_peers());
 }
 
@@ -646,4 +694,47 @@ fn the_default_deadline_is_sixty_seconds() {
         TunnelTiming::default().initial_state_deadline,
         Duration::from_secs(60)
     );
+}
+
+#[tokio::test]
+async fn a_withdrawal_waits_for_a_new_offer_the_relay_has_half_of() {
+    let fixture = Fixture::new().expect("fixture");
+    let generation = RelayRuntimeGeneration::generate();
+    // Less than one `join`, so a Relay that does not read leaves the rest of it unsent.
+    let mut transport = crate::tunnel::config::server_transport_config();
+    transport.stream_receive_window(48_u32.into());
+    let mut config = fixture.server_config.clone();
+    config.transport_config(Arc::new(transport));
+    fixture.relay_endpoint.set_server_config(Some(config));
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let endpoint = attempt(
+        endpoint_connection,
+        PEER,
+        None,
+        no_credit(),
+        TunnelTiming::default(),
+    );
+    let mut relay = raw_contract_relay(relay_connection).await;
+    relay.control.send(&current(generation)).await;
+    let join = |offer| ControlMessage::Join { generation, offer };
+    assert_eq!(relay.control.read_message().await, join(PEER));
+    let joined = b"{\"type\":\"joined\",\"visitor\":false,\"peer\":true}\n";
+    relay.control.write(joined).await;
+    let endpoint = finish(endpoint).await.expect("joins");
+    let hosted = tokio::sync::watch::Sender::new(BOTH);
+    let following = tokio::spawn({
+        let (hosting, hosted) = (endpoint.hosting(), hosted.subscribe());
+        async move { hosting.follow(hosted).await }
+    });
+    sleep(Duration::from_millis(100)).await;
+
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(relay.control.read_message().await, join(BOTH));
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    finish(following).await;
+    relay.control.send(&ControlMessage::Drain).await;
+    let outcome = finish(withdrawal).await;
+    assert_eq!(outcome, crate::tunnel::WithdrawalOutcome::Confirmed);
 }

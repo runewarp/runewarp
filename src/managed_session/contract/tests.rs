@@ -42,21 +42,60 @@ enum Control {
 }
 
 #[derive(Clone, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     /// Which accepted connection carried the request.
-    connection: usize,
-    method: Method,
+    pub(crate) connection: usize,
+    pub(crate) method: Method,
     path: String,
-    headers: HeaderMap,
+    pub(crate) headers: HeaderMap,
+    /// A state document, parsed.
+    pub(crate) body: Option<serde_json::Value>,
 }
 
-struct Fixture {
+impl Seen {
+    /// The session ID this request names.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.headers.get(SESSION_HEADER)?.to_str().ok()
+    }
+}
+
+/// What Control serves: the latest snapshot, sent to every open downlink as it changes.
+#[derive(Default)]
+struct Script {
+    revision: usize,
+    input: Option<String>,
+    downlinks: Vec<mpsc::UnboundedSender<Bytes>>,
+}
+
+impl Script {
+    fn snapshot(&self, connection: usize) -> Bytes {
+        let revision = match self.input {
+            Some(_) => self.revision.to_string(),
+            None => connection.to_string(),
+        };
+        let input = self.input.as_deref().unwrap_or("{}");
+        // A long input spans lines, as each event line has its own limit.
+        let data: String = format!(r#"{{"revision":"rev-{revision}","input":{input}}}"#)
+            .lines()
+            .map(|line| format!("data: {line}\n"))
+            .collect();
+        Bytes::from(format!("event: snapshot\n{data}\n"))
+    }
+}
+
+/// A Control stand-in. Its accept loop ends when it drops.
+pub(crate) struct Fixture {
     address: ControlAddress,
     key_path: PathBuf,
     ca_path: PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// Ends every open downlink.
     end_downlinks: Arc<Notify>,
+    script: Arc<Mutex<Script>>,
+    /// State requests get no answer while this is true.
+    held: tokio::sync::watch::Sender<bool>,
+    /// Control is unreachable: connections close at once.
+    down: Arc<std::sync::atomic::AtomicBool>,
     accepting: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
@@ -68,6 +107,11 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    /// A Control that speaks the contract.
+    pub(crate) async fn speaking() -> Self {
+        Self::start(Control::New(vec![CONTRACT])).await
+    }
+
     async fn start(control: Control) -> Self {
         let key: GeneratedEndpointIdentity = crate::generate_endpoint_identity().expect("identity");
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
@@ -96,34 +140,63 @@ impl Fixture {
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let end_downlinks = Arc::new(Notify::new());
+        let script = Arc::new(Mutex::new(Script::default()));
+        let (held, holding) = tokio::sync::watch::channel(false);
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accepting = tokio::spawn({
-            let (seen, end_downlinks) = (seen.clone(), end_downlinks.clone());
+            let (seen, end_downlinks, script, down) = (
+                seen.clone(),
+                end_downlinks.clone(),
+                script.clone(),
+                down.clone(),
+            );
             async move {
                 let connections = AtomicUsize::new(0);
                 let mut serving = tokio::task::JoinSet::new();
                 while let Ok((tcp, _)) = listener.accept().await {
+                    if down.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let connection = connections.fetch_add(1, Ordering::SeqCst);
-                    let (acceptor, control, seen, end) = (
+                    let (acceptor, control, seen, end, script, holding) = (
                         acceptor.clone(),
                         control.clone(),
                         seen.clone(),
                         end_downlinks.clone(),
+                        script.clone(),
+                        holding.clone(),
                     );
                     serving.spawn(async move {
                         let Ok(tls) = acceptor.accept(tcp).await else {
                             return;
                         };
                         let service = service_fn(move |request: Request<Incoming>| {
-                            let (parts, _) = request.into_parts();
-                            let request = Seen {
-                                connection,
-                                method: parts.method,
-                                path: parts.uri.path().to_owned(),
-                                headers: parts.headers,
-                            };
-                            seen.lock().expect("seen").push(request.clone());
-                            let response = respond(&control, &request, end.clone());
-                            async move { Ok::<_, Infallible>(response) }
+                            let (control, seen, end, script, mut holding) = (
+                                control.clone(),
+                                seen.clone(),
+                                end.clone(),
+                                script.clone(),
+                                holding.clone(),
+                            );
+                            async move {
+                                let (parts, body) = request.into_parts();
+                                let body = body.collect().await.map(|body| body.to_bytes());
+                                let request = Seen {
+                                    connection,
+                                    method: parts.method,
+                                    path: parts.uri.path().to_owned(),
+                                    headers: parts.headers,
+                                    body: body
+                                        .ok()
+                                        .and_then(|body| serde_json::from_slice(&body).ok()),
+                                };
+                                seen.lock().expect("seen").push(request.clone());
+                                if request.method == Method::PUT {
+                                    let _ = holding.wait_for(|held| !held).await;
+                                }
+                                let response = respond(&control, &request, end, &script);
+                                Ok::<_, Infallible>(response)
+                            }
                         });
                         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                             .serve_connection(TokioIo::new(tls), service)
@@ -138,12 +211,56 @@ impl Fixture {
             ca_path,
             seen,
             end_downlinks,
+            script,
+            held,
+            down,
             accepting,
             _directory: directory,
         }
     }
 
-    fn session(&self, role: ManagedSessionRole) -> ManagedSession {
+    /// Serve a new revision with `input` on every open downlink and every later one.
+    pub(crate) fn publish(&self, input: &str) -> String {
+        let mut script = self.script.lock().expect("script");
+        script.revision += 1;
+        script.input = Some(input.to_owned());
+        let snapshot = script.snapshot(0);
+        script
+            .downlinks
+            .retain(|downlink| downlink.send(snapshot.clone()).is_ok());
+        format!("rev-{}", script.revision)
+    }
+
+    /// Leave state requests unanswered until `release`.
+    pub(crate) fn hold_state(&self) {
+        self.held.send_replace(true);
+    }
+
+    pub(crate) fn release_state(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Become unreachable: every downlink ends and new connections close.
+    pub(crate) fn go_down(&self) {
+        self.down.store(true, Ordering::SeqCst);
+        self.end_downlinks.notify_waiters();
+    }
+
+    pub(crate) fn come_back(&self) {
+        self.down.store(false, Ordering::SeqCst);
+    }
+
+    /// End every open downlink, so each session reconnects as a new incarnation.
+    pub(crate) fn end_downlinks(&self) {
+        self.end_downlinks.notify_waiters();
+    }
+
+    /// The state documents sent so far, in arrival order.
+    pub(crate) fn states(&self) -> Vec<Seen> {
+        self.seen(Method::PUT)
+    }
+
+    pub(crate) fn session(&self, role: ManagedSessionRole) -> ManagedSession {
         ManagedSession::new(
             self.address.clone(),
             role,
@@ -201,7 +318,12 @@ fn marked(headers: &HeaderMap) -> bool {
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Every downlink delivers a valid snapshot at once, so only the contract can hold it back.
-fn respond(control: &Control, request: &Seen, end: Arc<Notify>) -> Response<Body> {
+fn respond(
+    control: &Control,
+    request: &Seen,
+    end: Arc<Notify>,
+    script: &Mutex<Script>,
+) -> Response<Body> {
     let empty = |status| {
         Response::builder()
             .status(status)
@@ -231,17 +353,23 @@ fn respond(control: &Control, request: &Seen, end: Arc<Notify>) -> Response<Body
     for id in session_ids {
         response = response.header(SESSION_HEADER, id);
     }
-    let snapshot = format!(
-        "event: snapshot\ndata: {{\"revision\":\"rev-{}\",\"input\":{{}}}}\n\n",
-        request.connection
+    let (later, snapshots) = mpsc::unbounded_channel();
+    let first = {
+        let mut script = script.lock().expect("script");
+        script.downlinks.push(later);
+        script.snapshot(request.connection)
+    };
+    let snapshots = futures_util::stream::once(std::future::ready(first)).chain(
+        futures_util::stream::unfold(snapshots, |mut snapshots| async move {
+            let next = snapshots.recv().await?;
+            Some((next, snapshots))
+        }),
     );
-    let first = futures_util::stream::once(async move {
-        Ok::<_, Infallible>(Frame::data(Bytes::from(snapshot)))
-    });
-    let held_open = futures_util::stream::once(async move { end.notified().await })
-        .filter_map(|()| std::future::ready(None));
+    let frames = snapshots
+        .map(|snapshot| Ok::<_, Infallible>(Frame::data(snapshot)))
+        .take_until(async move { end.notified().await });
     response
-        .body(StreamBody::new(first.chain(held_open)).boxed_unsync())
+        .body(StreamBody::new(frames).boxed_unsync())
         .expect("response")
 }
 
@@ -426,7 +554,7 @@ async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
         let fixture = Fixture::start(Control::New(vec!["1"])).await;
         let _running = Running::start(fixture.session(role).with_contract());
         fixture.wait_for(Method::PUT, 1).await;
-        fixture.end_downlinks.notify_waiters();
+        fixture.end_downlinks();
         let reports = timeout(STEP, async {
             loop {
                 let reports = fixture.seen(Method::PUT);

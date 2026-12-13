@@ -3,7 +3,11 @@ mod address_controller;
 mod address_worker;
 mod assignment_convergence;
 mod config_reload;
+#[cfg(test)]
+pub(crate) mod connect;
 pub(crate) mod dial;
+#[cfg(test)]
+pub(crate) mod forwarding;
 #[cfg(test)]
 pub(crate) mod links;
 mod managed_adapter;
@@ -18,6 +22,8 @@ mod tunnel_stream;
 pub(crate) use acme_hostnames::{
     AcmeTlsConfigs, EndpointAcmeRuntimes, acme_directory_client_config, prepare_acme_hostnames,
 };
+#[cfg(test)]
+pub(crate) use address_controller::MAX_ADDRESS_WORKERS;
 pub(crate) use address_controller::StaticRelays;
 pub use address_controller::{
     AddressController, AddressControllerShutdown, AddressControllerView, AddressWorkerControl,
@@ -29,7 +35,10 @@ pub use address_worker::{
     SilentAddressWorkerHooks, run_address_worker,
 };
 #[cfg(test)]
-pub(crate) use address_worker::{wait_for_retry_delay, wait_for_shutdown};
+pub(crate) use address_worker::{
+    connected_session_until, production_address_worker_factory, wait_for_retry_delay,
+    wait_for_shutdown,
+};
 pub use assignment_convergence::EndpointAssignmentConvergence;
 pub(crate) use config_reload::EndpointConfigReloader;
 pub use managed_adapter::EndpointAssignmentAdapter;
@@ -355,7 +364,7 @@ impl Endpoint {
 
     pub async fn run(mut self) -> Result<(), quinn::ConnectionError> {
         while let Some(stream) = self.connection.accept_tunnel_stream().await {
-            self.spawn_stream_handler(stream);
+            spawn_stream_handler(&self.tunnel_stream_handler, &self.connection, stream);
         }
         Err(self.connection.closed().await)
     }
@@ -397,80 +406,97 @@ impl Endpoint {
         mut self,
         shutdown: &OrderlyShutdown,
     ) -> Result<Option<WithdrawalOutcome>, quinn::ConnectionError> {
-        // A candidate starts offering credit only once it runs, which joining decides.
-        self.connection.release_credit();
-        let closed = self.connection.closed();
-        tokio::pin!(closed);
-        let mut accepting = true;
-        let mut withdrawal = None;
-        loop {
-            let withdrawing = withdrawal.is_some();
-            let outcome = tokio::select! {
-                biased;
-                // The withdrawal observes connection loss itself, so only its result counts.
-                outcome = async {
-                    withdrawal.as_mut().expect("withdrawal started").await
-                }, if withdrawing => outcome,
-                _ = shutdown.wait_for_fast(), if withdrawing => {
-                    WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::FastShutdown)
+        run_tunnel(&mut self.connection, shutdown, |connection, stream| {
+            spawn_stream_handler(&self.tunnel_stream_handler, connection, stream);
+        })
+        .await
+    }
+}
+
+/// Run one Tunnel connection as [`EndpointClient::run_with_shutdown`] describes, giving each
+/// Visitor the Relay places on it to `on_visitor`.
+pub(crate) async fn run_tunnel(
+    connection: &mut EndpointTunnel,
+    shutdown: &OrderlyShutdown,
+    mut on_visitor: impl FnMut(&EndpointTunnel, EndpointTunnelStream),
+) -> Result<Option<WithdrawalOutcome>, quinn::ConnectionError> {
+    // A candidate starts offering credit only once it runs, which joining decides.
+    connection.release_credit();
+    let closed = connection.closed();
+    tokio::pin!(closed);
+    let mut accepting = true;
+    let mut withdrawal = None;
+    loop {
+        let withdrawing = withdrawal.is_some();
+        let outcome = tokio::select! {
+            biased;
+            // The withdrawal observes connection loss itself, so only its result counts.
+            outcome = async {
+                withdrawal.as_mut().expect("withdrawal started").await
+            }, if withdrawing => outcome,
+            _ = shutdown.wait_for_fast(), if withdrawing => {
+                WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::FastShutdown)
+            }
+            _ = async {
+                match shutdown.graceful_deadline() {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
                 }
-                _ = async {
-                    match shutdown.graceful_deadline() {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                }, if withdrawing => WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::Deadline),
-                mode = shutdown.wait_started(), if !withdrawing => {
-                    if mode == ShutdownMode::Graceful
-                        && !shutdown.graceful_shutdown_duration().is_zero()
-                    {
-                        withdrawal = Some(Box::pin(self.connection.withdrawal()));
-                        continue;
-                    }
-                    crate::runtime_log::endpoint_graceful_shutdown_closing_tunnel_connection();
-                    self.connection.close();
-                    tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
-                    return Ok(None);
-                }
-                error = &mut closed, if !withdrawing => return Err(error),
-                stream = self.connection.accept_tunnel_stream(), if accepting => {
-                    match stream {
-                        Some(stream) => self.spawn_stream_handler(stream),
-                        None => accepting = false,
-                    }
+            }, if withdrawing => WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::Deadline),
+            mode = shutdown.wait_started(), if !withdrawing => {
+                if mode == ShutdownMode::Graceful
+                    && !shutdown.graceful_shutdown_duration().is_zero()
+                {
+                    withdrawal = Some(Box::pin(connection.withdrawal()));
                     continue;
                 }
-            };
-            // A `204` already received stays confirmed even if Fast or the deadline wins while
-            // local Visitor leases drain.
-            let outcome = if self.connection.withdrawal_confirmed() {
-                WithdrawalOutcome::Confirmed
-            } else {
-                outcome
-            };
-            self.connection.close();
-            tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
-            return Ok(Some(outcome));
-        }
+                crate::runtime_log::endpoint_graceful_shutdown_closing_tunnel_connection();
+                connection.close();
+                tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
+                return Ok(None);
+            }
+            error = &mut closed, if !withdrawing => return Err(error),
+            stream = connection.accept_tunnel_stream(), if accepting => {
+                match stream {
+                    Some(stream) => on_visitor(connection, stream),
+                    None => accepting = false,
+                }
+                continue;
+            }
+        };
+        // A `204` already received stays confirmed even if Fast or the deadline wins while
+        // local Visitor leases drain.
+        let outcome = if connection.withdrawal_confirmed() {
+            WithdrawalOutcome::Confirmed
+        } else {
+            outcome
+        };
+        connection.close();
+        tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
+        return Ok(Some(outcome));
     }
+}
 
-    fn spawn_stream_handler(&self, stream: EndpointTunnelStream) {
-        #[cfg(test)]
-        crate::burst_diagnostic::ENDPOINT_STREAMS_ACCEPTED
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tunnel_stream_handler = self.tunnel_stream_handler.clone();
-        // Start at accept, so the span includes the wait for the handler task to run.
-        let trace = tunnel_stream::endpoint_visitor_span();
-        let connection_closed = self.connection.closed();
-        tokio::spawn(async move {
-            let connection_closed = async move {
-                connection_closed.await;
-            };
-            let _ = tunnel_stream_handler
-                .handle_traced(stream, trace, connection_closed)
-                .await;
-        });
-    }
+fn spawn_stream_handler(
+    handler: &TunnelConnectionStreamHandler,
+    connection: &EndpointTunnel,
+    stream: EndpointTunnelStream,
+) {
+    #[cfg(test)]
+    crate::burst_diagnostic::ENDPOINT_STREAMS_ACCEPTED
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tunnel_stream_handler = handler.clone();
+    // Start at accept, so the span includes the wait for the handler task to run.
+    let trace = tunnel_stream::endpoint_visitor_span();
+    let connection_closed = connection.closed();
+    tokio::spawn(async move {
+        let connection_closed = async move {
+            connection_closed.await;
+        };
+        let _ = tunnel_stream_handler
+            .handle_traced(stream, trace, connection_closed)
+            .await;
+    });
 }
 
 /// Wait until the peer confirms the QUIC handshake (`HANDSHAKE_DONE`) or closes the connection.

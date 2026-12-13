@@ -582,6 +582,51 @@ async fn answers_wait_for_a_caller_that_stops_reading() {
 }
 
 #[tokio::test]
+async fn a_link_revoked_before_its_answer_leaves_still_answers_and_then_closes() {
+    let (caller_key, host_key, stranger) = (key(), key(), key());
+    let harness = Harness::new(&policy(&caller_key, &host_key));
+    let mut caller = harness
+        .join_raw_with(&caller_key, NONE, Some(narrow_window()))
+        .await;
+    let mut host = harness.join_raw(&host_key, PEER).await;
+    // The caller stops reading, so the answer to its last request stays with the Relay.
+    for request in 1..=20 {
+        let open = open_line(request, &stranger, 5_000);
+        caller.wire.send(&open).await;
+    }
+    caller.wire.send(&open_line(21, &host_key, 5_000)).await;
+    host.wire.line().await;
+    host.wire.send(&accept_line(1)).await;
+    while host.wire.datagram(Duration::from_millis(5)).await.is_none() {
+        caller.wire.send_datagram(b"\x01there");
+    }
+
+    let mut revoked = policy(&caller_key, &host_key);
+    revoked[0].1 = Some(vec![stranger.endpoint_identity.clone()]);
+    let mut elsewhere = tunnel("other", None, &[&stranger], Some(&[&caller_key]));
+    elsewhere.0.public_hostnames.clear();
+    harness.replace(&[revoked[0].clone(), elsewhere]).await;
+
+    assert_eq!(host.wire.line().await, closed(1));
+    let mut answers = Vec::new();
+    for _ in 1..=20 {
+        answers.push(caller.wire.line().await);
+    }
+    answers.sort();
+    let mut expected: Vec<_> = (1..=20)
+        .map(|request| failed(request, "unavailable"))
+        .collect();
+    expected.sort();
+    assert_eq!(answers, expected);
+    // A caller takes a `close` only for a context it was told of.
+    assert_eq!(
+        caller.wire.line().await,
+        r#"{"type":"opened","request":21,"context":1}"#
+    );
+    assert_eq!(caller.wire.line().await, closed(1));
+}
+
+#[tokio::test]
 async fn a_host_that_stops_reading_times_out_without_piling_up_offers() {
     let (caller_key, host_key) = (key(), key());
     let harness = Harness::new(&policy(&caller_key, &host_key));

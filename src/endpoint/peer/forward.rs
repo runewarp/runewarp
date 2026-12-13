@@ -15,6 +15,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
+use std::future::Future;
+
+use tokio::sync::watch;
+
+use super::bindings::{Binding, Selected};
 use super::flows::FlowSender;
 use super::{
     FlowDrop, MAX_CONVERSATIONS, MESSAGE, Owned, PeerAuthenticator, PeerCounters, Refusal,
@@ -24,11 +29,36 @@ use crate::endpoint::links::Links;
 use crate::listener_socket::{DEFAULT_TCP_BACKLOG, bind_tcp_listener, bind_udp_socket};
 use crate::relay::AcceptBackoff;
 
-/// What a Forward reaches: one Service on exactly one key.
+/// What a Forward reaches: one Service on exactly the key its binding selects now.
 #[derive(Clone, Debug)]
 pub(crate) struct ForwardTarget {
-    pub(crate) peer: EndpointIdentity,
+    pub(crate) binding: Binding,
     pub(crate) service: String,
+}
+
+impl ForwardTarget {
+    /// A Forward to a literal key, which never changes.
+    pub(crate) fn pinned(peer: EndpointIdentity, service: &str) -> Self {
+        let (selected, binding) = watch::channel(Selected::Key(peer));
+        // Kept by the receiver alone, the key stays as it is.
+        drop(selected);
+        Self {
+            binding,
+            service: service.to_owned(),
+        }
+    }
+
+    /// The key to use now, and a future that resolves once the binding leaves it.
+    fn current(&self) -> Option<(EndpointIdentity, impl Future<Output = ()> + use<>)> {
+        let mut binding = self.binding.clone();
+        let key = binding.borrow_and_update().key()?.clone();
+        let moved = async move {
+            if binding.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        Some((key, moved))
+    }
 }
 
 type PeerLinks = Arc<Links<PeerAuthenticator>>;
@@ -107,13 +137,24 @@ async fn forward_tcp(
     target: ForwardTarget,
     links: PeerLinks,
 ) {
-    let Ok(link) = links.link(&target.peer).await else {
+    // A disabled or unresolved Forward closes the connection at once.
+    let Some((peer, moved)) = target.current() else {
         return;
     };
-    let Ok(flow) = link.open_tcp(&target.service).await else {
-        return;
+    let carried = async {
+        let Ok(link) = links.link(&peer).await else {
+            return;
+        };
+        let Ok(flow) = link.open_tcp(&target.service).await else {
+            return;
+        };
+        flow.proxy(tcp, &link).await;
     };
-    flow.proxy(tcp, &link).await;
+    // Leaving the key ends the flow and stops waiting for its link.
+    tokio::select! {
+        () = carried => {}
+        () = moved => {}
+    }
 }
 
 /// A UDP Forward. Dropping it closes the socket and every conversation.
@@ -265,7 +306,23 @@ impl Forward {
     }
 
     async fn carry(&self, source: SocketAddr, generation: u64, first: Vec<u8>) {
-        let Ok(link) = self.links.link(&self.target.peer).await else {
+        let Some((peer, moved)) = self.target.current() else {
+            return;
+        };
+        tokio::select! {
+            () = self.converse_with(&peer, source, generation, first) => {}
+            () = moved => {}
+        }
+    }
+
+    async fn converse_with(
+        &self,
+        peer: &EndpointIdentity,
+        source: SocketAddr,
+        generation: u64,
+        first: Vec<u8>,
+    ) {
+        let Ok(link) = self.links.link(peer).await else {
             return;
         };
         let opened = link

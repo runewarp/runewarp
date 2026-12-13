@@ -14,7 +14,7 @@ use super::admission::{LinkPermits, RelayAdmissionPolicy};
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
 use super::tunnel_router::TunnelRouter;
 use crate::EndpointIdentity;
-use crate::tunnel::{Contexts, HostLeg, LinkRefusal, LinkRequest, OpenContextError};
+use crate::tunnel::{Contexts, HostLeg, LegCharge, LinkRefusal, LinkRequest, OpenContextError};
 
 /// Answer every link that `caller` asks for on one joined connection, until that ends.
 pub(super) async fn serve_links(
@@ -52,6 +52,10 @@ async fn admit(
     caller: &EndpointIdentity,
     request: &LinkRequest,
 ) -> Result<(SelectedTunnelConnection, LinkPermits), LinkRefusal> {
+    // A draining Relay asks no host: the link could not commit.
+    if !router.admits_new_visitor_work() {
+        return Err(LinkRefusal::Unavailable);
+    }
     let host = match router.callable_pool(caller, request.target()).await {
         Some(pool) => pool.select_host(request.target()).await,
         None => None,
@@ -143,17 +147,17 @@ impl Setup {
         let Accepted { host, leg, load } = accepted;
         // Held throughout: a policy change comes before this and is seen, or finds the link made.
         let (_pools, snapshot) = self.router.pools_and_authorization().await;
-        let _placing = self
-            .router
-            .begin_active_visitor_admission()
-            .ok_or(LinkRefusal::Unavailable)?;
         let allowed = snapshot
             .tunnel_index_for_endpoint_identity(self.request.target())
             .is_some_and(|index| snapshot.allows_caller(index, &self.caller));
         if !allowed || !host.connection().accepts_peers() {
             return Err(LinkRefusal::Unavailable);
         }
-        self.request.commit(leg, Arc::new((permits.link, load)))
+        // Charged before the link exists, so a drain that seals placement in between counts it.
+        let legs = self.router.charge_link().ok_or(LinkRefusal::Unavailable)?;
+        let legs = legs.map(|leg| Box::new(leg) as LegCharge);
+        self.request
+            .commit(leg, Arc::new((permits.link, load)), legs)
     }
 }
 

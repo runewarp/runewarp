@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
+use futures_util::FutureExt as _;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
@@ -31,6 +32,12 @@ const CLOSE_IDLE: u32 = 2;
 
 /// Closes a link whose setup was given up, or that was set up for nothing.
 const CLOSE_ABANDONED: u32 = 3;
+
+/// Closes a hosted link whose caller no Service admits any more.
+const CLOSE_REVOKED: u32 = 4;
+
+/// Closes a link that carries nothing on a Tunnel connection this side withdrew.
+const CLOSE_WITHDRAWN: u32 = 5;
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -138,6 +145,7 @@ impl PeerAuthenticator {
             proofs: watch::Sender::new(0),
             flows: Mutex::new(FlowTable::default()),
             activity: Activity::new(),
+            sealed: peer.sealed.clone(),
             wake: Notify::new(),
         });
         // Not an owned task: it runs until the link ends, whoever still holds it.
@@ -224,6 +232,8 @@ pub(super) struct LinkShared {
     flows: Mutex<FlowTable>,
     /// When the last flow ended, for an empty link's idle expiry.
     activity: Activity,
+    /// True once the Tunnel connection below was withdrawn.
+    sealed: watch::Receiver<bool>,
     wake: Notify,
 }
 
@@ -250,6 +260,12 @@ impl LinkShared {
 
     pub(super) fn health(&self) -> Health {
         *self.health.borrow()
+    }
+
+    /// Whether this side withdrew the connection below. The link then takes no more flows and
+    /// closes with its last one.
+    pub(super) fn is_withdrawn(&self) -> bool {
+        *self.sealed.borrow()
     }
 
     pub(super) fn accepts_flows(&self) -> bool {
@@ -415,7 +431,7 @@ impl PeerLink {
     async fn open(&self, transport: Transport, service: &str) -> Result<OpenedFlow, FlowError> {
         let header = flows::header(transport, service).ok_or(FlowError::Refused)?;
         self.usable().await?;
-        let place = FlowPlace::take(&self.0, MAX_FLOWS).ok_or(FlowError::Busy)?;
+        let place = FlowPlace::take(&self.0, MAX_FLOWS)?;
         let (mut send, recv) = self
             .0
             .session
@@ -496,10 +512,21 @@ impl Driver {
         let (session, connection) = (shared.session.clone(), shared.connection.clone());
         let mut ended = self.peer.ended.clone();
         let undersized = self.peer.undersized.clone();
+        let mut sealed = self.peer.sealed.clone();
         let mut code = 0;
+        let shut_out = match &self.services {
+            Some(services) => services.shut_out(&shared.peer).boxed(),
+            None => std::future::pending().boxed(),
+        };
+        tokio::pin!(shut_out);
         loop {
             let now = Instant::now();
+            let withdrawn = shared.is_withdrawn();
             let active = shared.flows().open() > 0;
+            if withdrawn && !active {
+                code = CLOSE_WITHDRAWN;
+                break;
+            }
             {
                 let mut checks = shared.checks();
                 let step = checks.poll(now, active);
@@ -525,6 +552,11 @@ impl Driver {
             tokio::select! {
                 _ = connection.closed() => break,
                 _ = ended.wait_for(|ended| *ended) => break,
+                _ = sealed.wait_for(|sealed| *sealed), if !withdrawn => {}
+                () = &mut shut_out => {
+                    code = CLOSE_REVOKED;
+                    break;
+                }
                 () = undersized.notified() => {
                     let mut checks = shared.checks();
                     let step = checks.undersized(Instant::now());

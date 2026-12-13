@@ -98,7 +98,39 @@ struct ActiveVisitorWorkState {
 struct ActiveVisitorWorkSet {
     work: HashMap<u64, ActiveVisitorWorkRecord>,
     pending_admissions: usize,
+    /// Legs of committed links, two for each, until each leg retires.
+    #[cfg(test)]
+    link_legs: usize,
     sealed: bool,
+}
+
+impl ActiveVisitorWorkSet {
+    /// Placed work that has not ended.
+    fn in_flight(&self) -> usize {
+        let in_flight = self.work.len();
+        #[cfg(test)]
+        let in_flight = in_flight + self.link_legs;
+        in_flight
+    }
+}
+
+/// One leg of a link as placed work. Dropping it returns the charge.
+#[cfg(test)]
+pub(super) struct LinkLegCharge(Arc<ActiveVisitorWorkState>);
+
+#[cfg(test)]
+impl Drop for LinkLegCharge {
+    fn drop(&mut self) {
+        let mut inner = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.link_legs -= 1;
+        drop(inner);
+        self.0.quiescent.notify_waiters();
+        self.0.reported_state_changed.notify_one();
+    }
 }
 
 pub(super) struct ActiveVisitorAdmission {
@@ -252,6 +284,24 @@ impl TunnelRouter {
         self.begin_active_visitor_admission().is_some()
     }
 
+    /// Charge both legs of a link that is about to commit, the caller's first. `None` once
+    /// placement is sealed: what the seal finds charged is all that can still commit.
+    #[cfg(test)]
+    pub(super) fn charge_link(&self) -> Option<[LinkLegCharge; 2]> {
+        let mut inner = self
+            .visitor_work
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.sealed {
+            return None;
+        }
+        inner.link_legs += 2;
+        drop(inner);
+        self.visitor_work.reported_state_changed.notify_one();
+        Some([(); 2].map(|()| LinkLegCharge(self.visitor_work.clone())))
+    }
+
     pub(super) fn begin_active_visitor_admission(&self) -> Option<ActiveVisitorAdmission> {
         let mut inner = self
             .visitor_work
@@ -309,6 +359,8 @@ impl TunnelRouter {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
                     pending_admissions: 0,
+                    #[cfg(test)]
+                    link_legs: 0,
                     sealed: false,
                 }),
                 quiescent: Notify::new(),
@@ -384,6 +436,8 @@ impl TunnelRouter {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
                     pending_admissions: 0,
+                    #[cfg(test)]
+                    link_legs: 0,
                     sealed: false,
                 }),
                 quiescent: Notify::new(),
@@ -501,6 +555,11 @@ impl TunnelRouter {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.authorization.commit(prepared)
         };
+        // In the same step, under the same lock as link commits: nothing the old policy allowed
+        // and the new one does not outlives this commit. First, while every connection is still
+        // in its pool: one that closes below may leave it at any time.
+        #[cfg(test)]
+        self.revoke_calls(&pools, &next).await;
 
         let removed_identities = previous
             .trusted_endpoint_identities()
@@ -678,6 +737,26 @@ impl TunnelRouter {
             .map_err(JoinRefusal::Saturated)?;
         connection.admit(crate::tunnel::Availability::default());
         Ok(())
+    }
+
+    /// End every link and link request whose caller may no longer call its target under `next`.
+    #[cfg(test)]
+    async fn revoke_calls(&self, pools: &[TunnelPool], next: &AuthorizationSnapshot) {
+        for pool in pools.iter().chain([&self.callers]) {
+            for connection in pool.connections().await {
+                let caller = connection.endpoint_identity();
+                connection.contexts().revoke_calls(|target| {
+                    next.tunnel_index_for_endpoint_identity(target)
+                        .is_some_and(|index| next.allows_caller(index, caller))
+                });
+            }
+        }
+    }
+
+    /// Joined connections that host nothing.
+    #[cfg(test)]
+    pub(super) fn callers(&self) -> &TunnelPool {
+        &self.callers
     }
 
     /// The pools with the policy they were built for. The guard keeps both current.
@@ -986,8 +1065,7 @@ impl TunnelRouter {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .work
-            .len()
+            .in_flight()
     }
 
     /// Each authorized Managed Tunnel ID with its number of open Tunnel connections that have
@@ -1019,7 +1097,7 @@ impl TunnelRouter {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !inner.work.is_empty() || inner.pending_admissions > 0
+        inner.in_flight() > 0 || inner.pending_admissions > 0
     }
 
     pub(crate) async fn wait_quiescent(&self) {
@@ -1033,7 +1111,7 @@ impl TunnelRouter {
                     .inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                inner.work.is_empty() && inner.pending_admissions == 0
+                inner.in_flight() == 0 && inner.pending_admissions == 0
             };
             if quiescent {
                 return;

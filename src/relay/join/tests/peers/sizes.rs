@@ -1,7 +1,5 @@
 //! Full-size messages across every send a link takes, and the paths that cannot carry them.
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 
 use super::*;
@@ -212,13 +210,7 @@ async fn a_wider_path_still_carries_nothing_above_the_proven_link_packet() {
     assert_eq!(largest, Some(LINK_PACKET));
     assert!(!watching.is_finished(), "health changed");
     watching.abort();
-    assert_eq!(
-        pair.caller
-            .counters
-            .retired_undersized
-            .load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(pair.caller.counters.retired_undersized(), 0);
 }
 
 /// A path whose links take at most `limit` UDP payload bytes, as the IPv6 minimum MTU leaves 1,232.

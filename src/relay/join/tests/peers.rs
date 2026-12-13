@@ -138,6 +138,7 @@ impl Node {
             PeerAuthenticator::caller(endpoint.clone(), setup.timing, counters.clone()),
             Arc::new(Semaphore::new(MAX_LINK_HANDSHAKES)),
             LINK_SETUP_BUDGET,
+            counters.setups.clone(),
         );
         let host = Arc::new(PeerAuthenticator::host(
             endpoint.clone(),

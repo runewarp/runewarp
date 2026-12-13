@@ -20,3 +20,9 @@ The change is a hard break in the v0.4 lockstep release, with no dual parsing, a
 - A `tcp://` Service without `visitor-tls` passes TLS through, so a plain-HTTP backend must set `visitor-tls = "terminate"`.
 - The Catch-all can only pass TLS through, since terminating needs a certificate for each hostname.
 - `"*"` is checked before the hostname parser, so it can never be read as a malformed wildcard, and it must be the only entry in its list.
+
+## Amendment, 14 December 2026
+
+Forward mode adds a second audience to a Service, so `visitor-hostnames` is no longer always required. A Service needs `visitor-hostnames`, `allow-peers` or both. A Service with `allow-peers` has a `name`, required exactly then, which peers use to reach it. A peer-only Service has no Visitor TLS and no Visitor routing, and an omitted `visitor-hostnames` still never means the Catch-all.
+
+`udp://` is no longer reserved only for Public QUIC: a Service for peers may list one `tcp://` and one `udp://` backend, as may a Forward's `listen`. Visitor routing still needs a TCP backend, and there is still no public UDP listener. `--service` reads an item that starts with a URL as peer-only, such as `tcp://127.0.0.1:22,name=ssh,allow-peers=laptop`.

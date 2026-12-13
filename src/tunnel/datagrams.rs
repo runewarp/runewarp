@@ -10,8 +10,10 @@
 //! link's other connection, changing only its context ID. [`links`] sets those links up.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -26,6 +28,7 @@ use super::context::{
 use super::pacer::{DatagramPacer, PathEstimate};
 use super::relay::VisitorWork;
 use crate::EndpointIdentity;
+use crate::metrics::{LabelledCounter, label_enum};
 
 mod links;
 
@@ -45,27 +48,25 @@ const NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// to the pacer so that many tiny packets cannot outrun it.
 const FRAME_OVERHEAD: usize = 4;
 
+label_enum!(
 /// Why a datagram was dropped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DatagramDrop {
+DatagramDrop, "reason", {
     /// Sending: larger than the connection carries whole now. There is no fragmentation.
-    Oversized,
+    Oversized => "oversized",
     /// Sending: over the paced rate, or the send buffer is full.
-    Excess,
+    Excess => "excess",
     /// Sending: the context or the connection has ended. Receiving: the context ID was skipped,
     /// refused or closed.
-    Retired,
-    /// Receiving: another session, or no valid context ID.
-    Malformed,
+    Retired => "retired",
+    /// Receiving: another session, no valid context ID, or a link packet not in its one form.
+    Malformed => "malformed",
     /// Receiving: a context ID that was never announced.
-    Unknown,
+    Unknown => "unknown",
     /// Receiving: the context is offered but not yet accepted.
-    Pending,
-    /// Receiving: the context's reader is behind.
-    Overrun,
-}
-
-const DROP_REASONS: usize = DatagramDrop::Overrun as usize + 1;
+    Pending => "pending",
+    /// Receiving: the context's reader, or the links' shared one, is behind.
+    Overrun => "overrun",
+});
 
 /// Why a context did not open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +127,10 @@ pub(crate) struct Contexts {
     /// How many [`DatagramDrop::Excess`] drops the pacer refused, rather than a full send buffer.
     #[cfg(test)]
     paced: AtomicU64,
-    drops: [AtomicU64; DROP_REASONS],
+    #[cfg(test)]
+    drops: LabelledCounter<DatagramDrop>,
+    /// This process's counters, which this connection's drops add to once it carries links.
+    process_drops: OnceLock<LabelledCounter<DatagramDrop>>,
 }
 
 struct Table {
@@ -340,7 +344,9 @@ impl Contexts {
             discard_above: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             paced: AtomicU64::new(0),
-            drops: Default::default(),
+            #[cfg(test)]
+            drops: LabelledCounter::default(),
+            process_drops: OnceLock::new(),
         });
         // Not an owned task: it ends with the connection, which every Tunnel handle closes on
         // drop, and must outlive the handle to end the contexts others still hold.
@@ -700,11 +706,20 @@ impl Contexts {
     /// Datagrams dropped so far for `reason`.
     #[cfg(test)]
     pub(crate) fn dropped(&self, reason: DatagramDrop) -> u64 {
-        self.drops[reason as usize].load(Ordering::Relaxed)
+        self.drops.get(reason).get()
+    }
+
+    /// Add this connection's drops from now on to `drops` too.
+    pub(crate) fn count_drops_in(&self, drops: LabelledCounter<DatagramDrop>) {
+        let _ = self.process_drops.set(drops);
     }
 
     fn drop_for(&self, reason: DatagramDrop) -> DatagramDrop {
-        self.drops[reason as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.drops.inc(reason);
+        if let Some(drops) = self.process_drops.get() {
+            drops.inc(reason);
+        }
         reason
     }
 
@@ -927,6 +942,11 @@ impl DatagramContext {
     #[cfg(test)]
     pub(crate) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
         self.contexts.send(self.id, packet)
+    }
+
+    /// Count a packet that [`Self::recv`] gave and its reader then dropped.
+    pub(crate) fn drop_received(&self, reason: DatagramDrop) {
+        self.contexts.drop_for(reason);
     }
 
     pub(crate) fn sender(&self) -> ContextSender {

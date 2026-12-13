@@ -11,6 +11,7 @@ use tokio::time::{sleep_until, timeout_at};
 use super::*;
 use crate::endpoint::connect::{Call, CallError, CallRelays, Dial, Joined, call};
 use crate::endpoint::peer::{REFUSED, Selected};
+use crate::tunnel::LinkRefusal;
 
 /// How each address behaves for the call.
 enum Behind {
@@ -237,7 +238,7 @@ async fn no_address_or_none_that_works_ends_the_call_at_once() {
     let none = Dialer::new(&world, Vec::new());
     let started = Instant::now();
     let failed = call(assigned(&[]), world.pin(), "ssh", &none, world.caller()).await;
-    assert_eq!(failed.err(), Some(CallError::Exhausted));
+    assert_eq!(failed.err(), Some(CallError::Exhausted(None)));
     assert!(none.dials().is_empty());
 
     let refusing = Dialer::new(
@@ -253,7 +254,7 @@ async fn no_address_or_none_that_works_ends_the_call_at_once() {
         world.caller(),
     )
     .await;
-    assert_eq!(failed.err(), Some(CallError::Exhausted));
+    assert_eq!(failed.err(), Some(CallError::Exhausted(None)));
     assert_eq!(
         refusing.dials(),
         ["b.test", "a.test"],
@@ -292,6 +293,33 @@ async fn a_failed_link_closes_its_connection_before_the_next_address() {
 }
 
 #[tokio::test]
+async fn an_exhausted_call_names_the_most_telling_reason() {
+    // Both Relays answer, and home is on neither.
+    let world = World::start(&[]).await;
+    let dialer = Dialer::new(
+        &world,
+        vec![
+            ("a.test", Behind::Relay(1)),
+            ("b.test", Behind::Relay(2)),
+            ("c.test", Behind::Refused),
+        ],
+    );
+    let failed = call(
+        assigned(&["a.test", "b.test", "c.test"]),
+        world.pin(),
+        "ssh",
+        &dialer,
+        world.caller(),
+    )
+    .await;
+    assert_eq!(
+        failed.err(),
+        Some(CallError::Exhausted(Some(LinkRefusal::Unavailable)))
+    );
+    assert_eq!(dialer.dials(), ["a.test", "b.test", "c.test"]);
+}
+
+#[tokio::test]
 async fn an_attempt_with_another_address_after_it_gets_half_the_budget() {
     let world = World::start(&[1]).await;
     let dialer = Dialer::new(
@@ -327,7 +355,7 @@ async fn an_attempt_with_another_address_after_it_gets_half_the_budget() {
         world.caller(),
     )
     .await;
-    assert_eq!(failed.err(), Some(CallError::Exhausted));
+    assert_eq!(failed.err(), Some(CallError::Exhausted(None)));
     let taken = started.elapsed();
     assert!(
         taken >= LINK_SETUP_BUDGET && taken < LINK_SETUP_BUDGET + BRIEF,
@@ -492,7 +520,10 @@ async fn a_call_that_began_to_open_its_flow_is_never_tried_elsewhere() {
     );
 
     let outcome = opened.expect("within the one budget");
-    assert_eq!(outcome.err(), Some(CallError::Exhausted));
+    assert_eq!(
+        outcome.err(),
+        Some(CallError::Exhausted(Some(LinkRefusal::Timeout)))
+    );
     assert!(started.elapsed() < LINK_SETUP_BUDGET + BRIEF);
     assert_eq!(dialer.dials(), ["a.test"]);
     assert_eq!(world.ssh.accepted(), 0);

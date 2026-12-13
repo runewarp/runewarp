@@ -114,6 +114,37 @@ async fn wait_for_fast_shutdown_signal() -> io::Result<ShutdownSignalEvent> {
     }
 }
 
+/// Resolves on the first signal that ends `runewarp connect`. SIGHUP is one: ssh sends it to its
+/// ProxyCommand, and a call has no configuration to reload.
+fn call_interrupted() -> io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut quit = signal(SignalKind::quit())?;
+        Ok(async move {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = quit.recv() => {}
+            }
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending().await
+            }
+        })
+    }
+}
+
 type CommandResult = Result<(), Box<dyn Error>>;
 
 #[cfg(test)]

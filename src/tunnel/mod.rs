@@ -5,7 +5,7 @@
 //!
 //! - ALPN `h3` with a required, pinned Endpoint identity certificate and no application 0-RTT;
 //! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0), offering
-//!   exactly the WebTransport subprotocol [`TUNNEL_CONTRACT`], which the Relay must select; no
+//!   exactly the WebTransport subprotocol `runewarp-tunnel.1`, which the Relay must select; no
 //!   other HTTP/3 request is served;
 //! - every WebTransport stream starts with a QUIC varint kind: the one Endpoint-opened Tunnel
 //!   control stream carries JSON Lines `snapshot`, `join`, `joined`, `grants`, link context,
@@ -48,11 +48,9 @@ pub use config::{
     make_relay_tunnel_h3_config_with_resolver,
 };
 pub(crate) use context::{LINK_PACKET, LinkRefusal};
-#[cfg(test)]
-pub(crate) use datagrams::DatagramDrop;
 pub(crate) use datagrams::{
-    ContextOffer, ContextSender, Contexts, DatagramContext, HostLeg, LINK_SETUP_BUDGET, LegCharge,
-    LinkRequest, OpenContextError,
+    ContextOffer, ContextSender, Contexts, DatagramContext, DatagramDrop, HostLeg,
+    LINK_SETUP_BUDGET, LegCharge, LinkRequest, OpenContextError,
 };
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,

@@ -82,6 +82,9 @@ pub(crate) async fn join_connection(
         .await
         .map_err(JoinRefusal::Failed)?;
     let tunnel = router.join(joining).await?;
+    tunnel
+        .contexts()
+        .count_drops_in(router.metrics().link_packets_dropped());
     tokio::spawn(serve_offers(router.clone(), tunnel.clone()));
     tokio::spawn(super::links::serve_links(
         router.clone(),

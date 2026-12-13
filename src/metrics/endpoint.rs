@@ -11,9 +11,8 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
 use super::relay::{LATENCY_BUCKETS, label_enum};
-use super::{
-    AtomicHistogram, LabelValue, LabelledCounter, RuntimeIdentity, encode_counter, encode_gauge,
-};
+use super::{AtomicHistogram, LabelledCounter, RuntimeIdentity, encode_counter, encode_gauge};
+use crate::endpoint::peer::PeerCounters;
 
 label_enum!(EndpointTunnelAttemptOutcome, "outcome", {
     Connected => "connected",
@@ -51,6 +50,7 @@ struct Inner {
     backend_connect_failures: Counter,
     backend_bytes: LabelledCounter<BackendDirection>,
     config_reloads: LabelledCounter<crate::ConfigReloadOutcome>,
+    peers: Arc<PeerCounters>,
 }
 
 /// Visitor credit state across every Tunnel connection of one Endpoint instance.
@@ -91,6 +91,7 @@ impl EndpointMetrics {
             backend_connect_failures: Counter::default(),
             backend_bytes: LabelledCounter::default(),
             config_reloads: LabelledCounter::default(),
+            peers: Arc::default(),
         }))
     }
 
@@ -119,6 +120,11 @@ impl EndpointMetrics {
     /// Counter for bytes moved through the backend socket in `direction`.
     pub(crate) fn backend_bytes(&self, direction: BackendDirection) -> Counter {
         self.0.backend_bytes.get(direction)
+    }
+
+    /// The counters every peer link of this process adds to.
+    pub(crate) fn peer_counters(&self) -> Arc<PeerCounters> {
+        self.0.peers.clone()
     }
 
     pub(crate) fn collector(&self) -> Arc<dyn Collector> {
@@ -241,6 +247,36 @@ impl Collector for Inner {
             e,
             "runewarp_endpoint_config_reloads",
             "Config reloads requested by SIGHUP, by outcome.",
+        )?;
+        self.peers.setups.encode(
+            e,
+            "runewarp_endpoint_peer_link_setups",
+            "Links this Endpoint tried to set up for its Forwards, by outcome.",
+        )?;
+        self.peers.refusals.encode(
+            e,
+            "runewarp_endpoint_peer_flows_refused",
+            "Flows a peer link refused, by reason, as the refusing side counts them.",
+        )?;
+        self.peers.drops.encode(
+            e,
+            "runewarp_endpoint_peer_messages_dropped",
+            "UDP messages dropped between a peer link and its flows, by reason.",
+        )?;
+        self.peers.events.encode(
+            e,
+            "runewarp_endpoint_peer_check_events",
+            "Size checks of peer links, by event.",
+        )?;
+        self.peers.checks.encode(
+            e,
+            "runewarp_endpoint_peer_checks_dropped",
+            "Size-check messages of peer links that did nothing, by reason.",
+        )?;
+        self.peers.packets.encode(
+            e,
+            "runewarp_endpoint_link_packets_dropped",
+            "Link packets dropped on this Endpoint's Tunnel connections, by reason.",
         )
     }
 }
@@ -271,6 +307,12 @@ mod tests {
                 "runewarp_endpoint_backend_connect_failures",
                 "runewarp_endpoint_backend_bytes",
                 "runewarp_endpoint_config_reloads",
+                "runewarp_endpoint_peer_link_setups",
+                "runewarp_endpoint_peer_flows_refused",
+                "runewarp_endpoint_peer_messages_dropped",
+                "runewarp_endpoint_peer_check_events",
+                "runewarp_endpoint_peer_checks_dropped",
+                "runewarp_endpoint_link_packets_dropped",
             ]
         );
         assert_eq!(
@@ -395,6 +437,76 @@ mod tests {
         assert_eq!(sample(&metrics.render(), series), Some(1.0));
         drop(second);
         assert_eq!(sample(&metrics.render(), series), Some(0.0));
+    }
+
+    #[test]
+    fn peer_series_expose_exactly_their_code_enumerated_values() {
+        let text = EndpointMetrics::new(false).render();
+        for (series, key, values) in [
+            (
+                "runewarp_endpoint_peer_link_setups_total",
+                "outcome",
+                &[
+                    "ready",
+                    "unavailable",
+                    "timeout",
+                    "busy",
+                    "too_small",
+                    "mismatch",
+                ][..],
+            ),
+            (
+                "runewarp_endpoint_peer_flows_refused_total",
+                "reason",
+                &[
+                    "unknown_service",
+                    "denied",
+                    "missing_transport",
+                    "header",
+                    "unready",
+                    "busy",
+                    "backend",
+                    "revoked",
+                ],
+            ),
+            (
+                "runewarp_endpoint_peer_messages_dropped_total",
+                "reason",
+                &[
+                    "early",
+                    "late",
+                    "oversized",
+                    "pending",
+                    "overrun",
+                    "malformed",
+                ],
+            ),
+            (
+                "runewarp_endpoint_peer_check_events_total",
+                "event",
+                &["sent", "unanswered", "recovering", "retired"],
+            ),
+            (
+                "runewarp_endpoint_peer_checks_dropped_total",
+                "reason",
+                &["stale", "excess", "unsent"],
+            ),
+            (
+                "runewarp_endpoint_link_packets_dropped_total",
+                "reason",
+                &[
+                    "oversized",
+                    "excess",
+                    "retired",
+                    "malformed",
+                    "unknown",
+                    "pending",
+                    "overrun",
+                ],
+            ),
+        ] {
+            assert_eq!(label_values(&text, series, key), values, "{series}");
+        }
     }
 
     #[test]

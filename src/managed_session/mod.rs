@@ -33,6 +33,7 @@ pub use limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 pub use role::ManagedSessionRole;
 pub use session::{ManagedSession, ManagedSessionEvent};
 pub use state::{RoleState, StateFields};
+pub(crate) use timing::FIRST_SNAPSHOT_DEADLINE;
 pub use tls::{
     ControlRoleIdentityMaterial, ControlTlsMaterialError, SessionMaterial, TrustLoadError,
 };

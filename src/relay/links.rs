@@ -14,6 +14,7 @@ use super::admission::{LinkPermits, RelayAdmissionPolicy};
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
 use super::tunnel_router::TunnelRouter;
 use crate::EndpointIdentity;
+use crate::metrics::LinkOutcome;
 use crate::tunnel::{Contexts, HostLeg, LegCharge, LinkRefusal, LinkRequest, OpenContextError};
 
 /// Answer every link that `caller` asks for on one joined connection, until that ends.
@@ -40,7 +41,10 @@ pub(super) async fn serve_links(
                 };
                 setups.spawn(setup.run(host, permits));
             }
-            Err(refusal) => request.fail(refusal),
+            Err(refusal) => {
+                router.metrics().link_request_answered(refusal);
+                request.fail(refusal);
+            }
         }
     }
 }
@@ -75,8 +79,15 @@ struct Setup {
 
 impl Setup {
     async fn run(mut self, host: SelectedTunnelConnection, permits: LinkPermits) {
-        if let Err(refusal) = self.place(host, permits).await {
-            self.request.fail(refusal);
+        match self.place(host, permits).await {
+            Ok(()) => self
+                .router
+                .metrics()
+                .link_request_answered(LinkOutcome::Opened),
+            Err(refusal) => {
+                self.router.metrics().link_request_answered(refusal);
+                self.request.fail(refusal);
+            }
         }
     }
 

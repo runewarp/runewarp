@@ -12,6 +12,7 @@ use crate::endpoint::links::{
     MAX_LINK_HANDSHAKES, host_links,
 };
 use crate::endpoint::peer::Retire as _;
+use crate::metrics::LabelledCounter;
 
 /// How one end behaves once a link is open.
 #[derive(Clone)]
@@ -192,6 +193,7 @@ impl Caller {
             Witness::Caller(abandoned.clone()),
             Arc::new(Semaphore::new(handshakes)),
             budget,
+            LabelledCounter::default(),
         );
         Self {
             key: key.clone(),

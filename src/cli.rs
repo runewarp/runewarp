@@ -26,13 +26,15 @@ Examples:
   runewarp run --relays relay.example.com --service '*=tcp://127.0.0.1:443'
   RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES='*=tcp://127.0.0.1:443' runewarp run
 
---service takes HOST[,HOST...]=TARGET[,key=value...]. The hostnames are visitor-hostnames and
-TARGET is tcp://HOST:PORT. Options are [[service]] keys: visitor-tls (passthrough, the default,
-or terminate: Runewarp terminates TLS and forwards plaintext TCP), proxy-protocol, cert-file,
-key-file. '*=TARGET' is the Catch-all Service: at most one, passthrough only, receiving
-hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'.
-RUNEWARP_SERVICES takes the same items separated by spaces or newlines. A Service for peers
-names itself: tcp://127.0.0.1:22,name=ssh,allow-peers=laptop takes no hostnames.
+--service takes HOST[,HOST...]=TARGET[,TARGET][,key=value...]. The hostnames are
+visitor-hostnames and TARGET is tcp://HOST:PORT, plus udp://HOST:PORT for a Service peers use.
+Options are [[service]] keys: name, allow-peers, visitor-tls (passthrough, the default, or
+terminate: Runewarp terminates TLS and forwards plaintext TCP), visitor-tcp-proxy-protocol,
+cert-file, key-file. '*=TARGET' is the Catch-all Service: at most one, passthrough only, receiving
+hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'. An item
+that starts with a URL is for peers only and takes no hostnames:
+'tcp://127.0.0.1:22,name=ssh,allow-peers=laptop'.
+RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 
 --forward takes LISTEN[,LISTEN]=PEER/SERVICE: a local tcp:// or udp:// listener (localhost by
 default) that reaches a peer's Service. --peer takes NAME=IDENTITY and names a peer's key.
@@ -65,8 +67,9 @@ Examples:
 
 --tunnel takes HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]: the Public hostnames
 (visitor-hostnames), then the authorized Endpoint identities (allow-hosts, from runewarp identity
-show). Options are [[tunnel]] keys: http-redirect, visitor-networks. Quote wildcard hostnames,
-e.g. '*.example.com'.
+show). Options are [[tunnel]] keys: allow-peers, http-redirect, visitor-networks. An item that
+starts with an identity admits peers only and needs allow-peers:
+\"$ENDPOINT,allow-peers=$CALLER\". Quote wildcard hostnames, e.g. '*.example.com'.
 RUNEWARP_RELAY_TUNNELS takes the same items separated by spaces or newlines.
 
 Every other flag is a relay.toml key: nested keys join with -, lists take one comma-separated

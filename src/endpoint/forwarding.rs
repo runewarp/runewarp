@@ -13,8 +13,10 @@ use super::peer::{
     PeerTiming, ReloadError, ServiceConfig, Services, SharedEndpoint,
 };
 use crate::config::peers::ForwardConfig;
+use crate::metrics::LabelledCounter;
 use crate::tunnel::{
-    Availability, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET, WithdrawalOutcome,
+    Availability, DatagramDrop, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET,
+    WithdrawalOutcome,
 };
 use crate::{EndpointConfig, EndpointIdentity, OrderlyShutdown, RelayAddress};
 
@@ -56,14 +58,14 @@ pub(crate) struct Peering {
 
 impl Peering {
     /// Start from `config` with this process's identity. Forwards and peer Services together may
-    /// hold `descriptors` sockets at once.
+    /// hold `descriptors` sockets at once, and every link adds to `counters`.
     pub(crate) fn start(
         config: &EndpointConfig,
         credentials: Credentials,
         descriptors: usize,
+        counters: Arc<PeerCounters>,
     ) -> io::Result<Self> {
         let endpoint = SharedEndpoint::new(credentials, LinkTransport::default())?;
-        let counters = Arc::new(PeerCounters::default());
         let descriptors = Arc::new(Semaphore::new(descriptors));
         let forwarding = Forwarding::start(
             &endpoint,
@@ -105,6 +107,7 @@ pub(crate) struct Forwarding {
     services: Arc<Services>,
     handshakes: Arc<Semaphore>,
     offer: watch::Sender<Availability>,
+    packet_drops: LabelledCounter<DatagramDrop>,
 }
 
 impl Forwarding {
@@ -127,6 +130,7 @@ impl Forwarding {
             caller,
             handshakes.clone(),
             LINK_SETUP_BUDGET,
+            counters.setups.clone(),
         );
         let bindings = Bindings::start(
             config.pins.clone(),
@@ -145,6 +149,7 @@ impl Forwarding {
             services,
             handshakes,
             offer: watch::Sender::new(Availability::default()),
+            packet_drops: counters.packets.clone(),
         };
         forwarding.reload(config)?;
         Ok(forwarding)
@@ -200,6 +205,7 @@ impl Forwarding {
         on_visitor: impl FnMut(&EndpointTunnel, EndpointTunnelStream),
     ) -> Result<Option<WithdrawalOutcome>, quinn::ConnectionError> {
         let (hosting, contexts) = (tunnel.hosting(), tunnel.contexts());
+        contexts.count_drops_in(self.packet_drops.clone());
         let _joined = self.relays.join(
             address,
             tunnel.relay_generation(),

@@ -305,9 +305,10 @@ pub(crate) struct TcpFlow {
 }
 
 impl TcpFlow {
-    /// Relay `tcp` over the flow until both directions end, or the link does.
+    /// Relay `reader` and `writer` over the flow until both directions end, or the link does. It
+    /// returns once the peer has every byte, so the caller may close the link at once.
     pub(crate) async fn proxy<R, W>(
-        self,
+        mut self,
         reader: R,
         writer: W,
         link: &super::PeerLink,
@@ -320,12 +321,17 @@ impl TcpFlow {
             reader,
             writer,
             Vec::new(),
-            self.send,
+            &mut self.send,
             self.recv,
             link.retired(),
         )
         .await
-        .map_err(named_refusal)
+        .map_err(named_refusal)?;
+        tokio::select! {
+            // A host that stopped reading has all it wants.
+            _ = self.send.stopped() => Ok(()),
+            () = link.retired() => Err(std::io::ErrorKind::ConnectionAborted.into()),
+        }
     }
 }
 

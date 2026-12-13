@@ -18,3 +18,9 @@ This is a hard break. Older identity directories, `identity-dir`, stored certifi
 - User logins may manage identity bindings, but machine keys keep their own identity and keep working without user sessions. Any future binding expiry needs its own decision on enforcement and offline behaviour.
 - Hardware-backed keys or new algorithms extend `identity-key` and the algorithm allowlist. The fingerprint scheme stays the same.
 - Control should enforce the same P-256 and uncompressed-SPKI rules when it admits identities.
+
+## Amendment, 14 December 2026
+
+Endpoint identities now also authenticate Endpoints to each other. An **Endpoint link** runs its own TLS 1.3 handshake inside the Relay's datagram context, and each end pins exactly one key: the caller the key it resolved for the destination, the host the caller the Relay announced ([ADR 0021](0021-endpoint-links-route-by-exact-identity.md)). This is the peer-to-peer link the raw-public-key option anticipated. It still uses the in-memory self-signed certificate, because rustls and Quinn support it everywhere and the fingerprint scheme is unchanged.
+
+Operators name keys locally in `[peers]` and grant them per Service with `allow-peers` and per Relay Tunnel with `allow-peers`. A name is a local shorthand, never an identity of its own. The `rw1` prefix is reserved, so a name can never be mistaken for a key.

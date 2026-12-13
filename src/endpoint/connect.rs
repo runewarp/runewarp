@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::links::{Authenticate, AuthenticateError, reported_relays};
 use super::peer::{
@@ -21,10 +21,12 @@ use super::peer::{
     TcpFlow,
 };
 use crate::managed_session::{
-    ApplyError, EndpointManagedInput, InputError, ManagedSessionLimits, RoleAdapter, RoleState,
-    StateFields, parse_endpoint_input,
+    ApplyError, EndpointManagedInput, FIRST_SNAPSHOT_DEADLINE, InputError, ManagedSessionLimits,
+    RoleAdapter, RoleState, StateFields, parse_endpoint_input,
 };
-use crate::tunnel::{Availability, Contexts, LINK_SETUP_BUDGET, RelayRuntimeGeneration};
+use crate::tunnel::{
+    Availability, Contexts, LINK_SETUP_BUDGET, LinkRefusal, RelayRuntimeGeneration,
+};
 use crate::{EndpointConfig, EndpointIdentity, RelayAddress};
 
 /// One joined, caller-only Tunnel connection. Dropping it closes the connection.
@@ -61,14 +63,17 @@ pub(crate) trait Dial: Send + Sync {
 /// Why a call got no flow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CallError {
+    /// Control sent no valid input in time.
+    NoInput,
     /// No pin or directory entry selects a key.
     Unresolved,
     /// The effective pin changed during setup.
     PinChanged,
     /// Another key answered for the pin.
     Mismatch,
-    /// Every assigned address was tried, or the budget ran out.
-    Exhausted,
+    /// Every assigned address was tried, or the budget ran out. It carries the most telling
+    /// reason an address that joined gave for no link, or `None` if none joined.
+    Exhausted(Option<LinkRefusal>),
     /// The link was ready but the flow could not be opened. It may have left, so nothing retries.
     Flow(FlowError),
 }
@@ -260,15 +265,16 @@ impl OneShot {
         (one_shot, role)
     }
 
-    /// Wait for this process's own input, then open the call's one flow.
+    /// Wait for this process's own input, at most as long as one session does, then open the call's one flow.
     pub(crate) async fn call(
         &self,
         dial: &impl Dial,
         authenticator: Arc<PeerAuthenticator>,
     ) -> Result<Call, CallError> {
         let mut fresh = self.fresh.clone();
-        if fresh.wait_for(|fresh| *fresh).await.is_err() {
-            return Err(CallError::Exhausted);
+        let input = timeout(FIRST_SNAPSHOT_DEADLINE, fresh.wait_for(|fresh| *fresh)).await;
+        if !matches!(input, Ok(Ok(_))) {
+            return Err(CallError::NoInput);
         }
         let TargetName { peer, service } = &self.target;
         let pin = self
@@ -313,6 +319,7 @@ pub(crate) async fn call(
         .cloned()
         .ok_or(CallError::Unresolved)?;
     let still_assigned = |address: &RelayAddress| assigned.borrow().contains(address);
+    let mut refusal = None;
     for (index, address) in addresses.iter().enumerate() {
         if !still_assigned(address) {
             continue;
@@ -351,14 +358,17 @@ pub(crate) async fn call(
         tokio::pin!(repinned);
         let outcome = tokio::select! {
             outcome = attempt.run(dial, &authenticator) => outcome,
-            () = removed => Outcome::Retry,
+            () = removed => Outcome::Retry(None),
             () = &mut repinned => return Err(CallError::PinChanged),
         };
         let linked = match outcome {
             Outcome::Linked(linked) => linked,
             Outcome::Stop(error) => return Err(error),
             // The attempt and its connection are gone before the next starts.
-            Outcome::Retry => continue,
+            Outcome::Retry(reason) => {
+                refusal = refusal.max(reason);
+                continue;
+            }
         };
         let opened = tokio::select! {
             opened = timeout_at(deadline, linked.link.open_tcp(service)) => opened,
@@ -371,10 +381,10 @@ pub(crate) async fn call(
                 _authenticator: authenticator,
             }),
             Ok(Err(error)) => Err(CallError::Flow(error)),
-            Err(_) => Err(CallError::Exhausted),
+            Err(_) => Err(CallError::Exhausted(Some(LinkRefusal::Timeout))),
         };
     }
-    Err(CallError::Exhausted)
+    Err(CallError::Exhausted(refusal))
 }
 
 /// Wait until path discovery on a fresh connection lets one datagram carry a link packet whole.
@@ -393,7 +403,7 @@ async fn carries_links(contexts: &Contexts, deadline: Instant) -> bool {
 
 enum Outcome {
     Linked(Box<Linked>),
-    Retry,
+    Retry(Option<LinkRefusal>),
     Stop(CallError),
 }
 
@@ -407,16 +417,17 @@ struct Attempt<'a> {
 impl Attempt<'_> {
     async fn run(self, dial: &impl Dial, authenticator: &Arc<PeerAuthenticator>) -> Outcome {
         let Some(joined) = dial.dial(self.address, self.deadline).await else {
-            return Outcome::Retry;
+            return Outcome::Retry(None);
         };
         let address = self.address.clone();
         self.relays.set_current(Some((address, joined.generation)));
         let current = Current(self.relays.clone());
         if !carries_links(&joined.contexts, self.deadline).await {
-            return Outcome::Retry;
+            return Outcome::Retry(Some(LinkRefusal::TooSmall));
         }
-        let Ok(context) = joined.contexts.open_link(self.key, self.deadline).await else {
-            return Outcome::Retry;
+        let context = match joined.contexts.open_link(self.key, self.deadline).await {
+            Ok(context) => context,
+            Err(error) => return Outcome::Retry(Some(error.refusal())),
         };
         let authenticated = authenticator.authenticate(self.key, context);
         match timeout_at(self.deadline, authenticated).await {
@@ -427,7 +438,8 @@ impl Attempt<'_> {
                 _current: current,
             })),
             Ok(Err(AuthenticateError::Mismatch)) => Outcome::Stop(CallError::Mismatch),
-            Ok(Err(AuthenticateError::Closed)) | Err(_) => Outcome::Retry,
+            Ok(Err(AuthenticateError::Closed)) => Outcome::Retry(Some(LinkRefusal::Unavailable)),
+            Err(_) => Outcome::Retry(Some(LinkRefusal::Timeout)),
         }
     }
 }

@@ -29,7 +29,7 @@ pub(crate) use wire::PAD_FROM;
 
 use super::Owned;
 use super::tls::{Credentials, ExactKey, LinkTransport, SERVER_NAME, client_config, server_config};
-use crate::tunnel::{ContextSender, DatagramContext, LINK_PACKET};
+use crate::tunnel::{ContextSender, DatagramContext, DatagramDrop, LINK_PACKET};
 
 /// Packets from every link waiting for QUIC to read them.
 const INBOUND_PACKETS: usize = 1024;
@@ -55,7 +55,9 @@ impl SharedEndpoint {
             inbound: inbound.clone(),
             packets: Mutex::new(packets),
             next_address: AtomicU64::new(1),
+            #[cfg(test)]
             overrun: AtomicU64::new(0),
+            #[cfg(test)]
             rejected: AtomicU64::new(0),
             #[cfg(test)]
             test: test::Hooks::default(),
@@ -206,7 +208,9 @@ struct VirtualSocket {
     inbound: mpsc::Sender<(SocketAddr, Bytes)>,
     packets: Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
     next_address: AtomicU64,
+    #[cfg(test)]
     overrun: AtomicU64,
+    #[cfg(test)]
     rejected: AtomicU64,
     #[cfg(test)]
     test: test::Hooks,
@@ -255,7 +259,9 @@ impl VirtualSocket {
                 #[cfg(not(test))]
                 let arrived = [wire];
                 for wire in arrived {
-                    socket.receive(address, wire);
+                    if let Err(reason) = socket.receive(address, wire) {
+                        context.drop_received(reason);
+                    }
                 }
             }
             ended.send_replace(true);
@@ -276,17 +282,18 @@ impl VirtualSocket {
 
 impl VirtualSocket {
     /// Pass a packet that crossed in its one form to QUIC, as if it came from `address`.
-    fn receive(&self, address: SocketAddr, wire: Bytes) {
-        let packet = match wire::decode(&wire) {
-            Ok(packet) => wire.slice_ref(packet),
-            Err(_) => {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+    fn receive(&self, address: SocketAddr, wire: Bytes) -> Result<(), DatagramDrop> {
+        let Ok(packet) = wire::decode(&wire) else {
+            #[cfg(test)]
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(DatagramDrop::Malformed);
         };
-        if self.inbound.try_send((address, packet)).is_err() {
+        let packet = wire.slice_ref(packet);
+        self.inbound.try_send((address, packet)).map_err(|_| {
+            #[cfg(test)]
             self.overrun.fetch_add(1, Ordering::Relaxed);
-        }
+            DatagramDrop::Overrun
+        })
     }
 }
 

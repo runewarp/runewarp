@@ -502,10 +502,14 @@ impl EndpointInstancePrep {
             .map_err(EndpointStartupError::InvalidSettings)?;
         let (chain, key) = load_endpoint_identity_material(&config.identity_key)?;
         let credentials = crate::endpoint::peer::Credentials { chain, key };
+        let metrics = crate::metrics::EndpointMetrics::new(
+            config.admission == crate::EndpointAdmission::Managed,
+        );
         let peering = crate::endpoint::forwarding::Peering::start(
             config,
             credentials,
             stream_limits.max_stream_handlers,
+            metrics.peer_counters(),
         )
         .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         let forwards = peering
@@ -518,9 +522,7 @@ impl EndpointInstancePrep {
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,
-                crate::metrics::EndpointMetrics::new(
-                    config.admission == crate::EndpointAdmission::Managed,
-                ),
+                metrics,
             )),
             acme: EndpointAcmeRuntimes::new(acme_runtimes),
         }))

@@ -77,10 +77,14 @@ pub(crate) enum AdmissionLimit {
     TunnelConnectionsPerTunnel,
     TunnelConnectionsPerIdentity,
     AcmeChallenges,
+    /// Committed Endpoint links.
+    Links,
+    /// Link setups not yet answered.
+    PendingLinks,
 }
 
 impl AdmissionLimit {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::VisitorsGlobal,
         Self::VisitorSource,
         Self::Handshakes,
@@ -90,6 +94,8 @@ impl AdmissionLimit {
         Self::TunnelConnectionsPerTunnel,
         Self::TunnelConnectionsPerIdentity,
         Self::AcmeChallenges,
+        Self::Links,
+        Self::PendingLinks,
     ];
 
     /// Stable `limit` label value for admission metrics.
@@ -104,6 +110,8 @@ impl AdmissionLimit {
             Self::TunnelConnectionsPerTunnel => "tunnel_connection_per_tunnel",
             Self::TunnelConnectionsPerIdentity => "tunnel_connection_per_endpoint_identity",
             Self::AcmeChallenges => "acme_challenge",
+            Self::Links => "link_global",
+            Self::PendingLinks => "pending_link",
         }
     }
 
@@ -118,6 +126,8 @@ impl AdmissionLimit {
             Self::TunnelConnectionsPerTunnel => "tunnel-connection-per-tunnel",
             Self::TunnelConnectionsPerIdentity => "tunnel-connection-per-endpoint-identity",
             Self::AcmeChallenges => "acme-challenge",
+            Self::Links => "link-global",
+            Self::PendingLinks => "pending-link",
         }
     }
 }
@@ -383,6 +393,12 @@ impl RelayAdmissionPolicy {
                     &self.active_acme_challenges,
                     self.limits.max_active_acme_challenges,
                 ),
+                permits(AdmissionLimit::Links, &self.links, self.limits.max_links),
+                permits(
+                    AdmissionLimit::PendingLinks,
+                    &self.pending_links,
+                    max_pending_links(self.limits.max_pending_stream_opens),
+                ),
             ],
         }
     }
@@ -402,6 +418,10 @@ impl RelayAdmissionPolicy {
                 Some(self.limits.max_tunnel_connections_per_identity)
             }
             AdmissionLimit::AcmeChallenges => Some(self.limits.max_active_acme_challenges),
+            AdmissionLimit::Links => Some(self.limits.max_links),
+            AdmissionLimit::PendingLinks => {
+                Some(max_pending_links(self.limits.max_pending_stream_opens))
+            }
         }
     }
 }
@@ -709,6 +729,7 @@ mod tests {
             .tunnel_connections()
             .try_acquire(&identity)
             .expect("connection permit");
+        let _link = policy.try_admit_link().expect("link permits");
         let text = metrics.render();
         assert_eq!(
             label_values(&text, "runewarp_relay_admission_limit", "limit"),
@@ -722,6 +743,8 @@ mod tests {
                 "tunnel_connection_per_tunnel",
                 "tunnel_connection_per_endpoint_identity",
                 "acme_challenge",
+                "link_global",
+                "pending_link",
             ]
         );
         assert_eq!(
@@ -733,6 +756,8 @@ mod tests {
                 "active_routed_stream",
                 "tunnel_connection_global",
                 "acme_challenge",
+                "link_global",
+                "pending_link",
             ]
         );
         let in_use = |limit: &str| {
@@ -744,6 +769,22 @@ mod tests {
         assert_eq!(in_use("quic_handshake_global"), Some(1.0));
         assert_eq!(in_use("tunnel_connection_global"), Some(1.0));
         assert_eq!(in_use("visitor_global"), Some(0.0));
+        assert_eq!(in_use("link_global"), Some(1.0));
+        assert_eq!(in_use("pending_link"), Some(1.0));
+        assert_eq!(
+            sample(
+                &text,
+                r#"runewarp_relay_admission_limit{limit="link_global"}"#
+            ),
+            Some(16_384.0)
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"runewarp_relay_admission_limit{limit="pending_link"}"#
+            ),
+            Some(256.0)
+        );
         assert_eq!(
             sample(
                 &text,

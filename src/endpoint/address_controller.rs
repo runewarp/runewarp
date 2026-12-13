@@ -45,7 +45,7 @@ pub enum MaintenanceIntent {
     Maintain,
     /// Stop dialing and reconnecting. In Managed mode, leave any live connection until remote
     /// close, process shutdown, or the controller closes it to stay within
-    /// [`MAX_ADDRESS_WORKERS`]. In Static mode, withdraw it gracefully and then close it (see
+    /// `MAX_ADDRESS_WORKERS`. In Static mode, withdraw it gracefully and then close it (see
     /// [`AddressWorkerControl::retire_withdraws`]).
     Retire,
 }

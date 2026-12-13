@@ -229,6 +229,19 @@ async fn a_call_and_a_daemon_under_one_key_report_apart() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_call_gives_up_on_a_control_server_that_sends_no_input() {
+    let target = TargetName::parse("home/ssh").expect("target");
+    // Its role never applies anything, as when Control is away.
+    let (call, _role) = connect::OneShot::new(target, Vec::new(), Vec::new(), true);
+    let laptop = key();
+    let one_shot = OneShot::with(&laptop, &Network::default(), call, None);
+    let started = Instant::now();
+    assert_eq!(one_shot.call().await.err(), Some(CallError::NoInput));
+    assert_eq!(started.elapsed().as_secs(), 60);
+    assert!(one_shot.dialed().is_empty());
+}
+
 #[tokio::test]
 async fn a_call_waits_for_its_own_input_and_then_for_nothing() {
     let world = World::start().await;

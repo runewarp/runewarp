@@ -31,6 +31,7 @@ use tokio::time::Instant;
 use crate::tunnel::LINK_PACKET;
 
 use super::{FLOW_ID, SESSION_PAYLOAD, encode_flow_id};
+use crate::metrics::{LabelledCounter, label_enum};
 
 const CHALLENGE: u8 = 1;
 const RESPONSE: u8 = 2;
@@ -46,6 +47,12 @@ const NEXT_CHECK: std::ops::RangeInclusive<f64> = 0.8..=0.95;
 /// twice what an honest peer sends while it waits for the other end to be ready.
 const ANSWER_BURST: u32 = 4;
 
+/// How many times in a row an end asks again at once after the other end answered that it was not
+/// ready. Two new ends always find each other not ready, and each turns ready on what the other's
+/// next challenge or answer brings, so a wait in between only delays the link. The first challenge
+/// and these stay within [`ANSWER_BURST`].
+const PROMPT_REPEATS: u32 = 2;
+
 /// How often a link checks, and how long it waits.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CheckTiming {
@@ -55,7 +62,8 @@ pub(crate) struct CheckTiming {
     pub(crate) unanswered: Duration,
     /// How long a recovering link has to prove itself again before it is retired.
     pub(crate) recovery: Duration,
-    /// How long to wait before asking again when the other end was not ready yet.
+    /// How long to wait before asking again when the other end was still not ready after the
+    /// prompt repeats.
     pub(crate) reprobe: Duration,
 }
 
@@ -168,20 +176,31 @@ pub(super) fn decode(datagram: &[u8], flow_id_length: usize) -> Option<CheckMess
     }
 }
 
+label_enum!(
 /// Why a check message did nothing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CheckDrop {
+CheckDrop, "reason", {
     /// Received: a challenge older than one already seen, a response to no outstanding
     /// challenge, or anything that came once the wait for it or the recovery deadline ran out.
-    Stale,
+    Stale => "stale",
     /// Received: a challenge beyond what this end answers in a burst, or a notice naming a new
     /// recovery within one reprobe of the last, whose check waits for the next reprobe.
-    Excess,
+    Excess => "excess",
     /// Sending: QUIC would not take it, as the link was closing.
-    Unsent,
-}
+    Unsent => "unsent",
+});
 
-pub(super) const CHECK_DROP_REASONS: usize = CheckDrop::Unsent as usize + 1;
+label_enum!(
+/// What one end's checks did.
+CheckEvent, "event", {
+    /// A challenge went out, repeats included.
+    Sent => "sent",
+    /// A challenge got no answer in time.
+    Unanswered => "unanswered",
+    /// This end found that full-size packets do not get through, and started a recovery.
+    Recovering => "recovering",
+    /// The recovery deadline passed without fresh proof, which retires the link.
+    Retired => "retired",
+});
 
 /// What a link should do after a check event.
 #[derive(Debug, Eq, PartialEq)]
@@ -217,6 +236,7 @@ struct Recovery {
 /// One end's checks of a link.
 pub(super) struct Checks {
     timing: CheckTiming,
+    events: LabelledCounter<CheckEvent>,
     health: Health,
     outstanding: Option<([u8; NONCE], Instant)>,
     /// When this end last sent a challenge, which paces those the other end asks for.
@@ -228,6 +248,8 @@ pub(super) struct Checks {
     recovery: Option<Recovery>,
     /// No challenge goes out before this, after the other end said it was not ready.
     hold_until: Option<Instant>,
+    /// How many answers in a row said that the other end was not ready.
+    not_ready: u32,
     /// How many times this end's direction was proven.
     proofs: u64,
     /// Both directions were proven at least once.
@@ -264,6 +286,7 @@ impl Checks {
     fn new(timing: CheckTiming, hosts: bool) -> Self {
         Self {
             timing,
+            events: LabelledCounter::default(),
             hosts,
             health: Health::Proving,
             outstanding: None,
@@ -272,6 +295,7 @@ impl Checks {
             proven: None,
             recovery: None,
             hold_until: None,
+            not_ready: 0,
             proofs: 0,
             proven_both: false,
             challenges: 0,
@@ -282,6 +306,12 @@ impl Checks {
             stale_proofs: 0,
             answers: 0,
         }
+    }
+
+    /// Count what these checks do in `events`.
+    pub(super) fn counting(mut self, events: LabelledCounter<CheckEvent>) -> Self {
+        self.events = events;
+        self
     }
 
     pub(super) fn health(&self) -> Health {
@@ -339,6 +369,7 @@ impl Checks {
     }
 
     fn challenge(&mut self, now: Instant) -> Step {
+        self.events.inc(CheckEvent::Sent);
         self.challenges += 1;
         let nonce = rand::random();
         self.outstanding = Some((nonce, now));
@@ -381,6 +412,7 @@ impl Checks {
                 own,
             });
             if own {
+                self.events.inc(CheckEvent::Recovering);
                 self.recoveries += 1;
             }
             self.stale_proofs = self.proofs;
@@ -491,8 +523,10 @@ impl Checks {
             self.health = Health::Ready;
             self.recovery = None;
             self.proven_both = true;
+            self.not_ready = 0;
         } else {
-            self.hold_until = Some(now + self.timing.reprobe);
+            self.not_ready += 1;
+            self.hold_until = (self.not_ready > PROMPT_REPEATS).then(|| now + self.timing.reprobe);
         }
         Ok(())
     }
@@ -507,12 +541,14 @@ impl Checks {
             .is_some_and(|recovery| now >= recovery.deadline)
         {
             self.health = Health::Retired;
+            self.events.inc(CheckEvent::Retired);
             return Step::Retire;
         }
         if let Some((_, sent)) = self.outstanding {
             if now.duration_since(sent) < self.timing.unanswered {
                 return Step::Nothing;
             }
+            self.events.inc(CheckEvent::Unanswered);
             // A link that was proven before recovers; a new one just keeps asking until its setup
             // budget runs out.
             if self.proven.is_some() {
@@ -594,6 +630,65 @@ mod tests {
         checks
     }
 
+    /// How long two new ends with nothing between them but `delay` each way take until the caller
+    /// may open flows, and how many challenges that took together.
+    fn setup(delay: Duration) -> (Duration, u64) {
+        let start = Instant::now();
+        let mut ends = [Checks::calling(TIMING), Checks::hosting(TIMING)];
+        // What is on the way: when it arrives, at which end, and what it is.
+        let mut sent: Vec<(Instant, usize, CheckMessage)> = Vec::new();
+        let mut now = start;
+        while ends[0].health() != Health::Ready {
+            for (end, checks) in ends.iter_mut().enumerate() {
+                if let Step::Challenge(nonce) = checks.poll(now, false) {
+                    let (sequence, recovery) = checks.numbers();
+                    let message = CheckMessage::Challenge {
+                        nonce,
+                        sequence,
+                        recovery,
+                    };
+                    sent.push((now + delay, 1 - end, message));
+                }
+            }
+            let arrivals = sent.iter().map(|(at, ..)| *at);
+            let wakes = ends.iter().filter_map(|checks| checks.next_wake(false));
+            now = arrivals.chain(wakes).min().expect("something happens");
+            assert!(now < start + Duration::from_secs(5), "never ready");
+            let arrived = sent.extract_if(.., |(at, ..)| *at <= now);
+            for (_, end, message) in arrived.collect::<Vec<_>>() {
+                match message {
+                    CheckMessage::Challenge {
+                        nonce,
+                        sequence,
+                        recovery,
+                    } => {
+                        let (ready, _) = ends[end]
+                            .challenged(now, sequence, recovery)
+                            .expect("within the burst");
+                        let answer = CheckMessage::Response { nonce, ready };
+                        sent.push((now + delay, 1 - end, answer));
+                    }
+                    CheckMessage::Response { nonce, ready } => {
+                        ends[end].answered(now, nonce, ready).expect("in time");
+                    }
+                    CheckMessage::Recovering { .. } => unreachable!("nothing shrank"),
+                }
+            }
+        }
+        let challenges = ends.iter().map(|checks| checks.tally().challenges).sum();
+        (now - start, challenges)
+    }
+
+    #[test]
+    fn a_new_link_is_ready_after_round_trips_not_waits() {
+        for delay in [0, 1, 40, 150] {
+            let delay = Duration::from_millis(delay);
+            let (taken, challenges) = setup(delay);
+            assert!(taken <= 6 * delay, "{delay:?} each way took {taken:?}");
+            assert!(challenges <= 6, "{challenges}");
+        }
+    }
+
     #[test]
     fn a_challenge_is_exactly_a_full_session_datagram_and_nothing_else_decodes_as_one() {
         let nonce = [7; NONCE];
@@ -658,18 +753,22 @@ mod tests {
         assert_eq!(checks.poll(start, false), Step::Nothing);
         checks.answered(start, first, false).expect("answered");
         assert_eq!(checks.health(), Health::Proving);
-        // The other end is asked again, but not at once.
+        // The other end is asked again: at once at first, and then no more often than it answers.
+        for _ in 0..PROMPT_REPEATS {
+            let repeat = nonce(checks.poll(start, false));
+            checks.answered(start, repeat, false).expect("answered");
+        }
         assert_eq!(checks.poll(start, false), Step::Nothing);
         let later = start + TIMING.reprobe;
-        let second = nonce(checks.poll(later, false));
+        let last = nonce(checks.poll(later, false));
         // A stale answer is ignored, and counted.
         assert_eq!(checks.answered(later, first, true), Err(CheckDrop::Stale));
         assert_eq!(checks.health(), Health::Proving);
-        checks.answered(later, second, true).expect("answered");
+        checks.answered(later, last, true).expect("answered");
         assert_eq!(checks.health(), Health::Ready);
         // The same answer again counts for nothing.
-        assert_eq!(checks.answered(later, second, true), Err(CheckDrop::Stale));
-        assert_eq!(checks.numbers(), (2, 0));
+        assert_eq!(checks.answered(later, last, true), Err(CheckDrop::Stale));
+        assert_eq!(checks.numbers(), (4, 0));
     }
 
     #[test]

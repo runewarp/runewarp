@@ -134,7 +134,8 @@ impl PeerAuthenticator {
         let checks = match hosts {
             true => Checks::hosting(self.timing.checks),
             false => Checks::calling(self.timing.checks),
-        };
+        }
+        .counting(self.counters.events.clone());
         let shared = Arc::new(LinkShared {
             peer: peer_key.clone(),
             session,
@@ -540,10 +541,6 @@ impl Driver {
                 let mut checks = shared.checks();
                 let step = checks.poll(now, active);
                 if shared.apply(&mut checks, step) {
-                    shared
-                        .counters
-                        .retired_undersized
-                        .fetch_add(1, Ordering::Relaxed);
                     code = CLOSE_UNDERSIZED;
                     break;
                 }

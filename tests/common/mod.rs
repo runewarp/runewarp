@@ -1,3 +1,8 @@
+#[allow(dead_code)]
+pub mod fake_control;
+#[allow(dead_code)]
+pub mod long_path;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

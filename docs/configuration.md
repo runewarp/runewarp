@@ -1,6 +1,6 @@
 # Configuration
 
-Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow, [`docs/upgrading-v0.3-to-v0.4.md`](upgrading-v0.3-to-v0.4.md) when migrating from v0.3, and [`docs/managed.md`](managed.md) for the Managed-session Control protocol.
+Use this document as the configuration reference: keys, defaults, validation rules, and example shapes. Use [`docs/usage.md`](usage.md) for the step-by-step operator workflow, [`docs/upgrading-v0.4-to-v1.md`](upgrading-v0.4-to-v1.md) when migrating from v0.4, and [`docs/managed.md`](managed.md) for the Managed-session Control protocol.
 
 Runewarp is pre-1.0. Minor releases may include breaking CLI or configuration changes, so use the config reference that matches the version you deploy.
 
@@ -8,6 +8,7 @@ Runewarp is pre-1.0. Minor releases may include breaking CLI or configuration ch
 
 - [Who configures what](#who-configures-what)
 - [Routing shapes](#routing-shapes)
+- [Peers and Forwards](#peers-and-forwards)
 - [Config discovery and precedence](#runtime-config-discovery)
 - [Flags and environment variables](#flags-and-environment-variables)
 - [Default locations](#default-locations)
@@ -25,8 +26,8 @@ Endpoint and Relay use separate flat TOML files with strict unknown-field valida
 
 | File | Read by | Owns |
 | --- | --- | --- |
-| `config.toml` | `runewarp run`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, and `[[service]]` local Service routing |
-| `relay.toml` | `runewarp relay`, `runewarp relay cert` | Relay `hostname`, listeners, Relay certificate (`cert-file`/`key-file` or `[acme]`), optional Managed `control` and `identity-key`, and static `[[tunnel]]` authorization |
+| `config.toml` | `runewarp run`, `runewarp connect`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, `[[service]]` local Service routing, `[[forward]]` listeners and `[peers]` names |
+| `relay.toml` | `runewarp relay`, `runewarp relay cert` | Relay `hostname`, listeners, Relay certificate (`cert-file`/`key-file` or `[acme]`), optional Managed `control` and `identity-key`, and static `[[tunnel]]` authorization of hosts and callers |
 
 Runewarp keeps routing split cleanly:
 
@@ -45,7 +46,67 @@ Runewarp keeps routing split cleanly:
 | **Catch-all Service** | Every `[[tunnel]]` lists explicit `visitor-hostnames` | The sole `[[service]]` sets `visitor-hostnames = ["*"]` | One local backend should receive every admitted hostname |
 | **Named Services plus a Catch-all** | Every `[[tunnel]]` lists explicit `visitor-hostnames` | One `[[service]]` sets `visitor-hostnames = ["*"]`; the others list hostnames | Specific hostnames get their own Services, and a passthrough backend such as a reverse proxy receives the rest |
 
-One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides.
+One Tunnel can cover multiple Services, and one Service can cover multiple **Public hostnames**. The grouping does not need to line up one-to-one across both sides. A Tunnel without `visitor-hostnames` and a Service without them serve [Peers](#peers-and-forwards) only and take no part in these shapes. A Catch-all Service still receives only Visitor traffic.
+
+## Peers and Forwards
+
+A **Peer** is another Endpoint, named by its exact key. Two layers authorize every call: the Relay Tunnel that hosts the callee lists the caller in `allow-peers`, and the callee's Service lists it in its own `allow-peers`. Neither implies the other.
+
+On the host (`home`):
+
+```toml
+relays = ["relay.example.com"]
+
+[peers]
+laptop = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
+
+# Peers only: no Visitor hostnames.
+[[service]]
+name = "ssh"
+backend = "tcp://127.0.0.1:22"
+allow-peers = ["laptop"]
+
+# TCP and UDP on one port, for every caller the Relay admits.
+[[service]]
+name = "game"
+backend = ["tcp://127.0.0.1:7777", "udp://127.0.0.1:7777"]
+allow-peers = ["*"]
+```
+
+On the caller (`laptop`):
+
+```toml
+relays = ["relay.example.com"]
+
+[peers]
+home = "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"
+
+[[forward]]
+listen = "tcp://localhost:2222"
+target = "home/ssh"
+
+[[forward]]
+listen = ["tcp://localhost:7777", "udp://localhost:7777"]
+target = "home/game"
+```
+
+On the Relay, `home`'s Tunnel admits the caller:
+
+```toml
+[[tunnel]]
+allow-hosts = ["rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"]
+allow-peers = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
+```
+
+Then `ssh -p 2222 localhost` on the laptop reaches `home`'s SSH, or skip the listener with `runewarp connect home/ssh` as an SSH `ProxyCommand` ([usage](usage.md#reach-a-peer)). One process can host Services and run Forwards at once with one key. The laptop needs no hosting Tunnel to call, only a caller grant.
+
+- **Peer names.** `[peers]` maps names to [identity fingerprints](#identity-fingerprints). A name is 1 to 63 lowercase ASCII letters, digits or interior hyphens and never starts with `rw1`, which marks a key. Names resolve locally, never through DNS. In Managed mode Control may also supply a directory for outbound names; a local name shadows it with a warning that names neither value, and only local names may appear in a Service's `allow-peers`. An unknown name in `allow-peers` is a config error.
+- **Forward targets.** `target` is `PEER/SERVICE` with exactly one slash. `PEER` is a peer name or a literal `rw1` key, and `SERVICE` is a Service name on that peer. The Forward always uses the key its binding selects, even if another host offers the same Service name.
+- **Listeners.** `listen` takes one URL or a list with at most one `tcp://` and one `udp://`. `localhost` or an omitted host (`tcp://:2222`) binds both `127.0.0.1` and `[::1]`; a host without IPv6 skips the second with a warning. Every listener of every Forward binds before any accepts, or startup fails. A listener off loopback logs a warning, because anyone who reaches it acts with this Endpoint's rights.
+- **Services for Peers.** `allow-peers` lists keys, local peer names, or `["*"]` alone for any caller the Relay admits. `[]` denies everyone. A Service with `allow-peers` needs `name`, a Service name of the same label rules unique within this Endpoint, and a Service without `allow-peers` must not set one. A Service needs `visitor-hostnames`, `allow-peers` or both. Without `visitor-hostnames` it takes no `visitor-tls`, `cert-file` or `key-file`. A `udp://` backend needs `allow-peers`. `visitor-tcp-proxy-protocol` cannot be combined with `allow-peers`: peer flows carry no address metadata. A TCP backend shared by Visitors and Peers must accept both audiences' bytes.
+- **Unresolved names.** A Forward whose peer name resolves to nothing logs a warning at startup and refuses its connections until a binding exists. A Static `runewarp connect` to an unknown name fails at once. A Managed one waits for its first snapshot, then fails if the name is still unknown.
+
+`runewarp run` needs at least one Service or Forward. A Forward-only Endpoint still maintains a Tunnel connection to every Relay address so it can call through any of them.
 
 ## Runtime config discovery
 
@@ -74,6 +135,10 @@ Passing any key flag or `--tunnel` before `cert` (`runewarp relay --hostname ...
 
 [Key flags and `RUNEWARP_*` variables](#flags-and-environment-variables) apply on top of a selected file, and the same way without one. `--service` is repeatable; each value is one Service in the [compact grammar](usage.md#services-from-flags). `--service` items, or else `RUNEWARP_SERVICES` items, remove every `[[service]]` from the selected file before any check, so the file's Services are never validated, and startup logs `endpoint config: --service replaces the config file's service list` (or names `RUNEWARP_SERVICES`) when the file had any. Their `cert-file` and `key-file` paths resolve relative to the current working directory.
 
+### `runewarp connect` precedence
+
+`runewarp connect PEER/SERVICE` reads the same file, flags and `RUNEWARP_*` variables as `runewarp run`, with the same precedence, but it hosts nothing and binds no listener. It ignores `[[service]]`, `[[forward]]`, `[acme]` and `metrics-listeners` in the file and their variables (`RUNEWARP_SERVICES`, `RUNEWARP_FORWARDS`, `RUNEWARP_ACME*`, `RUNEWARP_METRICS_LISTENERS`), so a daemon's shared config works as is. An explicit `--service`, `--forward`, `--acme*` or `--metrics-listeners` flag fails with `--X is for runewarp run`. It needs `relays` or `control` and the target's peer name, from `[peers]`, `--peer`, `RUNEWARP_PEERS` or, in Managed mode, Control's directory.
+
 ### Material commands (`identity` and `relay cert`)
 
 - `runewarp identity {init,show,rotate}` resolves the Endpoint key path as `--identity-key`, then `RUNEWARP_IDENTITY_KEY`, then root `identity-key` in the selected `config.toml` (explicit `-c` / `--config` or `RUNEWARP_CONFIG`, failing if missing, otherwise the default when it exists), then the default path. `init` and `rotate` are rejected in Managed mode (`RUNEWARP_CONTROL` set, or `control` in the selected config) unless `--identity-key` or `RUNEWARP_IDENTITY_KEY` names the key.
@@ -83,7 +148,7 @@ Passing any key flag or `--tunnel` before `cert` (`runewarp relay --hostname ...
 
 Every scalar and scalar-list key in `config.toml` and `relay.toml` also has a flag and an environment variable, named mechanically from the key. The [key reference](#key-reference) lists each one.
 
-- **Flags** are the TOML key: `log-level` is `--log-level`. Keys in a table join with `-`: `acme.state-dir` is `--acme-state-dir`. A list takes one comma-separated value (`--relays a.example.com,b.example.com`). Repeating any flag except `--service` and `--tunnel` is an error.
+- **Flags** are the TOML key: `log-level` is `--log-level`. Keys in a table join with `-`: `acme.state-dir` is `--acme-state-dir`. A list takes one comma-separated value (`--relays a.example.com,b.example.com`). Repeating any flag except `--service`, `--forward`, `--peer` and `--tunnel` is an error.
 - **Environment variables** are `RUNEWARP_` (Endpoint) or `RUNEWARP_RELAY_` (Relay) plus the flag in upper snake case: `RUNEWARP_ACME_STATE_DIR`, `RUNEWARP_RELAY_HOSTNAME`. A list is one comma-separated variable, named in the plural like its key (`RUNEWARP_RELAYS`).
 - **Switches.** An optional table has a switch: `--acme` / `--no-acme` on the command line and `true` / `false` in `RUNEWARP_ACME` or `RUNEWARP_RELAY_ACME`. `--acme` acts as an empty `[acme]` when the file has none and keeps a configured one. Any `acme.*` key from any source also makes `[acme]` present. `--no-acme` or `false` removes `[acme]` even when the file has it, along with `acme.*` keys from lower sources. An `acme.*` key from a higher source makes `[acme]` present again, and one from the same source is an error.
 - **Precedence** per key is flag, then environment, then file, then default. A list from a flag or variable replaces the file's list for that key, and startup logs one line naming the key and its source, such as `endpoint config: RUNEWARP_RELAYS replaces the config file's relays list`. `relays` and `control` are checked for mutual exclusion after merging.
@@ -94,7 +159,10 @@ Every scalar and scalar-list key in `config.toml` and `relay.toml` also has a fl
 - **Startup logs** list the keys that came from the environment and the file keys they override, by name only and never by value: `endpoint config: from environment: relays (RUNEWARP_RELAYS), log-level (RUNEWARP_LOG_LEVEL); overriding config file keys: relays`. Editing a file key that a variable shadows otherwise appears to do nothing.
 - **Errors** name the flag or variable and its value, such as `RUNEWARP_MAX_VISITOR_STREAMS="10": expected ...` or `max-visitor-streams must be between 256 and 1048576 (from RUNEWARP_MAX_VISITOR_STREAMS="10")`.
 
-- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rw1bad": allow-hosts contains invalid identity ...`.
+- **Retired names.** `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` and `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS` are not ignored like other unknown variables: when set and non-empty they stop the Relay with `X is no longer read; use Y`, as do the old flags and keys. See the [upgrade guide](upgrading-v0.4-to-v1.md).
+- **Arrays of tables** take one flag per item, named after the table (`[[service]]` is `--service`, `[[forward]]` is `--forward`, `[[tunnel]]` is `--tunnel`), and one plural variable (`RUNEWARP_SERVICES`, `RUNEWARP_FORWARDS`, `RUNEWARP_RELAY_TUNNELS`) whose items are separated by spaces or newlines, so a Compose block scalar holds one item per line. Each item is in the compact grammar for [Services](usage.md#services-from-flags), [Forwards](usage.md#forwards-and-peers-from-flags) or [Tunnels](usage.md#tunnels-from-flags). Flag items beat the variable, which beats the file's list, which it replaces with the same log line as other lists. Errors name the flag or variable and the item, such as `RUNEWARP_RELAY_TUNNELS item "app.example.com=rw1bad": allow-hosts contains invalid identity ...`.
+
+- **Peer names** take `--peer NAME=KEY`, repeatable, and `RUNEWARP_PEERS` with `NAME=KEY` items separated by spaces or newlines. Unlike a list, they merge per name: a flag or variable replaces only the names it gives and keeps the file's other `[peers]` entries. A name given twice in one source is an error.
 
 The compact grammar mirrors every key of its table. A list-valued option continues with comma-separated pieces; an empty option value (`key=`) is an empty list and an omitted option is unset, so a key whose `[]` differs from its absence stays expressible.
 
@@ -235,13 +303,14 @@ At `info`, Runewarp emits runtime startup, readiness, Tunnel connection lifecycl
 | `readiness-listeners` | `--readiness-listeners` | `RUNEWARP_RELAY_READINESS_LISTENERS` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for probe-only Relay readiness listeners. Off when unset. Empty array rejected. Bind failure is fatal and releases earlier reservations; all readiness listeners share the same readiness state. |
 | `http-redirect-listeners` | `--http-redirect-listeners` | `RUNEWARP_RELAY_HTTP_REDIRECT_LISTENERS` | no | Optional array of 1 to 8 distinct literal TCP socket addresses (`ip:port`) for plaintext HTTP listeners that only answer with a redirect to HTTPS. Off when unset. Empty array rejected. Bind failure is fatal and releases earlier reservations. See [HTTP redirect listener](protocol.md#http-redirect-listener). |
 | `http-redirect-https-port` | `--http-redirect-https-port` | `RUNEWARP_RELAY_HTTP_REDIRECT_HTTPS_PORT` | no | External HTTPS port written into redirect `Location` values, `1` to `65535`. Defaults to `443`, which is omitted from `Location`. Rejected unless `http-redirect-listeners` is set. |
-| `visitor-proxy-protocol` | `--visitor-proxy-protocol` | `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor connection. Omission keeps direct ingress. |
-| `visitor-proxy-trusted-networks` | `--visitor-proxy-trusted-networks` | `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-proxy-protocol` is absent. |
+| `visitor-tcp-proxy-protocol` | `--visitor-tcp-proxy-protocol` | `RUNEWARP_RELAY_VISITOR_TCP_PROXY_PROTOCOL` | no | `"v2"` requires strict PROXY protocol v2 framing on every Visitor TLS and HTTP redirect TCP connection. Omission keeps direct ingress. Never applies to Tunnel connections. |
+| `visitor-tcp-proxy-trusted-networks` | `--visitor-tcp-proxy-trusted-networks` | `RUNEWARP_RELAY_VISITOR_TCP_PROXY_TRUSTED_NETWORKS` | with Visitor PROXY v2 | Non-empty array of canonical IPv4/IPv6 CIDRs whose accepted socket peers may supply Visitor metadata. Host entries require `/32` or `/128`. Rejected when `visitor-tcp-proxy-protocol` is absent. |
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_RELAY_ACME` | no | Issues the Relay certificate for `hostname` with ACME. Mutually exclusive with `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). |
-| `tunnel[].visitor-hostnames` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of **Public hostnames** routed through this Tunnel, each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
-| `tunnel[].allow-hosts` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) of authorized Endpoint identities. Unique across all Tunnels. |
+| `tunnel[].visitor-hostnames` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | unless `allow-peers` is set | Non-empty array of **Public hostnames** routed through this Tunnel. Omit it for a peer-only Tunnel, which then gets no Visitor routing, redirect or ACME work and takes no `http-redirect` or `visitor-networks`. Each entry is each exact or a [wildcard](#wildcard-public-hostnames) such as `*.preview.example.com`. Entries are unique across all Tunnels after normalization; an exact entry may sit under any wildcard and wins. Must not include `hostname` as an exact entry. `[[tunnel]]` is required non-empty in Static mode and forbidden in Managed mode. |
+| `tunnel[].allow-hosts` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | per static `[[tunnel]]` | Non-empty array of [identity fingerprints](#identity-fingerprints) (`rw1` and 58 lowercase Bech32m characters) of the Endpoint identities that may host for this Tunnel. Unique across all Tunnels, so each key hosts for at most one. |
+| `tunnel[].allow-peers` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | unless `visitor-hostnames` is set | Array of the [identity fingerprints](#identity-fingerprints) of callers that may open [Endpoint links](protocol.md#endpoint-links) to this Tunnel's hosts. Keys only, no names or wildcard. Omitting it disables peer ingress; `[]` (or `allow-peers=` in a compact item) denies every caller. A repeated key counts once. At most 256 per Tunnel and 16,384 across the Relay. A caller key may appear in many Tunnels and need not host anywhere. |
 | `tunnel[].http-redirect` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Boolean. Whether this Tunnel's Public hostnames get a `308` to HTTPS on the [HTTP redirect listener](protocol.md#http-redirect-listener). Defaults to `true`. `false` answers them with the same empty `421` as an unknown hostname. Rejected unless `http-redirect-listeners` is set. |
-| `tunnel[].visitor-networks` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Optional array of IPv4 or IPv6 CIDRs allowed to reach this Tunnel's Public hostnames on both Visitor TLS and HTTP redirect listeners. Omitting it allows every source; `[]` (or `visitor-networks=` in a compact item) refuses every Visitor. Bare IPs (add `/32` or `/128`) and IPv4-mapped IPv6 CIDR literals are rejected. IPv4-mapped IPv6 Visitor sources match IPv4 CIDRs; `::/0` matches native IPv6 only. Network scoping only, not authentication; behind a load balancer without `visitor-proxy-protocol = "v2"`, this matches the balancer's IP. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA is outside the list. |
+| `tunnel[].visitor-networks` | `--tunnel` item | `RUNEWARP_RELAY_TUNNELS` item | no | Optional array of IPv4 or IPv6 CIDRs allowed to reach this Tunnel's Public hostnames on both Visitor TLS and HTTP redirect listeners. Omitting it allows every source; `[]` (or `visitor-networks=` in a compact item) refuses every Visitor. Bare IPs (add `/32` or `/128`) and IPv4-mapped IPv6 CIDR literals are rejected. IPv4-mapped IPv6 Visitor sources match IPv4 CIDRs; `::/0` matches native IPv6 only. Network scoping only, not authentication; behind a load balancer without `visitor-tcp-proxy-protocol = "v2"`, this matches the balancer's IP. Restricted hostnames have no `acme-tls/1` exemption, so Endpoint ACME fails closed when the CA is outside the list. |
 
 Every listener key (`visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`) is array-only and accepts 1 to 8 distinct literal socket addresses (IPv4 or bracketed IPv6). Each address creates its own listener on the same Relay runtime; all listeners share authorization, Tunnel pools, runtime generation, admission limits, and graceful shutdown. HTTP redirect listeners have their own [admission pool](protocol.md#http-redirect-listener). Every IPv6 listener sets `IPV6_V6ONLY` on every OS, so an explicit `0.0.0.0` and `[::]` pair binds cleanly side by side and a lone `[::]` listener accepts IPv6 only (never IPv4 or IPv4-mapped peers). Startup binds all mandatory listeners (Visitor, Tunnel, readiness, HTTP redirect) before accepting work. Only the implicit default `[::]:443` entry for `visitor-listeners` and `tunnel-listeners` is skipped, with a warning, when the host has no usable IPv6 (address family unsupported or address unavailable); any explicit IPv6 bind failure or non-availability error on a mandatory listener fails startup and releases earlier sockets, while `metrics-listeners` bind failures remain non-fatal and disable only that listener. For example, to bind separate IPv4 and IPv6 addresses:
 
@@ -261,12 +330,17 @@ Each Visitor listener requests a listen backlog of 4,096 connections waiting for
 | `identity-key` | `--identity-key` | `RUNEWARP_IDENTITY_KEY` | no | Path to the Endpoint identity private key file. Defaults to `$XDG_DATA_HOME/runewarp/identity.key`, created on first start when missing. Any readable path works, including a mounted Kubernetes Secret. |
 | `max-visitor-streams` | `--max-visitor-streams` | `RUNEWARP_MAX_VISITOR_STREAMS` | no | Integer in `256..=1048576`, default `16384`. Shared idle-credit and active-Visitor budget across all Tunnel connections; clamped at Unix startup if the fd limit cannot support it. |
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_ACME` | no | Issues Service certificates with ACME for every Terminate-mode `[[service]]` without its own `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). With no Service needing it, startup logs a warning. |
-| `service[].visitor-hostnames` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames), or `["*"]` for the Catch-all Service. `"*"` must be the only entry, at most one Service may use it, and it can't use `visitor-tls = "terminate"`. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
-| `service[].backend` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | Local backend target URL, `tcp://HOST:PORT`. It names only the transport; `visitor-tls` sets the mode. HOST is a hostname or IP literal (IPv6 in brackets, such as `[::1]`); PORT is 1 to 65535. `udp://` is reserved. `run --service` and `RUNEWARP_SERVICES` replace every `[[service]]`. |
+| `service[].visitor-hostnames` | `--service` item | `RUNEWARP_SERVICES` item | unless `allow-peers` is set | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames), or `["*"]` for the Catch-all Service. `"*"` must be the only entry, at most one Service may use it, and it can't use `visitor-tls = "terminate"`. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
+| `service[].backend` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | **Service target**: one URL or a list with at most one `tcp://HOST:PORT` and one `udp://HOST:PORT`. It names only the transport; `visitor-tls` sets the mode. HOST is a hostname or IP literal (IPv6 in brackets, such as `[::1]`); PORT is 1 to 65535. Visitor hostnames need a `tcp://` entry, and `udp://` needs `allow-peers`. `run --service` and `RUNEWARP_SERVICES` replace every `[[service]]`. |
+| `service[].name` | `--service` item | `RUNEWARP_SERVICES` item | with `allow-peers` | **Service name** that Peers use, such as `ssh`: 1 to 63 lowercase ASCII letters, digits or interior hyphens, unique within this Endpoint. Required exactly when `allow-peers` is set, even to `[]`. |
+| `service[].allow-peers` | `--service` item | `RUNEWARP_SERVICES` item | unless `visitor-hostnames` is set | Callers this Service admits: identity fingerprints or local `[peers]` names, or `["*"]` alone for every caller the Relay admits. `[]` denies everyone; omission disables peer access. Checked on every flow, independently of the Relay's `tunnel[].allow-peers`. |
 | `service[].visitor-tls` | `--service` item | `RUNEWARP_SERVICES` item | no | **TLS mode**. `"passthrough"` (the default) is TLS passthrough: the backend receives the Visitor's TLS and terminates it. `"terminate"` is Terminate mode: the Endpoint terminates TLS and the backend receives plaintext TCP, with no HTTP forwarding headers; it needs named `visitor-hostnames` and a certificate from `cert-file`/`key-file` or `[acme]`. |
 | `service[].cert-file` | `--service` item | `RUNEWARP_SERVICES` item | terminate without `[acme]`, or wildcard terminate | Path to the Service certificate PEM file. Must be paired with `service[].key-file`. Allowed only with `visitor-tls = "terminate"`. A Service with its own files uses them, even when `[acme]` is set. Required on a Terminate-mode `[[service]]` when `[acme]` is absent or when its `visitor-hostnames` include a wildcard. No default path. |
 | `service[].key-file` | `--service` item | `RUNEWARP_SERVICES` item | terminate without `[acme]`, or wildcard terminate | Path to the Service private key PEM file matching `service[].cert-file`. Must be paired with `service[].cert-file`. No default path. |
-| `service[].proxy-protocol` | `--service` item | `RUNEWARP_SERVICES` item | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend. Omission preserves the byte stream. |
+| `service[].visitor-tcp-proxy-protocol` | `--service` item | `RUNEWARP_SERVICES` item | no | `"v2"` emits a regenerated PROXY protocol v2 header to this Local backend on each Visitor connection. Omission preserves the byte stream. Rejected with `allow-peers`. |
+| `forward[].listen` | `--forward` item | `RUNEWARP_FORWARDS` item | yes, per `[[forward]]` | One URL or a list with at most one `tcp://` and one `udp://` listener. HOST is an IP literal, `localhost` or omitted; the last two bind both loopback addresses. See [Peers and Forwards](#peers-and-forwards). |
+| `forward[].target` | `--forward` item | `RUNEWARP_FORWARDS` item | yes, per `[[forward]]` | **Forward target** `PEER/SERVICE`: a peer name or `rw1` key, a slash, and a Service name on that peer. |
+| `[peers]` | `--peer NAME=KEY` | `RUNEWARP_PEERS` | no | Table of peer names to identity fingerprints. Flags and the variable replace only the names they give. |
 
 `max-visitor-streams` bounds reserved and active capacity. At saturation, a completed Visitor's replacement credit is re-advertised within a bounded window; see [Saturation recovery](protocol.md#saturation-recovery). Endpoint reconnect behavior is runtime-owned with no config knob; see [`docs/protocol.md`](protocol.md#retry-behavior).
 
@@ -381,8 +455,8 @@ A reload is applied in full or not at all. When the file fails to read, parse or
 
 | Role | Reloads live | Needs a restart |
 | --- | --- | --- |
-| Relay | `[[tunnel]]`: `visitor-hostnames`, `allow-hosts`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-proxy-protocol`, `visitor-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
-| Endpoint | `[[service]]`: `visitor-hostnames`, `backend`, `visitor-tls` (switching between TLS modes), `proxy-protocol`, `cert-file` and `key-file` (their paths and their contents), and adding, removing or reordering Services; the hostnames Endpoint ACME issues for, which follow the Terminate-mode Services without their own files; Static `relays` | `control`, the `identity-key` and `ca-file` paths (their contents are already read again on each connection attempt), `[acme]` and its keys, `max-visitor-streams`, `graceful-shutdown-duration`, `metrics-listeners`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, and the mode (Static or Managed) |
+| Relay | `[[tunnel]]`: `visitor-hostnames`, `allow-hosts`, `allow-peers`, `http-redirect`, `visitor-networks`, and adding, removing or reordering Tunnels; `cert-file` and `key-file`, their paths and their contents | `hostname`, `visitor-listeners`, `tunnel-listeners`, `readiness-listeners`, `metrics-listeners`, `http-redirect-listeners`, `http-redirect-https-port`, `visitor-tcp-proxy-protocol`, `visitor-tcp-proxy-trusted-networks`, `[acme]` and its keys, switching between `cert-file`/`key-file` and `[acme]` (it moves the [ACME ownership lock](relay-certificates.md#relay-acme-ownership)), `graceful-shutdown-duration`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, `control`, `identity-key`, `ca-file`, and the mode (Static or Managed) |
+| Endpoint | `[[service]]`: `visitor-hostnames`, `backend`, `visitor-tls` (switching between TLS modes), `visitor-tcp-proxy-protocol`, `name`, `allow-peers`, `cert-file` and `key-file` (their paths and their contents), and adding, removing or reordering Services; `[peers]` bindings; the hostnames Endpoint ACME issues for, which follow the Terminate-mode Services without their own files; Static `relays` | `control`, the `identity-key` and `ca-file` paths (their contents are already read again on each connection attempt), `[acme]` and its keys, `max-visitor-streams`, `graceful-shutdown-duration`, `metrics-listeners`, `log-level`, `log-format`, `otlp-traces-endpoint`, `trace-sample-ratio`, every `[[forward]]` (any change to the list, a `listen` or a `target` rejects the whole reload), and the mode (Static or Managed) |
 
 ### Relay reload
 
@@ -401,15 +475,19 @@ Signal delivery only confirms that the signal arrived, so check this line or the
 
 The Endpoint's Services and their Terminate-mode TLS configs form one snapshot that every Tunnel connection shares, and a reload replaces it whole. Every reload reads each Service's `cert-file` and `key-file` again, off the async worker, even when neither path changed, and checks them as startup does: the key matches the leaf, and the leaf covers the Service's `visitor-hostnames`. A file that fails to load or check rejects the whole reload, Service edits included, and the running Services and certificates keep serving.
 
-A Visitor stream routes against the snapshot it started with, so it finishes on its old backend, `proxy-protocol` setting and certificate; new streams use the new Services. Removing a hostname refuses its new streams as `no_service`, unless a Catch-all Service is configured, which then receives them. Whether the Relay still routes that hostname is the Relay's own config. A Managed Endpoint reloads its Services the same way, and Control still owns its Relay addresses.
+A Visitor stream routes against the snapshot it started with, so it finishes on its old backend, `visitor-tcp-proxy-protocol` setting and certificate; new streams use the new Services. Removing a hostname refuses its new streams as `no_service`, unless a Catch-all Service is configured, which then receives them. Whether the Relay still routes that hostname is the Relay's own config. A Managed Endpoint reloads its Services the same way, and Control still owns its Relay addresses.
 
 With `[acme]`, each hostname Endpoint ACME issues for has its own ACME runtime, and a reload adds and removes them with the Terminate-mode Services that have no files of their own. An added hostname (a new Service or hostname, or a Service whose `cert-file` and `key-file` were removed) starts issuance, logged as at startup, and serves its certificate once the CA issues it; until then its TLS handshakes fail. A removed hostname (its Service or hostname removed, or the Service given its own files) has its renewal task stopped before the reload's outcome line, logged as `endpoint acme removed: public-hostname=<hostname>` at INFO; its open streams finish on the certificate they started with. Other hostnames keep their runtimes and certificates. The `[acme]` settings themselves need a restart.
+
+Peer access reloads with the Services. A changed Service `backend` keeps established flows on the old backend and sends new flows to the new one. Removing a Service or a transport, or dropping a caller from `allow-peers`, ends the affected flows at once and closes a link no Service admits any more; other flows on the same link keep going. Each joined Tunnel connection offers what the Endpoint now hosts again, so a new Visitor or peer role needs a fresh acknowledgement from the Relay before anything is placed.
+
+A changed `[peers]` binding is a rebind: dials to the old key are cancelled and its links retire before any new flow uses the new key. The `[[forward]]` list itself, including each `target`, is restart-only, but the name a Forward uses can rebind live. One case never switches keys silently: when a local name that masked a different Control-supplied key is removed, the Forwards using it stop and stay stopped, even across later snapshots, until a local binding for that name returns or the process restarts. A reload that leaves an inbound `allow-peers` name unresolved is rejected.
 
 A Static Endpoint also applies its `relays`, together with the Services or not at all. An added Relay address starts dialing, and a kept one keeps its Tunnel connections untouched. A removed address's Tunnel connections are withdrawn from placement gracefully, within `graceful-shutdown-duration`, so Visitors already on them can finish, and then closed. Reordering the same addresses changes nothing.
 
 Each reload logs one line and counts one `runewarp_endpoint_config_reloads_total{outcome}` ([metrics](metrics.md#endpoint)):
 
-- `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n> relays-added=<n> relays-removed=<n> acme-hostnames-added=<n> acme-hostnames-removed=<n>` at INFO. A Service is matched by its `visitor-hostnames`, so changing a Service's hostnames counts one removed and one added. `services-changed` counts kept Services with a new backend, TLS mode, `proxy-protocol`, certificate path or certificate; `certificates-replaced` counts those now serving a different certificate chain. The relay counts are Static Relay addresses and stay `0` in Managed mode. The ACME counts are hostnames that gained or lost an Endpoint ACME runtime.
+- `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n> relays-added=<n> relays-removed=<n> acme-hostnames-added=<n> acme-hostnames-removed=<n>` at INFO. A Service is matched by its `visitor-hostnames`, so changing a Service's hostnames counts one removed and one added. `services-changed` counts kept Services with a new backend, TLS mode, `visitor-tcp-proxy-protocol`, certificate path or certificate; `certificates-replaced` counts those now serving a different certificate chain. The relay counts are Static Relay addresses and stay `0` in Managed mode. The ACME counts are hostnames that gained or lost an Endpoint ACME runtime.
 - `endpoint config reload: outcome=unchanged` at INFO: the file is valid and its Services, certificate chains, ACME hostnames and Static Relay addresses match the running ones, so nothing was touched.
 - `endpoint config reload: outcome=rejected: <reason>` at WARN.
 
@@ -422,7 +500,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - Every key or table outside `config.toml`'s or `relay.toml`'s flat schema fails strict unknown-field validation (including legacy `[client]`, `[server]`, and cross-role keys). Legacy `[control]` tables fail TOML type validation because `control` expects a string.
 - Managed mode is active when an effective `control` address is present (from TOML or `--control`).
 - In `relay.toml` Managed mode, `[[tunnel]]` is forbidden and a valid `identity-key` (or its XDG default) is required. In Static mode, `identity-key` is rejected and at least one `[[tunnel]]`, `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item is required.
-- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relays`, `--control`). Static `run` requires 1 to 256 distinct Relay addresses, and every Endpoint needs at least one `[[service]]`, `--service` or `RUNEWARP_SERVICES` item.
+- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relays`, `--control`). Static `run` and `connect` require 1 to 256 distinct Relay addresses, and `run` needs at least one Service or Forward from `[[service]]`, `[[forward]]`, `--service`, `--forward`, `RUNEWARP_SERVICES` or `RUNEWARP_FORWARDS`.
 - `identity-key` must name a readable, valid ECDSA P-256 PKCS#8 key.
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
@@ -434,9 +512,13 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - `tunnel[].http-redirect` must be a boolean and requires `http-redirect-listeners`.
 - `tunnel[].visitor-networks`, when present, must be an array of IPv4 or IPv6 CIDRs. Bare IPs are rejected with a hint to add `/32` or `/128`, and IPv4-mapped IPv6 CIDR literals are rejected. Omitting the key allows every source; `[]` (or `visitor-networks=` in `--tunnel` / `RUNEWARP_RELAY_TUNNELS`) refuses every Visitor.
 - `graceful-shutdown-duration` must be a non-negative duration string (`ms`, `s`, `m`, `h`).
-- `visitor-proxy-protocol = "v2"` requires a non-empty CIDR-only `visitor-proxy-trusted-networks` list; setting `visitor-proxy-trusted-networks` without `visitor-proxy-protocol` is rejected.
-- `service[].proxy-protocol`, when present, must be `"v2"`.
-- `service[].backend` and the `--service` and `RUNEWARP_SERVICES` target must be `tcp://HOST:PORT`. `udp://` is reserved and rejected as not supported yet; `http://` and `https://` are rejected with a hint to use `tcp://` and, for a plain-HTTP app, `visitor-tls = "terminate"`; other schemes (including `tls://`, `quic://` and `dtls://`), port `0`, an unbracketed IPv6 address, and a comma-separated target list (reserved) are rejected. A target without a scheme fails with a hint to write `tcp://HOST:PORT`.
+- `visitor-tcp-proxy-protocol = "v2"` requires a non-empty CIDR-only `visitor-tcp-proxy-trusted-networks` list; setting `visitor-tcp-proxy-trusted-networks` without `visitor-tcp-proxy-protocol` is rejected. The retired `visitor-proxy-protocol` and `visitor-proxy-trusted-networks` keys and flags, and non-empty `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` or `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS`, are rejected.
+- `service[].visitor-tcp-proxy-protocol`, when present, must be `"v2"`, and cannot be combined with `allow-peers`. The retired `proxy-protocol` key is an unknown field.
+- A `[[tunnel]]` needs `visitor-hostnames`, `allow-peers` or both, and a `[[service]]` likewise. A Tunnel or Service without `visitor-hostnames` rejects Visitor-only keys (`http-redirect`, `visitor-networks`; `visitor-tls`, `cert-file`, `key-file`).
+- `allow-peers` entries on a Tunnel must be identity fingerprints. On a Service they may also be local `[peers]` names, or `"*"` as the only entry; an unknown name is an error.
+- `[peers]` names and Service names are 1 to 63 lowercase ASCII letters, digits or interior hyphens; peer names must not start with `rw1`. Service names are unique within an Endpoint.
+- Two Forwards may not listen on the same transport and address.
+- `service[].backend` and the `--service` and `RUNEWARP_SERVICES` target must be `tcp://HOST:PORT`, or a list of at most one `tcp://` and one `udp://` URL. `udp://` needs `allow-peers`, and Visitor hostnames need `tcp://`; `http://` and `https://` are rejected with a hint to use `tcp://` and, for a plain-HTTP app, `visitor-tls = "terminate"`; other schemes (including `tls://`, `quic://` and `dtls://`), port `0`, an unbracketed IPv6 address, and two URLs of one transport are rejected. A target without a scheme fails with a hint to write `tcp://HOST:PORT`.
 - `service[].visitor-tls`, when present, must be `"passthrough"` or `"terminate"`.
 - `--service`, `--tunnel`, `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` errors name the flag or variable and the offending item. The compact grammar rejects a missing `=` (a bare `--service` target fails with a hint to write `*=` for a Catch-all), empty names, values or pieces, unknown or repeated options, a piece after an option that takes one value, a piece after an empty list option, a non-boolean `http-redirect`, values containing `=` or whitespace, and `?`, `&`, braces, quotes, or other shell metacharacters. Duplicate normalized hostnames across Services or Tunnels, and an identity authorized by two Tunnels, name the later item, and an invalid hostname error reminds you to quote wildcards.
 - All explicit files and directories must exist and be readable at startup, except an omitted `acme.state-dir`, which defaults to XDG state and is created after validation succeeds.
@@ -458,8 +540,8 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 ### Hostname rules
 
 - Hostnames are validated and canonicalized once at the config seam (lowercased, trailing dot stripped).
-- `tunnel[].visitor-hostnames` is always required and non-empty.
-- `service[].visitor-hostnames` is always required and non-empty. `"*"` is checked before the hostname rules: it must be the only entry, and at most one Service, the Catch-all Service, may use it; a second one is an error naming the later item.
+- `tunnel[].visitor-hostnames` is required unless the Tunnel sets `allow-peers`, and is never empty.
+- `service[].visitor-hostnames` is required unless the Service sets `allow-peers`, and is never empty. Omitting it never means the Catch-all. `"*"` is checked before the hostname rules: it must be the only entry, and at most one Service, the Catch-all Service, may use it; a second one is an error naming the later item.
 - Hostnames must be valid DNS hostnames (ASCII letters, digits, dots, hyphens, punycode A-labels); raw Unicode and IP literals are rejected.
 - Public hostnames (`tunnel[].visitor-hostnames`, `service[].visitor-hostnames`, their `--tunnel`, `--service`, `RUNEWARP_RELAY_TUNNELS` and `RUNEWARP_SERVICES` items, and Managed `tunnels[].visitor_hostnames`) must be fully qualified, with at least two labels: `app` and `localhost` are rejected, and Static config errors name the value and its key, flag or variable, while Managed rejections name the field path. Wildcard rules are unchanged. `hostname`, `relays`, and `control` are Relay and Control addresses, not Public hostnames, and still accept a single label such as `localhost`.
 - `hostname`, `relays`, and `control` never accept wildcards; `tunnel[].visitor-hostnames` and `service[].visitor-hostnames` accept only the single-label form in [Wildcard Public hostnames](#wildcard-public-hostnames).

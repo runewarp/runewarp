@@ -132,13 +132,7 @@ async fn revoking_a_caller_on_the_relay_ends_its_link_and_leaves_the_other_work(
         pair.laptop.link(&pair.home_key).await.err(),
         Some(LinkError::Refused(LinkRefusal::Unavailable))
     );
-    assert_eq!(
-        pair.laptop
-            .counters
-            .retired_undersized
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    assert_eq!(pair.laptop.counters.retired_undersized(), 0);
     assert_eq!(pair.ssh.accepted(), 1);
     assert_eq!(pair.db.accepted(), 1);
 }

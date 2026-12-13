@@ -194,12 +194,7 @@ async fn a_silent_shrink_is_found_and_retired_at_both_ends(toward_caller: bool) 
         false => &pair.caller.counters,
         true => &pair.host.counters,
     };
-    assert_eq!(
-        finder
-            .retired_undersized
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(finder.retired_undersized(), 1);
 
     // The local connection on the link ends with it.
     let mut rest = Vec::new();

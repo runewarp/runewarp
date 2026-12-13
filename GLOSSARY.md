@@ -17,8 +17,8 @@ One running process of the **Relay** component. Multiple Relay instances may tem
 _Avoid_: Relay, Relay node, worker, replica
 
 **Endpoint**:
-The Runewarp component that authenticates with an **Endpoint identity** and forwards traffic between **Relay instances** and **Local backends**.
-_Avoid_: Client, agent, connector, node, peer
+The Runewarp component that authenticates with an **Endpoint identity** and forwards traffic between **Relay instances** and **Local backends**, and between itself and its **Peers**.
+_Avoid_: Client, agent, connector, node
 
 **Endpoint instance**:
 One running process of the **Endpoint** component.
@@ -29,7 +29,7 @@ An outside party, unauthenticated at **Relay** ingress, that connects to a route
 _Avoid_: Endpoint, user agent
 
 **Local backend**:
-The operator-run local TCP target that an **Endpoint instance** connects to after selecting a **Service**. It terminates TLS under **TLS passthrough** and receives plaintext in **Terminate mode**.
+The operator-run local TCP or UDP target that an **Endpoint instance** connects to after selecting a **Service**. It terminates TLS under **TLS passthrough** and receives plaintext in **Terminate mode**.
 _Avoid_: Service, tunnel
 
 **Control**:
@@ -39,7 +39,7 @@ _Avoid_: Control plane when referring to the runtime, Relay address
 ## Routing and hostnames
 
 **Tunnel**:
-A configured routing and trust unit that owns one slice of public traffic.
+A configured routing and trust unit on a **Relay**: the **Endpoint identities** that may host for it, the **Public hostnames** it routes for **Visitors**, the callers it accepts **Endpoint links** from, or both audiences.
 _Avoid_: Connection, session
 
 **Tunnel ID**:
@@ -95,12 +95,12 @@ The routing model where the **Relay** chooses the **Tunnel** from **Public hostn
 _Avoid_: Endpoint registration, Endpoint-authoritative routing
 
 **Service**:
-An Endpoint-side routing unit, one `[[service]]` block or `--service` item, that maps incoming admitted traffic to one **Local backend** through its **Service target**.
+An Endpoint-side routing unit, one `[[service]]` block or `--service` item, that maps incoming admitted traffic to a **Local backend** through its **Service target**. **Visitors** select it by **Public hostname** and **Peers** by **Service name**.
 _Avoid_: Backend, process, app
 
 **Service target**:
-The URL that names a **Service**'s **Local backend** and the transport used to reach it: `tcp://HOST:PORT`. It names the transport only; the **TLS mode** is chosen separately. `udp://` is reserved, and other schemes are rejected.
-_Avoid_: Backend address, tls://
+The URL that names a **Service**'s **Local backend** and the transport used to reach it: `tcp://HOST:PORT`, or `udp://HOST:PORT` for a Service **Peers** use. It names the transport only; the **TLS mode** is chosen separately.
+_Avoid_: Backend address, tls://, Forward target
 
 **Service hostname matching**:
 The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, then the **Catch-all Service** if one is configured, after traffic has already been admitted into a **Tunnel**.
@@ -121,7 +121,7 @@ _Avoid_: Duplicate hostname config, registration
 ## Tunnel transport and traffic
 
 **Tunnel connection**:
-A live authenticated session opened by one **Endpoint instance** to one **Relay instance** and accepted under one **Tunnel**.
+A live authenticated session opened by one **Endpoint instance** to one **Relay instance**. Once joined it may host for its key's **Tunnel**, carry the **Endpoint links** its own Endpoint calls, or both.
 _Avoid_: Tunnel, route
 
 **Tunnel control stream**:
@@ -171,6 +171,52 @@ _Avoid_: Visitor proxy, automatic PROXY detection, mixed ingress
 **Backend PROXY v2 emission**:
 The per-**Service** option that writes a freshly encoded PROXY protocol v2 header containing the **Canonical Visitor TCP tuple** to that **Local backend**. It is independent from **Visitor PROXY v2 ingress**.
 _Avoid_: forwarding the ingress header, global backend emission
+
+**Join**:
+The exchange after a **Tunnel connection**'s first snapshot where the **Endpoint instance** offers what it can host and the **Relay instance** acknowledges the part current grants allow. Nothing is placed on, counted or reported for a connection before it joins.
+_Avoid_: registration, handshake
+
+**Availability**:
+The hosted work one joined **Tunnel connection** can receive: **Visitor streams**, **Endpoint links** from **Peers**, both or neither. It narrows with grants and never widens without a fresh **Join**.
+_Avoid_: credit, readiness, role flags
+
+## Peers and Forwards
+
+**Peer**:
+An **Endpoint** authenticated by its exact **Endpoint identity** to another Endpoint through an **Endpoint link**. Calling and hosting are separate permissions, and neither direction grants the other.
+_Avoid_: client, node, Visitor
+
+**Endpoint link**:
+An authenticated, encrypted connection one **Endpoint instance** opens to one exact **Endpoint identity** through one **Relay instance**, which forwards its packets without reading them. It carries **Flows** to any **Service** of that identity that admits the caller.
+_Avoid_: tunnel, peer connection, Tunnel connection
+
+**Flow**:
+One TCP connection or one UDP conversation carried to a named **Service** over an **Endpoint link**. Only the caller opens flows, and a flow never moves to another link.
+_Avoid_: stream, session, Visitor stream
+
+**Service name**:
+The name a **Peer** uses to select a **Service**, unique within its **Endpoint**. Only a Service that admits Peers has one.
+_Avoid_: Public hostname, alias
+
+**Forward**:
+A local listener, one `[[forward]]` block or `--forward` item, whose TCP connections and UDP conversations become **Flows** to one **Forward target**.
+_Avoid_: port forward, tunnel, Service
+
+**Forward target**:
+A **Peer** and one of its **Service names**, written `PEER/SERVICE`. The Peer part is a **Peer name** or an **Identity fingerprint**.
+_Avoid_: Service target, backend
+
+**Peer name**:
+A local single-label shorthand for one **Endpoint identity**, from `[peers]` or, for outbound calls only, from **Control**'s per-caller directory. A local name shadows Control's. Only local names may grant inbound access.
+_Avoid_: alias when writing docs, hostname, Endpoint ID
+
+**Binding**:
+The **Endpoint identity** a **Peer name** selects at one moment. Changing it is a rebind, which retires old **Endpoint links** before new **Flows** use the new key.
+_Avoid_: DNS record, registration
+
+**Caller grant**:
+An explicit **Endpoint identity** in a **Tunnel**'s `allow-peers`, which lets that caller open **Endpoint links** to the Tunnel's hosts. A **Service**'s own `allow-peers` decides independently which callers reach that Service.
+_Avoid_: Peer policy when meaning the Relay side, ACL
 
 ## Identities, certificates, and trust
 
@@ -261,7 +307,7 @@ The complete current state a Managed **Relay instance** or **Endpoint instance**
 _Avoid_: State document, acknowledgment, heartbeat, status report
 
 **Endpoint assignment convergence**:
-The Managed **Endpoint instance** aggregate of whether assigned **Relay addresses** have live **Tunnel connections**: Unconverged when none are connected, Partially converged when some are connected, and Converged when all are connected or the assignment is empty. **Retiring** addresses are excluded.
+The Managed **Endpoint instance** aggregate of whether assigned **Relay addresses** have joined **Tunnel connections**: Unconverged when none are connected, Partially converged when some are connected, and Converged when all are connected or the assignment is empty. **Retiring** addresses are excluded.
 _Avoid_: Assignment convergence, Endpoint readiness, readiness, applied revision
 
 **Retiring**:
@@ -331,6 +377,10 @@ _Avoid_: Crash, Graceful shutdown
 - An **Endpoint instance** dials one or more **Relay addresses** with one primary **Tunnel connection** per address, plus at most one **Candidate Tunnel connection** per address while a **Replacement hint** stands
 - Each **Tunnel connection** belongs to exactly one **Tunnel**, one **Endpoint instance**, and one **Relay instance**
 - A **Visitor** reaches a **Local backend** only as a **Visitor stream** carried over a **Tunnel connection**
+- A **Peer** reaches a **Local backend** only as a **Flow** on an **Endpoint link**, which joins two **Tunnel connections** on one **Relay instance**
+- An **Endpoint link** reaches exactly one **Endpoint identity** and carries **Flows** for every **Service** of it that admits the caller
+- A **Forward** resolves its **Forward target** through a **Binding** and opens **Flows** to it
+- Every **Flow** needs a **Caller grant** on the host's **Tunnel** and the host **Service**'s own `allow-peers`
 - **Relay-authoritative routing** applies **Public hostname authorization** before **Service hostname matching**
 - A **Service** maps traffic from one or more **Public hostnames** (or, for the **Catch-all Service**, every admitted hostname no other Service matches) to one **Local backend**
 - A **Service** has exactly one **TLS mode**: **TLS passthrough** leaves TLS termination to the **Local backend**, while **Terminate mode** terminates TLS at the **Endpoint instance** using a **Service certificate**
@@ -378,11 +428,19 @@ _Avoid_: Crash, Graceful shutdown
 >
 > **Dev:** "Why do both sides list `app.example.com`?"
 > **Domain expert:** "That is **Hostname mirroring**. Under **Relay-authoritative routing**, the **Relay** checks **Public hostname authorization** to choose the **Tunnel**, and the **Endpoint** uses **Service hostname matching** to choose the **Service**, and a **Catch-all Service**, if configured, takes every admitted hostname no named Service matches."
+>
+> **Dev:** "My laptop reaches SSH on `home`. Can `home` now reach my laptop's database?"
+> **Domain expert:** "Not by that. The laptop is a **Peer** calling `home` over its own **Endpoint link**. `home` needs its own **Caller grant** and the laptop's database **Service** must admit it, and then `home` opens a separate link."
+>
+> **Dev:** "Is `home/ssh` a **Service target**?"
+> **Domain expert:** "No. `home/ssh` is a **Forward target**: a **Peer name** and a **Service name**. The **Service target** is the backend URL on `home`, such as `tcp://127.0.0.1:22`."
 
 ## Flagged ambiguities
 
 - "Client" named the publishing component, its process, and generic TLS and QUIC clients. Resolved: the component is **Endpoint** and its process is **Endpoint instance**; lowercase "client" survives only as a transport role (TLS client, QUIC client, HTTP client).
 - "Server" named the public component and generic transport servers. Resolved: the component is **Relay** and its process is **Relay instance**; lowercase "server" survives only as a transport role.
+- "Peer" was on the Avoid list for **Endpoint**. Resolved: **Peer** now names an Endpoint authenticated to another Endpoint by exact key. Keep using **Endpoint** for the component; lowercase "peer" for a generic transport counterpart stays fine.
+- "Target" named both a backend URL and `home/ssh`. Resolved: **Service target** is the backend URL, **Forward target** is the Peer and Service name.
 - "Endpoint" was a generic word for any network target. Resolved: **Endpoint** is only the Runewarp component; use "address", "target", or "API" for the generic sense.
 - "Serving snapshot" sat next to "Service certificate". Resolved: **Relay certificate snapshot**.
 - "Public listener" and "Visitor PROXY v2 ingress" named the same listener two ways. Resolved: **Visitor listener**.

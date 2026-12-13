@@ -348,7 +348,11 @@ async fn a_leg_that_ended_before_the_commit_is_never_joined() {
     // The host changes its mind after it accepted.
     drop(accepted.expect("wanted"));
     sleep(Duration::from_millis(100)).await;
-    let outcome_of_commit = request.commit(leg.expect("accepted"), Arc::new(()));
+    let outcome_of_commit = request.commit(
+        leg.expect("accepted"),
+        Arc::new(()),
+        [Box::new(()), Box::new(())],
+    );
     assert_eq!(outcome_of_commit, Err(LinkRefusal::Unavailable));
     request.fail(LinkRefusal::Unavailable);
     assert_eq!(

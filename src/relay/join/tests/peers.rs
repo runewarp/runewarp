@@ -27,6 +27,7 @@ mod path;
 mod revoke;
 mod sizes;
 mod wire;
+mod withdraw;
 
 /// Checks a hundred times faster than in production, for tests that wait for them.
 const QUICK: CheckTiming = CheckTiming {
@@ -191,7 +192,7 @@ impl Node {
             address(name),
             peer.tunnel.relay_generation(),
             contexts.clone(),
-            peer.tunnel.availability(),
+            peer.tunnel.hosting().availability(),
         );
         let hosting = offer.peer.then(|| {
             let services = self.services.clone();

@@ -18,7 +18,7 @@ use crate::{
 /// A joined connection the worker runs: it owns the Tunnel, and tests read what arrived.
 struct Running {
     generation: RelayRuntimeGeneration,
-    availability: Availability,
+    availability: tokio::sync::watch::Receiver<Availability>,
     contexts: Arc<crate::tunnel::Contexts>,
     visitors: mpsc::UnboundedReceiver<crate::tunnel::EndpointTunnelStream>,
 }
@@ -71,7 +71,7 @@ impl RolloutDial {
                         let (arrived, visitors) = mpsc::unbounded_channel();
                         let _ = running.send(Running {
                             generation: peer.tunnel.relay_generation(),
-                            availability: peer.tunnel.availability(),
+                            availability: peer.tunnel.hosting().availability(),
                             contexts: peer.tunnel.contexts(),
                             visitors,
                         });
@@ -248,7 +248,7 @@ async fn one_connection_per_address_carries_every_role_through_a_replacement() {
     )];
     let mut rollout = Rollout::start(&tunnels, &home, BOTH).await;
     let mut primary = rollout.next_running().await;
-    assert_eq!(primary.availability, BOTH);
+    assert_eq!(*primary.availability.borrow(), BOTH);
     visitor_reaches(&rollout.old, &mut primary).await;
     let caller = rollout.old.join(&laptop, NONE).await;
     caller.reaches_on(&home, &primary.contexts).await;
@@ -327,14 +327,14 @@ async fn a_caller_is_replaced_the_same_way_and_hosts_nothing() {
     let (home, laptop) = (key(), key());
     let tunnels = [tunnel("home", None, &[&home], Some(&[&laptop]))];
     let mut rollout = Rollout::start(&tunnels, &laptop, NONE).await;
-    assert_eq!(rollout.next_running().await.availability, NONE);
+    assert_eq!(*rollout.next_running().await.availability.borrow(), NONE);
     rollout
         .old
         .events
         .set_replacement_generation(Some(rollout.new.generation));
     let joined = rollout.next_running().await;
     assert_eq!(
-        (joined.generation, joined.availability),
+        (joined.generation, *joined.availability.borrow()),
         (rollout.new.generation, NONE)
     );
     let host = rollout.new.join(&home, PEER).await;
@@ -368,7 +368,7 @@ async fn a_call_follows_its_address_to_the_replacement() {
         address(),
         primary.generation,
         primary.contexts.clone(),
-        NONE,
+        primary.availability.clone(),
     );
     links_ready(&rollout.old, &laptop, &primary.contexts).await;
     let first = caller.link(&home).await.expect("through the primary");
@@ -379,9 +379,12 @@ async fn a_call_follows_its_address_to_the_replacement() {
         .events
         .set_replacement_generation(Some(rollout.new.generation));
     let joined = rollout.next_running().await;
-    let _joined = caller
-        .relays
-        .join(address(), joined.generation, joined.contexts.clone(), NONE);
+    let _joined = caller.relays.join(
+        address(),
+        joined.generation,
+        joined.contexts.clone(),
+        joined.availability.clone(),
+    );
     links_ready(&rollout.new, &laptop, &joined.contexts).await;
     let shared = caller.link(&home).await.expect("ready");
     assert!(Arc::ptr_eq(&first, &shared), "the primary still works");

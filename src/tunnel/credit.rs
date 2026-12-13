@@ -15,6 +15,8 @@ struct State {
     /// Active handler permits plus idle permits. All Quinn limit changes use this mutex.
     held: usize,
     maintaining: bool,
+    /// Set by withdrawal, drain and close, after which idle maintenance never resumes.
+    ended: bool,
     closed: bool,
     /// Last handler permit release; opens the re-advertise window.
     last_release: Option<Instant>,
@@ -60,6 +62,7 @@ impl VisitorCredits {
                 idle: Vec::new(),
                 held: 0,
                 maintaining: true,
+                ended: false,
                 closed: false,
                 last_release: None,
                 last_readvertise: None,
@@ -294,20 +297,43 @@ impl VisitorCredits {
     /// still commit Visitors on credit it already holds until its withdrawal commit, which the
     /// Endpoint first observes as `204`. [`Self::stop_idle`] then releases them.
     pub(super) fn stop_replenishing(&self) {
-        self.state().maintaining = false;
+        let mut state = self.state();
+        state.ended = true;
+        state.maintaining = false;
         self.idle_stopped.send_replace(true);
     }
 
-    /// Wait until idle maintenance has stopped.
-    pub(super) async fn idle_stopped(&self) {
+    /// Keep idle credit while this connection hosts Visitors, and none while it does not. Has no
+    /// effect once withdrawal, drain or close ended maintenance for good.
+    #[cfg(test)]
+    pub(super) fn follow_role(&self, visitor: bool) {
+        let mut state = self.state();
+        if state.ended || state.maintaining == visitor {
+            return;
+        }
+        if visitor {
+            state.maintaining = true;
+            self.idle_stopped.send_replace(false);
+        } else {
+            self.drop_idle(&mut state);
+        }
+    }
+
+    /// Wait until idle maintenance is stopped, or is running, as `stopped` says.
+    pub(super) async fn idle_stopped(&self, stopped: bool) {
         let _ = self
             .idle_stopped
             .subscribe()
-            .wait_for(|stopped| *stopped)
+            .wait_for(|now| *now == stopped)
             .await;
     }
 
     fn release_idle(&self, state: &mut State) {
+        state.ended = true;
+        self.drop_idle(state);
+    }
+
+    fn drop_idle(&self, state: &mut State) {
         state.maintaining = false;
         state.held -= state.idle.len();
         // Lower the target before releasing actual capacity to another connection.

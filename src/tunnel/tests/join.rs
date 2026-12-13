@@ -327,6 +327,45 @@ async fn the_join_acknowledgement_precedes_work_on_the_wire() {
 }
 
 #[tokio::test]
+async fn only_grants_that_are_news_to_the_endpoint_are_written() {
+    let fixture = Fixture::new().expect("fixture");
+    let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
+    let generation = RelayRuntimeGeneration::generate();
+    let relay = tokio::spawn(joining(relay_connection, generation));
+    let mut endpoint = raw_joining(endpoint_connection).await;
+    assert_eq!(endpoint.control.read_message().await, current(generation));
+    endpoint
+        .control
+        .write(join_line(generation, BOTH).as_bytes())
+        .await;
+    let relay = finish(relay).await;
+    relay.tunnel.admit(BOTH);
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Joined(BOTH)
+    );
+    relay.joined().await.expect("joined");
+
+    assert_eq!(relay.tunnel.restrict(BOTH), Some(BOTH));
+    assert_eq!(relay.tunnel.restrict(VISITOR), Some(VISITOR));
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Grants(VISITOR),
+        "unchanged grants say nothing"
+    );
+    // Granted again, the role waits for the offer that this invites.
+    assert_eq!(relay.tunnel.restrict(BOTH), Some(VISITOR));
+    assert_eq!(
+        endpoint.control.read_message().await,
+        ControlMessage::Grants(BOTH)
+    );
+    assert_eq!(
+        ControlMessage::Grants(VISITOR).encode(),
+        b"{\"type\":\"grants\",\"visitor\":true,\"peer\":false}\n"
+    );
+}
+
+#[tokio::test]
 async fn only_an_effective_visitor_host_offers_visitor_credit() {
     for (offer, effective) in [(PEER, PEER), (NONE, NONE), (BOTH, PEER), (VISITOR, NONE)] {
         let fixture = Fixture::new().expect("fixture");

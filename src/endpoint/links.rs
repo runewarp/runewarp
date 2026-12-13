@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, WeakShared};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinSet;
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 
+use crate::managed_session::{RoleState, StateFields};
 use crate::tunnel::{
     Availability, ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal,
     OpenContextError, RelayRuntimeGeneration,
@@ -62,7 +63,11 @@ pub(crate) enum LinkError {
 
 /// The Relays this Endpoint has joined, in the order new links try them.
 #[derive(Default)]
-pub(crate) struct JoinedRelays(Mutex<Relays>);
+pub(crate) struct JoinedRelays {
+    relays: Mutex<Relays>,
+    /// Keeps a change to what [`Self::reported`] says until the next report waits for it.
+    changed: Arc<Notify>,
+}
 
 #[derive(Default)]
 struct Relays {
@@ -77,49 +82,66 @@ struct JoinedRelay {
     address: RelayAddress,
     generation: RelayRuntimeGeneration,
     contexts: Arc<Contexts>,
-    /// What the Relay acknowledged this connection hosts.
-    availability: Availability,
+    /// What this connection hosts.
+    availability: watch::Receiver<Availability>,
 }
 
 impl JoinedRelays {
     fn lock(&self) -> MutexGuard<'_, Relays> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.relays.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Replace the addresses to maintain.
     pub(crate) fn assign(&self, addresses: Vec<RelayAddress>) {
         self.lock().assigned = addresses;
+        self.changed.notify_one();
     }
 
-    /// Offer a joined connection for links until the guard drops. `availability` is what the
-    /// Relay acknowledged it hosts.
+    /// Offer a joined connection for links until the guard drops. `availability` follows what it
+    /// hosts.
     pub(crate) fn join(
         self: &Arc<Self>,
         address: RelayAddress,
         generation: RelayRuntimeGeneration,
         contexts: Arc<Contexts>,
-        availability: Availability,
+        availability: watch::Receiver<Availability>,
     ) -> JoinedGuard {
+        let watching = tokio::spawn({
+            let (changed, mut availability) = (self.changed.clone(), availability.clone());
+            let mut sealed = contexts.sealed();
+            async move {
+                loop {
+                    tokio::select! {
+                        Ok(()) = availability.changed() => changed.notify_one(),
+                        Ok(()) = sealed.changed() => changed.notify_one(),
+                        else => return,
+                    }
+                }
+            }
+        });
         self.lock().joined.push(JoinedRelay {
             address,
             generation,
             contexts: contexts.clone(),
             availability,
         });
+        self.changed.notify_one();
         JoinedGuard {
             relays: self.clone(),
             contexts,
+            watching,
         }
     }
 
     /// The `relays` of this Endpoint's Managed state: every assigned address, Retiring ones left
     /// out, each with the generations joined there and the subsets that host Visitors and links.
+    /// A connection that is draining or withdrawn still counts as joined but hosts nothing new.
     pub(crate) fn reported(&self) -> serde_json::Value {
         let relays = self.lock();
         let joined = relays
             .joined
             .iter()
-            .map(|relay| (&relay.address, relay.generation, relay.availability));
+            .map(|relay| (&relay.address, relay.generation, relay.hosts()));
         reported_relays(&relays.assigned, joined)
     }
 
@@ -155,7 +177,24 @@ impl JoinedRelays {
     }
 }
 
+impl RoleState for JoinedRelays {
+    fn fields(&self) -> BoxFuture<'_, StateFields> {
+        Box::pin(std::future::ready(vec![("relays", self.reported())]))
+    }
+
+    fn changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.changed.notified())
+    }
+}
+
 impl JoinedRelay {
+    fn hosts(&self) -> Availability {
+        match self.contexts.is_sealed() {
+            true => Availability::default(),
+            false => *self.availability.borrow(),
+        }
+    }
+
     fn is(&self, contexts: &Arc<Contexts>) -> bool {
         Arc::ptr_eq(&self.contexts, contexts)
     }
@@ -165,6 +204,7 @@ impl JoinedRelay {
 pub(crate) struct JoinedGuard {
     relays: Arc<JoinedRelays>,
     contexts: Arc<Contexts>,
+    watching: JoinHandle<()>,
 }
 
 /// Build the `relays` object of an Endpoint's Managed state from what is `assigned` and what is
@@ -212,6 +252,9 @@ impl Drop for JoinedGuard {
     fn drop(&mut self) {
         let mut relays = self.relays.lock();
         relays.joined.retain(|joined| !joined.is(&self.contexts));
+        drop(relays);
+        self.watching.abort();
+        self.relays.changed.notify_one();
     }
 }
 

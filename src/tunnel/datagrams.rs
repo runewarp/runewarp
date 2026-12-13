@@ -29,7 +29,7 @@ use crate::EndpointIdentity;
 
 mod links;
 
-pub(crate) use links::{HostLeg, LINK_SETUP_BUDGET, LinkRequest};
+pub(crate) use links::{HostLeg, LINK_SETUP_BUDGET, LegCharge, LinkRequest};
 
 /// Contexts one connection holds at once for links its Endpoint hosts, including those whose last
 /// control line is unwritten. It bounds the control lines and unanswered offers either peer keeps.
@@ -113,6 +113,8 @@ pub(crate) struct Contexts {
     /// An offer arrived at the Endpoint, or a link request at the Relay.
     arrived: Notify,
     exhausted: watch::Sender<bool>,
+    /// Follows [`Table::sealed`], for what each context carries.
+    sealed: watch::Sender<bool>,
     /// Shared by every context, so one busy context cannot spend more than the connection may.
     /// `None` only for an unpaced baseline.
     pacer: Mutex<Option<DatagramPacer>>,
@@ -147,6 +149,9 @@ struct Entry {
     leg: Leg,
     phase: Phase,
     _work: Option<VisitorWork>,
+    /// Relay: what this leg of a committed link counts for until the entry goes, which is once
+    /// its last control line is written or the peer closed it.
+    _charge: Option<links::LegCharge>,
 }
 
 /// Which end of a link a connection carries. One connection can carry both, for different links.
@@ -328,6 +333,7 @@ impl Contexts {
             lines_ready: Notify::new(),
             arrived: Notify::new(),
             exhausted: watch::Sender::new(false),
+            sealed: watch::Sender::new(false),
             pacer: Mutex::new(Some(DatagramPacer::new(Instant::now()))),
             packet_limit: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
@@ -439,6 +445,7 @@ impl Contexts {
                 leg: Leg::Host,
                 phase: Phase::Pending(Some(answer)),
                 _work: Some(VisitorWork::start(placed_work)),
+                _charge: None,
             },
         );
         table.outbox.push_back(ContextMessage::Offer {
@@ -598,6 +605,7 @@ impl Contexts {
                 leg: Leg::Host,
                 phase,
                 _work: None,
+                _charge: None,
             },
         );
         Ok(())
@@ -656,6 +664,7 @@ impl Contexts {
         }
         table.refuse_requests(&self.role);
         drop(table);
+        self.sealed.send_replace(true);
         self.lines_ready.notify_one();
     }
 
@@ -673,6 +682,7 @@ impl Contexts {
         table.offered.clear();
         table.requests.clear();
         drop(table);
+        self.sealed.send_replace(true);
         self.arrived.notify_one();
         routes.into_iter().for_each(links::Route::retire);
     }
@@ -892,6 +902,11 @@ impl DatagramContext {
     /// Whether neither side has closed the context.
     pub(crate) fn is_open(&self) -> bool {
         self.contexts.table().is_live(self.id)
+    }
+
+    /// Becomes true once the connection takes no more links: it withdrew, drained or ended.
+    pub(crate) fn sealed(&self) -> watch::Receiver<bool> {
+        self.contexts.sealed()
     }
 
     /// Packets waiting for [`Self::recv`].

@@ -139,6 +139,7 @@ impl Shared {
         tokio::select! {
             biased;
             effective = join.update() => ControlMessage::Joined(effective),
+            grants = join.changed_grants() => ControlMessage::Grants(grants),
             message = self.contexts.next_line() => ControlMessage::Context(message),
         }
     }
@@ -587,7 +588,7 @@ async fn serve_connection(
                     }
                 }
                 #[cfg(test)]
-                ControlRead::Message(ControlMessage::Joined(_)) => {
+                ControlRead::Message(ControlMessage::Joined(_) | ControlMessage::Grants(_)) => {
                     break Some(&b"unexpected control message"[..]);
                 }
                 #[cfg(test)]

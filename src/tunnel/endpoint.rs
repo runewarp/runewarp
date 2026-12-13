@@ -59,9 +59,9 @@ pub struct EndpointTunnel {
     contexts: Arc<super::datagrams::Contexts>,
     #[cfg(test)]
     _context_writer: OwnedTask,
-    /// What the Relay acknowledged, on a connection joined under the Tunnel contract.
+    /// Present on a connection joined under the Tunnel contract.
     #[cfg(test)]
-    availability: watch::Sender<super::join::Availability>,
+    hosting: Option<Arc<super::Hosting>>,
     credits: Arc<super::credit::VisitorCredits>,
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
@@ -78,9 +78,6 @@ struct Signals {
     withdraw_sent: AtomicBool,
     /// Why the Endpoint closed the connection as a protocol error, if it did.
     protocol_error: OnceLock<&'static str>,
-    /// Takes the acknowledgement of a new offer. A `joined` nobody waits for is a protocol error.
-    #[cfg(test)]
-    reoffer: std::sync::Mutex<Option<oneshot::Sender<super::join::Availability>>>,
 }
 
 impl EndpointTunnel {
@@ -249,7 +246,7 @@ impl EndpointTunnel {
             return Err(TunnelError::WrongGeneration);
         }
         #[cfg(test)]
-        let availability = match offer {
+        let joined = match offer {
             Some(offer) => {
                 let join = request_join(
                     &session,
@@ -258,7 +255,8 @@ impl EndpointTunnel {
                     &mut initial,
                     offer,
                 );
-                Some(within_establishment(&connection, deadline, join).await?)
+                let effective = within_establishment(&connection, deadline, join).await?;
+                Some((offer, effective))
             }
             None => None,
         };
@@ -268,8 +266,6 @@ impl EndpointTunnel {
             withdrawing: AtomicBool::new(false),
             withdraw_sent: AtomicBool::new(false),
             protocol_error: OnceLock::new(),
-            #[cfg(test)]
-            reoffer: std::sync::Mutex::new(None),
         });
         let (state_sender, state) = watch::channel(initial);
         let (hint_sender, hint) = watch::channel(ReplacementHint {
@@ -278,6 +274,24 @@ impl EndpointTunnel {
         #[cfg(test)]
         let contexts = super::datagrams::Contexts::endpoint(connection.clone(), session.clone());
         let control = Arc::new(Mutex::new(control));
+        let credits = super::credit::VisitorCredits::new(
+            connection.clone(),
+            stream_budget,
+            budget_observer,
+            credit_gauges,
+        );
+        #[cfg(test)]
+        let hosting = joined.map(|(offer, effective)| {
+            super::Hosting::new(
+                connection.clone(),
+                initial.relay_generation,
+                control.clone(),
+                contexts.clone(),
+                credits.clone(),
+                offer,
+                effective,
+            )
+        });
         let control_task = OwnedTask::spawn(follow_control(
             control_reader,
             session.clone(),
@@ -286,6 +300,8 @@ impl EndpointTunnel {
             signals.clone(),
             #[cfg(test)]
             contexts.clone(),
+            #[cfg(test)]
+            hosting.clone(),
         ));
         #[cfg(test)]
         let context_writer = OwnedTask::spawn(write_contexts(control.clone(), contexts.clone()));
@@ -293,17 +309,6 @@ impl EndpointTunnel {
         // Intake never waits for handlers. Every queued stream owns a budget permit, which
         // bounds this queue by the Endpoint-instance budget despite its unbounded channel API.
         let (assigned_sender, assigned) = mpsc::unbounded_channel();
-        let credits = super::credit::VisitorCredits::new(
-            connection.clone(),
-            stream_budget,
-            budget_observer,
-            credit_gauges,
-        );
-        // Only a Visitor host reserves credit. Calls and links need none.
-        #[cfg(test)]
-        if availability.is_some_and(|availability| !availability.visitor) {
-            credits.stop_replenishing();
-        }
         // A candidate offers no credit until it joins, so a rejected candidate never holds a
         // committed Visitor.
         let (credit_release, credit_released) = match expected_generation {
@@ -337,7 +342,7 @@ impl EndpointTunnel {
             #[cfg(test)]
             _context_writer: context_writer,
             #[cfg(test)]
-            availability: watch::Sender::new(availability.unwrap_or_default()),
+            hosting,
             credits,
             _session: session_task,
             credit_release,
@@ -476,35 +481,18 @@ impl EndpointTunnel {
         self.contexts.clone()
     }
 
-    /// What the Relay acknowledged last: when this connection joined, or for its latest offer.
+    /// What this connection hosts, live.
     #[cfg(test)]
-    pub(crate) fn availability(&self) -> super::join::Availability {
-        *self.availability.borrow()
+    pub(crate) fn hosting(&self) -> Arc<super::Hosting> {
+        self.hosting
+            .clone()
+            .expect("only a connection joined under the Tunnel contract hosts by offer")
     }
 
-    /// Offer what this Endpoint hosts now, after a live change, and return what the Relay
-    /// acknowledges. Roles it gains take placement only from then on; roles it drops leave at
-    /// once. One offer at a time.
+    /// What this connection hosts now.
     #[cfg(test)]
-    pub(crate) async fn reoffer(
-        &self,
-        offer: super::join::Availability,
-    ) -> Result<super::join::Availability, TunnelError> {
-        let (answer, answered) = oneshot::channel();
-        *self
-            .signals
-            .reoffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
-        let line = super::join::encode_join(self.relay_generation(), offer);
-        let written = self.control.lock().await.write_all(&line).await;
-        written.map_err(|_| TunnelError::ControlStreamEnded)?;
-        let effective = tokio::select! {
-            effective = answered => effective.map_err(|_| TunnelError::ControlStreamEnded)?,
-            error = self.connection.closed() => return Err(TunnelError::Transport(error)),
-        };
-        self.availability.send_replace(effective);
-        Ok(effective)
+    pub(crate) fn availability(&self) -> super::join::Availability {
+        *self.hosting().availability().borrow()
     }
 
     #[cfg(test)]
@@ -690,7 +678,8 @@ async fn open_control(
             ControlRead::Message(
                 ControlMessage::Context(_)
                 | ControlMessage::Join { .. }
-                | ControlMessage::Joined(_),
+                | ControlMessage::Joined(_)
+                | ControlMessage::Grants(_),
             ) => {
                 let reason = "unexpected-control-message";
                 break (reason, TunnelError::Incompatible(reason));
@@ -751,7 +740,10 @@ async fn request_join(
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
             ControlRead::Message(
-                ControlMessage::Withdraw | ControlMessage::Context(_) | ControlMessage::Join { .. },
+                ControlMessage::Withdraw
+                | ControlMessage::Context(_)
+                | ControlMessage::Join { .. }
+                | ControlMessage::Grants(_),
             ) => break "unexpected-control-message",
             ControlRead::Invalid(error) => break error.as_str(),
             ControlRead::Ended | ControlRead::Failed => {
@@ -782,6 +774,7 @@ async fn follow_control(
     hint: watch::Sender<ReplacementHint>,
     signals: Arc<Signals>,
     #[cfg(test)] contexts: Arc<super::datagrams::Contexts>,
+    #[cfg(test)] hosting: Option<Arc<super::Hosting>>,
 ) {
     let mut line = Vec::new();
     let reason = loop {
@@ -805,17 +798,19 @@ async fn follow_control(
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
             #[cfg(test)]
             ControlRead::Message(ControlMessage::Joined(effective)) => {
-                let waiting = signals
-                    .reoffer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                match waiting {
-                    Some(answer) => {
-                        let _ = answer.send(effective);
-                    }
-                    None => break "unexpected-control-message",
+                let Some(hosting) = &hosting else {
+                    break "unexpected-control-message";
+                };
+                if let Err(reason) = hosting.joined(effective) {
+                    break reason;
                 }
+            }
+            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Grants(grants)) => {
+                let Some(hosting) = &hosting else {
+                    break "unexpected-control-message";
+                };
+                hosting.granted(grants);
             }
             #[cfg(test)]
             ControlRead::Message(ControlMessage::Join { .. }) => {
@@ -913,11 +908,12 @@ async fn run_intake(
                 credits.stop_idle();
                 continue;
             }
-            _ = credits.idle_stopped(), if !idle_stopped => {
-                // Withdrawal or drain stopped idle maintenance. Drop even a pending acquisition
-                // so it retains no semaphore queue position or permit.
-                idle_stopped = true;
-                acquisition.set(None);
+            _ = credits.idle_stopped(!idle_stopped) => {
+                // Withdrawal, drain or a lost Visitor role stopped idle maintenance, or a gained
+                // role resumed it. While stopped, drop even a pending acquisition so it retains no
+                // semaphore queue position or permit.
+                idle_stopped = !idle_stopped;
+                acquisition.set((!idle_stopped).then(|| credits.budget().acquire_owned()));
                 continue;
             }
             _ = credits.drained(), if draining => {
@@ -928,7 +924,7 @@ async fn run_intake(
             permit = async {
                 acquisition.as_mut().as_pin_mut()
                     .expect("idle maintenance owns an acquisition").await
-            }, if needs_idle => {
+            }, if needs_idle && !idle_stopped => {
                 match permit {
                     Ok(permit) => {
                         let deficit = credits.idle_deficit();

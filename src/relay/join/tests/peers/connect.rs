@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout_at};
 
 use super::*;
-use crate::endpoint::connect::{Call, CallError, CallReport, Dial, Joined, call};
+use crate::endpoint::connect::{Call, CallError, CallRelays, Dial, Joined, call};
 use crate::endpoint::peer::{REFUSED, Selected};
 
 /// How each address behaves for the call.
@@ -181,8 +181,8 @@ async fn talk(call: Call, request: &[u8]) -> Vec<u8> {
     answer
 }
 
-fn assigned(names: &[&str]) -> watch::Receiver<Vec<RelayAddress>> {
-    watch::channel(names.iter().map(|name| address(name)).collect()).1
+fn assigned(names: &[&str]) -> Arc<CallRelays> {
+    CallRelays::new(names.iter().map(|name| address(name)).collect())
 }
 
 fn empty() -> serde_json::Value {
@@ -200,18 +200,11 @@ async fn a_call_dials_the_first_address_that_works_and_stops() {
             ("b.test", Behind::Relay(2)),
         ],
     );
-    let report = Arc::new(CallReport::default());
+    let report = assigned(&["c.test", "a.test", "b.test"]);
 
-    let opened = call(
-        assigned(&["c.test", "a.test", "b.test"]),
-        world.pin(),
-        "ssh",
-        &dialer,
-        world.caller(),
-        report.clone(),
-    )
-    .await
-    .expect("a flow");
+    let opened = call(report.clone(), world.pin(), "ssh", &dialer, world.caller())
+        .await
+        .expect("a flow");
 
     assert_eq!(dialer.dials(), ["c.test", "a.test"], "in the given order");
     assert_eq!(opened.address, address("a.test"));
@@ -249,7 +242,6 @@ async fn a_failed_link_closes_its_connection_before_the_next_address() {
         "ssh",
         &dialer,
         world.caller(),
-        Arc::default(),
     )
     .await
     .expect("a flow");
@@ -275,7 +267,6 @@ async fn an_attempt_with_another_address_after_it_gets_half_the_budget() {
         "ssh",
         &dialer,
         world.caller(),
-        Arc::default(),
     )
     .await
     .expect("a flow");
@@ -295,7 +286,6 @@ async fn an_attempt_with_another_address_after_it_gets_half_the_budget() {
         "ssh",
         &alone,
         world.caller(),
-        Arc::default(),
     )
     .await;
     assert_eq!(failed.err(), Some(CallError::Exhausted));
@@ -317,32 +307,30 @@ async fn an_address_removed_mid_attempt_is_abandoned_and_a_removed_one_skipped()
             ("b.test", Behind::Relay(1)),
         ],
     );
-    let (assignment, assigned) = watch::channel(vec![
-        address("a.test"),
-        address("gone.test"),
-        address("b.test"),
-    ]);
+    let relays = assigned(&["a.test", "gone.test", "b.test"]);
     let started = Instant::now();
     let removal = async {
         sleep(Duration::from_millis(200)).await;
-        assignment.send_replace(vec![address("b.test")]);
+        relays.assign(vec![address("b.test"), address("new.test")]);
     };
 
     let (opened, ()) = tokio::join!(
-        call(
-            assigned,
-            world.pin(),
-            "ssh",
-            &dialer,
-            world.caller(),
-            Arc::default(),
-        ),
+        call(relays.clone(), world.pin(), "ssh", &dialer, world.caller(),),
         removal
     );
 
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(dialer.dials(), ["a.test", "b.test"]);
     let opened = opened.expect("a flow");
+    let generation = world.relays[1].generation.to_string();
+    assert_eq!(
+        relays.reported(),
+        json!({
+            "b.test:443": {"joined": [generation], "visitor": [], "peer": []},
+            "new.test:443": empty(),
+        }),
+        "the report follows the assignment"
+    );
     assert_eq!(talk(opened, b"after removal").await, b"after removal");
 }
 
@@ -366,7 +354,6 @@ async fn a_changed_pin_ends_the_call_without_another_dial() {
             "ssh",
             &dialer,
             world.caller(),
-            Arc::default(),
         ),
         change
     );
@@ -399,7 +386,6 @@ async fn another_key_answering_ends_the_call_without_another_dial() {
         "ssh",
         &dialer,
         world.caller(),
-        Arc::default(),
     )
     .await;
 
@@ -421,7 +407,6 @@ async fn a_refused_service_is_never_tried_elsewhere() {
         "nope",
         &dialer,
         world.caller(),
-        Arc::default(),
     )
     .await
     .expect("the flow left before any answer");
@@ -453,7 +438,6 @@ async fn a_call_beside_a_daemon_under_the_same_key_leaves_its_coverage_alone() {
         "ssh",
         &dialer,
         world.caller(),
-        Arc::default(),
     )
     .await
     .expect("a flow");

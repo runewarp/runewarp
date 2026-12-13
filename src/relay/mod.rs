@@ -806,30 +806,10 @@ impl Relay {
             shutdown.quic_close_flush_duration(),
         );
         let drain = self.drain.clone();
-        let follow = async {
-            let mode = tokio::select! {
-                mode = shutdown.wait_started() => mode,
-                () = drain.wait() => {
-                    runtime_log::relay_drain_started();
-                    ShutdownMode::Graceful
-                }
-            };
-            match mode {
-                ShutdownMode::Fast => {
-                    let _ = local.begin_fast();
-                }
-                ShutdownMode::Graceful => {
-                    let _ = local.begin_graceful();
-                    shutdown.wait_for_fast().await;
-                    let _ = local.begin_fast();
-                }
-            }
-            std::future::pending::<()>().await;
-        };
         tokio::select! {
             biased;
             result = self.serve(&local) => result,
-            () = follow => unreachable!("shutdown following never completes"),
+            never = follow_shutdown(shutdown, &drain, &local) => match never {},
         }
     }
 
@@ -982,29 +962,7 @@ impl Relay {
             metrics.tunnel_connection_rejected(TunnelRejectReason::Shutdown);
         }
 
-        if mode == ShutdownMode::Graceful && shutdown.graceful_shutdown_duration() > Duration::ZERO
-        {
-            tokio::select! {
-                _ = async {
-                    tokio::join!(
-                        tunnel_router.shutdown_connections(shutdown.graceful_shutdown_duration()),
-                        tunnel_router.wait_quiescent(),
-                    );
-                } => {}
-                _ = tokio::time::sleep(shutdown.graceful_shutdown_duration()) => {
-                    if tunnel_router.has_outstanding_visitor_work() {
-                        runtime_log::relay_graceful_shutdown_deadline_expired(
-                            tunnel_router.active_connection_count().await,
-                        );
-                    }
-                }
-                _ = shutdown.wait_for_fast() => {}
-            }
-        }
-
-        let active_connections = tunnel_router.active_connection_count().await;
-        runtime_log::relay_orderly_shutdown_closing_tunnel_connections(mode, active_connections);
-        let _ = tunnel_router.close_all(b"graceful shutdown").await;
+        end_connections(&tunnel_router, shutdown, mode).await;
         visitor_intakes.abort_and_join().await;
         tokio::time::sleep(shutdown.quic_close_flush_duration()).await;
         http_redirect.stop().await;
@@ -1012,6 +970,59 @@ impl Relay {
         drop(metrics_listeners);
         terminal_error.map_or(Ok(()), Err)
     }
+}
+
+/// Start `local` when `shutdown` starts or Control asks for a drain, and escalate it to Fast with
+/// `shutdown`. Whatever comes first starts the one graceful window; nothing extends it.
+async fn follow_shutdown(
+    shutdown: &OrderlyShutdown,
+    drain: &RelayDrain,
+    local: &OrderlyShutdown,
+) -> std::convert::Infallible {
+    let mode = tokio::select! {
+        mode = shutdown.wait_started() => mode,
+        () = drain.wait() => {
+            runtime_log::relay_drain_started();
+            ShutdownMode::Graceful
+        }
+    };
+    match mode {
+        ShutdownMode::Fast => {
+            let _ = local.begin_fast();
+        }
+        ShutdownMode::Graceful => {
+            let _ = local.begin_graceful();
+            shutdown.wait_for_fast().await;
+            let _ = local.begin_fast();
+        }
+    }
+    std::future::pending().await
+}
+
+/// End every Tunnel connection once `router` stopped accepting work: each as its work ends, and
+/// whatever is left at the graceful deadline or on Fast.
+async fn end_connections(router: &TunnelRouter, shutdown: &OrderlyShutdown, mode: ShutdownMode) {
+    if mode == ShutdownMode::Graceful && shutdown.graceful_shutdown_duration() > Duration::ZERO {
+        tokio::select! {
+            _ = async {
+                tokio::join!(
+                    router.shutdown_connections(shutdown.graceful_shutdown_duration()),
+                    router.wait_quiescent(),
+                );
+            } => {}
+            _ = tokio::time::sleep(shutdown.graceful_shutdown_duration()) => {
+                if router.has_outstanding_visitor_work() {
+                    runtime_log::relay_graceful_shutdown_deadline_expired(
+                        router.active_connection_count().await,
+                    );
+                }
+            }
+            _ = shutdown.wait_for_fast() => {}
+        }
+    }
+    let active_connections = router.active_connection_count().await;
+    runtime_log::relay_orderly_shutdown_closing_tunnel_connections(mode, active_connections);
+    let _ = router.close_all(b"graceful shutdown").await;
 }
 
 /// Quinn drops new connection attempts while its pending-Incoming queue is full. Holding

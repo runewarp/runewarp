@@ -29,6 +29,8 @@ mod datagrams;
 mod endpoint;
 mod events;
 #[cfg(test)]
+mod hosting;
+#[cfg(test)]
 mod join;
 #[cfg(test)]
 mod pacer;
@@ -53,12 +55,14 @@ pub(crate) use context::{LINK_PACKET, LinkRefusal};
 #[cfg(test)]
 pub(crate) use datagrams::{
     ContextOffer, ContextSender, Contexts, DatagramContext, DatagramDrop, HostLeg,
-    LINK_SETUP_BUDGET, LinkRequest, OpenContextError,
+    LINK_SETUP_BUDGET, LegCharge, LinkRequest, OpenContextError,
 };
 pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };
 pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
+#[cfg(test)]
+pub(crate) use hosting::Hosting;
 #[cfg(test)]
 pub(crate) use join::{Availability, JoiningTunnel};
 pub use relay::{OpenTunnelStreamError, RelayTunnel};

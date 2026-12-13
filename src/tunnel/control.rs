@@ -39,9 +39,12 @@ pub(super) enum ControlMessage {
         generation: RelayRuntimeGeneration,
         offer: super::join::Availability,
     },
-    /// Relay to Endpoint, once: the part of the offer the Relay accepts.
+    /// Relay to Endpoint, once per offer: the part of it the Relay accepts.
     #[cfg(test)]
     Joined(super::join::Availability),
+    /// Relay to Endpoint: what the key of a joined connection may host after a policy change.
+    #[cfg(test)]
+    Grants(super::join::Availability),
     /// A message type this build does not know; ignored.
     Unknown,
 }
@@ -127,6 +130,7 @@ impl ControlMessage {
                 return super::join::encode_join(*generation, *offer);
             }
             Self::Joined(effective) => return super::join::encode_joined(*effective),
+            Self::Grants(grants) => return super::join::encode_grants(*grants),
             _ => {}
         }
         let wire = match self {
@@ -148,7 +152,7 @@ impl ControlMessage {
                 replacement_generation: None,
             },
             #[cfg(test)]
-            Self::Context(_) | Self::Join { .. } | Self::Joined(_) => {
+            Self::Context(_) | Self::Join { .. } | Self::Joined(_) | Self::Grants(_) => {
                 unreachable!("encoded above")
             }
             Self::Unknown => unreachable!("unknown messages are never sent"),
@@ -180,8 +184,12 @@ impl ControlMessage {
                 .map(|(generation, offer)| Self::Join { generation, offer })
                 .ok_or(ControlError::Malformed),
             #[cfg(test)]
-            "joined" => super::join::decode_joined(line)
+            "joined" => super::join::decode_availability(line)
                 .map(Self::Joined)
+                .ok_or(ControlError::Malformed),
+            #[cfg(test)]
+            "grants" => super::join::decode_availability(line)
+                .map(Self::Grants)
                 .ok_or(ControlError::Malformed),
             _ => Ok(Self::Unknown),
         }

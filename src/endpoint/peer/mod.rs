@@ -95,7 +95,7 @@ pub(crate) enum Refusal {
     MissingTransport,
     /// The header was malformed or did not arrive in time.
     Header,
-    /// The link was not ready: unproven, or recovering.
+    /// The link was not ready: unproven, recovering or withdrawn.
     Unready,
     /// A limit was full.
     Busy,

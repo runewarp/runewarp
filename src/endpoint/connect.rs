@@ -9,13 +9,15 @@
 //! elsewhere once a flow left. The call joins as a caller only and never offers to host, so it can
 //! never take hosted work or promote itself later.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::watch;
+use futures_util::future::BoxFuture;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::links::{Authenticate, AuthenticateError, reported_relays};
 use super::peer::{FlowError, PeerAuthenticator, PeerLink, Selected, TcpFlow};
+use crate::managed_session::{RoleState, StateFields};
 use crate::tunnel::{Availability, Contexts, LINK_SETUP_BUDGET, RelayRuntimeGeneration};
 use crate::{EndpointIdentity, RelayAddress};
 
@@ -88,54 +90,80 @@ impl Call {
     }
 }
 
-/// The `relays` a one-shot call reports: every assigned address, the current joined connection's
-/// generation alone in `joined`, and nothing anywhere else.
-#[derive(Default)]
-pub(crate) struct CallReport(Mutex<Reported>);
-
-#[derive(Default)]
-struct Reported {
-    assigned: Vec<RelayAddress>,
-    current: Option<(RelayAddress, RelayRuntimeGeneration)>,
+/// The Relay addresses assigned to a one-shot call, and what it reports of them: every assigned
+/// address, the current joined connection's generation alone in `joined`, and nothing else.
+pub(crate) struct CallRelays {
+    assigned: watch::Sender<Vec<RelayAddress>>,
+    current: Mutex<Option<(RelayAddress, RelayRuntimeGeneration)>>,
+    /// Keeps a change to the report until the next one waits for it.
+    changed: Notify,
 }
 
-impl CallReport {
-    fn update(&self, change: impl FnOnce(&mut Reported)) {
-        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+impl CallRelays {
+    pub(crate) fn new(assigned: Vec<RelayAddress>) -> Arc<Self> {
+        Arc::new(Self {
+            assigned: watch::Sender::new(assigned),
+            current: Mutex::default(),
+            changed: Notify::new(),
+        })
+    }
+
+    /// Replace the assignment. The running call skips or abandons an address that left and never
+    /// tries one that came.
+    pub(crate) fn assign(&self, addresses: Vec<RelayAddress>) {
+        self.assigned.send_replace(addresses);
+        self.changed.notify_one();
     }
 
     pub(crate) fn reported(&self) -> serde_json::Value {
-        let reported = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let joined = reported
-            .current
+        let current = self.current();
+        let joined = current
             .iter()
             .map(|(address, generation)| (address, *generation, Availability::default()));
-        reported_relays(&reported.assigned, joined)
+        reported_relays(&self.assigned.borrow(), joined)
+    }
+
+    fn current(&self) -> MutexGuard<'_, Option<(RelayAddress, RelayRuntimeGeneration)>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_current(&self, current: Option<(RelayAddress, RelayRuntimeGeneration)>) {
+        *self.current() = current;
+        self.changed.notify_one();
+    }
+}
+
+impl RoleState for CallRelays {
+    fn fields(&self) -> BoxFuture<'_, StateFields> {
+        Box::pin(std::future::ready(vec![("relays", self.reported())]))
+    }
+
+    fn changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.changed.notified())
     }
 }
 
 /// Clears the current address from the report when the attempt or the call ends.
-struct Current(Arc<CallReport>);
+struct Current(Arc<CallRelays>);
 
 impl Drop for Current {
     fn drop(&mut self) {
-        self.0.update(|reported| reported.current = None);
+        self.0.set_current(None);
     }
 }
 
-/// Open one TCP flow to `service` on the key `pin` selects, through the addresses `assigned`
-/// lists in its order now.
+/// Open one TCP flow to `service` on the key `pin` selects, through the addresses assigned to
+/// `relays` now, in their order.
 pub(crate) async fn call(
-    assigned: watch::Receiver<Vec<RelayAddress>>,
+    relays: Arc<CallRelays>,
     mut pin: watch::Receiver<Selected>,
     service: &str,
     dial: &impl Dial,
     authenticator: Arc<PeerAuthenticator>,
-    report: Arc<CallReport>,
 ) -> Result<Call, CallError> {
     let deadline = Instant::now() + LINK_SETUP_BUDGET;
+    let assigned = relays.assigned.subscribe();
     let addresses = assigned.borrow().clone();
-    report.update(|reported| reported.assigned = addresses.clone());
     let key = pin
         .borrow_and_update()
         .key()
@@ -160,7 +188,7 @@ pub(crate) async fn call(
             key: &key,
             service,
             deadline: attempt_deadline,
-            report: &report,
+            relays: &relays,
         };
         let mut removed = assigned.clone();
         // A closed channel never changes again, so it neither removes nor repins.
@@ -218,7 +246,7 @@ struct Attempt<'a> {
     key: &'a EndpointIdentity,
     service: &'a str,
     deadline: Instant,
-    report: &'a Arc<CallReport>,
+    relays: &'a Arc<CallRelays>,
 }
 
 impl Attempt<'_> {
@@ -227,9 +255,8 @@ impl Attempt<'_> {
             return Outcome::Retry;
         };
         let address = self.address.clone();
-        self.report
-            .update(|reported| reported.current = Some((address, joined.generation)));
-        let current = Current(self.report.clone());
+        self.relays.set_current(Some((address, joined.generation)));
+        let current = Current(self.relays.clone());
         if !carries_links(&joined.contexts, self.deadline).await {
             return Outcome::Retry;
         }

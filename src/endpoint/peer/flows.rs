@@ -266,15 +266,19 @@ pub(super) struct FlowPlace {
 }
 
 impl FlowPlace {
-    pub(super) fn take(link: &Arc<LinkShared>, limit: usize) -> Option<Self> {
+    pub(super) fn take(link: &Arc<LinkShared>, limit: usize) -> Result<Self, FlowError> {
         let mut flows = link.flows();
+        // Under the lock the link closes by, so it never closes on a flow it just took.
+        if link.is_withdrawn() {
+            return Err(FlowError::Retired);
+        }
         if flows.open >= limit {
-            return None;
+            return Err(FlowError::Busy);
         }
         flows.open += 1;
         drop(flows);
         link.wake();
-        Some(Self {
+        Ok(Self {
             link: link.clone(),
             id: None,
         })
@@ -448,8 +452,10 @@ pub(super) async fn serve(
         let _ = send.reset(REFUSED);
         let _ = recv.stop(REFUSED);
     };
-    let Some(mut place) = FlowPlace::take(&link, MAX_FLOWS) else {
-        return refuse(&mut send, &mut recv, Refusal::Busy);
+    let mut place = match FlowPlace::take(&link, MAX_FLOWS) {
+        Ok(place) => place,
+        Err(FlowError::Busy) => return refuse(&mut send, &mut recv, Refusal::Busy),
+        Err(_) => return refuse(&mut send, &mut recv, Refusal::Unready),
     };
     // Held only while a test lets a datagram overtake this header.
     drop(services.hold.read().await);

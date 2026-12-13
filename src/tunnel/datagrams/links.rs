@@ -21,6 +21,9 @@ const MAX_CALLED: usize = 64;
 /// What a committed link holds until it ends.
 type LinkCharge = Arc<dyn Send + Sync>;
 
+/// What one leg of a committed link holds until it has retired.
+pub(crate) type LegCharge = Box<dyn Send + Sync>;
+
 /// The link requests of one connection: the Endpoint's own, or those the Relay received.
 #[derive(Default)]
 pub(super) struct Requests {
@@ -170,6 +173,11 @@ impl Contexts {
         self.table().sealed
     }
 
+    /// Follows [`Self::is_sealed`].
+    pub(crate) fn sealed(&self) -> watch::Receiver<bool> {
+        self.sealed.subscribe()
+    }
+
     /// Endpoint: whether this connection can still ask for another link.
     pub(crate) fn accepts_links(&self) -> bool {
         let table = self.table();
@@ -266,6 +274,7 @@ impl Contexts {
                 leg: Leg::Caller,
                 phase: Phase::Live(delivery),
                 _work: None,
+                _charge: None,
             },
         );
         drop(table);
@@ -441,8 +450,15 @@ impl LinkRequest {
 
     /// Join this request's connection to the accepted `host` leg and answer `opened`, or change
     /// nothing. Both connections are checked and changed under both their locks, so neither can
-    /// seal, end or cancel halfway. `charge` lives as long as the link.
-    pub(crate) fn commit(&self, mut host: HostLeg, charge: LinkCharge) -> Result<(), LinkRefusal> {
+    /// seal, end or cancel halfway. `charge` lives as long as the link, and each of
+    /// `leg_charges`, the caller's first, until that leg has retired.
+    pub(crate) fn commit(
+        &self,
+        mut host: HostLeg,
+        charge: LinkCharge,
+        leg_charges: [LegCharge; 2],
+    ) -> Result<(), LinkRefusal> {
+        let [caller_charge, host_charge] = leg_charges;
         self.contexts.check_packets()?;
         host.contexts.check_packets()?;
         let mut legs = Legs::lock(&self.contexts, &host.contexts);
@@ -491,6 +507,7 @@ impl LinkRequest {
                     _charge: charge.clone(),
                 })),
                 _work: work,
+                _charge: Some(caller_charge),
             },
         );
         caller.outbox.push_back(ContextMessage::Opened {
@@ -506,6 +523,7 @@ impl LinkRequest {
                 notice_waiting: false,
                 _charge: charge,
             }));
+            entry._charge = Some(host_charge);
         }
         drop(legs);
         host.settled = true;

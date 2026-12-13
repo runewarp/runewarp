@@ -197,33 +197,102 @@ async fn a_caller_waits_for_64_answers_at_most() {
     harness.settled(1).await;
 }
 
+/// A replica that holds all the links it may, and one more caller that may call its key.
+struct FullHost {
+    harness: Harness,
+    key: GeneratedEndpointIdentity,
+    host: RawPeer,
+    callers: Vec<RawPeer>,
+    late: RawPeer,
+}
+
+impl FullHost {
+    async fn new() -> Self {
+        let host_key = key();
+        let keys: Vec<_> = (0..17).map(|_| key()).collect();
+        let granted: Vec<_> = keys.iter().collect();
+        let harness = Harness::new(&[tunnel("home", None, &[&host_key], Some(&granted))]);
+        let mut host = harness.join_raw(&host_key, PEER).await;
+        let mut callers = Vec::new();
+        let mut context = 0;
+        for caller in &keys[..16] {
+            let mut caller = harness.join_raw(caller, NONE).await;
+            for request in 1..=64 {
+                context += 1;
+                link(&mut caller, request, &host_key, &mut host, context).await;
+            }
+            callers.push(caller);
+        }
+        let late = harness.join_raw(&keys[16], NONE).await;
+        Self {
+            harness,
+            key: host_key,
+            host,
+            callers,
+            late,
+        }
+    }
+
+    async fn open(&mut self, request: u64, timeout_ms: u64) {
+        let open = open_line(request, &self.key, timeout_ms);
+        self.late.wire.send(&open).await;
+    }
+
+    /// One whole caller leaves, and its links with it.
+    async fn release(&mut self) {
+        drop(self.callers.pop());
+        for _ in 0..64 {
+            assert!(self.host.wire.line().await.contains("\"close\""));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_host_holds_1024_links() {
-    let host = key();
-    let callers: Vec<_> = (0..17).map(|_| key()).collect();
-    let granted: Vec<_> = callers.iter().collect();
-    let harness = Harness::new(&[tunnel("home", None, &[&host], Some(&granted))]);
-    let mut callee = harness.join_raw(&host, PEER).await;
-    let mut raw = Vec::new();
-    let mut context = 0;
-    for caller in &callers[..16] {
-        let mut caller = harness.join_raw(caller, NONE).await;
-        for request in 1..=64 {
-            context += 1;
-            link(&mut caller, request, &host, &mut callee, context).await;
-        }
-        raw.push(caller);
-    }
-    let mut late = harness.join_raw(&callers[16], NONE).await;
-    late.wire.send(&open_line(1, &host, 5_000)).await;
-    assert_eq!(late.wire.line().await, failed(1, "busy"));
+    let mut full = FullHost::new().await;
+    full.open(1, 5_000).await;
+    assert_eq!(full.late.wire.line().await, failed(1, "busy"));
 
-    // One whole caller leaves, and its links with it.
-    drop(raw.pop());
-    for _ in 0..64 {
-        assert!(callee.wire.line().await.contains("\"close\""));
-    }
-    link(&mut late, 2, &host, &mut callee, context + 1).await;
+    full.release().await;
+    link(&mut full.late, 2, &full.key, &mut full.host, 1_025).await;
+}
+
+#[tokio::test]
+async fn a_suspect_replica_is_better_than_a_full_one() {
+    let mut full = FullHost::new().await;
+    let mut spare = full.harness.join_raw(&full.key, PEER).await;
+    // The spare one lets an offer time out.
+    full.open(1, 50).await;
+    assert!(spare.wire.line().await.contains("\"offer\""));
+    assert_eq!(spare.wire.line().await, closed(1));
+    assert!(full.late.wire.line().await.contains("\"failed\""));
+
+    full.open(2, 5_000).await;
+    let offer = tokio::select! {
+        offer = spare.wire.line() => offer,
+        answer = full.late.wire.line() => panic!("no offer: {answer}"),
+    };
+    assert!(offer.contains("\"offer\",\"context\":2,"), "{offer}");
+
+    // With room again, the first one comes before the suspect.
+    full.release().await;
+    link(&mut full.late, 3, &full.key, &mut full.host, 1_025).await;
+    spare.wire.send(&accept_line(2)).await;
+    let opened = full.late.wire.line().await;
+    assert!(opened.contains("\"opened\",\"request\":2,"), "{opened}");
+}
+
+#[tokio::test]
+async fn a_full_replica_takes_no_time_from_another() {
+    let mut full = FullHost::new().await;
+    let mut spare = full.harness.join_raw(&full.key, PEER).await;
+    full.open(1, 1_000).await;
+    assert!(spare.wire.line().await.contains("\"offer\""));
+    // Past half the time: a full replica is no alternative to keep it for.
+    sleep(Duration::from_millis(600)).await;
+    spare.wire.send(&accept_line(1)).await;
+    let opened = full.late.wire.line().await;
+    assert!(opened.contains("\"opened\",\"request\":1,"), "{opened}");
 }
 
 #[tokio::test]

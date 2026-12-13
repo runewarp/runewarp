@@ -482,10 +482,13 @@ impl Contexts {
         self.table().suspect_since = Some(received);
     }
 
-    /// Relay: whether this connection has a context ID left and a path that carries links.
+    /// Relay: whether this connection has a context ID and a place left and a path that carries
+    /// links. Another link can take the last one before an offer does, so that checks again.
     pub(crate) fn can_host_link(&self) -> bool {
-        let spent = self.table().high_water == MAX_CONTEXT;
-        !spent && self.check_packets().is_ok()
+        let table = self.table();
+        let has_room = table.high_water < MAX_CONTEXT && table.held(Leg::Host) < MAX_HOSTED;
+        drop(table);
+        has_room && self.check_packets().is_ok()
     }
 
     pub(crate) fn is_suspect(&self) -> bool {

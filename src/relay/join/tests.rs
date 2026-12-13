@@ -157,7 +157,15 @@ impl Harness {
             let (router, admission, events) = (router.clone(), admission.clone(), events.clone());
             async move {
                 let mut joins = tokio::task::JoinSet::new();
+                let mut last = None;
                 while let Some(incoming) = quic.accept().await {
+                    // A ClientHello spans two datagrams. The second one arriving after a refusal
+                    // shows up as the same dial again, which must not count as another refusal.
+                    let dial = (incoming.remote_address(), incoming.orig_dst_cid());
+                    if last.replace(dial) == Some(dial) {
+                        incoming.refuse();
+                        continue;
+                    }
                     let (router, admission, events, refused) = (
                         router.clone(),
                         admission.clone(),

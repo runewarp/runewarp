@@ -482,10 +482,10 @@ impl Contexts {
         self.table().suspect_since = Some(received);
     }
 
-    /// Relay: whether an offer here could succeed, as far as this side can tell.
-    pub(crate) fn is_promising(&self) -> bool {
+    /// Relay: whether this connection has a context ID left and a path that carries links.
+    pub(crate) fn can_host_link(&self) -> bool {
         let spent = self.table().high_water == MAX_CONTEXT;
-        !spent && !self.is_suspect() && self.check_packets().is_ok()
+        !spent && self.check_packets().is_ok()
     }
 
     pub(crate) fn is_suspect(&self) -> bool {

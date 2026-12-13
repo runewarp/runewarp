@@ -267,3 +267,26 @@ async fn a_replica_that_cannot_carry_a_link_is_passed_over() {
         assert_eq!(replicas.caller.wire.line().await, opened(request, request));
     }
 }
+
+#[tokio::test]
+async fn a_suspect_replica_is_better_than_one_that_cannot_carry_a_link() {
+    for spent in [true, false] {
+        let mut replicas = Replicas::new().await;
+        let narrow = replicas.host(0).relay_side.clone();
+        narrow.limit_packets(LINK_PACKET - 1);
+        // The other is the only choice, and lets this one time out.
+        replicas.open(1, 50).await;
+        assert_eq!(replicas.offered().await, (1, 1));
+        assert_eq!(replicas.host(1).wire.line().await, closed(1));
+        assert_eq!(replicas.caller.wire.line().await, failed(1, "timeout"));
+        if spent {
+            narrow.limit_packets(usize::MAX);
+            narrow.spend_ids_through((1 << 30) - 1);
+        }
+        // More links than replicas, so taking turns would reach the first one.
+        for request in 2..=4 {
+            replicas.open(request, 5_000).await;
+            assert_eq!(replicas.offered().await, (1, request), "spent: {spent}");
+        }
+    }
+}

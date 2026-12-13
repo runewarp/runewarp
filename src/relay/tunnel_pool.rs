@@ -29,8 +29,12 @@ impl PoolMember {
         self.endpoint_identity == *identity && self.connection.accepts_peers()
     }
 
+    fn can_host_link(&self) -> bool {
+        self.connection.contexts().can_host_link()
+    }
+
     fn is_promising(&self) -> bool {
-        self.connection.contexts().is_promising()
+        self.can_host_link() && !self.connection.contexts().is_suspect()
     }
 
     fn replaces(&self, tried: &SelectedTunnelConnection) -> bool {
@@ -279,19 +283,25 @@ impl TunnelPool {
     }
 
     /// The least active connection that hosts links to exactly `identity`. One that let an offer
-    /// time out, or cannot carry another link, comes last.
+    /// time out comes after those that did not. One that cannot carry another link comes last, so
+    /// that the caller still learns why.
     #[cfg(test)]
     pub(crate) async fn select_host(
         &self,
         identity: &EndpointIdentity,
     ) -> Option<SelectedTunnelConnection> {
-        match self
-            .select(|member| member.hosts(identity) && member.is_promising())
-            .await
-        {
-            None => self.select(|member| member.hosts(identity)).await,
-            host => host,
+        let preferences = [
+            PoolMember::is_promising,
+            PoolMember::can_host_link,
+            |_: &PoolMember| true,
+        ];
+        for preferred in preferences {
+            let host = self.select(|member| member.hosts(identity) && preferred(member));
+            if let Some(host) = host.await {
+                return Some(host);
+            }
         }
+        None
     }
 
     /// The least active other connection worth offering a link that `tried` left unanswered.

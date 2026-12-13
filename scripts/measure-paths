@@ -1,0 +1,1039 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Measures Forwards, one-shot calls and TCP Visitors through the `runewarp` binary.
+#
+# On Linux as root, every process gets a network namespace of its own behind one router, with
+# real interfaces, routes, MTUs and queues. The namespaces live inside an `unshare`d one, so the
+# machine's own network is never touched and everything disappears with the script. `--loopback`
+# runs what needs no such network on any Unix machine.
+#
+# What it measures and what that does not say: docs/research/forward-cutover-paths.md
+
+require "fileutils"
+require "json"
+require "net/http"
+require "open3"
+require "openssl"
+require "optparse"
+require "rbconfig"
+require "socket"
+require "time"
+require "tmpdir"
+
+$stdout.sync = true
+$stderr.sync = true
+
+def now
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+def summary(values)
+  return { "n" => 0 } if values.empty?
+
+  sorted = values.sort
+  at = ->(share) { sorted[((sorted.length - 1) * share).round] }
+  { "n" => sorted.length, "p50" => at.(0.5), "p95" => at.(0.95), "p99" => at.(0.99), "max" => sorted.last }
+    .transform_values { |value| value.is_a?(Float) ? value.round(2) : value }
+end
+
+# Workers: what runs inside a namespace. Each prints one JSON object.
+module Worker
+  CHUNK = "\0" * 16_384
+
+  module_function
+
+  def run(name, arguments)
+    result = send(name.tr("-", "_"), *arguments)
+    puts JSON.generate(result) if result
+  end
+
+  # The backends of one host. A TCP connection says in its first line what it wants.
+  def serve(tcp_port, udp_port, tls_port)
+    tcp = TCPServer.new("127.0.0.1", tcp_port.to_i)
+    tls = TCPServer.new("127.0.0.1", tls_port.to_i)
+    udp = UDPSocket.new
+    udp.bind("127.0.0.1", udp_port.to_i)
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    context = OpenSSL::SSL::SSLContext.new
+    context.key = key
+    context.cert = certificate(key)
+    threads = [
+      Thread.new { loop { handle(tcp.accept) } },
+      Thread.new { loop { secure(tls.accept, context) } },
+      Thread.new do
+        loop do
+          message, from = udp.recvfrom(2048)
+          udp.send(message, 0, from[3], from[1])
+        end
+      end
+    ]
+    puts "serving"
+    threads.each(&:join)
+  end
+
+  def certificate(key)
+    certificate = OpenSSL::X509::Certificate.new
+    certificate.version = 2
+    certificate.serial = 1
+    certificate.subject = certificate.issuer = OpenSSL::X509::Name.parse("/CN=app.test")
+    certificate.public_key = key
+    certificate.not_before = Time.now - 3600
+    certificate.not_after = Time.now + 86_400
+    certificate.sign(key, "SHA256")
+  end
+
+  def secure(socket, context)
+    Thread.new do
+      stream = OpenSSL::SSL::SSLSocket.new(socket, context)
+      stream.sync_close = true
+      stream.accept
+      answer(stream)
+    rescue SystemCallError, IOError, OpenSSL::SSL::SSLError
+      socket.close
+    end
+  end
+
+  def handle(socket)
+    socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    Thread.new { answer(socket) }
+  end
+
+  def answer(stream)
+    case stream.gets&.strip
+    when "echo" then loop { stream.write(stream.readpartial(16_384)) }
+    when "down" then loop { stream.write(CHUNK) }
+    when "up" then loop { stream.readpartial(16_384) }
+    end
+  rescue SystemCallError, IOError, OpenSSL::SSL::SSLError
+    nil
+  ensure
+    stream.close
+  end
+
+  def dial(host, port, tls_name)
+    socket = Socket.tcp(host, port.to_i, connect_timeout: 5)
+    socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    return socket if tls_name == "-"
+
+    stream = OpenSSL::SSL::SSLSocket.new(socket)
+    stream.hostname = tls_name
+    stream.sync_close = true
+    stream.connect
+  end
+
+  # Echo 64 bytes every `pause` seconds. A connection that ends, or one that stays silent for
+  # `patience` seconds, is opened again, and the gap until the next answer is recorded.
+  def ping(host, port, tls_name, seconds, pause, patience = "30")
+    finish = now + seconds.to_f
+    last = now
+    waits = []
+    gaps = []
+    stream = nil
+    broken = false
+    while now < finish
+      begin
+        unless stream
+          stream = dial(host, port, tls_name)
+          stream.write("echo\n")
+        end
+        started = now
+        stream.write("x" * 64)
+        got = 0
+        while got < 64
+          raise IOError, "silent" unless stream.respond_to?(:pending) && stream.pending.positive? ||
+                                         stream.to_io.wait_readable([patience.to_f, finish + patience.to_f - now].min)
+
+          got += stream.readpartial(64 - got).bytesize
+        end
+        waits << (now - started) * 1000
+        gaps << (now - last).round(2) if broken
+        broken = false
+        last = now
+        sleep(pause.to_f)
+      rescue SystemCallError, IOError, OpenSSL::SSL::SSLError
+        stream&.close
+        stream = nil
+        broken = true
+        sleep(0.1)
+      end
+    end
+    { "answers" => waits.length, "ms" => summary(waits), "gaps_s" => gaps, "silent_at_end_s" => (now - last).round(2) }
+  end
+
+  # Move bytes one way for `seconds` and record the longest time without any.
+  def bulk(host, port, tls_name, direction, seconds)
+    stream = dial(host, port, tls_name)
+    stream.write("#{direction}\n")
+    started = now
+    last = started
+    finish = started + seconds.to_f
+    bytes = 0
+    stall = 0
+    while now < finish
+      moved = begin
+        direction == "up" ? stream.write_nonblock(CHUNK) : stream.read_nonblock(65_536).bytesize
+      rescue IO::WaitReadable
+        stream.to_io.wait_readable(0.1)
+        next
+      rescue IO::WaitWritable
+        stream.to_io.wait_writable(0.1)
+        next
+      end
+      bytes += moved
+      stall = [stall, now - last].max
+      last = now
+    end
+    ended = now
+    # Closing what is still queued would otherwise keep the link busy after the measurement.
+    stream.to_io.setsockopt(Socket::Option.linger(true, 0)) if tls_name == "-"
+    stream.close
+    { "mbit_s" => (bytes * 8 / (ended - started) / 1e6).round(2), "longest_stall_s" => [stall, ended - last].max.round(2) }
+  rescue SystemCallError, IOError, OpenSSL::SSL::SSLError => e
+    { "mbit_s" => (bytes.to_i * 8 / (now - started.to_f) / 1e6).round(2), "ended" => e.class.name }
+  end
+
+  def udp_socket
+    socket = UDPSocket.new
+    socket.connect("127.0.0.1", @udp_port)
+    socket
+  end
+
+  # One conversation: numbered messages of `size` bytes, `rate` a second.
+  def udp(port, size, rate, seconds)
+    @udp_port = port.to_i
+    socket = udp_socket
+    sent = {}
+    waits = {}
+    reader = Thread.new do
+      loop do
+        answer = socket.recv(2048)
+        number = answer.unpack1("N")
+        waits[number] = (now - sent[number]) * 1000 if sent[number] && answer.bytesize == size.to_i
+      rescue Errno::ECONNREFUSED
+        next
+      end
+    end
+    finish = now + seconds.to_f
+    number = 0
+    while now < finish
+      sent[number] = now
+      begin
+        socket.send([number].pack("N").ljust(size.to_i, "x"), 0)
+      rescue Errno::ECONNREFUSED
+        nil
+      end
+      number += 1
+      sleep(1.0 / rate.to_f)
+    end
+    sleep(1)
+    reader.kill
+    missing = (0...number).reject { |n| waits.key?(n) }
+    { "sent" => number, "answered_percent" => (100.0 * waits.length / number).round(2), "ms" => summary(waits.values),
+      "first_answered" => waits.keys.min, "missing_first" => missing.first(5) }
+  end
+
+  # `count` conversations of one message each, `pause` seconds apart. Every one is a new flow, so
+  # this counts first messages alone.
+  def udp_first(port, size, count, pause)
+    @udp_port = port.to_i
+    sockets = Array.new(count.to_i) do |number|
+      socket = udp_socket
+      socket.send([number].pack("N").ljust(size.to_i, "x"), 0)
+      sleep(pause.to_f)
+      socket
+    end
+    sleep(1.5)
+    answered = sockets.count do |socket|
+      socket.recv_nonblock(2048).bytesize == size.to_i
+    rescue IO::WaitReadable, Errno::ECONNREFUSED
+      false
+    end
+    { "conversations" => sockets.length, "answered" => answered }
+  end
+
+  # Open `count` echo connections and keep those that answer, then try again once they are closed.
+  def tcp_flows(port, count)
+    flows = Array.new(count.to_i) { answering(port) }
+    open = flows.compact
+    extra = answering(port)
+    open.each(&:close)
+    sleep(2)
+    after = answering(port)
+    { "asked" => count.to_i, "opened" => open.length, "one_more" => !extra.nil?, "after_closing" => !after.nil? }
+  end
+
+  # The time from dialling a Forward to its backend's first answer.
+  def first_answer(port)
+    started = now
+    socket = answering(port) or return { "ms" => nil }
+    socket.close
+    { "ms" => ((now - started) * 1000).round(1) }
+  end
+
+  def answering(port)
+    socket = dial("127.0.0.1", port, "-")
+    socket.write("echo\nhi")
+    return socket if socket.wait_readable(5) && socket.readpartial(2) == "hi"
+
+    nil
+  rescue SystemCallError, IOError
+    nil
+  end
+end
+
+# The network every scenario runs on.
+class Network
+  NODES = %w[relay1 relay2 home laptop third visitor].freeze
+
+  def index(node)
+    NODES.index(node) + 1
+  end
+
+  def spawn(node, command, log)
+    Process.spawn(*prefix(node), *command, out: log, err: log, in: File::NULL, pgroup: true)
+  end
+
+  def worker(node, *arguments)
+    Thread.new do
+      output, error, status = Open3.capture3(*prefix(node), RbConfig.ruby, __FILE__, "worker", *arguments.map(&:to_s))
+      raise "#{arguments.first} on #{node} failed: #{error}" unless status.success?
+
+      JSON.parse(output)
+    end
+  end
+end
+
+# Everything on one machine's loopback interface, with a port range per node.
+class Loopback < Network
+  def prefix(_node) = []
+  def relay_name(_node) = "localhost"
+  def address(_node, family) = family == 4 ? "127.0.0.1" : "::1"
+  def port(node, number) = 21_000 + index(node) * 100 + number
+  def shaped? = false
+  def use(_family) = nil
+  def clear = nil
+end
+
+# One namespace per node, each on its own subnet behind the namespace this script runs in.
+class Namespaces < Network
+  PORTS = { 0 => 443, 1 => 443, 2 => 9100 }.freeze
+
+  def prefix(node) = ["ip", "netns", "exec", node]
+  def relay_name(node) = "#{node}.test"
+  def address(node, family) = family == 4 ? "10.77.#{index(node)}.2" : "fd77:#{index(node)}::2"
+  def port(_node, number) = PORTS.fetch(number, 7000 + number)
+  def shaped? = true
+
+  def initialize(directory)
+    super()
+    @directory = directory
+    sh("mount", "-t", "tmpfs", "tmpfs", "/run/netns")
+    sh("ip", "link", "set", "lo", "up")
+    File.write("/proc/sys/net/ipv4/ip_forward", "1")
+    File.write("/proc/sys/net/ipv6/conf/all/forwarding", "1")
+    NODES.each { |node| add(node) }
+  end
+
+  def add(node)
+    link = "to-#{node}"
+    sh("ip", "netns", "add", node)
+    sh("ip", "link", "add", link, "type", "veth", "peer", "name", "eth0", "netns", node)
+    inside = ["ip", "-n", node]
+    { 4 => ["10.77.#{index(node)}.1", 24], 6 => ["fd77:#{index(node)}::1", 64] }.each do |family, (router, bits)|
+      flags = family == 6 ? ["nodad"] : []
+      sh("ip", "address", "add", "#{router}/#{bits}", "dev", link, *flags)
+      sh(*inside, "address", "add", "#{address(node, family)}/#{bits}", "dev", "eth0", *flags)
+    end
+    sh("ip", "link", "set", link, "up")
+    sh(*inside, "link", "set", "lo", "up")
+    sh(*inside, "link", "set", "eth0", "up")
+    # A queue must see the packets a wire would, not batches of them.
+    offloads = %w[gso off tso off gro off tx off]
+    sh("ethtool", "-K", link, *offloads)
+    sh(*prefix(node), "ethtool", "-K", "eth0", *offloads)
+    sh(*inside, "route", "add", "default", "via", "10.77.#{index(node)}.1")
+    sh(*inside, "-6", "route", "add", "default", "via", "fd77:#{index(node)}::1")
+  end
+
+  # Relay names resolve in one family only, so a run never falls back to the other.
+  def use(family)
+    hosts = File.join(@directory, "hosts")
+    lines = %w[relay1 relay2].map { |relay| "#{address(relay, family)} #{relay_name(relay)}" }
+    File.write(hosts, "127.0.0.1 localhost\n#{lines.join("\n")}\n")
+    return if @mounted
+
+    sh("mount", "--bind", hosts, "/etc/hosts")
+    @mounted = true
+  end
+
+  # What the router sends to `node` crosses a link of `rate` Mbit/s that adds `delay` ms, queues at
+  # most `queue` ms and loses `loss` percent at random.
+  def shape(node, rate:, delay:, loss:, queue: 40)
+    packets = (rate * 1e6 * (delay + queue) / 1000 / 8 / 1300).ceil
+    sh("tc", "qdisc", "replace", "dev", "to-#{node}", "root", "netem", "rate", "#{rate}mbit",
+       "delay", "#{delay}ms", "loss", "random", "#{loss}%", "limit", packets.to_s)
+  end
+
+  def queue_drops(node)
+    JSON.parse(sh("tc", "-s", "-j", "qdisc", "show", "dev", "to-#{node}")).sum { |queue| queue["drops"] || 0 }
+  end
+
+  # Silently lose every IP packet over `bytes` on its way to `node`.
+  def shrink(node, family, bytes)
+    sh(table(family), "-A", "FORWARD", "-o", "to-#{node}", "-m", "length", "--length", "#{bytes + 1}:65535", "-j", "DROP")
+  end
+
+  # Give `node` a link with this MTU at both ends. Larger packets are refused and reported.
+  def mtu(node, bytes)
+    sh("ip", "link", "set", "to-#{node}", "mtu", bytes.to_s)
+    sh("ip", "-n", node, "link", "set", "eth0", "mtu", bytes.to_s)
+  end
+
+  # Lose everything to and from `node`, as when its machine or its network is gone.
+  def cut(node)
+    %w[iptables ip6tables].each do |filter|
+      sh(filter, "-I", "FORWARD", "-o", "to-#{node}", "-j", "DROP")
+      sh(filter, "-I", "FORWARD", "-i", "to-#{node}", "-j", "DROP")
+    end
+  end
+
+  def table(family) = family == 4 ? "iptables" : "ip6tables"
+
+  def restore
+    %w[iptables ip6tables].each { |filter| sh(filter, "-F", "FORWARD") }
+  end
+
+  def clear
+    restore
+    NODES.each do |node|
+      system("tc", "qdisc", "del", "dev", "to-#{node}", "root", err: File::NULL)
+      mtu(node, 1500)
+    end
+  end
+
+  def bytes_sent(node)
+    sh(*prefix(node), "cat", "/sys/class/net/eth0/statistics/tx_bytes").to_i
+  end
+
+  def sh(*command)
+    output, status = Open3.capture2e(*command)
+    raise "#{command.join(' ')} failed: #{output}" unless status.success?
+
+    output
+  end
+end
+
+# One set of running processes: two Relays, two Endpoints that host and call each other, and a
+# third that only calls.
+class World
+  TLS_NAME = "app.example.test"
+
+  attr_reader :network, :family
+
+  def initialize(network, binary, family, relays: %w[relay1])
+    @network = network
+    @binary = binary
+    @family = family
+    @relays = relays
+    @directory = Dir.mktmpdir("measure-paths")
+    @processes = {}
+    @logs = {}
+    network.use(family)
+    @keys = %w[home laptop third].to_h { |node| [node, identity(node)] }
+    %w[relay1 relay2].each { |relay| certify(relay) }
+    File.write(path("ca.pem"), %w[relay1 relay2].map { |relay| File.read(path("#{relay}.crt")) }.join)
+    yield self if block_given?
+    relays.each { |relay| start_relay(relay) }
+    %w[home laptop].each do |node|
+      start("backend-#{node}", node, [RbConfig.ruby, __FILE__, "worker", "serve", *[3, 4, 5].map { |n| port(node, n).to_s }], "serving")
+    end
+    start_endpoint("home", peers: { "laptop" => "laptop" }, hosts: %w[laptop third], visitors: true)
+    start_endpoint("laptop", peers: { "home" => "home" }, hosts: %w[home])
+    start_endpoint("third", peers: { "home" => "home" }, hosts: nil)
+  end
+
+  def path(name) = File.join(@directory, name)
+  def port(node, number) = network.port(node, number)
+  def tcp_forward(node) = port(node, 6)
+  def udp_forward(node) = port(node, 7)
+  def visitor = [network.address("relay1", family), port("relay1", 0), TLS_NAME]
+  def pid(name) = @processes.fetch(name)
+  def log(name) = File.read(@logs.fetch(name))
+
+  def identity(name)
+    key = path("#{name}.key")
+    run(@binary, "identity", "init", "--identity-key", key)
+    run(@binary, "identity", "show", "--identity-key", key)[/rw1[0-9a-z]+/]
+  end
+
+  def run(*command)
+    output, status = Open3.capture2e(*command)
+    raise "#{command.join(' ')} failed: #{output}" unless status.success?
+
+    output
+  end
+
+  def certify(relay)
+    run(@binary, "relay", "cert", "--hostname", network.relay_name(relay),
+        "--cert-file", path("#{relay}.crt"), "--key-file", path("#{relay}.key"))
+  end
+
+  # More callers of `home`, for a Relay restart.
+  def admit(identities)
+    @extra = identities
+  end
+
+  def start_relay(relay)
+    address = network.address(relay, family)
+    at = ->(number) { family == 4 ? "#{address}:#{port(relay, number)}" : "[#{address}]:#{port(relay, number)}" }
+    File.write(path("#{relay}.toml"), <<~TOML)
+      hostname = "#{network.relay_name(relay)}"
+      cert-file = "#{path("#{relay}.crt")}"
+      key-file = "#{path("#{relay}.key")}"
+      visitor-listeners = ["#{at.(0)}"]
+      tunnel-listeners = ["#{at.(1)}"]
+      metrics-listeners = ["#{at.(2)}"]
+
+      [[tunnel]]
+      visitor-hostnames = ["*.example.test"]
+      allow-hosts = ["#{@keys['home']}"]
+      allow-peers = #{JSON.generate([@keys['laptop'], @keys['third'], *@extra])}
+
+      [[tunnel]]
+      allow-hosts = ["#{@keys['laptop']}"]
+      allow-peers = ["#{@keys['home']}"]
+    TOML
+    start(relay, relay, [@binary, "relay", "--config", path("#{relay}.toml")], "tunnel listener ready")
+  end
+
+  def settings(key)
+    addresses = @relays.map { |relay| "#{network.relay_name(relay)}:#{port(relay, 1)}" }
+    <<~TOML
+      relays = #{JSON.generate(addresses)}
+      ca-file = "#{path('ca.pem')}"
+      identity-key = "#{path("#{key}.key")}"
+    TOML
+  end
+
+  def start_endpoint(node, peers:, hosts:, visitors: false)
+    config = +settings(node)
+    config << %(metrics-listeners = ["127.0.0.1:#{port(node, 2)}"]\n)
+    if hosts
+      config << <<~TOML
+
+        [[service]]
+        name = "all"
+        backend = ["tcp://127.0.0.1:#{port(node, 3)}", "udp://127.0.0.1:#{port(node, 4)}"]
+        allow-peers = #{JSON.generate(hosts)}
+      TOML
+    end
+    config << %(\n[[service]]\nvisitor-hostnames = ["*"]\nbackend = "tcp://127.0.0.1:#{port(node, 5)}"\n) if visitors
+    config << <<~TOML
+
+      [[forward]]
+      listen = ["tcp://127.0.0.1:#{tcp_forward(node)}", "udp://127.0.0.1:#{udp_forward(node)}"]
+      target = "#{peers.keys.first}/all"
+
+      [peers]
+      #{(peers.values + (hosts || [])).uniq.map { |name| "#{name} = \"#{@keys[name]}\"" }.join("\n")}
+    TOML
+    File.write(path("#{node}.toml"), config)
+    start(node, node, [@binary, "run", "--config", path("#{node}.toml")], "endpoint ready")
+  end
+
+  def start(name, node, command, ready)
+    @logs[name] = path("#{name}.log")
+    log = File.open(@logs[name], "a")
+    before = File.size(@logs[name])
+    @processes[name] = network.spawn(node, command, log)
+    log.close
+    deadline = now + 30
+    until File.read(@logs[name], mode: "rb").byteslice(before..).include?(ready)
+      raise "#{name} never became ready:\n#{log(name)}" if now > deadline || !alive?(name)
+
+      sleep(0.05)
+    end
+  end
+
+  def alive?(name)
+    Process.wait(@processes.fetch(name), Process::WNOHANG).nil?
+  end
+
+  def stop(name, signal = "TERM")
+    pid = @processes.delete(name) or return
+    Process.kill(signal, pid)
+    Process.wait(pid)
+  rescue Errno::ESRCH, Errno::ECHILD
+    nil
+  end
+
+  def close
+    @processes.keys.each { |name| stop(name, "KILL") }
+    FileUtils.remove_entry(@directory)
+    network.clear
+  end
+
+  def connect(node, input)
+    started = now
+    output, error, status = Open3.capture3(
+      *network.prefix(node), @binary, "connect", "--config", path("#{node}.toml"), "home/all", stdin_data: input
+    )
+    { "ms" => (now - started) * 1000, "output" => output, "ok" => status.success?, "error" => error }
+  end
+
+  # Every counter of `node`, or of the Relay.
+  def metrics(node)
+    relay = node.start_with?("relay")
+    host = relay ? network.address(node, family) : "127.0.0.1"
+    command = [*network.prefix(node), "curl", "--silent", "--globoff", "http://#{host.include?(':') ? "[#{host}]" : host}:#{port(node, 2)}/metrics"]
+    run(*command).lines.reject { |line| line.start_with?("#") }.to_h do |line|
+      series, value = line.rpartition(" ").values_at(0, 2)
+      [series, value.to_f]
+    end
+  end
+
+  WATCHED = {
+    "send_refused" => /link_packets_dropped_total\{reason="excess"\}/,
+    "receive_queue_full" => /link_packets_dropped_total\{reason="overrun"\}/,
+    "udp_dropped" => /peer_messages_dropped_total/,
+    "checks_sent" => /peer_check_events_total\{event="sent"\}/,
+    "checks_unanswered" => /peer_check_events_total\{event="unanswered"\}/,
+    "recoveries" => /peer_check_events_total\{event="recovering"\}/,
+    "retired" => /peer_check_events_total\{event="retired"\}/
+  }.freeze
+
+  # What happened on each node while the block ran: counters, CPU and peak memory.
+  def watch(nodes)
+    before = nodes.to_h { |node| [node, [metrics(node), cpu(node)]] }
+    started = now
+    yield
+    seconds = now - started
+    nodes.to_h do |node|
+      old, cpu_before = before[node]
+      after = metrics(node)
+      counted = WATCHED.transform_values do |pattern|
+        after.sum { |series, value| pattern.match?(series) ? value - old.fetch(series, 0) : 0 }.to_i
+      end
+      counted.reject! { |_, value| value.zero? }
+      [node, counted.merge("cpu_percent" => (100 * (cpu(node) - cpu_before) / seconds).round(1), "peak_mib" => peak(node))]
+    end
+  end
+
+  # `ip netns exec` replaces itself with the command, so its PID is the process.
+  def cpu(node)
+    if File.exist?("/proc/#{pid(node)}/stat")
+      fields = File.read("/proc/#{pid(node)}/stat").rpartition(") ").last.split
+      return (fields[11].to_i + fields[12].to_i) / 100.0
+    end
+    minutes, seconds = run("ps", "-o", "time=", "-p", pid(node).to_s).strip.split(":")
+    minutes.to_i * 60 + seconds.to_f
+  end
+
+  def peak(node)
+    status = "/proc/#{pid(node)}/status"
+    kib = File.exist?(status) ? File.read(status)[/VmHWM:\s+(\d+)/, 1] : run("ps", "-o", "rss=", "-p", pid(node).to_s)
+    (kib.to_i / 1024.0).round(1)
+  end
+
+  def ping(node, seconds, pause: 0.02, patience: 30)
+    network.worker(node, "ping", "127.0.0.1", tcp_forward(node), "-", seconds, pause, patience)
+  end
+
+  def visitor_ping(seconds, pause: 0.02, patience: 30)
+    network.worker("visitor", "ping", *visitor, seconds, pause, patience)
+  end
+
+  def udp(node, seconds, size: 1200, rate: 20)
+    network.worker(node, "udp", udp_forward(node), size, rate, seconds)
+  end
+
+  def bulk(node, direction, seconds)
+    network.worker(node, "bulk", "127.0.0.1", tcp_forward(node), "-", direction, seconds)
+  end
+
+  def visitor_bulk(direction, seconds)
+    network.worker("visitor", "bulk", *visitor, direction, seconds)
+  end
+
+  # Set up the link of `node`, so that what follows measures flows alone.
+  def warm(*nodes)
+    nodes.each do |node|
+      answer = ping(node, 0.5).value
+      raise "#{node} has no link: #{answer}\n#{log(node)}" if answer["answers"].zero?
+    end
+  end
+end
+
+# The scenarios. Each returns rows of plain values.
+class Scenarios
+  ALL = %w[latency contention first-udp mtu shrink failover restart capacity probes].freeze
+  LOOPBACK = %w[latency contention first-udp failover restart capacity].freeze
+  NODES = %w[relay1 home laptop third].freeze
+
+  def initialize(network, binary, seconds:, endpoints:)
+    @network = network
+    @binary = binary
+    @seconds = seconds
+    @endpoints = endpoints
+  end
+
+  def run(name, family)
+    send(name.tr("-", "_"), family)
+  end
+
+  def with(family, setup: nil, **options)
+    world = World.new(@network, @binary, family, **options, &setup)
+    yield world
+  ensure
+    world ? world.close : @network.clear
+  end
+
+  # Each path's shape, both ways: from the router to a Relay, and from it to everyone else.
+  def paths
+    return { "loopback" => nil } unless @network.shaped?
+
+    {
+      "100 Mbit/s, 20 ms" => { rate: 100, delay: 10, loss: 0 },
+      "20 Mbit/s, 40 ms, 1% loss" => { rate: 20, delay: 20, loss: 1 },
+      "10 Mbit/s, 200 ms, 1% loss" => { rate: 10, delay: 100, loss: 1 }
+    }
+  end
+
+  def shape(shape)
+    Network::NODES.each { |node| @network.shape(node, **shape) } if shape
+  end
+
+  # Unloaded: the cost of a setup and of one message.
+  def latency(family)
+    paths.map do |name, shape|
+      shape(shape)
+      with(family) do |world|
+        calls = Array.new(10) { world.connect("laptop", "echo\nhi") }
+        failed = calls.reject { |call| call["output"] == "hi" }
+        row = { "path" => name, "connect_ms" => summary(calls.map { |call| call["ms"] }), "connect_failed" => failed.length }
+        row["connect_errors"] = failed.map { |call| call["error"].lines.last } unless failed.empty?
+        # A daemon's first flow sets its link up, and its second does not.
+        row["first_flow_ms"] = first_answer(world)
+        row["next_flow_ms"] = first_answer(world)
+        jobs = { "forward_tcp" => world.ping("laptop", 5), "forward_udp" => world.udp("laptop", 5), "visitor_tcp" => world.visitor_ping(5) }
+        row.merge(jobs.transform_values { |job| job.value.slice("ms", "answered_percent") })
+      end
+    end
+  end
+
+  def first_answer(world)
+    @network.worker("laptop", "first-answer", world.tcp_forward("laptop")).value["ms"]
+  end
+
+  # Bulk and interactive flows together, as separate links and roles share each connection.
+  def contention(family)
+    loads = {
+      "none" => [],
+      "same link, both ways" => [%w[laptop up], %w[laptop down]],
+      "same role, two callers" => [%w[laptop up], %w[third up]],
+      "opposite roles" => [%w[laptop up], %w[home up]],
+      "everything and a Visitor" => [%w[laptop up], %w[laptop down], %w[third up], %w[home up], %w[visitor down]]
+    }
+    paths.reject { |name, _| name.include?("200 ms") }.flat_map do |name, shape|
+      loads.map do |load, flows|
+        shape(shape)
+        with(family) do |world|
+          world.warm("laptop", "home", "third")
+          result = {}
+          watched = world.watch(NODES) do
+            bulk = flows.map do |node, direction|
+              node == "visitor" ? world.visitor_bulk(direction, @seconds) : world.bulk(node, direction, @seconds)
+            end
+            small = {
+              "link_tcp_ms" => world.ping("laptop", @seconds, pause: 0.05),
+              "other_link_tcp_ms" => world.ping("home", @seconds, pause: 0.05),
+              "visitor_tcp_ms" => world.visitor_ping(@seconds, pause: 0.05)
+            }
+            datagrams = world.udp("laptop", @seconds).value
+            small = small.transform_values(&:value)
+            result = {
+              "bulk" => flows.zip(bulk).map { |(node, direction), job| { "flow" => "#{node} #{direction}" }.merge(job.value) },
+              **small.transform_values { |answer| answer["ms"].merge("reconnects" => answer["gaps_s"].length) },
+              "link_udp" => datagrams.slice("answered_percent", "ms")
+            }
+          end
+          { "path" => name, "load" => load, **result, "nodes" => watched }
+        end
+      end
+    end
+  end
+
+  # One message per conversation, which Runewarp sends once, right behind the flow it opens.
+  def first_udp(family)
+    paths.flat_map do |name, shape|
+      shape(shape)
+      with(family) do |world|
+        cold = Array.new(5) do
+          world.stop("laptop", "KILL")
+          world.start_endpoint("laptop", peers: { "home" => "home" }, hosts: %w[home])
+          @network.worker("laptop", "udp-first", world.udp_forward("laptop"), 1200, 1, 1.5).value["answered"]
+        end
+        world.warm("laptop")
+        rows = { "1200 bytes, apart" => [1200, 0.1], "64 bytes, apart" => [64, 0.1], "1200 bytes, together" => [1200, 0] }
+        rows = rows.map do |kind, (size, pause)|
+          before = drops(world)
+          # At most 64 conversations per Forward, and each lasts a minute.
+          first = @network.worker("laptop", "udp-first", world.udp_forward("laptop"), size, 20, pause).value
+          dropped = drops(world).to_h { |reason, count| [reason, (count - before.fetch(reason, 0)).to_i] }
+          { "path" => name, "messages" => kind, **first, "dropped" => dropped.select { |_, count| count.positive? } }
+        end
+        [{ "path" => name, "messages" => "1200 bytes, sets up the link", "conversations" => 5, "answered" => cold.sum }, *rows]
+      end
+    end
+  end
+
+  # Every drop the caller, the Relay and the host count, by node and reason.
+  def drops(world)
+    %w[laptop relay1 home].flat_map do |node|
+      world.metrics(node).filter_map do |series, value|
+        match = series.match(/runewarp_\w+_(peer_messages|link_packets)_dropped_total\{reason="(\w+)"\}/)
+        ["#{node} #{match[2]}", value] if match
+      end
+    end.to_h
+  end
+
+  # The smallest IP packets a path may carry and still hold links. Larger ones vanish both ways,
+  # between the router and the caller, as behind a tunnel that tells nobody.
+  def mtu(family)
+    sizes = family == 4 ? [1280, 1290, 1300, 1310, 1320, 1330, 1340, 1360, 1380, 1400, 1500] : [1280, 1300, 1310, 1320, 1330, 1340, 1350, 1360, 1380, 1400, 1500]
+    silent = sizes.map do |size|
+      @network.shrink("laptop", family, size)
+      @network.shrink("relay1", family, size)
+      with(family) { |world| { "path" => "silently loses larger packets", "ip_packet" => size, **carries(world) } }
+    end
+    @network.mtu("laptop", 1280)
+    reported = with(family) { |world| { "path" => "interface MTU", "ip_packet" => 1280, **carries(world) } }
+    @network.mtu("home", 1280)
+    host = with(family) { |world| { "path" => "interface MTU at the host", "ip_packet" => 1280, **carries(world) } }
+    [*silent, reported, host]
+  end
+
+  def carries(world)
+    call = world.connect("laptop", "echo\nhi")
+    row = { "connect" => call["output"] == "hi", "connect_ms" => call["ms"].round }
+    row["reason"] = call["error"].lines.last.strip.sub(/\A\S+\s+ERROR\s+/, "") unless row["connect"]
+    datagrams = world.udp("laptop", 2).value
+    visitor = world.visitor_ping(2)
+    row.merge("udp_1200_percent" => datagrams["answered_percent"], "visitor_answers" => visitor.value["answers"])
+  end
+
+  # One direction stops carrying link packets while flows run.
+  def shrink(family)
+    [["laptop", "to the caller", nil], ["relay1", "to the Relay", nil], ["laptop", "to the caller, back after 3 s", 3]].map do |node, name, back|
+      with(family) do |world|
+        world.warm("laptop", "third")
+        seconds = 30
+        flow = world.ping("laptop", seconds, pause: 0.05, patience: 60)
+        datagrams = world.udp("laptop", seconds, size: 100)
+        visitor = world.visitor_ping(seconds, pause: 0.05)
+        sleep(3)
+        before = world.metrics("laptop")
+        @network.shrink(node, family, 1290)
+        shrunk = now
+        seen = {}
+        while now < shrunk + seconds - 5
+          @network.restore && back = nil if back && now > shrunk + back
+          current = world.metrics("laptop")
+          %w[recovering retired].each do |event|
+            series = "runewarp_endpoint_peer_check_events_total{event=\"#{event}\"}"
+            seen[event] ||= (now - shrunk).round(2) if current[series] > before[series]
+          end
+          sleep(0.1)
+        end
+        answers = flow.value
+        {
+          "shrinks" => name,
+          "caller_found_s" => seen["recovering"], "caller_retired_s" => seen["retired"],
+          "flow_gaps_s" => answers["gaps_s"], "flow_silent_at_end_s" => answers["silent_at_end_s"],
+          "udp_100_percent" => datagrams.value["answered_percent"],
+          "visitor_max_ms" => visitor.value.dig("ms", "max"), "visitor_reconnects" => visitor.value["gaps_s"].length
+        }
+      end
+    end
+  end
+
+  # The Relay that carries a flow goes away while a second one stays.
+  def failover(family)
+    ways = { "stops gracefully" => "TERM", "is killed" => "KILL" }
+    ways["is cut off"] = nil if @network.shaped?
+    ways.map do |name, signal|
+      with(family, relays: %w[relay1 relay2]) do |world|
+        world.warm("laptop", "home")
+        seconds = 45
+        flows = { "flow" => world.ping("laptop", seconds, pause: 0.05, patience: 60), "opposite_flow" => world.ping("home", seconds, pause: 0.05, patience: 60) }
+        datagrams = world.udp("laptop", seconds, rate: 10)
+        sleep(3)
+        if signal
+          stopping = Thread.new { world.stop("relay1", signal) }
+        else
+          @network.cut("relay1")
+        end
+        row = { "first_relay" => name }
+        flows.each { |flow, job| row["#{flow}_gaps_s"] = job.value["gaps_s"] }
+        stopping&.join
+        row.merge("udp_answered_percent" => datagrams.value["answered_percent"])
+      end
+    end
+  end
+
+  # Many Endpoints lose one Relay at once, each a process with its own key.
+  def restart(family)
+    cases = [["stopped, back at once", "INT", 0, 25], ["stopped, back after 5 s", "INT", 5, 25], ["killed, back at once", "KILL", 0, 85]]
+    shapes = @network.shaped? ? paths.reject { |name, _| name.include?("200 ms") } : paths
+    shapes.flat_map { |name, shape| cases.map { |way| [name, shape, *way] } }.map do |name, shape, way, signal, pause, watched|
+      shape(shape)
+      keys = []
+      setup = lambda do |world|
+        keys = Array.new(@endpoints) { |number| world.identity("caller#{number}") }
+        world.admit(keys)
+      end
+      with(family, setup: setup, relays: %w[relay1 relay2]) do |world|
+        callers = Array.new(@endpoints) { |number| "caller#{number}" }
+        callers.each { |caller| start_caller(world, caller) }
+        healthy = world.ping("third", 1).value
+        raise "no flow before the restart" if healthy["answers"].zero?
+
+        visitor = world.visitor_ping(watched + pause + 5, pause: 0.05, patience: 60)
+        flow = world.ping("laptop", watched + pause + 5, pause: 0.05, patience: 60)
+        sleep(2)
+        stopped = Time.now
+        world.stop("relay1", signal)
+        sleep(pause)
+        world.start_relay("relay1")
+        back = Time.now
+        # After a kill, nothing tells an Endpoint before its connection has been silent for 60 s.
+        sleep(watched)
+        dials, joins, other = reconnects(world, callers, stopped)
+        {
+          "path" => name, "endpoints" => @endpoints, "relay" => way,
+          "dials" => dials.sum(&:length), "most_by_one" => dials.map(&:length).max,
+          "most_in_100_ms" => peak(dials.flatten, 0.1), "most_in_1_s" => peak(dials.flatten, 1),
+          "rejoined" => joins.compact.length, "rejoin_s" => summary(joins.compact.map { |at| at - back }),
+          "lost_on_other_relay" => other,
+          "flow_gaps_s" => flow.value["gaps_s"], "visitor_gaps_s" => visitor.value["gaps_s"],
+          "relay_cpu_s" => world.cpu("relay1").round(2), "relay_peak_mib" => world.peak("relay1")
+        }
+      end
+    end
+  end
+
+  def start_caller(world, caller)
+    File.write(world.path("#{caller}.toml"), <<~TOML)
+      #{world.settings(caller)}
+      [[forward]]
+      listen = "tcp://127.0.0.1:#{20_000 - caller.delete_prefix('caller').to_i}"
+      target = "home/all"
+
+      [peers]
+      home = "#{world.instance_variable_get(:@keys)['home']}"
+    TOML
+    world.start(caller, "third", [@binary, "run", "--config", world.path("#{caller}.toml")], "endpoint ready")
+  end
+
+  # When each caller dialled the first Relay after `stopped` and when it was back, by its own log.
+  def reconnects(world, callers, stopped)
+    address = "relay-address=#{@network.relay_name('relay1')}:#{@network.port('relay1', 1)}"
+    other = "relay-address=#{@network.relay_name('relay2')}:#{@network.port('relay2', 1)}"
+    lost = 0
+    dials = callers.map do |caller|
+      lines = world.log(caller).lines.map { |line| [Time.parse(line[/\A\S+/]), line] }.select { |at, _| at > stopped }
+      lost += lines.count { |_, line| line.include?(other) && line.include?("connection dropped") }
+      ours = lines.select { |_, line| line.include?(address) }
+      [ours.select { |_, line| line.match?(/connection (connecting|reconnecting|retrying)/) }.map(&:first),
+       ours.reverse.find { |_, line| line.include?("connection connected") }&.first]
+    end
+    [dials.map(&:first), dials.map(&:last), lost]
+  end
+
+  def peak(times, window)
+    times = times.sort
+    times.each_index.map { |from| times[from..].take_while { |at| at - times[from] < window }.length }.max || 0
+  end
+
+  # One link and one Forward at their limits.
+  def capacity(family)
+    with(family) do |world|
+      idle = world.peak("home")
+      flows = nil
+      watched = world.watch(NODES) do
+        flows = @network.worker("laptop", "tcp-flows", world.tcp_forward("laptop"), 256).value
+      end
+      udp = @network.worker("laptop", "udp-first", world.udp_forward("laptop"), 1200, 80, 0.02).value
+      held = world.ping("third", 2).value
+      started = now
+      world.stop("home", "TERM")
+      {
+        "tcp_flows" => flows, "udp_conversations" => udp, "other_caller_answers" => held["answers"],
+        "host_peak_mib_idle" => idle, "nodes" => watched, "host_shutdown_s" => (now - started).round(2)
+      }
+    end.then { |row| [row] }
+  end
+
+  # What an otherwise silent flow costs: a link proves its size every few seconds.
+  def probes(family)
+    with(family) do |world|
+      spent = lambda do |&block|
+        before = @network.bytes_sent("laptop")
+        watched = world.watch(%w[laptop]) { block.call }
+        [((@network.bytes_sent("laptop") - before) * 8 / 30.0 / 1000).round(2), watched["laptop"]["checks_sent"].to_i]
+      end
+      without, = spent.call { sleep(30) }
+      with_flow, checks = spent.call { world.ping("laptop", 30, pause: 29).value }
+      [{ "laptop_sends_kbit_s_without_a_flow" => without, "laptop_sends_kbit_s_with_one" => with_flow, "checks_sent_in_30_s" => checks }]
+    end
+  end
+end
+
+if ARGV.first == "worker"
+  Worker.run(ARGV[1], ARGV.drop(2))
+  exit
+end
+
+options = { binary: File.expand_path("../target/release/runewarp", __dir__), families: [4, 6], seconds: 10, endpoints: 64 }
+OptionParser.new do |parser|
+  parser.banner = "Usage: measure-paths [options]"
+  parser.on("--binary PATH", "The runewarp binary (default: target/release/runewarp)") { |path| options[:binary] = File.expand_path(path) }
+  parser.on("--loopback", "Run everything on this machine's loopback interface") { options[:loopback] = true }
+  parser.on("--only LIST", Array, "Scenarios: #{Scenarios::ALL.join(', ')}") { |list| options[:only] = list }
+  parser.on("--families LIST", Array, "4, 6 or both (default)") { |list| options[:families] = list.map(&:to_i) }
+  parser.on("--seconds N", Integer, "How long each load runs (default: 10)") { |n| options[:seconds] = n }
+  parser.on("--endpoints N", Integer, "Callers in a Relay restart (default: 64)") { |n| options[:endpoints] = n }
+  parser.on("--output PATH", "Write every row there as JSON") { |path| options[:output] = File.expand_path(path) }
+end.parse!
+
+unless options[:loopback]
+  abort("measure-paths needs Linux and root for its namespaces. Use --loopback elsewhere.") unless RUBY_PLATFORM.include?("linux") && Process.uid.zero?
+  unless ENV["MEASURE_PATHS_ISOLATED"]
+    FileUtils.mkdir_p("/run/netns")
+    arguments = options.except(:loopback).flat_map { |name, value| ["--#{name}", Array(value).join(",")] }
+    exec({ "MEASURE_PATHS_ISOLATED" => "1" }, "unshare", "--net", "--mount", RbConfig.ruby, __FILE__, *arguments)
+  end
+end
+
+scenarios = options[:only] || (options[:loopback] ? Scenarios::LOOPBACK : Scenarios::ALL)
+report = { "machine" => `uname -srm`.strip, "cpus" => `getconf _NPROCESSORS_ONLN`.to_i, "version" => `#{options[:binary]} --version`.strip, "network" => options[:loopback] ? "loopback" : "namespaces", "results" => [] }
+puts JSON.generate(report.except("results"))
+failed = false
+Dir.mktmpdir("measure-paths-network") do |directory|
+  network = options[:loopback] ? Loopback.new : Namespaces.new(directory)
+  runner = Scenarios.new(network, options[:binary], seconds: options[:seconds], endpoints: options[:endpoints])
+  scenarios.product(options[:families]).each do |scenario, family|
+    puts "\n== #{scenario}, IPv#{family} =="
+    rows = runner.run(scenario, family)
+    rows.each { |row| puts JSON.generate(row) }
+    report["results"] << { "scenario" => scenario, "family" => family, "rows" => rows }
+  rescue StandardError => e
+    failed = true
+    puts "FAILED: #{e.message}\n#{e.backtrace.first(6).join("\n")}"
+    report["results"] << { "scenario" => scenario, "family" => family, "failed" => e.message }
+  ensure
+    File.write(options[:output], JSON.pretty_generate(report)) if options[:output]
+  end
+end
+exit(failed ? 1 : 0)

@@ -1217,3 +1217,53 @@ async fn a_link_wanted_right_after_joining_waits_for_path_discovery() {
         drop(host);
     }
 }
+
+/// Many UDP clients send one message from one port and wait for the answer. Runewarp sends it once,
+/// without waiting for the host to take its flow, so any one may be lost, but most must not be.
+#[tokio::test]
+async fn most_conversations_of_one_message_get_their_answer() {
+    const CONVERSATIONS: usize = 40;
+    let (home, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[
+        (&home.endpoint_identity, &[&laptop.endpoint_identity]),
+        (&laptop.endpoint_identity, &[]),
+    ])
+    .await;
+    let backend = udp_echo_backend().await;
+    let host = Site::new(
+        &home,
+        &relay,
+        &format!(
+            "[[service]]\nname = \"dns\"\nbackend = \"udp://localhost:{}\"\nallow-peers = [\"*\"]\n",
+            backend.port()
+        ),
+    );
+    let _host = host.run().await;
+    let port = free_port();
+    let caller = Site::new(
+        &laptop,
+        &relay,
+        &format!(
+            "[[forward]]\nlisten = \"udp://127.0.0.1:{port}\"\ntarget = \"home/dns\"\n[peers]\nhome = \"{}\"\n",
+            home.endpoint_identity
+        ),
+    );
+    let _caller = caller.run().await;
+    let forward = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    ask_udp(forward, b"sets up the link").await;
+    let mut answered = 0;
+    for _ in 0..CONVERSATIONS {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.send_to(b"one question", forward).await.unwrap();
+        let mut answer = [0; 64];
+        let waiting = timeout(Duration::from_millis(300), socket.recv(&mut answer));
+        answered += usize::from(waiting.await.is_ok());
+    }
+    assert!(
+        answered * 10 >= CONVERSATIONS * 9,
+        "{answered} of {CONVERSATIONS}"
+    );
+}

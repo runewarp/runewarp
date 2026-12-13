@@ -25,15 +25,19 @@ impl Pair {
             RelayAdmissionLimits::default(),
             TunnelTiming::default(),
         );
-        let mut host = Node::new(
-            &host_key,
-            vec![
-                service("udp", None, Some(udp), &[]),
-                service("ssh", Some(ssh), None, &[]),
-            ],
-        );
+        // These tests are about sizes, so nothing here should fail a check for being slow.
+        let setup = |services| Setup {
+            services,
+            timing: PeerTiming::default(),
+            ..Setup::default()
+        };
+        let services = vec![
+            service("udp", None, Some(udp), &[]),
+            service("ssh", Some(ssh), None, &[]),
+        ];
+        let mut host = Node::with(&host_key, setup(services));
         host.join(&relay, "a.test", PEER).await;
-        let mut caller = Node::new(&caller_key, Vec::new());
+        let mut caller = Node::with(&caller_key, setup(Vec::new()));
         caller.join(&relay, "a.test", NONE).await;
         Self {
             relay,

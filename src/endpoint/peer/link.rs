@@ -4,6 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::FutureExt as _;
@@ -40,6 +41,10 @@ const CLOSE_REVOKED: u32 = 4;
 
 /// Closes a link that carries nothing on a Tunnel connection this side withdrew.
 const CLOSE_WITHDRAWN: u32 = 5;
+
+/// How long a UDP flow's header gets to leave and be read before the first message follows it. It
+/// is a fixed wait and not an answer from the host: the message can still get there first.
+const HEADER_HEAD_START: Duration = Duration::from_millis(5);
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -474,8 +479,9 @@ impl PeerLink {
         to: SocketAddr,
     ) -> Result<UdpFlow, FlowError> {
         let OpenedFlow { send, recv, place } = self.open(Transport::Udp, service).await?;
-        // Let the header leave before the first message, which would otherwise go first.
-        tokio::task::yield_now().await;
+        // QUIC sends datagrams ahead of stream data, so a message written now would leave first and
+        // reach a host that does not know its flow.
+        tokio::time::sleep(HEADER_HEAD_START).await;
         Ok(UdpFlow::new(self.0.clone(), send, recv, place, socket, to))
     }
 

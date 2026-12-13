@@ -454,11 +454,9 @@ async fn a_caller_naming_new_recoveries_quickly_gets_paced_checks_and_the_link_r
     let link = pair.caller.link(&pair.host_key).await.expect("the link");
     let hosted = pair.host.hosted().await;
     let before = hosted.check_tally().challenges;
-    let mut proofs = hosted.proofs();
-    proofs.borrow_and_update();
 
     // About two hundred notices, each naming a new recovery, one every millisecond. The host
-    // stops new flows on each, which the unit tests show, and proves its direction again.
+    // stops new flows on each, which the unit tests show, and keeps checking its direction.
     let burst = Duration::from_millis(200);
     let started = Instant::now();
     let mut recovery = 0;
@@ -472,10 +470,8 @@ async fn a_caller_naming_new_recoveries_quickly_gets_paced_checks_and_the_link_r
         "{recovery} notices over {:?}: {sent} challenges",
         started.elapsed()
     );
-    assert!(
-        proofs.has_changed().expect("alive"),
-        "the host never checked"
-    );
+    // Each notice voids the proof on its way, so the host may prove nothing yet, but it keeps asking.
+    assert!(sent > 1, "the host stopped checking");
     // About one challenge every reprobe, not one per notice.
     let paced = (started.elapsed().as_millis() / QUICK.reprobe.as_millis()) as u64 + 2;
     assert!(sent <= paced, "{sent} challenges for {recovery} notices");

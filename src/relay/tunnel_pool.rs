@@ -478,6 +478,12 @@ impl TunnelPool {
             .collect()
     }
 
+    /// Keep the members as they are until the guard goes, which stops a policy change there.
+    #[cfg(test)]
+    pub(crate) async fn hold_members(&self) -> impl Sized + use<> {
+        self.members.clone().read_owned().await
+    }
+
     /// Remove `connection`'s membership without closing it.
     #[cfg(test)]
     pub(crate) async fn take_member(

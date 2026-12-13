@@ -159,15 +159,21 @@ impl RelayJoin {
     /// what all of them allowed, then the latest.
     pub(super) async fn changed_grants(&self) -> Availability {
         let mut told = self.told.subscribe();
-        // The sender lives as long as `self`, so waiting never fails.
-        let _ = told.wait_for(|told| told.unwritten.is_some()).await;
-        let mut grants = Availability::default();
-        self.told.send_if_modified(|told| {
-            grants = told.unwritten.unwrap_or(told.latest);
-            told.unwritten = (grants != told.latest).then_some(told.latest);
-            false
-        });
-        grants
+        loop {
+            // The sender lives as long as `self`, so waiting never fails.
+            let _ = told.wait_for(|told| told.unwritten.is_some()).await;
+            let mut unwritten = None;
+            self.told.send_if_modified(|told| {
+                unwritten = told.unwritten.take();
+                told.unwritten =
+                    unwritten.and_then(|grants| (grants != told.latest).then_some(told.latest));
+                false
+            });
+            // An answer may have settled the notice since the wait ended.
+            if let Some(grants) = unwritten {
+                return grants;
+            }
+        }
     }
 
     /// A `join` from the Endpoint: the first, or a new offer once the last one is acknowledged.
@@ -406,5 +412,47 @@ impl JoiningTunnel {
     /// Wait for the acknowledgement to be written, within the same window.
     pub(crate) async fn joined(&self) -> Result<(), TunnelError> {
         self.tunnel.joined(self.deadline).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VISITOR: Availability = Availability {
+        visitor: true,
+        peer: false,
+    };
+    const PEER: Availability = Availability {
+        visitor: false,
+        peer: true,
+    };
+
+    /// An answer may settle a notice while the control writer, on another thread, goes to take it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answered_offer_is_never_written_as_grants() {
+        let join = std::sync::Arc::new(RelayJoin::new());
+        let policy = tokio::task::spawn_blocking({
+            let join = join.clone();
+            move || {
+                for _ in 0..200_000 {
+                    join.regrant(PEER);
+                    join.answered(VISITOR);
+                }
+                join.regrant(PEER);
+                join.regrant(Availability::default());
+            }
+        });
+        // Only the two changes at the end grant nothing.
+        loop {
+            match join.changed_grants().await {
+                PEER => {}
+                grants => {
+                    assert_eq!(grants, Availability::default());
+                    break;
+                }
+            }
+        }
+        policy.await.expect("policy changes");
     }
 }

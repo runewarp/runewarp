@@ -249,16 +249,18 @@ async fn removing_a_transport_ends_only_its_flows() {
     assert_eq!(pair.db.accepted(), 0);
 }
 
-/// A backend that leaves a new connection without an answer, since its queue of unaccepted ones is
-/// full. Only Linux does that. macOS resets the connection.
+/// A backend that leaves a new connection without an answer, with the connections that fill its
+/// queue of unaccepted ones. Only Linux does that. macOS resets the connection.
 #[cfg(target_os = "linux")]
-async fn unanswering() -> (tokio::net::TcpListener, Vec<TcpStream>) {
+async fn unanswering() -> (TcpListener, Vec<TcpStream>) {
     let socket = tokio::net::TcpSocket::new_v4().expect("socket");
     socket.bind(localhost()).expect("bound");
     let listener = socket.listen(1).expect("listening");
     let address = listener.local_addr().expect("address");
     let mut queued = Vec::new();
-    while let Ok(connected) = timeout(BRIEF, TcpStream::connect(address)).await {
+    // Loopback answers at once while there is room, so a whole second without one is a full queue.
+    let full = Duration::from_secs(1);
+    while let Ok(connected) = timeout(full, TcpStream::connect(address)).await {
         queued.push(connected.expect("queued"));
     }
     (listener, queued)
@@ -268,7 +270,7 @@ async fn unanswering() -> (tokio::net::TcpListener, Vec<TcpStream>) {
 #[tokio::test]
 async fn revoking_a_service_ends_a_flow_still_waiting_for_its_backend() {
     let pair = Pair::start(PeerTiming::default(), None).await;
-    let (backend, _queued) = unanswering().await;
+    let (backend, queued) = unanswering().await;
     let serving = |callers: &[&GeneratedEndpointIdentity]| {
         let address = backend.local_addr().expect("address");
         pair.home_serves(vec![
@@ -278,12 +280,40 @@ async fn revoking_a_service_ends_a_flow_still_waiting_for_its_backend() {
     };
     serving(&[&pair.laptop_key]);
     let to_ssh = pair.laptop.forward_tcp(&pair.home_key, "ssh").await;
+    let to_game = pair.laptop.forward_tcp(&pair.home_key, "game").await;
+    let mut game = Echo::connect(to_game.address()).await;
+    game.round(b"game before").await;
+    let descriptors = pair.home.descriptors.available_permits();
     let mut waiting = Echo::connect(to_ssh.address()).await;
     waiting.0.write_all(b"secret").await.expect("sent");
-    sleep(BRIEF).await;
+    // Home takes a descriptor once it authorized the flow, in the same step as it dials.
+    timeout(STEP, async {
+        while pair.home.descriptors.available_permits() == descriptors {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("home dials the backend");
 
     serving(&[&pair.home_key]);
 
+    // Well before the five seconds a backend has to answer.
     waiting.ends(Duration::from_secs(1)).await;
     assert_eq!(pair.home.counters.refused(Refusal::Revoked), 1);
+    assert_eq!(pair.home.descriptors.available_permits(), descriptors);
+    game.round(b"game after").await;
+    let mut again = Echo::connect(to_game.address()).await;
+    again.round(b"another game").await;
+    // With room again, the backend finds only the connections that filled its queue.
+    let filled = queued.len();
+    drop(queued);
+    let mut accepted = 0;
+    while let Ok(connection) = timeout(BRIEF, backend.accept()).await {
+        let mut received = Vec::new();
+        let (mut connection, _) = connection.expect("accepted");
+        let _ = connection.read_to_end(&mut received).await;
+        assert_eq!(received, b"");
+        accepted += 1;
+    }
+    assert_eq!(accepted, filled);
 }

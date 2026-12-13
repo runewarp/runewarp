@@ -85,10 +85,31 @@ async fn a_caller_left_with_no_role_loses_its_links_in_the_same_step() {
     )
     .await;
     exchange(&mut called, &mut hosted).await;
+    let home_pool = relay.router.pools_and_authorization().await.0[0].clone();
 
-    relay.replace(&policy(&[])).await;
-
+    // Stop the change where it has closed laptop and is about to rebuild the pools.
+    let rebuilding = home_pool.hold_members().await;
+    let next = policy(&[]);
+    let mut replacing = std::pin::pin!(relay.replace(&next));
+    tokio::select! {
+        biased;
+        () = &mut replacing => panic!("the pools are held"),
+        () = std::future::ready(()) => {}
+    }
+    // No other task ran yet, so this is the change's own doing and not the closed connection's.
     assert_eq!(relay.admission.links_held(), (0, 0));
+
+    // Laptop's close may take it out of its pool before the change gets there.
+    timeout(STEP, async {
+        while relay.router.callers().connection_count().await != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("laptop leaves its pool");
+    drop(rebuilding);
+    replacing.await;
+
     ended(&mut hosted).await;
     laptop_peer.closed().await;
     // Each leg's charge goes once that leg has retired.

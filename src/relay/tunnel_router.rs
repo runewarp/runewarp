@@ -555,6 +555,11 @@ impl TunnelRouter {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.authorization.commit(prepared)
         };
+        // In the same step, under the same lock as link commits: nothing the old policy allowed
+        // and the new one does not outlives this commit. First, while every connection is still
+        // in its pool: one that closes below may leave it at any time.
+        #[cfg(test)]
+        self.revoke_calls(&pools, &next).await;
 
         let removed_identities = previous
             .trusted_endpoint_identities()
@@ -626,11 +631,7 @@ impl TunnelRouter {
                     self.callers.adopt_member(member).await;
                     continue;
                 }
-                super::join::RemainingRole::None => {
-                    // It is in no pool any more, so its calls end here.
-                    member.connection().contexts().revoke_calls(|_| false);
-                    None
-                }
+                super::join::RemainingRole::None => None,
             };
             let Some(tunnel_index) = tunnel_index else {
                 // Identity was revoked; close already signaled above. Drop the
@@ -644,10 +645,6 @@ impl TunnelRouter {
                 pool.adopt_member(member).await;
             }
         }
-        // In the same step, under the same lock as link commits: nothing the old policy allowed
-        // and the new one does not outlives this commit.
-        #[cfg(test)]
-        self.revoke_calls(&pools, &next).await;
         drop(pools);
 
         let streams_reset =

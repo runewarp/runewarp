@@ -144,6 +144,7 @@ pub(crate) struct TunnelPool {
     members: Arc<RwLock<Vec<PoolMember>>>,
     next_member_id: Arc<AtomicU64>,
     next_round_robin_offset: Arc<AtomicU64>,
+    max_members: usize,
     admission: TunnelConnectionAdmission,
     metrics: RelayMetrics,
 }
@@ -159,6 +160,11 @@ pub(crate) struct TakenPoolMember {
 }
 
 impl TakenPoolMember {
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &RelayTunnel {
+        &self.connection
+    }
+
     /// Keep global and Endpoint-identity capacity charged while a revoked
     /// connection finishes closing after it has left every Tunnel pool.
     pub(crate) fn release_admission_after_close(self) {
@@ -204,8 +210,19 @@ impl TunnelPool {
             members: Arc::new(RwLock::new(Vec::new())),
             next_member_id: Arc::new(AtomicU64::new(1)),
             next_round_robin_offset: Arc::new(AtomicU64::new(0)),
+            max_members: admission.max_per_tunnel(),
             admission,
             metrics,
+        }
+    }
+
+    /// Joined connections that host nothing. They belong to no Tunnel, so only the session budget
+    /// they share with every host bounds them.
+    #[cfg(test)]
+    pub(crate) fn callers(admission: TunnelConnectionAdmission, metrics: RelayMetrics) -> Self {
+        Self {
+            max_members: usize::MAX,
+            ..Self::with_admission(admission, metrics)
         }
     }
 
@@ -239,6 +256,27 @@ impl TunnelPool {
     }
 
     pub(crate) async fn select_connection(&self) -> Option<SelectedTunnelConnection> {
+        // Withdrawn members stay registered for admission accounting until they close.
+        self.select(|member| member.connection.accepts_visitors())
+            .await
+    }
+
+    /// The least active connection that hosts links to exactly `identity`.
+    #[cfg(test)]
+    pub(crate) async fn select_host(
+        &self,
+        identity: &EndpointIdentity,
+    ) -> Option<SelectedTunnelConnection> {
+        self.select(|member| {
+            member.endpoint_identity == *identity && member.connection.accepts_peers()
+        })
+        .await
+    }
+
+    async fn select(
+        &self,
+        eligible: impl Fn(&PoolMember) -> bool,
+    ) -> Option<SelectedTunnelConnection> {
         let members = self.members.read().await;
         let len = members.len();
         if len == 0 {
@@ -246,13 +284,9 @@ impl TunnelPool {
         }
 
         let start = (self.next_round_robin_offset.fetch_add(1, Ordering::Relaxed) as usize) % len;
-        // Withdrawn members stay registered for admission accounting until they close.
         let index = least_active_index(len, start, |index| {
             let member = &members[index];
-            member
-                .connection
-                .accepts_visitors()
-                .then(|| member.active_streams.load(Ordering::Relaxed))
+            eligible(member).then(|| member.active_streams.load(Ordering::Relaxed))
         })?;
         let member = &members[index];
         Some(SelectedTunnelConnection {
@@ -269,7 +303,7 @@ impl TunnelPool {
         endpoint_identity: EndpointIdentity,
     ) -> Result<(), AdmissionRejection> {
         let mut members_guard = self.members.write().await;
-        if members_guard.len() >= self.admission.max_per_tunnel() {
+        if members_guard.len() >= self.max_members {
             return Err(AdmissionRejection {
                 limit: AdmissionLimit::TunnelConnectionsPerTunnel,
                 active_work: members_guard.len(),

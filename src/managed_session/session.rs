@@ -41,6 +41,9 @@ pub struct ManagedSession {
     limits: ManagedSessionLimits,
     reconnect: ReconnectPolicy<StdRng>,
     applied: AppliedRevision,
+    /// Require the Managed contract marker. The session ships without it until the cutover.
+    #[cfg(test)]
+    contract: bool,
 }
 
 impl ManagedSession {
@@ -69,7 +72,16 @@ impl ManagedSession {
             limits,
             reconnect: ReconnectPolicy::new(),
             applied: AppliedRevision::new(),
+            #[cfg(test)]
+            contract: false,
         })
+    }
+
+    /// Send the Managed contract marker and require it back on every connection.
+    #[cfg(test)]
+    pub(super) fn with_contract(mut self) -> Self {
+        self.contract = true;
+        self
     }
 
     /// Last successfully applied revision retained in this process only.
@@ -133,10 +145,16 @@ impl ManagedSession {
     {
         let tls = load_control_tls_material(&self.material)
             .map_err(ManagedSessionAttemptError::TlsMaterial)?;
-        let lifecycle =
-            ConnectionLifecycle::<A::Input>::connect(&self.address, &tls, self.role, self.limits)
-                .await
-                .map_err(ManagedSessionAttemptError::Lifecycle)?;
+        let lifecycle = ConnectionLifecycle::<A::Input>::connect(
+            &self.address,
+            &tls,
+            self.role,
+            self.limits,
+            #[cfg(test)]
+            self.contract,
+        )
+        .await
+        .map_err(ManagedSessionAttemptError::Lifecycle)?;
         let outcome = lifecycle.run(adapter, &mut self.applied, on_event).await;
         if outcome.received_valid_snapshot {
             self.reconnect.reset();

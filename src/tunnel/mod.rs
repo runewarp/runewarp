@@ -29,6 +29,8 @@ mod datagrams;
 mod endpoint;
 mod events;
 #[cfg(test)]
+mod join;
+#[cfg(test)]
 mod pacer;
 mod relay;
 mod stream;
@@ -50,6 +52,8 @@ pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };
 pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
+#[cfg(test)]
+pub(crate) use join::{Availability, JoiningTunnel};
 pub use relay::{OpenTunnelStreamError, RelayTunnel};
 pub use stream::{
     EndpointTunnelStream, RelayTunnelStream, TunnelReadHalf, TunnelStream, TunnelWriteHalf,

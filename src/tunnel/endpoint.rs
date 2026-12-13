@@ -59,6 +59,9 @@ pub struct EndpointTunnel {
     contexts: Arc<super::datagrams::Contexts>,
     #[cfg(test)]
     _context_writer: OwnedTask,
+    /// What the Relay acknowledged, on a connection joined under the Tunnel contract.
+    #[cfg(test)]
+    availability: super::join::Availability,
     credits: Arc<super::credit::VisitorCredits>,
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
@@ -183,6 +186,32 @@ impl EndpointTunnel {
         .await
     }
 
+    /// Establish under the exact Tunnel contract: offer `offer` once the first snapshot is valid,
+    /// and return only when the Relay acknowledges the join. `expected_generation` marks a
+    /// candidate, as in [`Self::establish_candidate`].
+    #[cfg(test)]
+    pub(crate) async fn join_with_timing(
+        connection: quinn::Connection,
+        relay_hostname: &RelayHostname,
+        stream_budget: Arc<Semaphore>,
+        offer: super::join::Availability,
+        expected_generation: Option<RelayRuntimeGeneration>,
+        timing: TunnelTiming,
+    ) -> Result<Self, TunnelError> {
+        Self::establish_internal(
+            connection,
+            relay_hostname,
+            stream_budget,
+            EstablishOptions {
+                timing,
+                expected_generation,
+                offer: Some(offer),
+                ..EstablishOptions::default()
+            },
+        )
+        .await
+    }
+
     async fn establish_internal(
         connection: quinn::Connection,
         relay_hostname: &RelayHostname,
@@ -194,40 +223,42 @@ impl EndpointTunnel {
             budget_observer,
             credit_gauges,
             expected_generation,
+            #[cfg(test)]
+            offer,
         } = options;
         // One absolute window covers CONNECT, the control stream and the first snapshot.
         let deadline = Instant::now() + timing.initial_state_deadline;
-        let (session, control, control_reader, initial) =
-            match timeout_at(deadline, open_control(&connection, relay_hostname)).await {
-                Ok(Ok(opened)) => opened,
-                Ok(Err(error)) => {
-                    if let Some(error) = connection.close_reason() {
-                        return Err(TunnelError::Transport(error));
-                    }
-                    let code = match error {
-                        TunnelError::Incompatible(_) | TunnelError::ControlStreamEnded => {
-                            CLOSE_PROTOCOL
-                        }
-                        _ => CLOSE_ORDERLY,
-                    };
-                    close_connection(&connection, code, b"tunnel establishment failed");
-                    return Err(error);
-                }
-                Err(_) => {
-                    close_connection(
-                        &connection,
-                        CLOSE_ORDERLY,
-                        b"tunnel establishment timed out",
-                    );
-                    return Err(TunnelError::InitialStateTimeout);
-                }
-            };
+        let opened = open_control(
+            &connection,
+            relay_hostname,
+            #[cfg(test)]
+            offer.is_some(),
+        );
+        let opened = within_establishment(&connection, deadline, opened).await?;
+        #[cfg(test)]
+        let (session, mut control, mut control_reader, mut initial) = opened;
+        #[cfg(not(test))]
+        let (session, control, control_reader, initial) = opened;
         // A candidate that reached another runtime, including the primary's, is not a failure of
         // the Relay; it closes cleanly before any credit exists.
         if expected_generation.is_some_and(|expected| expected != initial.relay_generation) {
             session.close(CLOSE_ORDERLY, b"unexpected relay generation");
             return Err(TunnelError::WrongGeneration);
         }
+        #[cfg(test)]
+        let availability = match offer {
+            Some(offer) => {
+                let join = request_join(
+                    &session,
+                    &mut control,
+                    &mut control_reader,
+                    &mut initial,
+                    offer,
+                );
+                Some(within_establishment(&connection, deadline, join).await?)
+            }
+            None => None,
+        };
 
         let signals = Arc::new(Signals {
             drain: watch::Sender::new(false),
@@ -263,6 +294,11 @@ impl EndpointTunnel {
             budget_observer,
             credit_gauges,
         );
+        // Only a Visitor host reserves credit. Calls and links need none.
+        #[cfg(test)]
+        if availability.is_some_and(|availability| !availability.visitor) {
+            credits.stop_replenishing();
+        }
         // A candidate offers no credit until it joins, so a rejected candidate never holds a
         // committed Visitor.
         let (credit_release, credit_released) = match expected_generation {
@@ -295,6 +331,8 @@ impl EndpointTunnel {
             contexts,
             #[cfg(test)]
             _context_writer: context_writer,
+            #[cfg(test)]
+            availability: availability.unwrap_or_default(),
             credits,
             _session: session_task,
             credit_release,
@@ -427,6 +465,12 @@ impl EndpointTunnel {
         self.contexts.clone()
     }
 
+    /// What the Relay acknowledged when this connection joined.
+    #[cfg(test)]
+    pub(crate) fn availability(&self) -> super::join::Availability {
+        self.availability
+    }
+
     #[cfg(test)]
     pub(crate) fn visitor_credit_counts(&self) -> (usize, usize) {
         self.credits.counts()
@@ -470,6 +514,35 @@ struct EstablishOptions {
     credit_gauges: crate::metrics::CreditGauges,
     /// Candidate attempts require the first snapshot to name this generation.
     expected_generation: Option<RelayRuntimeGeneration>,
+    /// Require the Tunnel contract and join with this offer.
+    #[cfg(test)]
+    offer: Option<super::join::Availability>,
+}
+
+/// Run one establishment step until `deadline`, closing the connection if it fails.
+async fn within_establishment<T>(
+    connection: &quinn::Connection,
+    deadline: Instant,
+    step: impl Future<Output = Result<T, TunnelError>>,
+) -> Result<T, TunnelError> {
+    match timeout_at(deadline, step).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(error)) => {
+            if let Some(error) = connection.close_reason() {
+                return Err(TunnelError::Transport(error));
+            }
+            let code = match error {
+                TunnelError::Incompatible(_) | TunnelError::ControlStreamEnded => CLOSE_PROTOCOL,
+                _ => CLOSE_ORDERLY,
+            };
+            close_connection(connection, code, b"tunnel establishment failed");
+            Err(error)
+        }
+        Err(_) => {
+            close_connection(connection, CLOSE_ORDERLY, b"tunnel establishment timed out");
+            Err(TunnelError::InitialStateTimeout)
+        }
+    }
 }
 
 /// The replacement hint an Endpoint may act on for one connection.
@@ -543,12 +616,25 @@ fn closed_outcome(signals: &Signals) -> WithdrawalOutcome {
 async fn open_control(
     connection: &quinn::Connection,
     relay_hostname: &RelayHostname,
+    #[cfg(test)] contract: bool,
 ) -> Result<(Session, VisitorSend, ControlReader, TunnelEventState), TunnelError> {
     let url = url::Url::parse(&format!("https://{relay_hostname}{TUNNEL_PATH}"))
         .map_err(|_| TunnelError::Incompatible("invalid-relay-hostname"))?;
-    let session = Session::connect(connection.clone(), url)
+    let request = web_transport_quinn::proto::ConnectRequest::new(url);
+    #[cfg(test)]
+    let request = if contract {
+        request.with_protocol(super::join::TUNNEL_CONTRACT)
+    } else {
+        request
+    };
+    let session = Session::connect(connection.clone(), request)
         .await
         .map_err(connect_error)?;
+    #[cfg(test)]
+    if contract && session.protocol() != Some(super::join::TUNNEL_CONTRACT) {
+        session.close(CLOSE_PROTOCOL, b"tunnel-contract");
+        return Err(TunnelError::Incompatible("tunnel-contract"));
+    }
     let (mut send, recv) = session
         .open_bi()
         .await
@@ -565,7 +651,11 @@ async fn open_control(
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
             #[cfg(test)]
-            ControlRead::Message(ControlMessage::Context(_)) => {
+            ControlRead::Message(
+                ControlMessage::Context(_)
+                | ControlMessage::Join { .. }
+                | ControlMessage::Joined(_),
+            ) => {
                 let reason = "unexpected-control-message";
                 break (reason, TunnelError::Incompatible(reason));
             }
@@ -584,6 +674,57 @@ async fn open_control(
     // Closing here, before the session drops, keeps code 1 instead of the drop's 0.
     session.close(CLOSE_PROTOCOL, reason.as_bytes());
     Err(error)
+}
+
+/// Send `join` for the generation just read and wait for the Relay's acknowledgement, following
+/// any snapshot that arrives first.
+#[cfg(test)]
+async fn request_join(
+    session: &Session,
+    control: &mut VisitorSend,
+    recv: &mut ControlReader,
+    state: &mut TunnelEventState,
+    offer: super::join::Availability,
+) -> Result<super::join::Availability, TunnelError> {
+    let join = ControlMessage::Join {
+        generation: state.relay_generation,
+        offer,
+    };
+    control
+        .write_all(&join.encode())
+        .await
+        .map_err(|_| TunnelError::ControlStreamEnded)?;
+    let mut line = Vec::new();
+    let reason = loop {
+        match read_control(recv, &mut line).await {
+            ControlRead::Message(ControlMessage::Joined(effective))
+                if effective.intersect(offer) == effective =>
+            {
+                return Ok(effective);
+            }
+            ControlRead::Message(ControlMessage::Joined(_)) => break "joined-beyond-offer",
+            ControlRead::Message(ControlMessage::Snapshot(snapshot))
+                if snapshot.relay_generation == state.relay_generation =>
+            {
+                *state = snapshot;
+            }
+            ControlRead::Message(ControlMessage::Snapshot(_)) => break "generation-changed",
+            ControlRead::Message(ControlMessage::Drain) => {
+                // The Relay is going away, which is no protocol error.
+                return Err(TunnelError::Session("relay drained before joining".into()));
+            }
+            ControlRead::Message(ControlMessage::Unknown) => {}
+            ControlRead::Message(
+                ControlMessage::Withdraw | ControlMessage::Context(_) | ControlMessage::Join { .. },
+            ) => break "unexpected-control-message",
+            ControlRead::Invalid(error) => break error.as_str(),
+            ControlRead::Ended | ControlRead::Failed => {
+                return Err(TunnelError::ControlStreamEnded);
+            }
+        }
+    };
+    session.close(CLOSE_PROTOCOL, reason.as_bytes());
+    Err(TunnelError::Incompatible(reason))
 }
 
 fn connect_error(error: ClientError) -> TunnelError {
@@ -623,6 +764,10 @@ async fn follow_control(
                 signals.drain.send_replace(true);
             }
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
+            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Join { .. } | ControlMessage::Joined(_)) => {
+                break "unexpected-control-message";
+            }
             #[cfg(test)]
             ControlRead::Message(ControlMessage::Context(message)) => {
                 if let Err(reason) = contexts.receive(message) {

@@ -38,6 +38,7 @@ mod candidates;
 mod contention;
 mod contexts;
 mod control;
+mod join;
 mod sessions;
 mod snapshots;
 mod stalled;

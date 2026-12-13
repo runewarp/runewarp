@@ -8,6 +8,8 @@ mod drain;
 mod http_redirect;
 #[cfg(test)]
 mod http_redirect_tests;
+#[cfg(test)]
+mod join;
 mod managed_adapter;
 mod readiness;
 mod reaped_tasks;

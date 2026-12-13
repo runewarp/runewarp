@@ -505,6 +505,7 @@ pub fn rotate_identity_key(path: &Path) -> Result<EndpointIdentity, IdentityKeyF
 
 /// Test fixture: a generated key with its in-memory Endpoint identity certificate, both as PEM.
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct GeneratedEndpointIdentity {
     pub private_key_pem: String,
     pub certificate_pem: String,

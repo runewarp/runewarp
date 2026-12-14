@@ -16,7 +16,7 @@ When a skill names a triage role, use the matching label from this table.
 
 ## Parked work
 
-`deferred` marks committed work that waits on a named trigger. The issue body or a comment says what resumes it. Don't put `[DEFERRED]` or `[PAUSED]` in titles; use this label.
+`deferred` means the issue is not a priority right now. It says nothing about whether the work is committed. An idea can carry both `exploration` and `deferred`. If there's a known reason to revisit it, record that in the issue body or a comment. Use the label instead of putting `[DEFERRED]` or `[PAUSED]` in titles.
 
 `deferred` is the one label allowed beside `wayfinder:*` labels, so a paused map and its tickets can be filtered with everything else that's parked.
 

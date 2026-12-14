@@ -124,11 +124,12 @@ fn base_transport_config() -> TransportConfig {
 
 /// Quinn falls back to 1,200-byte packets when it loses several bursts of larger ones. Congestion
 /// does that too, and Endpoint links need more than 1,200 bytes, so ask again soon rather than in a
-/// minute. A path that did narrow is asked again every minute rather than every ten.
+/// minute. A search in vain repeats every ten seconds rather than every ten minutes, or no link
+/// works for that long after a path widens again. It costs nothing on a path of full size.
 fn mtu_discovery() -> MtuDiscoveryConfig {
     let mut discovery = MtuDiscoveryConfig::default();
     discovery.black_hole_cooldown(Duration::from_millis(500));
-    discovery.interval(Duration::from_secs(60));
+    discovery.interval(Duration::from_secs(10));
     discovery
 }
 

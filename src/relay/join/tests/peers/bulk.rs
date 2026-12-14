@@ -41,7 +41,8 @@ struct Transfer {
     link: Arc<PeerLink>,
     received: Arc<AtomicU64>,
     _reading: tokio::task::JoinSet<()>,
-    _parts: (Harness, [Node; 2], TcpForward, tokio::task::JoinSet<()>),
+    forward: TcpForward,
+    _parts: (Harness, [Node; 2], tokio::task::JoinSet<()>),
 }
 
 impl Transfer {
@@ -90,7 +91,8 @@ impl Transfer {
             link,
             received,
             _reading: reading,
-            _parts: (relay, [host, caller], forward, serving),
+            forward,
+            _parts: (relay, [host, caller], serving),
         }
     }
 
@@ -136,6 +138,32 @@ async fn a_link_outlives_a_path_that_is_narrow_for_a_moment() {
     let each = transfer.each_second(8).await;
     assert_eq!(transfer.link.health(), Health::Ready, "{each:.1?}");
     assert!(each[6] > 0.1 && each[7] > 0.1, "{each:.1?}");
+}
+
+/// By the time a path widens again, Quinn may have looked for a larger size in vain. It must look
+/// again soon, or the peer stays out of reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_is_back_soon_after_a_path_was_narrow() {
+    let transfer = Transfer::start(LONG).await;
+    transfer.each_second(1).await;
+    transfer.host_path.line.narrow_to(1_250);
+    sleep(Duration::from_secs(3)).await;
+    transfer.host_path.line.narrow_to(usize::MAX);
+
+    timeout(Duration::from_secs(25), async {
+        // As an application would, try again until something arrives.
+        loop {
+            let mut stream = TcpStream::connect(transfer.forward.address())
+                .await
+                .expect("local connection");
+            let read = timeout(Duration::from_secs(1), stream.read(&mut [0; 64])).await;
+            if matches!(read, Ok(Ok(1..))) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the peer answers again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

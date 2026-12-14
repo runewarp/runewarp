@@ -19,6 +19,7 @@ require "optparse"
 require "rbconfig"
 require "socket"
 require "time"
+require "timeout"
 require "tmpdir"
 
 $stdout.sync = true
@@ -137,12 +138,16 @@ module Worker
   end
 
   # Echo 64 bytes every `pause` seconds. A connection that ends, or one that stays silent for
-  # `patience` seconds, is opened again, and the gap until the next answer is recorded.
+  # `patience` seconds, is opened again, and the gap until the next answer is recorded. `closed_at`
+  # and `back_at` are when a connection ended by itself and when the next one first answered, on the
+  # clock every process of one machine shares.
   def ping(host, port, tls_name, seconds, pause, patience = "30")
     finish = now + seconds.to_f
     last = now
     waits = []
     gaps = []
+    closed_at = []
+    back_at = []
     stream = nil
     broken = false
     while now < finish
@@ -155,24 +160,28 @@ module Worker
         stream.write("x" * 64)
         got = 0
         while got < 64
-          raise IOError, "silent" unless stream.respond_to?(:pending) && stream.pending.positive? ||
+          raise Timeout::Error unless stream.respond_to?(:pending) && stream.pending.positive? ||
                                          stream.to_io.wait_readable([patience.to_f, finish + patience.to_f - now].min)
 
           got += stream.readpartial(64 - got).bytesize
         end
         waits << (now - started) * 1000
-        gaps << (now - last).round(2) if broken
+        if broken
+          gaps << (now - last).round(2)
+          back_at << now
+        end
         broken = false
         last = now
         sleep(pause.to_f)
-      rescue SystemCallError, IOError, OpenSSL::SSL::SSLError
+      rescue SystemCallError, IOError, OpenSSL::SSL::SSLError, Timeout::Error => e
+        closed_at << now if stream && !broken && !e.is_a?(Timeout::Error)
         stream&.close
         stream = nil
         broken = true
         sleep(0.1)
       end
     end
-    { "answers" => waits.length, "ms" => summary(waits), "gaps_s" => gaps, "silent_at_end_s" => (now - last).round(2) }
+    { "answers" => waits.length, "ms" => summary(waits), "gaps_s" => gaps, "closed_at" => closed_at, "back_at" => back_at, "silent_at_end_s" => (now - last).round(2) }
   end
 
   # Move bytes one way for `seconds` and record what arrived and the longest time without any.
@@ -860,42 +869,48 @@ class Scenarios
     row.merge("udp_1200_percent" => datagrams["answered_percent"], "visitor_answers" => visitor.value["answers"])
   end
 
-  # One direction stops carrying link packets while flows run, for good or for a while.
+  # One direction stops carrying link packets while flows run, for good or for a while. Both ends
+  # watch their own link, and each says when it found out and when it gave up.
   def shrink(family)
     cases = [["laptop", nil, false], ["relay1", nil, false], ["laptop", nil, true], ["laptop", 3, false], ["laptop", 3, true], ["laptop", 12, true]]
     cases.map do |node, back, busy|
       with(family) do |world|
         world.warm("laptop", "third")
-        seconds = back.to_i > 5 ? 90 : 30
-        # A flow that ended is opened again every second, as an application would.
-        flow = world.ping("laptop", seconds, pause: 0.05, patience: 60)
+        seconds = 45
+        # A caller with a short patience gives a fresh flow a chance every few seconds. An old one
+        # that Runewarp failed to end would show as no `closed` time.
+        flow = world.ping("laptop", seconds, pause: 0.05, patience: 8)
         bulk = world.bulk("laptop", "down", seconds) if busy
         datagrams = world.udp("laptop", seconds, size: 100)
         visitor = world.visitor_ping(seconds, pause: 0.05)
         sleep(3)
-        ends = %w[laptop home]
-        before = ends.to_h { |name| [name, world.metrics(name)] }
+        ends = { "caller" => "laptop", "host" => "home" }
+        before = ends.transform_values { |name| world.metrics(name) }
         @network.shrink(node, family, 1290)
         shrunk = now
         restored = nil
-        seen = {}
+        seen = ends.transform_values { {} }
         while now < shrunk + seconds - 5
           if back && !restored && now > shrunk + back
             @network.restore
             restored = now
           end
-          ends.product(%w[recovering retired]).each do |name, event|
-            series = "runewarp_endpoint_peer_check_events_total{event=\"#{event}\"}"
-            seen[event] ||= (now - shrunk).round(2) if world.metrics(name)[series] > before[name][series]
+          ends.each do |side, name|
+            metrics = world.metrics(name)
+            %w[unanswered recovering retired].each do |event|
+              series = "runewarp_endpoint_peer_check_events_total{event=\"#{event}\"}"
+              seen[side][event] ||= (now - shrunk).round(2) if metrics[series] > before[side][series]
+            end
           end
-          sleep(0.1)
+          sleep(0.05)
         end
         answers = flow.value
+        since = ->(times, from) { times.map { |at| (at - from).round(2) } }
         {
           "shrinks" => node == "laptop" ? "to the caller" : "to the Relay", "back_after_s" => back, "bulk_flow" => busy,
-          "found_s" => seen["recovering"], "retired_s" => seen["retired"],
-          "flow_gaps_s" => answers["gaps_s"], "flow_silent_at_end_s" => answers["silent_at_end_s"],
-          "flow_max_ms" => answers.dig("ms", "max"), "bulk" => bulk&.value,
+          "seen_s" => seen, "flow_closed_s" => since.(answers["closed_at"], shrunk),
+          "fresh_flow_answers_after_restore_s" => restored && since.(answers["back_at"], restored).first,
+          "flow_gaps_s" => answers["gaps_s"], "flow_max_ms" => answers.dig("ms", "max"), "bulk" => bulk&.value,
           "udp_100_percent" => datagrams.value["answered_percent"],
           "visitor_max_ms" => visitor.value.dig("ms", "max"), "visitor_reconnects" => visitor.value["gaps_s"].length
         }

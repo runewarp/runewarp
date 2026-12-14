@@ -51,7 +51,7 @@ These settings were compared in a few trials each, with one or both directions l
 
 ### Full-size packets after congestion
 
-Quinn falls back to 1,200-byte packets when it loses several bursts of larger ones, and by default tries larger ones again after a minute. A queue that overflows looks the same, and a link needs more than 1,200 bytes, so congestion could end every link on a connection. Tunnel connections ask again after half a second, and a refused link packet wakes the search. A test narrows a busy path until Quinn gives the size up, widens it again and expects the link to survive.
+Quinn falls back to 1,200-byte packets when it loses several bursts of larger ones, and by default tries larger ones again after a minute. A queue that overflows looks the same, and a link needs more than 1,200 bytes, so congestion could end every link on a connection. Tunnel connections ask again after half a second, and a refused link packet wakes the search. A search in vain repeats after ten seconds instead of ten minutes, so peers can link again soon after a path that was narrow for longer widens. One test narrows a busy path until Quinn gives the size up, widens it at once and expects the link to survive. Another keeps it narrow for three seconds and expects a new flow to work within 25.
 
 ## How it was measured
 

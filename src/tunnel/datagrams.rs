@@ -20,7 +20,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
-use super::config::DATAGRAM_SEND_BUFFER;
+use super::config::{CONNECTION_RECEIVE_WINDOW, DATAGRAM_SEND_BUFFER};
 use super::context::{
     CONTEXT_OVERHEAD, ContextMessage, FIRST_CONTEXT, LINK_PACKET, LinkRefusal, MAX_CONTEXT,
     decode_datagram, encode_datagram,
@@ -796,6 +796,11 @@ impl Contexts {
             // larger, so a larger one is not a link's to signal.
             if reason == DatagramDrop::Oversized && packet.len() <= LINK_PACKET {
                 self.table().note_undersized(id);
+                // Quinn looks for a larger size only when something makes it send, and nothing
+                // does while every packet is refused here. Setting the window the connection
+                // already has changes nothing and wakes it.
+                self.connection
+                    .set_receive_window(CONNECTION_RECEIVE_WINDOW.into());
             }
             self.drop_for(reason)
         })

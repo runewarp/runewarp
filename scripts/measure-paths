@@ -103,12 +103,26 @@ module Worker
     case stream.gets&.strip
     when "echo" then loop { stream.write(stream.readpartial(16_384)) }
     when "down" then loop { stream.write(CHUNK) }
-    when "up" then loop { stream.readpartial(16_384) }
+    when "up" then count(stream)
     end
   rescue SystemCallError, IOError, OpenSSL::SSL::SSLError
     nil
   ensure
     stream.close
+  end
+
+  # Say how many bytes have arrived, at most every 50 ms. What a sender could write counts only how
+  # much the buffers on the way hold.
+  def count(stream)
+    total = 0
+    said = now
+    loop do
+      total += stream.readpartial(65_536).bytesize
+      next if now - said < 0.05
+
+      stream.write([total].pack("Q>"))
+      said = now
+    end
   end
 
   def dial(host, port, tls_name)
@@ -161,36 +175,46 @@ module Worker
     { "answers" => waits.length, "ms" => summary(waits), "gaps_s" => gaps, "silent_at_end_s" => (now - last).round(2) }
   end
 
-  # Move bytes one way for `seconds` and record the longest time without any.
+  # Move bytes one way for `seconds` and record what arrived and the longest time without any.
   def bulk(host, port, tls_name, direction, seconds)
     stream = dial(host, port, tls_name)
     stream.write("#{direction}\n")
-    started = now
-    last = started
-    finish = started + seconds.to_f
-    bytes = 0
+    arrived = 0
+    started = last = now
     stall = 0
-    while now < finish
-      moved = begin
-        direction == "up" ? stream.write_nonblock(CHUNK) : stream.read_nonblock(65_536).bytesize
-      rescue IO::WaitReadable
-        stream.to_io.wait_readable(0.1)
-        next
-      rescue IO::WaitWritable
-        stream.to_io.wait_writable(0.1)
-        next
-      end
-      bytes += moved
+    counts = "".b
+    note = lambda do |total|
+      arrived = total
       stall = [stall, now - last].max
       last = now
     end
+    writer = nil
+    if direction == "up"
+      writer = Thread.new { loop { stream.write(CHUNK) } }
+      writer.report_on_exception = false
+    end
+    finish = started + seconds.to_f
+    while now < finish
+      begin
+        data = stream.read_nonblock(65_536)
+        next note.call(arrived + data.bytesize) if direction == "down"
+
+        # Each count is eight bytes, and the last whole one is the newest.
+        counts << data
+        whole = counts.slice!(0, counts.bytesize / 8 * 8)
+        note.call(whole[-8, 8].unpack1("Q>")) unless whole.empty?
+      rescue IO::WaitReadable
+        stream.to_io.wait_readable(0.1)
+      end
+    end
     ended = now
+    writer&.kill
     # Closing what is still queued would otherwise keep the link busy after the measurement.
     stream.to_io.setsockopt(Socket::Option.linger(true, 0)) if tls_name == "-"
     stream.close
-    { "mbit_s" => (bytes * 8 / (ended - started) / 1e6).round(2), "longest_stall_s" => [stall, ended - last].max.round(2) }
+    { "mbit_s" => (arrived * 8 / (ended - started) / 1e6).round(2), "longest_stall_s" => [stall, ended - last].max.round(2) }
   rescue SystemCallError, IOError, OpenSSL::SSL::SSLError => e
-    { "mbit_s" => (bytes.to_i * 8 / (now - started.to_f) / 1e6).round(2), "ended" => e.class.name }
+    { "mbit_s" => (arrived.to_i * 8 / (now - started.to_f) / 1e6).round(2), "ended" => e.class.name }
   end
 
   def udp_socket
@@ -235,7 +259,7 @@ module Worker
 
   # `count` conversations of one message each, `pause` seconds apart. Every one is a new flow, so
   # this counts first messages alone.
-  def udp_first(port, size, count, pause)
+  def udp_first(port, size, count, pause, patience = "1.5")
     @udp_port = port.to_i
     sockets = Array.new(count.to_i) do |number|
       socket = udp_socket
@@ -243,7 +267,7 @@ module Worker
       sleep(pause.to_f)
       socket
     end
-    sleep(1.5)
+    sleep(patience.to_f)
     answered = sockets.count do |socket|
       socket.recv_nonblock(2048).bytesize == size.to_i
     rescue IO::WaitReadable, Errno::ECONNREFUSED
@@ -379,9 +403,10 @@ class Namespaces < Network
     JSON.parse(sh("tc", "-s", "-j", "qdisc", "show", "dev", "to-#{node}")).sum { |queue| queue["drops"] || 0 }
   end
 
-  # Silently lose every IP packet over `bytes` on its way to `node`.
+  # Silently lose every UDP packet over `bytes`, IP header included, on its way to `node`. Only the
+  # Tunnel connections are UDP: what a Visitor's own TCP does on such a path is not Runewarp's.
   def shrink(node, family, bytes)
-    sh(table(family), "-A", "FORWARD", "-o", "to-#{node}", "-m", "length", "--length", "#{bytes + 1}:65535", "-j", "DROP")
+    sh(table(family), "-A", "FORWARD", "-o", "to-#{node}", "-p", "udp", "-m", "length", "--length", "#{bytes + 1}:65535", "-j", "DROP")
   end
 
   # Give `node` a link with this MTU at both ends. Larger packets are refused and reported.
@@ -730,6 +755,8 @@ class Scenarios
   def contention(family)
     loads = {
       "none" => [],
+      "one link flow" => [%w[laptop down]],
+      "a Visitor" => [%w[visitor down]],
       "same link, both ways" => [%w[laptop up], %w[laptop down]],
       "same role, two callers" => [%w[laptop up], %w[third up]],
       "opposite roles" => [%w[laptop up], %w[home up]],
@@ -772,7 +799,7 @@ class Scenarios
         cold = Array.new(5) do
           world.stop("laptop", "KILL")
           world.start_endpoint("laptop", peers: { "home" => "home" }, hosts: %w[home])
-          @network.worker("laptop", "udp-first", world.udp_forward("laptop"), 1200, 1, 1.5).value["answered"]
+          @network.worker("laptop", "udp-first", world.udp_forward("laptop"), 1200, 1, 0, 6).value["answered"]
         end
         world.warm("laptop")
         rows = { "1200 bytes, apart" => [1200, 0.1], "64 bytes, apart" => [64, 0.1], "1200 bytes, together" => [1200, 0] }
@@ -798,20 +825,30 @@ class Scenarios
     end.to_h
   end
 
-  # The smallest IP packets a path may carry and still hold links. Larger ones vanish both ways,
-  # between the router and the caller, as behind a tunnel that tells nobody.
+  # The smallest IP packets a path may carry and still hold links. Larger ones vanish on their way to
+  # the caller and to the Relay, as behind a tunnel that tells nobody.
   def mtu(family)
-    sizes = family == 4 ? [1280, 1290, 1300, 1310, 1320, 1330, 1340, 1360, 1380, 1400, 1500] : [1280, 1300, 1310, 1320, 1330, 1340, 1350, 1360, 1380, 1400, 1500]
-    silent = sizes.map do |size|
+    tried = {}
+    try = lambda do |size|
       @network.shrink("laptop", family, size)
       @network.shrink("relay1", family, size)
-      with(family) { |world| { "path" => "silently loses larger packets", "ip_packet" => size, **carries(world) } }
+      row = with(family) { |world| { "path" => "silently loses larger packets", "ip_packet" => size, **carries(world) } }
+      tried[size] = row
+      row["connect"] && row["udp_1200_percent"] == 100
+    end
+    try.call(1280)
+    works = 1500
+    try.call(works) or raise "no link on a full-size path"
+    fails = 1280
+    while works - fails > 1
+      middle = (works + fails) / 2
+      try.call(middle) ? works = middle : fails = middle
     end
     @network.mtu("laptop", 1280)
     reported = with(family) { |world| { "path" => "interface MTU", "ip_packet" => 1280, **carries(world) } }
     @network.mtu("home", 1280)
     host = with(family) { |world| { "path" => "interface MTU at the host", "ip_packet" => 1280, **carries(world) } }
-    [*silent, reported, host]
+    [*tried.sort.map(&:last), { "smallest_that_holds_links" => works }, reported, host]
   end
 
   def carries(world)
@@ -823,34 +860,42 @@ class Scenarios
     row.merge("udp_1200_percent" => datagrams["answered_percent"], "visitor_answers" => visitor.value["answers"])
   end
 
-  # One direction stops carrying link packets while flows run.
+  # One direction stops carrying link packets while flows run, for good or for a while.
   def shrink(family)
-    [["laptop", "to the caller", nil], ["relay1", "to the Relay", nil], ["laptop", "to the caller, back after 3 s", 3]].map do |node, name, back|
+    cases = [["laptop", nil, false], ["relay1", nil, false], ["laptop", nil, true], ["laptop", 3, false], ["laptop", 3, true], ["laptop", 12, true]]
+    cases.map do |node, back, busy|
       with(family) do |world|
         world.warm("laptop", "third")
-        seconds = 30
+        seconds = back.to_i > 5 ? 90 : 30
+        # A flow that ended is opened again every second, as an application would.
         flow = world.ping("laptop", seconds, pause: 0.05, patience: 60)
+        bulk = world.bulk("laptop", "down", seconds) if busy
         datagrams = world.udp("laptop", seconds, size: 100)
         visitor = world.visitor_ping(seconds, pause: 0.05)
         sleep(3)
-        before = world.metrics("laptop")
+        ends = %w[laptop home]
+        before = ends.to_h { |name| [name, world.metrics(name)] }
         @network.shrink(node, family, 1290)
         shrunk = now
+        restored = nil
         seen = {}
         while now < shrunk + seconds - 5
-          @network.restore && back = nil if back && now > shrunk + back
-          current = world.metrics("laptop")
-          %w[recovering retired].each do |event|
+          if back && !restored && now > shrunk + back
+            @network.restore
+            restored = now
+          end
+          ends.product(%w[recovering retired]).each do |name, event|
             series = "runewarp_endpoint_peer_check_events_total{event=\"#{event}\"}"
-            seen[event] ||= (now - shrunk).round(2) if current[series] > before[series]
+            seen[event] ||= (now - shrunk).round(2) if world.metrics(name)[series] > before[name][series]
           end
           sleep(0.1)
         end
         answers = flow.value
         {
-          "shrinks" => name,
-          "caller_found_s" => seen["recovering"], "caller_retired_s" => seen["retired"],
+          "shrinks" => node == "laptop" ? "to the caller" : "to the Relay", "back_after_s" => back, "bulk_flow" => busy,
+          "found_s" => seen["recovering"], "retired_s" => seen["retired"],
           "flow_gaps_s" => answers["gaps_s"], "flow_silent_at_end_s" => answers["silent_at_end_s"],
+          "flow_max_ms" => answers.dig("ms", "max"), "bulk" => bulk&.value,
           "udp_100_percent" => datagrams.value["answered_percent"],
           "visitor_max_ms" => visitor.value.dig("ms", "max"), "visitor_reconnects" => visitor.value["gaps_s"].length
         }
@@ -978,6 +1023,8 @@ class Scenarios
   # What an otherwise silent flow costs: a link proves its size every few seconds.
   def probes(family)
     with(family) do |world|
+      world.warm("laptop")
+      sleep(1)
       spent = lambda do |&block|
         before = @network.bytes_sent("laptop")
         watched = world.watch(%w[laptop]) { block.call }

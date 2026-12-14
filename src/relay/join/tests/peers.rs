@@ -16,6 +16,7 @@ use crate::endpoint::peer::{
 };
 
 mod bindings;
+mod bulk;
 mod checks;
 mod connect;
 mod cost;

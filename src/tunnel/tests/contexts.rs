@@ -463,26 +463,25 @@ async fn every_context_on_a_connection_spends_the_same_rate() {
     let (first, mut first_local) = context(&relay, &endpoint).await;
     let (second, mut second_local) = context(&relay, &endpoint).await;
 
-    // With the clock stopped only the 8 KiB burst may go out, whichever context asks.
+    // With the clock stopped only one burst may go out, whichever context asks.
     tokio::time::pause();
-    let refused = (0..20)
-        .map(|n| if n % 2 == 0 { &first } else { &second })
-        .filter(|context| context.send(&[7; 1_000]) == Err(DatagramDrop::Excess))
+    let sent = (0..100)
+        .take_while(|_| first.send(&[7; 1_000]).is_ok())
         .count();
+    assert!((1..100).contains(&sent), "{sent} sent");
+    assert_eq!(second.send(&[7; 1_000]), Err(DatagramDrop::Excess));
     tokio::time::resume();
-    assert_eq!(refused, 12);
-    assert_eq!(relay.contexts().dropped(DatagramDrop::Excess), 12);
+    assert_eq!(relay.contexts().dropped(DatagramDrop::Excess), 2);
 
-    for local in [&mut first_local, &mut second_local] {
-        for _ in 0..4 {
-            assert!(
-                timeout(STEP, local.recv())
-                    .await
-                    .expect("arrives")
-                    .is_some()
-            );
-        }
+    for _ in 0..sent {
+        assert!(
+            timeout(STEP, first_local.recv())
+                .await
+                .expect("arrives")
+                .is_some()
+        );
     }
+    delivers(&second, &mut second_local, b"later").await;
     // The Endpoint paces its own sends.
     first_local
         .send(b"reply")

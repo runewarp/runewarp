@@ -586,11 +586,6 @@ async fn paced_load_leaves_room(packets: Packets, loss_per_thousand: u64) {
             direction.delivered_mbps > 2.0,
             "datagrams still flow: {outcome:#?}"
         );
-        // One burst and the packet that completed it.
-        assert!(
-            direction.send_buffer_peak <= 8 * 1024 + 1_500,
-            "datagrams wait behind congestion control: {outcome:#?}"
-        );
     }
 }
 

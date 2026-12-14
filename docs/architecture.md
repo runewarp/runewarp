@@ -191,7 +191,7 @@ flowchart LR
 
 A flow stays on the link it started on. If the Relay or the link goes away, the flow ends and the next connection sets up a new link, through another Relay if needed. Nothing is replayed.
 
-Links share the Tunnel connection with Visitors. Their packets are QUIC datagrams, which Quinn sends ahead of stream data, so one pacer per connection holds all of them to 80% of the path's estimated rate and drops the excess. That leaves room for Visitor streams and the control stream whatever the links carry. The link's own QUIC treats a drop as congestion and slows down.
+Links share the Tunnel connection with Visitors. Their packets are QUIC datagrams, which Quinn sends ahead of stream data, so one pacer per connection holds all of them to 80% of the path's estimated rate and drops the excess. That leaves room for Visitor streams and the control stream whatever the links carry. The link's own QUIC treats a drop as congestion and slows down. The pacer never fills the congestion window, so `tunnel` wraps Quinn's Cubic to let the window grow while half of it is in use, and asks again within a second when congestion makes Quinn doubt the path's packet size. See the [pacing research](research/tunnel-datagram-pacing.md).
 
 ## Trust model
 

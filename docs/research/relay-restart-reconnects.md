@@ -1,6 +1,6 @@
 # What a Relay restart does to Forward traffic
 
-Evidence for [#568](https://github.com/runewarp/runewarp/issues/568), measured on 14 December 2026. One of two Relays restarts with 256 Endpoints connected and Forward flows running. This note records how the Endpoints come back, what the flows see and which losses the restart itself causes. It also records how long a withdrawal takes to stop new flows, and how long to complete. Forward exists only in test builds.
+Evidence for [#568](https://github.com/runewarp/runewarp/issues/568), measured on 14 December 2026. One of two Relays restarts with 256 Endpoints connected and Forward flows running. This note records how the Endpoints come back, what the flows see and which losses the restart itself causes. It also records how long a withdrawal takes to stop new flows, and how long to complete. It ran in the test harness, before links shipped. [Measurements through the shipping binary](forward-cutover-paths.md) are separate.
 
 ## Answer
 
@@ -121,7 +121,7 @@ Until then, two things limit the harm:
 - A flow over the dead link stops within the size checks' eleven-second bound. The link is retired, and the pair's next flow takes another Relay if it has one.
 - An Endpoint with a second Relay stays reachable through that one.
 
-A pair whose only Relay restarted has nothing else. In three of nine lossy runs, the slowest such pair waited 61–63 seconds. Today's Tunnel connections for Visitors idle out the same way. [#569](https://github.com/runewarp/runewarp/issues/569) should record how often this happens on real paths.
+A pair whose only Relay restarted has nothing else. In three of nine lossy runs, the slowest such pair waited 61–63 seconds. Today's Tunnel connections for Visitors idle out the same way. [The later measurements](forward-cutover-paths.md) repeat the restart through the binary.
 
 ## Withdrawal
 
@@ -147,7 +147,7 @@ These were not measured.
 
 ## Limits
 
-- **Environment.** Every run used one debug build in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1. The load average, with the measurement itself, was 2.2–3.2. Only the Relays had threads of their own. Release builds, other systems and real paths were not measured. #569 repeats this through the shipping binary on real paths.
+- **Environment.** Every run used one debug build in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1. The load average, with the measurement itself, was 2.2–3.2. Only the Relays had threads of their own. Release builds, other systems and real paths were not measured. [The later measurements](forward-cutover-paths.md) use the shipping binary in network namespaces.
 - **Repeats.** Three runs per scenario show the shape, not rare events. Missed closes in particular depend on which packets are lost.
 - **One line per Relay.** Every Endpoint shares the same delay and loss. Real Endpoints sit behind different networks.
 - **Light flows.** Each flow sends 512 bytes at a time. Bulk traffic during a restart was not measured.

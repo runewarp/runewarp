@@ -22,6 +22,7 @@
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
 mod config;
+mod congestion;
 mod context;
 mod control;
 mod credit;

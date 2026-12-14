@@ -1,9 +1,10 @@
 //! QUIC and TLS configuration for WebTransport Tunnel connections.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use quinn::TransportConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{MtuDiscoveryConfig, TransportConfig};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -13,10 +14,11 @@ use crate::quic::{
 };
 
 use super::TUNNEL_H3_ALPN;
+use super::congestion::PacedCubicConfig;
 
 /// Shared unread transport-byte bound, not a whole-process memory bound. More credit permits
 /// more buffering without isolating stalled Visitors. See docs/research/visitor-capacity-benchmark.md.
-const CONNECTION_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
+pub(super) const CONNECTION_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
 
 /// Per-stream unread transport-byte bound. Retaining this window avoids adding buffering while
 /// shared-window starvation remains. See docs/research/visitor-capacity-benchmark.md.
@@ -115,7 +117,19 @@ fn base_transport_config() -> TransportConfig {
             .expect("the fixed idle timeout should fit quinn's idle timeout type"),
     ));
     transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    transport_config.mtu_discovery_config(Some(mtu_discovery()));
+    transport_config.congestion_controller_factory(Arc::new(PacedCubicConfig::default()));
     transport_config
+}
+
+/// Quinn falls back to 1,200-byte packets when it loses several bursts of larger ones. Congestion
+/// does that too, and Endpoint links need more than 1,200 bytes, so ask again soon rather than in a
+/// minute. A path that did narrow is asked again every minute rather than every ten.
+fn mtu_discovery() -> MtuDiscoveryConfig {
+    let mut discovery = MtuDiscoveryConfig::default();
+    discovery.black_hole_cooldown(Duration::from_millis(500));
+    discovery.interval(Duration::from_secs(60));
+    discovery
 }
 
 #[cfg(test)]

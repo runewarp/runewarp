@@ -2,7 +2,7 @@
 //! that outer congestion control sees the bottleneck and its losses as on a real network.
 
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -50,6 +50,8 @@ pub(super) const TO_ENDPOINT: usize = 1;
 pub(super) struct Line {
     pub(super) counts: Arc<[Counts; 2]>,
     directions: Arc<[StdMutex<Bottleneck>; 2]>,
+    /// Larger packets vanish, both ways.
+    largest: Arc<AtomicUsize>,
 }
 
 impl Line {
@@ -68,7 +70,13 @@ impl Line {
         Self {
             counts,
             directions: Arc::new(directions),
+            largest: Arc::new(AtomicUsize::new(usize::MAX)),
         }
+    }
+
+    /// Silently lose packets above `bytes` of UDP payload from now on.
+    pub(super) fn narrow_to(&self, bytes: usize) {
+        self.largest.store(bytes, Relaxed);
     }
 
     /// Packets offered and lost, both directions together: (offered, queue full, lost at random).
@@ -117,6 +125,7 @@ impl ShapedPath {
         for direction in [TO_RELAY, TO_ENDPOINT] {
             let (queue, mut queued) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
             let shared = line.directions.clone();
+            let largest = line.largest.clone();
             let (reading_outside, reading_inside, endpoint) =
                 (outside.clone(), inside.clone(), endpoint.clone());
             tasks.spawn(async move {
@@ -131,6 +140,9 @@ impl ShapedPath {
                         _ => inside.recv(&mut packet).await,
                     };
                     let Ok(length) = received else { continue };
+                    if length > largest.load(Relaxed) {
+                        continue;
+                    }
                     let due = shared[direction]
                         .lock()
                         .expect("bottleneck")

@@ -1,6 +1,6 @@
 # What size checks on peer links cost
 
-Evidence for [#567](https://github.com/runewarp/runewarp/issues/567), measured on 13 December 2026. Every figure comes from one source version, except the synthetic Relay load, which comes from the previous one and does not use the link's check timing. Before a peer link carries flows, it proves that its largest packet crosses in each direction: 1,247 bytes before the context ID. While active, it checks again at most every five seconds. This note covers how a check reaches exactly that size inside the link's QUIC, what checks cost on real links and at the Relay's 16,384-link limit, and how they behave beside sustained traffic on a shaped path. Links exist only in test builds. Production sends no datagrams.
+Evidence for [#567](https://github.com/runewarp/runewarp/issues/567), measured on 13 December 2026. Every figure comes from one source version, except the synthetic Relay load, which comes from the previous one and does not use the link's check timing. Before a peer link carries flows, it proves that its largest packet crosses in each direction: 1,247 bytes before the context ID. While active, it checks again at most every five seconds. This note covers how a check reaches exactly that size inside the link's QUIC, what checks cost on real links and at the Relay's 16,384-link limit, and how they behave beside sustained traffic on a shaped path. It ran in the test harness, before links shipped. [Measurements through the shipping binary](forward-cutover-paths.md) are separate.
 
 ## Answer
 
@@ -191,7 +191,7 @@ A trace of one such run, from the previous source version, shows why. While full
 
 ## Limits
 
-- **Environment.** Every measurement ran in one debug build, in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1, over loopback. The load average was 1.1–1.8 from other work on the machine. Release builds, other machines and real network paths were not measured; [#569](https://github.com/runewarp/runewarp/issues/569) repeats them on real paths.
+- **Environment.** Every measurement ran in one debug build, in one process, on one Apple M5 Pro virtual machine with 10 CPUs and macOS 27.2.1, over loopback. The load average was 1.1–1.8 from other work on the machine. Release builds, other machines and real network paths were not measured here; [the later measurements](forward-cutover-paths.md) cover a release build in network namespaces.
 - **CPU and memory** cover every peer in the process. They do not separate the Relay from the Endpoints.
 - **The Relay limit is synthetic.** The raw-context load shows the Tunnel and Relay forwarding cost, not the cost of 16,384 inner connections, their TLS or their carriage.
 - **The shaped path** is deterministic and small: five Endpoints, one bottleneck per Endpoint, one rate, one delay and one loss rate. The shrink is a separate fault injected at the Relay, not a path MTU change. Real paths queue, reorder and change differently.

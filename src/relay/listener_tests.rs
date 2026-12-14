@@ -377,46 +377,56 @@ async fn explicit_ipv4_and_ipv6_wildcard_pair_binds_on_same_port()
 
 #[tokio::test]
 async fn lone_ipv6_listeners_refuse_ipv4_connections() -> Result<(), Box<dyn std::error::Error>> {
+    // A refused IPv4 connection proves nothing when an unrelated listener may own the same port
+    // number on IPv4, so own the IPv4 side of every TCP port before the Relay binds.
+    let hold_ipv4_port = || std::net::TcpListener::bind("0.0.0.0:0");
+    let ipv6_beside = |held: &std::net::TcpListener| -> io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::from((
+            [0u16; 8],
+            held.local_addr()?.port(),
+        ))])
+    };
+    let visitor_held = hold_ipv4_port()?;
+    let readiness_held = hold_ipv4_port()?;
+    let metrics_held = hold_ipv4_port()?;
+    let redirect_held = hold_ipv4_port()?;
+
     let (relay, endpoint_config) = fixture_with_listeners(
+        ipv6_beside(&visitor_held)?,
         vec!["[::]:0".parse()?],
-        vec!["[::]:0".parse()?],
-        vec!["[::]:0".parse()?],
-        vec!["[::]:0".parse()?],
-        vec!["[::]:0".parse()?],
+        ipv6_beside(&readiness_held)?,
+        ipv6_beside(&metrics_held)?,
+        ipv6_beside(&redirect_held)?,
         RelayAdmission::Static,
     )
     .await?;
-
-    let visitor_port = relay.visitor_addr()?.port();
     let tunnel_port = relay.tunnel_addr()?.port();
-    let readiness_port = relay.readiness_addr().expect("readiness bound").port();
-    let metrics_port = relay.metrics_addr().expect("metrics bound").port();
-    let redirect_port = relay.http_redirect_addrs()[0].port();
+    // A metrics bind failure is not fatal, so check for it here.
+    assert_eq!(relay.metrics_addrs(), ipv6_beside(&metrics_held)?);
 
     let shutdown = OrderlyShutdown::new(Duration::from_secs(2), Duration::ZERO);
     let trigger = shutdown.clone();
     let relay_task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
 
-    // Every TCP listener must accept on [::1] and refuse on 127.0.0.1.
-    for (name, port) in [
-        ("visitor", visitor_port),
-        ("readiness", readiness_port),
-        ("metrics", metrics_port),
-        ("http-redirect", redirect_port),
+    // Every TCP listener must leave its port free on IPv4 and accept on [::1] beside an IPv4
+    // listener. A dual-stack listener fails the Relay bind above on Linux. macOS allows that
+    // order but refuses a later IPv4 wildcard bind, so bind each held port again.
+    for (name, held) in [
+        ("visitor", visitor_held),
+        ("readiness", readiness_held),
+        ("metrics", metrics_held),
+        ("http-redirect", redirect_held),
     ] {
-        let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
-        let v4_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let v4_addr = held.local_addr()?;
+        drop(held);
+        let _ipv4_listener = std::net::TcpListener::bind(v4_addr)
+            .map_err(|err| format!("{name} lone IPv6 listener must not claim {v4_addr}: {err}"))?;
 
+        let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v4_addr.port()));
         let v6_stream = timeout(Duration::from_secs(2), TcpStream::connect(v6_addr))
             .await?
             .map_err(|err| format!("{name} listener should accept IPv6 {v6_addr}: {err}"))?;
         drop(v6_stream);
-
-        let v4_result = timeout(Duration::from_secs(2), TcpStream::connect(v4_addr)).await?;
-        assert!(
-            v4_result.is_err(),
-            "{name} lone IPv6 listener must refuse IPv4 connection to {v4_addr}"
-        );
     }
 
     // Tunnel UDP listener must accept QUIC on [::1] and refuse/ignore IPv4 on 127.0.0.1.

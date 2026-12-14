@@ -53,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Breaking:** `runewarp serve` and `--backend` (use `runewarp run` and `--service '*=tcp://X'` for `--backend X`), and the `[[service]] tls-mode` key (use `visitor-tls`). ([#453](https://github.com/runewarp/runewarp/pull/453), [#539](https://github.com/runewarp/runewarp/pull/539))
 
+### Fixed
+
+- `runewarp_relay_tunnels_connected` no longer counts an extra Tunnel while an Endpoint that only calls others is connected. It counts each Tunnel with a live hosting connection once. See [Metrics](docs/metrics.md#relay). ([#586](https://github.com/runewarp/runewarp/pull/586))
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

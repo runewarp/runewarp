@@ -181,8 +181,11 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | Relay certificate | `$XDG_DATA_HOME/runewarp/relay.crt` or `~/.local/share/runewarp/relay.crt` |
 | Relay certificate key | `$XDG_DATA_HOME/runewarp/relay.key` or `~/.local/share/runewarp/relay.key` |
 | Relay identity key (Managed mode) | `$XDG_DATA_HOME/runewarp/relay-identity.key` or `~/.local/share/runewarp/relay-identity.key` |
+| Relay transport keys | `$XDG_DATA_HOME/runewarp/relay-transport.key` or `~/.local/share/runewarp/relay-transport.key` |
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
 | ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
+
+Every Relay creates `relay-transport.key` on first start and reads it on later ones, in Static and Managed mode. No setting moves it. The Relay refuses to start when the file can't be read, parsed or created, so its data directory must be writable on first start. Never copy the file to another Relay instance, and give each Relay on one host its own `XDG_DATA_HOME`. See [Relay transport keys](security.md#relay-transport-keys).
 
 There are no implicit default paths for `ca-file` or for Terminate-mode `service[].cert-file` and `service[].key-file`.
 
@@ -399,6 +402,7 @@ Runewarp writes private keys and ACME state private, and warns at startup when g
 | ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
 | ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
+| Relay transport keys (`relay-transport.key`) | `0600`, parent `0700` | warn once; keep running |
 | TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
 
 A group- or other-writable state directory still lets those users plant or replace ACME state, including the account key, in both roles, so keep it `0700` if that is a risk. Runewarp writes ACME state privately, warns when it's loose, and refuses symlinks inside the state directory. The configured `state-dir` itself may be a symlink. See [Security](security.md#private-file-permissions) for the reasoning.

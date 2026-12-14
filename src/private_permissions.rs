@@ -18,6 +18,7 @@ pub(crate) enum PrivatePath {
     AcmeStateDirectory,
     AcmeCacheFile,
     IdentityKey,
+    RelayTransportKey,
     TlsPrivateKey,
 }
 
@@ -27,6 +28,7 @@ impl PrivatePath {
             Self::AcmeStateDirectory => "ACME state directory",
             Self::AcmeCacheFile => "ACME cache file",
             Self::IdentityKey => "identity key",
+            Self::RelayTransportKey => "Relay transport key",
             Self::TlsPrivateKey => "TLS private key",
         }
     }
@@ -34,7 +36,10 @@ impl PrivatePath {
     fn private_mode(self) -> u32 {
         match self {
             Self::AcmeStateDirectory => PRIVATE_DIRECTORY_MODE,
-            Self::AcmeCacheFile | Self::IdentityKey | Self::TlsPrivateKey => PRIVATE_FILE_MODE,
+            Self::AcmeCacheFile
+            | Self::IdentityKey
+            | Self::RelayTransportKey
+            | Self::TlsPrivateKey => PRIVATE_FILE_MODE,
         }
     }
 }

@@ -31,15 +31,18 @@ use std::time::Duration;
 
 use common::{GeneratedEndpointIdentity, generate_endpoint_identity};
 use rcgen::generate_simple_self_signed;
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::{
     Endpoint, EndpointAcmeConfig, EndpointConfig, EndpointConfigResolutionDefaults,
     EndpointConnectConfig, EndpointInstancePrep, EndpointRuntimeArgs, EndpointTlsMode, LogLevel,
     OrderlyShutdown, PreparedEndpoint, PreparedRelay, PublicHostname, QUIC_CLOSE_FLUSH_DURATION,
     Relay, RelayAddress, RelayAdmission, RelayAuthorization, RelayBindConfig, RelayHostname,
     RelayTunnelConfig, SelectedEndpointConfig, ServiceConfig, ShutdownMode, VisitorTcpAddresses,
-    generate_self_signed_relay_certificate, load_endpoint_config, load_relay_config,
-    make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
-    make_relay_tunnel_h3_config_with_resolver, resolve_selected_endpoint_config,
+    generate_self_signed_relay_certificate, load_endpoint_config, make_endpoint_tunnel_h3_config,
+    make_relay_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
+    resolve_selected_endpoint_config,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
@@ -480,6 +483,7 @@ async fn acme_tls_alpn_challenges_do_not_terminate_customer_hostname_traffic() {
         ),
         visitor_tls_config: Some(Arc::new(challenge_server_config)),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -571,6 +575,7 @@ async fn swapped_relay_certificates_only_apply_to_new_tunnel_handshakes() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -674,6 +679,7 @@ async fn rejects_tunnel_endpoints_that_do_not_present_an_endpoint_certificate() 
         .unwrap(),
         visitor_tls_config: None,
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -779,6 +785,7 @@ async fn relay_bind_rejects_empty_configured_tunnels() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     {
@@ -831,6 +838,7 @@ async fn latest_endpoint_instance_serves_subsequent_visitor_connections() {
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .expect("relay should bind");
@@ -919,6 +927,7 @@ async fn drops_public_tls_after_the_active_endpoint_instance_disconnects() {
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .expect("relay should bind");
@@ -990,6 +999,7 @@ async fn drops_public_tls_after_the_endpoint_gracefully_shuts_down() {
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -1074,6 +1084,7 @@ async fn relay_graceful_shutdown_stops_new_accepts_and_endpoint_observes_a_clean
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .expect("relay should bind");
@@ -1175,6 +1186,7 @@ async fn visitor_tls_fails_when_the_local_backend_is_unreachable() {
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -1247,6 +1259,7 @@ async fn a_busier_tunnel_pool_member_stops_winning_new_stream_placement() {
             &authorization,
         ),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -2923,7 +2936,8 @@ async fn relay_shutdown_seals_placement_while_a_placed_visitor_finishes() {
                 &authorization,
             ),
             admission: RelayAdmission::Static,
-        })
+        transport_keys: runewarp::RelayTransportKeys::generate(),
+})
         .await
         .unwrap();
         let visitor_addr = relay.visitor_addr().unwrap();
@@ -3051,6 +3065,7 @@ impl InFlightVisitor {
                 &authorization,
             ),
             admission: RelayAdmission::Static,
+            transport_keys: runewarp::RelayTransportKeys::generate(),
         })
         .await
         .unwrap();
@@ -3244,6 +3259,7 @@ impl ReplaceableRelay {
                 &authorization,
             ),
             admission: RelayAdmission::Managed,
+            transport_keys: runewarp::RelayTransportKeys::generate(),
         })
         .await
         .unwrap();
@@ -3798,6 +3814,7 @@ async fn relay_serves_acme_challenges_for_its_hostname_under_a_covering_wildcard
         ),
         visitor_tls_config: Some(Arc::new(challenge_server_config)),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();

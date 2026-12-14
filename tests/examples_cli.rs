@@ -17,10 +17,13 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::{
     EndpointConfigResolutionDefaults, EndpointRuntimeArgs, EndpointTlsMode, IdentityKey,
     PreparedRelay, RelayCertificateConfig, RelayRuntimeArgs, RelayTrust, SelectedEndpointConfig,
-    load_relay_config, resolve_relay_config_from_cli, resolve_selected_endpoint_config,
+    resolve_relay_config_from_cli, resolve_selected_endpoint_config,
 };
 use tempfile::tempdir;
 

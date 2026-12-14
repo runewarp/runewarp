@@ -8,8 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::relay_certificate::{RelayAcmeOptions, TcpChallengeRoute};
-use runewarp::{EndpointInstancePrep, RelayRuntime, load_endpoint_config, load_relay_config};
+use runewarp::{EndpointInstancePrep, RelayRuntime, load_endpoint_config};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 

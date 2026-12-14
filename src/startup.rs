@@ -185,6 +185,13 @@ impl PreparedRelay {
         let endpoint_admission: Arc<dyn EndpointIdentityAdmission> =
             Arc::new(authorization.clone());
         let trusted_endpoint_identities = authorization.trusted_endpoint_identities();
+        let transport_keys = crate::RelayTransportKeys::load_or_create(&config.transport_key_file)
+            .map_err(RelayStartupError::TransportKeys)?;
+        crate::private_permissions::warn_if_loose(
+            "relay",
+            crate::private_permissions::PrivatePath::RelayTransportKey,
+            &config.transport_key_file,
+        );
         let mut manual_certificate = None;
         let (quic_server_config, acme_runtime) = match &config.certificate {
             RelayCertificateConfig::Manual {
@@ -261,6 +268,7 @@ impl PreparedRelay {
                     .as_ref()
                     .map(RelayCertificateController::challenge_config),
                 quic_server_config,
+                transport_keys,
                 admission: config.admission,
             },
             visitor_targets,
@@ -1064,6 +1072,7 @@ pub enum RelayStartupError {
     InvalidTlsMaterial(String),
     QuicConfig(QuicConfigError),
     Bind(io::Error),
+    TransportKeys(crate::RelayTransportKeyError),
     CreateDirectory {
         field_name: &'static str,
         path: PathBuf,
@@ -1089,6 +1098,7 @@ impl fmt::Display for RelayStartupError {
             Self::InvalidTlsMaterial(message) => write!(formatter, "{message}"),
             Self::QuicConfig(source) => write!(formatter, "{source}"),
             Self::Bind(source) => write!(formatter, "{source}"),
+            Self::TransportKeys(source) => write!(formatter, "{source}"),
             Self::CreateDirectory {
                 field_name, path, ..
             } => write!(
@@ -1107,6 +1117,7 @@ impl std::error::Error for RelayStartupError {
             Self::ParsePem { source, .. } => Some(source),
             Self::QuicConfig(source) => Some(source),
             Self::Bind(source) => Some(source),
+            Self::TransportKeys(source) => Some(source),
             Self::CreateDirectory { source, .. } => Some(source),
             Self::MissingCertificate { .. }
             | Self::MissingPrivateKey { .. }
@@ -1773,6 +1784,7 @@ mod tests {
             tunnels: Vec::new(),
             control: None,
             identity: None,
+            transport_key_file: PathBuf::from("/nonexistent/relay-transport.key"),
             admission: RelayAdmission::Static,
             overrides: Default::default(),
         };
@@ -1816,6 +1828,7 @@ mod tests {
             tunnels: Vec::new(),
             control: None,
             identity: None,
+            transport_key_file: PathBuf::from("/nonexistent/relay-transport.key"),
             admission: RelayAdmission::Static,
             overrides: Default::default(),
         };
@@ -2019,6 +2032,60 @@ mod tests {
             fs::metadata(&key_file)?.permissions().mode() & 0o7777,
             0o640
         );
+        Ok(())
+    }
+
+    /// The saved QUIC keys load before any listener binds. A loose file warns and still loads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relay_startup_warns_once_about_a_loose_transport_key_file_and_rejects_a_malformed_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::private_permissions::test_support::captured_warnings_async;
+
+        let tempdir = tempfile::tempdir()?;
+        write_manual_relay_certificate(tempdir.path())?;
+        let settings = relay_settings(tempdir.path());
+        let path = settings.transport_key_file.clone();
+        let start = || {
+            captured_warnings_async(PreparedRelay::bind(
+                &settings,
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            ))
+        };
+        // Other startup warnings, such as the fd limit, depend on the host.
+        let about_the_file = |warnings: Vec<String>| -> Vec<_> {
+            warnings
+                .into_iter()
+                .filter(|line| line.contains(&path.display().to_string()))
+                .collect()
+        };
+
+        let (created, warnings) = start().await;
+        created?;
+        assert!(about_the_file(warnings).is_empty());
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let (loose, warnings) = start().await;
+        loose?;
+        assert_eq!(
+            about_the_file(warnings),
+            [format!(
+                "relay warning: Relay transport key {} is accessible by group or others (mode 0644); restrict it with `chmod 600`",
+                path.display()
+            )]
+        );
+
+        fs::write(&path, "not a key")?;
+        let (malformed, _) = start().await;
+        assert!(matches!(
+            malformed.err(),
+            Some(RelayStartupError::TransportKeys(
+                crate::RelayTransportKeyError::Malformed { .. }
+            ))
+        ));
         Ok(())
     }
 
@@ -2407,6 +2474,7 @@ mod tests {
             tunnels: Vec::new(),
             control: None,
             identity: None,
+            transport_key_file: PathBuf::from("/nonexistent/relay-transport.key"),
             admission: RelayAdmission::Static,
             overrides: Default::default(),
         };
@@ -2664,6 +2732,7 @@ mod tests {
             }],
             control: None,
             identity: None,
+            transport_key_file: certificate_directory.join("relay-transport.key"),
             admission: RelayAdmission::Static,
             overrides: Default::default(),
         }
@@ -2707,7 +2776,8 @@ allow-hosts = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;
-        let default_config = crate::load_relay_config(&default_path)?;
+        let mut default_config = crate::load_relay_config(&default_path)?;
+        default_config.transport_key_file = tempdir.path().join("relay-transport.key");
 
         let ipv4_only_tcp = |addr: SocketAddr| {
             if addr.is_ipv6() {
@@ -2810,7 +2880,8 @@ allow-hosts = ["rw1qy352euf40x77qfrg4ncn27dauqjx3t83x4ummcpydzk0zdtehhs2rl57e"]
 "#
             ),
         )?;
-        let explicit_config = crate::load_relay_config(&explicit_path)?;
+        let mut explicit_config = crate::load_relay_config(&explicit_path)?;
+        explicit_config.transport_key_file = tempdir.path().join("relay-transport.key");
         let bound_ipv4 = Arc::new(Mutex::new(None::<SocketAddr>));
         let bound_ipv4_for_bind = bound_ipv4.clone();
         let (explicit_result, explicit_warnings) =

@@ -444,6 +444,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
     let assert = Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
         .args(["relay", "--config", "relay.toml"])
         .assert()
         .failure();
@@ -523,6 +524,7 @@ tunnel-listeners = ["127.0.0.1:0"]
 
     let assert = Command::cargo_bin("runewarp")?
         .current_dir(tempdir.path())
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
         .args([
             "relay",
             "--config",
@@ -632,7 +634,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 }
 
 #[test]
-fn managed_relay_creates_a_missing_default_identity_key_and_reads_flags_and_environment() {
+fn managed_relay_creates_its_missing_default_keys_and_reads_flags_and_environment() {
     let tempdir = tempdir().unwrap();
     let xdg_config_home = tempdir.path().join("xdg-config");
     let xdg_data_home = tempdir.path().join("xdg-data");
@@ -676,6 +678,10 @@ fn managed_relay_creates_a_missing_default_identity_key_and_reads_flags_and_envi
     let identity = runewarp::IdentityKey::read(&key_path)
         .unwrap()
         .relay_identity();
+    assert!(
+        xdg_data_home.join("runewarp/relay-transport.key").is_file(),
+        "{stderr}"
+    );
     assert!(
         stderr.contains(&format!(
             "relay identity key created at {}: {identity}",
@@ -725,6 +731,7 @@ fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
         .unwrap()
         .current_dir(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
         .env(
             "RUNEWARP_RELAY_TUNNELS",
             "api.example.test=rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md\n",
@@ -760,6 +767,7 @@ fn a_static_relay_starts_from_flags_and_the_environment_without_relay_toml() {
         .unwrap()
         .current_dir(tempdir.path())
         .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
         .env("RUNEWARP_RELAY_HOSTNAME", "tunnel.example.test")
         .env("RUNEWARP_RELAY_CERT_FILE", "relay.crt")
         .env("RUNEWARP_RELAY_KEY_FILE", "relay.key")
@@ -846,6 +854,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
         let mut command = Command::cargo_bin("runewarp").unwrap();
         command
             .current_dir(tempdir.path())
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
             .args(["relay", "--config", "relay.toml"]);
         if flag {
             command.args(["--tunnel", item]);

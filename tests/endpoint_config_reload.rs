@@ -83,6 +83,7 @@ async fn start_relay(identity: &runewarp::EndpointIdentity) -> TestRelay {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();

@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use common::generate_endpoint_identity;
 use rcgen::generate_simple_self_signed;
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::{
     PreparedEndpoint, PreparedRelay, RelayHostname, RoleAdapter,
-    generate_self_signed_relay_certificate, load_endpoint_config, load_relay_config,
+    generate_self_signed_relay_certificate, load_endpoint_config,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;

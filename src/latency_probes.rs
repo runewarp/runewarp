@@ -213,7 +213,8 @@ mod tests {
             }
         });
 
-        let relay_cfg = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+        let mut relay_cfg = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+        relay_cfg.transport_key_file = directory.path().join("relay-transport.key");
         let relay = crate::RelayRuntime::prepare(
             &relay_cfg,
             (Ipv4Addr::LOCALHOST, 0).into(),

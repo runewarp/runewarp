@@ -14,7 +14,7 @@ services:
     ports:
       - "8443:443/tcp"
     volumes:
-      - ./generated/relay/data:/runewarp/data:ro
+      - ./generated/relay/data:/runewarp/data
       - ./generated/relay/state:/runewarp/state
     networks:
       default:

@@ -102,6 +102,7 @@ async fn start(options: Options) -> Result<Fixture, Box<dyn std::error::Error>> 
                 Arc::new(authorization),
             )?,
             admission: options.admission,
+            transport_keys: crate::RelayTransportKeys::generate(),
         },
         visitor_targets,
         tunnel_targets,

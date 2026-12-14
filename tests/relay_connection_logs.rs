@@ -116,6 +116,7 @@ async fn relay_connection_logs_correlate_visitors_and_tunnels_across_listeners()
             Arc::new(authorization),
         )?,
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await?;
     let publics = relay.visitor_addrs()?;

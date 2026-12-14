@@ -382,6 +382,7 @@ impl ManagedEndpointHarness {
             )
             .unwrap(),
             admission,
+            transport_keys: runewarp::RelayTransportKeys::generate(),
         })
         .await
         .unwrap();

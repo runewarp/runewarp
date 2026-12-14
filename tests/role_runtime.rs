@@ -2,10 +2,12 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::{
     EndpointAdmission, EndpointConfig, EndpointRuntime, EndpointTlsMode, LogLevel, RelayAddress,
     RelayHostname, RelayRuntime, ServiceConfig, generate_self_signed_relay_certificate,
-    load_relay_config,
 };
 use tempfile::tempdir;
 

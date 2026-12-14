@@ -19,6 +19,7 @@ use crate::config::{
     RawRelayTunnelConfig, collect_relay_unknown_field_messages, deserialize_document,
     load_config_document, parse_trace_export_config,
 };
+use crate::paths::default_relay_transport_key_path;
 use crate::{
     RelayHostname, XdgPathError, default_relay_acme_state_dir, default_relay_cert_path,
     default_relay_config_path, default_relay_identity_key_path, default_relay_key_path,
@@ -153,6 +154,8 @@ pub(crate) struct PreparedRelayConfig {
     pub(crate) identity_key_defaulted: bool,
     /// Whether validation may create a missing identity key at the default path.
     pub(crate) create_missing_identity_key: bool,
+    /// Always the default path; startup reads or creates the file.
+    pub(crate) transport_key_file: PreparedValue<PathBuf>,
     /// Whether validation reads and checks the manual `cert-file` and `key-file`. A reload
     /// candidate skips this and loads them once itself, so the files it checks are the ones it
     /// serves.
@@ -268,6 +271,7 @@ struct RelayPreparationDefaults<'a> {
     default_relay_key_file: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
     default_relay_acme_state_dir: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
     default_relay_identity_key: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
+    default_relay_transport_key_file: &'a dyn Fn() -> Result<PathBuf, XdgPathError>,
 }
 
 fn prepare_raw_relay_config(
@@ -284,6 +288,7 @@ fn prepare_raw_relay_config(
             default_relay_key_file: &default_relay_key_path,
             default_relay_acme_state_dir: &default_relay_acme_state_dir,
             default_relay_identity_key: &default_relay_identity_key_path,
+            default_relay_transport_key_file: &default_relay_transport_key_path,
         },
     )
 }
@@ -378,6 +383,7 @@ fn prepare_raw_relay_config_with_defaults(
         ),
         identity_key_defaulted,
         create_missing_identity_key: false,
+        transport_key_file: resolve_default_path(defaults.default_relay_transport_key_file),
         check_manual_tls_material: true,
         extra_messages,
         overrides: ConfigOverrideReport::default(),
@@ -879,6 +885,9 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 default_relay_key_file: &|| Ok(default_key_file.clone()),
                 default_relay_acme_state_dir: &|| Ok(default_acme_state_dir.clone()),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
+                default_relay_transport_key_file: &|| {
+                    Ok(tempdir.path().join("unused-transport-key"))
+                },
             },
         );
 
@@ -951,6 +960,9 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 default_relay_key_file: &|| Ok(tempdir.path().join("unused.key")),
                 default_relay_acme_state_dir: &|| Ok(default_acme_state_dir.clone()),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
+                default_relay_transport_key_file: &|| {
+                    Ok(tempdir.path().join("unused-transport-key"))
+                },
             },
         );
 
@@ -1013,6 +1025,9 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
                 default_relay_key_file: &|| Ok(tempdir.path().join("unused.key")),
                 default_relay_acme_state_dir: &|| Ok(tempdir.path().join("unused-acme")),
                 default_relay_identity_key: &|| Ok(tempdir.path().join("unused-identity-key")),
+                default_relay_transport_key_file: &|| {
+                    Ok(tempdir.path().join("unused-transport-key"))
+                },
             },
         );
 

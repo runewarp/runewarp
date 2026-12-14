@@ -156,7 +156,8 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                 let generation = crate::RelayRuntimeGeneration::generate();
                 install_logger(crate::TraceRole::Relay(generation))?;
                 let id = std::env::var("RUNEWARP_BENCH_ID")?;
-                let config = crate::load_relay_config(&directory.join("relay.toml"))?;
+                let mut config = crate::load_relay_config(&directory.join("relay.toml"))?;
+                config.transport_key_file = directory.join("relay-transport.key");
                 let relay =
                     crate::RelayRuntime::prepare(&config, address(0), tunnel_bind, generation)
                         .await?;

@@ -158,7 +158,7 @@ Rules:
 - fatal local errors short-circuit, per-address transport errors advance to the next candidate, and when every candidate fails the reported retryable outcome prefers unauthorized and wrong-generation errors over transport errors while listing the addresses tried; successful connections log the winning socket address
 - QUIC handshakes time out after **10 seconds** on both sides (as the overall selection budget for raced Endpoint attempts)
 - after the QUIC handshake, each peer allows one absolute **60-second** establishment window: SETTINGS, CONNECT, the control stream and its kind, the first snapshot, `join` and `joined`. Expiry closes the connection with session code `0` before any Visitor credit. The Relay reserves capacity during admission and holds its handshake permit until it writes `joined`
-- idle timeout is **60 seconds**
+- idle timeout is **60 seconds**; an Endpoint usually learns of a [restarted Relay](#relay-restart) much sooner
 - only the Endpoint sends QUIC keepalive pings, every **20 seconds**
 - both peers bound CONNECT request and response header sections at **16 KiB**: the Relay creates no session for an oversized request, and the Endpoint fails establishment on an oversized response without offering credit
 - both peers advertise **64 MiB connection receive credit** and **1,250,000 bytes of stream receive credit**
@@ -429,6 +429,12 @@ For orderly local shutdown that the runtime controls:
 - **Graceful Endpoint shutdown** stops offering Visitor credit and withdraws every live Tunnel connection concurrently under one Endpoint-instance-wide `graceful-shutdown-duration` deadline (from `config.toml`), which defaults to `60s` and starts with shutdown; see [placement withdrawal](#placement-withdrawal). Each connection closes after its confirmation; the rest close at the deadline as unconfirmed. `0s` makes graceful Endpoint shutdown behave as fast
 - **Fast Endpoint shutdown** skips withdrawal and closes every connection at once. Graceful-to-fast escalation cancels outstanding withdrawals, keeps confirmations already received and reports the rest unconfirmed. `SIGTERM` and the first `Ctrl-C` start graceful Endpoint shutdown; `SIGQUIT` on Unix starts fast shutdown, and after a first `Ctrl-C`, a second `Ctrl-C` or `SIGQUIT` escalates to fast
 - both orderly shutdown modes still send the normal QUIC connection close and then wait the short fixed runtime-owned **QUIC close flush duration** before exit
+
+### Relay restart
+
+An orderly shutdown closes every Tunnel connection. A Relay that is killed or loses power says nothing, and its Endpoints keep their side open. Once the Relay runs again at the same Tunnel listener address, it answers the Endpoint's next packet on the old connection, at the latest a keepalive or its retransmission, with a QUIC stateless reset. The Endpoint then drops the connection and [reconnects](#retry-behavior).
+
+This needs the [transport keys](security.md#relay-transport-keys) that the Relay instance keeps across restarts. While the Relay stays down, comes back with other keys or at another address, or is replaced by another instance, the Endpoint notices the loss only at its 60-second idle timeout.
 
 ## Retry behavior
 

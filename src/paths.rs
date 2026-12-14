@@ -79,6 +79,11 @@ pub fn default_relay_identity_key_path() -> Result<PathBuf, XdgPathError> {
     default_relay_identity_key_path_with(|var| env::var_os(var))
 }
 
+/// The Relay's saved QUIC keys. No setting changes this path.
+pub(crate) fn default_relay_transport_key_path() -> Result<PathBuf, XdgPathError> {
+    default_relay_transport_key_path_with(|var| env::var_os(var))
+}
+
 pub fn default_relay_acme_state_dir() -> Result<PathBuf, XdgPathError> {
     default_relay_acme_state_dir_with(|var| env::var_os(var))
 }
@@ -125,6 +130,13 @@ fn default_relay_identity_key_path_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
     Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?.join(crate::RELAY_IDENTITY_KEY_FILENAME))
+}
+
+fn default_relay_transport_key_path_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::Data, lookup)?
+        .join(crate::relay_transport_keys::RELAY_TRANSPORT_KEY_FILENAME))
 }
 
 fn default_relay_acme_state_dir_with(
@@ -220,6 +232,10 @@ mod tests {
             PathBuf::from("/xdg/data/runewarp/relay-identity.key")
         );
         assert_eq!(
+            default_relay_transport_key_path_with(&env).unwrap(),
+            PathBuf::from("/xdg/data/runewarp/relay-transport.key")
+        );
+        assert_eq!(
             default_relay_acme_state_dir_with(&env).unwrap(),
             PathBuf::from("/xdg/state/runewarp/acme")
         );
@@ -252,6 +268,10 @@ mod tests {
         assert_eq!(
             default_relay_identity_key_path_with(&env).unwrap(),
             PathBuf::from("/home/alice/.local/share/runewarp/relay-identity.key")
+        );
+        assert_eq!(
+            default_relay_transport_key_path_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.local/share/runewarp/relay-transport.key")
         );
         assert_eq!(
             default_relay_acme_state_dir_with(&env).unwrap(),

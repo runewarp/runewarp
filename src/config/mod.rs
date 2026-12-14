@@ -123,6 +123,9 @@ pub struct RelayConfig {
     pub(crate) callers: Vec<crate::relay::authorization::PeerPolicy>,
     pub control: Option<ControlConfig>,
     pub identity: Option<RelayIdentityConfig>,
+    /// Where this Relay instance keeps its QUIC transport keys. Always the default data path: no
+    /// config key, flag or variable sets it.
+    pub transport_key_file: PathBuf,
     /// Prepared once during config validation from Control address presence.
     /// Startup and Authorization construction consume this instead of
     /// re-deriving Managed vs static from `control`.
@@ -558,6 +561,7 @@ fn validate_prepared_relay_config(
         identity_key,
         identity_key_defaulted,
         create_missing_identity_key,
+        transport_key_file,
         check_manual_tls_material,
         extra_messages,
         mut overrides,
@@ -821,6 +825,8 @@ fn validate_prepared_relay_config(
         }
     }
 
+    let transport_key_file = transport_key_file.into_option(&mut messages);
+
     if messages.is_empty() {
         let admission = if managed {
             crate::RelayAdmission::Managed
@@ -849,6 +855,7 @@ fn validate_prepared_relay_config(
             callers,
             control,
             identity,
+            transport_key_file: transport_key_file.expect("validated transport key path"),
             admission,
             overrides,
         })

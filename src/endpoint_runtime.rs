@@ -532,6 +532,7 @@ mod tests {
             )
             .map_err(io::Error::other)?,
             admission: RelayAdmission::Static,
+            transport_keys: crate::RelayTransportKeys::generate(),
         })
         .await
         .map_err(io::Error::other)?;

@@ -638,7 +638,8 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
     });
     let backend_address = backend_address.recv_timeout(Duration::from_secs(10))?;
 
-    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    let mut relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    relay_settings.transport_key_file = directory.path().join("relay-transport.key");
     let (relay_stop, relay_stopped) = tokio::sync::oneshot::channel::<()>();
     let (relay_ready, relay_addresses) = std::sync::mpsc::channel();
     let relay = std::thread::spawn(move || -> Result<(), String> {
@@ -928,8 +929,10 @@ mod tests {
             .await?
             .next()
             .ok_or("localhost has no address")?;
+        let mut relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+        relay_settings.transport_key_file = directory.path().join("relay-transport.key");
         let relay = crate::RelayRuntime::prepare(
-            &crate::load_relay_config(&directory.path().join("relay.toml"))?,
+            &relay_settings,
             crate::capacity_benchmark::address(0),
             tunnel_bind,
             crate::RelayRuntimeGeneration::generate(),

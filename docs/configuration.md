@@ -29,16 +29,18 @@ Endpoint and Relay use separate flat TOML files with strict unknown-field valida
 | `config.toml` | `runewarp run`, `runewarp connect`, `runewarp identity` | Tunnel dialing (`relays` or `control`), `ca-file` trust, Endpoint `identity-key`, optional Endpoint `[acme]`, `[[service]]` local Service routing, `[[forward]]` listeners and `[peers]` names |
 | `relay.toml` | `runewarp relay`, `runewarp relay cert` | Relay `hostname`, listeners, Relay certificate (`cert-file`/`key-file` or `[acme]`), optional Managed `control` and `identity-key`, and static `[[tunnel]]` authorization of hosts and callers |
 
-Runewarp keeps routing split cleanly:
+For [private calls](#peers-and-forwards), the Relay authorizes the caller for the host's Tunnel and the host authorizes the caller for the Service. For public ingress, routing works as follows.
 
 - `relay.toml` owns **Public hostname authorization** (or Control supplies it in Managed mode)
 - `config.toml` owns local **Service** selection
 - the supported routing shapes are **Hostname mirroring**, an Endpoint with only a **Catch-all Service**, and named Services plus a **Catch-all Service**
 - Relay Catch-all is not supported
 - the Catch-all Service is written `visitor-hostnames = ["*"]` and always uses TLS passthrough
-- startup logs each Service's resolved shape and TLS mode, such as `endpoint Service: Catch-all -> tcp://127.0.0.1:8443 (passthrough)` or `endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)`
+- startup logs each Visitor-facing Service's resolved shape and TLS mode, such as `endpoint Service: Catch-all -> tcp://127.0.0.1:8443 (passthrough)` or `endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)`
 
 ## Routing shapes
+
+The table covers Visitor routing. Peer-only Tunnels and Services can sit alongside any of these shapes.
 
 | Shape | Relay (`relay.toml`) | Endpoint (`config.toml`) | When to use it |
 | --- | --- | --- | --- |
@@ -449,7 +451,7 @@ A Terminate-mode Service with neither its own files nor `[acme]` fails validatio
 
 On Unix, the Relay and the Endpoint reload their config when they receive `SIGHUP` (`kill -HUP <pid>`, `systemctl reload runewarp-relay` or `runewarp-endpoint`, `docker kill -s HUP <container>`). The handler is installed before the process starts serving (before Relay readiness opens, and before the Endpoint dials a Relay), so `SIGHUP` never stops a running process. On other platforms there is no reload: restart to apply changes.
 
-A reload re-reads the config file selected at startup (`relay.toml` or `config.toml`) and re-applies the flags, `--tunnel` or `--service` items and `RUNEWARP_*` variables the process started with, so it means the same as a restart with the same command. It does not re-read the process environment, and it reads no other path. The file is validated as a whole, then compared with the running config on effective values: an edit that a startup flag or variable masks changes nothing.
+A reload re-reads the config file selected at startup (`relay.toml` or `config.toml`) and re-applies the startup flags and `RUNEWARP_*` variables, including overrides for Tunnels, Services, Forwards and peer names. It does not re-read the process environment, and it reads no other path. The file is validated as a whole, then compared with the running config on effective values: an edit that a startup flag or variable masks changes nothing.
 
 A reload is applied in full or not at all. When the file fails to read, parse or validate, or changes a restart-only key, the reload is rejected and the process keeps serving its running config. A rejection that changes restart-only keys names every one of them. Once graceful or fast shutdown starts, pending reloads are discarded; a reload that has already begun applying finishes.
 
@@ -469,7 +471,7 @@ Each reload logs one line and counts one `runewarp_relay_config_reloads_total{ou
 - `relay config reload: outcome=rejected: <reason>` at WARN.
 - `relay config reload: outcome=ignored: Managed mode takes authorization from Control` at INFO.
 
-Signal delivery only confirms that the signal arrived, so check this line or the metric to confirm an edit applied. What an applied reload does to live Tunnel connections and Visitor streams is described in [architecture](architecture.md#live-authorization-replacement).
+Signal delivery only confirms that the signal arrived, so check this line or the metric to confirm an edit applied. What an applied reload does to live Tunnel connections, Visitor streams and Endpoint links is described in [architecture](architecture.md#live-authorization-replacement).
 
 ### Endpoint reload
 
@@ -483,7 +485,7 @@ Peer access reloads with the Services. A changed Service `backend` keeps establi
 
 A changed `[peers]` binding is a rebind: dials to the old key are cancelled and its links retire before any new flow uses the new key. The `[[forward]]` list itself, including each `target`, is restart-only, but the name a Forward uses can rebind live. One case never switches keys silently: when a local name that masked a different Control-supplied key is removed, the Forwards using it stop and stay stopped, even across later snapshots, until a local binding for that name returns or the process restarts. A reload that leaves an inbound `allow-peers` name unresolved is rejected.
 
-A Static Endpoint also applies its `relays`, together with the Services or not at all. An added Relay address starts dialing, and a kept one keeps its Tunnel connections untouched. A removed address's Tunnel connections are withdrawn from placement gracefully, within `graceful-shutdown-duration`, so Visitors already on them can finish, and then closed. New private links try Relays in the order of `relays`, so reordering the same addresses applies too: it keeps every Tunnel connection and open link, and only new links see the new order.
+A Static Endpoint also applies its `relays`, together with the Services or not at all. An added Relay address starts dialing, and a kept one keeps its Tunnel connections untouched. A removed address's Tunnel connections are withdrawn from placement gracefully, within `graceful-shutdown-duration`, so existing Visitors and admitted peer flows can finish before the connections close. New private links try Relays in the order of `relays`, so reordering the same addresses applies too: it keeps every Tunnel connection and open link, and only new links see the new order.
 
 Each reload logs one line and counts one `runewarp_endpoint_config_reloads_total{outcome}` ([metrics](metrics.md#endpoint)):
 
@@ -520,7 +522,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - Two Forwards may not listen on the same transport and address.
 - `service[].backend` and the `--service` and `RUNEWARP_SERVICES` target must be `tcp://HOST:PORT`, or a list of at most one `tcp://` and one `udp://` URL. `udp://` needs `allow-peers`, and Visitor hostnames need `tcp://`; `http://` and `https://` are rejected with a hint to use `tcp://` and, for a plain-HTTP app, `visitor-tls = "terminate"`; other schemes (including `tls://`, `quic://` and `dtls://`), port `0`, an unbracketed IPv6 address, and two URLs of one transport are rejected. A target without a scheme fails with a hint to write `tcp://HOST:PORT`.
 - `service[].visitor-tls`, when present, must be `"passthrough"` or `"terminate"`.
-- `--service`, `--tunnel`, `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` errors name the flag or variable and the offending item. The compact grammar rejects a missing `=` (a bare `--service` target fails with a hint to write `*=` for a Catch-all), empty names, values or pieces, unknown or repeated options, a piece after an option that takes one value, a piece after an empty list option, a non-boolean `http-redirect`, values containing `=` or whitespace, and `?`, `&`, braces, quotes, or other shell metacharacters. Duplicate normalized hostnames across Services or Tunnels, and an identity authorized by two Tunnels, name the later item, and an invalid hostname error reminds you to quote wildcards.
+- `--service`, `--tunnel`, `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` errors name the flag or variable and the offending item. The compact grammar rejects a missing `=` (a bare `--service` target fails with a hint to write `*=` for a Catch-all), empty names, values or pieces, unknown or repeated options, a piece after an option that takes one value, a piece after an empty list option, a non-boolean `http-redirect`, values containing `=` or whitespace, and `?`, `&`, braces, quotes, or other shell metacharacters. Duplicate normalized hostnames across Services or Tunnels, and a hosting identity in two Tunnels' `allow-hosts` lists, name the later item, and an invalid hostname error reminds you to quote wildcards.
 - All explicit files and directories must exist and be readable at startup, except an omitted `acme.state-dir`, which defaults to XDG state and is created after validation succeeds.
 
 ### Endpoint TLS termination validation

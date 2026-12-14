@@ -12,31 +12,35 @@
   </p>
 </div>
 
-Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, with end-to-end TLS when your app serves its own.
+Runewarp lets you publish a local app over HTTPS and reach private TCP and UDP services on your other machines. Both use the same outbound QUIC connections to a Relay. Your machines can stay behind NAT without opening inbound ports.
 
-It also connects your own machines to each other: reach a private SSH server, database or UDP game on another Endpoint through the same Relay, encrypted between the two, with nothing exposed publicly.
+- [Publish a web app](#static-run-your-own-relay) on a Public hostname. Visitors use an ordinary TLS client.
+- [Reach a private Service](#reach-a-private-service) such as SSH, a database or a UDP game server. Only authorized Endpoints can connect, with no Public hostname.
 
 ## Why Runewarp
 
 - **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
-- **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default a Service runs TLS end to end to your backend; with `visitor-tls = "terminate"` it terminates TLS on the Endpoint ([Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint)), so plain-HTTP apps work too.
-- **Private TCP and UDP too:** a Forward or `runewarp connect home/ssh` reaches a Service on another Endpoint over a link the Relay cannot read. The Relay and the Service each decide which callers to admit.
+- **Public ingress:** the Relay reads the hostname in the TLS handshake and forwards encrypted traffic. TLS ends at your backend by default, or at the Endpoint for [plain-HTTP apps](docs/usage.md#terminate-tls-on-the-endpoint).
+- **Private forwarding:** the Relay routes by Endpoint identity. The two Endpoints encrypt the Service name and traffic end to end. Both the Relay and the host Service must admit the caller.
 - **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp run`) and the Relay (`runewarp relay`), on infrastructure you control.
 - **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
 - **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
 
 ## Quickstart
 
+> [!IMPORTANT]
+> These examples use the v0.4 CLI on `main`. The [v0.3.0 release](https://github.com/runewarp/runewarp/releases/tag/v0.3.0) predates Forward mode. To try it before v0.4, use the same build of `main` on the Relay and both Endpoints. Managed mode also needs a compatible Control server.
+
 [Install](#install) `runewarp` on each host first. Upgrading from v0.3? Follow the [v0.3 to v0.4 upgrade guide](docs/upgrading-v0.3-to-v0.4.md). From v0.2, start with the [v0.2 to v0.3 guide](docs/upgrading-v0.2-to-v0.3.md) before you create any keys, so your Endpoint keeps its enrolled identity.
 
 Runewarp has two runtime roles:
 
-- an **Endpoint** (`runewarp run`) runs next to your service and dials out to one or more Relays
-- a **Relay** (`runewarp relay`) runs on a public host, accepts Visitor TLS, and routes each connection by SNI to the right Endpoint
+- an **Endpoint** hosts Services, calls another Endpoint's Services, or does both. Use `runewarp run` for a daemon or `runewarp connect` for one TCP connection.
+- a **Relay** (`runewarp relay`) routes Visitor TLS by hostname and pairs Endpoints for private calls.
 
 You can run both yourself (**Static mode**), or point your Endpoint at a **Control** server that assigns its Relays (**Managed mode**).
 
-The examples publish a plain-HTTP app on `127.0.0.1:8080` as `https://app.example.com`. Its `visitor-tls=terminate` option puts the Service in Terminate mode: the Endpoint gets a certificate from Let's Encrypt (`--acme`), terminates Visitor TLS, and forwards plaintext TCP to the app. If your app serves its own TLS, drop the option and point at its TLS port, such as `tcp://127.0.0.1:8443`, and TLS passes through untouched.
+For SSH, skip to [Reach a private Service](#reach-a-private-service). The next two examples publish a plain-HTTP app on `127.0.0.1:8080` as `https://app.example.com`. Its `visitor-tls=terminate` option puts the Service in Terminate mode: the Endpoint gets a certificate from Let's Encrypt (`--acme`), terminates Visitor TLS, and forwards plaintext TCP to the app. If your app serves its own TLS, drop the option and point at its TLS port, such as `tcp://127.0.0.1:8443`, and TLS passes through untouched.
 
 ### Static: run your own Relay
 
@@ -135,9 +139,9 @@ Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such a
 
 ### Reach a private Service
 
-Two Endpoints can use the same Relay to reach each other without a Public hostname. Here `laptop` gets to SSH on `home`. Both `rw1` fingerprints come from `runewarp identity show`.
+Here `laptop` reaches SSH on `home` through a [Static Relay](#static-run-your-own-relay). Neither Endpoint needs a Public hostname. On each Endpoint, run `runewarp identity init` for a new key or `runewarp identity show` for an existing one. Replace each fingerprint placeholder below with the full `rw1` value.
 
-1. On the Relay, let `laptop` call `home` and reload it:
+1. In `relay.toml`, let `laptop` call `home` and [reload the Relay](docs/usage.md#reload-the-relay-config). If `home` already hosts a Tunnel, add `allow-peers` to that Tunnel.
 
    ```toml
    [[tunnel]]
@@ -158,7 +162,12 @@ Two Endpoints can use the same Relay to reach each other without a Public hostna
    ssh -o ProxyCommand='runewarp connect --relays relay.example.com --peer home=rw1... home/ssh' me@home
    ```
 
-   Or keep a local port open with `runewarp run ... --forward tcp://localhost:2222=home/ssh`.
+   Or keep a local port open and use `ssh -p 2222 me@localhost` from another terminal.
+
+   ```bash
+   runewarp run --relays relay.example.com --peer home=rw1... \
+     --forward tcp://localhost:2222=home/ssh
+   ```
 
 See [Reach a peer](docs/usage.md#reach-a-peer) for UDP, config files, Managed mode and limits.
 
@@ -207,8 +216,10 @@ docker run --rm runewarp/runewarp:0.3 --version
 **From source** (needs a Rust toolchain):
 
 ```bash
-cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked
+cargo install --git https://github.com/runewarp/runewarp --branch main --locked
 ```
+
+To pin the same build across hosts, replace `--branch main` with `--rev` followed by the full commit SHA. For the v0.3.0 release use `--tag v0.3.0` instead.
 
 Then check the install with `runewarp --version` (the Docker block runs its own check).
 
@@ -248,31 +259,23 @@ v0.4 Relays and Endpoints require hybrid post-quantum key exchange (TLS 1.3 with
 
 ## Architecture
 
+Each Endpoint dials out to the Relay. The diagram follows application traffic once those Tunnel connections are up.
+
 ```mermaid
-flowchart TD
-    V[Visitor]
-    E["Endpoint instance"]
-    B["Local backend"]
-
-    subgraph R["Relay"]
-        direction TB
-        P["Visitor listener<br/>TCP 443 by default / Visitor TLS"]
-        S["SNI router<br/>select Tunnel by Public hostname"]
-        U["Tunnel listener<br/>UDP 443 by default / QUIC/TLS"]
-        T["Active Tunnel connection"]
-
-        P -->|"read ClientHello + SNI"| S
-        U -->|"accept and authenticate"| T
-        S -->|"open stream"| T
-    end
-
-    V -->|"Visitor TLS for a Public hostname"| P
-    E -->|"establish QUIC/TLS"| U
-    T -->|"deliver encrypted stream"| E
-    E -->|"select Service and proxy"| B
+flowchart LR
+    V["Visitor"] -->|"TLS over TCP"| R["Relay"]
+    C["Calling Endpoint"] <-->|"Encrypted link packets"| R
+    R -->|"Visitor stream"| H["Hosting Endpoint"]
+    R <-->|"Encrypted link packets"| H
+    H -->|"Visitor TLS or plaintext TCP"| A["Web app"]
+    H <-->|"TCP or UDP"| B["Private backend"]
 ```
 
-Visitors connect to the public Relay over TLS, and each Endpoint instance keeps one or more long-lived QUIC Tunnel connections back to one or more configured Relay addresses. The Relay routes by SNI and forwards the encrypted stream to the selected Endpoint, which then proxies it to the local backend. A Service with `visitor-tls = "terminate"` uses Terminate mode, where the Endpoint, not the backend, terminates TLS. See [`docs/architecture.md`](docs/architecture.md) for the detailed transport view. The Relay can also answer plaintext HTTP for authorized Public hostnames with a redirect to HTTPS; see the [configuration reference](docs/configuration.md).
+For a **Visitor**, the Relay selects a Tunnel by the Public hostname in the TLS ClientHello. The Endpoint selects the Service and passes TLS through or terminates it locally.
+
+For a **private call** to `home/ssh`, the caller resolves `home` to a pinned key. The Relay checks the caller's grant and forwards encrypted packets to that identity. Only the Endpoints see `ssh`. The host checks the Service's own grant before contacting the backend.
+
+See [Architecture](docs/architecture.md) for both data paths and [Configuration](docs/configuration.md) for routing and access rules.
 
 ## Comparison
 
@@ -303,14 +306,14 @@ A tailnet-based way to publish a local service publicly without exposing the dev
 
 A simple, open-source client/server tunneling tool whose config model and simple client/server architecture helped inspire Runewarp.
 
-- **Runewarp keeps routing explicit:** one QUIC/TLS Tunnel connection per effective Relay address and Relay-authoritative routing by Public hostname. Configuration may be static or delivered over a separate Managed session to Control; Visitor traffic never shares that session.
+- **Runewarp keeps routing explicit:** the Relay routes Visitors by Public hostname and private calls by exact Endpoint identity. Control can supply assignments and grants over a separate Managed session. Traffic stays on the Tunnel connections.
 - **rathole exposes public UDP ports and has more transport options:** Runewarp carries UDP between Endpoints, not from public Visitors.
 
 ## Documentation
 
 ### Operators
 
-- [Operator guide](docs/usage.md): install, identity, Static and Managed setup, Docker, logs, and troubleshooting
+- [Operator guide](docs/usage.md) covers installation, identity, Static and Managed setup, [private forwarding](docs/usage.md#reach-a-peer), Docker, logs and troubleshooting
 - [Configuration reference](docs/configuration.md): config shapes, keys, defaults, and validation
 - [Run under a service manager](docs/service-manager.md): the packaged systemd units, credentials, overrides, upgrades, and removal, and the macOS Homebrew service
 - [Upgrading from v0.3 to v0.4](docs/upgrading-v0.3-to-v0.4.md): `run`, target URLs, flags and environment variables, ACME, hostname, and key exchange changes

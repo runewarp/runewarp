@@ -50,7 +50,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 | **Retiring** | Connected address removed from assignment intent: reconnect stops; live Tunnel connection stays until remote Relay closure, process shutdown, or a worker-budget close |
 | **Relay readiness** | Ingress-admission signal; gated on first successful Relay input apply in managed mode |
 | **Managed drain** | One-way, bounded drain of a running Managed Relay instance, requested by `drain: true` in its input; the Relay instance keeps running and reporting until the process is terminated |
-| **Reported quiescence** | A live Managed Relay instance's report in its **Managed state document** that it is draining with zero in-flight Visitors |
+| **Reported quiescence** | A draining Relay reports zero `visitors` after all TCP Visitors and committed Endpoint link legs have finished |
 
 Visitor TLS and Tunnel QUIC traffic never share the Control connection.
 
@@ -283,7 +283,7 @@ Endpoint document:
 
 - `relays` maps every assigned **Relay address**, written as normalized `host:port` with the port always present, to an object of three sorted, duplicate-free arrays of **Relay runtime generations**. All three are required. An assigned address with no joined connection reports three empty arrays, and an empty assignment reports `{}`. Retiring addresses are not assigned and are not reported.
   - `joined` lists every joined connection on that address, caller-only connections and a validated candidate included. An unvalidated candidate never appears.
-  - `visitor` lists the joined connections that can receive Visitor TCP streams, and `peer` those that can receive links from other Endpoints, as acknowledged by `joined` or later narrowed by `grants`. Outstanding Visitor credit does not matter. A connection that loses a role leaves that array.
+  - `visitor` lists the joined connections that can receive Visitor TCP streams, and `peer` those that can receive links from other Endpoints, as acknowledged by `joined` or later narrowed by `grants`. A withdrawing connection stays in `joined` until it closes but leaves both hosting arrays. Outstanding Visitor credit does not matter. A connection that loses a role leaves that array.
 - `runewarp run` counts each assigned address with a joined generation once toward **Endpoint assignment convergence**.
 - `runewarp connect` reports every assigned address too, with a `joined` generation only for the Relay it is joined to now and empty arrays everywhere else. Its `visitor` and `peer` arrays are always empty, and it does not wait for convergence. For example:
 
@@ -368,10 +368,10 @@ Any downlink or state-document failure closes the whole connection. That connect
 
 Control drains a Managed Relay by publishing an input with `drain: true`. The drain starts once that input applies, before the state document reports its revision. The Relay then:
 
-1. stops admitting new Tunnel connections and new Visitor placement, before any state document reports `draining: true`, so `draining` with zero `visitors` always means no Visitor can still land;
-2. drops **Relay readiness** and closes its public and Tunnel listeners, as graceful shutdown does;
-3. seals placement on every Tunnel connection and sends `drain` once its Visitor work ends, so Endpoints leave it under the Relay-drain rules in [`protocol.md`](protocol.md#stream-lifecycle);
-4. lets in-flight Visitors finish within `graceful-shutdown-duration` (from `relay.toml`), measured from the start of the drain, then closes the remaining Tunnel connections;
+1. stops accepting new Tunnel connections, Visitor streams and Endpoint links. Both legs are sealed against late link commits before the Relay reports `draining: true`.
+2. drops **Relay readiness** and closes its public and Tunnel listeners.
+3. lets existing Visitors and links finish. Until an Endpoint learns of the drain, it may still open flows on an existing link. The Relay continues to apply revocations.
+4. sends [`drain`](protocol.md#stream-lifecycle) on each connection when its Visitor and link work ends. One `graceful-shutdown-duration` deadline from the start of the drain covers all connections. The Relay closes any that remain at the deadline.
 5. keeps running, applying input, and sending Managed state documents until the process is terminated. `tunnels` falls to `0` per Tunnel as connections close, and `visitors` reaching `0` marks **Reported quiescence**.
 
 Drain is one-way for the life of the process. A later input without `drain` updates authorization and the replacement hint as usual, but the Relay never reopens its listeners or readiness. Process shutdown during a drain joins it under the drain's original deadline; a second signal still escalates to Fast shutdown. Static Relays have no Control and never drain this way.
@@ -384,7 +384,7 @@ With Relay ACME, completion of drain stops local ACME polling and challenge hand
 2. Each apply atomically replaces Address-controller maintenance intent for the complete `relays` set.
 3. Added addresses start independent connect/reconnect loops.
 4. Removing an Establishing or Reconnecting address cancels unresolved DNS, handshake, or backoff work immediately.
-5. Removing a Connected address marks it **Retiring** without local closure; remote Relay shutdown owns Tunnel-connection closure, except for the worker budget in item 6. Assignment removal is not **Infrastructure drain**.
+5. Removing a Connected address marks it **Retiring**. Existing flows can finish, but new outbound calls skip that address even if it has a ready link. Its connection stays open until the remote Relay closes it, process shutdown or a worker-budget close (item 6).
 6. One budget of 512 address workers, twice the 256-address assignment limit, covers Maintaining and Retiring addresses together. An apply that would exceed it still applies; the Endpoint then closes the oldest Retiring connections first, by the time each address became Retiring, until the total fits, and logs `endpoint tunnel connection closed` with `reason=worker-budget` for each. Maintaining addresses are never closed for the budget, so any valid assignment fits.
 7. Re-adding a Retiring address before it closes re-adopts that connection without duplicate dialing. An address closed for the budget, or by its Relay, starts a fresh connection when assigned again.
 8. A valid empty assignment applies and is Converged; it does not locally close Retiring connections.

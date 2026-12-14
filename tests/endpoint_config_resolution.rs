@@ -157,7 +157,7 @@ fn cli_only_resolution_requires_a_service_without_a_selected_config() -> Result<
         } => {
             assert_eq!(
                 messages,
-                vec!["--service or RUNEWARP_SERVICES is required when no endpoint config is selected".to_owned()]
+                vec!["--service or --forward (or RUNEWARP_SERVICES or RUNEWARP_FORWARDS) is required when no endpoint config is selected".to_owned()]
             );
         }
         other => panic!("expected a CLI-only validation error, got {other}"),
@@ -535,7 +535,7 @@ fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<d
     let settings = resolve_service_flags(
         &[
             "jellyfin.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate",
-            "NAS.example.test,files.example.test=tcp://nas.internal:5001,proxy-protocol=v2",
+            "NAS.example.test,files.example.test=tcp://nas.internal:5001,visitor-tcp-proxy-protocol=v2",
         ],
         true,
     )?;
@@ -577,11 +577,11 @@ fn service_flag_star_is_the_passthrough_catch_all() -> Result<(), Box<dyn Error>
         ),
         (
             "tcp://127.0.0.1:8443",
-            "expected HOST[,HOST...]=TARGET; use `*=` for a Catch-all",
+            "needs visitor-hostnames, allow-peers or both",
         ),
         (
-            "tcp://127.0.0.1:8443,proxy-protocol=v2",
-            "expected HOST[,HOST...]=TARGET; use `*=` for a Catch-all",
+            "tcp://127.0.0.1:8443,visitor-tcp-proxy-protocol=v2",
+            "needs visitor-hostnames, allow-peers or both",
         ),
     ] {
         let error = resolve_service_flags(&[item], true).unwrap_err();
@@ -735,19 +735,19 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         ("app.example.test=tcp://127.0.0.1:443,", "empty piece"),
         (
-            "app.example.test=tcp://127.0.0.1:443,proxy-protocol=v2,extra",
-            "stray `extra` after option `proxy-protocol`, which takes one value",
+            "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=v2,extra",
+            "stray `extra` after option `visitor-tcp-proxy-protocol`, which takes one value",
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,tcp://127.0.0.1:444",
-            "lists are reserved for future use",
+            "backend takes at most one tcp:// and one udp:// URL",
         ),
         (
-            "app.example.test=tcp://127.0.0.1:443?proxy-protocol=v2",
+            "app.example.test=tcp://127.0.0.1:443?visitor-tcp-proxy-protocol=v2",
             "`?` is not accepted; add options as ,key=value",
         ),
         (
-            "app.example.test=tcp://127.0.0.1:443,proxy-protocol=v2&x=y",
+            "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=v2&x=y",
             "`&` is not accepted",
         ),
         (
@@ -756,14 +756,14 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,colour=red",
-            "unknown option `colour`; expected one of visitor-tls, proxy-protocol, cert-file, key-file",
+            "unknown option `colour`; expected one of name, allow-peers, visitor-tls, visitor-tcp-proxy-protocol, cert-file, key-file",
         ),
         (
-            "app.example.test=tcp://127.0.0.1:443,proxy-protocol=v2,proxy-protocol=v2",
-            "option `proxy-protocol` is given twice",
+            "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=v2,visitor-tcp-proxy-protocol=v2",
+            "option `visitor-tcp-proxy-protocol` is given twice",
         ),
         (
-            "app.example.test=tcp://127.0.0.1:443, proxy-protocol=v2",
+            "app.example.test=tcp://127.0.0.1:443, visitor-tcp-proxy-protocol=v2",
             "whitespace",
         ),
         (
@@ -779,13 +779,13 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
             "use tcp://HOST:PORT",
         ),
         (
-            "app.example.test=tcp://127.0.0.1:443,proxy-protocol=v1",
-            "proxy-protocol must be \"v2\"",
+            "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=v1",
+            "visitor-tcp-proxy-protocol must be \"v2\"",
         ),
         // An empty value is kept as given, so the key's own validation reports it.
         (
-            "app.example.test=tcp://127.0.0.1:443,proxy-protocol=",
-            "proxy-protocol must be \"v2\"",
+            "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=",
+            "visitor-tcp-proxy-protocol must be \"v2\"",
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,cert-file=app.crt",

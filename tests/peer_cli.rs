@@ -1,0 +1,1269 @@
+//! `runewarp run` and `runewarp connect` processes reaching each other's Services through a
+//! Relay on loopback.
+#![cfg(unix)]
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::fake_control::FakeControl;
+use common::long_path::LongPath;
+use common::{
+    GeneratedEndpointIdentity, generate_control_mtls_material, generate_endpoint_identity,
+};
+use rcgen::generate_simple_self_signed;
+use runewarp::{
+    EndpointIdentity, Relay, RelayAdmission, RelayAuthorization, RelayBindConfig, RelayHostname,
+    RelayTunnelConfig, make_relay_tunnel_h3_config,
+};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+const STEP: Duration = Duration::from_secs(10);
+
+/// An in-process Static Relay for `localhost`.
+struct TestRelay {
+    port: u16,
+    metrics: SocketAddr,
+    certificate_pem: String,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for TestRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// One Tunnel per entry: who hosts on it, and who may call it.
+async fn start_relay(tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])]) -> TestRelay {
+    let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate_pem = certified.cert.pem();
+    let hostname = RelayHostname::try_from("localhost").unwrap();
+    let policies: Vec<_> = tunnels
+        .iter()
+        .map(|(host, callers)| {
+            let tunnel = RelayTunnelConfig {
+                id: None,
+                public_hostnames: Vec::new(),
+                authorized_endpoint_identities: vec![(*host).clone()],
+                http_redirect: false,
+                visitor_networks: None,
+            };
+            let callers = callers.iter().map(|caller| (*caller).clone()).collect();
+            (tunnel, Some(callers))
+        })
+        .collect();
+    let authorization = RelayAuthorization::from_static_policies(&hostname, &policies).unwrap();
+    let relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        // Dual-stack, so either `localhost` address reaches it.
+        tunnel_connection_bind_addrs: vec![SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        relay_hostname: hostname,
+        authorization: authorization.clone(),
+        visitor_tls_config: None,
+        quic_server_config: make_relay_tunnel_h3_config(
+            vec![CertificateDer::from(certified.cert)],
+            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            Arc::new(authorization),
+        )
+        .unwrap(),
+        admission: RelayAdmission::Static,
+    })
+    .await
+    .unwrap();
+    TestRelay {
+        port: relay.tunnel_addr().unwrap().port(),
+        metrics: relay.metrics_addr().unwrap(),
+        certificate_pem,
+        task: tokio::spawn(relay.run()),
+    }
+}
+
+/// One Endpoint's directory: its key, the Relay's certificate and `config.toml`.
+struct Site {
+    directory: tempfile::TempDir,
+}
+
+impl Site {
+    fn new(key: &GeneratedEndpointIdentity, relay: &TestRelay, rest: &str) -> Self {
+        Self::trusting(key, &relay.certificate_pem, &site_config(relay, rest))
+    }
+
+    /// `config` trusts the certificates in `ca_pem`, as `relay-ca.pem`.
+    fn trusting(key: &GeneratedEndpointIdentity, ca_pem: &str, config: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        std::fs::write(path("relay-ca.pem"), ca_pem).unwrap();
+        std::fs::write(path("identity.key"), &key.private_key_pem).unwrap();
+        restrict(&path("identity.key"));
+        std::fs::write(path("config.toml"), config).unwrap();
+        Self { directory }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runewarp"));
+        command
+            .current_dir(self.directory.path())
+            .env_remove("RUNEWARP_SERVICES")
+            .env_remove("RUNEWARP_FORWARDS")
+            .env_remove("RUNEWARP_PEERS")
+            .args(args);
+        command
+    }
+
+    /// A Static `runewarp run`, once it is ready.
+    async fn run(&self) -> RunProcess {
+        self.run_until("endpoint ready").await
+    }
+
+    /// `runewarp run`, once it logs `ready`.
+    async fn run_until(&self, ready: &str) -> RunProcess {
+        self.spawn_until(&["run", "--config", "config.toml"], ready)
+            .await
+    }
+
+    async fn spawn_until(&self, args: &[&str], ready: &str) -> RunProcess {
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let collected = lines.clone();
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                collected.lock().unwrap().push(line);
+            }
+        });
+        let process = RunProcess { child, lines };
+        process.line(ready).await;
+        process
+    }
+
+    /// `runewarp connect` with its stdio piped.
+    fn spawn_connect(&self, args: &[&str], env: &[(&str, &str)]) -> Child {
+        self.command(&["connect", "--config", "config.toml"])
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// `runewarp connect` with `stdin`, and everything it wrote.
+    async fn connect(&self, args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Output {
+        let mut child = self.spawn_connect(args, env);
+        let mut input = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut input, stdin).unwrap();
+        // Closing stdin is the caller's half-close.
+        drop(input);
+        tokio::task::spawn_blocking(move || wait_for(child))
+            .await
+            .unwrap()
+    }
+}
+
+fn site_config(relay: &TestRelay, rest: &str) -> String {
+    format!(
+        "relays = [\"localhost:{}\"]\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n{rest}",
+        relay.port
+    )
+}
+
+fn wait_for(mut child: Child) -> Output {
+    let deadline = Instant::now() + STEP;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("connect did not exit: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A `runewarp run` child and the stderr lines it wrote so far.
+struct RunProcess {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl RunProcess {
+    /// Write `config` over `site`'s file, send SIGHUP, and return the outcome of reload `nth`.
+    async fn reload(&self, site: &Site, config: &str, nth: usize) -> String {
+        std::fs::write(site.directory.path().join("config.toml"), config).unwrap();
+        let status = Command::new("kill")
+            .args(["-HUP", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        self.nth_line("config reload: outcome", nth).await
+    }
+
+    async fn line(&self, needle: &str) -> String {
+        self.nth_line(needle, 0).await
+    }
+
+    async fn nth_line(&self, needle: &str, nth: usize) -> String {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(line) = self
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains(needle))
+                .nth(nth)
+            {
+                return line.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with {needle:?}:\n{}",
+                self.lines.lock().unwrap().join("\n")
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for RunProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A TCP backend that answers each connection with `echo:` and what it read, once its peer
+/// half-closed.
+async fn echo_backend() -> SocketAddr {
+    tagged_backend("echo").await
+}
+
+/// [`echo_backend`], answering with `tag` instead of `echo`.
+async fn tagged_backend(tag: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                stream
+                    .write_all(format!("{tag}:").as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&request).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+    address
+}
+
+/// Scrape `address` until each `(series, value)` holds.
+async fn scrape(address: SocketAddr, expected: &[(&str, f64)]) -> String {
+    scrape_within(STEP, address, expected).await
+}
+
+async fn scrape_within(limit: Duration, address: SocketAddr, expected: &[(&str, f64)]) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n")
+            .await
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).await.unwrap();
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+        };
+        if expected
+            .iter()
+            .all(|(series, wanted)| value(series) == Some(*wanted))
+        {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "want {expected:?}:\n{text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A loopback port nothing listens on now.
+fn free_port() -> u16 {
+    StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// `home` offers `echo` to `laptop` through one Relay.
+struct Pair {
+    home: GeneratedEndpointIdentity,
+    laptop: GeneratedEndpointIdentity,
+    relay: TestRelay,
+    _home_site: Site,
+    _home_run: RunProcess,
+}
+
+impl Pair {
+    async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// `root` goes ahead of the host's tables.
+    async fn start_with(root: &str) -> Self {
+        Self::start_to(echo_backend().await, root).await
+    }
+
+    /// The host's Service goes to `backend`.
+    async fn start_to(backend: SocketAddr, root: &str) -> Self {
+        let (home, laptop) = (
+            generate_endpoint_identity().unwrap(),
+            generate_endpoint_identity().unwrap(),
+        );
+        let relay = start_relay(&[
+            (&home.endpoint_identity, &[&laptop.endpoint_identity]),
+            (&laptop.endpoint_identity, &[]),
+        ])
+        .await;
+        let home_site = Site::new(
+            &home,
+            &relay,
+            &format!(
+                "{root}[[service]]\nname = \"echo\"\nbackend = \"tcp://{backend}\"\nallow-peers = [\"laptop\"]\n\n[peers]\nlaptop = \"{}\"\n",
+                laptop.endpoint_identity
+            ),
+        );
+        let home_run = home_site.run().await;
+        Self {
+            home,
+            laptop,
+            relay,
+            _home_site: home_site,
+            _home_run: home_run,
+        }
+    }
+
+    /// The laptop's site: `home` pinned, plus `rest`.
+    fn laptop_site(&self, rest: &str) -> Site {
+        Site::new(
+            &self.laptop,
+            &self.relay,
+            &format!(
+                "{rest}\n[peers]\nhome = \"{}\"\n",
+                self.home.endpoint_identity
+            ),
+        )
+    }
+}
+
+#[tokio::test]
+async fn connect_carries_one_connection_on_stdio_and_reads_no_daemon_settings() {
+    let pair = Pair::start().await;
+    // Daemon-only settings in the shared file and environment: a listener held by this test, a
+    // Service and a Forward. connect reads none of them and binds nothing.
+    let held = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let held = held.local_addr().unwrap();
+    let site = pair.laptop_site(&format!(
+        "metrics-listeners = [\"{held}\"]\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:1\"\n\n[[forward]]\nlisten = \"tcp://{held}\"\ntarget = \"home/echo\"\n"
+    ));
+    let output = site
+        .connect(
+            &["home/echo"],
+            b"hello",
+            &[
+                ("RUNEWARP_SERVICES", "not a service"),
+                ("RUNEWARP_METRICS_LISTENERS", "not an address"),
+            ],
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"echo:hello", "stdout carries only the flow");
+}
+
+#[tokio::test]
+async fn a_failed_call_exits_nonzero_and_writes_nothing_to_stdout() {
+    let pair = Pair::start().await;
+    let site = pair.laptop_site("");
+    let stranger = generate_endpoint_identity().unwrap().endpoint_identity;
+    let stranger = format!("{stranger}/echo");
+    for (args, reason) in [
+        (&["home/missing"][..], "the peer refused the Service"),
+        (&["nobody/echo"], "`nobody` is not in [peers]"),
+        // This key is on no Relay, and the answer is the same for one that admits no caller.
+        (
+            &[stranger.as_str()],
+            "the peer is offline, unknown or closed to this key",
+        ),
+        (
+            &["--metrics-listeners", "127.0.0.1:0", "home/echo"],
+            "metrics-listeners",
+        ),
+    ] {
+        let output = site.connect(args, b"hello", &[]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_with_only_a_forward_reaches_a_peer_service() {
+    let pair = Pair::start().await;
+    let port = free_port();
+    let site = pair.laptop_site(&format!(
+        "[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n"
+    ));
+    let laptop = site.run().await;
+    laptop.line("endpoint peers: services=0 forwards=1").await;
+    let mut flow = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    flow.write_all(b"over a forward").await.unwrap();
+    flow.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    timeout(STEP, flow.read_to_end(&mut answer))
+        .await
+        .expect("answered")
+        .unwrap();
+    assert_eq!(answer, b"echo:over a forward");
+}
+
+#[tokio::test]
+async fn a_static_forward_to_an_unpinned_alias_warns_and_fails_locally() {
+    let pair = Pair::start().await;
+    let port = free_port();
+    let site = Site::new(
+        &pair.laptop,
+        &pair.relay,
+        &format!("[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n"),
+    );
+    let laptop = site.run().await;
+    laptop
+        .line("carries nothing until [peers] has its target's name")
+        .await;
+    let mut flow = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    flow.write_all(b"anyone?").await.unwrap();
+    let _ = flow.shutdown().await;
+    let mut answer = Vec::new();
+    let _ = timeout(STEP, flow.read_to_end(&mut answer))
+        .await
+        .expect("closed locally");
+    assert!(answer.is_empty());
+}
+
+/// Send `request` to a Forward on `port`, half-close, and read the answer.
+async fn ask(port: u16, request: &[u8]) -> Vec<u8> {
+    ask_at((Ipv4Addr::LOCALHOST, port).into(), request).await
+}
+
+/// Whatever came back, which is nothing when the Forward closes the connection.
+async fn ask_at(forward: SocketAddr, request: &[u8]) -> Vec<u8> {
+    let mut flow = TcpStream::connect(forward).await.unwrap();
+    let _ = flow.write_all(request).await;
+    let _ = flow.shutdown().await;
+    let mut answer = Vec::new();
+    let _ = timeout(STEP, flow.read_to_end(&mut answer))
+        .await
+        .expect("answered or closed");
+    answer
+}
+
+#[tokio::test]
+async fn a_reload_rebinds_an_alias_live_but_a_new_forward_list_needs_a_restart() {
+    let (home, nas, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[
+        (&home.endpoint_identity, &[&laptop.endpoint_identity]),
+        (&nas.endpoint_identity, &[&laptop.endpoint_identity]),
+        (&laptop.endpoint_identity, &[]),
+    ])
+    .await;
+    let mut hosts = Vec::new();
+    for (key, tag) in [(&home, "home"), (&nas, "nas")] {
+        let backend = tagged_backend(tag).await;
+        let site = Site::new(
+            key,
+            &relay,
+            &format!(
+                "[[service]]\nname = \"echo\"\nbackend = \"tcp://{backend}\"\nallow-peers = [\"{}\"]\n",
+                laptop.endpoint_identity
+            ),
+        );
+        let run = site.run().await;
+        hosts.push((site, run));
+    }
+    let port = free_port();
+    let pinned = |key: &GeneratedEndpointIdentity, forwards: &str| {
+        site_config(
+            &relay,
+            &format!(
+                "[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n{forwards}\n[peers]\nhome = \"{}\"\n",
+                key.endpoint_identity
+            ),
+        )
+    };
+    let site = Site::new(&laptop, &relay, "");
+    std::fs::write(site.directory.path().join("config.toml"), pinned(&home, "")).unwrap();
+    let run = site.run().await;
+    assert_eq!(ask(port, b"1").await, b"home:1");
+
+    // The alias moves to another key: new flows follow it without a restart.
+    let outcome = run.reload(&site, &pinned(&nas, ""), 0).await;
+    assert!(outcome.contains("outcome=applied"), "{outcome}");
+    assert_eq!(ask(port, b"2").await, b"nas:2");
+
+    // Another Forward changes what this process listens on, which only a restart does.
+    let second = format!(
+        "[[forward]]\nlisten = \"tcp://127.0.0.1:{}\"\ntarget = \"home/echo\"\n",
+        free_port()
+    );
+    let outcome = run.reload(&site, &pinned(&home, &second), 1).await;
+    assert!(outcome.contains("outcome=rejected"), "{outcome}");
+    assert!(outcome.contains("restart required"), "{outcome}");
+    assert_eq!(ask(port, b"3").await, b"nas:3", "the running config stays");
+}
+
+#[tokio::test]
+async fn the_binary_warns_of_a_forward_off_loopback_and_refuses_bad_peer_config() {
+    let pair = Pair::start().await;
+    // TEST-NET-1 is no local address: the warning comes first, then the bind fails.
+    let site = pair.laptop_site(&format!(
+        "[[forward]]\nlisten = \"tcp://192.0.2.1:{}\"\ntarget = \"home/echo\"\n",
+        free_port()
+    ));
+    let output = site
+        .command(&["run", "--config", "config.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Forward 1 listens for tcp beyond loopback"),
+        "{stderr}"
+    );
+
+    // An inbound alias that no pin names.
+    let site = pair.laptop_site(
+        "[[service]]\nname = \"db\"\nbackend = \"tcp://127.0.0.1:1\"\nallow-peers = [\"stranger\"]\n",
+    );
+    let output = site
+        .command(&["run", "--config", "config.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("`stranger` is not in [peers]"), "{stderr}");
+}
+
+#[tokio::test]
+async fn metrics_count_links_and_refusals_and_name_nobody() {
+    let host_metrics = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let pair = Pair::start_with(&format!("metrics-listeners = [\"{host_metrics}\"]\n")).await;
+    let site = pair.laptop_site("");
+    for (target, succeeds) in [("home/echo", true), ("home/absent", false)] {
+        let output = site.connect(&[target], b"hello", &[]).await;
+        assert_eq!(output.status.success(), succeeds, "{target}");
+    }
+    // A key no Tunnel admits this caller to.
+    let stranger = generate_endpoint_identity().unwrap().endpoint_identity;
+    let output = site.connect(&[&format!("{stranger}/echo")], b"", &[]).await;
+    assert!(!output.status.success());
+
+    // A daemon's Forwards fail without a word to their client, so its metrics say why.
+    let laptop_metrics = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let (reachable, closed) = (free_port(), free_port());
+    let forwards = pair.laptop_site(&format!(
+        "metrics-listeners = [\"{laptop_metrics}\"]\n\n[[forward]]\nlisten = \"tcp://127.0.0.1:{reachable}\"\ntarget = \"home/echo\"\n\n[[forward]]\nlisten = \"tcp://127.0.0.1:{closed}\"\ntarget = \"{stranger}/echo\"\n"
+    ));
+    let _laptop = forwards.run().await;
+    assert_eq!(ask(reachable, b"hi").await, b"echo:hi");
+    assert!(ask(closed, b"").await.is_empty());
+    let series = "runewarp_endpoint_peer_link_setups_total";
+    scrape(
+        laptop_metrics,
+        &[
+            (&format!("{series}{{outcome=\"ready\"}}"), 1.0),
+            (&format!("{series}{{outcome=\"unavailable\"}}"), 1.0),
+        ],
+    )
+    .await;
+
+    let host = scrape(
+        host_metrics,
+        &[(
+            "runewarp_endpoint_peer_flows_refused_total{reason=\"unknown_service\"}",
+            1.0,
+        )],
+    )
+    .await;
+    let relay = scrape(
+        pair.relay.metrics,
+        &[
+            (
+                "runewarp_relay_link_requests_total{outcome=\"opened\"}",
+                3.0,
+            ),
+            (
+                "runewarp_relay_link_requests_total{outcome=\"unavailable\"}",
+                2.0,
+            ),
+            // The daemon keeps its link. The one-shot callers took theirs with them.
+            (
+                "runewarp_relay_admission_in_use{limit=\"link_global\"}",
+                1.0,
+            ),
+        ],
+    )
+    .await;
+    // Each link proved its size at least once from this end.
+    let checks = "runewarp_endpoint_peer_check_events_total{event=\"sent\"} ";
+    let sent: f64 = host
+        .lines()
+        .find_map(|line| line.strip_prefix(checks)?.parse().ok())
+        .unwrap_or_else(|| panic!("{host}"));
+    assert!(sent >= 2.0, "{sent}");
+    for (text, role) in [(&host, "endpoint"), (&relay, "relay")] {
+        assert!(
+            text.contains(&format!(
+                "runewarp_{role}_link_packets_dropped_total{{reason=\"oversized\"}}"
+            )),
+            "{text}"
+        );
+        for private in ["absent", "laptop", "localhost", "rw1"] {
+            assert!(!text.contains(private), "{role} metrics name {private}");
+        }
+    }
+}
+
+/// Wait for a connect child to exit, off the runtime its Relay runs on.
+async fn exited(child: Child) -> Output {
+    tokio::task::spawn_blocking(move || wait_for(child))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_call_exits_while_stdin_is_still_open() {
+    let pair = Pair::start().await;
+    let site = pair.laptop_site("");
+    let mut child = site.spawn_connect(&["home/absent"], &[]);
+    // As under ssh, which holds it until connect goes away.
+    let stdin = child.stdin.take().unwrap();
+    let output = exited(child).await;
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("the peer refused the Service"), "{stderr}");
+    assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn each_direction_of_a_call_ends_on_its_own() {
+    // The backend finishes first, then reads to the end and reports how much came.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let backend = listener.local_addr().unwrap();
+    let (received, counted) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"bye").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        received.send(rest.len()).unwrap();
+    });
+    let pair = Pair::start_to(backend, "").await;
+    let site = pair.laptop_site("");
+    let mut child = site.spawn_connect(&["home/echo"], &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut answer = Vec::new();
+    let reading = tokio::task::spawn_blocking(move || {
+        std::io::Read::read_to_end(&mut stdout, &mut answer).unwrap();
+        answer
+    });
+    let answer = timeout(STEP, reading)
+        .await
+        .expect("stdout ends with the peer's direction, while stdin is open")
+        .unwrap();
+    assert_eq!(answer, b"bye");
+    const UPLOAD: usize = 4 << 20;
+    tokio::task::spawn_blocking(move || {
+        std::io::Write::write_all(&mut stdin, &vec![7; UPLOAD]).unwrap();
+    })
+    .await
+    .unwrap();
+    let output = exited(child).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let arrived = timeout(STEP, counted).await.expect("the upload ends");
+    assert_eq!(arrived.unwrap(), UPLOAD, "nothing is lost on exit");
+}
+
+#[tokio::test]
+async fn a_call_leaves_no_session_on_the_relay_however_it_ends() {
+    let pair = Pair::start().await;
+    let site = pair.laptop_site("");
+    let connections = async |count: f64| {
+        scrape_within(
+            Duration::from_secs(3),
+            pair.relay.metrics,
+            &[("runewarp_relay_tunnel_connections", count)],
+        )
+        .await
+    };
+    let output = site.connect(&["home/echo"], b"hello", &[]).await;
+    assert!(output.status.success());
+    connections(1.0).await;
+    // ssh hangs up on its ProxyCommand when it exits.
+    for signal in ["-HUP", "-TERM", "-INT"] {
+        let mut child = site.spawn_connect(&["home/echo"], &[]);
+        let stdin = child.stdin.take().unwrap();
+        connections(2.0).await;
+        let sent = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let output = exited(child).await;
+        drop(stdin);
+        assert!(!output.status.success(), "{signal}");
+        connections(1.0).await;
+    }
+}
+
+/// Three Relays that admit the same host and caller, where the host has joined all but the first.
+struct Three {
+    home: GeneratedEndpointIdentity,
+    laptop: GeneratedEndpointIdentity,
+    /// In the order callers get them, which is not how their addresses sort.
+    relays: [TestRelay; 3],
+    certificates: String,
+    _home: (Site, RunProcess),
+}
+
+impl Three {
+    async fn start() -> Self {
+        let (home, laptop) = (
+            generate_endpoint_identity().unwrap(),
+            generate_endpoint_identity().unwrap(),
+        );
+        let mut relays = Vec::new();
+        for _ in 0..3 {
+            let callers = [&laptop.endpoint_identity];
+            relays.push(
+                start_relay(&[
+                    (&home.endpoint_identity, &callers),
+                    (&laptop.endpoint_identity, &[]),
+                ])
+                .await,
+            );
+        }
+        relays.sort_by_key(|relay| relay.port.to_string());
+        let mut relays: [TestRelay; 3] = relays.try_into().ok().unwrap();
+        relays.rotate_left(1);
+        let certificates: String = relays
+            .iter()
+            .map(|relay| relay.certificate_pem.as_str())
+            .collect();
+        let joined = [address(&relays[1]), address(&relays[2])];
+        let backend = echo_backend().await;
+        let site = Site::trusting(
+            &home,
+            &certificates,
+            &format!(
+                "relays = {joined:?}\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n[[service]]\nname = \"echo\"\nbackend = \"tcp://{backend}\"\nallow-peers = [\"{}\"]\n",
+                laptop.endpoint_identity
+            ),
+        );
+        let run = site.run().await;
+        let three = Self {
+            home,
+            laptop,
+            relays,
+            certificates,
+            _home: (site, run),
+        };
+        three.connections([0, 1, 1]).await;
+        three
+    }
+
+    fn addresses(&self) -> [String; 3] {
+        self.relays.each_ref().map(address)
+    }
+
+    /// Wait until each Relay has this many Tunnel connections.
+    async fn connections(&self, wanted: [u8; 3]) {
+        self.series("runewarp_relay_tunnel_connections", wanted)
+            .await;
+    }
+
+    async fn series(&self, series: &str, wanted: [u8; 3]) {
+        for (relay, wanted) in self.relays.iter().zip(wanted) {
+            scrape(relay.metrics, &[(series, wanted.into())]).await;
+        }
+    }
+}
+
+fn address(relay: &TestRelay) -> String {
+    format!("localhost:{}", relay.port)
+}
+
+#[tokio::test]
+async fn connect_dials_one_relay_at_a_time_in_configured_order() {
+    let three = Three::start().await;
+    let [empty, home, spare] = three.addresses();
+    let dead = format!("localhost:{}", free_port());
+    let connect = async |relays: &[&String]| {
+        let site = Site::trusting(
+            &three.laptop,
+            &three.certificates,
+            &format!(
+                "relays = {relays:?}\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n[peers]\nhome = \"{}\"\n",
+                three.home.endpoint_identity
+            ),
+        );
+        site.connect(&["home/echo"], b"hello", &[]).await
+    };
+    let accepted = "runewarp_relay_tunnel_connections_accepted_total";
+
+    // The first works, so no other hears from this call.
+    let output = connect(&[&home, &empty, &spare]).await;
+    assert_eq!(output.stdout, b"echo:hello");
+    three.series(accepted, [0, 2, 1]).await;
+
+    // The first is away, and home is not on the second.
+    let output = connect(&[&dead, &empty, &home, &spare]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.stdout, b"echo:hello", "{stderr}");
+    assert!(
+        stderr.contains(&format!("linked through Relay address {home}")),
+        "{stderr}"
+    );
+    three.series(accepted, [1, 3, 1]).await;
+
+    // Nowhere left to go.
+    let output = connect(&[&dead, &empty]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("the peer is offline"), "{stderr}");
+    three.connections([0, 1, 1]).await;
+}
+
+#[tokio::test]
+async fn a_managed_connect_follows_its_own_input_and_reports_its_one_relay() {
+    let three = Three::start().await;
+    let material = generate_control_mtls_material("laptop");
+    let addresses = three.addresses();
+    let input = json!({
+        "relays": addresses,
+        "peers": {"home": three.home.endpoint_identity.to_string()},
+    });
+    let control = FakeControl::start(&material, &[(&three.laptop.private_key_pem, input)]).await;
+    let port = free_port();
+    let site = Site::trusting(
+        &three.laptop,
+        &format!("{}{}", three.certificates, material.ca_cert_pem),
+        &format!(
+            "control = \"localhost:{}\"\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n",
+            control.port
+        ),
+    );
+    // What each session of this key reported last, by session.
+    let latest = || {
+        let mut latest = std::collections::BTreeMap::new();
+        for report in control.reports() {
+            assert_eq!(report.identity, three.laptop.endpoint_identity);
+            latest.insert(report.session, report.state);
+        }
+        latest.into_values().collect::<Vec<Value>>()
+    };
+    let joined = |state: &Value| {
+        addresses.each_ref().map(|address| {
+            let relay = &state["relays"][address];
+            assert_eq!(
+                (&relay["visitor"], &relay["peer"]),
+                (&json!([]), &json!([]))
+            );
+            relay["joined"].as_array().unwrap().len()
+        })
+    };
+    let reported = async |wanted: &[[usize; 3]]| {
+        let deadline = Instant::now() + STEP;
+        while latest().iter().map(&joined).collect::<Vec<_>>() != wanted {
+            assert!(Instant::now() < deadline, "{:#?}", latest());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // Home is not on the first address, so this call ends up on the second alone.
+    let mut child = site.spawn_connect(&["home/echo"], &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    reported(&[[0, 1, 0]]).await;
+    three.connections([0, 2, 1]).await;
+
+    // A daemon under the same key, with nothing but a Forward, joins every address beside it.
+    let laptop = site.run_until("status=converged").await;
+    reported(&[[0, 1, 0], [1, 1, 1]]).await;
+    three.connections([1, 3, 2]).await;
+    assert_eq!(ask(port, b"hi").await, b"echo:hi");
+
+    std::io::Write::write_all(&mut stdin, b"hello").unwrap();
+    drop(stdin);
+    let output = exited(child).await;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"echo:hello");
+    three.connections([1, 2, 2]).await;
+    drop(laptop);
+}
+
+/// A UDP backend that sends each message back.
+async fn udp_echo_backend() -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut message = [0; 2048];
+        while let Ok((length, from)) = socket.recv_from(&mut message).await {
+            let _ = socket.send_to(&message[..length], from).await;
+        }
+    });
+    address
+}
+
+/// Send `message` to a UDP Forward until something answers: UDP may lose any one of them.
+async fn ask_udp(forward: SocketAddr, message: &[u8]) -> Vec<u8> {
+    let local: IpAddr = match forward {
+        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    let socket = UdpSocket::bind((local, 0)).await.unwrap();
+    let mut answer = vec![0; 2048];
+    for _ in 0..20 {
+        socket.send_to(message, forward).await.unwrap();
+        let waiting = timeout(Duration::from_millis(500), socket.recv(&mut answer));
+        if let Ok(Ok(length)) = waiting.await {
+            answer.truncate(length);
+            return answer;
+        }
+    }
+    panic!("{forward} never answered");
+}
+
+/// A Visitor backend that reads one PROXY v2 header for IPv4 and answers with its source address.
+async fn source_naming_backend() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut header = [0; 28];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[..16], PROXY_V2_TCP4);
+            let source = Ipv4Addr::new(header[16], header[17], header[18], header[19]);
+            stream
+                .write_all(source.to_string().as_bytes())
+                .await
+                .unwrap();
+            // Closing with the ClientHello unread would reset the answer away.
+            tokio::spawn(async move { stream.read_to_end(&mut Vec::new()).await });
+        }
+    });
+    address
+}
+
+/// The signature, command, family and length of a PROXY v2 header for TCP over IPv4.
+const PROXY_V2_TCP4: [u8; 16] = *b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c";
+
+/// What a TLS Visitor for `hostname` reads back, behind a load balancer that says it is `source`.
+async fn visit(listener: SocketAddr, source: Ipv4Addr, hostname: &str) -> String {
+    let mut stream = TcpStream::connect(listener).await.unwrap();
+    let mut opening = PROXY_V2_TCP4.to_vec();
+    opening.extend(source.octets());
+    opening.extend([192, 0, 2, 1, 0xc0, 0, 1, 0xbb]);
+    let roots = rustls::RootCertStore::empty();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = hostname.to_owned().try_into().unwrap();
+    let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    client.write_tls(&mut opening).unwrap();
+    stream.write_all(&opening).await.unwrap();
+    let mut answer = vec![0; 64];
+    let length = timeout(STEP, stream.read(&mut answer))
+        .await
+        .expect("an answer or a close")
+        .unwrap_or(0);
+    String::from_utf8_lossy(&answer[..length]).into_owned()
+}
+
+#[tokio::test]
+async fn relay_host_and_caller_processes_carry_private_flows_beside_visitors() {
+    let (home, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let relay_directory = tempfile::tempdir().unwrap();
+    let in_relay = |name: &str| relay_directory.path().join(name);
+    std::fs::write(in_relay("relay.crt"), certified.cert.pem()).unwrap();
+    std::fs::write(in_relay("relay.key"), certified.signing_key.serialize_pem()).unwrap();
+    restrict(&in_relay("relay.key"));
+    let (visitors, tunnels) = (free_port(), free_port());
+    let policy = |callers: &str| {
+        format!(
+            "hostname = \"localhost\"\ncert-file = \"relay.crt\"\nkey-file = \"relay.key\"\nvisitor-listeners = [\"127.0.0.1:{visitors}\"]\ntunnel-listeners = [\"127.0.0.1:{tunnels}\", \"[::1]:{tunnels}\"]\nvisitor-tcp-proxy-protocol = \"v2\"\nvisitor-tcp-proxy-trusted-networks = [\"127.0.0.1/32\"]\n[[tunnel]]\nvisitor-hostnames = [\"*.example.test\"]\nallow-hosts = [\"{}\"]\n{callers}",
+            home.endpoint_identity
+        )
+    };
+    let admitted = format!("allow-peers = [\"{}\"]\n", laptop.endpoint_identity);
+    std::fs::write(in_relay("config.toml"), policy(&admitted)).unwrap();
+    let relay_site = Site {
+        directory: relay_directory,
+    };
+    let relay = relay_site
+        .spawn_until(
+            &["relay", "--config", "config.toml"],
+            "tunnel listener ready: bind-address=[::1]",
+        )
+        .await;
+
+    let trust = certified.cert.pem();
+    let root = format!(
+        "relays = [\"localhost:{tunnels}\"]\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n"
+    );
+    // One private Service on both transports, next to a Catch-all for Visitors whose own backend
+    // wants PROXY v2.
+    let (tcp, udp, named) = (
+        echo_backend().await,
+        udp_echo_backend().await,
+        source_naming_backend().await,
+    );
+    let hosting = |allow: &str| {
+        format!(
+            "{root}[[service]]\nname = \"game\"\nbackend = [\"tcp://{tcp}\", \"udp://{udp}\"]\nallow-peers = [{allow}]\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{named}\"\nvisitor-tcp-proxy-protocol = \"v2\"\n[peers]\nlaptop = \"{}\"\n",
+            laptop.endpoint_identity
+        )
+    };
+    let home_site = Site::trusting(&home, &trust, &hosting("\"laptop\""));
+    let home_run = home_site.run().await;
+
+    let port = free_port();
+    let laptop_site = Site::trusting(
+        &laptop,
+        &trust,
+        &format!(
+            "{root}[[forward]]\nlisten = [\"tcp://:{port}\", \"udp://localhost:{port}\"]\ntarget = \"home/game\"\n[peers]\nhome = \"{}\"\n",
+            home.endpoint_identity
+        ),
+    );
+    let laptop_run = laptop_site.run().await;
+
+    // Both loopback addresses carry both transports, and the backend gets the bytes as sent.
+    let loopbacks: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+    for host in loopbacks {
+        let forward = SocketAddr::from((host, port));
+        assert_eq!(ask_at(forward, b"hi").await, b"echo:hi");
+        // The largest message a Forward carries whole.
+        let whole = vec![b'x'; 1200];
+        assert_eq!(ask_udp(forward, &whole).await, whole);
+    }
+    let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, visitors));
+    let source = Ipv4Addr::new(203, 0, 113, 9);
+    assert_eq!(
+        visit(listener, source, "any.example.test").await,
+        "203.0.113.9"
+    );
+    // Private UDP opened nothing on the Relay's Visitor address.
+    std::net::UdpSocket::bind(listener).expect("no Relay UDP Visitor listener");
+
+    // A second daemon finds the addresses taken, says which, and leaves the first alone.
+    let output = laptop_site
+        .command(&["run", "--config", "config.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
+
+    // Either layer alone refuses the caller, and Visitors notice neither.
+    let mut reloads = [0, 0];
+    for (run, site, denied, allowed) in [
+        (&relay, &relay_site, policy(""), policy(&admitted)),
+        (&home_run, &home_site, hosting(""), hosting("\"laptop\"")),
+    ] {
+        let side = usize::from(std::ptr::eq(run, &home_run));
+        for (config, reachable) in [(denied, false), (allowed, true)] {
+            let outcome = run.reload(site, &config, reloads[side]).await;
+            assert!(outcome.contains("outcome=applied"), "{outcome}");
+            reloads[side] += 1;
+            let forward = SocketAddr::from((loopbacks[0], port));
+            let deadline = Instant::now() + STEP;
+            loop {
+                let answer = ask_at(forward, b"hi").await;
+                if answer.is_empty() != reachable {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "reachable: {reachable}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                visit(listener, source, "any.example.test").await,
+                "203.0.113.9"
+            );
+        }
+    }
+    drop(laptop_run);
+}
+
+/// A connection starts on packets too small for links and learns that its path takes larger ones a
+/// round trip or more after it joined. Until then the answer is not known, so it is not no.
+#[tokio::test]
+async fn a_link_wanted_right_after_joining_waits_for_path_discovery() {
+    let pair = Pair::start().await;
+    let path = LongPath::to(pair.relay.port, Duration::from_millis(40)).await;
+    let port = free_port();
+    let over = |path: &LongPath, key: &GeneratedEndpointIdentity, rest: &str| {
+        Site::trusting(
+            key,
+            &pair.relay.certificate_pem,
+            &format!(
+                "relays = [\"localhost:{}\"]\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n{rest}",
+                path.port
+            ),
+        )
+    };
+    let calling = over(
+        &path,
+        &pair.laptop,
+        &format!(
+            "[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n[peers]\nhome = \"{}\"\n",
+            pair.home.endpoint_identity
+        ),
+    );
+    for _ in 0..3 {
+        let output = calling.connect(&["home/echo"], b"hello", &[]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"echo:hello", "{stderr}");
+
+        let daemon = calling.run().await;
+        assert_eq!(ask(port, b"hi").await, b"echo:hi", "a Forward at once");
+        drop(daemon);
+    }
+
+    // The same on the host's leg: it joins again, and a call is already waiting.
+    let nas = generate_endpoint_identity().unwrap();
+    let relay = start_relay(&[
+        (&nas.endpoint_identity, &[&pair.laptop.endpoint_identity]),
+        (&pair.laptop.endpoint_identity, &[]),
+    ])
+    .await;
+    let path = LongPath::to(relay.port, Duration::from_millis(40)).await;
+    let backend = echo_backend().await;
+    for _ in 0..3 {
+        let hosting = Site::trusting(
+            &nas,
+            &relay.certificate_pem,
+            &format!(
+                "relays = [\"localhost:{}\"]\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n[[service]]\nname = \"echo\"\nbackend = \"tcp://{backend}\"\nallow-peers = [\"*\"]\n",
+                path.port
+            ),
+        );
+        let near = Site::new(
+            &pair.laptop,
+            &relay,
+            &format!("[peers]\nnas = \"{}\"\n", nas.endpoint_identity),
+        );
+        let host = hosting.run().await;
+        let output = near.connect(&["nas/echo"], b"hello", &[]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"echo:hello", "{stderr}");
+        drop(host);
+    }
+}
+
+/// Many UDP clients send one message from one port and wait for the answer. Runewarp sends it once,
+/// without waiting for the host to take its flow, so any one may be lost, but most must not be.
+#[tokio::test]
+async fn most_conversations_of_one_message_get_their_answer() {
+    const CONVERSATIONS: usize = 40;
+    let (home, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[
+        (&home.endpoint_identity, &[&laptop.endpoint_identity]),
+        (&laptop.endpoint_identity, &[]),
+    ])
+    .await;
+    let backend = udp_echo_backend().await;
+    let host = Site::new(
+        &home,
+        &relay,
+        &format!(
+            "[[service]]\nname = \"dns\"\nbackend = \"udp://localhost:{}\"\nallow-peers = [\"*\"]\n",
+            backend.port()
+        ),
+    );
+    let _host = host.run().await;
+    let port = free_port();
+    let caller = Site::new(
+        &laptop,
+        &relay,
+        &format!(
+            "[[forward]]\nlisten = \"udp://127.0.0.1:{port}\"\ntarget = \"home/dns\"\n[peers]\nhome = \"{}\"\n",
+            home.endpoint_identity
+        ),
+    );
+    let _caller = caller.run().await;
+    let forward = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    ask_udp(forward, b"sets up the link").await;
+    let mut answered = 0;
+    for _ in 0..CONVERSATIONS {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.send_to(b"one question", forward).await.unwrap();
+        let mut answer = [0; 64];
+        let waiting = timeout(Duration::from_millis(300), socket.recv(&mut answer));
+        answered += usize::from(waiting.await.is_ok());
+    }
+    assert!(
+        answered * 10 >= CONVERSATIONS * 9,
+        "{answered} of {CONVERSATIONS}"
+    );
+}

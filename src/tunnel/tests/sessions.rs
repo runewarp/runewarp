@@ -48,6 +48,7 @@ async fn connect_uses_session_zero_and_the_first_snapshot_gates_credit() {
         .write_all(&current(generation).encode())
         .await
         .expect("snapshot");
+    raw_answer_join(&mut control_send, &mut control_recv).await;
     let endpoint = timeout(STEP, endpoint)
         .await
         .expect("established")
@@ -85,21 +86,17 @@ async fn connect_routes_by_host_and_path_and_ignores_the_port() {
             RelayRuntimeGeneration::generate(),
             fast_timing(),
         ));
+        let request =
+            ConnectRequest::new(tunnel_url(authority, path)).with_protocol(TUNNEL_CONTRACT);
         let connected = timeout(
             STEP,
-            web_transport_quinn::Session::connect(
-                endpoint_connection.clone(),
-                tunnel_url(authority, path),
-            ),
+            web_transport_quinn::Session::connect(endpoint_connection.clone(), request),
         )
         .await
         .expect("CONNECT answered");
         if accepted {
             let session = connected.expect("an unusual port is accepted");
-            let (mut send, _recv) = session.open_bi().await.expect("control");
-            send.write_all(&kind_prefix(KIND_CONTROL))
-                .await
-                .expect("kind");
+            RawEndpoint::open(session).await.join_first().await;
             timeout(STEP, relay)
                 .await
                 .expect("Relay establishes")
@@ -189,8 +186,10 @@ async fn endpoint_connect_fin_closes_the_whole_tunnel_without_error() {
                 endpoint.response().await.expect("accepted").status,
                 http::StatusCode::OK
             );
-            let control = endpoint.open(KIND_CONTROL).await;
-            (endpoint, control)
+            let (mut send, recv) = endpoint.open(KIND_CONTROL).await;
+            let mut recv = BufReader::new(recv);
+            raw_join(&mut send, &mut recv).await;
+            (endpoint, (send, recv))
         },
     );
     let relay = relay.expect("Relay");
@@ -222,17 +221,20 @@ async fn authorization_revocation_ends_the_session_and_connection() {
     let mut authorization = relay.authorization_adapter();
     authorization
         .apply(crate::RelayManagedInput {
-            tunnels: vec![crate::RelayTunnelConfig {
-                id: Some(crate::TunnelId::parse("test").expect("Tunnel ID")),
-                public_hostnames: vec![
-                    crate::PublicHostname::try_from("app.example.test")
-                        .expect("hostname")
-                        .into(),
-                ],
-                authorized_endpoint_identities: vec![fixture.endpoint_identity.clone()],
-                http_redirect: true,
-                visitor_networks: None,
-            }],
+            tunnels: vec![(
+                crate::RelayTunnelConfig {
+                    id: Some(crate::TunnelId::parse("test").expect("Tunnel ID")),
+                    public_hostnames: vec![
+                        crate::PublicHostname::try_from("app.example.test")
+                            .expect("hostname")
+                            .into(),
+                    ],
+                    authorized_endpoint_identities: vec![fixture.endpoint_identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                None,
+            )],
             replacement_generation: None,
             drain: false,
         })
@@ -386,13 +388,14 @@ backend = "tcp://127.0.0.1:443"
                 .expect("mTLS");
             let (mut relay, _) = RawH3::accept(connection.clone(), &crate_settings()).await;
             relay.respond(&response_frame(http::StatusCode::OK)).await;
-            let (mut control, _control_recv, kind) = relay.accept_stream().await;
+            let (mut control, mut control_recv, kind) = relay.accept_stream().await;
             assert_eq!(kind, KIND_CONTROL);
             control
                 .write_all(&current(RelayRuntimeGeneration::generate()).encode())
                 .await
                 .expect("snapshot");
-            // Relay bidi credit is granted only after the first snapshot.
+            raw_answer_join(&mut control, &mut control_recv).await;
+            // Relay bidi credit is granted only after the join is acknowledged.
             let (_visitor_send, mut visitor_recv) =
                 relay.open(super::super::control::KIND_VISITOR_TCP).await;
             if capsule {
@@ -648,7 +651,7 @@ async fn draft02_only_peers_get_a_session() {
     let fixture = Fixture::new().expect("fixture");
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
     let generation = RelayRuntimeGeneration::generate();
-    let (relay, endpoint) = tokio::join!(
+    let (relay, _endpoint) = tokio::join!(
         RelayTunnel::establish(relay_connection, relay_hostname(), generation),
         async {
             let mut endpoint = RawH3::connect(
@@ -661,17 +664,14 @@ async fn draft02_only_peers_get_a_session() {
                 endpoint.response().await.expect("accepted").status,
                 http::StatusCode::OK
             );
-            let (send, recv) = endpoint.open(KIND_CONTROL).await;
-            (endpoint, send, BufReader::new(recv))
+            let (mut send, recv) = endpoint.open(KIND_CONTROL).await;
+            let mut recv = BufReader::new(recv);
+            let state = raw_join(&mut send, &mut recv).await;
+            assert_eq!(state.relay_generation, generation);
+            (endpoint, send, recv)
         },
     );
     let _relay = relay.expect("Relay accepts a draft-02 peer");
-    let (_endpoint, _send, mut recv) = endpoint;
-    let mut line = Vec::new();
-    assert!(matches!(
-        raw_control_line(&mut recv, &mut line).await,
-        ControlRead::Message(ControlMessage::Snapshot(state)) if state.relay_generation == generation
-    ));
 
     // A production Endpoint against a draft-02 Relay.
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
@@ -686,12 +686,13 @@ async fn draft02_only_peers_get_a_session() {
     });
     let (mut relay, _) = RawH3::accept(relay_connection, &draft02_settings()).await;
     relay.respond(&response_frame(http::StatusCode::OK)).await;
-    let (mut control, _recv, kind) = relay.accept_stream().await;
+    let (mut control, mut recv, kind) = relay.accept_stream().await;
     assert_eq!(kind, KIND_CONTROL);
     control
         .write_all(&current(generation).encode())
         .await
         .expect("snapshot");
+    raw_answer_join(&mut control, &mut recv).await;
     timeout(STEP, endpoint)
         .await
         .expect("established")

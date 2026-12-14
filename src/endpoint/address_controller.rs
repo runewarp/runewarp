@@ -19,7 +19,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, watch};
 
 use super::assignment_convergence::{
-    CarryingCredit, EndpointAssignmentConvergence, EndpointAssignmentConvergenceTracker,
+    EndpointAssignmentConvergence, EndpointAssignmentConvergenceTracker,
 };
 use super::managed_adapter::EndpointAssignmentApply;
 use crate::RelayAddress;
@@ -45,7 +45,7 @@ pub enum MaintenanceIntent {
     Maintain,
     /// Stop dialing and reconnecting. In Managed mode, leave any live connection until remote
     /// close, process shutdown, or the controller closes it to stay within
-    /// [`MAX_ADDRESS_WORKERS`]. In Static mode, withdraw it gracefully and then close it (see
+    /// `MAX_ADDRESS_WORKERS`. In Static mode, withdraw it gracefully and then close it (see
     /// [`AddressWorkerControl::retire_withdraws`]).
     Retire,
 }
@@ -118,18 +118,6 @@ impl AddressWorkerControl {
         self.convergence
             .as_ref()
             .and_then(|tracker| tracker.mark_connected(address))
-    }
-
-    /// Record a connection carrying Visitor credit for the Managed state document until the
-    /// guard drops. `None` in static mode, which reports nothing.
-    pub(crate) fn carrying_credit(
-        &self,
-        address: &RelayAddress,
-        generation: crate::tunnel::RelayRuntimeGeneration,
-    ) -> Option<CarryingCredit> {
-        self.convergence
-            .as_ref()
-            .map(|tracker| tracker.carrying_credit(address, generation))
     }
 
     /// Record that this worker lost Connected. Returns the new **Endpoint assignment
@@ -317,7 +305,7 @@ impl AddressController {
     pub fn for_managed(factory: AddressWorkerFactory) -> (Self, crate::EndpointAssignmentAdapter) {
         let (apply_tx, apply_rx) = mpsc::unbounded_channel();
         let convergence = EndpointAssignmentConvergenceTracker::new();
-        let adapter = crate::EndpointAssignmentAdapter::new(apply_tx, convergence.clone());
+        let adapter = crate::EndpointAssignmentAdapter::new(apply_tx);
         let controller = Self::new_with_mode(ControllerMode::Managed {
             factory,
             apply_rx: Some(apply_rx),
@@ -797,6 +785,11 @@ impl StaticRelays {
         (Self { apply_tx }, apply_rx)
     }
 
+    /// Whether the controller has stopped taking new sets.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.apply_tx.is_closed()
+    }
+
     /// Queue `addresses` as the new configured set. `false` once the controller has stopped.
     #[must_use]
     pub(crate) fn replace(&self, addresses: Vec<RelayAddress>) -> bool {
@@ -1022,6 +1015,7 @@ mod tests {
         adapter
             .apply(crate::managed_session::EndpointManagedInput {
                 relays: applied.clone(),
+                peers: Vec::new(),
             })
             .await
             .expect("apply ok");

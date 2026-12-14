@@ -10,15 +10,16 @@
 //! link's other connection, changing only its context ID. [`links`] sets those links up.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
-use super::config::DATAGRAM_SEND_BUFFER;
+use super::config::{CONNECTION_RECEIVE_WINDOW, DATAGRAM_SEND_BUFFER};
 use super::context::{
     CONTEXT_OVERHEAD, ContextMessage, FIRST_CONTEXT, LINK_PACKET, LinkRefusal, MAX_CONTEXT,
     decode_datagram, encode_datagram,
@@ -26,6 +27,7 @@ use super::context::{
 use super::pacer::{DatagramPacer, PathEstimate};
 use super::relay::VisitorWork;
 use crate::EndpointIdentity;
+use crate::metrics::{LabelledCounter, label_enum};
 
 mod links;
 
@@ -45,27 +47,25 @@ const NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// to the pacer so that many tiny packets cannot outrun it.
 const FRAME_OVERHEAD: usize = 4;
 
+label_enum!(
 /// Why a datagram was dropped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DatagramDrop {
+DatagramDrop, "reason", {
     /// Sending: larger than the connection carries whole now. There is no fragmentation.
-    Oversized,
+    Oversized => "oversized",
     /// Sending: over the paced rate, or the send buffer is full.
-    Excess,
+    Excess => "excess",
     /// Sending: the context or the connection has ended. Receiving: the context ID was skipped,
     /// refused or closed.
-    Retired,
-    /// Receiving: another session, or no valid context ID.
-    Malformed,
+    Retired => "retired",
+    /// Receiving: another session, no valid context ID, or a link packet not in its one form.
+    Malformed => "malformed",
     /// Receiving: a context ID that was never announced.
-    Unknown,
+    Unknown => "unknown",
     /// Receiving: the context is offered but not yet accepted.
-    Pending,
-    /// Receiving: the context's reader is behind.
-    Overrun,
-}
-
-const DROP_REASONS: usize = DatagramDrop::Overrun as usize + 1;
+    Pending => "pending",
+    /// Receiving: the context's reader, or the links' shared one, is behind.
+    Overrun => "overrun",
+});
 
 /// Why a context did not open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,14 +119,18 @@ pub(crate) struct Contexts {
     /// `None` only for an unpaced baseline.
     pacer: Mutex<Option<DatagramPacer>>,
     /// Lowers [`Self::max_packet`] below what the path carries, to reach a size limit at will.
+    #[cfg(test)]
     packet_limit: AtomicUsize,
     /// Loses every packet above this size after it was sent, as a path that shrank silently does.
     #[cfg(test)]
     discard_above: AtomicUsize,
-    /// How many [`DatagramDrop::Excess`] drops the pacer refused, rather than a full send buffer.
+    /// How many [`DatagramDrop::Excess`] drops the pacer refused, a full buffer included.
     #[cfg(test)]
     paced: AtomicU64,
-    drops: [AtomicU64; DROP_REASONS],
+    #[cfg(test)]
+    drops: LabelledCounter<DatagramDrop>,
+    /// This process's counters, which this connection's drops add to once it carries links.
+    process_drops: OnceLock<LabelledCounter<DatagramDrop>>,
 }
 
 struct Table {
@@ -335,12 +339,15 @@ impl Contexts {
             exhausted: watch::Sender::new(false),
             sealed: watch::Sender::new(false),
             pacer: Mutex::new(Some(DatagramPacer::new(Instant::now()))),
+            #[cfg(test)]
             packet_limit: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             discard_above: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             paced: AtomicU64::new(0),
-            drops: Default::default(),
+            #[cfg(test)]
+            drops: LabelledCounter::default(),
+            process_drops: OnceLock::new(),
         });
         // Not an owned task: it ends with the connection, which every Tunnel handle closes on
         // drop, and must outlive the handle to end the contexts others still hold.
@@ -354,6 +361,7 @@ impl Contexts {
 
     /// Resolve once the connection has used its last context or request ID, so only a replacement
     /// connection can open more.
+    #[cfg(test)]
     pub(crate) async fn exhausted(&self) {
         // The sender lives as long as `self`.
         let _ = self.exhausted.subscribe().wait_for(|spent| *spent).await;
@@ -361,13 +369,17 @@ impl Contexts {
 
     /// The largest packet one datagram carries whole now. Zero without datagram support.
     pub(crate) fn max_packet(&self) -> usize {
-        self.session
+        let whole = self
+            .session
             .max_datagram_size()
-            .saturating_sub(CONTEXT_OVERHEAD)
-            .min(self.packet_limit.load(Ordering::Relaxed))
+            .saturating_sub(CONTEXT_OVERHEAD);
+        #[cfg(test)]
+        let whole = whole.min(self.packet_limit.load(Ordering::Relaxed));
+        whole
     }
 
     /// Carry no packet above `bytes` from now on, as after the path shrank.
+    #[cfg(test)]
     pub(crate) fn limit_packets(&self, bytes: usize) {
         self.packet_limit.store(bytes, Ordering::Relaxed);
     }
@@ -379,18 +391,20 @@ impl Contexts {
         self.discard_above.store(bytes, Ordering::Relaxed);
     }
 
-    /// How many sends the pacer refused. The rest of [`DatagramDrop::Excess`] met a full buffer.
+    /// How many sends the pacer refused, a full buffer included.
     #[cfg(test)]
     pub(crate) fn paced(&self) -> u64 {
         self.paced.load(Ordering::Relaxed)
     }
 
     /// Send at any rate, to measure what pacing prevents.
+    #[cfg(test)]
     pub(crate) fn stop_pacing(&self) {
         *self.pacer.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Jump the Relay's ID allocation forward, to reach the end of the namespace.
+    #[cfg(test)]
     pub(crate) fn spend_ids_through(&self, id: u64) {
         self.table().high_water = id;
         self.note_exhaustion(id);
@@ -688,17 +702,28 @@ impl Contexts {
     }
 
     /// The underlying connection's counters, to measure what its links cost.
+    #[cfg(test)]
     pub(crate) fn connection_stats(&self) -> quinn::ConnectionStats {
         self.connection.stats()
     }
 
     /// Datagrams dropped so far for `reason`.
+    #[cfg(test)]
     pub(crate) fn dropped(&self, reason: DatagramDrop) -> u64 {
-        self.drops[reason as usize].load(Ordering::Relaxed)
+        self.drops.get(reason).get()
+    }
+
+    /// Add this connection's drops from now on to `drops` too.
+    pub(crate) fn count_drops_in(&self, drops: LabelledCounter<DatagramDrop>) {
+        let _ = self.process_drops.set(drops);
     }
 
     fn drop_for(&self, reason: DatagramDrop) -> DatagramDrop {
-        self.drops[reason as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.drops.inc(reason);
+        if let Some(drops) = self.process_drops.get() {
+            drops.inc(reason);
+        }
         reason
     }
 
@@ -775,6 +800,11 @@ impl Contexts {
             // larger, so a larger one is not a link's to signal.
             if reason == DatagramDrop::Oversized && packet.len() <= LINK_PACKET {
                 self.table().note_undersized(id);
+                // Quinn looks for a larger size only when something makes it send, and nothing
+                // does while every packet is refused here. Setting the window the connection
+                // already has changes nothing and wakes it.
+                self.connection
+                    .set_receive_window(CONNECTION_RECEIVE_WINDOW.into());
             }
             self.drop_for(reason)
         })
@@ -794,9 +824,6 @@ impl Contexts {
         // would otherwise make room by dropping older datagrams without telling anyone.
         let mut pacer = self.pacer.lock().unwrap_or_else(PoisonError::into_inner);
         let space = self.session.datagram_send_buffer_space();
-        if length > space {
-            return Err(DatagramDrop::Excess);
-        }
         if let Some(pacer) = pacer.as_mut() {
             let path = self.connection.stats().path;
             let path = PathEstimate {
@@ -809,6 +836,9 @@ impl Contexts {
                 self.paced.fetch_add(1, Ordering::Relaxed);
                 return Err(DatagramDrop::Excess);
             }
+        }
+        if length > space {
+            return Err(DatagramDrop::Excess);
         }
         #[cfg(test)]
         if packet.len() > self.discard_above.load(Ordering::Relaxed) {
@@ -895,11 +925,13 @@ impl ContextSender {
 }
 
 impl DatagramContext {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
     /// Whether neither side has closed the context.
+    #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.contexts.table().is_live(self.id)
     }
@@ -910,13 +942,20 @@ impl DatagramContext {
     }
 
     /// Packets waiting for [`Self::recv`].
+    #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.packets.len()
     }
 
     /// Send one whole packet now, or drop it, count it and say why.
+    #[cfg(test)]
     pub(crate) fn send(&self, packet: &[u8]) -> Result<(), DatagramDrop> {
         self.contexts.send(self.id, packet)
+    }
+
+    /// Count a packet that [`Self::recv`] gave and its reader then dropped.
+    pub(crate) fn drop_received(&self, reason: DatagramDrop) {
+        self.contexts.drop_for(reason);
     }
 
     pub(crate) fn sender(&self) -> ContextSender {

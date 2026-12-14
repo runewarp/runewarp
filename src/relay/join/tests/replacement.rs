@@ -32,6 +32,8 @@ struct RolloutDial {
     primary_dials: AtomicUsize,
     running: mpsc::UnboundedSender<Running>,
     candidate_failures: Arc<StdMutex<Vec<bool>>>,
+    /// What the Endpoint reports, joined as its Forwarding joins them.
+    relays: Arc<crate::endpoint::links::JoinedRelays>,
 }
 
 impl RolloutDial {
@@ -40,12 +42,13 @@ impl RolloutDial {
         relay: &Arc<Harness>,
         expected: Option<RelayRuntimeGeneration>,
     ) -> BoxFuture<'static, TunnelAttemptOutcome> {
-        let (relay, key, offer, running, failures) = (
+        let (relay, key, offer, running, failures, relays) = (
             relay.clone(),
             self.key.clone(),
             self.offer,
             self.running.clone(),
             self.candidate_failures.clone(),
+            self.relays.clone(),
         );
         Box::pin(async move {
             let mut peer = match relay.try_join_generation(&key, offer, expected).await {
@@ -64,10 +67,15 @@ impl RolloutDial {
                 configured_relay_addr: RELAY_NAME.to_owned(),
                 resolved_relay_addr: None,
                 hints: peer.tunnel.replacement_hint(),
-                generation: peer.tunnel.relay_generation(),
                 run: Box::new(move |shutdown| {
                     Box::pin(async move {
                         peer.tunnel.release_credit();
+                        let _joined = relays.join(
+                            address(),
+                            peer.tunnel.relay_generation(),
+                            peer.tunnel.contexts(),
+                            peer.tunnel.hosting().availability(),
+                        );
                         let (arrived, visitors) = mpsc::unbounded_channel();
                         let _ = running.send(Running {
                             generation: peer.tunnel.relay_generation(),
@@ -154,7 +162,9 @@ impl Rollout {
             primary_dials: AtomicUsize::new(0),
             running: started,
             candidate_failures: Arc::default(),
+            relays: Arc::default(),
         });
+        dial.relays.assign(vec![address()]);
         let worker_dial = dial.clone();
         let (mut controller, mut adapter) =
             AddressController::for_managed(Arc::new(move |address, control| {
@@ -172,6 +182,7 @@ impl Rollout {
         adapter
             .apply(EndpointManagedInput {
                 relays: vec![address()],
+                peers: Vec::new(),
             })
             .await
             .expect("applied");
@@ -193,11 +204,10 @@ impl Rollout {
             .expect("dial alive")
     }
 
-    /// The generations the Managed state document names for the one assigned address.
+    /// The generations the Managed state document names as joined at the one assigned address.
     async fn reported(&self) -> Vec<String> {
-        let fields = self.adapter.role_state().expect("state").fields().await;
-        let relays = &fields[0].1;
-        relays[format!("{RELAY_NAME}:443")]
+        let relays = self.dial.relays.reported();
+        relays[format!("{RELAY_NAME}:443")]["joined"]
             .as_array()
             .expect("assigned address")
             .iter()
@@ -309,6 +319,7 @@ async fn another_spelling_of_the_address_is_the_same_primary() {
             .adapter
             .apply(EndpointManagedInput {
                 relays: vec![RelayAddress::parse(&spelling).expect("valid address")],
+                peers: Vec::new(),
             })
             .await
             .expect("applied");

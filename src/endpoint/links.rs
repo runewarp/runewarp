@@ -16,6 +16,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout_at};
 
 use crate::managed_session::{RoleState, StateFields};
+use crate::metrics::{LabelledCounter, label_enum};
 use crate::tunnel::{
     Availability, ContextOffer, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal,
     OpenContextError, RelayRuntimeGeneration,
@@ -59,6 +60,33 @@ pub(crate) enum LinkError {
     Refused(LinkRefusal),
     /// Another key answered for the destination.
     Mismatch,
+}
+
+label_enum!(
+    /// How setting up a link ended, over every Relay it tried.
+    LinkSetup, "outcome", {
+        Ready => "ready",
+        Unavailable => "unavailable",
+        Timeout => "timeout",
+        Busy => "busy",
+        TooSmall => "too_small",
+        Mismatch => "mismatch",
+    }
+);
+
+impl<L> From<&Outcome<L>> for LinkSetup {
+    fn from(outcome: &Outcome<L>) -> Self {
+        match outcome {
+            Ok(_) => Self::Ready,
+            Err(LinkError::Mismatch) => Self::Mismatch,
+            Err(LinkError::Refused(refusal)) => match refusal {
+                LinkRefusal::Unavailable | LinkRefusal::Cancelled => Self::Unavailable,
+                LinkRefusal::Timeout => Self::Timeout,
+                LinkRefusal::Busy => Self::Busy,
+                LinkRefusal::TooSmall => Self::TooSmall,
+            },
+        }
+    }
 }
 
 /// The Relays this Endpoint has joined, in the order new links try them.
@@ -266,6 +294,7 @@ pub(crate) struct Links<A: Authenticate> {
     authenticator: A,
     handshakes: Arc<Semaphore>,
     budget: Duration,
+    outcomes: LabelledCounter<LinkSetup>,
     state: Mutex<State<A::Link>>,
 }
 
@@ -303,12 +332,14 @@ impl<A: Authenticate> Links<A> {
         authenticator: A,
         handshakes: Arc<Semaphore>,
         budget: Duration,
+        outcomes: LabelledCounter<LinkSetup>,
     ) -> Arc<Self> {
         Arc::new(Self {
             relays,
             authenticator,
             handshakes,
             budget,
+            outcomes,
             state: Mutex::new(State {
                 ready: Vec::new(),
                 setups: HashMap::new(),
@@ -348,7 +379,11 @@ impl<A: Authenticate> Links<A> {
                     let id = state.next_setup;
                     state.next_setup += 1;
                     let setup = self.clone().set_up(id, target.clone(), deadline);
-                    let setup = setup.boxed().shared();
+                    let outcomes = self.outcomes.clone();
+                    let setup = setup
+                        .inspect(move |outcome| outcomes.inc(outcome.into()))
+                        .boxed()
+                        .shared();
                     if let Some(running) = setup.downgrade() {
                         state.setups.insert(target.clone(), Setup { id, running });
                     }

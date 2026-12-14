@@ -31,19 +31,15 @@ pub(super) enum ControlMessage {
     /// Endpoint to Relay: withdraw this connection from placement.
     Withdraw,
     /// Either direction: one step of a link or its context.
-    #[cfg(test)]
     Context(super::context::ContextMessage),
     /// Endpoint to Relay, once: the generation it read and the work it can host.
-    #[cfg(test)]
     Join {
         generation: RelayRuntimeGeneration,
         offer: super::join::Availability,
     },
     /// Relay to Endpoint, once per offer: the part of it the Relay accepts.
-    #[cfg(test)]
     Joined(super::join::Availability),
     /// Relay to Endpoint: what the key of a joined connection may host after a policy change.
-    #[cfg(test)]
     Grants(super::join::Availability),
     /// A message type this build does not know; ignored.
     Unknown,
@@ -119,7 +115,6 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 impl ControlMessage {
     /// One complete control line, LF included.
     pub(super) fn encode(&self) -> Vec<u8> {
-        #[cfg(test)]
         match self {
             Self::Context(message) => {
                 let mut line = serde_json::to_vec(message).expect("context messages serialize");
@@ -151,7 +146,6 @@ impl ControlMessage {
                 generation: None,
                 replacement_generation: None,
             },
-            #[cfg(test)]
             Self::Context(_) | Self::Join { .. } | Self::Joined(_) | Self::Grants(_) => {
                 unreachable!("encoded above")
             }
@@ -174,20 +168,16 @@ impl ControlMessage {
             "snapshot" => decode_snapshot(line).map(Self::Snapshot),
             "drain" => Ok(Self::Drain),
             "withdraw" => Ok(Self::Withdraw),
-            #[cfg(test)]
             "open" | "opened" | "failed" | "cancel" | "offer" | "accept" | "reject" | "close"
             | "too_small" => super::context::ContextMessage::decode(line)
                 .map(Self::Context)
                 .ok_or(ControlError::Malformed),
-            #[cfg(test)]
             "join" => super::join::decode_join(line)
                 .map(|(generation, offer)| Self::Join { generation, offer })
                 .ok_or(ControlError::Malformed),
-            #[cfg(test)]
             "joined" => super::join::decode_availability(line)
                 .map(Self::Joined)
                 .ok_or(ControlError::Malformed),
-            #[cfg(test)]
             "grants" => super::join::decode_availability(line)
                 .map(Self::Grants)
                 .ok_or(ControlError::Malformed),

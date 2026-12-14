@@ -34,6 +34,8 @@ The Rust-contract job bootstraps a pinned `cargo-binstall` release so `./scripts
 
 Local workflow edits can run `./scripts/lint-workflows` directly, and `./scripts/test-automation` exercises the repository-owned Ruby workflow helpers against the same public entry points used by CI.
 
+`Path measurements` (`.github/workflows/path-measurements.yml`) runs `./scripts/measure-paths` with the release binary in Linux network namespaces, once per IP family, when a pull request changes that script or the workflow, or when started by hand. It uploads every row as JSON and gates nothing: its numbers come from a shared runner, so [the recorded results](research/forward-cutover-paths.md) are read by people. The script refuses to touch the machine's own network and runs what it can without root with `--loopback`.
+
 CI caches are written only by trusted `main` pushes:
 
 - each Rust job keeps its own trusted-`main` cache key, so a fast job never claims a shared key with a near-empty `target/` before the slower jobs can save theirs

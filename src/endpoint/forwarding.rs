@@ -1,6 +1,7 @@
 //! One Endpoint process that calls and hosts other Endpoints: its Forwards, its Services and the
 //! Relays it uses for both, kept in step across config reloads and Managed revisions.
 
+use std::io;
 use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -8,11 +9,14 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use super::StaticRelays;
 use super::links::{JoinedRelays, Links, MAX_LINK_HANDSHAKES, host_links};
 use super::peer::{
-    Bindings, PeerAuthenticator, PeerCounters, PeerName, PeerTiming, ReloadError, ServiceConfig,
-    Services, SharedEndpoint,
+    Bindings, Credentials, Forwards, LinkTransport, PeerAuthenticator, PeerCounters, PeerName,
+    PeerTiming, ReloadError, ServiceConfig, Services, SharedEndpoint,
 };
+use crate::config::peers::ForwardConfig;
+use crate::metrics::LabelledCounter;
 use crate::tunnel::{
-    Availability, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET, WithdrawalOutcome,
+    Availability, DatagramDrop, EndpointTunnel, EndpointTunnelStream, LINK_SETUP_BUDGET,
+    WithdrawalOutcome,
 };
 use crate::{EndpointConfig, EndpointIdentity, OrderlyShutdown, RelayAddress};
 
@@ -45,6 +49,56 @@ impl LocalConfig {
     }
 }
 
+/// Everything one `runewarp run` process uses to call and host peers, for its whole life.
+pub(crate) struct Peering {
+    pub(crate) forwarding: Arc<Forwarding>,
+    counters: Arc<PeerCounters>,
+    descriptors: Arc<Semaphore>,
+}
+
+impl Peering {
+    /// Start from `config` with this process's identity. Forwards and peer Services together may
+    /// hold `descriptors` sockets at once, and every link adds to `counters`.
+    pub(crate) fn start(
+        config: &EndpointConfig,
+        credentials: Credentials,
+        descriptors: usize,
+        counters: Arc<PeerCounters>,
+    ) -> io::Result<Self> {
+        let endpoint = SharedEndpoint::new(credentials, LinkTransport::default())?;
+        let descriptors = Arc::new(Semaphore::new(descriptors));
+        let forwarding = Forwarding::start(
+            &endpoint,
+            PeerTiming::default(),
+            &counters,
+            descriptors.clone(),
+            &config.peers.names(),
+            LocalConfig::of(config),
+            Vec::new(),
+        )
+        .map_err(io::Error::other)?;
+        if config.admission == crate::EndpointAdmission::Static {
+            forwarding.relays.assign(config.relay_addresses.clone());
+        }
+        Ok(Self {
+            forwarding: Arc::new(forwarding),
+            counters,
+            descriptors,
+        })
+    }
+
+    /// Bind every listener of `forwards`, or none of them.
+    pub(crate) fn bind(&self, forwards: &[ForwardConfig]) -> io::Result<Forwards> {
+        Forwards::bind(
+            forwards,
+            &self.forwarding.bindings,
+            &self.forwarding.links,
+            &self.counters,
+            &self.descriptors,
+        )
+    }
+}
+
 pub(crate) struct Forwarding {
     pub(crate) relays: Arc<JoinedRelays>,
     pub(crate) links: Arc<Links<PeerAuthenticator>>,
@@ -53,6 +107,7 @@ pub(crate) struct Forwarding {
     services: Arc<Services>,
     handshakes: Arc<Semaphore>,
     offer: watch::Sender<Availability>,
+    packet_drops: LabelledCounter<DatagramDrop>,
 }
 
 impl Forwarding {
@@ -75,6 +130,7 @@ impl Forwarding {
             caller,
             handshakes.clone(),
             LINK_SETUP_BUDGET,
+            counters.setups.clone(),
         );
         let bindings = Bindings::start(
             config.pins.clone(),
@@ -93,6 +149,7 @@ impl Forwarding {
             services,
             handshakes,
             offer: watch::Sender::new(Availability::default()),
+            packet_drops: counters.packets.clone(),
         };
         forwarding.reload(config)?;
         Ok(forwarding)
@@ -148,6 +205,7 @@ impl Forwarding {
         on_visitor: impl FnMut(&EndpointTunnel, EndpointTunnelStream),
     ) -> Result<Option<WithdrawalOutcome>, quinn::ConnectionError> {
         let (hosting, contexts) = (tunnel.hosting(), tunnel.contexts());
+        contexts.count_drops_in(self.packet_drops.clone());
         let _joined = self.relays.join(
             address,
             tunnel.relay_generation(),

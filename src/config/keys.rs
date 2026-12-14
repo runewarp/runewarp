@@ -3,20 +3,16 @@
 //! Each entry is a TOML key (`relays`, `acme.email`). Its flag, environment variable and
 //! `--help` group are derived from it, and the docs key reference is checked against it, so
 //! the file, CLI and environment spellings cannot drift. Arrays of tables (`[[service]]`,
-//! `[[tunnel]]`) use the compact item grammar instead; each role has one [`ItemTable`] that
-//! names its repeatable flag, its plural variable and its option keys.
+//! `[[tunnel]]`, `[[forward]]`) use the compact item grammar instead; each has one [`ItemTable`]
+//! that names its repeatable flag, its plural variable and its option keys. `[peers]` is one table
+//! of names whose flag and variable merge by name.
 
-/// Which role reads a key: `runewarp run` (Endpoint) or `runewarp relay` (Relay).
+/// Which role reads a key: `runewarp run` and `runewarp connect` (Endpoint) or `runewarp relay`
+/// (Relay).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigRole {
     Endpoint,
     Relay,
-    /// [`Endpoint`](Self::Endpoint) with peers: Services they reach, `[[forward]]` and `[peers]`.
-    #[cfg(test)]
-    SharedEndpoint,
-    /// [`Relay`](Self::Relay) with caller grants and the Visitor TCP PROXY keys.
-    #[cfg(test)]
-    SharedRelay,
 }
 
 impl ConfigRole {
@@ -25,10 +21,6 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "RUNEWARP_",
             Self::Relay => "RUNEWARP_RELAY_",
-            #[cfg(test)]
-            Self::SharedEndpoint => Self::Endpoint.env_prefix(),
-            #[cfg(test)]
-            Self::SharedRelay => Self::Relay.env_prefix(),
         }
     }
 
@@ -37,10 +29,6 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "RUNEWARP_CONFIG",
             Self::Relay => "RUNEWARP_RELAY_CONFIG",
-            #[cfg(test)]
-            Self::SharedEndpoint => Self::Endpoint.config_env_var(),
-            #[cfg(test)]
-            Self::SharedRelay => Self::Relay.config_env_var(),
         }
     }
 
@@ -49,10 +37,6 @@ impl ConfigRole {
         match self {
             Self::Endpoint => ENDPOINT_KEYS,
             Self::Relay => RELAY_KEYS,
-            #[cfg(test)]
-            Self::SharedEndpoint => ENDPOINT_KEYS,
-            #[cfg(test)]
-            Self::SharedRelay => shared::RELAY_KEYS,
         }
     }
 
@@ -61,10 +45,6 @@ impl ConfigRole {
         match self {
             Self::Endpoint => "endpoint config",
             Self::Relay => "relay config",
-            #[cfg(test)]
-            Self::SharedEndpoint => Self::Endpoint.log_label(),
-            #[cfg(test)]
-            Self::SharedRelay => Self::Relay.log_label(),
         }
     }
 
@@ -73,48 +53,49 @@ impl ConfigRole {
         self.keys().iter().find(|key| key.key == name)
     }
 
-    /// This role's array of tables: `[[service]]` or `[[tunnel]]`.
+    /// This role's main array of tables: `[[service]]` or `[[tunnel]]`.
     pub const fn items(self) -> &'static ItemTable {
         match self {
             Self::Endpoint => &SERVICE_ITEMS,
             Self::Relay => &TUNNEL_ITEMS,
-            #[cfg(test)]
-            Self::SharedEndpoint => &shared::SERVICE_ITEMS,
-            #[cfg(test)]
-            Self::SharedRelay => &shared::TUNNEL_ITEMS,
         }
     }
 
     /// Every table this role writes as compact items.
     pub(crate) fn tables(self) -> Vec<&'static ItemTable> {
         match self {
-            #[cfg(test)]
-            Self::SharedEndpoint => vec![self.items(), &FORWARD_ITEMS, &PEER_ITEMS],
-            _ => vec![self.items()],
+            Self::Endpoint => vec![self.items(), &FORWARD_ITEMS, &PEER_ITEMS],
+            Self::Relay => vec![self.items()],
         }
     }
 
-    /// The Relay keys that require and trust a Visitor PROXY header.
+    /// The Relay keys that require and trust a Visitor TCP PROXY header.
     pub(crate) const fn visitor_proxy_keys(self) -> (&'static str, &'static str) {
-        match self {
-            #[cfg(test)]
-            Self::SharedRelay => (
-                "visitor-tcp-proxy-protocol",
-                "visitor-tcp-proxy-trusted-networks",
-            ),
-            _ => ("visitor-proxy-protocol", "visitor-proxy-trusted-networks"),
-        }
+        (
+            "visitor-tcp-proxy-protocol",
+            "visitor-tcp-proxy-trusted-networks",
+        )
     }
 
     /// The Service key that sends a PROXY header to the Local backend.
     pub(crate) const fn service_proxy_key(self) -> &'static str {
-        match self {
-            #[cfg(test)]
-            Self::SharedEndpoint => "visitor-tcp-proxy-protocol",
-            _ => "proxy-protocol",
-        }
+        "visitor-tcp-proxy-protocol"
     }
 }
+
+/// Relay variables of an earlier release that read Visitor PROXY trust. Another unknown variable
+/// only warns, but ignoring one of these could leave a Relay trusting, or not trusting, senders
+/// against its operator's intent, so each is rejected and names its replacement.
+pub(crate) const RETIRED_VISITOR_PROXY_VARIABLES: [(&str, &str); 2] = [
+    (
+        "RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL",
+        "RUNEWARP_RELAY_VISITOR_TCP_PROXY_PROTOCOL",
+    ),
+    (
+        "RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS",
+        "RUNEWARP_RELAY_VISITOR_TCP_PROXY_TRUSTED_NETWORKS",
+    ),
+];
 
 /// How a compact item option's value is read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,37 +144,53 @@ impl ItemTable {
     }
 }
 
+const fn option(key: &'static str, kind: ItemOptionKind) -> ItemOption {
+    ItemOption { key, kind }
+}
+
 const SERVICE_ITEMS: ItemTable = ItemTable {
     key: "service",
     fields: &[
         "visitor-hostnames",
         "backend",
+        "name",
+        "allow-peers",
         "visitor-tls",
-        "proxy-protocol",
+        "visitor-tcp-proxy-protocol",
         "cert-file",
         "key-file",
     ],
     options: &[
-        ItemOption {
-            key: "visitor-tls",
-            kind: ItemOptionKind::Text,
-        },
-        ItemOption {
-            key: "proxy-protocol",
-            kind: ItemOptionKind::Text,
-        },
-        ItemOption {
-            key: "cert-file",
-            kind: ItemOptionKind::Text,
-        },
-        ItemOption {
-            key: "key-file",
-            kind: ItemOptionKind::Text,
-        },
+        option("name", ItemOptionKind::Text),
+        option("allow-peers", ItemOptionKind::List),
+        option("visitor-tls", ItemOptionKind::Text),
+        option("visitor-tcp-proxy-protocol", ItemOptionKind::Text),
+        option("cert-file", ItemOptionKind::Text),
+        option("key-file", ItemOptionKind::Text),
     ],
     group: KeyGroup::Routing,
-    value_name: "HOST[,HOST...]=TARGET[,key=value...]",
+    value_name: "[HOST[,HOST...]=]TARGET[,TARGET][,key=value...]",
     help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
+};
+
+pub const FORWARD_ITEMS: ItemTable = ItemTable {
+    key: "forward",
+    fields: &["listen", "target"],
+    options: &[],
+    group: KeyGroup::Routing,
+    value_name: "LISTEN[,LISTEN]=PEER/SERVICE",
+    help: "Add a Forward; repeat for more. Replaces every [[forward]] in config.toml",
+};
+
+/// `[peers]` is one table of names, so its flag and variable merge by name instead of
+/// replacing it.
+pub const PEER_ITEMS: ItemTable = ItemTable {
+    key: "peer",
+    fields: &[],
+    options: &[],
+    group: KeyGroup::Trust,
+    value_name: "NAME=IDENTITY",
+    help: "Name a peer's key; repeat for more. Replaces that name in config.toml's [peers]",
 };
 
 const TUNNEL_ITEMS: ItemTable = ItemTable {
@@ -201,127 +198,19 @@ const TUNNEL_ITEMS: ItemTable = ItemTable {
     fields: &[
         "visitor-hostnames",
         "allow-hosts",
+        "allow-peers",
         "http-redirect",
         "visitor-networks",
     ],
     options: &[
-        ItemOption {
-            key: "http-redirect",
-            kind: ItemOptionKind::Bool,
-        },
-        ItemOption {
-            key: "visitor-networks",
-            kind: ItemOptionKind::List,
-        },
+        option("allow-peers", ItemOptionKind::List),
+        option("http-redirect", ItemOptionKind::Bool),
+        option("visitor-networks", ItemOptionKind::List),
     ],
     group: KeyGroup::Routing,
-    value_name: "HOST[,HOST...]=IDENTITY[,IDENTITY...][,key=value...]",
+    value_name: "[HOST[,HOST...]=]IDENTITY[,IDENTITY...][,key=value...]",
     help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
 };
-
-#[cfg(test)]
-pub(crate) use shared::{FORWARD_ITEMS, PEER_ITEMS};
-
-/// The tables of the contract with peers.
-#[cfg(test)]
-mod shared {
-    use super::{ConfigKey, ItemOption, ItemOptionKind, ItemTable, KeyGroup, KeyKind, key};
-
-    const fn option(key: &'static str, kind: ItemOptionKind) -> ItemOption {
-        ItemOption { key, kind }
-    }
-
-    pub(super) const SERVICE_ITEMS: ItemTable = ItemTable {
-        key: "service",
-        fields: &[
-            "visitor-hostnames",
-            "backend",
-            "name",
-            "allow-peers",
-            "visitor-tls",
-            "visitor-tcp-proxy-protocol",
-            "cert-file",
-            "key-file",
-        ],
-        options: &[
-            option("name", ItemOptionKind::Text),
-            option("allow-peers", ItemOptionKind::List),
-            option("visitor-tls", ItemOptionKind::Text),
-            option("visitor-tcp-proxy-protocol", ItemOptionKind::Text),
-            option("cert-file", ItemOptionKind::Text),
-            option("key-file", ItemOptionKind::Text),
-        ],
-        group: KeyGroup::Routing,
-        value_name: "[HOST[,HOST...]=]TARGET[,TARGET][,key=value...]",
-        help: "Add a Service; repeat for more. Replaces every [[service]] in config.toml",
-    };
-
-    pub(crate) const FORWARD_ITEMS: ItemTable = ItemTable {
-        key: "forward",
-        fields: &["listen", "target"],
-        options: &[],
-        group: KeyGroup::Routing,
-        value_name: "LISTEN[,LISTEN]=PEER/SERVICE",
-        help: "Add a Forward; repeat for more. Replaces every [[forward]] in config.toml",
-    };
-
-    /// `[peers]` is one table of names, so its flag and variable merge by name instead of
-    /// replacing it.
-    pub(crate) const PEER_ITEMS: ItemTable = ItemTable {
-        key: "peer",
-        fields: &[],
-        options: &[],
-        group: KeyGroup::Trust,
-        value_name: "NAME=IDENTITY",
-        help: "Name a peer's key; repeat for more. Replaces that name in config.toml's [peers]",
-    };
-
-    pub(super) const TUNNEL_ITEMS: ItemTable = ItemTable {
-        key: "tunnel",
-        fields: &[
-            "visitor-hostnames",
-            "allow-hosts",
-            "allow-peers",
-            "http-redirect",
-            "visitor-networks",
-        ],
-        options: &[
-            option("allow-peers", ItemOptionKind::List),
-            option("http-redirect", ItemOptionKind::Bool),
-            option("visitor-networks", ItemOptionKind::List),
-        ],
-        group: KeyGroup::Routing,
-        value_name: "[HOST[,HOST...]=]IDENTITY[,IDENTITY...][,key=value...]",
-        help: "Authorize a Tunnel; repeat for more. Replaces every [[tunnel]] in relay.toml",
-    };
-
-    /// Where the two Visitor PROXY keys sit in [`super::RELAY_KEYS`].
-    const VISITOR_PROXY: usize = 16;
-
-    pub(super) const RELAY_KEYS: &[ConfigKey] = &{
-        let mut keys = [super::CONTROL; super::RELAY_KEYS.len()];
-        let mut index = 0;
-        while index < keys.len() {
-            keys[index] = super::RELAY_KEYS[index];
-            index += 1;
-        }
-        keys[VISITOR_PROXY] = key(
-            "visitor-tcp-proxy-protocol",
-            KeyKind::Text,
-            KeyGroup::Listeners,
-            "VERSION",
-            "Require PROXY protocol (v2) on every Visitor TCP connection",
-        );
-        keys[VISITOR_PROXY + 1] = key(
-            "visitor-tcp-proxy-trusted-networks",
-            KeyKind::List,
-            KeyGroup::Listeners,
-            "CIDR[,...]",
-            "Networks allowed to send Visitor PROXY protocol headers",
-        );
-        keys
-    };
-}
 
 /// How a flag or environment value is read before it joins the config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -633,14 +522,14 @@ pub const RELAY_KEYS: &[ConfigKey] = &[
         "HTTPS port written into redirect Location values",
     ),
     key(
-        "visitor-proxy-protocol",
+        "visitor-tcp-proxy-protocol",
         KeyKind::Text,
         KeyGroup::Listeners,
         "VERSION",
-        "Require PROXY protocol (v2) on every Visitor connection",
+        "Require PROXY protocol (v2) on every Visitor TCP connection",
     ),
     key(
-        "visitor-proxy-trusted-networks",
+        "visitor-tcp-proxy-trusted-networks",
         KeyKind::List,
         KeyGroup::Listeners,
         "CIDR[,...]",
@@ -658,33 +547,19 @@ pub const RELAY_KEYS: &[ConfigKey] = &[
 mod tests {
     use super::{ConfigRole, KeyKind};
 
-    const ROLES: [ConfigRole; 4] = [
-        ConfigRole::Endpoint,
-        ConfigRole::Relay,
-        ConfigRole::SharedEndpoint,
-        ConfigRole::SharedRelay,
-    ];
+    const ROLES: [ConfigRole; 2] = [ConfigRole::Endpoint, ConfigRole::Relay];
 
     #[test]
-    fn the_contract_with_peers_only_renames_the_visitor_proxy_keys() {
+    fn peer_tables_and_the_visitor_tcp_proxy_keys_belong_to_the_roles() {
         let names = |role: ConfigRole| role.keys().iter().map(|key| key.key).collect::<Vec<_>>();
-        assert_eq!(
-            names(ConfigRole::SharedEndpoint),
-            names(ConfigRole::Endpoint)
-        );
-        let renamed: Vec<_> = names(ConfigRole::Relay)
-            .into_iter()
-            .map(|name| match name {
-                "visitor-proxy-protocol" => "visitor-tcp-proxy-protocol",
-                "visitor-proxy-trusted-networks" => "visitor-tcp-proxy-trusted-networks",
-                name => name,
-            })
-            .collect();
-        assert_eq!(names(ConfigRole::SharedRelay), renamed);
-        let variables: Vec<_> = ConfigRole::SharedEndpoint
+        let relay = names(ConfigRole::Relay);
+        assert!(relay.contains(&"visitor-tcp-proxy-protocol"));
+        assert!(relay.contains(&"visitor-tcp-proxy-trusted-networks"));
+        assert!(!relay.iter().any(|name| name.starts_with("visitor-proxy")));
+        let variables: Vec<_> = ConfigRole::Endpoint
             .tables()
             .iter()
-            .map(|table| (table.flag(), table.env_var(ConfigRole::SharedEndpoint)))
+            .map(|table| (table.flag(), table.env_var(ConfigRole::Endpoint)))
             .collect();
         assert_eq!(
             variables,

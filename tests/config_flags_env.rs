@@ -769,7 +769,7 @@ fn tunnel_errors_name_the_flag_or_variable_and_the_item() -> Result<(), Box<dyn 
         ),
         (
             &format!("app.example.test={RWID},colour=red"),
-            "unknown option `colour`; expected one of http-redirect",
+            "unknown option `colour`; expected one of allow-peers, http-redirect, visitor-networks",
         ),
         (
             &format!("bad..host.example.test={RWID}"),
@@ -819,7 +819,7 @@ fn endpoint_services_from_environment_parse_multi_line_values_and_flags_win()
 -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let path = endpoint_config(tempdir.path(), "")?;
-    let environment = "app.example.test=tcp://127.0.0.1:8443\n\n  api.example.test,www.example.test=tcp://127.0.0.1:9443,proxy-protocol=v2 ";
+    let environment = "app.example.test=tcp://127.0.0.1:8443\n\n  api.example.test,www.example.test=tcp://127.0.0.1:9443,visitor-tcp-proxy-protocol=v2 ";
 
     let endpoint = resolve_endpoint(
         &path,

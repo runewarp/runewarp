@@ -132,16 +132,9 @@ async fn relay_closes_with_code_one_when_the_first_endpoint_stream_is_not_contro
         RelayRuntimeGeneration::generate(),
         fast_timing(),
     ));
-    let session = timeout(
-        STEP,
-        web_transport_quinn::Session::connect(
-            endpoint_connection,
-            tunnel_url(RELAY_NAME, TUNNEL_PATH),
-        ),
-    )
-    .await
-    .expect("CONNECT answered")
-    .expect("session");
+    let session = connect_offering(endpoint_connection, &[TUNNEL_CONTRACT])
+        .await
+        .expect("session");
     let (mut send, _recv) = session.open_bi().await.expect("stream");
     send.write_all(&kind_prefix(KIND_VISITOR_TCP))
         .await
@@ -180,6 +173,7 @@ async fn stalled_streams_never_block_saturation_recovery_or_drain() {
         .control
         .send(&current(RelayRuntimeGeneration::generate()))
         .await;
+    relay.answer_join().await;
     let mut endpoint = timeout(STEP, endpoint)
         .await
         .expect("established")

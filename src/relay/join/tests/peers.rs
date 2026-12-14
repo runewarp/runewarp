@@ -16,6 +16,7 @@ use crate::endpoint::peer::{
 };
 
 mod bindings;
+mod bulk;
 mod checks;
 mod connect;
 mod cost;
@@ -138,6 +139,7 @@ impl Node {
             PeerAuthenticator::caller(endpoint.clone(), setup.timing, counters.clone()),
             Arc::new(Semaphore::new(MAX_LINK_HANDSHAKES)),
             LINK_SETUP_BUDGET,
+            counters.setups.clone(),
         );
         let host = Arc::new(PeerAuthenticator::host(
             endpoint.clone(),
@@ -382,7 +384,11 @@ async fn tcp_exchange(forward: SocketAddr, request: &[u8]) -> std::io::Result<Ve
     timeout(STEP, tcp.read_to_end(&mut answer))
         .await
         .map_err(|_| std::io::Error::other("no answer in time"))??;
-    Ok(answer)
+    // A Forward that closes before it has read anything looks like an end, not a reset.
+    match answer.is_empty() {
+        true => Err(std::io::ErrorKind::UnexpectedEof.into()),
+        false => Ok(answer),
+    }
 }
 
 /// A local TCP connection through a Forward to an echoing backend.

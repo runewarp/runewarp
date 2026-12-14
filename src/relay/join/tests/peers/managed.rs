@@ -12,12 +12,8 @@ use crate::endpoint::forwarding::{Forwarding, LocalConfig};
 use crate::endpoint::peer::{Forwards, PeerName, ServiceConfig};
 use crate::endpoint::{connected_session_until, production_address_worker_factory};
 use crate::managed_session::contract::tests::Fixture;
-use crate::managed_session::input::{
-    SharedEndpointInput, SharedRelayInput, parse_shared_endpoint_input, parse_shared_relay_input,
-};
 use crate::managed_session::{
-    ApplyError, EndpointManagedInput, InputError, ManagedSession, ManagedSessionEvent,
-    ManagedSessionLimits, ManagedSessionRole, RoleAdapter, RoleState,
+    EndpointManagedInput, ManagedSession, ManagedSessionEvent, ManagedSessionRole, RoleAdapter,
 };
 use crate::relay::drain::RelayDrain;
 use crate::relay::managed_adapter::RelayAuthorizationAdapter;
@@ -55,11 +51,10 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn start<A: RoleAdapter + 'static>(session: ManagedSession, mut adapter: A) -> Self {
+    fn start<A: RoleAdapter + 'static>(mut session: ManagedSession, mut adapter: A) -> Self {
         let events = Arc::new(StdMutex::new(Vec::new()));
         let task = tokio::spawn({
             let events = events.clone();
-            let mut session = session.with_contract();
             async move {
                 let record = |event| {
                     events.lock().expect("events").push(event);
@@ -89,7 +84,10 @@ impl Session {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("expected {event:?}"));
+        .unwrap_or_else(|_| {
+            let seen = self.events.lock().expect("events").clone();
+            panic!("expected {event:?}, saw {seen:?}")
+        });
     }
 }
 
@@ -145,29 +143,6 @@ fn granted(
     tunnel
 }
 
-struct RelayRole(RelayAuthorizationAdapter);
-
-impl RoleAdapter for RelayRole {
-    type Input = SharedRelayInput;
-
-    fn parse_input(
-        input: &str,
-        limits: &ManagedSessionLimits,
-    ) -> Result<SharedRelayInput, InputError> {
-        parse_shared_relay_input(input, limits)
-    }
-
-    async fn apply(&mut self, input: SharedRelayInput) -> Result<(), ApplyError> {
-        self.0
-            .apply_shared(&input.tunnels, input.replacement_generation, input.drain)
-            .await
-    }
-
-    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
-        self.0.role_state()
-    }
-}
-
 /// A Managed Relay with its own Control session.
 struct ManagedRelay {
     harness: Arc<Harness>,
@@ -192,12 +167,12 @@ impl ManagedRelay {
         let drain = RelayDrain::new();
         let control = Fixture::speaking().await;
         let revision = control.publish(&json!({"tunnels": tunnels}).to_string());
-        let adapter = RelayRole(RelayAuthorizationAdapter::new(
+        let adapter = RelayAuthorizationAdapter::new(
             relay_hostname(),
             harness.router.clone(),
             harness.events.clone(),
             drain.clone(),
-        ));
+        );
         let session = Session::start(control.session(ManagedSessionRole::Relay), adapter);
         session.applied(&revision).await;
         let ended = harness.end_after(&shutdown, &drain);
@@ -245,36 +220,8 @@ fn graceful(seconds: u64) -> OrderlyShutdown {
     OrderlyShutdown::new(Duration::from_secs(seconds), Duration::ZERO)
 }
 
-/// A daemon's Endpoint role.
-struct DaemonRole {
-    controller: EndpointAssignmentAdapter,
-    forwarding: Arc<Forwarding>,
-}
-
-impl RoleAdapter for DaemonRole {
-    type Input = SharedEndpointInput;
-
-    fn parse_input(
-        input: &str,
-        limits: &ManagedSessionLimits,
-    ) -> Result<SharedEndpointInput, InputError> {
-        parse_shared_endpoint_input(input, limits)
-    }
-
-    async fn apply(&mut self, input: SharedEndpointInput) -> Result<(), ApplyError> {
-        let relays = input.relays.clone();
-        // Its only error is a process that is already stopping.
-        self.controller
-            .apply(EndpointManagedInput { relays })
-            .await?;
-        self.forwarding.apply_managed(input.relays, input.peers);
-        Ok(())
-    }
-
-    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
-        Some(self.forwarding.relays.clone())
-    }
-}
+/// A daemon's Endpoint role: the shipping adapter with this process's Forwarding.
+type DaemonRole = EndpointAssignmentAdapter;
 
 /// The Relays behind each address. The first takes ordinary dials, and any may be the replacement
 /// a candidate looks for.
@@ -380,7 +327,6 @@ impl Dialer {
                 configured_relay_addr: address.hostname().as_str().to_owned(),
                 resolved_relay_addr: None,
                 hints: peer.tunnel.replacement_hint(),
-                generation: peer.tunnel.relay_generation(),
                 run: Box::new(move |shutdown| {
                     Box::pin(async move {
                         let visited = |_: &EndpointTunnel, stream| {
@@ -541,10 +487,7 @@ impl Daemon {
             let (controller, adapter) = AddressController::for_managed(factory);
             (controller.with_graceful_shutdown_duration(GRACE), adapter)
         });
-        let role = DaemonRole {
-            controller,
-            forwarding: daemon.forwarding.clone(),
-        };
+        let role = controller.with_forwarding(daemon.forwarding.clone());
         (daemon, role)
     }
 

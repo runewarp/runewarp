@@ -13,13 +13,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::links::{Authenticate, AuthenticateError, reported_relays};
-use super::peer::{FlowError, PeerAuthenticator, PeerLink, Selected, TcpFlow};
-use crate::managed_session::{RoleState, StateFields};
-use crate::tunnel::{Availability, Contexts, LINK_SETUP_BUDGET, RelayRuntimeGeneration};
-use crate::{EndpointIdentity, RelayAddress};
+use super::peer::{
+    Bindings, FlowError, PeerAuthenticator, PeerLink, Retire, Selected, Services, TargetName,
+    TcpFlow,
+};
+use crate::managed_session::{
+    ApplyError, EndpointManagedInput, FIRST_SNAPSHOT_DEADLINE, InputError, ManagedSessionLimits,
+    RoleAdapter, RoleState, StateFields, parse_endpoint_input,
+};
+use crate::tunnel::{
+    Availability, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, OpenContextError,
+    RelayRuntimeGeneration,
+};
+use crate::{EndpointConfig, EndpointIdentity, RelayAddress};
 
 /// One joined, caller-only Tunnel connection. Dropping it closes the connection.
 pub(crate) struct Joined {
@@ -55,14 +64,17 @@ pub(crate) trait Dial: Send + Sync {
 /// Why a call got no flow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CallError {
+    /// Control sent no valid input in time.
+    NoInput,
     /// No pin or directory entry selects a key.
     Unresolved,
     /// The effective pin changed during setup.
     PinChanged,
     /// Another key answered for the pin.
     Mismatch,
-    /// Every assigned address was tried, or the budget ran out.
-    Exhausted,
+    /// Every assigned address was tried, or the budget ran out. It carries the most telling
+    /// reason an address that joined gave for no link, or `None` if none joined.
+    Exhausted(Option<LinkRefusal>),
     /// The link was ready but the flow could not be opened. It may have left, so nothing retries.
     Flow(FlowError),
 }
@@ -89,12 +101,18 @@ impl Call {
         &self.linked.address
     }
 
-    /// Carry `stdio` over the flow until both directions finish, then close the connection.
-    pub(crate) async fn proxy(self, stdio: tokio::net::TcpStream) {
-        self.flow.proxy(stdio, &self.linked.link).await;
+    /// Carry `reader` and `writer` over the flow until both directions finish, then close the
+    /// connection. An error means a direction failed, such as the host resetting the flow.
+    pub(crate) async fn proxy<R, W>(self, reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        self.flow.proxy(reader, writer, &self.linked.link).await
     }
 
     /// The code the host reset the flow with, if it refused it.
+    #[cfg(test)]
     pub(crate) async fn reset_code(self) -> Option<u32> {
         self.flow.reset_code().await
     }
@@ -153,6 +171,128 @@ impl RoleState for CallRelays {
     }
 }
 
+/// Nothing a one-shot call holds outlives it, so leaving a key ends no other links.
+struct NoLinks;
+
+impl Retire for NoLinks {
+    fn retire(&self, _key: &EndpointIdentity) {}
+}
+
+/// The Managed role of a `runewarp connect` process: each revision assigns its Relay addresses and
+/// directory, and it reports its own call alone.
+pub(crate) struct CallRole {
+    relays: Arc<CallRelays>,
+    bindings: Arc<Bindings>,
+    /// Set by the first revision this process applied.
+    fresh: watch::Sender<bool>,
+}
+
+impl RoleAdapter for CallRole {
+    type Input = EndpointManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<EndpointManagedInput, InputError> {
+        parse_endpoint_input(input, limits)
+    }
+
+    async fn apply(&mut self, input: EndpointManagedInput) -> Result<(), ApplyError> {
+        self.relays.assign(input.relays);
+        self.bindings.apply_managed(input.peers);
+        self.fresh.send_replace(true);
+        Ok(())
+    }
+
+    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
+        Some(self.relays.clone())
+    }
+}
+
+/// One `runewarp connect` invocation: its target, the Relay addresses it may try and the pins that
+/// resolve the target. A Managed one waits for its own session's first revision.
+pub(crate) struct OneShot {
+    target: TargetName,
+    relays: Arc<CallRelays>,
+    bindings: Arc<Bindings>,
+    fresh: watch::Receiver<bool>,
+}
+
+impl OneShot {
+    /// The call `config` names, and in Managed mode the role its session applies revisions to.
+    pub(crate) fn configured(config: &EndpointConfig) -> Option<(Self, Option<CallRole>)> {
+        let target = config.peers.call.clone()?;
+        let managed = config.admission == crate::EndpointAdmission::Managed;
+        let relays = match managed {
+            true => Vec::new(),
+            false => config.relay_addresses.clone(),
+        };
+        Some(Self::new(
+            target,
+            config.peers.pins.clone(),
+            relays,
+            managed,
+        ))
+    }
+
+    /// A call to `target` with these pins. Static, it calls through `relays` at once. Managed, it
+    /// waits for its session's first revision, which the returned role applies.
+    pub(crate) fn new(
+        target: TargetName,
+        pins: Vec<(String, crate::EndpointIdentity)>,
+        relays: Vec<RelayAddress>,
+        managed: bool,
+    ) -> (Self, Option<CallRole>) {
+        let services = Services::new(Vec::new(), Arc::new(tokio::sync::Semaphore::new(1)));
+        let bindings = Bindings::start(
+            pins,
+            Vec::new(),
+            std::slice::from_ref(&target.peer),
+            services,
+            Arc::new(NoLinks),
+        );
+        let (applied, fresh) = watch::channel(!managed);
+        let one_shot = Self {
+            target,
+            relays: CallRelays::new(relays),
+            bindings: Arc::new(bindings),
+            fresh,
+        };
+        let role = managed.then(|| CallRole {
+            relays: one_shot.relays.clone(),
+            bindings: one_shot.bindings.clone(),
+            fresh: applied,
+        });
+        (one_shot, role)
+    }
+
+    /// Wait for this process's own input, at most as long as one session does, then open the call's one flow.
+    pub(crate) async fn call(
+        &self,
+        dial: &impl Dial,
+        authenticator: Arc<PeerAuthenticator>,
+    ) -> Result<Call, CallError> {
+        let mut fresh = self.fresh.clone();
+        let input = timeout(FIRST_SNAPSHOT_DEADLINE, fresh.wait_for(|fresh| *fresh)).await;
+        if !matches!(input, Ok(Ok(_))) {
+            return Err(CallError::NoInput);
+        }
+        let TargetName { peer, service } = &self.target;
+        let pin = self
+            .bindings
+            .target(peer, service)
+            .ok_or(CallError::Unresolved)?;
+        call(
+            self.relays.clone(),
+            pin.binding,
+            service,
+            dial,
+            authenticator,
+        )
+        .await
+    }
+}
+
 /// Clears the current address from the report when the attempt or the call ends.
 struct Current(Arc<CallRelays>);
 
@@ -180,6 +320,7 @@ pub(crate) async fn call(
         .cloned()
         .ok_or(CallError::Unresolved)?;
     let still_assigned = |address: &RelayAddress| assigned.borrow().contains(address);
+    let mut refusal = None;
     for (index, address) in addresses.iter().enumerate() {
         if !still_assigned(address) {
             continue;
@@ -218,14 +359,17 @@ pub(crate) async fn call(
         tokio::pin!(repinned);
         let outcome = tokio::select! {
             outcome = attempt.run(dial, &authenticator) => outcome,
-            () = removed => Outcome::Retry,
+            () = removed => Outcome::Retry(None),
             () = &mut repinned => return Err(CallError::PinChanged),
         };
         let linked = match outcome {
             Outcome::Linked(linked) => linked,
             Outcome::Stop(error) => return Err(error),
             // The attempt and its connection are gone before the next starts.
-            Outcome::Retry => continue,
+            Outcome::Retry(reason) => {
+                refusal = refusal.max(reason);
+                continue;
+            }
         };
         let opened = tokio::select! {
             opened = timeout_at(deadline, linked.link.open_tcp(service)) => opened,
@@ -238,10 +382,10 @@ pub(crate) async fn call(
                 _authenticator: authenticator,
             }),
             Ok(Err(error)) => Err(CallError::Flow(error)),
-            Err(_) => Err(CallError::Exhausted),
+            Err(_) => Err(CallError::Exhausted(Some(LinkRefusal::Timeout))),
         };
     }
-    Err(CallError::Exhausted)
+    Err(CallError::Exhausted(refusal))
 }
 
 /// Wait until path discovery on a fresh connection lets one datagram carry a link packet whole.
@@ -258,9 +402,34 @@ async fn carries_links(contexts: &Contexts, deadline: Instant) -> bool {
     true
 }
 
+/// Ask the Relay for a link to `key` until `deadline`. The Relay finds out for itself which packets
+/// its way to this new connection carries, and refuses links until it knows, so `too_small` is only
+/// final at the deadline.
+async fn open_link(
+    contexts: &Arc<Contexts>,
+    key: &EndpointIdentity,
+    deadline: Instant,
+) -> Result<DatagramContext, LinkRefusal> {
+    const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut too_small = false;
+    loop {
+        match contexts.open_link(key, deadline).await {
+            Ok(context) => return Ok(context),
+            Err(OpenContextError::Rejected(LinkRefusal::TooSmall)) => too_small = true,
+            // The deadline cut this ask short, so the last answer stands.
+            Err(OpenContextError::TimedOut) if too_small => return Err(LinkRefusal::TooSmall),
+            Err(error) => return Err(error.refusal()),
+        }
+        if Instant::now() + ASK_AGAIN > deadline {
+            return Err(LinkRefusal::TooSmall);
+        }
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+}
+
 enum Outcome {
     Linked(Box<Linked>),
-    Retry,
+    Retry(Option<LinkRefusal>),
     Stop(CallError),
 }
 
@@ -274,16 +443,17 @@ struct Attempt<'a> {
 impl Attempt<'_> {
     async fn run(self, dial: &impl Dial, authenticator: &Arc<PeerAuthenticator>) -> Outcome {
         let Some(joined) = dial.dial(self.address, self.deadline).await else {
-            return Outcome::Retry;
+            return Outcome::Retry(None);
         };
         let address = self.address.clone();
         self.relays.set_current(Some((address, joined.generation)));
         let current = Current(self.relays.clone());
         if !carries_links(&joined.contexts, self.deadline).await {
-            return Outcome::Retry;
+            return Outcome::Retry(Some(LinkRefusal::TooSmall));
         }
-        let Ok(context) = joined.contexts.open_link(self.key, self.deadline).await else {
-            return Outcome::Retry;
+        let context = match open_link(&joined.contexts, self.key, self.deadline).await {
+            Ok(context) => context,
+            Err(refusal) => return Outcome::Retry(Some(refusal)),
         };
         let authenticated = authenticator.authenticate(self.key, context);
         match timeout_at(self.deadline, authenticated).await {
@@ -294,7 +464,8 @@ impl Attempt<'_> {
                 _current: current,
             })),
             Ok(Err(AuthenticateError::Mismatch)) => Outcome::Stop(CallError::Mismatch),
-            Ok(Err(AuthenticateError::Closed)) | Err(_) => Outcome::Retry,
+            Ok(Err(AuthenticateError::Closed)) => Outcome::Retry(Some(LinkRefusal::Unavailable)),
+            Err(_) => Outcome::Retry(Some(LinkRefusal::Timeout)),
         }
     }
 }

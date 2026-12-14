@@ -74,7 +74,7 @@ The Relay sends the fixed 7-byte plaintext TLS alert record `15 03 03 00 02 02 7
 
 `http-redirect-listeners` is the one plaintext exception on the Relay's public edge. It answers a Visitor that arrives over ordinary HTTP with a local response and never forwards plaintext through a Tunnel, so customer TLS still terminates only at the Endpoint or Local backend. It is off unless configured.
 
-Each connection serves one HTTP/1.1 or HTTP/1.0 request with keep-alive off, a hyper read buffer of 8 KiB that also caps the request head, and a **5-second** deadline covering any PROXY v2 header, the request head and the response. When `visitor-proxy-protocol = "v2"` is set, the same trusted-peer check and strict PROXY v2 header apply before HTTP parsing, and the per-source limit uses the canonical source.
+Each connection serves one HTTP/1.1 or HTTP/1.0 request with keep-alive off, a hyper read buffer of 8 KiB that also caps the request head, and a **5-second** deadline covering any PROXY v2 header, the request head and the response. When `visitor-tcp-proxy-protocol = "v2"` is set, the same trusted-peer check and strict PROXY v2 header apply before HTTP parsing, and the per-source limit uses the canonical source.
 
 The request is decided once its head parses:
 
@@ -115,6 +115,8 @@ Relay admission uses fixed production maxima; these are runtime safety policy, n
 | Active Tunnel connections | **4,096** globally | Complete authentication, then close the newest connection |
 | Active Tunnel connections in one Tunnel pool | **256** | Close the newest connection; keep existing pool members |
 | Active Tunnel connections for one Endpoint identity | **64** globally | Close the newest connection; keep existing connections for that identity |
+| Explicit caller grants (`allow-peers` keys) | **256** per Tunnel, **16,384** per Relay, in both modes | Reject the configuration or Managed revision; a repeated key counts once |
+| Endpoint links | See [Endpoint links](#setup-on-the-relay) | `failed` with `busy` after authorization |
 | HTTP redirect connections | **256** globally, **32** per canonical source IP | Close the newest socket without a response; Visitor TLS intake is unaffected |
 
 The global slot protects PROXY header and ClientHello intake. The per-source slot uses the direct socket source or the validated tuple from a trusted strict-PROXY peer. Core never trusts `Forwarded`, `X-Forwarded-For`, or PROXY bytes from an untrusted peer. Both slots stay held through Tunnel selection and are released on any intake or routing drop, before ACME challenge handling or Tunnel stream opening, or after the bounded unauthorized alert write.
@@ -123,7 +125,7 @@ Pending stream-open capacity is acquired immediately before waiting for Visitor 
 
 ACME challenge slots are separate from Visitor pre-routing admission, which a challenge leaves once its ClientHello is parsed. Each slot is held from the routing decision until the challenge completes, fails, reaches its **10-second** deadline, is cancelled by shutdown or drain, or is aborted, whether or not a challenge certificate is available.
 
-Tunnel handshake slots are released on every handshake success, rejection, timeout, cancellation, and listener shutdown path. Active Tunnel slots are retained for the connection lifetime, including Authorization pool realignment, and released after connection termination. If realignment combines previously admitted pools above the per-Tunnel limit, those existing healthy connections remain grandfathered; new connections are rejected until churn returns the pool below its limit. Reaching any active-connection limit during admission rejects the newest connection without evicting a healthy pool member.
+Tunnel handshake slots are released on every handshake success, rejection, timeout, cancellation, and listener shutdown path. Every joined connection, hosting or caller-only, takes one active Tunnel slot. Hosting membership in a Tunnel pool is separate from that slot. Active Tunnel slots are retained for the connection lifetime, including Authorization pool realignment, and released after connection termination. If realignment combines previously admitted pools above the per-Tunnel limit, those existing healthy connections remain grandfathered; new connections are rejected until churn returns the pool below its limit. Reaching any active-connection limit during admission rejects the newest connection without evicting a healthy pool member.
 
 The accept loop serves the Visitor and Tunnel listeners fairly: after either accepts, the other is polled first next, so a continuously ready Visitor listener cannot starve Tunnel handshakes or the reverse. Fatal failures and shutdown always win over both. Each accepted Visitor intake or Tunnel handshake runs as its own task. Every new task first removes the finished ones, so stored tasks stay within the admission budgets however busy the listeners stay; finished tasks may linger only until the next accept. A task that panics is logged as `relay task panicked: task=<visitor-intake|tunnel-handshake>` under its own connection IDs, without the panic message, and ends like any other: its admission slots are released and the Relay keeps serving. That line never carries the panic message, and neither does the `runewarp` binary's panic report on stderr ([security](security.md#panic-reports)). Shutdown aborts and waits for every remaining task.
 
@@ -141,7 +143,7 @@ Each **Endpoint instance** establishes one long-lived QUIC connection per effect
 4. Validate the Relay certificate for that **Relay address**'s **Relay hostname**, using either system trust (default) or root `ca-file` / `--ca-file` with an exclusive PEM trust bundle.
 5. Present a certificate built in memory from the Endpoint `identity-key`. The Relay accepts only an ECDSA P-256 public key with an uncompressed point and the `ecdsa_secp256r1_sha256` signature scheme, and authenticates one of the Tunnel's pinned `allow-hosts` values from that public key.
 6. Exchange HTTP/3 SETTINGS with Extended CONNECT, WebTransport and H3 Datagrams enabled (see [WebTransport session](#webtransport-session)). No Runewarp-specific SETTINGS marker is sent or required.
-7. Send one Extended CONNECT to `https://<Relay hostname>/v1/tunnel`. Once the Relay accepts, open the [Tunnel control stream](#tunnel-control-stream) and wait for the first valid snapshot. Only then reserve permits, offer Visitor credit and return a successful connection attempt. A failed negotiation, CONNECT or gate is an ordinary attempt failure under the same retry policy. Static Endpoint readiness and Managed Endpoint assignment convergence count only connections that passed the gate.
+7. Send one Extended CONNECT to `https://<Relay hostname>/v1/tunnel` offering the WebTransport subprotocol `runewarp-tunnel.1`. Once the Relay accepts and selects it, open the [Tunnel control stream](#tunnel-control-stream), wait for the first valid snapshot and [join](#joining). Only after `joined` reserve permits, offer any Visitor credit and return a successful connection attempt. A failed negotiation, CONNECT, contract or join is an ordinary attempt failure under the same retry policy. Static Endpoint readiness and Managed Endpoint assignment convergence count only joined connections.
 
 Rules:
 
@@ -155,7 +157,7 @@ Rules:
 - every worker attempt loads the selected system or exclusive-CA trust roots and the Endpoint certificate/key once before dialing any address; exclusive-CA mode never loads or combines system roots, and missing or invalid local material fails at once instead of retrying per address
 - fatal local errors short-circuit, per-address transport errors advance to the next candidate, and when every candidate fails the reported retryable outcome prefers unauthorized and wrong-generation errors over transport errors while listing the addresses tried; successful connections log the winning socket address
 - QUIC handshakes time out after **10 seconds** on both sides (as the overall selection budget for raced Endpoint attempts)
-- after the QUIC handshake, each peer allows one absolute **60-second** establishment window: SETTINGS, CONNECT, the control stream and its kind on the Relay, and the same through the first valid snapshot on the Endpoint. Expiry closes the connection with session code `0` before any Visitor credit. The Relay holds its handshake admission permit until establishment ends, then registers the connection
+- after the QUIC handshake, each peer allows one absolute **60-second** establishment window: SETTINGS, CONNECT, the control stream and its kind, the first snapshot, `join` and `joined`. Expiry closes the connection with session code `0` before any Visitor credit. The Relay holds its handshake admission permit until it writes `joined`, then registers the connection
 - idle timeout is **60 seconds**
 - only the Endpoint sends QUIC keepalive pings, every **20 seconds**
 - both peers bound CONNECT request and response header sections at **16 KiB**: the Relay creates no session for an oversized request, and the Endpoint fails establishment on an oversized response without offering credit
@@ -165,7 +167,9 @@ Rules:
 
 Both peers run WebTransport over HTTP/3 with `web-transport-quinn` ([ADR 0017](adr/0017-web-transport-quinn-stack.md)). Each advertises Extended CONNECT, H3 Datagrams and one WebTransport session under both the draft-07 identifier (`0xc671706a`) and the earlier draft-02 identifiers, and accepts a peer that enables WebTransport either way: a draft-02-only peer gets a session. The Extended CONNECT token is `webtransport` and the bidirectional stream signal is `0x41`. The connection requires the existing pinned Endpoint-identity mTLS; the session grants no additional identity or Public-hostname authority.
 
-The CONNECT uses stream `0`, so the session ID is `0`, and stays open for the connection's lifetime. It targets `https://<Relay hostname>/v1/tunnel`. The Relay compares only the host with its Relay hostname and ignores the port, so NAT and port mapping cannot cause false mismatches. Another host or path gets a bodyless `404`, and the Relay closes the connection: one connection carries one CONNECT, so the Endpoint retries on a new connection. A request that is not a WebTransport CONNECT, such as an ordinary `GET`, fails establishment and closes the connection. Requested subprotocols are not negotiated.
+The CONNECT uses stream `0`, so the session ID is `0`, and stays open for the connection's lifetime. It targets `https://<Relay hostname>/v1/tunnel`. The Relay compares only the host with its Relay hostname and ignores the port, so NAT and port mapping cannot cause false mismatches. Another host or path gets a bodyless `404`, and the Relay closes the connection: one connection carries one CONNECT, so the Endpoint retries on a new connection. A request that is not a WebTransport CONNECT, such as an ordinary `GET`, fails establishment and closes the connection.
+
+The CONNECT must offer the WebTransport subprotocol `runewarp-tunnel.1` and the `200` response must select exactly that value. This marker names the Tunnel contract. The Relay answers a request without it with `400` and closes the connection. The Endpoint fails establishment on a response that selects nothing or anything else, before it opens the control stream, so a Relay that predates the contract can never register it. There is no second choice, no downgrade and no custom ALPN. A later incompatible Tunnel change needs its own coordinated cutover and a new marker ([ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md)).
 
 Every bidirectional stream after CONNECT starts with the WebTransport header (`0x41`, session ID `0`) and then one QUIC varint **stream kind**:
 
@@ -179,7 +183,9 @@ Every bidirectional stream after CONNECT starts with the WebTransport header (`0
 - a stream with a wrong or truncated WebTransport header is stopped with STOP_SENDING and finished, and is never delivered
 - the Relay opens bidirectional streams only for kinds that consume Visitor credit; every other Relay signal goes on the control stream
 
-Runewarp sends no datagrams. H3 Datagram SETTINGS reserve the capability for later Public QUIC work. When datagrams are used, the payload after the quarter stream ID starts with one varint context ID. Each Tunnel connection has one context namespace, the Relay allocates every ID and announces it on the control stream before use, ID `0` is reserved, and datagrams with an unknown or retired ID are dropped silently.
+Datagrams carry [Endpoint links](#endpoint-links). The payload after the quarter stream ID is one QUIC varint context ID followed by exactly one opaque packet. Each Tunnel connection has one context namespace. The Relay allocates every ID from `1` to `2^30 - 1` in announcement order, announces it on the control stream before use and never reuses one. ID `0` is reserved. Rejected and stale offers advance the high-water mark too. A connection that has issued the last ID opens no further contexts. Datagrams that are unknown, still pending, retired, malformed or too large are counted and dropped. Nothing is fragmented, buffered or retried.
+
+One dispatcher task per connection reads every datagram. One pacer per sending Tunnel connection limits everything it sends on every context, independently at the Endpoint and at the Relay: 80% of the congestion window per RTT, saved up to one window (at least 13 KiB, at most the 64 KiB Quinn send buffer). Once that much waits in the send buffer, nothing joins it until the buffer is empty. Excess drops without blocking streams or the control stream. The congestion window keeps growing while a connection uses half of it, though the pacer never fills it. On the Relay the dispatcher passes each packet straight to the other leg of its link, changing only the context ID. See the [pacing research](research/tunnel-datagram-pacing.md) for the measured basis.
 
 Session close codes are `0` for every orderly close and `1` for a protocol error, each with a short ASCII reason for logs. Every stream reset uses code `0`. The crate carries a session close in a CLOSE_WEBTRANSPORT_SESSION capsule and in the QUIC application close, mapped into the HTTP/3 error space (`0` maps to `0x52e4a40fa8db`). A failed establishment closes QUIC at once, so its code can arrive in the mapped QUIC close alone; peers read the same code from either. No peer acts on a received code. A close capsule or CONNECT stream end observed by either peer closes the whole Tunnel connection; the Endpoint's address worker reconnects, and no session is reopened on an existing connection. Connection loss ends the session, and Authorization revocation closes the connection at once with code `0`.
 
@@ -209,12 +215,21 @@ This is a bounded best-effort mitigation, not a transport fix. A transport free 
 
 ## Tunnel control stream
 
-All Tunnel signaling runs on one **Tunnel control stream** inside the WebTransport session: kind `0x00`, opened by the Endpoint as its first stream after CONNECT. The Endpoint sends nothing first. The Relay admits the connection as soon as the control stream opens, then writes its first snapshot. There are no ordinary HTTP/3 requests and no HTTP/3 GOAWAY.
+All Tunnel signaling runs on one **Tunnel control stream** inside the WebTransport session: kind `0x00`, opened by the Endpoint as its first stream after CONNECT. The Endpoint sends nothing until the first snapshot. The Relay writes that snapshot as soon as the control stream opens, then waits for [`join`](#joining). There are no ordinary HTTP/3 requests and no HTTP/3 GOAWAY.
 
-Messages are JSON Lines: one compact JSON object with a `type` field on each LF-terminated line. A line is at most **4 KiB** including its LF. Unknown types and unknown fields are ignored, including before the first snapshot. Messages are small and rare, so the Visitor hot path stays binary.
+Messages are JSON Lines: one compact JSON object with a `type` field on each LF-terminated line. A line is at most **4 KiB** including its LF. Unknown types and unknown fields are ignored, including before the first snapshot. A known message must carry every field it requires. Writes are serialized, queued work is bounded and terminal writes are reserved. A peer that cannot finish a partial line closes the connection. Messages are small, so the Visitor hot path stays binary.
 
 ```text
 {"type":"snapshot","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","replacement_generation":"01928f3e-9c1d-7fed-9cba-9876543210fe"}
+{"type":"join","generation":"01928f3e-7b6a-7c3d-8e4f-0123456789ab","visitor":true,"peer":true}
+{"type":"joined","visitor":true,"peer":false}
+{"type":"grants","visitor":true,"peer":true}
+{"type":"open","request":1,"target":"rw1…","timeout_ms":2500}
+{"type":"offer","context":7,"caller":"rw1…"}
+{"type":"accept","context":7}
+{"type":"opened","request":1,"context":3}
+{"type":"failed","request":2,"reason":"unavailable"}
+{"type":"too_small","context":3}
 {"type":"withdraw"}
 {"type":"drain"}
 ```
@@ -222,6 +237,15 @@ Messages are JSON Lines: one compact JSON object with a `type` field on each LF-
 | Message | Sender | Meaning |
 | --- | --- | --- |
 | `snapshot` | Relay | The Relay's full current state |
+| `join` | Endpoint | The generation it read and what it offers to host: `visitor` (Visitor TCP streams) and `peer` (links from other Endpoints). See [Joining](#joining) |
+| `joined` | Relay | What the Relay accepted of the offer under current grants |
+| `grants` | Relay | What the key is granted after a policy change that alters it |
+| `open`, `cancel` | Endpoint (caller) | Ask for a link to an exact `target` within `timeout_ms`, or give up on `request`. See [Endpoint links](#endpoint-links) |
+| `opened`, `failed` | Relay | The link runs on `context`, or there is none and why |
+| `offer` | Relay | Ask the host to take a link from `caller` on `context` |
+| `accept`, `reject` | Endpoint (host) | Answer an `offer` |
+| `close` | Either | End a link's context. Idempotent |
+| `too_small` | Relay | A packet this Endpoint sent on `context` was too large for the other leg |
 | `drain` | Relay | Local Visitor work on this connection is done: [Relay drain](#stream-lifecycle) or [withdrawal](#placement-withdrawal) confirmation |
 | `withdraw` | Endpoint | [Placement withdrawal](#placement-withdrawal) |
 
@@ -231,7 +255,18 @@ The Relay writes the first snapshot, then a new full snapshot whenever the adver
 
 Static Relays never send a hint. In Managed mode, Control supplies the hint in the Relay input; a value equal to the Relay's own generation is not advertised (see [`managed.md`](managed.md#relay-input)). An Endpoint acts on a hint by opening a candidate connection; see [candidate Tunnel connections](#candidate-tunnel-connections).
 
-The Endpoint offers zero Visitor credit until it receives a valid first snapshot; credit is the placement gate. After that, either peer closes the whole connection with session code `1` when the control stream it reads ends, resets or fails, or carries a line over 4 KiB, a truncated or malformed line, a changed generation, or a known message from the wrong sender. There is no resubscribe. There is no application keepalive, silence timeout or blocked-write cancel: a silent control stream keeps the connection, and the Endpoint's QUIC keepalive and the idle timeout cover liveness. A Relay application that hangs while its QUIC stack still answers pings goes undetected.
+The Endpoint offers zero Visitor credit until `joined` grants it the Visitor role; credit is the placement gate. After that, either peer closes the whole connection with session code `1` when the control stream it reads ends, resets or fails, or carries a line over 4 KiB, a truncated or malformed line, a changed generation, or a known message from the wrong sender. There is no resubscribe. There is no application keepalive, silence timeout or blocked-write cancel: a silent control stream keeps the connection, and the Endpoint's QUIC keepalive and the idle timeout cover liveness. A Relay application that hangs while its QUIC stack still answers pings goes undetected.
+
+## Joining
+
+A Tunnel connection can host for its Endpoint identity's one **Tunnel**, call other Endpoints, or both. Each role needs its own explicit grant: the key in a Tunnel's `allow-hosts` to host, and in some Tunnel's `allow-peers` to call. A key with neither is refused at the handshake.
+
+1. After a valid first snapshot (and, for a [candidate](#candidate-tunnel-connections), the hinted generation), the Endpoint sends `join` with the generation it read and the roles it offers: `visitor` when it has a Service with Visitor hostnames, `peer` when it has a Service with `allow-peers`. `runewarp connect` offers neither.
+2. The Relay checks the generation, narrows the offer to the key's current grants, reserves a session slot and Tunnel pool membership, and writes `joined` with the effective roles. `joined` goes out ahead of any work on the wire. Until then the connection is not counted, placed on or reported, and the Endpoint reserves no Visitor credit. A connection offering `visitor` gets Visitor credit only if `joined` grants it, and a peer-only or caller-only connection never offers credit.
+3. A joined connection sends a new `join` when what its Endpoint hosts changes on a live reload. Roles it gains arrive with the new `joined`; roles it drops leave at once. An offer never grants authority by itself.
+4. When a policy change alters what the key is granted, the Relay sends `grants`. A role that went is gone at once, including its pending and committed work. A role that came needs a fresh `join` before anything is placed. A connection left with no role at all closes. Revoking one permission never closes a connection that keeps another role.
+
+The `join` and `joined` exchange runs inside the 60-second establishment window and holds the establishment permit. A missing, malformed or wrong-generation `join`, a `join` before the first snapshot, or a join that loses its authorization before `joined` is written fails establishment. The [admission limits](#relay-admission-and-overload) count every joined connection, caller-only included, against one session budget, and a reconnect can fail at saturation. Nothing is evicted or reserved by role.
 
 ## Placement withdrawal
 
@@ -300,13 +335,66 @@ Notes:
 - when `[acme]` is configured in `config.toml` (or `run --acme` supplies it), `acme-tls/1` challenge connections for the **Public hostnames** of Terminate-mode Services without their own files arrive through the Relay's normal Visitor routing path and are handled by the Endpoint's ACME resolver alongside regular TLS connections for those hostnames
 - Endpoint ACME challenge success is logged as soon as the TLS handshake completes. Best-effort shutdown and drain have a separate **5-second** bound; a validator reset or teardown timeout does not change that success.
 
+## Endpoint links
+
+An **Endpoint link** is an encrypted QUIC connection from one Endpoint instance (the caller) to one exact Endpoint identity (the host) through one Relay instance. The Relay pairs a datagram context on each leg and forwards packets it cannot read. There is no stitching across Relays and no direct path.
+
+### Setup on the Relay
+
+1. The caller sends `open` with a request ID of its own, the exact target identity and the time it has left in milliseconds. It never sends an absolute clock. Request IDs are monotonic per connection and run up to `2^53 - 1`.
+2. The Relay requires a joined caller connection and an explicit current grant: the caller's key in the `allow-peers` of the target's Tunnel. It then picks the least-active joined connection of that exact key with the `peer` role on the same Relay instance. Replicas of one key must be interchangeable. An unknown, denied and offline target all get the same `failed` with `unavailable`. Only an authorized caller can learn `busy` or `too_small`.
+3. The Relay takes a link permit and a setup permit before allocating anything, sends `offer` with a fresh context and the caller's identity to the host, and waits for `accept` or `reject`. With a second eligible replica it keeps half its budget for one alternative when the first offer times out. A timed-out replica stays suspect until it carries fresh traffic.
+4. On `accept` the Relay rechecks both connections, the grant and every limit, commits the paired contexts and their charges, and sends `opened` with the caller's context. Anything else sends `failed` with `unavailable`, `busy`, `too_small`, `timeout` or `cancelled`. An unknown reason from a newer peer reads as `unavailable`.
+5. `cancel` may cross `opened`, and `close` is idempotent. Late answers are retired without leaking charges. Withdrawal, drain and revocation stop pending setups and detach committed links in the same policy step. Packets already submitted cannot be recalled.
+
+| Link work | Limit |
+| --- | ---: |
+| Link setups in flight on the Relay | `min(256, ceil(P/16), max(0, P-1))` for P pending stream-open permits, plus one shared pending stream-open permit each |
+| Committed links per Relay | **16,384** |
+| Links one caller connection holds | **64** |
+| Contexts one host connection holds | **1,024** |
+| Link handshakes one Endpoint instance runs at once | **256** |
+| Flows per link | **256** |
+| UDP conversations per Forward | **64** |
+
+### Inside the link
+
+Every link of one Endpoint instance shares one Quinn endpoint, with one virtual peer per link. The link runs QUIC with TLS 1.3, X25519MLKEM768 only, no SNI and no 0-RTT. Both ends present their Endpoint identity certificate. The caller accepts only the key it resolved and the host only the caller the Relay announced. A mismatch is terminal before any flow or backend contact, and the caller never retries it elsewhere. Inside, the caller sends one WebTransport CONNECT to `/v1/link` and needs a `200`. The link uses Cubic, a 5-second keepalive and a 20-second transport idle timeout, and closes after **60 seconds** with no application traffic.
+
+### Size checks
+
+A link must carry an intact 1,200-byte UDP message in each direction, even when it only carries TCP. That needs an inner QUIC packet of **1,247 bytes**: 1,200 bytes of message, 8 bytes of flow ID, 1 inner session byte and 38 bytes of measured inner QUIC overhead. The outer context adds up to 4 more. Every inner packet that could carry a full-size datagram crosses padded to exactly 1,247 bytes, so a proof at that size holds for every flow.
+
+- Inner datagram prefix `0` is reserved for size checks. Each end sends a padded, encrypted challenge with a nonce and gets a small response with that nonce. A smaller packet, such as a keepalive, proves nothing, and a response is never answered.
+- A link takes flows only once its own challenge came back and the other end said it is ready. Before then a known inadequate path gets `too_small` and anything else ends at the setup deadline.
+- On an active link each end checks again 80–95% of 5 seconds after its last proof, so checks spread out. A challenge left unanswered for 1 second, a local send limit below 1,247 bytes or a Relay `too_small` notice starts one **5-second** recovery deadline. New flows stop at once. A recovering end tells the other, which proves its own direction again too. Duplicate signals never extend the deadline. Without fresh proof both ways by then, the link is retired and its flows fail. Detection takes at most 6 seconds after a silent shrink, so a link recovers or retires within 11 seconds.
+- Each end numbers its challenges and recoveries, ignores stale ones and keeps one outstanding challenge per direction. When the other end answers that it is not ready yet, an end asks again at once up to twice in a row, so a new link is ready after round trips rather than waits, and then at least 100 ms apart.
+- The Relay sends `too_small` for a context at most once a second when a packet does not fit the other leg.
+
+On a minimum 1,280-byte IPv6 path the outer Tunnel carries about 1,232 bytes of UDP payload, which cannot hold even a padded inner Initial. Links, including SSH-only ones, fail there with `too_small` or a timeout, while Visitor TCP on the same Tunnel connection keeps working.
+
+### Flows
+
+Only the caller opens flows. Each flow is one bidirectional WebTransport stream that starts with one transport byte (`0` TCP, `1` UDP), one length byte and the Service name. The caller may send data right after the header. The host checks the Service name, its transport and its `allow-peers` before contacting a backend, and answers an unknown Service, a denied caller and a missing transport with the same stream reset, code `1`.
+
+- **TCP** carries raw bytes with independent FINs in each direction.
+- **UDP** uses the stream for the conversation's lifetime. Each message is a link datagram prefixed with the stream's full 8-byte ID. A conversation is one source address and port on one Forward, with its own flow and its own backend socket. The first message goes out once, 5 ms after the header, without waiting for an acknowledgement. QUIC sends datagrams ahead of stream data, so without that pause the message would nearly always overtake its header. It still can on the way, in which case the host drops it. Further messages from that source drop until the flow is ready. Early, unknown, late and oversized packets are counted and dropped, never buffered or replayed. Conversations end after 60 seconds idle.
+
+Loss of the Tunnel connection, its control stream or the link ends every flow on it: TCP resets, UDP conversations end and mappings are released. Nothing replays. A new flow may set up a new link to the same key, through any joined Relay, within its own setup budget.
+
+### Choosing a Relay
+
+`runewarp run` reuses a ready link to the same key on a joined, unsealed connection first, and coalesces concurrent setups to one key. A new link snapshots the joined connections once in assignment order (Control's order in Managed mode, configuration order in Static mode, primary before any replacement) and tries each Relay instance at most once. It skips Retiring addresses and connections that lost eligibility. One absolute **5-second** budget starts at local demand and covers every attempt. When another Relay remains, an attempt gets at most half the time left. `unavailable`, `busy`, `too_small`, `timeout` and a lost connection move on to the next Relay. A key mismatch, a Service refusal or a flow already sent never retries.
+
+`runewarp connect` dials instead of reusing a daemon's connections. It resolves the target once, then tries the assigned Relay addresses in order, one at a time: dial, join as a caller only, set up the link. A retryable failure closes that attempt before the next address. Each side of a new connection finds its own path size, so a `too_small` from the Relay is asked again every 100 ms until the attempt ends. The 5-second budget starts before the first dial and covers every dial, join and setup, under the same half rule. It never shuffles, overlaps attempts or starts a replacement. An address that leaves the assignment is skipped or abandoned, and a changed pin ends the call. Once a link is ready, its one Tunnel connection carries the single flow and closes on exit. An empty or exhausted list exits nonzero.
+
 ## Stream lifecycle
 
 Every Visitor stream begins its Relay-to-Endpoint bytes with a regenerated PROXY protocol v2 header containing the canonical Visitor TCP source and original destination. The Endpoint validates and consumes it before parsing the Visitor ClientHello; original TLS bytes follow immediately. Invalid metadata rejects only that stream.
 
 One internal Tunnel-framing module owns this ordering for Relay encoding and Endpoint decoding. **Backend PROXY v2 emission** is separate and independently controlled per Service.
 
-Tunnel connections support only ALPN `h3`. There is no fallback or dual protocol. Both peers require the in-session control stream at `/v1/tunnel`; operators must upgrade Endpoints and Relays together. A new Endpoint gets `404` at once from an older Relay, and an older Endpoint's first request, an ordinary `GET`, fails establishment on a new Relay. Old `runewarp/1` binaries are incompatible in both directions.
+Tunnel connections support only ALPN `h3`. There is no fallback or dual protocol. Both peers require the `runewarp-tunnel.1` subprotocol and the join on `/v1/tunnel`, so operators must upgrade Endpoints and Relays together ([upgrade guide](upgrading-v0.3-to-v0.4.md)). A new Endpoint fails establishment against an older Relay, which selects no subprotocol, before it opens the control stream. An older Endpoint offers none and gets `400` from a new Relay. Old `runewarp/1` binaries are incompatible in both directions.
 
 Runewarp uses symmetric close behavior:
 
@@ -362,7 +450,7 @@ When more than one authenticated connection is live for the same **Tunnel** on o
 
 ## Managed-session Control protocol
 
-In **Managed mode**, each **Relay instance** or **Endpoint instance** opens one mutually authenticated HTTP/2 **Managed session** to the configured **Control address**: one role-specific SSE downlink (`GET /v1/relay/events` or `GET /v1/endpoint/events`) plus full **Managed state documents** (`PUT /v1/relay/state` or `PUT /v1/endpoint/state`) on the same connection, sent after each successfully handled snapshot and when a reported fact changes, at most once per second. The downlink requires one canonical UUIDv7 `runewarp-session-id` response header, echoed on every state PUT for that downlink. Invalid or missing IDs fail the connection before snapshot acceptance. The downlink follows the [SSE profile](sse.md).
+In **Managed mode**, each **Relay instance** or **Endpoint instance** opens one mutually authenticated HTTP/2 **Managed session** to the configured **Control address**: one role-specific SSE downlink (`GET /v1/relay/events` or `GET /v1/endpoint/events`) plus full **Managed state documents** (`PUT /v1/relay/state` or `PUT /v1/endpoint/state`) on the same connection, sent after each successfully handled snapshot and when a reported fact changes, at most once per second. The downlink requires one canonical UUIDv7 `runewarp-session-id` response header, echoed on every state PUT for that downlink. Invalid or missing IDs fail the connection before snapshot acceptance. The events request and its success response each carry exactly one `runewarp-contract: 1` header. An absent, repeated or different value on either side fails the session before admission or any apply, and state PUTs are checked against that admitted downlink. The downlink follows the [SSE profile](sse.md).
 
 The 60-second first-snapshot/silence windows and Tunnel reconnect backoff apply as documented in [`managed.md`](managed.md). Quiet SSE downlinks use Control-owned comment keepalives; Core sends no periodic state heartbeat. That document is the canonical Core contract for endpoints, SSE framing, input schemas, revision semantics, Managed state documents, Managed drain, Relay authorization, Endpoint assignment/Retiring, failure taxonomy, wire examples, and Control interoperability.
 
@@ -378,4 +466,7 @@ The 60-second first-snapshot/silence windows and Tunnel reconnect backoff apply 
 - the runtime does not validate cross-side hostname coverage under **Hostname mirroring**
 - there is no pre-flight **Local backend** health check
 - multiple Endpoint instances across different Tunnels are supported
+- one Tunnel connection carries Visitor streams, hosted links and the links its own Endpoint calls, as its join allows
+- a link joins two connections on one Relay instance and carries one caller's flows to one exact key; flows never move between links or Relays
+- a Forward's pinned key never changes silently during a process lifetime ([configuration](configuration.md#endpoint-reload))
 - orderly runtime shutdown offers a bounded graceful-drain opportunity but does not guarantee stream completion or migration

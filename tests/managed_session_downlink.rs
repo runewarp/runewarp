@@ -385,6 +385,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
+                .header("runewarp-contract", "1")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -404,6 +405,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
+                .header("runewarp-contract", "1")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -415,6 +417,7 @@ async fn handle_request(
             .status(StatusCode::FOUND)
             .header(LOCATION, REDIRECT_TARGET)
             .header(CONTENT_TYPE, "text/event-stream")
+            .header("runewarp-contract", "1")
             .header(
                 "runewarp-session-id",
                 "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -436,6 +439,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
+                .header("runewarp-contract", "1")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -453,7 +457,8 @@ async fn handle_request(
             });
             let mut response = Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "text/event-stream");
+                .header(CONTENT_TYPE, "text/event-stream")
+                .header("runewarp-contract", "1");
             let ids = match behavior {
                 SseBehavior::SessionHeaders(ids) => ids,
                 _ => &["01928f3e-7b6a-7c3d-8e4f-0123456789ab"][..],
@@ -999,13 +1004,14 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
     .expect("fixture should receive the SSE request before time is paused");
 
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(40)).await;
+    // A second past the fixture's delay, whose timer rounds up to the next millisecond.
+    tokio::time::advance(Duration::from_secs(41)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(fixture.metrics.concurrent_sse.load(Ordering::SeqCst), 1);
 
-    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }

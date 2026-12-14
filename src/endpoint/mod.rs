@@ -3,15 +3,11 @@ mod address_controller;
 mod address_worker;
 mod assignment_convergence;
 mod config_reload;
-#[cfg(test)]
 pub(crate) mod connect;
 pub(crate) mod dial;
-#[cfg(test)]
 pub(crate) mod forwarding;
-#[cfg(test)]
 pub(crate) mod links;
 mod managed_adapter;
-#[cfg(test)]
 pub(crate) mod peer;
 mod service;
 mod stream_limits;
@@ -42,6 +38,7 @@ pub(crate) use address_worker::{
 pub use assignment_convergence::EndpointAssignmentConvergence;
 pub(crate) use config_reload::EndpointConfigReloader;
 pub use managed_adapter::EndpointAssignmentAdapter;
+pub(crate) use tunnel_attempt::display_relay_address;
 pub use tunnel_attempt::{
     EndpointTunnelAttempt, TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd,
     TunnelConnectionRun,
@@ -114,6 +111,8 @@ pub struct Endpoint {
     endpoint: quinn::Endpoint,
     connection: EndpointTunnel,
     tunnel_stream_handler: TunnelConnectionStreamHandler,
+    /// Where this connection calls and hosts peers, and the Relay address it was dialed for.
+    forwarding: Option<(Arc<forwarding::Forwarding>, crate::RelayAddress)>,
 }
 
 #[derive(Debug)]
@@ -274,8 +273,17 @@ impl Endpoint {
         services: LiveServices,
         stream_budget: Arc<EndpointStreamBudget>,
         expected_generation: Option<RelayRuntimeGeneration>,
+        forwarding: Option<(Arc<forwarding::Forwarding>, crate::RelayAddress)>,
     ) -> Result<Self, EndpointConnectError> {
         let endpoint_guard = ClosingEndpointGuard::new(endpoint);
+        // Without peers a connection hosts Visitors only.
+        let offer = forwarding.as_ref().map_or(
+            crate::tunnel::Availability {
+                visitor: true,
+                peer: false,
+            },
+            |(forwarding, _)| forwarding.offer(),
+        );
         let connection = EndpointTunnel::establish_with_budget_observer(
             connection,
             hostname,
@@ -291,6 +299,7 @@ impl Endpoint {
                 })
             },
             stream_budget.metrics().credit_gauges(),
+            offer,
             expected_generation,
         )
         .await
@@ -306,6 +315,7 @@ impl Endpoint {
             endpoint,
             connection,
             tunnel_stream_handler,
+            forwarding,
         })
     }
 
@@ -344,6 +354,7 @@ impl Endpoint {
             services,
             stream_budget,
             expected_generation,
+            None,
         )
         .await
     }
@@ -362,11 +373,13 @@ impl Endpoint {
         self.connection.replacement_hint()
     }
 
-    pub async fn run(mut self) -> Result<(), quinn::ConnectionError> {
-        while let Some(stream) = self.connection.accept_tunnel_stream().await {
-            spawn_stream_handler(&self.tunnel_stream_handler, &self.connection, stream);
-        }
-        Err(self.connection.closed().await)
+    /// Run until the connection closes.
+    pub async fn run(self) -> Result<(), quinn::ConnectionError> {
+        let never = OrderlyShutdown::new(
+            std::time::Duration::ZERO,
+            crate::relay::QUIC_CLOSE_FLUSH_DURATION,
+        );
+        self.run_with_shutdown(&never).await.map(|_| ())
     }
 
     /// Run until `shutdown_signal`, then close at once in either mode.
@@ -406,10 +419,18 @@ impl Endpoint {
         mut self,
         shutdown: &OrderlyShutdown,
     ) -> Result<Option<WithdrawalOutcome>, quinn::ConnectionError> {
-        run_tunnel(&mut self.connection, shutdown, |connection, stream| {
-            spawn_stream_handler(&self.tunnel_stream_handler, connection, stream);
-        })
-        .await
+        let handler = &self.tunnel_stream_handler;
+        let on_visitor = |connection: &EndpointTunnel, stream| {
+            spawn_stream_handler(handler, connection, stream);
+        };
+        match self.forwarding.take() {
+            Some((forwarding, address)) => {
+                forwarding
+                    .run(address, &mut self.connection, shutdown, on_visitor)
+                    .await
+            }
+            None => run_tunnel(&mut self.connection, shutdown, on_visitor).await,
+        }
     }
 }
 

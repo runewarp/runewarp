@@ -106,12 +106,9 @@ struct Shared {
     /// Published once a `withdraw` commits. Placement commitment reads it under the same lock,
     /// so a Visitor either commits before withdrawal or is never placed.
     withdrawn: watch::Sender<bool>,
-    #[cfg(test)]
     contexts: Arc<super::datagrams::Contexts>,
-    /// Present on a connection accepted under the Tunnel contract, which carries no work until
-    /// it has joined.
-    #[cfg(test)]
-    join: Option<super::join::RelayJoin>,
+    /// The connection carries no work until it has joined.
+    join: super::join::RelayJoin,
     /// Completed control-line writes, so tests can witness a blocked write.
     #[cfg(test)]
     control_writes: std::sync::atomic::AtomicUsize,
@@ -121,17 +118,13 @@ impl Shared {
     /// Refuse new placement for good.
     fn seal(&self) {
         // Contexts first: nothing lands after a caller sees the seal.
-        #[cfg(test)]
         self.contexts.seal();
         self.sealed.send_replace(true);
     }
 
     /// The next line behind the snapshots: the join acknowledgement first, then context lines.
-    #[cfg(test)]
     async fn work_line(&self) -> ControlMessage {
-        let Some(join) = &self.join else {
-            return ControlMessage::Context(self.contexts.next_line().await);
-        };
+        let join = &self.join;
         if let Some(effective) = join.acknowledgement().await {
             return ControlMessage::Joined(effective);
         }
@@ -146,8 +139,10 @@ impl Shared {
 }
 
 impl RelayTunnel {
-    /// Accept the WebTransport session and Tunnel control stream on an authenticated Tunnel
-    /// connection whose snapshots follow `events`. CONNECT must target `relay_hostname`.
+    /// Accept the WebTransport session, Tunnel control stream and `join` on an authenticated
+    /// Tunnel connection whose snapshots follow `events`, and admit everything the Endpoint
+    /// offers. CONNECT must target `relay_hostname`. A Relay runtime admits through its policy
+    /// instead; this serves a single connection whose TLS admission is its only policy.
     pub async fn establish(
         connection: quinn::Connection,
         relay_hostname: RelayHostname,
@@ -163,21 +158,16 @@ impl RelayTunnel {
         events: impl Into<RelayTunnelEvents>,
         timing: TunnelTiming,
     ) -> Result<Self, TunnelError> {
-        Self::establish_by(
-            connection,
-            relay_hostname,
-            events.into(),
-            timing,
-            Instant::now() + timing.initial_state_deadline,
-            #[cfg(test)]
-            false,
-        )
-        .await
+        let joining =
+            Self::accept_join_with_timing(connection, relay_hostname, events, timing).await?;
+        joining.tunnel.admit(joining.offered);
+        joining.joined().await?;
+        Ok(joining.tunnel)
     }
 
     /// Accept a session under the exact Tunnel contract and wait for its valid `join`, all within
-    /// one absolute window that its admission then finishes.
-    #[cfg(test)]
+    /// one absolute window that its admission then finishes. CONNECT must target
+    /// `relay_hostname`, and the connection's snapshots follow `events`.
     pub(crate) async fn accept_join_with_timing(
         connection: quinn::Connection,
         relay_hostname: RelayHostname,
@@ -185,17 +175,10 @@ impl RelayTunnel {
         timing: TunnelTiming,
     ) -> Result<super::join::JoiningTunnel, TunnelError> {
         let deadline = Instant::now() + timing.initial_state_deadline;
-        Self::establish_by(
-            connection,
-            relay_hostname,
-            events.into(),
-            timing,
-            deadline,
-            true,
-        )
-        .await?
-        .offered(deadline)
-        .await
+        Self::establish_by(connection, relay_hostname, events.into(), timing, deadline)
+            .await?
+            .offered(deadline)
+            .await
     }
 
     /// `deadline` is absolute and covers SETTINGS, CONNECT, the control stream and its kind. The
@@ -206,28 +189,21 @@ impl RelayTunnel {
         events: RelayTunnelEvents,
         timing: TunnelTiming,
         deadline: Instant,
-        #[cfg(test)] contract: bool,
     ) -> Result<Self, TunnelError> {
         let endpoint_identity =
             peer_endpoint_identity(&connection).ok_or(TunnelError::MissingEndpointIdentity)?;
-        let accepted = timeout_at(
-            deadline,
-            accept_control(
-                &connection,
-                &relay_hostname,
-                #[cfg(test)]
-                contract,
-            ),
-        )
-        .await;
+        let accepted = timeout_at(deadline, accept_control(&connection, &relay_hostname)).await;
         let (session, control_send, control_recv) = match accepted {
             Ok(Ok(accepted)) => accepted,
             Ok(Err(error)) => {
-                if let Some(error) = connection.close_reason() {
+                // A refused Endpoint may close first. The refusal is still why.
+                if !matches!(error, TunnelError::WrongContract)
+                    && let Some(error) = connection.close_reason()
+                {
                     return Err(TunnelError::Transport(error));
                 }
                 let code = match error {
-                    TunnelError::Incompatible(_) => CLOSE_PROTOCOL,
+                    TunnelError::WrongContract | TunnelError::Incompatible(_) => CLOSE_PROTOCOL,
                     _ => CLOSE_ORDERLY,
                 };
                 close_connection(&connection, code, b"tunnel establishment failed");
@@ -246,7 +222,6 @@ impl RelayTunnel {
         let visitor_work = Arc::new(watch::Sender::new(0));
         let shared = Arc::new(Shared {
             sealed: watch::Sender::new(false),
-            #[cfg(test)]
             contexts: super::datagrams::Contexts::relay(
                 connection.clone(),
                 session.clone(),
@@ -254,8 +229,7 @@ impl RelayTunnel {
             ),
             visitor_work,
             withdrawn: watch::Sender::new(false),
-            #[cfg(test)]
-            join: contract.then(super::join::RelayJoin::new),
+            join: super::join::RelayJoin::new(),
             #[cfg(test)]
             control_writes: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -296,11 +270,7 @@ impl RelayTunnel {
     /// its control stream, the point at which it can offer Visitor credit after the first
     /// snapshot. Managed Relays report these connections.
     pub(crate) fn has_open_session(&self) -> bool {
-        #[cfg(test)]
-        if self.join_state().is_some() && !self.has_joined() {
-            return false;
-        }
-        self.connection.close_reason().is_none()
+        self.has_joined() && self.connection.close_reason().is_none()
     }
 
     /// Resolve when the connection closes, the only later change to [`Self::has_open_session`],
@@ -321,13 +291,10 @@ impl RelayTunnel {
     /// Withdrawal is permanent, so a withdrawn connection never regains eligibility, including
     /// across Authorization changes that move it to another Tunnel pool.
     pub fn accepts_visitors(&self) -> bool {
-        #[cfg(test)]
-        if let Some(join) = self.join_state()
-            && !join.joined().is_some_and(|effective| effective.visitor)
-        {
-            return false;
-        }
-        self.accepts_placement()
+        self.join_state()
+            .joined()
+            .is_some_and(|effective| effective.visitor)
+            && self.accepts_placement()
     }
 
     /// Whether the connection itself still takes new work, whatever it was admitted for.
@@ -418,15 +385,13 @@ impl RelayTunnel {
     }
 
     /// Datagram contexts on this connection.
-    #[cfg(test)]
     pub(crate) fn contexts(&self) -> Arc<super::datagrams::Contexts> {
         self.shared.contexts.clone()
     }
 
-    /// This connection's join, when it was accepted under the Tunnel contract.
-    #[cfg(test)]
-    pub(super) fn join_state(&self) -> Option<&super::join::RelayJoin> {
-        self.shared.join.as_ref()
+    /// This connection's join.
+    pub(super) fn join_state(&self) -> &super::join::RelayJoin {
+        &self.shared.join
     }
 
     /// Completed control-line writes on this connection.
@@ -481,7 +446,6 @@ impl Drop for RelayTunnel {
 async fn accept_control(
     connection: &quinn::Connection,
     relay_hostname: &RelayHostname,
-    #[cfg(test)] contract: bool,
 ) -> Result<(Session, VisitorSend, ControlReader), TunnelError> {
     let request = Request::accept(connection.clone())
         .await
@@ -491,17 +455,13 @@ async fn accept_control(
         let _ = request.reject(http::StatusCode::NOT_FOUND).await;
         return Err(TunnelError::WrongResource);
     }
-    let response = web_transport_quinn::proto::ConnectResponse::default();
-    #[cfg(test)]
-    let response = if contract {
-        if request.protocols != [super::join::TUNNEL_CONTRACT] {
-            let _ = request.reject(http::StatusCode::BAD_REQUEST).await;
-            return Err(TunnelError::Incompatible("tunnel-contract"));
-        }
-        response.with_protocol(super::join::TUNNEL_CONTRACT)
-    } else {
-        response
-    };
+    // Exactly the one contract, or nothing: no other offer and no second choice.
+    if request.protocols != [super::join::TUNNEL_CONTRACT] {
+        let _ = request.reject(http::StatusCode::BAD_REQUEST).await;
+        return Err(TunnelError::WrongContract);
+    }
+    let response = web_transport_quinn::proto::ConnectResponse::default()
+        .with_protocol(super::join::TUNNEL_CONTRACT);
     let session = request
         .respond(response)
         .await
@@ -548,7 +508,6 @@ async fn serve_connection(
     mut shutdown_requested: oneshot::Receiver<()>,
 ) {
     let ControlStream { send, mut recv } = control;
-    #[cfg(test)]
     let generation = events.relay_generation();
     let (drain, drain_queued) = watch::channel(false);
     let writer = write_control(send, events, drain_queued, &shared);
@@ -575,31 +534,24 @@ async fn serve_connection(
                 }
             }
             read = read_control(&mut recv, &mut line) => match read {
-                #[cfg(test)]
                 ControlRead::Message(ControlMessage::Join { generation: expected, offer }) => {
-                    // A connection without the contract predates `join` and ignores it.
-                    if let Some(join) = &shared.join {
-                        if expected != generation {
-                            break Some(&b"unexpected-generation"[..]);
-                        }
-                        if let Err(reason) = join.receive(offer) {
-                            break Some(reason.as_bytes());
-                        }
+                    if expected != generation {
+                        break Some(&b"unexpected-generation"[..]);
+                    }
+                    if let Err(reason) = shared.join.receive(offer) {
+                        break Some(reason.as_bytes());
                     }
                 }
-                #[cfg(test)]
                 ControlRead::Message(ControlMessage::Joined(_) | ControlMessage::Grants(_)) => {
                     break Some(&b"unexpected control message"[..]);
                 }
-                #[cfg(test)]
                 ControlRead::Message(ControlMessage::Withdraw | ControlMessage::Context(_))
-                    if shared.join.as_ref().is_some_and(|join| !join.is_admitted()) =>
+                    if !shared.join.is_admitted() =>
                 {
                     break Some(&b"unexpected control message"[..]);
                 }
                 ControlRead::Message(ControlMessage::Withdraw) if !withdrawn => {
                     withdrawn = true;
-                    #[cfg(test)]
                     shared.contexts.seal();
                     // Commit on receipt, serialized against placement commitment.
                     shared.withdrawn.send_replace(true);
@@ -608,7 +560,6 @@ async fn serve_connection(
                 ControlRead::Message(ControlMessage::Snapshot(_) | ControlMessage::Drain) => {
                     break Some(&b"unexpected control message"[..]);
                 }
-                #[cfg(test)]
                 ControlRead::Message(ControlMessage::Context(message)) => {
                     if let Err(reason) = shared.contexts.receive(message) {
                         break Some(reason.as_bytes());
@@ -651,7 +602,7 @@ async fn write_control(
     mut send: VisitorSend,
     events: RelayTunnelEvents,
     mut drain: watch::Receiver<bool>,
-    #[cfg_attr(not(test), allow(unused_variables))] shared: &Shared,
+    shared: &Shared,
 ) -> Result<(), web_transport_quinn::WriteError> {
     let mut snapshots = events.subscribe();
     let mut next = Some(ControlMessage::Snapshot(*snapshots.borrow_and_update()));
@@ -669,7 +620,6 @@ async fn write_control(
                         }
                     }
                 };
-                #[cfg(test)]
                 let next = async {
                     tokio::select! {
                         message = next => message,
@@ -684,9 +634,8 @@ async fn write_control(
         shared
             .control_writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        if let (ControlMessage::Joined(_), Some(join)) = (&message, &shared.join) {
-            join.acknowledged();
+        if let ControlMessage::Joined(_) = &message {
+            shared.join.acknowledged();
         }
         if message == ControlMessage::Drain {
             // Hold the send half: dropping it would FIN the control stream.

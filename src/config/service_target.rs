@@ -46,7 +46,6 @@ fn split_url(value: &str) -> Result<(Transport, &str), String> {
 }
 
 /// What one or two URLs name, by transport.
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ByTransport<T> {
     pub(crate) tcp: Option<T>,
@@ -54,7 +53,6 @@ pub(crate) struct ByTransport<T> {
 }
 
 /// Parses a Service's backends into `HOST:PORT`.
-#[cfg(test)]
 pub(crate) fn parse_backends(urls: &[String]) -> Result<ByTransport<String>, String> {
     parse_urls(urls, |value, address| {
         validate_host_port(value, address)?;
@@ -63,7 +61,6 @@ pub(crate) fn parse_backends(urls: &[String]) -> Result<ByTransport<String>, Str
 }
 
 /// Parses a Forward's listens.
-#[cfg(test)]
 pub(crate) fn parse_listens(urls: &[String]) -> Result<ByTransport<super::peers::Listen>, String> {
     use super::peers::Listen;
     parse_urls(urls, |value, address| {
@@ -82,7 +79,6 @@ pub(crate) fn parse_listens(urls: &[String]) -> Result<ByTransport<super::peers:
 
 /// At most one URL per transport, each address read by `parse` from the whole URL and its part
 /// after the scheme. Each error reads after the field name.
-#[cfg(test)]
 fn parse_urls<T>(
     urls: &[String],
     parse: impl Fn(&str, &str) -> Result<T, String>,

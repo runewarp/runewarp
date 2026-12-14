@@ -8,9 +8,7 @@ mod drain;
 mod http_redirect;
 #[cfg(test)]
 mod http_redirect_tests;
-#[cfg(test)]
 mod join;
-#[cfg(test)]
 mod links;
 mod managed_adapter;
 mod readiness;
@@ -38,7 +36,7 @@ use std::time::Duration;
 use self::drain::RelayDrain;
 use crate::metrics::{LabelValue as _, MetricsListener, RelayMetrics, TunnelRejectReason};
 use crate::trace_export::TracedStage;
-use crate::tunnel::{RelayRuntimeGeneration, RelayTunnel, RelayTunnelEvents};
+use crate::tunnel::{RelayRuntimeGeneration, RelayTunnelEvents};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
@@ -58,7 +56,7 @@ pub(crate) const ADMISSION_LIMIT_COUNT: usize = AdmissionLimit::ALL.len();
 use self::http_redirect::{HttpRedirectLimits, HttpRedirectListeners};
 use self::readiness::ReadinessGate;
 use self::reaped_tasks::{ReapedTasks, RelayTaskKind};
-use self::tunnel_router::{TunnelRegistrationOutcome, TunnelRouter};
+use self::tunnel_router::TunnelRouter;
 use self::visitor_stream::VisitorIntake;
 
 pub const QUIC_CLOSE_FLUSH_DURATION: Duration = Duration::from_millis(100);
@@ -1245,44 +1243,55 @@ async fn register_tunnel_connection(
             },
         )
         .await?;
-        // Establishment through the Endpoint's control stream has its own deadline.
-        RelayTunnel::establish(connection, relay_hostname, tunnel_events)
-            .await
-            .map(Arc::new)
-            .map_err(|error| (TunnelRejectReason::HandshakeFailed, error.to_string()))
+        if admission_policy.take_tunnel_handshake_failure_recovered() {
+            runtime_log::relay_admission_recovered("quic-handshake-failure");
+        }
+        Ok(connection)
     }
     .await;
-    drop(handshake_permit);
-    match handshake {
-        Ok(connection) => {
-            if admission_policy.take_tunnel_handshake_failure_recovered() {
-                runtime_log::relay_admission_recovered("quic-handshake-failure");
-            }
-            let rejected = match tunnel_router.register(connection).await {
-                TunnelRegistrationOutcome::Rejected(rejection) => {
-                    admission_policy.report_saturation(rejection);
-                    TunnelRejectReason::PoolFull
-                }
-                TunnelRegistrationOutcome::Registered => {
-                    admission_policy.report_recovery(&[
-                        AdmissionLimit::TunnelConnectionsGlobal,
-                        AdmissionLimit::TunnelConnectionsPerTunnel,
-                        AdmissionLimit::TunnelConnectionsPerIdentity,
-                    ]);
-                    return "accepted";
-                }
-                TunnelRegistrationOutcome::Closed => TunnelRejectReason::Shutdown,
-                TunnelRegistrationOutcome::Unmapped => TunnelRejectReason::Unauthorized,
-            };
-            metrics.tunnel_connection_rejected(rejected);
-            rejected.as_str()
-        }
+    let connection = match handshake {
+        Ok(connection) => connection,
         Err((reason, error)) => {
             metrics.tunnel_connection_rejected(reason);
             report_tunnel_handshake_failure(&admission_policy, &error);
-            reason.as_str()
+            return reason.as_str();
         }
-    }
+    };
+    // The join has its own deadline. The permit bounds establishment until it is acknowledged.
+    let joined = join::join_connection(
+        &tunnel_router,
+        &admission_policy,
+        connection,
+        relay_hostname,
+        tunnel_events,
+        crate::tunnel::TunnelTiming::default(),
+    )
+    .await;
+    drop(handshake_permit);
+    let rejected = match joined {
+        Ok(_) => {
+            admission_policy.report_recovery(&[
+                AdmissionLimit::TunnelConnectionsGlobal,
+                AdmissionLimit::TunnelConnectionsPerTunnel,
+                AdmissionLimit::TunnelConnectionsPerIdentity,
+            ]);
+            return "accepted";
+        }
+        Err(join::JoinRefusal::Saturated(rejection)) => {
+            admission_policy.report_saturation(rejection);
+            TunnelRejectReason::PoolFull
+        }
+        Err(join::JoinRefusal::ShuttingDown) => TunnelRejectReason::Shutdown,
+        #[cfg(test)]
+        Err(join::JoinRefusal::Handshake) => TunnelRejectReason::HandshakeFailed,
+        Err(join::JoinRefusal::Unauthorized) => TunnelRejectReason::Unauthorized,
+        Err(join::JoinRefusal::Failed(error)) => {
+            report_tunnel_handshake_failure(&admission_policy, &error.to_string());
+            TunnelRejectReason::HandshakeFailed
+        }
+    };
+    metrics.tunnel_connection_rejected(rejected);
+    rejected.as_str()
 }
 
 /// The cause a Relay logs for a failed Tunnel handshake.

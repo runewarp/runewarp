@@ -15,11 +15,13 @@ use crate::metrics::RelayMetrics;
 use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig};
 
 #[cfg(test)]
+use super::admission::AdmissionRejection;
+#[cfg(test)]
 use super::admission::RelayAdmissionLimits;
-use super::admission::{AdmissionRejection, TunnelConnectionAdmission};
+use super::admission::TunnelConnectionAdmission;
 use super::authorization::{
-    AuthorizationContinuity, AuthorizationSnapshot, AuthorizationState, PreparedAuthorization,
-    RelayAuthorization,
+    AuthorizationContinuity, AuthorizationSnapshot, AuthorizationState, PeerPolicy,
+    PreparedAuthorization, RelayAuthorization,
 };
 use super::readiness::ReadinessGate;
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
@@ -45,6 +47,7 @@ pub(crate) enum VisitorWorkRejection {
     Unauthorized,
 }
 
+#[cfg(test)]
 pub(crate) enum TunnelRegistrationOutcome {
     Registered,
     Rejected(AdmissionRejection),
@@ -99,7 +102,6 @@ struct ActiveVisitorWorkSet {
     work: HashMap<u64, ActiveVisitorWorkRecord>,
     pending_admissions: usize,
     /// Legs of committed links, two for each, until each leg retires.
-    #[cfg(test)]
     link_legs: usize,
     sealed: bool,
 }
@@ -108,17 +110,13 @@ impl ActiveVisitorWorkSet {
     /// Placed work that has not ended.
     fn in_flight(&self) -> usize {
         let in_flight = self.work.len();
-        #[cfg(test)]
-        let in_flight = in_flight + self.link_legs;
-        in_flight
+        in_flight + self.link_legs
     }
 }
 
 /// One leg of a link as placed work. Dropping it returns the charge.
-#[cfg(test)]
 pub(super) struct LinkLegCharge(Arc<ActiveVisitorWorkState>);
 
-#[cfg(test)]
 impl Drop for LinkLegCharge {
     fn drop(&mut self) {
         let mut inner = self
@@ -220,7 +218,7 @@ pub(crate) struct TunnelRouter {
     authorization: Arc<AuthorizationState>,
     tunnel_pools: Arc<RwLock<Vec<TunnelPool>>>,
     /// Joined connections that host no Tunnel. They hold a session slot and are never placed on.
-    #[cfg(test)]
+    /// Joined connections that host nothing: callers only.
     callers: TunnelPool,
     // std lock so registration, revocation, and drop cleanup stay synchronous.
     visitor_work: Arc<ActiveVisitorWorkState>,
@@ -279,14 +277,12 @@ impl TunnelRouter {
     }
 
     /// Whether new Visitor placement could still be admitted.
-    #[cfg(test)]
     pub(crate) fn admits_new_visitor_work(&self) -> bool {
         self.begin_active_visitor_admission().is_some()
     }
 
     /// Charge both legs of a link that is about to commit, the caller's first. `None` once
     /// placement is sealed: what the seal finds charged is all that can still commit.
-    #[cfg(test)]
     pub(super) fn charge_link(&self) -> Option<[LinkLegCharge; 2]> {
         let mut inner = self
             .visitor_work
@@ -359,7 +355,6 @@ impl TunnelRouter {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
                     pending_admissions: 0,
-                    #[cfg(test)]
                     link_legs: 0,
                     sealed: false,
                 }),
@@ -430,13 +425,11 @@ impl TunnelRouter {
         Ok(Self {
             authorization: authorization.state().clone(),
             tunnel_pools: Arc::new(RwLock::new(tunnel_pools)),
-            #[cfg(test)]
             callers: TunnelPool::callers(tunnel_connection_admission.clone(), metrics.clone()),
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
                     pending_admissions: 0,
-                    #[cfg(test)]
                     link_legs: 0,
                     sealed: false,
                 }),
@@ -494,7 +487,7 @@ impl TunnelRouter {
     pub(crate) async fn replace_authorization(
         &self,
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<LiveWorkDispatch> {
         let prepared = self
             .authorization
@@ -521,7 +514,7 @@ impl TunnelRouter {
     pub(crate) async fn replace_static_authorization(
         &self,
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<StaticAuthorizationChange> {
         let prepared = self
             .authorization
@@ -558,7 +551,6 @@ impl TunnelRouter {
         // In the same step, under the same lock as link commits: nothing the old policy allowed
         // and the new one does not outlives this commit. First, while every connection is still
         // in its pool: one that closes below may leave it at any time.
-        #[cfg(test)]
         self.revoke_calls(&pools, &next).await;
 
         let removed_identities = previous
@@ -575,13 +567,10 @@ impl TunnelRouter {
                     .close_connections_for_identities(&removed_identities, b"authorization revoked")
                     .await;
             }
-            #[cfg(test)]
-            {
-                closed += self
-                    .callers
-                    .close_connections_for_identities(&removed_identities, b"authorization revoked")
-                    .await;
-            }
+            closed += self
+                .callers
+                .close_connections_for_identities(&removed_identities, b"authorization revoked")
+                .await;
             closed
         };
 
@@ -591,7 +580,6 @@ impl TunnelRouter {
         for pool in pools.iter() {
             taken.extend(pool.take_members().await);
         }
-        #[cfg(test)]
         taken.extend(self.callers.take_members().await);
 
         let new_pool = || {
@@ -624,7 +612,6 @@ impl TunnelRouter {
 
         for member in taken {
             let tunnel_index = next.tunnel_index_for_endpoint_identity(&member.endpoint_identity);
-            #[cfg(test)]
             let tunnel_index = match super::join::remaining_role(&member, tunnel_index, &next) {
                 super::join::RemainingRole::Host(tunnel_index) => Some(tunnel_index),
                 super::join::RemainingRole::Caller => {
@@ -690,7 +677,6 @@ impl TunnelRouter {
 
     /// Reserve the member place and session slot of a joining connection, and accept the part of
     /// its offer that current policy grants.
-    #[cfg(test)]
     pub(super) async fn admit(
         &self,
         connection: &Arc<RelayTunnel>,
@@ -713,6 +699,7 @@ impl TunnelRouter {
                 let effective = offered.intersect(snapshot.hosted_work(index));
                 (!effective.is_empty()).then_some((pools.get(index)?, effective))
             });
+        #[cfg(test)]
         self.registration_paused().await;
         if let Some((pool, effective)) = hosting {
             match pool
@@ -740,7 +727,6 @@ impl TunnelRouter {
     }
 
     /// End every link and link request whose caller may no longer call its target under `next`.
-    #[cfg(test)]
     async fn revoke_calls(&self, pools: &[TunnelPool], next: &AuthorizationSnapshot) {
         for pool in pools.iter().chain([&self.callers]) {
             for connection in pool.connections().await {
@@ -754,13 +740,11 @@ impl TunnelRouter {
     }
 
     /// Joined connections that host nothing.
-    #[cfg(test)]
     pub(super) fn callers(&self) -> &TunnelPool {
         &self.callers
     }
 
     /// The pools with the policy they were built for. The guard keeps both current.
-    #[cfg(test)]
     pub(super) async fn pools_and_authorization(
         &self,
     ) -> (
@@ -773,13 +757,13 @@ impl TunnelRouter {
     }
 
     /// Report a connection now that it has joined, and again when it closes.
-    #[cfg(test)]
     pub(super) fn report_joined(&self, connection: &RelayTunnel) {
         let changed = self.visitor_work.reported_state_changed.clone();
         changed.notify_one();
         tokio::spawn(connection.watch_open_session(move || changed.notify_one()));
     }
 
+    #[cfg(test)]
     pub(crate) async fn register(&self, connection: Arc<RelayTunnel>) -> TunnelRegistrationOutcome {
         if !self.accepting_tunnel_connections.load(Ordering::SeqCst) {
             connection.close(b"relay shutting down");
@@ -822,9 +806,7 @@ impl TunnelRouter {
     /// Every pool that holds an admitted connection, for work that concerns the whole Relay.
     async fn every_pool(&self) -> Vec<TunnelPool> {
         let pools = self.tunnel_pools.read().await.clone();
-        #[cfg(test)]
-        let pools = pools.into_iter().chain([self.callers.clone()]).collect();
-        pools
+        pools.into_iter().chain([self.callers.clone()]).collect()
     }
 
     pub(crate) async fn close_all(&self, reason: &'static [u8]) -> usize {
@@ -1130,6 +1112,7 @@ impl TunnelRouter {
             .sealed = true;
     }
 
+    #[cfg(test)]
     fn tunnel_registration_context(
         &self,
         connection: &RelayTunnel,
@@ -1382,7 +1365,10 @@ mod tests {
             .expect("current route should register");
 
         let dispatch = router
-            .replace_authorization(&relay_hostname("tunnel.example.test"), &[tunnel(false)])
+            .replace_authorization(
+                &relay_hostname("tunnel.example.test"),
+                &[(tunnel(false), None)],
+            )
             .await?;
 
         assert_eq!(dispatch.connections_closed, 0);
@@ -1492,13 +1478,18 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-2").unwrap()),
-                    public_hostnames: vec![hostname.clone().into()],
-                    authorized_endpoint_identities: vec![old_identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-2").unwrap()),
+                        public_hostnames: vec![hostname.clone().into()],
+                        authorized_endpoint_identities: vec![
+                            old_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.streams_reset, 0);
@@ -1754,13 +1745,18 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-3").unwrap()),
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-3").unwrap()),
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![
+                            second_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.connections_closed, 1);
@@ -1850,19 +1846,22 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-3").unwrap()),
-                    public_hostnames: vec![
-                        public_hostname("app.example.test").into(),
-                        public_hostname("api.example.test").into(),
-                    ],
-                    authorized_endpoint_identities: vec![
-                        first_identity.endpoint_identity.clone(),
-                        second_identity.endpoint_identity.clone(),
-                    ],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-3").unwrap()),
+                        public_hostnames: vec![
+                            public_hostname("app.example.test").into(),
+                            public_hostname("api.example.test").into(),
+                        ],
+                        authorized_endpoint_identities: vec![
+                            first_identity.endpoint_identity.clone(),
+                            second_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.connections_closed, 0);
@@ -1939,24 +1938,30 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(id_b.clone()),
-                        public_hostnames: vec![public_hostname("api.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            second_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
-                    RelayTunnelConfig {
-                        id: Some(id_a.clone()),
-                        public_hostnames: vec![public_hostname("app.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            first_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(id_b.clone()),
+                            public_hostnames: vec![public_hostname("api.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                second_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(id_a.clone()),
+                            public_hostnames: vec![public_hostname("app.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                first_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -2026,20 +2031,28 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(id_a.clone()),
-                        public_hostnames: vec![public_hostname("app.example.test").into()],
-                        authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
-                    RelayTunnelConfig {
-                        id: Some(id_b.clone()),
-                        public_hostnames: vec![public_hostname("api.example.test").into()],
-                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(id_a.clone()),
+                            public_hostnames: vec![public_hostname("app.example.test").into()],
+                            authorized_endpoint_identities: vec![other.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(id_b.clone()),
+                            public_hostnames: vec![public_hostname("api.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -2093,24 +2106,30 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-2").unwrap()),
-                        public_hostnames: vec![public_hostname("app.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            first_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-3").unwrap()),
-                        public_hostnames: vec![public_hostname("api.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            second_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-2").unwrap()),
+                            public_hostnames: vec![public_hostname("app.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                first_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-3").unwrap()),
+                            public_hostnames: vec![public_hostname("api.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                second_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -2127,13 +2146,18 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-4").unwrap()),
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![second_identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-4").unwrap()),
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![
+                            second_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.connections_closed, 1);
@@ -2204,7 +2228,7 @@ mod tests {
         router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[tunnel("tunnel-2", "api.example.test", &surviving)],
+                &[(tunnel("tunnel-2", "api.example.test", &surviving), None)],
             )
             .await?;
         eventually(
@@ -2346,24 +2370,30 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-2").unwrap()),
-                        public_hostnames: vec![public_hostname("app.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            first_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-3").unwrap()),
-                        public_hostnames: vec![public_hostname("shared.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            second_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-2").unwrap()),
+                            public_hostnames: vec![public_hostname("app.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                first_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-3").unwrap()),
+                            public_hostnames: vec![public_hostname("shared.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                second_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -2394,24 +2424,30 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-4").unwrap()),
-                        public_hostnames: vec![public_hostname("app.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            generate_test_endpoint_identity()?.endpoint_identity,
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-5").unwrap()),
-                        public_hostnames: vec![public_hostname("shared.example.test").into()],
-                        authorized_endpoint_identities: vec![
-                            second_identity.endpoint_identity.clone(),
-                        ],
-                        http_redirect: true,
-                        visitor_networks: None,
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-4").unwrap()),
+                            public_hostnames: vec![public_hostname("app.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                generate_test_endpoint_identity()?.endpoint_identity,
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-5").unwrap()),
+                            public_hostnames: vec![public_hostname("shared.example.test").into()],
+                            authorized_endpoint_identities: vec![
+                                second_identity.endpoint_identity.clone(),
+                            ],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -2478,13 +2514,16 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-2").unwrap()),
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-2").unwrap()),
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.connections_closed, 0);
@@ -2525,13 +2564,16 @@ mod tests {
         let _ = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-2").unwrap()),
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![second.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-2").unwrap()),
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![second.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert!(
@@ -2544,13 +2586,16 @@ mod tests {
         let invalid = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-3").unwrap()),
-                    public_hostnames: vec![],
-                    authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-3").unwrap()),
+                        public_hostnames: vec![],
+                        authorized_endpoint_identities: vec![first.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await;
         assert!(
@@ -2590,13 +2635,16 @@ mod tests {
         let error = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await
             .expect_err("static authorization must reject live replacement");
@@ -2627,13 +2675,16 @@ mod tests {
         let invalid = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![],
-                    authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![],
+                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await;
         assert!(invalid.is_err());
@@ -2645,13 +2696,16 @@ mod tests {
         router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert!(
@@ -2663,13 +2717,16 @@ mod tests {
         router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![identity.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(gate.is_ready(), gate_stays);
@@ -2757,13 +2814,18 @@ mod tests {
         router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(tunnel_id),
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![new_identity.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(tunnel_id),
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![
+                            new_identity.endpoint_identity.clone(),
+                        ],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                )],
             )
             .await?;
         while observations.load(std::sync::atomic::Ordering::Relaxed) <= before {
@@ -3008,20 +3070,26 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
-                        public_hostnames: vec![public_hostname("b.example.test").into()],
-                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                        public_hostnames: vec![public_hostname("a.example.test").into()],
-                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                            public_hostnames: vec![public_hostname("b.example.test").into()],
+                            authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                            public_hostnames: vec![public_hostname("a.example.test").into()],
+                            authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -3036,23 +3104,29 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
-                        public_hostnames: vec![public_hostname("b.example.test").into()],
-                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                        public_hostnames: vec![public_hostname("a.example.test").into()],
-                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec![
-                            "203.0.113.0/24".parse().unwrap(),
-                            "198.51.100.0/24".parse().unwrap(),
-                        ]),
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                            public_hostnames: vec![public_hostname("b.example.test").into()],
+                            authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                            public_hostnames: vec![public_hostname("a.example.test").into()],
+                            authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec![
+                                "203.0.113.0/24".parse().unwrap(),
+                                "198.51.100.0/24".parse().unwrap(),
+                            ]),
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -3066,20 +3140,26 @@ mod tests {
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
                 &[
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-b").unwrap()),
-                        public_hostnames: vec![public_hostname("b.example.test").into()],
-                        authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
-                    },
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-a").unwrap()),
-                        public_hostnames: vec![public_hostname("a.example.test").into()],
-                        authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec![]),
-                    },
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-b").unwrap()),
+                            public_hostnames: vec![public_hostname("b.example.test").into()],
+                            authorized_endpoint_identities: vec![id_b.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    ),
+                    (
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-a").unwrap()),
+                            public_hostnames: vec![public_hostname("a.example.test").into()],
+                            authorized_endpoint_identities: vec![id_a.endpoint_identity.clone()],
+                            http_redirect: true,
+                            visitor_networks: Some(vec![]),
+                        },
+                        None,
+                    ),
                 ],
             )
             .await?;
@@ -3118,13 +3198,16 @@ mod tests {
         let dispatch = router
             .replace_authorization(
                 &relay_hostname("tunnel.example.test"),
-                &[RelayTunnelConfig {
-                    id: Some(TunnelId::parse("tunnel-1").unwrap()),
-                    public_hostnames: vec![hostname.clone().into()],
-                    authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
-                }],
+                &[(
+                    RelayTunnelConfig {
+                        id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                        public_hostnames: vec![hostname.clone().into()],
+                        authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                    },
+                    None,
+                )],
             )
             .await?;
         assert_eq!(dispatch.streams_reset, 0);

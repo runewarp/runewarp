@@ -113,7 +113,7 @@ impl RelayConfigReloader {
         let candidate = candidate.config;
         let change = match self
             .router
-            .replace_static_authorization(&candidate.hostname, &candidate.tunnels)
+            .replace_static_authorization(&candidate.hostname, &candidate.tunnel_policies())
             .await
         {
             Ok(change) => change,

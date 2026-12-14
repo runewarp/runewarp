@@ -249,6 +249,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     .unwrap();
 
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -304,6 +305,7 @@ fn catch_all_settings(services: Vec<ServiceConfig>) -> (tempfile::TempDir, Endpo
     )
     .unwrap();
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -391,6 +393,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
     .unwrap();
 
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -488,6 +491,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
     let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -590,6 +594,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
     let cert_files = write_service_cert(tempdir.path(), "app", &["app.example.test"]);
 
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -715,6 +720,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
     let key_path = tempdir.path().join("endpoint.key");
     fs::write(&key_path, &authorized.private_key_pem).unwrap();
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -829,6 +835,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
 
     // Two services: one terminating (ACME-managed), one passthrough (no cert needed).
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),
@@ -1057,6 +1064,7 @@ async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certif
     .unwrap();
     let acme_state_dir = tempdir.path().join("acme-state");
     let settings = EndpointConfig {
+        peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
         metrics_bind_addresses: Vec::new(),

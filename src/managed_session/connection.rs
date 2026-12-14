@@ -38,7 +38,6 @@ pub(crate) enum ConnectionError {
     Http(hyper::Error),
     SseRejected,
     SessionIdRejected,
-    #[cfg(test)]
     ContractRejected,
     StateRejected,
     StateRequestTimeout,
@@ -66,7 +65,6 @@ impl fmt::Display for ConnectionError {
             Self::SessionIdRejected => {
                 formatter.write_str("control SSE response requires one canonical UUIDv7 session ID")
             }
-            #[cfg(test)]
             Self::ContractRejected => formatter
                 .write_str("control SSE response requires exactly one matching contract marker"),
             Self::StateRejected => {
@@ -103,7 +101,6 @@ impl std::error::Error for ConnectionError {
             | Self::StateRejected
             | Self::StateRequestTimeout
             | Self::StateResponseTimeout => None,
-            #[cfg(test)]
             Self::ContractRejected => None,
         }
     }
@@ -137,7 +134,6 @@ impl ManagedSessionConnection {
         address: &ControlAddress,
         tls: &ControlTlsMaterial,
         role: ManagedSessionRole,
-        #[cfg(test)] contract: bool,
     ) -> Result<Self, ConnectionError> {
         let host = address.hostname().as_str();
         let port = address.port();
@@ -173,15 +169,7 @@ impl ManagedSessionConnection {
             return Err(ConnectionError::Alpn);
         }
 
-        handshake_and_open_sse(
-            tls_stream,
-            host,
-            port,
-            role,
-            #[cfg(test)]
-            contract,
-        )
-        .await
+        handshake_and_open_sse(tls_stream, host, port, role).await
     }
 
     /// Read the next body chunk from the SSE stream.
@@ -281,7 +269,6 @@ async fn handshake_and_open_sse<S>(
     host: &str,
     port: u16,
     role: ManagedSessionRole,
-    #[cfg(test)] contract: bool,
 ) -> Result<ManagedSessionConnection, ConnectionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -310,18 +297,9 @@ where
         .method("GET")
         .uri(uri)
         .header(http::header::ACCEPT, "text/event-stream")
+        .header(super::contract::CONTRACT_HEADER, super::contract::CONTRACT)
         .body(Full::new(Bytes::new()))
         .expect("SSE request is valid by construction");
-    #[cfg(test)]
-    let request = {
-        let mut request = request;
-        if contract {
-            request
-                .headers_mut()
-                .insert(super::contract::CONTRACT_HEADER, super::contract::CONTRACT);
-        }
-        request
-    };
 
     let response = sender
         .send_request(request)
@@ -334,8 +312,7 @@ where
         return Err(ConnectionError::SseRejected);
     }
 
-    #[cfg(test)]
-    if contract && !super::contract::accepts(response.headers()) {
+    if !super::contract::accepts(response.headers()) {
         conn_handle.abort();
         return Err(ConnectionError::ContractRejected);
     }

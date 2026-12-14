@@ -1,8 +1,10 @@
-//! Startup sizing for Visitor-owned TCP sockets.
+//! Startup sizing for the sockets Visitors and peers hold.
 
+/// How many sockets each of an Endpoint's two owners may hold: its Visitor streams, and its
+/// Forwards with its peer Services. Neither takes the other's half, and a reload can add either.
 #[cfg(any(unix, test))]
 pub(crate) fn endpoint_capacity(configured: usize, nofile: u64, reserve: u64) -> usize {
-    configured.min(usize::try_from(nofile.saturating_sub(reserve)).unwrap_or(usize::MAX))
+    configured.min(usize::try_from(nofile.saturating_sub(reserve) / 2).unwrap_or(usize::MAX))
 }
 
 /// Relay socket owners sized against the fd limit. Pending ClientHellos, pending opens, active
@@ -65,7 +67,7 @@ pub(crate) fn relay_capacity(configured: RelaySockets, nofile: u64, reserve: u64
 
 /// Fixed descriptor headroom for runtime polling, QUIC, configuration/certificates, logs and ACME.
 /// Endpoint startup additionally reserves one UDP endpoint per configured address, or the Managed
-/// snapshot address cap. This sizes Visitor sockets, not arbitrary files opened by library callers.
+/// snapshot address cap. This sizes Visitor and peer sockets, not arbitrary files opened by library callers.
 #[cfg(unix)]
 const FD_RESERVE: u64 = 512;
 
@@ -212,8 +214,8 @@ mod tests {
 
     #[test]
     fn endpoint_clamps_even_below_idle_credit_and_reserve() {
-        assert_eq!(endpoint_capacity(16_384, 1_024, 512), 512);
-        assert_eq!(endpoint_capacity(256, 600, 512), 88);
+        assert_eq!(endpoint_capacity(16_384, 1_024, 512), 256);
+        assert_eq!(endpoint_capacity(256, 600, 512), 44);
         assert_eq!(endpoint_capacity(256, 512, 512), 0);
         assert_eq!(endpoint_capacity(256, 1, 512), 0);
         assert_eq!(endpoint_capacity(256, u64::MAX, 512), 256);
@@ -260,13 +262,13 @@ mod tests {
         }
         warnings.clear();
         assert_eq!(
-            apply_endpoint(512, raised(1024), 512, |message| warnings.push(message)),
+            apply_endpoint(512, raised(1_536), 512, |message| warnings.push(message)),
             512
         );
         assert!(warnings.is_empty());
         assert_eq!(
             apply_endpoint(256, raised(600), 512, |message| warnings.push(message)),
-            88
+            44
         );
         assert_eq!(warnings.len(), 1);
     }
@@ -329,7 +331,7 @@ mod tests {
         assert_eq!(
             apply_endpoint(256, failed(Some(600)), 512, |message| warnings
                 .push(message)),
-            88
+            44
         );
         let relay = apply_relay(
             RelaySockets::from_array([10, 20, 30, 0]),
@@ -367,6 +369,14 @@ mod tests {
     #[test]
     fn endpoint_fit_keeps_a_smaller_configured_budget() {
         assert_eq!(endpoint_capacity(256, 10_000, 512), 256);
-        assert_eq!(endpoint_capacity(16_384, 16_896, 512), 16_384);
+        assert_eq!(endpoint_capacity(16_384, 33_280, 512), 16_384);
+    }
+
+    #[test]
+    fn visitor_and_peer_sockets_fit_the_fd_limit_together() {
+        for nofile in [0, 512, 513, 514, 1_024, 4_096, 33_279, 33_280, u64::MAX] {
+            let each = endpoint_capacity(16_384, nofile, 512) as u64;
+            assert!(2 * each <= nofile.saturating_sub(512), "{nofile}: {each}");
+        }
     }
 }

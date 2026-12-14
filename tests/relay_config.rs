@@ -389,8 +389,8 @@ fn relay_config_accepts_proxy_v2_with_cidr_trust() {
 hostname = "tunnel.example.test"
 cert-file = "relay.crt"
 key-file = "relay.key"
-visitor-proxy-protocol = "v2"
-visitor-proxy-trusted-networks = ["10.0.0.0/8", "2001:db8::/32"]
+visitor-tcp-proxy-protocol = "v2"
+visitor-tcp-proxy-trusted-networks = ["10.0.0.0/8", "2001:db8::/32"]
 
 [[tunnel]]
 visitor-hostnames = ["app.example.test"]
@@ -410,27 +410,27 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 fn relay_config_rejects_invalid_proxy_v2_combinations() {
     let cases = [
         (
-            "visitor-proxy-protocol = \"v2\"",
-            "visitor-proxy-trusted-networks must be non-empty",
+            "visitor-tcp-proxy-protocol = \"v2\"",
+            "visitor-tcp-proxy-trusted-networks must be non-empty",
         ),
         (
-            "visitor-proxy-protocol = \"v2\"\nvisitor-proxy-trusted-networks = []",
-            "visitor-proxy-trusted-networks must be non-empty",
+            "visitor-tcp-proxy-protocol = \"v2\"\nvisitor-tcp-proxy-trusted-networks = []",
+            "visitor-tcp-proxy-trusted-networks must be non-empty",
         ),
         (
-            "visitor-proxy-trusted-networks = [\"10.0.0.0/8\"]",
-            "visitor-proxy-trusted-networks requires visitor-proxy-protocol",
+            "visitor-tcp-proxy-trusted-networks = [\"10.0.0.0/8\"]",
+            "visitor-tcp-proxy-trusted-networks requires visitor-tcp-proxy-protocol",
         ),
         (
-            "visitor-proxy-protocol = \"v1\"\nvisitor-proxy-trusted-networks = [\"10.0.0.0/8\"]",
-            "visitor-proxy-protocol must be \"v2\"",
+            "visitor-tcp-proxy-protocol = \"v1\"\nvisitor-tcp-proxy-trusted-networks = [\"10.0.0.0/8\"]",
+            "visitor-tcp-proxy-protocol must be \"v2\"",
         ),
         (
-            "visitor-proxy-protocol = \"v2\"\nvisitor-proxy-trusted-networks = [\"10.0.0.1/8\"]",
+            "visitor-tcp-proxy-protocol = \"v2\"\nvisitor-tcp-proxy-trusted-networks = [\"10.0.0.1/8\"]",
             "must use a canonical network address",
         ),
         (
-            "visitor-proxy-protocol = \"v2\"\nvisitor-proxy-trusted-networks = [\"10.0.0.1\"]",
+            "visitor-tcp-proxy-protocol = \"v2\"\nvisitor-tcp-proxy-trusted-networks = [\"10.0.0.1\"]",
             "must use CIDR notation",
         ),
     ];

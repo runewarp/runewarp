@@ -276,7 +276,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].visitor-hostnames is required"),
+        stderr.contains("tunnel[] needs visitor-hostnames, allow-peers or both"),
         "{stderr}"
     );
     assert!(!stderr.contains("cert-file"));
@@ -313,7 +313,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("tunnel[].visitor-hostnames is required"),
+        stderr.contains("tunnel[] needs visitor-hostnames, allow-peers or both"),
         "{stderr}"
     );
     assert!(!stderr.contains("acme.state-dir"));
@@ -867,4 +867,58 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
             "{stderr}"
         );
     }
+}
+
+/// The earlier Visitor PROXY trust names stop a Relay instead of being ignored: dropping one
+/// silently could leave it trusting, or not trusting, senders against the operator's intent.
+#[test]
+fn retired_visitor_proxy_names_stop_the_relay() {
+    let tempdir = tempdir().unwrap();
+    let xdg_config_home = tempdir.path().join("xdg-config");
+    fs::create_dir_all(xdg_config_home.join("runewarp")).unwrap();
+    let relay = |args: &[&str], env: &[(&str, &str)]| {
+        let assert = Command::cargo_bin("runewarp")
+            .unwrap()
+            .current_dir(tempdir.path())
+            .env("XDG_CONFIG_HOME", &xdg_config_home)
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .args(["relay", "--hostname", "relay.example.test"])
+            .args([
+                "--tunnel",
+                "app.example.test=rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md",
+            ])
+            .args(args)
+            .envs(env.iter().copied())
+            .assert()
+            .failure();
+        String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+    };
+    for (old, new) in [
+        (
+            "RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL",
+            "RUNEWARP_RELAY_VISITOR_TCP_PROXY_PROTOCOL",
+        ),
+        (
+            "RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS",
+            "RUNEWARP_RELAY_VISITOR_TCP_PROXY_TRUSTED_NETWORKS",
+        ),
+    ] {
+        let stderr = relay(&[], &[(old, "v2")]);
+        assert!(
+            stderr.contains(&format!("{old} is no longer read; use {new}")),
+            "{stderr}"
+        );
+    }
+    let stderr = relay(&["--visitor-proxy-protocol", "v2"], &[]);
+    assert!(stderr.contains("--visitor-proxy-protocol"), "{stderr}");
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        "visitor-proxy-protocol = \"v2\"\n",
+    )
+    .unwrap();
+    let stderr = relay(&["--config", "relay.toml"], &[]);
+    assert!(
+        stderr.contains("unknown field `visitor-proxy-protocol`"),
+        "{stderr}"
+    );
 }

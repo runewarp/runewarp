@@ -4,6 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::FutureExt as _;
@@ -14,7 +15,9 @@ use tokio::time::{Instant, sleep_until};
 use web_transport_quinn::{Session, SessionError, WebTransportError};
 
 use super::carriage::{SharedEndpoint, VirtualPeer};
-use super::checks::{self, CheckDrop, CheckMessage, CheckTally, Checks, Health, Step};
+#[cfg(test)]
+use super::checks::CheckTally;
+use super::checks::{self, CheckDrop, CheckMessage, Checks, Health, Step};
 use super::flows::{self, FlowError, FlowPlace, FlowTable, Services, TcpFlow, Transport, UdpFlow};
 use super::tls::ExactKey;
 use super::{
@@ -38,6 +41,10 @@ const CLOSE_REVOKED: u32 = 4;
 
 /// Closes a link that carries nothing on a Tunnel connection this side withdrew.
 const CLOSE_WITHDRAWN: u32 = 5;
+
+/// How long a UDP flow's header gets to leave and be read before the first message follows it. It
+/// is a fixed wait and not an answer from the host: the message can still get there first.
+const HEADER_HEAD_START: Duration = Duration::from_millis(5);
 
 /// Sets up links for one side of this process: the caller's, or the host's with its Services.
 pub(crate) struct PeerAuthenticator {
@@ -132,7 +139,8 @@ impl PeerAuthenticator {
         let checks = match hosts {
             true => Checks::hosting(self.timing.checks),
             false => Checks::calling(self.timing.checks),
-        };
+        }
+        .counting(self.counters.events.clone());
         let shared = Arc::new(LinkShared {
             peer: peer_key.clone(),
             session,
@@ -388,15 +396,18 @@ impl PeerLink {
     }
 
     /// The inner QUIC connection, to inspect its handshake.
+    #[cfg(test)]
     pub(crate) fn connection(&self) -> &quinn::Connection {
         &self.0.connection
     }
 
+    #[cfg(test)]
     pub(crate) fn check_tally(&self) -> CheckTally {
         self.0.checks().tally()
     }
 
     /// Counts each time this end's direction is proven.
+    #[cfg(test)]
     pub(crate) fn proofs(&self) -> watch::Receiver<u64> {
         self.0.proofs.subscribe()
     }
@@ -405,6 +416,7 @@ impl PeerLink {
         self.0.timing.idle
     }
 
+    #[cfg(test)]
     pub(crate) fn open_flows(&self) -> usize {
         self.0.flows().open()
     }
@@ -467,17 +479,20 @@ impl PeerLink {
         to: SocketAddr,
     ) -> Result<UdpFlow, FlowError> {
         let OpenedFlow { send, recv, place } = self.open(Transport::Udp, service).await?;
-        // Let the header leave before the first message, which would otherwise go first.
-        tokio::task::yield_now().await;
+        // QUIC sends datagrams ahead of stream data, so a message written now would leave first and
+        // reach a host that does not know its flow.
+        tokio::time::sleep(HEADER_HEAD_START).await;
         Ok(UdpFlow::new(self.0.clone(), send, recv, place, socket, to))
     }
 
     /// Send a raw datagram as if it belonged to flow `id`.
+    #[cfg(test)]
     pub(crate) fn send_as(&self, id: u64, message: &[u8]) {
         self.send_raw(&[&super::encode_flow_id(id)[..], message].concat());
     }
 
     /// Send `datagram` in the link's session exactly as it is.
+    #[cfg(test)]
     pub(crate) fn send_raw(&self, datagram: &[u8]) {
         let _ = self
             .0
@@ -486,6 +501,7 @@ impl PeerLink {
     }
 
     /// Try to open a stream from this end, which only the caller may do.
+    #[cfg(test)]
     pub(crate) async fn open_stream(&self) -> bool {
         self.0.session.open_bi().await.is_ok()
     }
@@ -531,10 +547,6 @@ impl Driver {
                 let mut checks = shared.checks();
                 let step = checks.poll(now, active);
                 if shared.apply(&mut checks, step) {
-                    shared
-                        .counters
-                        .retired_undersized
-                        .fetch_add(1, Ordering::Relaxed);
                     code = CLOSE_UNDERSIZED;
                     break;
                 }

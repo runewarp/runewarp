@@ -25,15 +25,12 @@ use crate::{
 
 /// One Tunnel's `allow-peers`: the exact keys that may call its hosts. `None` disables peer
 /// ingress, and an empty list admits no caller.
-#[cfg(test)]
-pub(crate) type PeerPolicy = Option<Vec<EndpointIdentity>>;
+pub type PeerPolicy = Option<Vec<EndpointIdentity>>;
 
 /// Distinct caller keys on one Tunnel.
-#[cfg(test)]
 pub(crate) const MAX_CALLERS_PER_TUNNEL: usize = 256;
 
 /// Distinct pairs of Tunnel and caller key on one Relay.
-#[cfg(test)]
 pub(crate) const MAX_CALLERS_PER_RELAY: usize = 16_384;
 
 /// Shared Relay authorization handle used by routing and QUIC handshake admission.
@@ -43,10 +40,20 @@ pub struct RelayAuthorization {
 }
 
 impl RelayAuthorization {
-    /// Static-mode startup authorization. Tunnels must not carry Tunnel IDs.
+    /// Static-mode startup authorization for Tunnels that admit no peers. Tunnels must not carry
+    /// Tunnel IDs.
     pub fn from_static_tunnels(
         relay_hostname: &RelayHostname,
         tunnels: &[RelayTunnelConfig],
+    ) -> io::Result<Self> {
+        let tunnels = without_peers(tunnels);
+        Self::from_static_policies(relay_hostname, &tunnels)
+    }
+
+    /// Static-mode startup authorization: each Tunnel with its `allow-peers`.
+    pub fn from_static_policies(
+        relay_hostname: &RelayHostname,
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
         Ok(Self {
             state: Arc::new(AuthorizationState::from_static_config(
@@ -72,7 +79,7 @@ impl RelayAuthorization {
         Ok(Self {
             state: Arc::new(AuthorizationState::from_managed_config(
                 relay_hostname,
-                tunnels,
+                &without_peers(tunnels),
             )?),
         })
     }
@@ -129,7 +136,6 @@ struct CanonicalTunnel {
     identities: BTreeSet<String>,
     http_redirect: bool,
     visitor_networks: Option<BTreeSet<String>>,
-    #[cfg(test)]
     callers: Option<BTreeSet<String>>,
 }
 
@@ -145,7 +151,6 @@ pub struct AuthorizationSnapshot {
     /// Never routed, even under a covering wildcard; `None` only when no Tunnels exist.
     relay_hostname: Option<RelayHostname>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
-    #[cfg(test)]
     peers: PeerIndex,
     continuity: AuthorizationContinuity,
     tunnel_count: usize,
@@ -154,38 +159,39 @@ pub struct AuthorizationSnapshot {
 impl AuthorizationSnapshot {
     pub(crate) fn try_from_static_tunnels(
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
+        let (tunnels, peers): (Vec<_>, Vec<_>) = tunnels.iter().cloned().unzip();
         Self::build(
             relay_hostname,
-            tunnels,
-            static_continuity(tunnels)?,
-            #[cfg(test)]
-            &[],
+            &tunnels,
+            static_continuity(&tunnels)?,
+            &peers,
         )
     }
 
     pub(crate) fn try_from_managed_tunnels(
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
+        let (tunnels, peers): (Vec<_>, Vec<_>) = tunnels.iter().cloned().unzip();
         Self::build(
             relay_hostname,
-            tunnels,
-            managed_continuity(tunnels)?,
-            #[cfg(test)]
-            &[],
+            &tunnels,
+            managed_continuity(&tunnels)?,
+            &peers,
         )
     }
 
-    /// Tunnels with their peer policies: Managed when they carry Tunnel IDs, Static otherwise.
+    /// Tunnels with their peer policies: Managed when they carry Tunnel IDs or there are none, as
+    /// before a Relay's first Control input, and Static otherwise.
     #[cfg(test)]
     pub(crate) fn try_from_shared_tunnels(
         relay_hostname: &RelayHostname,
         tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
         let (tunnels, peers): (Vec<_>, Vec<_>) = tunnels.iter().cloned().unzip();
-        let continuity = if tunnels.iter().any(|tunnel| tunnel.id.is_some()) {
+        let continuity = if tunnels.is_empty() || tunnels.iter().any(|tunnel| tunnel.id.is_some()) {
             managed_continuity(&tunnels)?
         } else {
             static_continuity(&tunnels)?
@@ -198,17 +204,11 @@ impl AuthorizationSnapshot {
         relay_hostname: &RelayHostname,
         tunnels: &[RelayTunnelConfig],
         continuity: AuthorizationContinuity,
-        #[cfg(test)] peers: &[PeerPolicy],
+        peers: &[PeerPolicy],
     ) -> io::Result<Self> {
-        let maps = build_authorization_maps(
-            relay_hostname,
-            tunnels,
-            #[cfg(test)]
-            peers,
-        )?;
+        let maps = build_authorization_maps(relay_hostname, tunnels, peers)?;
         Ok(Self {
             trusted_endpoint_identities: maps.trusted_endpoint_identities,
-            #[cfg(test)]
             peers: maps.peers,
             endpoint_identity_to_tunnel: maps.endpoint_identity_to_tunnel,
             public_hostname_to_tunnel: maps.public_hostname_to_tunnel,
@@ -231,7 +231,6 @@ impl AuthorizationSnapshot {
             visitor_networks: Vec::new(),
             relay_hostname: None,
             trusted_endpoint_identities: HashSet::new(),
-            #[cfg(test)]
             peers: PeerIndex::default(),
             continuity: AuthorizationContinuity::Managed(Vec::new()),
             tunnel_count: 0,
@@ -259,7 +258,6 @@ impl AuthorizationSnapshot {
                     .get(index)
                     .and_then(Option::as_ref)
                     .map(|networks| networks.iter().map(ToString::to_string).collect()),
-                #[cfg(test)]
                 callers: self
                     .peers
                     .callers(index)
@@ -385,7 +383,6 @@ impl AuthorizationSnapshot {
     }
 }
 
-#[cfg(test)]
 impl AuthorizationSnapshot {
     /// Whether `caller` may call the hosts of the Tunnel at `tunnel_index`. Hosting that Tunnel
     /// grants no call, and calling it grants no hosting.
@@ -444,12 +441,19 @@ struct AuthorizationMaps {
     endpoint_identity_to_tunnel: HashMap<EndpointIdentity, usize>,
     public_hostname_to_tunnel: PublicHostnameMap<usize>,
     trusted_endpoint_identities: HashSet<EndpointIdentity>,
-    #[cfg(test)]
     peers: PeerIndex,
 }
 
+/// Each Tunnel as one with no peer policy.
+pub(crate) fn without_peers(tunnels: &[RelayTunnelConfig]) -> Vec<(RelayTunnelConfig, PeerPolicy)> {
+    tunnels
+        .iter()
+        .cloned()
+        .map(|tunnel| (tunnel, None))
+        .collect()
+}
+
 /// Who may call which Tunnel, and which Tunnels host Visitors.
-#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PeerIndex {
     /// Each Tunnel's caller keys, by Tunnel index. `None` disables peer ingress.
@@ -459,7 +463,6 @@ struct PeerIndex {
     visitor_tunnels: HashSet<usize>,
 }
 
-#[cfg(test)]
 impl PeerIndex {
     fn callers(&self, tunnel_index: usize) -> Option<&HashSet<EndpointIdentity>> {
         self.callers.get(tunnel_index)?.as_ref()
@@ -468,7 +471,6 @@ impl PeerIndex {
 
 /// Each Tunnel's distinct caller keys, within both limits. Stops at the first excess key, so an
 /// oversized policy never builds an oversized index.
-#[cfg(test)]
 fn index_callers(peers: &[PeerPolicy]) -> io::Result<Vec<Option<HashSet<EndpointIdentity>>>> {
     let exceeded = |limit: &str, maximum: usize| {
         io::Error::new(
@@ -502,17 +504,14 @@ fn index_callers(peers: &[PeerPolicy]) -> io::Result<Vec<Option<HashSet<Endpoint
 fn build_authorization_maps(
     relay_hostname: &RelayHostname,
     tunnels: &[RelayTunnelConfig],
-    #[cfg(test)] peers: &[PeerPolicy],
+    peers: &[PeerPolicy],
 ) -> io::Result<AuthorizationMaps> {
     let mut endpoint_identity_to_tunnel = HashMap::new();
     let mut public_hostname_to_tunnel = PublicHostnameMap::default();
     let mut seen_endpoint_identities = HashSet::new();
 
     for (index, tunnel) in tunnels.iter().enumerate() {
-        #[cfg(test)]
         let has_peer_policy = peers.get(index).is_some_and(Option::is_some);
-        #[cfg(not(test))]
-        let has_peer_policy = false;
         if tunnel.public_hostnames.is_empty() && !has_peer_policy {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -554,7 +553,6 @@ fn build_authorization_maps(
         }
     }
     let trusted = endpoint_identity_to_tunnel.keys().cloned();
-    #[cfg(test)]
     let peers = {
         let callers = index_callers(peers)?;
         PeerIndex {
@@ -566,11 +564,9 @@ fn build_authorization_maps(
             callers,
         }
     };
-    #[cfg(test)]
     let trusted = trusted.chain(peers.identities.iter().cloned());
     Ok(AuthorizationMaps {
         trusted_endpoint_identities: trusted.collect(),
-        #[cfg(test)]
         peers,
         endpoint_identity_to_tunnel,
         public_hostname_to_tunnel,
@@ -602,7 +598,7 @@ pub(crate) struct AuthorizationState {
 impl AuthorizationState {
     pub(crate) fn from_static_config(
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
         let snapshot = AuthorizationSnapshot::try_from_static_tunnels(relay_hostname, tunnels)?;
         Ok(Self {
@@ -613,7 +609,7 @@ impl AuthorizationState {
     #[cfg(test)]
     pub(crate) fn from_managed_config(
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<Self> {
         let snapshot = AuthorizationSnapshot::try_from_managed_tunnels(relay_hostname, tunnels)?;
         Ok(Self {
@@ -641,7 +637,7 @@ impl AuthorizationState {
     pub(crate) fn prepare_managed_replacement(
         &self,
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<PreparedAuthorization> {
         match self.current().continuity() {
             AuthorizationContinuity::Static => {
@@ -665,7 +661,7 @@ impl AuthorizationState {
     pub(crate) fn prepare_static_replacement(
         &self,
         relay_hostname: &RelayHostname,
-        tunnels: &[RelayTunnelConfig],
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<PreparedAuthorization> {
         if let AuthorizationContinuity::Managed(_) = self.current().continuity() {
             return Err(io::Error::new(
@@ -742,20 +738,26 @@ mod tests {
         let snapshot = AuthorizationSnapshot::try_from_static_tunnels(
             &relay_hostname("tunnel.example.test"),
             &[
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![first_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                },
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("api.example.test").into()],
-                    authorized_endpoint_identities: vec![second_identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                },
+                (
+                    RelayTunnelConfig {
+                        id: None,
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![first_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                ),
+                (
+                    RelayTunnelConfig {
+                        id: None,
+                        public_hostnames: vec![public_hostname("api.example.test").into()],
+                        authorized_endpoint_identities: vec![second_identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                ),
             ],
         )?;
 
@@ -779,13 +781,16 @@ mod tests {
     fn static_snapshot_rejects_tunnel_ids() {
         let error = AuthorizationSnapshot::try_from_static_tunnels(
             &relay_hostname("tunnel.example.test"),
-            &[RelayTunnelConfig {
-                id: Some(tunnel_id("tunnel-a")),
-                public_hostnames: vec![public_hostname("app.example.test").into()],
-                authorized_endpoint_identities: vec![endpoint_identity()],
-                http_redirect: true,
-                visitor_networks: None,
-            }],
+            &[(
+                RelayTunnelConfig {
+                    id: Some(tunnel_id("tunnel-a")),
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
+                    authorized_endpoint_identities: vec![endpoint_identity()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                None,
+            )],
         )
         .expect_err("static construction must reject Tunnel IDs");
 
@@ -811,13 +816,16 @@ mod tests {
         let id = tunnel_id("tunnel-a");
         let snapshot = AuthorizationSnapshot::try_from_managed_tunnels(
             &relay_hostname("tunnel.example.test"),
-            &[RelayTunnelConfig {
-                id: Some(id.clone()),
-                public_hostnames: vec![public_hostname("app.example.test").into()],
-                authorized_endpoint_identities: vec![identity.clone()],
-                http_redirect: true,
-                visitor_networks: None,
-            }],
+            &[(
+                RelayTunnelConfig {
+                    id: Some(id.clone()),
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
+                    authorized_endpoint_identities: vec![identity.clone()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                None,
+            )],
         )?;
         assert_eq!(
             snapshot.continuity(),
@@ -831,13 +839,16 @@ mod tests {
     fn managed_snapshot_rejects_missing_tunnel_id() {
         let error = AuthorizationSnapshot::try_from_managed_tunnels(
             &relay_hostname("tunnel.example.test"),
-            &[RelayTunnelConfig {
-                id: None,
-                public_hostnames: vec![public_hostname("app.example.test").into()],
-                authorized_endpoint_identities: vec![endpoint_identity()],
-                http_redirect: true,
-                visitor_networks: None,
-            }],
+            &[(
+                RelayTunnelConfig {
+                    id: None,
+                    public_hostnames: vec![public_hostname("app.example.test").into()],
+                    authorized_endpoint_identities: vec![endpoint_identity()],
+                    http_redirect: true,
+                    visitor_networks: None,
+                },
+                None,
+            )],
         )
         .expect_err("managed construction must require Tunnel IDs");
 
@@ -855,20 +866,26 @@ mod tests {
         let error = AuthorizationSnapshot::try_from_static_tunnels(
             &relay_hostname("tunnel.example.test"),
             &[
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![identity.clone()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                },
-                RelayTunnelConfig {
-                    id: None,
-                    public_hostnames: vec![public_hostname("app.example.test").into()],
-                    authorized_endpoint_identities: vec![endpoint_identity()],
-                    http_redirect: true,
-                    visitor_networks: None,
-                },
+                (
+                    RelayTunnelConfig {
+                        id: None,
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![identity.clone()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                ),
+                (
+                    RelayTunnelConfig {
+                        id: None,
+                        public_hostnames: vec![public_hostname("app.example.test").into()],
+                        authorized_endpoint_identities: vec![endpoint_identity()],
+                        http_redirect: true,
+                        visitor_networks: None,
+                    },
+                    None,
+                ),
             ],
         )
         .expect_err("duplicate public hostnames must fail validation");
@@ -912,7 +929,7 @@ mod wildcard_tests {
     fn build(tunnels: &[RelayTunnelConfig]) -> io::Result<AuthorizationSnapshot> {
         AuthorizationSnapshot::try_from_static_tunnels(
             &RelayHostname::try_from(RELAY_HOSTNAME).unwrap(),
-            tunnels,
+            &crate::relay::authorization::without_peers(tunnels),
         )
     }
 

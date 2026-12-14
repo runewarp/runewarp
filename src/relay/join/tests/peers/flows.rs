@@ -303,6 +303,85 @@ async fn conversations_keep_their_own_flows_and_replies() {
     assert_eq!(sources.len(), 2);
 }
 
+/// A backend that ends its side at once, then only reads.
+async fn silent_backend() -> SocketAddr {
+    let listener = TcpListener::bind(localhost()).await.expect("backend");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = tcp.shutdown().await;
+                let _ = tcp.read_to_end(&mut Vec::new()).await;
+            });
+        }
+    });
+    address
+}
+
+/// Proxy a flow to a [`silent_backend`] until this side has sent an upload and its end, none of
+/// which arrives. The result is the proxy's, as `runewarp connect` exits by it.
+async fn lost_upload(
+    site: &Site,
+    caller: &Node,
+    link: &Arc<PeerLink>,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    let flow = link.open_tcp("ssh").await.expect("a flow");
+    let (mut stdin, reader) = tokio::io::duplex(1_024);
+    let (writer, mut stdout) = tokio::io::duplex(1_024);
+    let proxying = tokio::spawn({
+        let link = link.clone();
+        async move { flow.proxy(reader, writer, &link).await }
+    });
+    let answer = timeout(STEP, stdout.read_to_end(&mut Vec::new())).await;
+    assert_eq!(answer.expect("ends").expect("read"), 0);
+
+    caller.own_side(&site.relay).discard_above(0);
+    stdin.write_all(b"upload").await.expect("taken");
+    stdin.shutdown().await.expect("half-closed");
+    sleep(Duration::from_millis(20)).await;
+    assert!(!proxying.is_finished(), "nothing was acknowledged");
+    proxying
+}
+
+#[tokio::test]
+async fn a_link_lost_before_the_peer_has_every_byte_fails_the_flow() {
+    let (caller_key, host_key) = (key(), key());
+    let ssh = service("ssh", Some(silent_backend().await), None, &[]);
+    let site = Site::new(&host_key, &[&caller_key], vec![ssh]).await;
+    // The stream and the link learn of the loss in either order, so one round proves little.
+    for round in 0..8 {
+        let caller = site.caller(&caller_key).await;
+        let link = caller.link(&host_key).await.expect("a ready link");
+        let proxying = lost_upload(&site, &caller, &link).await;
+        link.connection().close(0_u8.into(), b"");
+        let ended = timeout(STEP, proxying).await.expect("ends").expect("proxy");
+        assert!(ended.is_err(), "{round}: the upload is lost");
+    }
+}
+
+#[tokio::test]
+async fn a_service_revoked_before_it_has_every_byte_fails_the_flow() {
+    let (caller_key, host_key) = (key(), key());
+    let backend = silent_backend().await;
+    let offered = |name: &str| service(name, Some(backend), None, &[]);
+    let site = Site::new(
+        &host_key,
+        &[&caller_key],
+        vec![offered("ssh"), offered("other")],
+    )
+    .await;
+    let caller = site.caller(&caller_key).await;
+    let link = caller.link(&host_key).await.expect("a ready link");
+    let proxying = lost_upload(&site, &caller, &link).await;
+
+    // The link stays for the other Service, so only the stream says what happened.
+    site.host.services.replace(vec![offered("other")]);
+    let ended = timeout(STEP, proxying).await.expect("ends").expect("proxy");
+    let refused = ended.expect_err("the upload is lost");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(link.health(), Health::Ready);
+}
+
 #[tokio::test]
 async fn a_message_that_overtakes_its_header_is_dropped_and_never_replayed() {
     let (caller_key, host_key) = (key(), key());
@@ -430,28 +509,36 @@ async fn forwards_on_ipv6_leave_the_same_ipv4_port_to_others() {
     let site = Site::new(&host_key, &[&caller_key], Vec::new()).await;
     let caller = site.caller(&caller_key).await;
     let any_v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
-    let tcp = TcpForward::bind(
-        any_v6,
-        caller.target(&host_key, "ssh"),
-        caller.links.clone(),
-        caller.counters.clone(),
-        caller.descriptors.clone(),
-    )
-    .await
-    .expect("listener");
-    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp.address().port()))
-        .expect("the IPv4 port is free");
-    let udp = UdpForward::bind(
-        any_v6,
-        caller.target(&host_key, "game"),
-        caller.links.clone(),
-        caller.counters.clone(),
-        caller.descriptors.clone(),
-    )
-    .await
-    .expect("socket");
-    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port()))
-        .expect("the IPv4 port is free");
+    // Another test can hold the IPv4 port of one try, but not of every try.
+    let (mut tcp_free, mut udp_free) = (false, false);
+    for _ in 0..10 {
+        let tcp = TcpForward::bind(
+            any_v6,
+            caller.target(&host_key, "ssh"),
+            caller.links.clone(),
+            caller.counters.clone(),
+            caller.descriptors.clone(),
+        )
+        .await
+        .expect("listener");
+        tcp_free |=
+            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp.address().port())).is_ok();
+        let udp = UdpForward::bind(
+            any_v6,
+            caller.target(&host_key, "game"),
+            caller.links.clone(),
+            caller.counters.clone(),
+            caller.descriptors.clone(),
+        )
+        .await
+        .expect("socket");
+        udp_free |=
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port())).is_ok();
+        if tcp_free && udp_free {
+            return;
+        }
+    }
+    panic!("the IPv4 port is taken too: TCP free {tcp_free}, UDP free {udp_free}");
 }
 
 #[tokio::test]

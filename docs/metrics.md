@@ -58,8 +58,10 @@ Runewarp makes no outbound calls for metrics. Any collector that scrapes Prometh
 | `runewarp_relay_visitor_bytes_total` | counter | bytes | `direction` | Visitor stream bytes the destination writer accepted, counted after each successful write. `from_visitor`: written to the Tunnel stream, including the buffered ClientHello. `to_visitor`: written to the Visitor socket. Both are the Visitor's TLS records. See [Bandwidth](#bandwidth). |
 | `runewarp_relay_http_redirects_total` | counter | | `outcome` | Plaintext connections on `http-redirect-listeners`, counted once each when they end, or when refused. `redirected` (`308`), `unauthorized_hostname` (`421` for an unknown, revoked or Relay hostname), `source_not_allowed` (`421` for a canonical Visitor source IP outside the winning Tunnel's `visitor-networks`; the response matches `unauthorized_hostname`), `disabled` (`421` for a hostname whose Tunnel has `http-redirect` off; the response matches `unauthorized_hostname`), `bad_request` (`400`), `not_ready` (`503`), `admission_limited` (closed by the redirect pool), `timeout` (closed at the 5 s deadline), `parse_failed` (unparsable or oversized head, or an untrusted or malformed PROXY v2 header), `io_error`. Never counted as Visitors. Zero while the listener is off. |
 | `runewarp_relay_http_redirects_active` | gauge | | | Admitted HTTP redirect connections that have not ended. |
-| `runewarp_relay_admission_in_use` | gauge | | `limit` | Work holding an aggregate admission limit. `visitor_global`, `quic_handshake_global`, `pending_stream_open`, `active_routed_stream`, `tunnel_connection_global`, `acme_challenge`. |
+| `runewarp_relay_admission_in_use` | gauge | | `limit` | Work holding an aggregate admission limit. `visitor_global`, `quic_handshake_global`, `pending_stream_open`, `active_routed_stream`, `tunnel_connection_global`, `acme_challenge`, `link_global` (committed [Endpoint links](protocol.md#endpoint-links)), `pending_link` (link setups in flight). |
 | `runewarp_relay_admission_limit` | gauge | | `limit` | Effective limit after file-descriptor sizing. The in-use values plus `visitor_source`, `tunnel_connection_per_tunnel` and `tunnel_connection_per_endpoint_identity`. |
+| `runewarp_relay_link_requests_total` | counter | | `outcome` | Requests for an [Endpoint link](protocol.md#endpoint-links) from joined callers, counted once each when the Relay answers. `opened`: the link was committed. `unavailable`: the destination is unknown, offline or closed to the caller, which the caller cannot tell apart. `timeout`: no host accepted in time. `busy`: a link limit was full. `too_small`: a leg cannot carry a link packet. `cancelled`: the caller gave up first. |
+| `runewarp_relay_link_packets_dropped_total` | counter | | `reason` | Link packets dropped on this Relay's Tunnel connections. See [Link packet drops](#link-packet-drops). |
 | `runewarp_relay_config_reloads_total` | counter | | `outcome` | Config reloads requested by `SIGHUP`, one per reload that ran. `applied`: valid, and its Tunnels or manual certificate changed live state. `unchanged`: valid, equivalent to the running Tunnels, and the same certificate chain. `rejected`: the file failed to read, parse or validate, or changed a restart-only key; the running config stays. `ignored`: a Managed Relay, which takes Tunnels from Control. Requests discarded once shutdown starts are not counted. See [Config reload](configuration.md#config-reload). |
 | `runewarp_relay_managed_session_connected` | gauge | | | Managed mode only. `1` once a validated snapshot arrives on the active downlink, `0` while the session reconnects. |
 | `runewarp_relay_managed_session_events_total` | counter | | `event` | Managed mode only. `snapshot`, `applying`, `applied`, `rejected`, `superseded`, `reconnecting`, matching the Managed-session log events. |
@@ -83,8 +85,28 @@ Per-source, per-Tunnel and per-Endpoint-identity limits have no in-use series. T
 | `runewarp_endpoint_backend_connect_failures_total` | counter | | Local backend connects that failed or hit the connect deadline. |
 | `runewarp_endpoint_backend_bytes_total` | counter | `direction` | Bytes at the Local backend socket. `to_backend`: written to the socket, including any regenerated PROXY v2 header. `from_backend`: read from the socket. TLS records under TLS passthrough, plaintext in Terminate mode. See [Bandwidth](#bandwidth). |
 | `runewarp_endpoint_config_reloads_total` | counter | `outcome` | Config reloads requested by `SIGHUP`, one per reload that ran. `applied`: valid, and its Services or Service certificates changed the live Services snapshot. `unchanged`: valid, with the same Services and certificate chains as the running ones. `rejected`: the file or a Service certificate failed to read, parse or validate, or the file changed a restart-only key; the running Services stay. `ignored`: never counted by the Endpoint, which reloads in both modes; exported so both roles share one outcome set. Requests discarded once shutdown starts are not counted. See [Config reload](configuration.md#endpoint-reload). |
+| `runewarp_endpoint_peer_link_setups_total` | counter | `outcome` | Links this Endpoint tried to set up for its Forwards, counted once each however many Relays it tried. `ready`: the link was proven both ways. `unavailable`: no joined Relay had an open path to the peer. `timeout`: the setup budget ran out. `busy`: a link limit was full. `too_small`: a path cannot carry a link packet. `mismatch`: another key answered for the peer. |
+| `runewarp_endpoint_peer_flows_refused_total` | counter | `reason` | Flows refused, as the refusing side counts them. On a host: `unknown_service`, `denied` (its `allow-peers` does not admit the caller), `missing_transport`, `header` (malformed or late), `unready` (the link was unproven, recovering or withdrawn), `backend` (the Local backend could not be reached) and `revoked` (a reload ended an open flow). On either side: `busy` (a flow, conversation or descriptor limit was full). |
+| `runewarp_endpoint_peer_messages_dropped_total` | counter | `reason` | UDP messages dropped between a link and its flows. `early`: arrived before its flow's header, or for a flow never opened. `late`: arrived for a flow that ended. `oversized`: over 1,200 bytes. `pending`: sent while its conversation was still being set up. `overrun`: the flow's socket or queue was full. `malformed`: no valid flow ID or size check. |
+| `runewarp_endpoint_peer_check_events_total` | counter | `event` | [Size checks](protocol.md#size-checks) on links this Endpoint calls or hosts. `sent`: a challenge, repeats included. `unanswered`: a challenge with no answer within a second. `recovering`: this end found that full-size packets no longer cross. `retired`: a recovery deadline passed and closed the link. |
+| `runewarp_endpoint_peer_checks_dropped_total` | counter | `reason` | Size-check messages that did nothing. `stale`: older than one already seen, or past its deadline. `excess`: beyond the answer or recovery rate. `unsent`: the link was closing. |
+| `runewarp_endpoint_link_packets_dropped_total` | counter | `reason` | Link packets dropped on this Endpoint's Tunnel connections. See [Link packet drops](#link-packet-drops). |
 
 The `endpoint stream handlers saturated` warning reports this active count as `active-work`.
+
+## Link packet drops
+
+Both roles count the link packets they drop, on the sending or the receiving side of a Tunnel connection. A link's own QUIC sends lost TCP data again, so some `excess` is how a busy link finds its rate. Lost UDP messages stay lost.
+
+| `reason` | Side | Meaning |
+| --- | --- | --- |
+| `oversized` | Sending | Larger than the connection carries whole now. The link's [size checks](protocol.md#size-checks) then retire it unless the size comes back. |
+| `excess` | Sending | Over the [paced rate](protocol.md#webtransport-session) for links, or the send buffer is full. |
+| `retired` | Either | The link or the connection has ended. |
+| `malformed` | Receiving | Another session, no valid context ID, or a packet not in the one form links use. |
+| `unknown` | Receiving | A context ID that was never announced. |
+| `pending` | Receiving | The link was offered but not yet accepted. |
+| `overrun` | Receiving | The Endpoint reads link packets slower than they arrive. |
 
 ## Bandwidth
 
@@ -92,4 +114,5 @@ Byte counters are operational and best-effort. They are not usage accounting and
 
 - The Relay counts Visitor stream bytes. It includes the buffered ClientHello and every forwarded TLS record, and excludes the incoming PROXY v2 prefix, the Runewarp framing prefix on the Tunnel stream, and QUIC and Tunnel TLS overhead.
 - The Endpoint counts at the Local backend socket, which also carries the regenerated PROXY v2 header for Services that opt in.
+- Peer traffic is in neither: the Relay cannot read it, and a flow's backend socket is not a Visitor's.
 - Each write counts only the bytes the destination accepted. A partial write counts its accepted part, and bytes moved before a cancellation, reset or half-close stay counted.

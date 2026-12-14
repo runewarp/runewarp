@@ -4,13 +4,15 @@
 //! built on `web-transport-quinn` over Quinn and rustls:
 //!
 //! - ALPN `h3` with a required, pinned Endpoint identity certificate and no application 0-RTT;
-//! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0); no other
-//!   HTTP/3 request is served;
+//! - Endpoint CONNECT to [`TUNNEL_PATH`] on its first bidirectional stream (session 0), offering
+//!   exactly the WebTransport subprotocol `runewarp-tunnel.1`, which the Relay must select; no
+//!   other HTTP/3 request is served;
 //! - every WebTransport stream starts with a QUIC varint kind: the one Endpoint-opened Tunnel
-//!   control stream carries JSON Lines `snapshot`, `drain` and `withdraw` messages, and
-//!   Relay-opened Visitor TCP streams carry one Visitor each;
-//! - the first valid snapshot is the compatibility gate: the Endpoint offers no Visitor credit
-//!   before it;
+//!   control stream carries JSON Lines `snapshot`, `join`, `joined`, `grants`, link context,
+//!   `drain` and `withdraw` messages, and Relay-opened Visitor TCP streams carry one Visitor each;
+//! - after the first valid snapshot the Endpoint sends `join` with what it can host, and the
+//!   Relay answers `joined` with what its grants accept; no work and no Visitor credit precede it;
+//! - datagrams carry Endpoint links, one Relay-issued context each, paced per connection;
 //! - Relay drain and Endpoint placement withdrawal are control messages inside the session.
 //!
 //! Callers see Tunnel-level operations and never handle WebTransport types. No Runewarp peer acts
@@ -20,19 +22,15 @@
 //! Static and Managed runtimes use this module for every Tunnel connection.
 
 mod config;
-#[cfg(test)]
+mod congestion;
 mod context;
 mod control;
 mod credit;
-#[cfg(test)]
 mod datagrams;
 mod endpoint;
 mod events;
-#[cfg(test)]
 mod hosting;
-#[cfg(test)]
 mod join;
-#[cfg(test)]
 mod pacer;
 mod relay;
 mod stream;
@@ -50,9 +48,7 @@ pub use config::{
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config,
     make_relay_tunnel_h3_config_with_resolver,
 };
-#[cfg(test)]
 pub(crate) use context::{LINK_PACKET, LinkRefusal};
-#[cfg(test)]
 pub(crate) use datagrams::{
     ContextOffer, ContextSender, Contexts, DatagramContext, DatagramDrop, HostLeg,
     LINK_SETUP_BUDGET, LegCharge, LinkRequest, OpenContextError,
@@ -61,9 +57,7 @@ pub use endpoint::{
     EndpointTunnel, ProtocolFailure, ReplacementHint, UnconfirmedDrain, WithdrawalOutcome,
 };
 pub use events::{RelayRuntimeGeneration, RelayTunnelEvents, TunnelEventState};
-#[cfg(test)]
 pub(crate) use hosting::Hosting;
-#[cfg(test)]
 pub(crate) use join::{Availability, JoiningTunnel};
 pub use relay::{OpenTunnelStreamError, RelayTunnel};
 pub use stream::{
@@ -126,6 +120,8 @@ pub enum TunnelError {
     ControlStreamEnded,
     /// Establishment did not reach the first snapshot before the deadline.
     InitialStateTimeout,
+    /// The other side did not offer or select exactly the one Tunnel contract.
+    WrongContract,
     /// The peer broke the Tunnel control protocol.
     Incompatible(&'static str),
     /// A candidate's first snapshot named a Relay runtime generation other than the hinted one.
@@ -168,6 +164,12 @@ impl fmt::Display for TunnelError {
             Self::InitialStateTimeout => {
                 formatter.write_str("tunnel sent no state before its deadline")
             }
+            // No colon: logs keep only what comes before the first one.
+            Self::WrongContract => write!(
+                formatter,
+                "the other side must be upgraded because it does not speak {}",
+                join::TUNNEL_CONTRACT
+            ),
             Self::Incompatible(reason) => {
                 write!(formatter, "incompatible tunnel control stream: {reason}")
             }

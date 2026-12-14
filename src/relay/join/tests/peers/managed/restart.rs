@@ -346,7 +346,7 @@ impl World {
             paths.push(path);
         }
         let (daemon, mut role) = Daemon::unassigned(key, &self.network, local);
-        let assignment = SharedEndpointInput {
+        let assignment = EndpointManagedInput {
             relays: relays.iter().map(|relay| address(NAMES[*relay])).collect(),
             peers: peer.into_iter().collect(),
         };
@@ -413,9 +413,7 @@ impl World {
     /// Links retired on any Endpoint because their size checks failed for too long.
     fn retired_undersized(&self) -> u64 {
         let counters = self.members.iter().map(|member| &member.daemon.counters);
-        counters
-            .map(|counters| counters.retired_undersized.load(Relaxed))
-            .sum()
+        counters.map(|counters| counters.retired_undersized()).sum()
     }
 }
 

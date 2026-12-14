@@ -1,77 +1,33 @@
 //! A one-shot call in its own Managed session, beside a daemon under the same key.
 
-use tokio::sync::watch;
 use tokio::time::timeout_at;
 
 use super::super::connect::talk;
 use super::*;
-use crate::endpoint::connect::{Call, CallError, CallRelays, Dial, Joined, call};
-use crate::endpoint::peer::{Bindings, Retire, Services};
+use crate::endpoint::connect::{self, Call, CallError, Dial, Joined};
+use crate::endpoint::peer::TargetName;
 
-/// Nothing here outlives the call, so leaving a key ends no other links.
-struct NoLinks;
-
-impl Retire for NoLinks {
-    fn retire(&self, _key: &EndpointIdentity) {}
-}
-
-struct CallRole {
-    relays: Arc<CallRelays>,
-    bindings: Arc<Bindings>,
-    /// Set by the first revision this process applied.
-    fresh: watch::Sender<bool>,
-}
-
-impl RoleAdapter for CallRole {
-    type Input = SharedEndpointInput;
-
-    fn parse_input(
-        input: &str,
-        limits: &ManagedSessionLimits,
-    ) -> Result<SharedEndpointInput, InputError> {
-        parse_shared_endpoint_input(input, limits)
-    }
-
-    async fn apply(&mut self, input: SharedEndpointInput) -> Result<(), ApplyError> {
-        self.relays.assign(input.relays);
-        self.bindings.apply_managed(input.peers);
-        self.fresh.send_replace(true);
-        Ok(())
-    }
-
-    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
-        Some(self.relays.clone())
-    }
-}
-
-/// A `connect` process: one session, one target, and no daemon beside it in this process.
+/// A `connect` process: the shipping call and, in Managed mode, its own session.
 pub(super) struct OneShot {
-    key: GeneratedEndpointIdentity,
-    network: Network,
-    relays: Arc<CallRelays>,
-    bindings: Arc<Bindings>,
-    fresh: watch::Receiver<bool>,
-    dialed: StdMutex<Vec<RelayAddress>>,
+    call: connect::OneShot,
+    dial: Dialer,
+    authenticator: Arc<PeerAuthenticator>,
     _session: Option<Session>,
 }
 
 impl OneShot {
+    /// A Managed call to `target` that takes its input only from its own session with `control`.
     fn start(
         key: &GeneratedEndpointIdentity,
         control: &Fixture,
         network: &Network,
-        name: &str,
+        target: &str,
     ) -> Self {
-        let (applied, fresh) = watch::channel(false);
-        let mut one_shot = Self::with(key, network, Vec::new(), Vec::new(), alias(name), fresh);
-        let role = CallRole {
-            relays: one_shot.relays.clone(),
-            bindings: one_shot.bindings.clone(),
-            fresh: applied,
-        };
+        let target = TargetName::parse(target).expect("target");
+        let (call, role) = connect::OneShot::new(target, Vec::new(), Vec::new(), true);
         let session = control.session(ManagedSessionRole::Endpoint);
-        one_shot._session = Some(Session::start(session, role));
-        one_shot
+        let role = role.expect("a Managed call has a role");
+        Self::with(key, network, call, Some(Session::start(session, role)))
     }
 
     /// A process that has all its input from a Static `connect` config.
@@ -80,58 +36,47 @@ impl OneShot {
         network: &Network,
         config: &EndpointConfig,
     ) -> Self {
-        let peer = config.peers.call.as_ref().expect("connect").peer.clone();
-        let (_, fresh) = watch::channel(true);
-        let (relays, pins) = (config.relay_addresses.clone(), config.peers.pins.clone());
-        Self::with(key, network, relays, pins, peer, fresh)
+        let (call, role) = connect::OneShot::configured(config).expect("connect");
+        assert!(role.is_none(), "a Static call has no session");
+        Self::with(key, network, call, None)
     }
 
     fn with(
         key: &GeneratedEndpointIdentity,
         network: &Network,
-        relays: Vec<RelayAddress>,
-        pins: Vec<(String, EndpointIdentity)>,
-        peer: PeerName,
-        fresh: watch::Receiver<bool>,
+        call: connect::OneShot,
+        session: Option<Session>,
     ) -> Self {
-        let services = Services::new(Vec::new(), Arc::new(Semaphore::new(1)));
-        let bindings = Bindings::start(pins, Vec::new(), &[peer], services, Arc::new(NoLinks));
+        let endpoint =
+            SharedEndpoint::new(credentials(key), LinkTransport::default()).expect("endpoint");
+        let caller = PeerAuthenticator::caller(endpoint, PeerTiming::default(), Arc::default());
         Self {
-            key: key.clone(),
-            network: network.clone(),
-            relays: CallRelays::new(relays),
-            bindings: Arc::new(bindings),
-            fresh,
-            dialed: StdMutex::default(),
-            _session: None,
+            call,
+            dial: Dialer {
+                key: key.clone(),
+                network: network.clone(),
+                dialed: StdMutex::default(),
+            },
+            authenticator: Arc::new(caller),
+            _session: session,
         }
     }
 
-    /// Wait for input from this process's own session, then call `service` on the name.
-    async fn call(&self, name: &str, service: &str) -> Result<Call, CallError> {
-        self.call_peer(&alias(name), service).await
-    }
-
-    /// Call what its config names.
-    pub(super) async fn call_configured(&self, config: &EndpointConfig) -> Result<Call, CallError> {
-        let target = config.peers.call.as_ref().expect("connect");
-        self.call_peer(&target.peer, &target.service).await
-    }
-
-    async fn call_peer(&self, peer: &PeerName, service: &str) -> Result<Call, CallError> {
-        let mut fresh = self.fresh.clone();
-        fresh.wait_for(|fresh| *fresh).await.expect("session runs");
-        let endpoint = SharedEndpoint::new(credentials(&self.key), LinkTransport::default())
-            .expect("endpoint");
-        let caller = PeerAuthenticator::caller(endpoint, PeerTiming::default(), Arc::default());
-        let pin = self.bindings.target(peer, service);
-        let pin = pin.expect("configured").binding;
-        call(self.relays.clone(), pin, service, self, Arc::new(caller)).await
+    /// Wait for this process's own input, then open its one flow.
+    pub(super) async fn call(&self) -> Result<Call, CallError> {
+        self.call.call(&self.dial, self.authenticator.clone()).await
     }
 
     pub(super) fn dialed(&self) -> Vec<RelayAddress> {
-        self.dialed.lock().expect("dialed").clone()
+        self.dial.dialed.lock().expect("dialed").clone()
     }
+}
+
+/// Joins through `network` as `key`, offering to host nothing.
+struct Dialer {
+    key: GeneratedEndpointIdentity,
+    network: Network,
+    dialed: StdMutex<Vec<RelayAddress>>,
 }
 
 /// Closes its connection when dropped.
@@ -143,7 +88,7 @@ impl Drop for Held {
     }
 }
 
-impl Dial for OneShot {
+impl Dial for Dialer {
     async fn dial(&self, address: &RelayAddress, deadline: Instant) -> Option<Joined> {
         self.dialed.lock().expect("dialed").push(address.clone());
         let relay = self.network.behind(address, None)?;
@@ -220,7 +165,7 @@ impl World {
     }
 
     fn one_shot(&self) -> OneShot {
-        OneShot::start(&self.laptop_key, &self.control, &self.network, "home")
+        OneShot::start(&self.laptop_key, &self.control, &self.network, "home/ssh")
     }
 }
 
@@ -228,7 +173,7 @@ impl World {
 async fn a_call_and_a_daemon_under_one_key_report_apart() {
     let world = World::start().await;
     let one_shot = world.one_shot();
-    let called = one_shot.call("home", "ssh").await.expect("a flow");
+    let called = one_shot.call().await.expect("a flow");
 
     // In Control's order, past the address that failed and never to the last one.
     assert_eq!(one_shot.dialed(), [address("gone.test"), address("b.test")]);
@@ -284,13 +229,26 @@ async fn a_call_and_a_daemon_under_one_key_report_apart() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_call_gives_up_on_a_control_server_that_sends_no_input() {
+    let target = TargetName::parse("home/ssh").expect("target");
+    // Its role never applies anything, as when Control is away.
+    let (call, _role) = connect::OneShot::new(target, Vec::new(), Vec::new(), true);
+    let laptop = key();
+    let one_shot = OneShot::with(&laptop, &Network::default(), call, None);
+    let started = Instant::now();
+    assert_eq!(one_shot.call().await.err(), Some(CallError::NoInput));
+    assert_eq!(started.elapsed().as_secs(), 60);
+    assert!(one_shot.dialed().is_empty());
+}
+
 #[tokio::test]
 async fn a_call_waits_for_its_own_input_and_then_for_nothing() {
     let world = World::start().await;
     let daemon_dials = world.daemon.dialed().len();
     world.control.go_down();
     let one_shot = world.one_shot();
-    let calling = one_shot.call("home", "ssh");
+    let calling = one_shot.call();
     tokio::pin!(calling);
     // What the daemon beside it knows is no input for this process.
     assert!(timeout(4 * BRIEF, &mut calling).await.is_err());

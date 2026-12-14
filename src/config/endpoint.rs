@@ -21,18 +21,38 @@ pub struct EndpointRuntimeArgs {
     pub services: Vec<String>,
     /// The `RUNEWARP_*` environment. Only Endpoint variables are read.
     pub environment: ConfigEnvironment,
-    /// Selects the contract with peers and carries what it adds.
-    #[cfg(test)]
-    pub(crate) shared: Option<super::peers::SharedArgs>,
+    /// `--forward` items. When any are given they replace `RUNEWARP_FORWARDS` and the selected
+    /// config's `[[forward]]` list.
+    pub forwards: Vec<String>,
+    /// `--peer` items, merged by name over `RUNEWARP_PEERS` and the file's `[peers]`.
+    pub peers: Vec<String>,
+    /// The `PEER/SERVICE` of `runewarp connect`, or `None` for `runewarp run`.
+    pub call: Option<String>,
 }
 
 impl EndpointRuntimeArgs {
     pub(crate) fn role(&self) -> ConfigRole {
-        #[cfg(test)]
-        if self.shared.is_some() {
-            return ConfigRole::SharedEndpoint;
-        }
         ConfigRole::Endpoint
+    }
+
+    /// The arguments of `runewarp connect PEER/SERVICE`.
+    pub fn connect(target: impl Into<String>) -> Self {
+        Self {
+            call: Some(target.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Adds one `--forward` item.
+    pub fn forward(mut self, item: impl Into<String>) -> Self {
+        self.forwards.push(item.into());
+        self
+    }
+
+    /// Adds one `--peer` item.
+    pub fn peer(mut self, item: impl Into<String>) -> Self {
+        self.peers.push(item.into());
+        self
     }
 
     /// Sets the flag for `key` (a TOML key such as `relays` or `acme.email`).

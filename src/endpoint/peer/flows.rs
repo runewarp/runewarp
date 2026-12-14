@@ -108,6 +108,7 @@ pub(crate) struct Services {
     replaced: tokio::sync::watch::Sender<u64>,
     descriptors: Arc<Semaphore>,
     /// Holds new flows before their header is read, to let a datagram overtake it at will.
+    #[cfg(test)]
     pub(crate) hold: tokio::sync::RwLock<()>,
 }
 
@@ -117,6 +118,7 @@ impl Services {
             services: std::sync::RwLock::new(Arc::new(by_name(services))),
             replaced: tokio::sync::watch::Sender::new(0),
             descriptors,
+            #[cfg(test)]
             hold: tokio::sync::RwLock::new(()),
         })
     }
@@ -305,22 +307,73 @@ pub(crate) struct TcpFlow {
 }
 
 impl TcpFlow {
-    /// Relay `tcp` over the flow until both directions end, or the link does.
-    pub(crate) async fn proxy(self, tcp: tokio::net::TcpStream, link: &super::PeerLink) {
-        let _ = proxy_tcp_over_tunnel(
-            tcp,
+    /// Relay `reader` and `writer` over the flow until both directions end, or the link does. It
+    /// returns once the peer has every byte, so the caller may close the link at once.
+    pub(crate) async fn proxy<R, W>(
+        mut self,
+        reader: R,
+        writer: W,
+        link: &super::PeerLink,
+    ) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        crate::proxy::proxy_halves_over_tunnel(
+            reader,
+            writer,
             Vec::new(),
-            self.send,
+            &mut self.send,
             self.recv,
-            TcpByteCounters::default(),
             link.retired(),
         )
-        .await;
+        .await
+        .map_err(named_refusal)?;
+        tokio::select! {
+            // A host that stopped reading has all it wants, unless it withdrew the Service. A lost
+            // connection may show here first.
+            stopped = self.send.stopped() => match stopped {
+                Ok(Some(REFUSED)) => Err(refused()),
+                Ok(_) => Ok(()),
+                Err(error) => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    error,
+                )),
+            },
+            () = link.retired() => Err(std::io::ErrorKind::ConnectionAborted.into()),
+        }
     }
+}
+
+/// Name a host's refusal, which arrives as a reset with [`REFUSED`]. It says no more than that:
+/// whether the Service is missing or closed to this key is the host's to know.
+fn named_refusal(error: std::io::Error) -> std::io::Error {
+    let code = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<quinn::ReadError>())
+        .and_then(|read| match read {
+            quinn::ReadError::Reset(code) => {
+                web_transport_quinn::proto::error_from_http3(code.into_inner())
+            }
+            _ => None,
+        });
+    if code == Some(REFUSED) {
+        refused()
+    } else {
+        error
+    }
+}
+
+fn refused() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "the peer refused the Service",
+    )
 }
 
 impl TcpFlow {
     /// Finish sending and read to the end. The reset code, if the host reset the flow.
+    #[cfg(test)]
     pub(crate) async fn reset_code(mut self) -> Option<u32> {
         let _ = self.send.finish();
         match self.recv.read_to_end(1 << 20).await {
@@ -446,6 +499,7 @@ pub(super) async fn serve(
         Err(_) => return refuse(&mut send, &mut recv, Refusal::Unready),
     };
     // Held only while a test lets a datagram overtake this header.
+    #[cfg(test)]
     drop(services.hold.read().await);
     let Ok(Some((transport, name))) = timeout(LINK_SETUP_BUDGET, read_header(&mut recv)).await
     else {

@@ -13,10 +13,11 @@ use prometheus_client::registry::Unit;
 use tokio::sync::Semaphore;
 
 use super::{
-    AtomicHistogram, LabelValue, LabelledCounter, RuntimeIdentity, encode_counter, encode_gauge,
+    AtomicHistogram, LabelledCounter, RuntimeIdentity, encode_counter, encode_gauge,
     encode_gauge_family, gauge_value, set_flag,
 };
 use crate::ManagedSessionEvent;
+use crate::tunnel::{DatagramDrop, LinkRefusal};
 
 /// Tunnel connection lifetimes span seconds (flapping) to days (healthy).
 const TUNNEL_CONNECTION_DURATION_BUCKETS: &[f64] = &[
@@ -33,11 +34,15 @@ pub(crate) const LATENCY_BUCKETS: &[f64] = &[
 const UNKNOWN_EXPIRY: i64 = i64::MIN;
 
 macro_rules! label_enum {
-    ($name:ident, $key:literal, { $($variant:ident => $value:literal),+ $(,)? }) => {
+    (
+        $(#[$meta:meta])*
+        $name:ident, $key:literal, { $($(#[$doc:meta])* $variant:ident => $value:literal),+ $(,)? }
+    ) => {
+        $(#[$meta])*
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum $name { $($variant),+ }
+        pub(crate) enum $name { $($(#[$doc])* $variant),+ }
 
-        impl LabelValue for $name {
+        impl $crate::metrics::LabelValue for $name {
             const KEY: &'static str = $key;
             const ALL: &'static [Self] = &[$(Self::$variant),+];
             fn as_str(self) -> &'static str {
@@ -105,6 +110,27 @@ label_enum!(VisitorDirection, "direction", {
     FromVisitor => "from_visitor",
     ToVisitor => "to_visitor",
 });
+
+label_enum!(LinkOutcome, "outcome", {
+    Opened => "opened",
+    Unavailable => "unavailable",
+    Timeout => "timeout",
+    Busy => "busy",
+    TooSmall => "too_small",
+    Cancelled => "cancelled",
+});
+
+impl From<LinkRefusal> for LinkOutcome {
+    fn from(refusal: LinkRefusal) -> Self {
+        match refusal {
+            LinkRefusal::Unavailable => Self::Unavailable,
+            LinkRefusal::Timeout => Self::Timeout,
+            LinkRefusal::Busy => Self::Busy,
+            LinkRefusal::TooSmall => Self::TooSmall,
+            LinkRefusal::Cancelled => Self::Cancelled,
+        }
+    }
+}
 
 label_enum!(ManagedEventLabel, "event", {
     Snapshot => "snapshot",
@@ -178,6 +204,8 @@ struct Inner {
     visitor_duration: AtomicHistogram,
     visitor_stream_open_duration: AtomicHistogram,
     visitor_bytes: LabelledCounter<VisitorDirection>,
+    link_requests: LabelledCounter<LinkOutcome>,
+    link_packets_dropped: LabelledCounter<DatagramDrop>,
     managed_session_connected: Gauge,
     managed_session_events: LabelledCounter<ManagedEventLabel>,
     http_redirects: LabelledCounter<HttpRedirectOutcome>,
@@ -219,6 +247,8 @@ impl RelayMetrics {
             visitor_duration: AtomicHistogram::new(VISITOR_DURATION_BUCKETS),
             visitor_stream_open_duration: AtomicHistogram::new(LATENCY_BUCKETS),
             visitor_bytes: LabelledCounter::default(),
+            link_requests: LabelledCounter::default(),
+            link_packets_dropped: LabelledCounter::default(),
             managed_session_connected: Gauge::default(),
             managed_session_events: LabelledCounter::default(),
             http_redirects: LabelledCounter::default(),
@@ -291,6 +321,16 @@ impl RelayMetrics {
     /// Counter for Visitor stream bytes accepted by the destination writer in `direction`.
     pub(crate) fn visitor_bytes(&self, direction: VisitorDirection) -> Counter {
         self.0.visitor_bytes.get(direction)
+    }
+
+    /// One request for a link was answered.
+    pub(crate) fn link_request_answered(&self, outcome: impl Into<LinkOutcome>) {
+        self.0.link_requests.inc(outcome.into());
+    }
+
+    /// Counters for link packets dropped on this Relay's Tunnel connections.
+    pub(crate) fn link_packets_dropped(&self) -> LabelledCounter<DatagramDrop> {
+        self.0.link_packets_dropped.clone()
     }
 
     pub(crate) fn managed_session_event(&self, event: &ManagedSessionEvent) {
@@ -552,6 +592,16 @@ impl Collector for Inner {
             "runewarp_relay_visitor_bytes",
             "Visitor stream bytes accepted by the destination writer, by direction.",
         )?;
+        self.link_requests.encode(
+            e,
+            "runewarp_relay_link_requests",
+            "Requests for an Endpoint link, by outcome.",
+        )?;
+        self.link_packets_dropped.encode(
+            e,
+            "runewarp_relay_link_packets_dropped",
+            "Link packets dropped on this Relay's Tunnel connections, by reason.",
+        )?;
         self.http_redirects.encode(
             e,
             "runewarp_relay_http_redirects",
@@ -629,6 +679,7 @@ impl Collector for Inner {
 
 #[cfg(test)]
 mod tests {
+    use super::super::LabelValue;
     use super::super::test_support::{families, label_values, sample};
     use super::*;
 
@@ -664,6 +715,8 @@ mod tests {
                 "runewarp_relay_visitor_duration_seconds",
                 "runewarp_relay_visitor_stream_open_duration_seconds",
                 "runewarp_relay_visitor_bytes",
+                "runewarp_relay_link_requests",
+                "runewarp_relay_link_packets_dropped",
                 "runewarp_relay_http_redirects",
                 "runewarp_relay_http_redirects_active",
                 "runewarp_relay_admission_in_use",
@@ -743,6 +796,21 @@ mod tests {
             ]
         );
         assert_eq!(all::<TunnelCloseReason>().len(), 4);
+        assert_eq!(
+            label_values(&text, "runewarp_relay_link_requests_total", "outcome"),
+            [
+                "opened",
+                "unavailable",
+                "timeout",
+                "busy",
+                "too_small",
+                "cancelled"
+            ]
+        );
+        assert_eq!(
+            label_values(&text, "runewarp_relay_link_packets_dropped_total", "reason"),
+            all::<DatagramDrop>()
+        );
         assert_eq!(
             label_values(
                 &text,

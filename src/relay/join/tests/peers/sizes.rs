@@ -1,7 +1,5 @@
 //! Full-size messages across every send a link takes, and the paths that cannot carry them.
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 
 use super::*;
@@ -27,15 +25,19 @@ impl Pair {
             RelayAdmissionLimits::default(),
             TunnelTiming::default(),
         );
-        let mut host = Node::new(
-            &host_key,
-            vec![
-                service("udp", None, Some(udp), &[]),
-                service("ssh", Some(ssh), None, &[]),
-            ],
-        );
+        // These tests are about sizes, so nothing here should fail a check for being slow.
+        let setup = |services| Setup {
+            services,
+            timing: PeerTiming::default(),
+            ..Setup::default()
+        };
+        let services = vec![
+            service("udp", None, Some(udp), &[]),
+            service("ssh", Some(ssh), None, &[]),
+        ];
+        let mut host = Node::with(&host_key, setup(services));
         host.join(&relay, "a.test", PEER).await;
-        let mut caller = Node::new(&caller_key, Vec::new());
+        let mut caller = Node::with(&caller_key, setup(Vec::new()));
         caller.join(&relay, "a.test", NONE).await;
         Self {
             relay,
@@ -212,13 +214,7 @@ async fn a_wider_path_still_carries_nothing_above_the_proven_link_packet() {
     assert_eq!(largest, Some(LINK_PACKET));
     assert!(!watching.is_finished(), "health changed");
     watching.abort();
-    assert_eq!(
-        pair.caller
-            .counters
-            .retired_undersized
-            .load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(pair.caller.counters.retired_undersized(), 0);
 }
 
 /// A path whose links take at most `limit` UDP payload bytes, as the IPv6 minimum MTU leaves 1,232.

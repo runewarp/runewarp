@@ -55,13 +55,9 @@ pub struct EndpointTunnel {
     /// the control stream, which the Relay treats as a protocol error.
     control: Arc<Mutex<VisitorSend>>,
     _control_reader: OwnedTask,
-    #[cfg(test)]
     contexts: Arc<super::datagrams::Contexts>,
-    #[cfg(test)]
     _context_writer: OwnedTask,
-    /// Present on a connection joined under the Tunnel contract.
-    #[cfg(test)]
-    hosting: Option<Arc<super::Hosting>>,
+    hosting: Arc<super::Hosting>,
     credits: Arc<super::credit::VisitorCredits>,
     _session: OwnedTask,
     /// Held by a candidate until [`Self::release_credit`]; the session offers no credit before.
@@ -82,8 +78,8 @@ struct Signals {
 
 impl EndpointTunnel {
     /// Open the WebTransport session and Tunnel control stream on an authenticated Tunnel
-    /// connection to `relay_hostname`, wait for the Relay's first valid snapshot, then offer
-    /// credit.
+    /// connection to `relay_hostname`, wait for the Relay's first valid snapshot, join offering to
+    /// host Visitors only, and offer credit once the Relay accepts that.
     ///
     /// `stream_budget` is the Endpoint-instance stream-handler budget shared by every Tunnel
     /// connection; each idle credit or active stream holds one permit until its Tunnel stream drops.
@@ -117,20 +113,21 @@ impl EndpointTunnel {
             stream_budget,
             EstablishOptions {
                 expected_generation: Some(expected_generation),
-                ..EstablishOptions::default()
+                ..EstablishOptions::visitors()
             },
         )
         .await
     }
 
-    /// Production establishment reporting Endpoint-instance budget saturation to `observer`, with
-    /// an optional candidate generation check.
+    /// Production establishment: join offering `offer`, reporting Endpoint-instance budget
+    /// saturation to `observer`, with an optional candidate generation check.
     pub(crate) async fn establish_with_budget_observer(
         connection: quinn::Connection,
         relay_hostname: &RelayHostname,
         stream_budget: Arc<Semaphore>,
         observer: Arc<dyn Fn(bool) + Send + Sync>,
         credit_gauges: crate::metrics::CreditGauges,
+        offer: super::join::Availability,
         expected_generation: Option<RelayRuntimeGeneration>,
     ) -> Result<Self, TunnelError> {
         Self::establish_internal(
@@ -141,6 +138,7 @@ impl EndpointTunnel {
                 budget_observer: Some(observer),
                 credit_gauges,
                 expected_generation,
+                offer,
                 ..EstablishOptions::default()
             },
         )
@@ -159,7 +157,7 @@ impl EndpointTunnel {
             stream_budget,
             EstablishOptions {
                 timing,
-                ..EstablishOptions::default()
+                ..EstablishOptions::visitors()
             },
         )
         .await
@@ -180,7 +178,7 @@ impl EndpointTunnel {
             EstablishOptions {
                 timing,
                 expected_generation: Some(expected_generation),
-                ..EstablishOptions::default()
+                ..EstablishOptions::visitors()
             },
         )
         .await
@@ -205,7 +203,7 @@ impl EndpointTunnel {
             EstablishOptions {
                 timing,
                 expected_generation,
-                offer: Some(offer),
+                offer,
                 ..EstablishOptions::default()
             },
         )
@@ -223,43 +221,27 @@ impl EndpointTunnel {
             budget_observer,
             credit_gauges,
             expected_generation,
-            #[cfg(test)]
             offer,
         } = options;
-        // One absolute window covers CONNECT, the control stream and the first snapshot.
+        // One absolute window covers CONNECT, the control stream, the first snapshot and the join.
         let deadline = Instant::now() + timing.initial_state_deadline;
-        let opened = open_control(
-            &connection,
-            relay_hostname,
-            #[cfg(test)]
-            offer.is_some(),
-        );
+        let opened = open_control(&connection, relay_hostname);
         let opened = within_establishment(&connection, deadline, opened).await?;
-        #[cfg(test)]
         let (session, mut control, mut control_reader, mut initial) = opened;
-        #[cfg(not(test))]
-        let (session, control, control_reader, initial) = opened;
         // A candidate that reached another runtime, including the primary's, is not a failure of
         // the Relay; it closes cleanly before any credit exists.
         if expected_generation.is_some_and(|expected| expected != initial.relay_generation) {
             session.close(CLOSE_ORDERLY, b"unexpected relay generation");
             return Err(TunnelError::WrongGeneration);
         }
-        #[cfg(test)]
-        let joined = match offer {
-            Some(offer) => {
-                let join = request_join(
-                    &session,
-                    &mut control,
-                    &mut control_reader,
-                    &mut initial,
-                    offer,
-                );
-                let effective = within_establishment(&connection, deadline, join).await?;
-                Some((offer, effective))
-            }
-            None => None,
-        };
+        let join = request_join(
+            &session,
+            &mut control,
+            &mut control_reader,
+            &mut initial,
+            offer,
+        );
+        let effective = within_establishment(&connection, deadline, join).await?;
 
         let signals = Arc::new(Signals {
             drain: watch::Sender::new(false),
@@ -271,7 +253,6 @@ impl EndpointTunnel {
         let (hint_sender, hint) = watch::channel(ReplacementHint {
             generation: initial.hinted_replacement(),
         });
-        #[cfg(test)]
         let contexts = super::datagrams::Contexts::endpoint(connection.clone(), session.clone());
         let control = Arc::new(Mutex::new(control));
         let credits = super::credit::VisitorCredits::new(
@@ -280,30 +261,24 @@ impl EndpointTunnel {
             budget_observer,
             credit_gauges,
         );
-        #[cfg(test)]
-        let hosting = joined.map(|(offer, effective)| {
-            super::Hosting::new(
-                connection.clone(),
-                initial.relay_generation,
-                control.clone(),
-                contexts.clone(),
-                credits.clone(),
-                offer,
-                effective,
-            )
-        });
+        let hosting = super::Hosting::new(
+            connection.clone(),
+            initial.relay_generation,
+            control.clone(),
+            contexts.clone(),
+            credits.clone(),
+            offer,
+            effective,
+        );
         let control_task = OwnedTask::spawn(follow_control(
             control_reader,
             session.clone(),
             state_sender,
             hint_sender,
             signals.clone(),
-            #[cfg(test)]
             contexts.clone(),
-            #[cfg(test)]
             hosting.clone(),
         ));
-        #[cfg(test)]
         let context_writer = OwnedTask::spawn(write_contexts(control.clone(), contexts.clone()));
 
         // Intake never waits for handlers. Every queued stream owns a budget permit, which
@@ -337,11 +312,8 @@ impl EndpointTunnel {
             signals,
             control,
             _control_reader: control_task,
-            #[cfg(test)]
             contexts,
-            #[cfg(test)]
             _context_writer: context_writer,
-            #[cfg(test)]
             hosting,
             credits,
             _session: session_task,
@@ -381,7 +353,6 @@ impl EndpointTunnel {
     pub fn withdrawal(&self) -> impl Future<Output = WithdrawalOutcome> + Send + 'static + use<> {
         self.credits.stop_replenishing();
         self.signals.withdrawing.store(true, Ordering::SeqCst);
-        #[cfg(test)]
         self.contexts.seal();
         let connection = self.connection.clone();
         let session = self.session.clone();
@@ -476,17 +447,13 @@ impl EndpointTunnel {
     }
 
     /// Datagram contexts on this connection.
-    #[cfg(test)]
     pub(crate) fn contexts(&self) -> Arc<super::datagrams::Contexts> {
         self.contexts.clone()
     }
 
     /// What this connection hosts, live.
-    #[cfg(test)]
     pub(crate) fn hosting(&self) -> Arc<super::Hosting> {
-        self.hosting
-            .clone()
-            .expect("only a connection joined under the Tunnel contract hosts by offer")
+        self.hosting.clone()
     }
 
     /// What this connection hosts now.
@@ -538,9 +505,21 @@ struct EstablishOptions {
     credit_gauges: crate::metrics::CreditGauges,
     /// Candidate attempts require the first snapshot to name this generation.
     expected_generation: Option<RelayRuntimeGeneration>,
-    /// Require the Tunnel contract and join with this offer.
-    #[cfg(test)]
-    offer: Option<super::join::Availability>,
+    /// What the join offers to host.
+    offer: super::join::Availability,
+}
+
+impl EstablishOptions {
+    /// Options that join offering to host Visitors only.
+    fn visitors() -> Self {
+        Self {
+            offer: super::join::Availability {
+                visitor: true,
+                peer: false,
+            },
+            ..Self::default()
+        }
+    }
 }
 
 /// Run one establishment step until `deadline`, closing the connection if it fails.
@@ -556,7 +535,9 @@ async fn within_establishment<T>(
                 return Err(TunnelError::Transport(error));
             }
             let code = match error {
-                TunnelError::Incompatible(_) | TunnelError::ControlStreamEnded => CLOSE_PROTOCOL,
+                TunnelError::WrongContract
+                | TunnelError::Incompatible(_)
+                | TunnelError::ControlStreamEnded => CLOSE_PROTOCOL,
                 _ => CLOSE_ORDERLY,
             };
             close_connection(connection, code, b"tunnel establishment failed");
@@ -640,24 +621,18 @@ fn closed_outcome(signals: &Signals) -> WithdrawalOutcome {
 async fn open_control(
     connection: &quinn::Connection,
     relay_hostname: &RelayHostname,
-    #[cfg(test)] contract: bool,
 ) -> Result<(Session, VisitorSend, ControlReader, TunnelEventState), TunnelError> {
     let url = url::Url::parse(&format!("https://{relay_hostname}{TUNNEL_PATH}"))
         .map_err(|_| TunnelError::Incompatible("invalid-relay-hostname"))?;
-    let request = web_transport_quinn::proto::ConnectRequest::new(url);
-    #[cfg(test)]
-    let request = if contract {
-        request.with_protocol(super::join::TUNNEL_CONTRACT)
-    } else {
-        request
-    };
+    let request = web_transport_quinn::proto::ConnectRequest::new(url)
+        .with_protocol(super::join::TUNNEL_CONTRACT);
     let session = Session::connect(connection.clone(), request)
         .await
         .map_err(connect_error)?;
-    #[cfg(test)]
-    if contract && session.protocol() != Some(super::join::TUNNEL_CONTRACT) {
+    // A Relay that selects nothing predates the contract, even if it answered 200.
+    if session.protocol() != Some(super::join::TUNNEL_CONTRACT) {
         session.close(CLOSE_PROTOCOL, b"tunnel-contract");
-        return Err(TunnelError::Incompatible("tunnel-contract"));
+        return Err(TunnelError::WrongContract);
     }
     let (mut send, recv) = session
         .open_bi()
@@ -674,7 +649,6 @@ async fn open_control(
                 return Ok((session, send, recv, state));
             }
             ControlRead::Message(ControlMessage::Unknown) => {}
-            #[cfg(test)]
             ControlRead::Message(
                 ControlMessage::Context(_)
                 | ControlMessage::Join { .. }
@@ -703,7 +677,6 @@ async fn open_control(
 
 /// Send `join` for the generation just read and wait for the Relay's acknowledgement, following
 /// any snapshot that arrives first.
-#[cfg(test)]
 async fn request_join(
     session: &Session,
     control: &mut VisitorSend,
@@ -773,8 +746,8 @@ async fn follow_control(
     state: watch::Sender<TunnelEventState>,
     hint: watch::Sender<ReplacementHint>,
     signals: Arc<Signals>,
-    #[cfg(test)] contexts: Arc<super::datagrams::Contexts>,
-    #[cfg(test)] hosting: Option<Arc<super::Hosting>>,
+    contexts: Arc<super::datagrams::Contexts>,
+    hosting: Arc<super::Hosting>,
 ) {
     let mut line = Vec::new();
     let reason = loop {
@@ -791,32 +764,19 @@ async fn follow_control(
             }
             ControlRead::Message(ControlMessage::Drain) => {
                 // The Relay writes nothing after this, answers to link requests included.
-                #[cfg(test)]
                 contexts.seal();
                 signals.drain.send_replace(true);
             }
             ControlRead::Message(ControlMessage::Withdraw) => break "unexpected-control-message",
-            #[cfg(test)]
             ControlRead::Message(ControlMessage::Joined(effective)) => {
-                let Some(hosting) = &hosting else {
-                    break "unexpected-control-message";
-                };
                 if let Err(reason) = hosting.joined(effective) {
                     break reason;
                 }
             }
-            #[cfg(test)]
-            ControlRead::Message(ControlMessage::Grants(grants)) => {
-                let Some(hosting) = &hosting else {
-                    break "unexpected-control-message";
-                };
-                hosting.granted(grants);
-            }
-            #[cfg(test)]
+            ControlRead::Message(ControlMessage::Grants(grants)) => hosting.granted(grants),
             ControlRead::Message(ControlMessage::Join { .. }) => {
                 break "unexpected-control-message";
             }
-            #[cfg(test)]
             ControlRead::Message(ControlMessage::Context(message)) => {
                 if let Err(reason) = contexts.receive(message) {
                     break reason;
@@ -839,7 +799,6 @@ async fn follow_control(
 
 /// Write queued context lines between whole `withdraw` writes. A failed write ends the control
 /// stream, which the reader or the Relay turns into the connection's end.
-#[cfg(test)]
 async fn write_contexts(
     control: Arc<Mutex<VisitorSend>>,
     contexts: Arc<super::datagrams::Contexts>,

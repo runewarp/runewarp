@@ -20,6 +20,7 @@ use crate::managed_session::{
 use crate::tunnel::{RelayRuntimeGeneration, RelayTunnelEvents};
 use crate::{RelayHostname, RelayTunnelConfig};
 
+use super::authorization::PeerPolicy;
 use super::drain::RelayDrain;
 use super::tunnel_router::TunnelRouter;
 
@@ -52,7 +53,10 @@ impl RelayAuthorizationAdapter {
         self.tunnel_events.relay_generation()
     }
 
-    async fn replace_authorization(&self, tunnels: &[RelayTunnelConfig]) -> Result<(), ApplyError> {
+    async fn replace_authorization(
+        &self,
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
+    ) -> Result<(), ApplyError> {
         self.router
             .replace_authorization(&self.relay_hostname, tunnels)
             .await
@@ -69,22 +73,6 @@ impl RelayAuthorizationAdapter {
             self.router.stop_accepting_new_work();
             self.drain.begin();
         }
-    }
-
-    /// [`RoleAdapter::apply`] for Tunnels that may admit peers.
-    #[cfg(test)]
-    pub(super) async fn apply_shared(
-        &self,
-        tunnels: &[(RelayTunnelConfig, super::authorization::PeerPolicy)],
-        replacement: Option<RelayRuntimeGeneration>,
-        drain: bool,
-    ) -> Result<(), ApplyError> {
-        self.router
-            .replace_shared_authorization(&self.relay_hostname, tunnels)
-            .await
-            .map_err(|error| ApplyError::new(error.to_string()))?;
-        self.announce(replacement, drain);
-        Ok(())
     }
 }
 
@@ -176,7 +164,7 @@ mod tests {
 
         adapter
             .apply(RelayManagedInput {
-                tunnels,
+                tunnels: crate::relay::authorization::without_peers(&tunnels),
                 replacement_generation: None,
                 drain: true,
             })

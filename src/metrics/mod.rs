@@ -28,9 +28,9 @@ pub(crate) use self::endpoint::{
 };
 pub(crate) use self::listener::MetricsListener;
 pub(crate) use self::relay::{
-    AcmeMetricEvent, AdmissionInUse, HttpRedirectOutcome, RelayAdmissionGauges, RelayMetrics,
-    TunnelCloseReason, TunnelRejectReason, VisitorCloseOutcome, VisitorDirection,
-    VisitorRejectReason, VisitorTracker,
+    AcmeMetricEvent, AdmissionInUse, HttpRedirectOutcome, LinkOutcome, RelayAdmissionGauges,
+    RelayMetrics, TunnelCloseReason, TunnelRejectReason, VisitorCloseOutcome, VisitorDirection,
+    VisitorRejectReason, VisitorTracker, label_enum,
 };
 
 /// Crate version plus the short build commit for `-dev` builds, as `--version` prints it.
@@ -45,8 +45,9 @@ pub(crate) trait LabelValue: Copy + Send + Sync + fmt::Debug + 'static {
     fn index(self) -> usize;
 }
 
-/// One counter per label value, created up front so increments never touch a map or lock.
-#[derive(Debug)]
+/// One counter per label value, created up front so increments never touch a map or lock. Clones
+/// share their counters.
+#[derive(Clone, Debug)]
 pub(crate) struct LabelledCounter<L: LabelValue> {
     counters: Box<[Counter]>,
     _label: std::marker::PhantomData<L>,

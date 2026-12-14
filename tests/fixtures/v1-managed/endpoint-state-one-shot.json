@@ -3,18 +3,18 @@
   "relays": {
     "relay-a.example.com:443": {
       "joined": ["01928f3e-9c1d-7fed-9cba-9876543210fe"],
-      "visitor": [],
-      "peer": []
+      "peer": [],
+      "visitor": []
     },
     "relay-b.example.com:8443": {
       "joined": [],
-      "visitor": [],
-      "peer": []
+      "peer": [],
+      "visitor": []
     },
     "relay-c.example.com:443": {
       "joined": [],
-      "visitor": [],
-      "peer": []
+      "peer": [],
+      "visitor": []
     }
   }
 }

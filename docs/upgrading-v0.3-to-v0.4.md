@@ -1,11 +1,11 @@
 # Upgrading from v0.3 to v0.4
 
-Runewarp v0.4 renames `runewarp serve` to `runewarp run`, renames each Service's `hostnames` to a required `visitor-hostnames` (`["*"]` for the Catch-all Service), makes `backend` a `tcp://` target URL and replaces `tls-mode` with `visitor-tls`, renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, and requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions.
+Runewarp v0.4 renames `runewarp serve` to `runewarp run`, renames each Service's `hostnames` to a required `visitor-hostnames` (`["*"]` for the Catch-all Service), makes `backend` a `tcp://` target URL and replaces `tls-mode` with `visitor-tls`, renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions, and adds private TCP and UDP between Endpoints, which changes the Tunnel and Managed contracts.
 
 This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
 
 > [!IMPORTANT]
-> v0.4 Relays and Endpoints can't connect to v0.3 peers. Upgrade a Control server's TLS terminator first, then every Relay and Endpoint that talk to each other together. Keep the v0.3 binary and your v0.3 config files until v0.4 is verified, so you can roll back both peers.
+> v0.3 and v0.4 can't work together in any combination of Control, Relay and Endpoint. Upgrade all of them in one maintenance window, with v0.3 stopped first. Keep the v0.3 binaries and config files until v0.4 is verified, so you can roll the whole set back.
 
 If you are still on v0.2, follow [Upgrading from v0.2 to v0.3](upgrading-v0.2-to-v0.3.md) first.
 
@@ -15,10 +15,31 @@ If you are still on v0.2, follow [Upgrading from v0.2 to v0.3](upgrading-v0.2-to
 
 Tunnel connections (Endpoint to Relay) and Managed sessions (Relay or Endpoint to Control) accept only TLS 1.3 with the X25519MLKEM768 key exchange group, with no classical fallback. A v0.3 peer, or a Control TLS terminator without X25519MLKEM768, fails the handshake, and the log names which peer must support it.
 
-- Upgrade order: Control's TLS terminator, then Relays and Endpoints together. Rolling back means downgrading both peers.
+- Control's TLS terminator can support X25519MLKEM768 ahead of time without affecting v0.3. Everything else changes together (see [Cut over and verify](#4-cut-over-and-verify)).
 - Visitor TLS termination, ACME, OTLP export, and Relay certificate checks prefer X25519MLKEM768 but still fall back to classical groups, so Visitors and ACME CAs need no change.
 
 See [Crypto provider and key exchange](security.md#crypto-provider-and-key-exchange) and [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
+
+### Tunnel and Managed contracts
+
+Both contracts change in place under their `/v1/` paths. Each side now requires an exact marker and refuses the other version before any Visitor is placed or any input is applied. There is no compatibility mode, no negotiation and no downgrade.
+
+- **Tunnel connections** use the WebTransport subprotocol `runewarp-tunnel.1` and join before they carry work. A v0.4 Relay answers an Endpoint without it with `400`. A v0.4 Endpoint closes its connection to a Relay that does not select it.
+- **Managed sessions** carry `runewarp-contract: 1` on the events request and its response. Core fails the session without it. Control must refuse a request without it.
+
+See [ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md).
+
+### PROXY protocol keys
+
+The PROXY v2 keys now say that they cover Visitor TCP only. Values and behaviour are unchanged:
+
+| v0.3 | v0.4 |
+| --- | --- |
+| Relay `visitor-proxy-protocol` | `visitor-tcp-proxy-protocol` |
+| Relay `visitor-proxy-trusted-networks` | `visitor-tcp-proxy-trusted-networks` |
+| Service `proxy-protocol` | `visitor-tcp-proxy-protocol` |
+
+The old keys fail as unknown. `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` and `RUNEWARP_RELAY_VISITOR_PROXY_TRUSTED_NETWORKS`, from v0.4 development builds, stop the Relay when set instead of being ignored.
 
 ### CLI commands and flags
 
@@ -43,7 +64,7 @@ Three `[[service]]` keys change:
 | `tls-mode = "passthrough"`, or no `tls-mode` | `visitor-tls = "passthrough"`, or no `visitor-tls` |
 | `tls-mode = "terminate"` | `visitor-tls = "terminate"` |
 
-So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys, and `visitor-hostnames` is required. A `backend` without a scheme fails with a hint to write `tcp://HOST:PORT`, and `tcp://` is the only scheme accepted. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
+So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys, and `visitor-hostnames` is required. A `backend` without a scheme fails with a hint to write `tcp://HOST:PORT`, and a Service that Visitors use accepts only `tcp://`. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
 
 ### Tunnels (`relay.toml`)
 
@@ -106,11 +127,13 @@ Keys and default paths are unchanged. What changed is first start:
 ### Managed mode
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
-- Relay input fields are renamed in place within `/v1/`: `tunnels[].hostnames` to `tunnels[].visitor_hostnames` and `tunnels[].authorized_identities` to `tunnels[].allow_hosts`, with the same requiredness and caps. A v0.4 Relay skips the old names like any unknown field, so a snapshot with only them is `Rejected` as missing the new ones. Managed limit labels in logs follow: `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total`, and `allow-hosts-per-tunnel`, with the same numbers.
-- A Control server must send the new fields before any Relay runs v0.4. While v0.3 Relays remain, it can send both spellings in each Tunnel entry: the v0.3 fields with `rwid_` values and the v0.4 fields with `rw1` values. Each Relay reads the fields it knows and skips the others. The whole snapshot must still fit the 4 MiB [snapshot limit](managed.md#input-and-reporting-limits), which Core checks before skipping any field.
+- Control must check and send `runewarp-contract: 1` (see [Tunnel and Managed contracts](#tunnel-and-managed-contracts)), so one events endpoint cannot serve both versions.
+- Relay input fields are renamed in place within `/v1/`: `tunnels[].hostnames` to `tunnels[].visitor_hostnames` and `tunnels[].authorized_identities` to `tunnels[].allow_hosts`, with the same requiredness and caps. A v0.4 Relay skips the old names like any unknown field, so a snapshot with only them is `Rejected` as missing the new ones. `tunnels[].visitor_hostnames` may be left out of a Tunnel that has `allow_peers`, the new list of callers. Managed limit labels in logs follow: `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total`, and `allow-hosts-per-tunnel`, with the same numbers.
+- The Endpoint's state document changes shape. Each Relay address in `relays` now holds an object with `joined`, `visitor` and `peer` arrays instead of one array (see [Endpoint state](managed.md)).
+- Endpoint input may carry `peers`, a directory of peer names. Control keeps several sessions under one identity apart by session ID, because each `runewarp connect` opens its own.
 - Relay input `visitor_hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
 - Relay input `allow_hosts` entries must be `rw1` values. An `rwid_` entry makes the input `Rejected`. See [Identity fingerprints](#identity-fingerprints).
-- The `/v1` paths and every other field are unchanged. See [`managed.md`](managed.md).
+- The `/v1` paths are unchanged. The [fixtures](../tests/fixtures/v1-managed/) cover every document. See [`managed.md`](managed.md).
 
 ### Library embedders
 
@@ -265,16 +288,20 @@ services:
 
 ### 4. Cut over and verify
 
-1. Upgrade Control's TLS terminator, if you use Managed mode.
-2. Stop the v0.3 Relays and Endpoints that connect to each other, install v0.4 on all of them, and start the Relays, then the Endpoints.
-3. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` line per Service (or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`), with the TLS mode you meant, and an `endpoint config: from environment: ...` line only if you meant to set variables.
-4. Wait for `endpoint ready: relay-address=<addr>` (Static) or `endpoint assignment convergence: status=converged` (Managed).
-5. Send a request to each Public hostname, such as `curl https://app.example.com/`.
+1. Stop every v0.3 Relay and Endpoint in the set. Check that none is left, including one that has lost its connection to Control: a v0.3 Relay that is still running keeps serving the last policy it got, and nothing you publish from v0.4 Control reaches it. If you can't reach a host, block its traffic.
+2. In Managed mode, review the hostnames, identities and caller grants Control will publish, then upgrade Control.
+3. Install v0.4 on all of them and start the Relays, then the Endpoints.
+4. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` line per Service (or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`), with the TLS mode you meant, and an `endpoint config: from environment: ...` line only if you meant to set variables.
+5. Wait for `endpoint ready: relay-address=<addr>` (Static) or `endpoint assignment convergence: status=converged` (Managed).
+6. In Managed mode, check in Control that every Relay and Endpoint has a fresh session and reports the revision you published, and that each Tunnel reports at least one host. A `Rejected` snapshot means the participant still runs its earlier policy, so it never counts as a revocation.
+7. Send a request to each Public hostname, such as `curl https://app.example.com/`.
 
 ## Migration checklist
 
 - [ ] Control's TLS terminator supports TLS 1.3 with X25519MLKEM768 (Managed mode)
-- [ ] Relays and Endpoints that connect to each other are upgraded together
+- [ ] Control, Relays and Endpoints are upgraded together, with no v0.3 process left running
+- [ ] Control requires and sends `runewarp-contract: 1` and reads the new Endpoint state document (Managed mode)
+- [ ] `visitor-proxy-protocol`, `visitor-proxy-trusted-networks` and Service `proxy-protocol` have their new names
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
 - [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`
 - [ ] `identity ... --key` replaced with `--identity-key`
@@ -291,6 +318,7 @@ services:
 
 None of these need changes to a working v0.3 setup:
 
+- **Private TCP and UDP between Endpoints:** `allow-peers` on Relay Tunnels and Services, `[peers]`, `[[forward]]` and `runewarp connect`. Nothing is open until both the Relay and the Service list a caller. See [Reach a peer](usage.md#reach-a-peer).
 - **`--service` and `--tunnel`:** create Services and Tunnels on the command line, with `RUNEWARP_SERVICES` and `RUNEWARP_RELAY_TUNNELS` as their variables. `runewarp run` and `runewarp relay` can start without a config file. See [Services from flags](usage.md#services-from-flags) and [Tunnels from flags](usage.md#tunnels-from-flags).
 - **A flag and variable for every key**, such as `--acme-state-dir` and `RUNEWARP_RELAY_VISITOR_LISTENERS`. See the [key reference](configuration.md#key-reference).
 - **`--acme` and `--no-acme`** switch `[acme]` without editing the file.
@@ -301,10 +329,13 @@ None of these need changes to a working v0.3 setup:
 
 ## Rollback
 
-1. Stop the v0.4 `runewarp relay` and `runewarp run` processes on both sides of each Tunnel connection.
-2. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
-3. In Managed mode, make sure Control's TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
-4. In Managed mode, make sure Control sends v0.3 Relays `hostnames` and `authorized_identities` with `rwid_` values again; a v0.3 Relay skips `visitor_hostnames` and `allow_hosts`, rejects `rw1` values, and keeps its prior authorization.
-5. Start the v0.3 binary with `runewarp relay` and `runewarp serve`.
+Roll back the whole set: Control, Relays and Endpoints. v0.3 has no private access, so Forwards and `runewarp connect` stop working.
+
+1. Stop every v0.4 `runewarp relay`, `runewarp run` and `runewarp connect` process. `SIGTERM` lets Visitors finish first.
+2. Check that the v0.3 policy you are about to restore is still what you want. It brings back every hostname and identity it lists, including any you revoked since the upgrade.
+3. Restore your v0.3 config files (and, if needed, state) from the `runewarp.v0.3.bak` copies, and the v0.3 units, scripts, and image tags.
+4. In Managed mode, restore the v0.3 Control and make sure its TLS terminator still accepts classical key exchange groups; v0.3 peers can't connect to one that allows only X25519MLKEM768.
+5. In Managed mode, make sure Control sends v0.3 Relays `hostnames` and `authorized_identities` with `rwid_` values again; a v0.3 Relay skips `visitor_hostnames` and `allow_hosts`, rejects `rw1` values, and keeps its prior authorization.
+6. Start the v0.3 binary with `runewarp relay`, then `runewarp serve`, and check readiness and each Public hostname before you admit traffic again.
 
 v0.3 reads the same identity keys but accepts only `rwid_` values, which your backed-up `relay.toml` holds. If v0.4 registered a new ACME account, for example because you removed or changed `email`, restore the backed-up state directory before starting a v0.3 Relay.

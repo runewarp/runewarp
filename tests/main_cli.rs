@@ -52,3 +52,33 @@ fn config_flag_without_subcommand_is_rejected() {
 
     assert!(stderr.contains("requires a subcommand") || stderr.contains("Usage:"));
 }
+
+#[test]
+fn run_and_relay_help_name_every_item_option() {
+    let help = |args: &[&str]| {
+        let assert = Command::cargo_bin("runewarp")
+            .unwrap()
+            .args(args)
+            .assert()
+            .success();
+        String::from_utf8(assert.get_output().stdout.clone()).unwrap()
+    };
+
+    let run = help(&["run", "--help"]);
+    for option in [
+        "name",
+        "allow-peers",
+        "visitor-tls",
+        "visitor-tcp-proxy-protocol",
+        "cert-file",
+        "key-file",
+    ] {
+        assert!(run.contains(option), "run --help lacks {option}");
+    }
+    assert!(!run.contains(" proxy-protocol"), "{run}");
+
+    let relay = help(&["relay", "--help"]);
+    for option in ["allow-peers", "http-redirect", "visitor-networks"] {
+        assert!(relay.contains(option), "relay --help lacks {option}");
+    }
+}

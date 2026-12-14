@@ -21,3 +21,11 @@ The `runewarp/1` ALPN remains unchanged. Mixed binaries using old and new applic
 - each Service explicitly controls its Local backend byte stream
 - invalid internal framing rejects only that application stream
 - deployments cannot roll Relay and Endpoint framing changes independently
+
+## Amendment, 14 December 2026
+
+Forward mode keeps the internal header on every Visitor stream and adds peer traffic that never carries one. The operator names change in the [v1 cutover](0020-coordinated-v1-cutover-and-contract-markers.md), with no aliases: Relay `visitor-proxy-protocol` and `visitor-proxy-trusted-networks` become `visitor-tcp-proxy-protocol` and `visitor-tcp-proxy-trusted-networks`, and Service `proxy-protocol` becomes `visitor-tcp-proxy-protocol`. The old keys, flags and non-empty `RUNEWARP_RELAY_VISITOR_PROXY_*` variables fail startup instead of warning.
+
+- Relay ingress applies only to the Visitor and HTTP redirect TCP listeners. Each side is still off unless set, and `"v2"` and a non-empty trusted list require each other.
+- A Service emits a fresh header only for Visitor traffic. A peer flow carries no address or identity metadata and no UDP header, so a Service with `allow-peers` rejects `visitor-tcp-proxy-protocol`. A backend shared by both audiences must accept the bytes of both.
+- A peer is never treated as a TLS Visitor, even when its payload looks like a ClientHello.

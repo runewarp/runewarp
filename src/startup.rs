@@ -175,10 +175,11 @@ impl PreparedRelay {
             prepare_default_relay_acme_state_dir(config)?;
         }
         let authorization = match config.admission {
-            crate::RelayAdmission::Static => {
-                RelayAuthorization::from_static_tunnels(&config.hostname, &config.tunnels)
-                    .map_err(RelayStartupError::Bind)?
-            }
+            crate::RelayAdmission::Static => RelayAuthorization::from_static_policies(
+                &config.hostname,
+                &config.tunnel_policies(),
+            )
+            .map_err(RelayStartupError::Bind)?,
             crate::RelayAdmission::Managed => RelayAuthorization::empty_managed(),
         };
         let endpoint_admission: Arc<dyn EndpointIdentityAdmission> =
@@ -455,6 +456,10 @@ pub struct EndpointInstancePrep {
     service_tls: ServiceTlsSources,
     stream_budget: Arc<crate::endpoint::EndpointStreamBudget>,
     acme: EndpointAcmeRuntimes,
+    /// Pins, Forwards, peer Services and the Relays this process calls and hosts peers through.
+    peering: crate::endpoint::forwarding::Peering,
+    /// Bound once at startup: a reload never changes where Forwards listen.
+    _forwards: crate::endpoint::peer::Forwards,
 }
 
 impl EndpointInstancePrep {
@@ -476,9 +481,12 @@ impl EndpointInstancePrep {
         config: &EndpointConfig,
         stream_limits: crate::endpoint::EndpointStreamLimits,
     ) -> Result<Arc<Self>, EndpointStartupError> {
-        if config.services.is_empty() {
+        if config.services.is_empty()
+            && config.peers.services.is_empty()
+            && config.peers.forwards.is_empty()
+        {
             return Err(EndpointStartupError::InvalidSettings(
-                "endpoint config must include at least one Service".to_owned(),
+                "endpoint config must include at least one Service or Forward".to_owned(),
             ));
         }
         let services = validate_services(&config.services)
@@ -492,14 +500,29 @@ impl EndpointInstancePrep {
         } = load_termination_tls_configs(config)
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
+        let (chain, key) = load_endpoint_identity_material(&config.identity_key)?;
+        let credentials = crate::endpoint::peer::Credentials { chain, key };
+        let metrics = crate::metrics::EndpointMetrics::new(
+            config.admission == crate::EndpointAdmission::Managed,
+        );
+        let peering = crate::endpoint::forwarding::Peering::start(
+            config,
+            credentials,
+            stream_limits.max_stream_handlers,
+            metrics.peer_counters(),
+        )
+        .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
+        let forwards = peering
+            .bind(&config.peers.forwards)
+            .map_err(EndpointStartupError::ForwardBind)?;
         Ok(Arc::new(Self {
+            peering,
+            _forwards: forwards,
             services: LiveServices::new(ServicesSnapshot::new(services, configs)),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,
-                crate::metrics::EndpointMetrics::new(
-                    config.admission == crate::EndpointAdmission::Managed,
-                ),
+                metrics,
             )),
             acme: EndpointAcmeRuntimes::new(acme_runtimes),
         }))
@@ -524,6 +547,7 @@ impl EndpointInstancePrep {
     ) -> crate::endpoint::EndpointConfigReloader {
         crate::endpoint::EndpointConfigReloader::new(
             self.services.clone(),
+            self.peering.forwarding.clone(),
             self.service_tls.clone(),
             self.acme.clone(),
             self.stream_budget.metrics().clone(),
@@ -534,6 +558,11 @@ impl EndpointInstancePrep {
 
     pub(crate) fn stream_budget(&self) -> Arc<crate::endpoint::EndpointStreamBudget> {
         self.stream_budget.clone()
+    }
+
+    /// What every Tunnel connection of this instance calls and hosts peers through.
+    pub(crate) fn forwarding(&self) -> Arc<crate::endpoint::forwarding::Forwarding> {
+        self.peering.forwarding.clone()
     }
 
     /// Starts Endpoint ACME tasks at most once for this Endpoint instance.
@@ -633,7 +662,7 @@ impl ServiceTlsSources {
     }
 }
 
-fn load_endpoint_quic_client_config(
+pub(crate) fn load_endpoint_quic_client_config(
     config: &EndpointConfig,
 ) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
     let loaded_roots = load_root_store(&config.relay_trust)?;
@@ -644,7 +673,7 @@ fn load_endpoint_quic_client_config(
     Ok((quic_client_config, loaded_roots.native_root_error_count))
 }
 
-fn classify_endpoint_connect_error(
+pub(crate) fn classify_endpoint_connect_error(
     error: &EndpointConnectError,
 ) -> crate::endpoint::dial::FailureClass {
     use crate::endpoint::dial::{DialFailurePrecedence, FailureClass};
@@ -805,6 +834,7 @@ impl PreparedEndpoint {
                     instance.live_services(),
                     instance.stream_budget(),
                     None,
+                    Some((instance.forwarding(), relay_address.clone())),
                 )
                 .await
                 .map_err(|error| (EndpointStartupError::Connect(error), race.tried))?;
@@ -818,11 +848,13 @@ impl PreparedEndpoint {
                         let quic_client_config = quic_client_config.clone();
                         let hostname = hostname.clone();
                         let instance = Arc::clone(instance);
+                        let relay_address = relay_address.clone();
                         move |relay_addr| {
                             let bind_socket = Arc::clone(&bind_socket);
                             let quic_client_config = quic_client_config.clone();
                             let hostname = hostname.clone();
                             let instance = Arc::clone(&instance);
+                            let relay_address = relay_address.clone();
                             async move {
                                 let socket =
                                     bind_socket(relay_addr).map_err(EndpointConnectError::Bind)?;
@@ -849,6 +881,7 @@ impl PreparedEndpoint {
                                     instance.live_services(),
                                     instance.stream_budget(),
                                     Some(expected_gen),
+                                    Some((instance.forwarding(), relay_address)),
                                 )
                                 .await
                             }
@@ -956,10 +989,6 @@ impl PreparedEndpoint {
     }
 
     /// Replacement hint the address worker may act on for this connection.
-    pub(crate) fn relay_generation(&self) -> crate::tunnel::RelayRuntimeGeneration {
-        self.endpoint.relay_generation()
-    }
-
     pub(crate) fn replacement_hint(
         &self,
     ) -> tokio::sync::watch::Receiver<crate::tunnel::ReplacementHint> {
@@ -1119,6 +1148,8 @@ pub enum EndpointStartupError {
         relay_hostname: String,
     },
     Connect(EndpointConnectError),
+    /// A Forward listener did not bind.
+    ForwardBind(io::Error),
     CreateDirectory {
         field_name: &'static str,
         path: PathBuf,
@@ -1150,6 +1181,7 @@ impl fmt::Display for EndpointStartupError {
                 )
             }
             Self::Connect(source) => write!(formatter, "{source}"),
+            Self::ForwardBind(source) => write!(formatter, "{source}"),
             Self::CreateDirectory {
                 field_name, path, ..
             } => write!(
@@ -1169,6 +1201,7 @@ impl std::error::Error for EndpointStartupError {
             Self::QuicConfig(source) => Some(source),
             Self::Resolve(source) => Some(source),
             Self::Connect(source) => Some(source),
+            Self::ForwardBind(source) => Some(source),
             Self::CreateDirectory { source, .. } => Some(source),
             Self::InvalidSettings(_)
             | Self::NativeRoots { .. }
@@ -1252,7 +1285,7 @@ fn load_root_store(
     })
 }
 
-fn load_endpoint_identity_material(
+pub(crate) fn load_endpoint_identity_material(
     identity_key: &std::path::Path,
 ) -> Result<
     (
@@ -2042,6 +2075,12 @@ mod tests {
     }
 
     fn acme_endpoint_settings(tempdir: &tempfile::TempDir, hostname: &str) -> EndpointConfig {
+        let identity = crate::generate_endpoint_identity().expect("identity");
+        std::fs::write(
+            tempdir.path().join("endpoint-identity"),
+            &identity.private_key_pem,
+        )
+        .expect("identity key");
         EndpointConfig {
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,

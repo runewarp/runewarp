@@ -2,15 +2,9 @@
 
 use super::*;
 use crate::tunnel::RelayTunnelEvents;
-use crate::tunnel::join::{Availability, JoiningTunnel};
+use crate::tunnel::join::JoiningTunnel;
 
-// Spelled out here, so a change to what goes on the wire fails these tests.
-const TUNNEL_CONTRACT: &str = "runewarp-tunnel.1";
-
-const VISITOR: Availability = Availability {
-    visitor: true,
-    peer: false,
-};
+const VISITOR: Availability = VISITORS;
 const PEER: Availability = Availability {
     visitor: false,
     peer: true,
@@ -93,21 +87,6 @@ async fn joined_pair(
     (relay_connection, relay.tunnel, endpoint)
 }
 
-/// The raw CONNECT answer to an Endpoint offering `protocols`.
-async fn connect_offering(
-    connection: quinn::Connection,
-    protocols: &[&str],
-) -> Result<web_transport_quinn::Session, web_transport_quinn::ClientError> {
-    let request = ConnectRequest::new(tunnel_url(RELAY_NAME, TUNNEL_PATH))
-        .with_protocols(protocols.iter().map(|protocol| (*protocol).to_owned()));
-    timeout(
-        STEP,
-        web_transport_quinn::Session::connect(connection, request),
-    )
-    .await
-    .expect("CONNECT answered")
-}
-
 #[tokio::test]
 async fn a_relay_requires_exactly_the_tunnel_contract_before_the_control_stream() {
     for protocols in [
@@ -135,32 +114,39 @@ async fn a_relay_requires_exactly_the_tunnel_contract_before_the_control_stream(
             ),
             "{protocols:?} must be refused at CONNECT: {refused:?}"
         );
-        assert!(finish(relay).await.is_err(), "{protocols:?}");
+        let relayed = finish(relay).await.map(drop);
+        assert!(
+            matches!(relayed, Err(TunnelError::WrongContract)),
+            "{protocols:?}: {relayed:?}"
+        );
     }
 }
 
+/// A pre-contract Endpoint offers no subprotocol. It gets an ordinary rejection and no retry.
 #[tokio::test]
 async fn an_old_endpoint_is_refused_by_a_new_relay_without_fallback() {
     let fixture = Fixture::new().expect("fixture");
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let hostname = relay_hostname();
-    let (relay, endpoint) = timeout(STEP, async {
-        tokio::join!(
-            RelayTunnel::accept_join_with_timing(
-                relay_connection.clone(),
-                relay_hostname(),
-                RelayRuntimeGeneration::generate(),
-                TunnelTiming::default(),
-            ),
-            EndpointTunnel::establish(endpoint_connection, &hostname, no_credit()),
-        )
-    })
-    .await
-    .expect("both peers finish");
-    assert!(relay.is_err());
+    let relay = tokio::spawn(RelayTunnel::accept_join_with_timing(
+        relay_connection.clone(),
+        relay_hostname(),
+        RelayRuntimeGeneration::generate(),
+        TunnelTiming::default(),
+    ));
+    let refused = connect_offering(endpoint_connection, &[]).await;
     assert!(
-        matches!(endpoint, Err(TunnelError::Rejected(400))),
-        "the shipped Endpoint reads an ordinary rejection"
+        matches!(
+            &refused,
+            Err(web_transport_quinn::ClientError::HttpError(
+                web_transport_quinn::ConnectError::ErrorStatus(response)
+            )) if response.status == http::StatusCode::BAD_REQUEST
+        ),
+        "{refused:?}"
+    );
+    let error = finish(relay).await.map(drop).expect_err("refused");
+    assert_eq!(
+        error.to_string(),
+        "the other side must be upgraded because it does not speak runewarp-tunnel.1"
     );
     assert!(
         relay_connection.close_reason().is_some(),
@@ -168,35 +154,35 @@ async fn an_old_endpoint_is_refused_by_a_new_relay_without_fallback() {
     );
 }
 
+/// A pre-contract Relay answers `200` and selects nothing. The Endpoint closes before any
+/// control stream.
 #[tokio::test]
 async fn a_new_endpoint_refuses_an_old_relay_before_opening_the_control_stream() {
     let fixture = Fixture::new().expect("fixture");
     let (relay_connection, endpoint_connection) = fixture.connect().await.expect("handshake");
-    let hostname = relay_hostname();
-    let (relay, endpoint) = timeout(STEP, async {
-        tokio::join!(
-            RelayTunnel::establish(
-                relay_connection,
-                relay_hostname(),
-                RelayRuntimeGeneration::generate()
-            ),
-            EndpointTunnel::join_with_timing(
-                endpoint_connection,
-                &hostname,
-                no_credit(),
-                BOTH,
-                None,
-                TunnelTiming::default(),
-            ),
-        )
-    })
-    .await
-    .expect("both peers finish");
+    let endpoint = attempt(
+        endpoint_connection,
+        BOTH,
+        None,
+        no_credit(),
+        TunnelTiming::default(),
+    );
+    let request = timeout(STEP, web_transport_quinn::Request::accept(relay_connection))
+        .await
+        .expect("CONNECT arrives")
+        .expect("valid CONNECT");
+    let session = request.ok().await.expect("session accepted");
     assert!(matches!(
-        endpoint,
-        Err(TunnelError::Incompatible("tunnel-contract"))
+        finish(endpoint).await,
+        Err(TunnelError::WrongContract)
     ));
-    assert!(relay.is_err(), "the shipped Relay sees no control stream");
+    assert!(
+        timeout(STEP, session.accept_bi())
+            .await
+            .expect("the Endpoint gives up")
+            .is_err(),
+        "no control stream"
+    );
 }
 
 /// A `200` CONNECT response carrying each of `selections` as its own `wt-protocol` line. Written
@@ -346,22 +332,22 @@ async fn only_grants_that_are_news_to_the_endpoint_are_written() {
     );
     relay.joined().await.expect("joined");
 
-    assert_eq!(relay.tunnel.restrict(BOTH), Some(BOTH));
-    assert_eq!(relay.tunnel.restrict(VISITOR), Some(VISITOR));
+    assert_eq!(relay.tunnel.restrict(BOTH), BOTH);
+    assert_eq!(relay.tunnel.restrict(VISITOR), VISITOR);
     assert_eq!(
         endpoint.control.read_message().await,
         ControlMessage::Grants(VISITOR),
         "unchanged grants say nothing"
     );
     // Granted again, the role waits for the offer that this invites.
-    assert_eq!(relay.tunnel.restrict(BOTH), Some(VISITOR));
+    assert_eq!(relay.tunnel.restrict(BOTH), VISITOR);
     assert_eq!(
         endpoint.control.read_message().await,
         ControlMessage::Grants(BOTH)
     );
     // Nor does an Endpoint miss a role that went and came back before any of it was written.
-    assert_eq!(relay.tunnel.restrict(PEER), Some(NONE));
-    assert_eq!(relay.tunnel.restrict(BOTH), Some(NONE));
+    assert_eq!(relay.tunnel.restrict(PEER), NONE);
+    assert_eq!(relay.tunnel.restrict(BOTH), NONE);
     for grants in [PEER, BOTH] {
         assert_eq!(
             endpoint.control.read_message().await,
@@ -434,7 +420,7 @@ async fn an_attempt_abandoned_before_the_snapshot_never_joins() {
         budget.clone(),
         TunnelTiming::default(),
     );
-    let mut relay = raw_contract_relay(relay_connection).await;
+    let mut relay = RawRelay::accept(relay_connection).await;
     // A withdrawn hint drops its candidate like this.
     endpoint.abort();
     assert!(matches!(
@@ -578,7 +564,7 @@ async fn an_invalid_acknowledgement_fails_the_endpoint_without_credit() {
             budget.clone(),
             TunnelTiming::default(),
         );
-        let mut relay = raw_contract_relay(relay_connection).await;
+        let mut relay = RawRelay::accept(relay_connection).await;
         relay.control.send(&current(generation)).await;
         assert_eq!(
             relay.control.read_message().await,
@@ -594,26 +580,6 @@ async fn an_invalid_acknowledgement_fails_the_endpoint_without_credit() {
             .expect("Endpoint closes");
         assert_eq!(session_code(&closed), Some(code), "{line}: {closed:?}");
         assert_eq!(budget.available_permits(), 4);
-    }
-}
-
-async fn raw_contract_relay(connection: quinn::Connection) -> RawRelay {
-    let request = timeout(STEP, web_transport_quinn::Request::accept(connection))
-        .await
-        .expect("CONNECT arrives")
-        .expect("valid CONNECT");
-    let session = request
-        .respond(ConnectResponse::default().with_protocol(TUNNEL_CONTRACT))
-        .await
-        .expect("session accepted");
-    let (send, mut recv) = timeout(STEP, session.accept_bi())
-        .await
-        .expect("control stream arrives")
-        .expect("control stream");
-    assert_eq!(read_varint(&mut recv).await.expect("kind"), KIND_CONTROL);
-    RawRelay {
-        session,
-        control: RawControl::new(send, recv),
     }
 }
 
@@ -714,7 +680,7 @@ async fn a_withdrawal_waits_for_a_new_offer_the_relay_has_half_of() {
         no_credit(),
         TunnelTiming::default(),
     );
-    let mut relay = raw_contract_relay(relay_connection).await;
+    let mut relay = RawRelay::accept(relay_connection).await;
     relay.control.send(&current(generation)).await;
     let join = |offer| ControlMessage::Join { generation, offer };
     assert_eq!(relay.control.read_message().await, join(PEER));

@@ -104,7 +104,6 @@ pub(crate) fn parse_compact_item(
 
 /// Splits an item that starts with its values because it has no names: `VALUE[,VALUE...]` and
 /// options. Callers tell it from a named item by its first piece alone.
-#[cfg(test)]
 pub(crate) fn parse_unnamed_item(
     item: &str,
     options: &[ItemOption],
@@ -181,7 +180,6 @@ fn parse_options(
             return Err(format!("option values cannot contain `=`: `{piece}`"));
         }
         let Some(option) = options.iter().find(|option| option.key == key) else {
-            #[cfg(test)]
             if options.is_empty() {
                 return Err(format!("unexpected `{piece}`"));
             }

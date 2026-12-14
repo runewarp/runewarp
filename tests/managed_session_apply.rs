@@ -279,6 +279,7 @@ async fn handle_request(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
+            .header("runewarp-contract", "1")
             .header("runewarp-session-id", session_id)
             .body(body)
             .unwrap());
@@ -1843,7 +1844,11 @@ impl RoleAdapter for CountingRelayAdapter {
 
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
         let count = |each: fn(&runewarp::RelayTunnelConfig) -> usize| {
-            input.tunnels.iter().map(each).sum::<usize>()
+            input
+                .tunnels
+                .iter()
+                .map(|(tunnel, _)| each(tunnel))
+                .sum::<usize>()
         };
         self.applied.lock().unwrap().push((
             input.tunnels.len(),
@@ -2729,7 +2734,7 @@ const ENDPOINT_FACTS: &[&str] = &["relays"];
 async fn relay_sessions_use_relay_paths_and_send_fixture_state_documents() {
     for (snapshot, state) in [
         ("relay-snapshot.json", "relay-state.json"),
-        ("relay-snapshot-drain.json", "relay-state-quiescent.json"),
+        ("relay-snapshot-drain.json", "relay-state-drained.json"),
     ] {
         let adapter =
             FixedStateAdapter::<RelayManagedInput>::new(fixture_facts(state, RELAY_FACTS));

@@ -2320,6 +2320,7 @@ dependencies = [
  "rcgen 0.14.8",
  "rind-rustls",
  "rlimit",
+ "rustix",
  "rustls",
  "rustls-acme",
  "rustls-native-certs",

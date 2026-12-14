@@ -108,7 +108,7 @@ fn run_uses_the_default_identity_key_path_when_config_omits_it() {
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("at least one [[service]] entry is required"),
+        stderr.contains("at least one [[service]] or [[forward]] entry is required"),
         "{stderr}"
     );
     assert!(!stderr.contains("identity-key"));

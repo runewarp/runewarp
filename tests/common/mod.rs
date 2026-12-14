@@ -1,3 +1,8 @@
+#[allow(dead_code)]
+pub mod fake_control;
+#[allow(dead_code)]
+pub mod long_path;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,11 +59,11 @@ pub fn indexed_identity_text(index: usize) -> String {
     identity_text(&fingerprint)
 }
 
-/// Text of one v0.4 Managed wire fixture under `tests/fixtures/v0.4-managed/`.
+/// Text of one v1 Managed wire fixture under `tests/fixtures/v1-managed/`.
 #[allow(dead_code)]
 pub fn managed_fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v0.4-managed")
+        .join("tests/fixtures/v1-managed")
         .join(name);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }

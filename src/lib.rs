@@ -4,6 +4,7 @@ mod cert_file_ops;
 mod client_hello;
 pub mod config;
 mod config_reload;
+mod connect_runtime;
 mod control_address;
 mod crypto;
 mod endpoint;
@@ -50,8 +51,8 @@ pub use client_hello::{
 pub use config::{
     ConfigEnvironment, ConfigFileError, ConfigFlags, ConfigOverrideReport, ConfigReloadRejection,
     ConfigRole, ControlConfig, ControlTrust, EndpointAcmeConfig, EndpointConfig,
-    EndpointConfigSource, EndpointReloadCandidate, EndpointTlsMode, LogFormat, LogLevel,
-    MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
+    EndpointConfigSource, EndpointPeers, EndpointReloadCandidate, EndpointTlsMode, LogFormat,
+    LogLevel, MaterialDirectoryError, RelayCertHostnameError, RelayCertificateConfig, RelayConfig,
     RelayConfigResolutionError, RelayConfigSource, RelayIdentityConfig, RelayReloadCandidate,
     RelayRuntimeArgs, RelayTunnelConfig, SelectedRelayConfig, ServiceCertificateFiles,
     ServiceConfig, endpoint_identity_key_from_environment, is_managed_endpoint_config,
@@ -79,6 +80,7 @@ pub use endpoint::{
 };
 pub use endpoint_admission::EndpointAdmission;
 // Stable role-runtime seams used by the CLI/process adapters.
+pub use connect_runtime::{ConnectError, run_connect};
 pub use endpoint_runtime::EndpointRuntime;
 pub use hostname::{
     PublicHostname, PublicHostnameError, PublicHostnamePattern, RelayHostname, RelayHostnameError,

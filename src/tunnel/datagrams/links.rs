@@ -185,6 +185,7 @@ impl Contexts {
     }
 
     /// Jump this Endpoint's request IDs forward, to reach the end of the namespace.
+    #[cfg(test)]
     pub(crate) fn spend_requests_through(&self, id: u64) {
         self.table().requests.high_water = id;
     }
@@ -634,6 +635,7 @@ impl HostLeg {
 
     /// End the context here instead of on another connection, to exercise one Tunnel connection
     /// alone. The host may already have closed it again.
+    #[cfg(test)]
     pub(crate) fn terminate(mut self) -> DatagramContext {
         let (delivery, inbox) = Reader::pair();
         if let Some(entry) = self.contexts.table().entries.get_mut(&self.id)

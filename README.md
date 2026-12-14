@@ -14,10 +14,13 @@
 
 Runewarp is an ingress tunneling platform for securely exposing local services over outbound QUIC connections. Publish them without opening inbound ports at the Endpoint or exposing its public IP, with end-to-end TLS when your app serves its own.
 
+It also connects your own machines to each other: reach a private SSH server, database or UDP game on another Endpoint through the same Relay, encrypted between the two, with nothing exposed publicly.
+
 ## Why Runewarp
 
 - **No inbound ports:** the Endpoint dials out over QUIC, so it works behind NAT and firewalls without port forwarding or a public IP.
 - **The Relay never decrypts tunneled traffic:** it routes each connection by SNI, so it never sees that traffic's HTTP headers or application plaintext. By default a Service runs TLS end to end to your backend; with `visitor-tls = "terminate"` it terminates TLS on the Endpoint ([Terminate mode](docs/usage.md#terminate-tls-on-the-endpoint)), so plain-HTTP apps work too.
+- **Private TCP and UDP too:** a Forward or `runewarp connect home/ssh` reaches a Service on another Endpoint over a link the Relay cannot read. The Relay and the Service each decide which callers to admit.
 - **Self-hosted:** one Rust binary runs both the Endpoint (`runewarp run`) and the Relay (`runewarp relay`), on infrastructure you control.
 - **Operationally simple:** flat TOML config (`config.toml` and `relay.toml`), a handful of CLI commands, and no companion daemon or database.
 - **Deliberately not Layer 7:** no path-based routing, header inspection, or request transformation on tunneled traffic. The only exception is the opt-in HTTP-to-HTTPS redirect listener, which reads plaintext HTTP requests to answer them with a redirect.
@@ -130,6 +133,35 @@ RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
 
 Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps, or list them in `RUNEWARP_SERVICES` separated by spaces or newlines. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).
 
+### Reach a private Service
+
+Two Endpoints can use the same Relay to reach each other without a Public hostname. Here `laptop` gets to SSH on `home`. Both `rw1` fingerprints come from `runewarp identity show`.
+
+1. On the Relay, let `laptop` call `home` and reload it:
+
+   ```toml
+   [[tunnel]]
+   allow-hosts = ["<home's rw1 fingerprint>"]
+   allow-peers = ["<laptop's rw1 fingerprint>"]
+   ```
+
+2. On `home`, offer SSH to `laptop` alone:
+
+   ```bash
+   runewarp run --relays relay.example.com --peer laptop=rw1... \
+     --service tcp://127.0.0.1:22,name=ssh,allow-peers=laptop
+   ```
+
+3. On `laptop`, connect:
+
+   ```bash
+   ssh -o ProxyCommand='runewarp connect --relays relay.example.com --peer home=rw1... home/ssh' me@home
+   ```
+
+   Or keep a local port open with `runewarp run ... --forward tcp://localhost:2222=home/ssh`.
+
+See [Reach a peer](docs/usage.md#reach-a-peer) for UDP, config files, Managed mode and limits.
+
 ## Install
 
 Runewarp is a single `runewarp` binary for macOS on Apple silicon and Linux on x86-64 and ARM64, including Alpine through static musl release archives, plus 32-bit Raspberry Pi OS on a Pi 2 or later through an ARMv7 release archive. Pick one channel.
@@ -212,7 +244,7 @@ gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo rune
 
 Runewarp is pre-1.0. Patch releases aim to stay low-risk, but minor releases may include breaking CLI or configuration changes, each with an upgrade guide: [v0.3 to v0.4](docs/upgrading-v0.3-to-v0.4.md) and [v0.2 to v0.3](docs/upgrading-v0.2-to-v0.3.md).
 
-v0.4 Relays and Endpoints require hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) on Tunnel connections and Managed sessions, so they can't connect to v0.3 Relays and Endpoints, or to Control TLS terminators without it. Upgrade a Control server's TLS terminator first, then Relays and Endpoints together. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange).
+v0.4 Relays and Endpoints require hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768) on Tunnel connections and Managed sessions, and v0.4 changes the Tunnel and Managed contracts, so v0.3 and v0.4 can't work together in any combination. Upgrade Control, Relays and Endpoints together. See [Crypto provider and key exchange](docs/security.md#crypto-provider-and-key-exchange).
 
 ## Architecture
 
@@ -272,7 +304,7 @@ A tailnet-based way to publish a local service publicly without exposing the dev
 A simple, open-source client/server tunneling tool whose config model and simple client/server architecture helped inspire Runewarp.
 
 - **Runewarp keeps routing explicit:** one QUIC/TLS Tunnel connection per effective Relay address and Relay-authoritative routing by Public hostname. Configuration may be static or delivered over a separate Managed session to Control; Visitor traffic never shares that session.
-- **rathole supports more protocols today:** service tokens, UDP forwarding, and more transport options.
+- **rathole exposes public UDP ports and has more transport options:** Runewarp carries UDP between Endpoints, not from public Visitors.
 
 ## Documentation
 

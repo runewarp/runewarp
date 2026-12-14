@@ -25,6 +25,9 @@ pub(crate) async fn run(args: impl Iterator<Item = String>) -> Result<(), RunErr
 
     let cli = cli::Cli::try_parse_from(argv).map_err(RunError::Cli)?;
     match cli.command {
+        cli::TopLevelCommand::Connect(command) => endpoint::connect(cli.config, command)
+            .await
+            .map_err(classify_runtime_error),
         cli::TopLevelCommand::Run(command) => endpoint::run(cli.config, command)
             .await
             .map_err(classify_runtime_error),
@@ -108,6 +111,37 @@ async fn wait_for_fast_shutdown_signal() -> io::Result<ShutdownSignalEvent> {
             .await
             .map_err(|error| io::Error::other(error.to_string()))?;
         Ok(ShutdownSignalEvent::CtrlC)
+    }
+}
+
+/// Resolves on the first signal that ends `runewarp connect`. SIGHUP is one: ssh sends it to its
+/// ProxyCommand, and a call has no configuration to reload.
+fn call_interrupted() -> io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut quit = signal(SignalKind::quit())?;
+        Ok(async move {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = quit.recv() => {}
+            }
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending().await
+            }
+        })
     }
 }
 

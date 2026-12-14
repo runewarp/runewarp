@@ -43,4 +43,4 @@ Every data event is a full snapshot of the publisher's current state. There are 
 
 ## Versioning
 
-The path version, `/v1/`, governs compatibility. Snapshots carry no in-band version field. Within `/v1/`, a publisher may add fields that an older subscriber can safely ignore. Any other change, including a new event type or a field whose absence changes behavior, needs a new path version.
+The path version, `/v1/`, and the contract marker that [`managed.md`](managed.md#contract-marker) requires on the subscribe request and its response govern compatibility together. Snapshots carry no in-band version field. Within one marker, a publisher may add fields that an older subscriber can safely ignore. Any other change, including a new event type or a field whose absence changes behavior, is a coordinated cutover: it needs its own decision and a new marker before either side accepts it, and both sides upgrade together. The first marker, `runewarp-contract: 1`, was such a cutover inside `/v1/`, an explicit exception to the earlier rule that every incompatible change takes a new path version ([ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md)).

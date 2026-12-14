@@ -25,3 +25,10 @@ Tunnel connections run WebTransport over HTTP/3 with the published `web-transpor
 - The crate also compiles `rind`, a pure-Rust cryptography library, and `rind-rustls`, a rustls provider built on it, for its own Retry and endpoint keys. Core never passes them to a rustls or Quinn configuration, so aws-lc-rs stays the only provider Core uses and ring is still never compiled ([ADR 0015](0015-aws-lc-rs-crypto-provider.md)). `web-transport-quinn` 0.14.0 fails to build against `rind-rustls` 0.23.4 and later, so `Cargo.toml` pins `rind-rustls = "=0.23.3"` until a crate release builds against them. `rind`'s libcrux crates pull in the unmaintained build-time proc-macro `proc-macro-error2`, so `.cargo/audit.toml` ignores RUSTSEC-2026-0173 until that chain drops it.
 - The crates.io publishing pause no longer has a git dependency behind it. Lifting it is separate work.
 - Session and stream behaviors above can change with a crate upgrade. The loopback suites in `src/tunnel/tests` exercise each one, including draft-02 peers, the header bounds, stalled headers and close codes.
+
+## Amendment, 14 December 2026
+
+The [v1 cutover](0020-coordinated-v1-cutover-and-contract-markers.md) adds two dependencies on the crate:
+
+- **Subprotocol selection.** The Endpoint offers `runewarp-tunnel.1` on CONNECT and the Relay selects it with the crate's explicit protocol API (web-transport-quinn 0.14.0 `server.rs` and `session.rs`, web-transport-proto 0.7.0 `connect.rs`). Both reject any other outcome before the control stream.
+- **Datagrams and nested sessions.** Tunnel datagrams now carry Endpoint links, so Core relies on the crate's H3 Datagram framing and its quarter stream ID prefix. Each link runs its own `web-transport-quinn` session on `/v1/link` over a Quinn endpoint whose "socket" is a datagram context. Core reads a flow's reset code with `proto::error_from_http3` to tell a refused Service from a transport failure.

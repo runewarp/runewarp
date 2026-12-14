@@ -25,11 +25,23 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::endpoint::links::LinkSetup;
+use crate::metrics::{LabelledCounter, label_enum};
+use crate::tunnel::DatagramDrop;
+
 pub(crate) use bindings::{Bindings, ReloadError, Retire, Selected, ServiceConfig};
-pub(crate) use carriage::{PAD_FROM, SharedEndpoint};
-pub(crate) use checks::{CheckDrop, CheckTiming, Health};
-pub(crate) use flows::{AllowPeers, FlowError, PeerService, REFUSED, Services, TcpFlow};
-pub(crate) use forward::{ForwardTarget, Forwards, TcpForward, UdpForward};
+#[cfg(test)]
+pub(crate) use carriage::PAD_FROM;
+pub(crate) use carriage::SharedEndpoint;
+#[cfg(test)]
+pub(crate) use checks::Health;
+pub(crate) use checks::{CheckDrop, CheckEvent, CheckTiming};
+#[cfg(test)]
+pub(crate) use flows::{AllowPeers, PeerService, REFUSED};
+pub(crate) use flows::{FlowError, Services, TcpFlow};
+pub(crate) use forward::Forwards;
+#[cfg(test)]
+pub(crate) use forward::{ForwardTarget, TcpForward, UdpForward};
 pub(crate) use link::{PeerAuthenticator, PeerLink};
 pub(crate) use name::{
     INVALID_SERVICE_NAME, PeerName, TargetName, looks_like_key, valid_alias, valid_name,
@@ -71,79 +83,87 @@ impl Default for PeerTiming {
     }
 }
 
+label_enum!(
 /// Why packets did not reach their flow. Counted per process, never with what they carried.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FlowDrop {
+FlowDrop, "reason", {
     /// Arrived before its flow's header, which a datagram may overtake, or named a flow that was
     /// never opened. The two look the same.
-    Early,
+    Early => "early",
     /// Arrived for a flow that ended.
-    Late,
+    Late => "late",
     /// Larger than [`MESSAGE`], or than the link carries now.
-    Oversized,
+    Oversized => "oversized",
     /// The flow's conversation was still being set up, and holds only one packet.
-    Pending,
+    Pending => "pending",
     /// The flow's socket or queue was full.
-    Overrun,
+    Overrun => "overrun",
     /// No valid flow ID or size check.
-    Malformed,
-}
+    Malformed => "malformed",
+});
 
-const DROP_REASONS: usize = FlowDrop::Malformed as usize + 1;
-
+label_enum!(
 /// Why a flow was refused, as the refusing side counts it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Refusal {
-    UnknownService,
-    Denied,
-    MissingTransport,
+Refusal, "reason", {
+    UnknownService => "unknown_service",
+    Denied => "denied",
+    MissingTransport => "missing_transport",
     /// The header was malformed or did not arrive in time.
-    Header,
+    Header => "header",
     /// The link was not ready: unproven, recovering or withdrawn.
-    Unready,
+    Unready => "unready",
     /// A limit was full.
-    Busy,
+    Busy => "busy",
     /// The backend could not be reached.
-    Backend,
+    Backend => "backend",
     /// A replaced policy took away a flow that was already open.
-    Revoked,
-}
+    Revoked => "revoked",
+});
 
-const REFUSAL_REASONS: usize = Refusal::Revoked as usize + 1;
-
-/// Counters for every link of one process. They hold reasons and counts only.
-#[derive(Default)]
+/// Counters for every link of one process. They hold reasons and counts only, and the Endpoint
+/// metrics export them.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PeerCounters {
-    drops: [AtomicU64; DROP_REASONS],
-    refusals: [AtomicU64; REFUSAL_REASONS],
-    checks: [AtomicU64; checks::CHECK_DROP_REASONS],
-    /// Links retired because a size check failed for too long.
-    pub(crate) retired_undersized: AtomicU64,
+    pub(crate) setups: LabelledCounter<LinkSetup>,
+    pub(crate) drops: LabelledCounter<FlowDrop>,
+    pub(crate) refusals: LabelledCounter<Refusal>,
+    pub(crate) events: LabelledCounter<CheckEvent>,
+    pub(crate) checks: LabelledCounter<CheckDrop>,
+    /// What the Tunnel connections below drop.
+    pub(crate) packets: LabelledCounter<DatagramDrop>,
 }
 
 impl PeerCounters {
+    #[cfg(test)]
     pub(crate) fn dropped(&self, reason: FlowDrop) -> u64 {
-        self.drops[reason as usize].load(Ordering::Relaxed)
+        self.drops.get(reason).get()
     }
 
+    #[cfg(test)]
     pub(crate) fn refused(&self, reason: Refusal) -> u64 {
-        self.refusals[reason as usize].load(Ordering::Relaxed)
+        self.refusals.get(reason).get()
     }
 
+    #[cfg(test)]
     pub(crate) fn checks_dropped(&self, reason: CheckDrop) -> u64 {
-        self.checks[reason as usize].load(Ordering::Relaxed)
+        self.checks.get(reason).get()
+    }
+
+    /// Links retired because a size check failed for too long.
+    #[cfg(test)]
+    pub(crate) fn retired_undersized(&self) -> u64 {
+        self.events.get(CheckEvent::Retired).get()
     }
 
     fn drop_check(&self, reason: CheckDrop) {
-        self.checks[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.checks.inc(reason);
     }
 
     fn drop_for(&self, reason: FlowDrop) {
-        self.drops[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.drops.inc(reason);
     }
 
     fn refuse(&self, reason: Refusal) {
-        self.refusals[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.refusals.inc(reason);
     }
 }
 

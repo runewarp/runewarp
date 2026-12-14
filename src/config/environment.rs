@@ -106,7 +106,6 @@ impl ConfigEnvironment {
     }
 
     /// The snapshot without the variables `drop` picks.
-    #[cfg(test)]
     pub(crate) fn without(mut self, drop: impl Fn(&str) -> bool) -> Self {
         self.variables.retain(|name, _| !drop(name));
         self
@@ -153,10 +152,6 @@ fn in_namespace(role: ConfigRole, name: &str) -> bool {
     match role {
         ConfigRole::Endpoint => name.starts_with(ALL_PREFIX) && !name.starts_with(relay),
         ConfigRole::Relay => name.starts_with(relay),
-        #[cfg(test)]
-        ConfigRole::SharedEndpoint => in_namespace(ConfigRole::Endpoint, name),
-        #[cfg(test)]
-        ConfigRole::SharedRelay => in_namespace(ConfigRole::Relay, name),
     }
 }
 

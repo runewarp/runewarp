@@ -1,0 +1,58 @@
+name: Path measurements
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/path-measurements.yml
+      - scripts/measure-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: path-measurements-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Measure paths (IPv${{ matrix.family }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [4, 6]
+    env:
+      RUNEWARP_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Rust toolchain
+        run: |
+          rustup set profile minimal
+          rustup toolchain install stable
+          rustup default stable
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Install network tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ethtool iproute2 iptables
+          sudo modprobe --all sch_netem xt_length
+
+      - name: Measure
+        run: |
+          sudo "$(command -v ruby)" scripts/measure-paths \
+            --families ${{ matrix.family }} \
+            --output "$RUNNER_TEMP/paths-ipv${{ matrix.family }}.json"
+
+      - name: Upload the measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paths-ipv${{ matrix.family }}
+          path: ${{ runner.temp }}/paths-ipv${{ matrix.family }}.json

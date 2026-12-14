@@ -35,3 +35,7 @@ The messages state the requirement instead of claiming the cause. A `handshake_f
 - Endpoints, Relays and Control servers upgrade together. A 0.3 Endpoint or Relay can't connect to an upgraded peer, and rollback means downgrading both peers.
 - A Control server's TLS terminator must support TLS 1.3 with X25519MLKEM768 and must be upgraded before its Relays and Endpoints.
 - The hybrid ClientHello is larger than one 1,200-byte QUIC Initial datagram, so it spans two. A test drops the first Initial on a 1,200-byte path and checks that the handshake still completes within the existing handshake budget. Handshake datagram count, latency, CPU and memory on loopback did not change measurably against the previous default groups.
+
+## Amendment, 14 December 2026
+
+Endpoint links are controlled links too: Runewarp runs both ends. Their inner QUIC uses the same TLS 1.3 and X25519MLKEM768-only builders, with no SNI and no 0-RTT, so the Relay forwarding them cannot downgrade the key exchange. The hybrid inner Initial is one reason a link needs a 1,247-byte inner packet and fails on a minimum 1,280-byte IPv6 path where Visitor TCP still works; see [protocol](../protocol.md#size-checks).

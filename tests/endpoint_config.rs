@@ -134,7 +134,7 @@ identity-key = "endpoint-identity/identity.key"
 [[service]]
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
-proxy-protocol = "v2"
+visitor-tcp-proxy-protocol = "v2"
 "#,
     )
     .unwrap();
@@ -153,13 +153,13 @@ identity-key = "endpoint-identity/identity.key"
 [[service]]
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
-proxy-protocol = "v1"
+visitor-tcp-proxy-protocol = "v1"
 "#,
     )
     .unwrap();
     let error = load_endpoint_config(&path).unwrap_err().to_string();
     assert!(
-        error.contains("service[].proxy-protocol must be \"v2\""),
+        error.contains("service[].visitor-tcp-proxy-protocol must be \"v2\""),
         "{error}"
     );
 }

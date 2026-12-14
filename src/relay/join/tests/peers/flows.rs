@@ -430,28 +430,36 @@ async fn forwards_on_ipv6_leave_the_same_ipv4_port_to_others() {
     let site = Site::new(&host_key, &[&caller_key], Vec::new()).await;
     let caller = site.caller(&caller_key).await;
     let any_v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
-    let tcp = TcpForward::bind(
-        any_v6,
-        caller.target(&host_key, "ssh"),
-        caller.links.clone(),
-        caller.counters.clone(),
-        caller.descriptors.clone(),
-    )
-    .await
-    .expect("listener");
-    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp.address().port()))
-        .expect("the IPv4 port is free");
-    let udp = UdpForward::bind(
-        any_v6,
-        caller.target(&host_key, "game"),
-        caller.links.clone(),
-        caller.counters.clone(),
-        caller.descriptors.clone(),
-    )
-    .await
-    .expect("socket");
-    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port()))
-        .expect("the IPv4 port is free");
+    // Another test can hold the IPv4 port of one try, but not of every try.
+    let (mut tcp_free, mut udp_free) = (false, false);
+    for _ in 0..10 {
+        let tcp = TcpForward::bind(
+            any_v6,
+            caller.target(&host_key, "ssh"),
+            caller.links.clone(),
+            caller.counters.clone(),
+            caller.descriptors.clone(),
+        )
+        .await
+        .expect("listener");
+        tcp_free |=
+            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, tcp.address().port())).is_ok();
+        let udp = UdpForward::bind(
+            any_v6,
+            caller.target(&host_key, "game"),
+            caller.links.clone(),
+            caller.counters.clone(),
+            caller.descriptors.clone(),
+        )
+        .await
+        .expect("socket");
+        udp_free |=
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp.address().port())).is_ok();
+        if tcp_free && udp_free {
+            return;
+        }
+    }
+    panic!("the IPv4 port is taken too: TCP free {tcp_free}, UDP free {udp_free}");
 }
 
 #[tokio::test]

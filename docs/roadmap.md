@@ -19,7 +19,7 @@ The [implementation](https://github.com/runewarp/runewarp/issues/563) is complet
 
 Public Visitors still use TCP. [Public QUIC passthrough](https://github.com/runewarp/runewarp/issues/540) would carry Visitor QUIC traffic to a backend that terminates QUIC and TLS. The [Retry prototype](https://github.com/runewarp/runewarp/issues/556#issuecomment-7647955741) did not establish how a Relay could independently bound traffic back to a Visitor when Retry is skipped or the Visitor disappears.
 
-[The remaining decision](https://github.com/runewarp/runewarp/issues/557) on the [Wayfinder map](https://github.com/runewarp/runewarp/issues/114) requires a supported protection design and maintainer approval before implementation resumes. Public QUIC is independent of Forward mode and is not required for v0.4.
+The [decision to defer passthrough](https://github.com/runewarp/runewarp/issues/557#issuecomment-7689105858) closed the [Wayfinder map](https://github.com/runewarp/runewarp/issues/114). Implementation can resume only after the maintainer [approves a design for independent return-traffic protection](https://github.com/runewarp/runewarp/issues/581). Final lab acceptance also requires [implementing and verifying that protection](https://github.com/runewarp/runewarp/issues/582). Public QUIC is independent of Forward mode and is not required for v0.4.
 
 Other explorations cover [Visitor address disclosure](https://github.com/runewarp/runewarp/issues/503), [migration](https://github.com/runewarp/runewarp/issues/467), [Endpoint termination of Visitor QUIC](https://github.com/runewarp/runewarp/issues/507) and [public UDP by port](https://github.com/runewarp/runewarp/issues/504).
 

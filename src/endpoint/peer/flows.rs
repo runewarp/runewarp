@@ -330,8 +330,10 @@ impl TcpFlow {
         .await
         .map_err(named_refusal)?;
         tokio::select! {
-            // A host that stopped reading has all it wants. A lost connection may show here first.
+            // A host that stopped reading has all it wants, unless it withdrew the Service. A lost
+            // connection may show here first.
             stopped = self.send.stopped() => match stopped {
+                Ok(Some(REFUSED)) => Err(refused()),
                 Ok(_) => Ok(()),
                 Err(error) => Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
@@ -356,13 +358,17 @@ fn named_refusal(error: std::io::Error) -> std::io::Error {
             _ => None,
         });
     if code == Some(REFUSED) {
-        std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "the peer refused the Service",
-        )
+        refused()
     } else {
         error
     }
+}
+
+fn refused() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "the peer refused the Service",
+    )
 }
 
 impl TcpFlow {

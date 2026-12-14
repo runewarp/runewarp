@@ -99,20 +99,26 @@ impl Forwards {
         descriptors: &Arc<Semaphore>,
     ) -> io::Result<Self> {
         const KEY: &str = "forward[].listen";
-        let skipped = crate::runtime_log::forward_ipv6_loopback_skipped;
+        let skipped = |index: usize, transport| {
+            move |_: &str, _: SocketAddr, error: &io::Error| {
+                crate::runtime_log::forward_ipv6_loopback_skipped(index + 1, transport, error);
+            }
+        };
         let (mut tcp, mut udp) = (Vec::new(), Vec::new());
-        for forward in forwards {
+        for (index, forward) in forwards.iter().enumerate() {
             let target = bindings
                 .target(&forward.target.peer, &forward.target.service)
                 .ok_or_else(|| io::Error::other("a Forward has no binding"))?;
             if let Some(listen) = &forward.tcp {
                 let bind = |address| Reserved::tcp(address, descriptors);
+                let skipped = skipped(index, "tcp");
                 for listener in bind_listeners(KEY, &listen.addresses(), bind, skipped)? {
                     tcp.push((listener, target.clone()));
                 }
             }
             if let Some(listen) = &forward.udp {
                 let bind = |address| Reserved::udp(address, descriptors);
+                let skipped = skipped(index, "udp");
                 for socket in bind_listeners(KEY, &listen.addresses(), bind, skipped)? {
                     udp.push((socket, target.clone()));
                 }

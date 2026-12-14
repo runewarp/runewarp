@@ -64,7 +64,7 @@ Runtime diagnostics follow the same boundary.
 
 **Must not be logged**
 
-- peer names and keys, peer Service names, and the local addresses of peer Services and Forwards; startup logs how many of each there are, warnings give a Forward's position in the config, and every later line counts or gives a reason
+- peer names and keys, peer Service names, and the local addresses of peer Services and Forwards; startup logs how many of each there are, warnings give a Forward's position in the config, and every later line counts or gives a reason. Only an error that stops startup quotes the setting at fault, such as an address already in use
 - local source addresses of Forward connections and UDP conversations, and anything a flow carries
 - buffered ClientHello bytes
 - HTTP headers or bodies

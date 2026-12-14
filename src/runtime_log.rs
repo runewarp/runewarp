@@ -877,10 +877,11 @@ pub fn relay_default_ipv6_listener_skipped(
     );
 }
 
-/// A Forward on `localhost` listens on IPv4 alone because IPv6 is unavailable on this host.
+/// A Forward on `localhost` listens on IPv4 alone because IPv6 is unavailable on this host. The
+/// line counts Forwards in config order from 1 and never says where one listens.
 pub(crate) fn forward_ipv6_loopback_skipped(
-    config_key: &str,
-    bind_address: SocketAddr,
+    position: usize,
+    transport: &'static str,
     error: &io::Error,
 ) {
     emit(
@@ -888,8 +889,8 @@ pub(crate) fn forward_ipv6_loopback_skipped(
         &event_line_with_summary(
             "Forward IPv6 loopback listener skipped",
             [
-                ("config-key", Cow::Borrowed(config_key)),
-                ("bind-address", Cow::Owned(bind_address.to_string())),
+                ("forward", Cow::Owned(position.to_string())),
+                ("transport", Cow::Borrowed(transport)),
             ],
             &format!("IPv6 unavailable: {error}"),
         ),
@@ -2511,6 +2512,22 @@ mod tests {
                 " INFO endpoint Service: app.example.com, *.preview.example.com -> tcp://127.0.0.1:8080 (terminate)",
             ]
         );
+    }
+
+    #[test]
+    fn a_skipped_forward_listener_logs_its_position_and_no_address() {
+        let output = capture(LogLevel::Info, || {
+            super::forward_ipv6_loopback_skipped(
+                2,
+                "udp",
+                &std::io::ErrorKind::AddrNotAvailable.into(),
+            );
+        });
+        assert!(
+            output.contains("Forward IPv6 loopback listener skipped: forward=2 transport=udp"),
+            "{output}"
+        );
+        assert!(!output.contains("::1"), "{output}");
     }
 
     #[test]

@@ -303,13 +303,10 @@ async fn conversations_keep_their_own_flows_and_replies() {
     assert_eq!(sources.len(), 2);
 }
 
-/// `runewarp connect` exits by this result, so it must never call a lost upload a success.
-#[tokio::test]
-async fn a_link_lost_before_the_peer_has_every_byte_fails_the_flow() {
-    let (caller_key, host_key) = (key(), key());
-    // Answers at once and ends its side, then only reads.
+/// A backend that ends its side at once, then only reads.
+async fn silent_backend() -> SocketAddr {
     let listener = TcpListener::bind(localhost()).await.expect("backend");
-    let backend = listener.local_addr().expect("address");
+    let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -318,36 +315,71 @@ async fn a_link_lost_before_the_peer_has_every_byte_fails_the_flow() {
             });
         }
     });
-    let site = Site::new(
-        &host_key,
-        &[&caller_key],
-        vec![service("ssh", Some(backend), None, &[])],
-    )
-    .await;
+    address
+}
+
+/// Proxy a flow to a [`silent_backend`] until this side has sent an upload and its end, none of
+/// which arrives. The result is the proxy's, as `runewarp connect` exits by it.
+async fn lost_upload(
+    site: &Site,
+    caller: &Node,
+    link: &Arc<PeerLink>,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    let flow = link.open_tcp("ssh").await.expect("a flow");
+    let (mut stdin, reader) = tokio::io::duplex(1_024);
+    let (writer, mut stdout) = tokio::io::duplex(1_024);
+    let proxying = tokio::spawn({
+        let link = link.clone();
+        async move { flow.proxy(reader, writer, &link).await }
+    });
+    let answer = timeout(STEP, stdout.read_to_end(&mut Vec::new())).await;
+    assert_eq!(answer.expect("ends").expect("read"), 0);
+
+    caller.own_side(&site.relay).discard_above(0);
+    stdin.write_all(b"upload").await.expect("taken");
+    stdin.shutdown().await.expect("half-closed");
+    sleep(Duration::from_millis(20)).await;
+    assert!(!proxying.is_finished(), "nothing was acknowledged");
+    proxying
+}
+
+#[tokio::test]
+async fn a_link_lost_before_the_peer_has_every_byte_fails_the_flow() {
+    let (caller_key, host_key) = (key(), key());
+    let ssh = service("ssh", Some(silent_backend().await), None, &[]);
+    let site = Site::new(&host_key, &[&caller_key], vec![ssh]).await;
     // The stream and the link learn of the loss in either order, so one round proves little.
     for round in 0..8 {
         let caller = site.caller(&caller_key).await;
         let link = caller.link(&host_key).await.expect("a ready link");
-        let flow = link.open_tcp("ssh").await.expect("a flow");
-        let (mut stdin, reader) = tokio::io::duplex(1_024);
-        let (writer, mut stdout) = tokio::io::duplex(1_024);
-        let proxying = tokio::spawn({
-            let link = link.clone();
-            async move { flow.proxy(reader, writer, &link).await }
-        });
-        let answer = timeout(STEP, stdout.read_to_end(&mut Vec::new())).await;
-        assert_eq!(answer.expect("ends").expect("read"), 0);
-
-        // The upload ends on this side, and none of it arrives.
-        caller.own_side(&site.relay).discard_above(0);
-        stdin.write_all(b"upload").await.expect("taken");
-        stdin.shutdown().await.expect("half-closed");
-        sleep(Duration::from_millis(20)).await;
-        assert!(!proxying.is_finished(), "{round}: nothing was acknowledged");
+        let proxying = lost_upload(&site, &caller, &link).await;
         link.connection().close(0_u8.into(), b"");
         let ended = timeout(STEP, proxying).await.expect("ends").expect("proxy");
         assert!(ended.is_err(), "{round}: the upload is lost");
     }
+}
+
+#[tokio::test]
+async fn a_service_revoked_before_it_has_every_byte_fails_the_flow() {
+    let (caller_key, host_key) = (key(), key());
+    let backend = silent_backend().await;
+    let offered = |name: &str| service(name, Some(backend), None, &[]);
+    let site = Site::new(
+        &host_key,
+        &[&caller_key],
+        vec![offered("ssh"), offered("other")],
+    )
+    .await;
+    let caller = site.caller(&caller_key).await;
+    let link = caller.link(&host_key).await.expect("a ready link");
+    let proxying = lost_upload(&site, &caller, &link).await;
+
+    // The link stays for the other Service, so only the stream says what happened.
+    site.host.services.replace(vec![offered("other")]);
+    let ended = timeout(STEP, proxying).await.expect("ends").expect("proxy");
+    let refused = ended.expect_err("the upload is lost");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(link.health(), Health::Ready);
 }
 
 #[tokio::test]

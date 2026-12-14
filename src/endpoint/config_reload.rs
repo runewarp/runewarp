@@ -295,20 +295,23 @@ impl ServiceChanges {
     }
 }
 
-/// How a reload changes the Static Relay address set. Order does not matter.
+/// How a reload changes the Static Relay addresses. New links try them in order.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RelayChanges {
     added: usize,
     removed: usize,
+    reordered: bool,
 }
 
 impl RelayChanges {
     fn between(running: &[RelayAddress], candidate: &[RelayAddress]) -> Self {
+        let reordered = running != candidate;
         let running: HashSet<_> = running.iter().collect();
         let candidate: HashSet<_> = candidate.iter().collect();
         Self {
             added: candidate.difference(&running).count(),
             removed: running.difference(&candidate).count(),
+            reordered,
         }
     }
 
@@ -715,11 +718,19 @@ backend = "tcp://127.0.0.1:6443"
         );
         assert!(fixture.backend("new.example.test").is_some());
 
-        // Reordering the same addresses changes nothing.
+        // New links try the Relays in this order, so reordering them is a change too.
         fixture.write(&relays_toml(
             r#"["tunnel.example.test", "other.example.test:8443"]"#,
             &format!("{app}{}", passthrough("new.example.test", 7443)),
         ));
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(
+            fixture.applied_relays(),
+            Some(vec![
+                "tunnel.example.test:443".to_owned(),
+                "other.example.test:8443".to_owned()
+            ])
+        );
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Unchanged));
         assert_eq!(fixture.applied_relays(), None);
 

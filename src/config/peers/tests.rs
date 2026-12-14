@@ -409,8 +409,12 @@ fn forwards_listen_on_loopback_unless_told_otherwise() {
         assert_eq!(listens(&config.peers.forwards[0]), (tcp, udp), "{listen}");
         assert_eq!(config.peers.warnings.len(), warnings, "{listen}");
         for warning in &config.peers.warnings {
-            assert!(warning.contains("not a loopback address"), "{warning}");
-            assert!(!warning.contains(HOME), "{warning}");
+            assert!(warning.contains("beyond loopback"), "{warning}");
+            assert!(warning.starts_with("Forward 1 "), "{warning}");
+            assert!(
+                !warning.contains(HOME) && !warning.contains(":80"),
+                "{warning}"
+            );
         }
     }
     for (listen, reason) in [
@@ -495,7 +499,11 @@ fn a_static_forward_to_an_unpinned_name_waits_for_a_pin() {
         panic!("one warning: {:?}", config.peers.warnings);
     };
     assert!(
-        warning.contains("tcp://localhost:1") && warning.contains("[peers]"),
+        warning.starts_with("Forward 1 ") && warning.contains("[peers]"),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains("localhost") && !warning.contains("hmoe"),
         "{warning}"
     );
     // Control's directory may name it.

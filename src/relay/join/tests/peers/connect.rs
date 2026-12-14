@@ -372,6 +372,29 @@ async fn a_call_waits_for_the_relay_to_find_the_path_size_too() {
     assert_eq!(dialer.dials(), ["a.test", "b.test"]);
 }
 
+/// Once the Relay knows the path size, what it refuses for next is the reason that stands.
+#[tokio::test]
+async fn a_path_size_found_late_never_hides_the_real_reason() {
+    let mut world = World::start(&[1]).await;
+    let mut home = world.hosts.remove(0);
+    let found_late = Behind::Unsure(1, Some(Duration::from_millis(400)));
+    let dialer = Dialer::new(&world, vec![("a.test", found_late)]);
+    let report = assigned(&["a.test"]);
+    let failed = call(report, world.pin(), "ssh", &dialer, world.caller());
+    let (failed, ()) = tokio::join!(failed, async {
+        // Home leaves while the Relay still looks for the size.
+        while dialer.open.load(SeqCst) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        sleep(Duration::from_millis(200)).await;
+        home.leave(&world.relays[1]);
+    });
+    assert_eq!(
+        failed.err(),
+        Some(CallError::Exhausted(Some(LinkRefusal::Unavailable)))
+    );
+}
+
 #[tokio::test]
 async fn an_attempt_with_another_address_after_it_gets_half_the_budget() {
     let world = World::start(&[1]).await;

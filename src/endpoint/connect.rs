@@ -25,7 +25,8 @@ use crate::managed_session::{
     RoleAdapter, RoleState, StateFields, parse_endpoint_input,
 };
 use crate::tunnel::{
-    Availability, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, RelayRuntimeGeneration,
+    Availability, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, OpenContextError,
+    RelayRuntimeGeneration,
 };
 use crate::{EndpointConfig, EndpointIdentity, RelayAddress};
 
@@ -410,15 +411,17 @@ async fn open_link(
     deadline: Instant,
 ) -> Result<DatagramContext, LinkRefusal> {
     const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
-    let mut told = LinkRefusal::Cancelled;
+    let mut too_small = false;
     loop {
-        let refusal = match contexts.open_link(key, deadline).await {
+        match contexts.open_link(key, deadline).await {
             Ok(context) => return Ok(context),
-            Err(error) => error.refusal(),
-        };
-        told = told.max(refusal);
-        if refusal != LinkRefusal::TooSmall || Instant::now() + ASK_AGAIN > deadline {
-            return Err(told);
+            Err(OpenContextError::Rejected(LinkRefusal::TooSmall)) => too_small = true,
+            // The deadline cut this ask short, so the last answer stands.
+            Err(OpenContextError::TimedOut) if too_small => return Err(LinkRefusal::TooSmall),
+            Err(error) => return Err(error.refusal()),
+        }
+        if Instant::now() + ASK_AGAIN > deadline {
+            return Err(LinkRefusal::TooSmall);
         }
         tokio::time::sleep(ASK_AGAIN).await;
     }

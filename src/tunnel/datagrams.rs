@@ -11,8 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bytes::Bytes;
@@ -120,11 +119,12 @@ pub(crate) struct Contexts {
     /// `None` only for an unpaced baseline.
     pacer: Mutex<Option<DatagramPacer>>,
     /// Lowers [`Self::max_packet`] below what the path carries, to reach a size limit at will.
+    #[cfg(test)]
     packet_limit: AtomicUsize,
     /// Loses every packet above this size after it was sent, as a path that shrank silently does.
     #[cfg(test)]
     discard_above: AtomicUsize,
-    /// How many [`DatagramDrop::Excess`] drops the pacer refused, rather than a full send buffer.
+    /// How many [`DatagramDrop::Excess`] drops the pacer refused, a full buffer included.
     #[cfg(test)]
     paced: AtomicU64,
     #[cfg(test)]
@@ -339,6 +339,7 @@ impl Contexts {
             exhausted: watch::Sender::new(false),
             sealed: watch::Sender::new(false),
             pacer: Mutex::new(Some(DatagramPacer::new(Instant::now()))),
+            #[cfg(test)]
             packet_limit: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             discard_above: AtomicUsize::new(usize::MAX),
@@ -368,10 +369,13 @@ impl Contexts {
 
     /// The largest packet one datagram carries whole now. Zero without datagram support.
     pub(crate) fn max_packet(&self) -> usize {
-        self.session
+        let whole = self
+            .session
             .max_datagram_size()
-            .saturating_sub(CONTEXT_OVERHEAD)
-            .min(self.packet_limit.load(Ordering::Relaxed))
+            .saturating_sub(CONTEXT_OVERHEAD);
+        #[cfg(test)]
+        let whole = whole.min(self.packet_limit.load(Ordering::Relaxed));
+        whole
     }
 
     /// Carry no packet above `bytes` from now on, as after the path shrank.
@@ -387,7 +391,7 @@ impl Contexts {
         self.discard_above.store(bytes, Ordering::Relaxed);
     }
 
-    /// How many sends the pacer refused. The rest of [`DatagramDrop::Excess`] met a full buffer.
+    /// How many sends the pacer refused, a full buffer included.
     #[cfg(test)]
     pub(crate) fn paced(&self) -> u64 {
         self.paced.load(Ordering::Relaxed)
@@ -820,9 +824,6 @@ impl Contexts {
         // would otherwise make room by dropping older datagrams without telling anyone.
         let mut pacer = self.pacer.lock().unwrap_or_else(PoisonError::into_inner);
         let space = self.session.datagram_send_buffer_space();
-        if length > space {
-            return Err(DatagramDrop::Excess);
-        }
         if let Some(pacer) = pacer.as_mut() {
             let path = self.connection.stats().path;
             let path = PathEstimate {
@@ -835,6 +836,9 @@ impl Contexts {
                 self.paced.fetch_add(1, Ordering::Relaxed);
                 return Err(DatagramDrop::Excess);
             }
+        }
+        if length > space {
+            return Err(DatagramDrop::Excess);
         }
         #[cfg(test)]
         if packet.len() > self.discard_above.load(Ordering::Relaxed) {

@@ -54,7 +54,8 @@ pub struct EndpointPeers {
     pub(crate) forwards: Vec<ForwardConfig>,
     /// The destination of `runewarp connect`.
     pub(crate) call: Option<TargetName>,
-    /// Lines for the startup log. They never hold an alias or a key.
+    /// Lines for the startup log. They count Forwards in config order, and never hold a name, a key
+    /// or an address.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -465,24 +466,22 @@ pub(super) fn validate(
     }
 
     let mut bound = HashSet::new();
-    for forward in forwards {
+    for (index, forward) in forwards.into_iter().enumerate() {
         let Some(forward) = validate_forward(forward, &mut bound, messages) else {
             continue;
         };
+        let position = index + 1;
         for (transport, listen) in forward.listens() {
             if !listen.is_loopback() {
                 peers.warnings.push(format!(
-                    "a Forward listens on {transport}://{listen}, which is not a loopback address: whoever can reach it acts with this Endpoint's rights"
+                    "Forward {position} listens for {transport} beyond loopback: whoever can reach it acts with this Endpoint's rights"
                 ));
             }
         }
         // Control's directory may still name it, and a later pin always can.
-        if !managed
-            && unpinned(&forward.target, &known).is_some()
-            && let Some((transport, listen)) = forward.listens().next()
-        {
+        if !managed && unpinned(&forward.target, &known).is_some() {
             peers.warnings.push(format!(
-                "the Forward on {transport}://{listen} carries nothing until [peers] has its target's name"
+                "Forward {position} carries nothing until [peers] has its target's name"
             ));
         }
         peers.forwards.push(forward);

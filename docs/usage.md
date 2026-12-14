@@ -572,7 +572,7 @@ runewarp run --relays relay.example.com --peer home=rw1... \
 
 - `--forward` takes `LISTEN[,LISTEN]=PEER/SERVICE`: one `tcp://` listener, one `udp://` listener or one of each, then the target. A target may name a key instead of a peer name: `rw1.../ssh`.
 - `--forward` items, or else `RUNEWARP_FORWARDS` items, replace every `[[forward]]` in the file, like `--service`.
-- `--peer` takes `NAME=KEY` and is repeatable. `RUNEWARP_PEERS` takes the same items separated by spaces or newlines. They replace only the names they give and keep the file's other `[peers]` entries. The startup log names which names came from where, never their keys.
+- `--peer` takes `NAME=KEY` and is repeatable. `RUNEWARP_PEERS` takes the same items separated by spaces or newlines. They replace only the names they give and keep the file's other `[peers]` entries. When `RUNEWARP_PEERS` supplied any, the startup log says so, without their names or keys.
 - `runewarp connect` accepts `--peer`, but refuses `--forward` and `--service`.
 
 ## Tunnels from flags

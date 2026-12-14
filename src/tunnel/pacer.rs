@@ -32,7 +32,7 @@ pub(super) struct PathEstimate {
 pub(super) struct DatagramPacer {
     tokens: f64,
     filled: Instant,
-    /// A whole burst was waiting in the send buffer, which has not been empty since.
+    /// A whole burst was waiting in the send buffer, or it was full. It has not been empty since.
     draining: bool,
 }
 
@@ -49,8 +49,8 @@ impl DatagramPacer {
     /// refusal costs nothing: the caller drops the datagram.
     ///
     /// The path can drain slower than its estimate, above all under loss. Streams and control
-    /// wait behind whatever is queued, so once a full burst waits, nothing joins it until all of
-    /// it is gone and they had their turn.
+    /// wait behind whatever is queued, so once a full burst waits or `bytes` no longer fit beside
+    /// what does, nothing joins it until all of it is gone and they had their turn.
     pub(super) fn admit(
         &mut self,
         now: Instant,
@@ -65,7 +65,7 @@ impl DatagramPacer {
         let refill = elapsed * path.window as f64 / rtt * RATE_SHARE;
         self.tokens = (self.tokens + refill).min(burst);
         self.filled = now;
-        if queued as f64 >= burst {
+        if queued as f64 >= burst || queued + bytes > DATAGRAM_SEND_BUFFER {
             self.draining = true;
         } else if queued < EMPTY {
             self.draining = false;
@@ -84,7 +84,7 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use super::{DatagramPacer, MIN_BURST, PathEstimate};
+    use super::{DATAGRAM_SEND_BUFFER, DatagramPacer, MIN_BURST, PathEstimate};
 
     /// 10,000 bytes per 10 ms is 1 MB/s, so datagrams may use 800 bytes per millisecond. The window
     /// is below the smallest burst.
@@ -171,5 +171,30 @@ mod tests {
         assert!(pacer.admit(start, 1_000, 2_000, PATH));
         // The refusals spent nothing.
         assert_eq!(admitted(&mut pacer, start, 100, PATH), 10);
+    }
+
+    /// With a window this large, a burst is the whole buffer, and no packet ever fills it exactly.
+    #[test]
+    fn a_buffer_without_room_for_one_more_packet_is_full_too() {
+        let start = Instant::now();
+        let path = PathEstimate {
+            window: 1_000_000,
+            ..PATH
+        };
+        let mut pacer = DatagramPacer::new(start);
+        let now = start + Duration::from_secs(1);
+        let packet = 1_289;
+        let mut queued = 33;
+        while pacer.admit(now, packet, queued, path) {
+            queued += packet;
+            assert!(queued <= DATAGRAM_SEND_BUFFER, "never past the buffer");
+        }
+        assert!(queued + packet > DATAGRAM_SEND_BUFFER);
+
+        // One packet left, then all but one: streams still have not had their turn.
+        let refilled = now + Duration::from_secs(1);
+        assert!(!pacer.admit(refilled, packet, queued - packet, path));
+        assert!(!pacer.admit(refilled, packet, 33 + packet, path));
+        assert!(pacer.admit(refilled, packet, 33, path));
     }
 }

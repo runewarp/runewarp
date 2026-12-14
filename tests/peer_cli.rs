@@ -444,7 +444,7 @@ async fn a_run_with_only_a_forward_reaches_a_peer_service() {
         "[[forward]]\nlisten = \"tcp://127.0.0.1:{port}\"\ntarget = \"home/echo\"\n"
     ));
     let laptop = site.run().await;
-    laptop.line("endpoint Forward: tcp://127.0.0.1").await;
+    laptop.line("endpoint peers: services=0 forwards=1").await;
     let mut flow = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
@@ -573,7 +573,7 @@ async fn the_binary_warns_of_a_forward_off_loopback_and_refuses_bad_peer_config(
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("which is not a loopback address"),
+        stderr.contains("Forward 1 listens for tcp beyond loopback"),
         "{stderr}"
     );
 

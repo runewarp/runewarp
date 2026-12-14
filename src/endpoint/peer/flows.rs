@@ -108,6 +108,7 @@ pub(crate) struct Services {
     replaced: tokio::sync::watch::Sender<u64>,
     descriptors: Arc<Semaphore>,
     /// Holds new flows before their header is read, to let a datagram overtake it at will.
+    #[cfg(test)]
     pub(crate) hold: tokio::sync::RwLock<()>,
 }
 
@@ -117,6 +118,7 @@ impl Services {
             services: std::sync::RwLock::new(Arc::new(by_name(services))),
             replaced: tokio::sync::watch::Sender::new(0),
             descriptors,
+            #[cfg(test)]
             hold: tokio::sync::RwLock::new(()),
         })
     }
@@ -328,8 +330,14 @@ impl TcpFlow {
         .await
         .map_err(named_refusal)?;
         tokio::select! {
-            // A host that stopped reading has all it wants.
-            _ = self.send.stopped() => Ok(()),
+            // A host that stopped reading has all it wants. A lost connection may show here first.
+            stopped = self.send.stopped() => match stopped {
+                Ok(_) => Ok(()),
+                Err(error) => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    error,
+                )),
+            },
             () = link.retired() => Err(std::io::ErrorKind::ConnectionAborted.into()),
         }
     }
@@ -485,6 +493,7 @@ pub(super) async fn serve(
         Err(_) => return refuse(&mut send, &mut recv, Refusal::Unready),
     };
     // Held only while a test lets a datagram overtake this header.
+    #[cfg(test)]
     drop(services.hold.read().await);
     let Ok(Some((transport, name))) = timeout(LINK_SETUP_BUDGET, read_header(&mut recv)).await
     else {

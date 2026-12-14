@@ -4,9 +4,9 @@ Evidence for [#564](https://github.com/runewarp/runewarp/issues/564), measured o
 
 ## Answer
 
-Yes on the paths tested. All 36 paced trials kept a TCP Visitor and a control probe moving beside a load that never backs off. The worst wait was 381 ms against a one-second bound, and placement sealed within 178 ms of a withdrawal under full load.
+Yes on the paths tested. All 36 paced trials kept a TCP Visitor and a control probe moving beside a load that never backs off. The worst wait was 302 ms against a one-second bound, and placement sealed within 142 ms of a withdrawal under full load.
 
-One bulk TCP flow through a link reached 47 of 50 Mbit/s within three seconds on a 40 ms path between Endpoints, and 80 of 100 Mbit/s on a 100 ms one. Random loss still holds it down: about 4.5 Mbit/s at 0.1% and 0.8 Mbit/s at 1%.
+One bulk TCP flow through a link reached 47 of 50 Mbit/s within three seconds on a 40 ms path between Endpoints, and 79 of 100 Mbit/s on average on a 100 ms one. Random loss still holds it down: about 4.5 Mbit/s at 0.1% and 0.7 Mbit/s at 1%.
 
 Pacing does nothing for the other way a Tunnel can stall. When unread streams fill the shared receive window, control waits for the readers.
 
@@ -19,7 +19,7 @@ Each Endpoint and Relay has one pacer per Tunnel connection, shared by every dat
 | Rate | 80% of `cwnd / RTT`, read from Quinn at each send |
 | Burst | One congestion window, from 13 KiB (also the startup allowance) to 64 KiB |
 | Quinn datagram send buffer | 64 KiB |
-| Queue rule | Once a full burst waits in Quinn, admit nothing until that queue is empty |
+| Queue rule | Once a full burst waits in Quinn, or the next packet does not fit its buffer, admit nothing until that queue is empty |
 | Congestion window | Cubic, which also grows while the connection uses half of its window |
 
 A datagram over any limit drops at once and is counted. Nothing waits for the pacer.
@@ -70,18 +70,18 @@ Ranges cover three trials each of full packets and pairs. "Over 3,000" is a seal
 
 | Pacing | Loss | Load from | Visitor echoes | Worst Visitor wait, ms | Worst control wait, ms | Seal, ms | Drain, ms | Delivered, Mbit/s |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| None | 0% | Relay | 0 | No reply | No reply | 8 to 10 | 82 to 88 | 19.5 to 19.6 |
-| None | 0% | Endpoint | 0 to 3 | 2,552 to no reply | 2,549 to no reply | Over 3,000 | 60 to 82 | 19.5 to 19.6 |
-| None | 0% | Both | 0 to 3 | 1,971 to no reply | 1,971 to no reply | 1,616 to over 3,000 | 67 to 83 | 18.1 to 19.4 |
-| None | 1% | Relay | 0 | No reply | No reply | 7 to 13 | 100 to 139 | 8.0 to 8.2 |
-| None | 1% | Endpoint | 0 | No reply | No reply | Over 3,000 | 67 to 100 | 8.7 to 8.9 |
-| None | 1% | Both | 0 to 2 | 1,515 to no reply | 1,515 to no reply | 47 to 725 | 107 to 202 | 6.6 to 7.6 |
-| Paced | 0% | Relay | 46 to 49 | 49 to 57 | 49 to 57 | 8 to 9 | 57 to 62 | 19.5 |
-| Paced | 0% | Endpoint | 46 to 48 | 49 to 55 | 48 to 54 | 42 to 49 | 47 to 59 | 19.4 to 19.5 |
-| Paced | 0% | Both | 36 to 43 | 85 to 207 | 86 to 207 | 10 to 36 | 33 to 61 | 18.2 to 19.3 |
-| Paced | 1% | Relay | 68 to 72 | 62 to 148 | 66 to 152 | 8 to 11 | 22 to 35 | 7.4 to 7.8 |
-| Paced | 1% | Endpoint | 65 to 76 | 46 to 247 | 54 to 247 | 10 to 28 | 22 to 56 | 8.0 to 8.6 |
-| Paced | 1% | Both | 31 to 53 | 179 to 381 | 179 to 381 | 23 to 178 | 24 to 107 | 7.2 to 8.2 |
+| None | 0% | Relay | 0 | No reply | No reply | 8 to 16 | 81 to 91 | 19.5 to 19.6 |
+| None | 0% | Endpoint | 0 | No reply | No reply | Over 3,000 | 58 to 77 | 19.5 to 19.6 |
+| None | 0% | Both | 0 to 2 | 1,948 to no reply | 1,949 to no reply | 1,482 to over 3,000 | 68 to 85 | 18.2 to 19.5 |
+| None | 1% | Relay | 0 | No reply | No reply | 8 to 11 | 99 to 160 | 7.9 to 8.2 |
+| None | 1% | Endpoint | 0 | No reply | No reply | Over 3,000 | 77 to 162 | 8.6 to 8.9 |
+| None | 1% | Both | 0 to 2 | 1,551 to no reply | 1,551 to no reply | 315 to 1,287 | 114 to 169 | 6.8 to 7.6 |
+| Paced | 0% | Relay | 47 to 49 | 48 to 52 | 50 to 59 | 9 to 10 | 55 to 63 | 19.4 to 19.5 |
+| Paced | 0% | Endpoint | 47 to 49 | 48 to 56 | 48 to 56 | 40 to 44 | 45 to 50 | 19.5 to 19.6 |
+| Paced | 0% | Both | 39 to 43 | 89 to 154 | 112 to 150 | 10 to 38 | 38 to 58 | 17.7 to 19.3 |
+| Paced | 1% | Relay | 66 to 72 | 68 to 169 | 68 to 197 | 9 to 12 | 26 to 37 | 7.4 to 7.8 |
+| Paced | 1% | Endpoint | 69 to 73 | 73 to 142 | 73 to 142 | 11 to 39 | 20 to 103 | 7.9 to 8.5 |
+| Paced | 1% | Both | 25 to 60 | 160 to 302 | 160 to 302 | 13 to 142 | 23 to 53 | 7.0 to 8.4 |
 
 Loss cuts throughput with or without pacing, because Quinn's congestion control shrinks the window.
 
@@ -89,24 +89,26 @@ Loss cuts throughput with or without pacing, because Quinn's congestion control 
 
 | Measure | Unpaced | Paced |
 | --- | --- | --- |
-| Peak of Quinn's datagram queue, bytes | 64,967 to 65,536 | 13,019 to 65,536 |
-| Peak of one context's reader queue, of 64 packets | 9 | 11 |
-| Datagrams dropped by the sender, per direction | 3,057 to 14,199 | 3,107 to 13,922 |
-| Packets dropped by the full path queue, per direction | 0 to 337 | 0 to 331 |
+| Peak of Quinn's datagram queue, bytes | 64,967 to 65,536 | 10,133 to 65,536 |
+| Peak of one context's reader queue, of 64 packets | 55 | 13 |
+| Datagrams dropped by the sender, per direction | 3,058 to 14,241 | 3,107 to 13,959 |
+| Packets dropped by the full path queue, per direction | 0 to 177 | 0 to 246 |
 | Datagrams dropped by the receiver | 0 | 0 |
 
 The whole process, with both peers, the path and the load, peaked at 35 MiB of resident memory. All trials shared that process, so the figure does not separate paced from unpaced memory.
 
 ## One bulk flow inside a link
 
-A host sends TCP through a Forward as fast as it can for 25 seconds. The host and the caller each reach one Relay over a path of this shape with a 50 ms queue, so the round trip between them is twice the one shown. One run each.
+A host sends TCP through a Forward as fast as it can for 25 seconds. The host and the caller each reach one Relay over a path of this shape with a 50 ms queue, so the round trip between them is twice the one shown. Four runs each. The middle column covers every second after the third.
 
 | Path to the Relay | Random loss each way | Delivered after three seconds, Mbit/s | Packets lost to a full queue |
 | --- | --- | --- | --- |
-| 50 Mbit/s, 20 ms | 0% | 46.9 to 47.6 | 413 |
-| 50 Mbit/s, 20 ms | 0.1% | 2.7 to 5.8 | 0 |
-| 20 Mbit/s, 40 ms | 1% | 0.5 to 1.3 | 0 |
-| 100 Mbit/s, 50 ms | 0% | 80.1 to 81.7 | 0 |
+| 50 Mbit/s, 20 ms | 0% | 44.4 to 50.5, 47.4 on average | 506 to 585 |
+| 50 Mbit/s, 20 ms | 0.1% | 2.5 to 6.3, 4.5 on average | 0 |
+| 20 Mbit/s, 40 ms | 1% | 0.4 to 1.2, 0.7 on average | 0 |
+| 100 Mbit/s, 50 ms | 0% | 59.5 to 81.3, 78.6 on average | 0 |
+
+The fast path dips because a full send buffer has to empty before it takes another packet. Three of its four runs had two to eight seconds below 75 Mbit/s. Three runs that refused only the packet that did not fit never fell below 79. The rule stays, because without it a full buffer could hold streams back for as long as the load lasts.
 
 Loss hits twice here. It shrinks the window of the Tunnel connection it happens on, and the QUIC inside the link sees the loss of both connections and shrinks its own.
 

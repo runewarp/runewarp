@@ -303,6 +303,53 @@ async fn conversations_keep_their_own_flows_and_replies() {
     assert_eq!(sources.len(), 2);
 }
 
+/// `runewarp connect` exits by this result, so it must never call a lost upload a success.
+#[tokio::test]
+async fn a_link_lost_before_the_peer_has_every_byte_fails_the_flow() {
+    let (caller_key, host_key) = (key(), key());
+    // Answers at once and ends its side, then only reads.
+    let listener = TcpListener::bind(localhost()).await.expect("backend");
+    let backend = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = tcp.shutdown().await;
+                let _ = tcp.read_to_end(&mut Vec::new()).await;
+            });
+        }
+    });
+    let site = Site::new(
+        &host_key,
+        &[&caller_key],
+        vec![service("ssh", Some(backend), None, &[])],
+    )
+    .await;
+    // The stream and the link learn of the loss in either order, so one round proves little.
+    for round in 0..8 {
+        let caller = site.caller(&caller_key).await;
+        let link = caller.link(&host_key).await.expect("a ready link");
+        let flow = link.open_tcp("ssh").await.expect("a flow");
+        let (mut stdin, reader) = tokio::io::duplex(1_024);
+        let (writer, mut stdout) = tokio::io::duplex(1_024);
+        let proxying = tokio::spawn({
+            let link = link.clone();
+            async move { flow.proxy(reader, writer, &link).await }
+        });
+        let answer = timeout(STEP, stdout.read_to_end(&mut Vec::new())).await;
+        assert_eq!(answer.expect("ends").expect("read"), 0);
+
+        // The upload ends on this side, and none of it arrives.
+        caller.own_side(&site.relay).discard_above(0);
+        stdin.write_all(b"upload").await.expect("taken");
+        stdin.shutdown().await.expect("half-closed");
+        sleep(Duration::from_millis(20)).await;
+        assert!(!proxying.is_finished(), "{round}: nothing was acknowledged");
+        link.connection().close(0_u8.into(), b"");
+        let ended = timeout(STEP, proxying).await.expect("ends").expect("proxy");
+        assert!(ended.is_err(), "{round}: the upload is lost");
+    }
+}
+
 #[tokio::test]
 async fn a_message_that_overtakes_its_header_is_dropped_and_never_replayed() {
     let (caller_key, host_key) = (key(), key());

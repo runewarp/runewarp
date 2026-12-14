@@ -441,7 +441,7 @@ pub(crate) fn endpoint_visitor_capacity(configured: usize, effective: usize) {
 
 /// Logs each Service's resolved shape at startup, such as `Catch-all -> tcp://HOST:PORT
 /// (passthrough)` for the Catch-all Service, or the hostnames it routes and its TLS mode.
-/// Logs every Service, Forward and peer config warning of `config`.
+/// Logs each Visitor Service, the peer Service and Forward counts, and each peer config warning.
 pub fn endpoint_services(config: &crate::EndpointConfig) {
     visitor_services(&config.services);
     endpoint_peers(&config.peers);
@@ -471,40 +471,14 @@ fn visitor_services(services: &[crate::ServiceConfig]) {
     }
 }
 
-/// Logs the Services this Endpoint offers peers, its Forwards and its peer config warnings. Lines
-/// name Services, transports and listen addresses, never a peer's alias or key.
+/// Logs how many Services this Endpoint offers peers and how many Forwards it has, with its peer
+/// config warnings. Lines never name a Service, a peer, a key or an address.
 fn endpoint_peers(peers: &crate::config::peers::EndpointPeers) {
-    for service in &peers.services {
-        let backends = [("tcp", &service.tcp), ("udp", &service.udp)]
-            .into_iter()
-            .filter_map(|(transport, backend)| Some(format!("{transport}://{}", backend.as_ref()?)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let callers = match &service.allow {
-            None => "any admitted peer".to_owned(),
-            Some(allow) if allow.len() == 1 => "1 peer".to_owned(),
-            Some(allow) => format!("{} peers", allow.len()),
-        };
+    let (services, forwards) = (peers.services.len(), peers.forwards.len());
+    if services + forwards > 0 {
         emit(
             EventLevel::Info,
-            &format!(
-                "endpoint peer Service: {} -> {backends} ({callers})",
-                service.name
-            ),
-        );
-    }
-    for forward in &peers.forwards {
-        let listens = [("tcp", forward.tcp), ("udp", forward.udp)]
-            .into_iter()
-            .filter_map(|(transport, listen)| Some(format!("{transport}://{}", listen?)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        emit(
-            EventLevel::Info,
-            &format!(
-                "endpoint Forward: {listens} -> Service {}",
-                forward.target.service
-            ),
+            &format!("endpoint peers: services={services} forwards={forwards}"),
         );
     }
     for warning in &peers.warnings {
@@ -2540,7 +2514,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_services_and_forwards_log_without_aliases_or_keys() {
+    fn peer_services_and_forwards_log_only_counts() {
         use crate::config::peers::{EndpointPeers, ForwardConfig, Listen};
         use crate::endpoint::peer::{PeerName, ServiceConfig, TargetName};
 
@@ -2573,7 +2547,7 @@ mod tests {
                 },
             }],
             call: None,
-            warnings: vec!["a Forward listens on tcp://0.0.0.0:1".to_owned()],
+            warnings: vec!["Forward 1 carries nothing".to_owned()],
         };
         let output = capture(LogLevel::Info, || super::endpoint_peers(&peers));
         let lines = output
@@ -2583,13 +2557,15 @@ mod tests {
         assert_eq!(
             lines,
             [
-                " INFO endpoint peer Service: ssh -> tcp://127.0.0.1:22 (1 peer)",
-                " INFO endpoint peer Service: dns -> tcp://127.0.0.1:53, udp://127.0.0.1:53 (any admitted peer)",
-                " INFO endpoint Forward: tcp://localhost:2222 -> Service ssh",
-                " WARN endpoint config: a Forward listens on tcp://0.0.0.0:1",
+                " INFO endpoint peers: services=2 forwards=1",
+                " WARN endpoint config: Forward 1 carries nothing",
             ]
         );
-        assert!(!output.contains("home") && !output.contains("rw1"));
+        // An Endpoint for Visitors alone says nothing about peers.
+        let none = capture(LogLevel::Info, || {
+            super::endpoint_peers(&EndpointPeers::default());
+        });
+        assert_eq!(none, "");
     }
 
     #[test]

@@ -5,7 +5,7 @@ In the default passthrough mode, Runewarp does not terminate customer TLS on the
 ## Secure deployment checklist
 
 - choose system trust or an explicit `ca-file` bundle deliberately for every Relay and Control connection
-- protect Endpoint and Relay identity keys, Relay and Service TLS private keys, and explicit ACME state directories
+- protect Endpoint and Relay identity keys, Relay transport keys, Relay and Service TLS private keys, and explicit ACME state directories
 - expose only the intended Visitor TCP, Tunnel UDP, readiness, metrics, HTTP redirect, and Control listeners; every configured listener address opens a listener
 - bind `metrics-listeners` to loopback or a private network; the [metrics](metrics.md) listener has no authentication or TLS, though its series carry no hostnames, addresses, identities or Tunnel IDs
 - leave root `otlp-traces-endpoint` unset unless spans should leave the process; [traces](traces.md) carry no hostnames, addresses, identities or Tunnel IDs, and an `https` endpoint uses system trust
@@ -216,6 +216,7 @@ Both roles follow one rule for private keys and ACME state: Runewarp writes them
 | ACME state directory (`acme.state-dir`, default or explicit) | `0700` | warn once; keep running |
 | ACME cache files (account key, certificate keys, certificates, state files) | `0600`, replaced atomically | warn once per file; keep running |
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
+| Relay transport keys (`relay-transport.key`) | `0600`, parent `0700` | warn once; keep running |
 | TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
 
 Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state at startup. The Relay checks its ACME state when it takes ACME ownership, which in the default CLI mode is at startup; a Relay that only serves an existing snapshot warns once it becomes the owner. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
@@ -231,6 +232,21 @@ Both roles follow one symlink rule. Runewarp writes ACME state privately, warns 
 One limit remains. Runewarp checks a path and then opens it, so a link swapped in between those two steps is still followed when it reads state or opens an existing `owner.lock`, and the Relay opens its certificate exports for syncing without a check.
 
 Earlier releases wrote Endpoint ACME cache files with mode `0644`, and the explicit Endpoint `acme.state-dir` was never checked. Check existing deployments: run `ls -la` on the state directory and each key file, then `chmod 700` the directories and `chmod 600` the files. If you can't rule out that someone else read an ACME account key, certificate key, identity key or TLS private key, rotate it. Stop both roles and empty the ACME state directory so the account and certificates are issued again, run `runewarp identity rotate` and update `allow-hosts`, and replace TLS keys together with their certificates.
+
+### Relay transport keys
+
+A Relay that is killed can't close its Tunnel connections. After it restarts, it answers packets for a connection it no longer knows with a QUIC stateless reset, which ends that connection at the Endpoint. Two secrets make this work, and the Relay keeps both in `relay-transport.key` in its data directory:
+
+- the 32-byte HMAC-SHA256 **stateless-reset key**, which proves to the Endpoint that the reset is genuine
+- the 16-byte **connection ID key**, which lets the Relay recognize connection IDs it issued before the restart and ignore all others
+
+The Relay creates the file with random keys on first start, in Static and Managed mode, and never changes it. It refuses to start when the file exists but is unreadable or malformed, or is missing and can't be created. It never falls back to temporary keys. Deleting the file while the Relay is stopped makes new keys on the next start. The only cost is that Endpoints left connected by the last run wait for their idle timeout.
+
+Each Relay instance has its own file. Never copy it to another instance or bake it into an image. An instance holding another's keys can be made to send a valid reset for a connection that is still alive on the other, so anyone who sees that connection's packets could close it. For the same reason the Relay derives a separate reset key for each Tunnel listener from its bound address. Changing a listener's address therefore also leaves old connections to their idle timeout.
+
+The keys protect availability only. They decrypt nothing and grant no access.
+
+Visitors never receive stateless resets. The keys apply to Tunnel listeners alone.
 
 ### Relay certificate
 

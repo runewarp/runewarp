@@ -24,12 +24,15 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::generate_simple_self_signed;
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::{
     ControlAddress, ControlRoleIdentityMaterial, ControlTrust, ManagedSession, ManagedSessionEvent,
     ManagedSessionRole, OrderlyShutdown, PreparedEndpoint, PreparedRelay,
     QUIC_CLOSE_FLUSH_DURATION, RelayHostname, SessionMaterial, ShutdownMode,
-    generate_self_signed_relay_certificate, load_endpoint_config, load_relay_config,
-    make_endpoint_tunnel_h3_config, tunnel::EndpointTunnel,
+    generate_self_signed_relay_certificate, load_endpoint_config, make_endpoint_tunnel_h3_config,
+    tunnel::EndpointTunnel,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;

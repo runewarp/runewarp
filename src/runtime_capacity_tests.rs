@@ -166,7 +166,8 @@ where
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    let mut relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    relay_settings.transport_key_file = directory.path().join("relay-transport.key");
     let relay = crate::RelayRuntime::prepare(
         &relay_settings,
         address(0),

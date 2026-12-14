@@ -147,6 +147,7 @@ impl Fixture {
                 Arc::new(self.authorization.clone()),
             )?,
             admission: RelayAdmission::Static,
+            transport_keys: runewarp::RelayTransportKeys::generate(),
         })
         .await?)
     }

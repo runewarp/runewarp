@@ -2,11 +2,14 @@ mod common;
 
 use common::generate_endpoint_identity;
 use futures_util::future::BoxFuture;
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::relay_certificate::{
     CertificateValidation, ChallengeRouteObserver, ChallengeRouteRequest, ConsumedChallengeRoute,
     RelayAcmeOptions, RelayCertificateSnapshot, TcpChallengeRoute,
 };
-use runewarp::{PreparedEndpoint, PreparedRelay, load_endpoint_config, load_relay_config};
+use runewarp::{PreparedEndpoint, PreparedRelay, load_endpoint_config};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};

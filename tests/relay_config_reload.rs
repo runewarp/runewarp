@@ -51,6 +51,7 @@ impl RelayProcess {
         std::fs::write(directory.path().join("relay.toml"), relay_toml(tunnels)).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_runewarp"))
             .current_dir(directory.path())
+            .env("XDG_DATA_HOME", directory.path().join("xdg-data"))
             .args(["relay", "--config", "relay.toml"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

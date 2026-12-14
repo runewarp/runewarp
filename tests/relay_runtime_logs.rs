@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use runewarp::{
-    RelayHostname, RelayRuntime, generate_self_signed_relay_certificate, load_relay_config,
-};
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
+use runewarp::{RelayHostname, RelayRuntime, generate_self_signed_relay_certificate};
 #[path = "common/log_capture.rs"]
 mod log_capture;
 use log_capture::Logs;

@@ -79,6 +79,7 @@ async fn start_relay(tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])]) -> T
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -115,6 +116,7 @@ impl Site {
         let mut command = Command::new(env!("CARGO_BIN_EXE_runewarp"));
         command
             .current_dir(self.directory.path())
+            .env("XDG_DATA_HOME", self.directory.path().join("xdg-data"))
             .env_remove("RUNEWARP_SERVICES")
             .env_remove("RUNEWARP_FORWARDS")
             .env_remove("RUNEWARP_PEERS")

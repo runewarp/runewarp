@@ -41,7 +41,8 @@ async fn runtimes_export_handshake_connect_and_visitor_spans() -> Result<(), Box
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    let mut relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    relay_settings.transport_key_file = directory.path().join("relay-transport.key");
     let relay =
         crate::RelayRuntime::prepare(&relay_settings, address(0), tunnel_bind, generation).await?;
     let public = relay.visitor_addr()?;
@@ -215,7 +216,8 @@ async fn tunnel_failures_set_error_status_and_unauthorized_attempts_do_not()
         .await?
         .next()
         .ok_or("localhost has no address")?;
-    let relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    let mut relay_settings = crate::load_relay_config(&directory.path().join("relay.toml"))?;
+    relay_settings.transport_key_file = directory.path().join("relay-transport.key");
     let relay =
         crate::RelayRuntime::prepare(&relay_settings, address(0), tunnel_bind, generation).await?;
     let port = relay.tunnel_addr()?.port();

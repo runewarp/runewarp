@@ -33,6 +33,7 @@ pub mod relay_certificate;
 mod relay_connection_log;
 mod relay_identity;
 mod relay_runtime;
+mod relay_transport_keys;
 pub mod runtime_log;
 mod shutdown;
 mod sse;
@@ -122,6 +123,7 @@ pub use relay_certificate::CertificateOwner;
 pub use relay_identity::{ParseRelayIdentityError, RelayIdentity, read_relay_identity};
 // Stable role-runtime seam used by the CLI/process adapter.
 pub use relay_runtime::RelayRuntime;
+pub use relay_transport_keys::{RelayTransportKeyError, RelayTransportKeys};
 pub use shutdown::{OrderlyShutdown, ShutdownMode, ShutdownTransition};
 pub use startup::{
     EndpointInstancePrep, EndpointStartupError, PreparedEndpoint, PreparedRelay, RelayStartupError,

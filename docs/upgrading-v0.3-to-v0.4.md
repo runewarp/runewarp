@@ -126,6 +126,10 @@ Keys and default paths are unchanged. What changed is first start:
 > [!WARNING]
 > If a host or container loses its data directory, such as a Docker volume that is not mounted, v0.4 starts with a new identity that your Relay or Control doesn't know, where v0.3 refused to start. Check that `$XDG_DATA_HOME/runewarp/identity.key` (or `relay-identity.key`) is in place before you start v0.4, or set `identity-key` explicitly so a missing file stays an error.
 
+### Relay data directory
+
+Every Relay now creates `$XDG_DATA_HOME/runewarp/relay-transport.key` (`~/.local/share/runewarp/relay-transport.key` by default) on first start, and refuses to start when it can't. Make the data directory writable, and persistent so restarts keep the file. A Relay container that mounted its data read-only, or that had no data mount under a user without a home directory, needs a writable one. Don't copy the file between Relays. See [Relay transport keys](security.md#relay-transport-keys).
+
 ### Managed mode
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
@@ -315,6 +319,7 @@ services:
 - [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME
 - [ ] No unintended `RUNEWARP_*` variables in the environment
 - [ ] Identity key files are present at their paths, or mounted into containers
+- [ ] Each Relay has its own writable, persistent data directory
 - [ ] Docker images moved from `runewarp/runewarp:0.3` to `runewarp/runewarp:0.4`
 
 ## What's new and optional

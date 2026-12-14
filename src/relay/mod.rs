@@ -109,6 +109,9 @@ pub struct RelayBindConfig {
     pub authorization: RelayAuthorization,
     pub visitor_tls_config: Option<Arc<rustls::ServerConfig>>,
     pub quic_server_config: quinn::ServerConfig,
+    /// This instance's own QUIC keys. Load the same ones on every start, so Endpoints that the
+    /// last run left connected learn at once that it is gone.
+    pub transport_keys: crate::RelayTransportKeys,
     pub admission: RelayAdmission,
 }
 
@@ -603,12 +606,15 @@ impl Relay {
             tunnel_server_config(config.quic_server_config, &admission_policy.limits());
         let mut tunnel_endpoints = Vec::new();
         for socket in tunnel_sockets {
-            match quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(quic_server_config.clone()),
-                socket,
-                Arc::new(crate::relay_connection_log::RelayQuicRuntime),
-            ) {
+            let endpoint = socket.local_addr().and_then(|listener| {
+                quinn::Endpoint::new(
+                    config.transport_keys.endpoint_config(listener),
+                    Some(quic_server_config.clone()),
+                    socket,
+                    Arc::new(crate::relay_connection_log::RelayQuicRuntime),
+                )
+            });
+            match endpoint {
                 Ok(endpoint) => tunnel_endpoints.push(endpoint),
                 Err(error) => {
                     for probe in readiness_probes {

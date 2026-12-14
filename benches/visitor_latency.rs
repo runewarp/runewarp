@@ -1157,7 +1157,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let backend_address = backend_address_rx.recv_timeout(Duration::from_secs(10))?;
 
     // 2. Relay runtime.
-    let relay_settings = runewarp::load_relay_config(&directory.path().join("relay.toml"))?;
+    let mut relay_settings = runewarp::load_relay_config(&directory.path().join("relay.toml"))?;
+    relay_settings.transport_key_file = directory.path().join("relay-transport.key");
     let (relay_stop, relay_stopped) = tokio::sync::oneshot::channel::<()>();
     let (relay_ready, relay_addresses_rx) = std::sync::mpsc::channel();
     let relay = std::thread::spawn(move || -> Result<(), String> {

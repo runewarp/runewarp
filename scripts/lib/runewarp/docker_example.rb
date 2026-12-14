@@ -109,9 +109,10 @@ module Runewarp
         paths[:caddy_data_dir],
         paths[:caddy_config_dir]
       ].each { |path| FileUtils.mkdir_p(path) }
-      # The distroless `nonroot` user owns no host directory, so the persistent state mounts
-      # must be writable by any user.
-      [paths[:relay_state_dir], paths[:endpoint_state_dir]].each do |path|
+      # The distroless `nonroot` user owns no host directory, so the persistent state mounts, and
+      # the data directory where the Relay creates its transport key file, must be writable by any
+      # user.
+      [paths[:relay_runtime_dir], paths[:relay_state_dir], paths[:endpoint_state_dir]].each do |path|
         FileUtils.mkdir_p(path)
         File.chmod(0o777, path)
       end

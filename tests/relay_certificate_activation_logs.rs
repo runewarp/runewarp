@@ -1,8 +1,11 @@
 //! Relay certificate activation failures reach the runtime log with their cause.
 // Relay ACME storage requires Unix permissions.
 #![cfg(unix)]
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
+use runewarp::RelayRuntime;
 use runewarp::relay_certificate::{CertificateValidation, RelayAcmeOptions, TcpChallengeRoute};
-use runewarp::{RelayRuntime, load_relay_config};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::fs;
 use std::net::SocketAddr;

@@ -212,6 +212,9 @@ class DockerExampleTest < Minitest::Test
         assert(File.directory?(state_dir), state_dir)
         assert_equal(0o777, File.stat(state_dir).mode & 0o777)
       end
+      # The Relay creates its transport key file beside its certificate on first start.
+      relay_data_dir = File.join(example_dir, "generated", "relay", "data", "runewarp")
+      assert_equal(0o777, File.stat(relay_data_dir).mode & 0o777)
     end
   end
 

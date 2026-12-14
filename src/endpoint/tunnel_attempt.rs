@@ -1059,6 +1059,7 @@ backend = "tcp://127.0.0.1:443"
                     )
                     .unwrap(),
                     admission: crate::RelayAdmission::Static,
+                    transport_keys: crate::RelayTransportKeys::generate(),
                 },
                 None,
                 Vec::new(),
@@ -1356,6 +1357,7 @@ backend = "tcp://127.0.0.1:443"
                 )
                 .unwrap(),
                 admission: crate::RelayAdmission::Static,
+                transport_keys: crate::RelayTransportKeys::generate(),
             },
             None,
             Vec::new(),

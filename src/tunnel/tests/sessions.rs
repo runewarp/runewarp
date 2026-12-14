@@ -214,6 +214,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
         visitor_tls_config: None,
         quic_server_config: fixture.server_config.clone(),
         admission: crate::RelayAdmission::Managed,
+        transport_keys: crate::RelayTransportKeys::generate(),
     })
     .await
     .expect("bind Relay");

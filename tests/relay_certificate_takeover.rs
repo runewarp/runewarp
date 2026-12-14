@@ -1,10 +1,13 @@
 mod common;
 
 use common::generate_endpoint_identity;
+#[path = "common/relay_config.rs"]
+mod relay_config;
+use relay_config::load_relay_config;
 use runewarp::relay_certificate::{
     CertificateOwner, CertificateStore, CertificateValidation, RelayAcmeOptions, TcpChallengeRoute,
 };
-use runewarp::{PreparedEndpoint, RelayRuntime, load_endpoint_config, load_relay_config};
+use runewarp::{PreparedEndpoint, RelayRuntime, load_endpoint_config};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use rustls_acme::{AccountCache, CertCache};
 use serde_json::{Value, json};

@@ -144,7 +144,7 @@ The `tunnel` module uses the published `web-transport-quinn` crate ([ADR 0017](a
 
 The Relay holds the establishment permit through CONNECT, the control stream, the first snapshot and the [join](protocol.md#joining). A joined connection consumes a session slot. Only a host enters its Tunnel pool. A caller-only connection can open links under its grants without receiving Visitor credit or hosting links.
 
-The Relay and Endpoint keep the control stream open for the connection's lifetime. A protocol error closes the session with code 1. The address worker handles reconnection. FIN on a Visitor stream ends one direction, while errors and aborted writes reset streams.
+The Relay and Endpoint keep the control stream open for the connection's lifetime. A protocol error closes the session with code 1. The address worker handles reconnection. Each Relay instance keeps its QUIC stateless-reset and connection ID keys on disk, so after a crash its Endpoints leave their dead connections [without waiting for the idle timeout](protocol.md#relay-restart). FIN on a Visitor stream ends one direction, while errors and aborted writes reset streams.
 
 The two sides stop work differently.
 

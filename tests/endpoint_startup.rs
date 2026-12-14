@@ -79,6 +79,7 @@ async fn prepared_endpoint_connects_from_validated_settings() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -153,6 +154,7 @@ async fn prepared_endpoint_uses_the_configured_relay_address_port() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -235,6 +237,7 @@ async fn prepared_endpoint_rejects_settings_without_services() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -475,6 +478,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -578,6 +582,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -710,6 +715,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -811,6 +817,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -943,6 +950,7 @@ async fn endpoint_connects_to_self_signed_relay_and_rejects_ca_or_wrong_name_cer
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();
@@ -1022,6 +1030,7 @@ backend = "tcp://127.0.0.1:443"
         )
         .unwrap(),
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await
     .unwrap();

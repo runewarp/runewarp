@@ -300,6 +300,7 @@ async fn relay_rejects_a_classical_only_endpoint_and_logs_why() -> Result<()> {
         visitor_tls_config: None,
         quic_server_config: credentials.relay_server_config()?,
         admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
     })
     .await?;
     let relay_addr = relay.tunnel_addrs()?[0];

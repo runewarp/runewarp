@@ -196,6 +196,7 @@ allow-hosts = ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
         .unwrap()
         .current_dir(tempdir.path())
         .env_remove("RUNEWARP_RELAY_HOSTNAME")
+        .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
         .args(["relay", "--config", "relay.toml", "--log-format", "json"])
         .assert()
         .failure();

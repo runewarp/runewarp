@@ -26,6 +26,9 @@ web-transport-quinn = "=0.14.0"
 # release builds against them.
 rind-rustls = "=0.23.3"
 url = "2.5.9"
+# Already in the graph as the TLS provider. Quinn takes its stateless-reset key as this crate's HMAC
+# key, which no other dependency re-exports.
+aws-lc-rs = { version = "1.19.0", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 # Quinn's own protocol crate: names the round-trip estimate a congestion controller receives, which
 # Quinn does not export.

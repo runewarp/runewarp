@@ -682,6 +682,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_withdrawal_protocol_failure_fails_the_process() {
+        use crate::{ProtocolFailure, UnconfirmedDrain, WithdrawalOutcome};
+
+        let lost = WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::ConnectionLost);
+        assert!(report_withdrawal(Some(lost), &connection_context()).is_ok());
+
+        let broken =
+            WithdrawalOutcome::ProtocolFailure(ProtocolFailure::Relay("control-stream-ended"));
+        let end = report_withdrawal(Some(broken), &connection_context()).expect_err("a failure");
+        assert_eq!(
+            end.withdrawal_protocol_failure_message(),
+            Some(
+                "tunnel placement withdrawal failed for tunnel.example.test:443: control-stream-ended"
+            )
+        );
+    }
+
     struct ScriptedResolver {
         results: Mutex<VecDeque<io::Result<Vec<SocketAddr>>>>,
     }

@@ -268,7 +268,7 @@ module Worker
 
   # `count` conversations of one message each, `pause` seconds apart. Every one is a new flow, so
   # this counts first messages alone.
-  def udp_first(port, size, count, pause, patience = "1.5")
+  def udp_first(port, size, count, pause, patience = "4")
     @udp_port = port.to_i
     sockets = Array.new(count.to_i) do |number|
       socket = udp_socket
@@ -835,38 +835,42 @@ class Scenarios
   end
 
   # The smallest IP packets a path may carry and still hold links. Larger ones vanish on their way to
-  # the caller and to the Relay, as behind a tunnel that tells nobody.
+  # the caller and to the Relay, as behind a tunnel that tells nobody. One-shot calls join anew each
+  # time and a running Endpoint has had time to learn the path, so each has its own answer. One
+  # search can be lucky, so the sizes around its result are tried again.
   def mtu(family)
-    tried = {}
-    try = lambda do |size|
+    rows = []
+    try = lambda do |size, calls|
       @network.shrink("laptop", family, size)
       @network.shrink("relay1", family, size)
-      row = with(family) { |world| { "path" => "silently loses larger packets", "ip_packet" => size, **carries(world) } }
-      tried[size] = row
-      row["connect"] && row["udp_1200_percent"] == 100
+      row = with(family) { |world| { "path" => "silently loses larger packets", "ip_packet" => size, **carries(world, calls) } }
+      rows << row
+      row["calls_answered"] == calls && row["running_udp_1200_percent"] == 100
     end
-    try.call(1280)
     works = 1500
-    try.call(works) or raise "no link on a full-size path"
     fails = 1280
+    try.call(works, 3) or raise "no link on a full-size path"
+    !try.call(fails, 1) or raise "a link on a path of 1280 bytes"
     while works - fails > 1
       middle = (works + fails) / 2
-      try.call(middle) ? works = middle : fails = middle
+      try.call(middle, 3) ? works = middle : fails = middle
     end
+    5.times { [works - 1, works, works + 1].each { |size| try.call(size, size < works ? 1 : 3) } }
     @network.mtu("laptop", 1280)
-    reported = with(family) { |world| { "path" => "interface MTU", "ip_packet" => 1280, **carries(world) } }
+    reported = with(family) { |world| { "path" => "interface MTU", "ip_packet" => 1280, **carries(world, 1) } }
     @network.mtu("home", 1280)
-    host = with(family) { |world| { "path" => "interface MTU at the host", "ip_packet" => 1280, **carries(world) } }
-    [*tried.sort.map(&:last), { "smallest_that_holds_links" => works }, reported, host]
+    host = with(family) { |world| { "path" => "interface MTU at the host", "ip_packet" => 1280, **carries(world, 1) } }
+    [*rows, { "smallest_found" => works }, reported, host]
   end
 
-  def carries(world)
-    call = world.connect("laptop", "echo\nhi")
-    row = { "connect" => call["output"] == "hi", "connect_ms" => call["ms"].round }
-    row["reason"] = call["error"].lines.last.strip.sub(/\A\S+\s+ERROR\s+/, "") unless row["connect"]
+  def carries(world, calls)
+    answers = Array.new(calls) { world.connect("laptop", "echo\nhi") }
+    failed = answers.reject { |call| call["output"] == "hi" }
+    row = { "calls" => calls, "calls_answered" => calls - failed.length, "call_ms" => answers.map { |call| call["ms"].round } }
+    row["reason"] = failed.first["error"].lines.last.strip.sub(/\A\S+\s+ERROR\s+/, "") unless failed.empty?
     datagrams = world.udp("laptop", 2).value
     visitor = world.visitor_ping(2)
-    row.merge("udp_1200_percent" => datagrams["answered_percent"], "visitor_answers" => visitor.value["answers"])
+    row.merge("running_udp_1200_percent" => datagrams["answered_percent"], "visitor_answers" => visitor.value["answers"])
   end
 
   # One direction stops carrying link packets while flows run, for good or for a while. Both ends

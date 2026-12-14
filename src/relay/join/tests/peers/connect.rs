@@ -11,11 +11,14 @@ use tokio::time::{sleep_until, timeout_at};
 use super::*;
 use crate::endpoint::connect::{Call, CallError, CallRelays, Dial, Joined, call};
 use crate::endpoint::peer::{REFUSED, Selected};
-use crate::tunnel::LinkRefusal;
+use crate::tunnel::{LINK_PACKET, LinkRefusal};
 
 /// How each address behaves for the call.
 enum Behind {
     Relay(usize),
+    /// A Relay that takes this long to find out that its way to the caller carries link packets, or
+    /// never does.
+    Unsure(usize, Option<Duration>),
     /// Nothing listens: the dial fails at once.
     Refused,
     /// Packets vanish: the dial waits for its deadline.
@@ -139,7 +142,7 @@ impl Dial for Dialer<'_> {
             .push((address.clone(), open));
         let (_, behind) = self.behind.iter().find(|(known, _)| known == address)?;
         let relay = match behind {
-            Behind::Relay(index) => &self.world.relays[*index],
+            Behind::Relay(index) | Behind::Unsure(index, _) => &self.world.relays[*index],
             Behind::Refused => return None,
             Behind::Silent => {
                 sleep_until(deadline).await;
@@ -150,6 +153,16 @@ impl Dial for Dialer<'_> {
             .await
             .ok()?
             .ok()?;
+        if let Behind::Unsure(_, finds_out) = behind {
+            let side = relay.relay_side(&self.world.laptop, &peer._quic).await;
+            side.limit_packets(LINK_PACKET - 1);
+            if let Some(after) = *finds_out {
+                tokio::spawn(async move {
+                    sleep(after).await;
+                    side.limit_packets(usize::MAX);
+                });
+            }
+        }
         let open = self.open.fetch_add(1, SeqCst) + 1;
         self.most_open.fetch_max(open, SeqCst);
         let (generation, contexts) = (peer.tunnel.relay_generation(), peer.tunnel.contexts());
@@ -317,6 +330,46 @@ async fn an_exhausted_call_names_the_most_telling_reason() {
         Some(CallError::Exhausted(Some(LinkRefusal::Unavailable)))
     );
     assert_eq!(dialer.dials(), ["a.test", "b.test", "c.test"]);
+}
+
+/// Each side of a fresh connection finds out on its own which packets its direction carries.
+#[tokio::test]
+async fn a_call_waits_for_the_relay_to_find_the_path_size_too() {
+    let world = World::start(&[1]).await;
+    let found_late = Behind::Unsure(1, Some(Duration::from_millis(400)));
+    let dialer = Dialer::new(&world, vec![("a.test", found_late)]);
+    let opened = call(
+        assigned(&["a.test"]),
+        world.pin(),
+        "ssh",
+        &dialer,
+        world.caller(),
+    )
+    .await
+    .expect("a flow");
+    assert_eq!(talk(opened, b"patience").await, b"patience");
+
+    // A path that really is too small still says so, and still leaves the next address its half.
+    let dialer = Dialer::new(
+        &world,
+        vec![
+            ("a.test", Behind::Unsure(1, None)),
+            ("b.test", Behind::Refused),
+        ],
+    );
+    let failed = call(
+        assigned(&["a.test", "b.test"]),
+        world.pin(),
+        "ssh",
+        &dialer,
+        world.caller(),
+    )
+    .await;
+    assert_eq!(
+        failed.err(),
+        Some(CallError::Exhausted(Some(LinkRefusal::TooSmall)))
+    );
+    assert_eq!(dialer.dials(), ["a.test", "b.test"]);
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@ use crate::managed_session::{
     RoleAdapter, RoleState, StateFields, parse_endpoint_input,
 };
 use crate::tunnel::{
-    Availability, Contexts, LINK_SETUP_BUDGET, LinkRefusal, RelayRuntimeGeneration,
+    Availability, Contexts, DatagramContext, LINK_SETUP_BUDGET, LinkRefusal, RelayRuntimeGeneration,
 };
 use crate::{EndpointConfig, EndpointIdentity, RelayAddress};
 
@@ -401,6 +401,29 @@ async fn carries_links(contexts: &Contexts, deadline: Instant) -> bool {
     true
 }
 
+/// Ask the Relay for a link to `key` until `deadline`. The Relay finds out for itself which packets
+/// its way to this new connection carries, and refuses links until it knows, so `too_small` is only
+/// final at the deadline.
+async fn open_link(
+    contexts: &Arc<Contexts>,
+    key: &EndpointIdentity,
+    deadline: Instant,
+) -> Result<DatagramContext, LinkRefusal> {
+    const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut told = LinkRefusal::Cancelled;
+    loop {
+        let refusal = match contexts.open_link(key, deadline).await {
+            Ok(context) => return Ok(context),
+            Err(error) => error.refusal(),
+        };
+        told = told.max(refusal);
+        if refusal != LinkRefusal::TooSmall || Instant::now() + ASK_AGAIN > deadline {
+            return Err(told);
+        }
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+}
+
 enum Outcome {
     Linked(Box<Linked>),
     Retry(Option<LinkRefusal>),
@@ -425,9 +448,9 @@ impl Attempt<'_> {
         if !carries_links(&joined.contexts, self.deadline).await {
             return Outcome::Retry(Some(LinkRefusal::TooSmall));
         }
-        let context = match joined.contexts.open_link(self.key, self.deadline).await {
+        let context = match open_link(&joined.contexts, self.key, self.deadline).await {
             Ok(context) => context,
-            Err(error) => return Outcome::Retry(Some(error.refusal())),
+            Err(refusal) => return Outcome::Retry(Some(refusal)),
         };
         let authenticated = authenticator.authenticate(self.key, context);
         match timeout_at(self.deadline, authenticated).await {

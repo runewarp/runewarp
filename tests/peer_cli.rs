@@ -207,12 +207,16 @@ impl RunProcess {
     /// Write `config` over `site`'s file, send SIGHUP, and return the outcome of reload `nth`.
     async fn reload(&self, site: &Site, config: &str, nth: usize) -> String {
         std::fs::write(site.directory.path().join("config.toml"), config).unwrap();
+        self.signal("-HUP");
+        self.nth_line("config reload: outcome", nth).await
+    }
+
+    fn signal(&self, signal: &str) {
         let status = Command::new("kill")
-            .args(["-HUP", &self.child.id().to_string()])
+            .args([signal, &self.child.id().to_string()])
             .status()
             .unwrap();
         assert!(status.success());
-        self.nth_line("config reload: outcome", nth).await
     }
 
     async fn line(&self, needle: &str) -> String {
@@ -668,6 +672,102 @@ async fn metrics_count_links_and_refusals_and_name_nobody() {
             assert!(!text.contains(private), "{role} metrics name {private}");
         }
     }
+}
+
+/// Wait until `relay` reports this many live connections and Tunnels with a host, after it
+/// accepted `accepted` connections in all.
+async fn hosting(relay: &TestRelay, connections: f64, tunnels: f64, accepted: f64) {
+    scrape(
+        relay.metrics,
+        &[
+            ("runewarp_relay_tunnel_connections", connections),
+            ("runewarp_relay_tunnels_connected", tunnels),
+            ("runewarp_relay_tunnel_connections_accepted_total", accepted),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn relay_metrics_count_a_tunnel_once_while_it_has_a_host_and_never_for_a_caller() {
+    let (home, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[(&home.endpoint_identity, &[&laptop.endpoint_identity])]).await;
+    hosting(&relay, 0.0, 0.0, 0.0).await;
+
+    let caller_site = Site::new(
+        &laptop,
+        &relay,
+        &format!(
+            "[[forward]]\nlisten = \"tcp://127.0.0.1:{}\"\ntarget = \"home/echo\"\n\n[peers]\nhome = \"{}\"\n",
+            free_port(),
+            home.endpoint_identity
+        ),
+    );
+    let caller = caller_site.run().await;
+    hosting(&relay, 1.0, 0.0, 1.0).await;
+
+    let host_site = Site::new(
+        &home,
+        &relay,
+        &format!(
+            "[[service]]\nname = \"echo\"\nbackend = \"tcp://{}\"\nallow-peers = [\"{}\"]\n",
+            echo_backend().await,
+            laptop.endpoint_identity
+        ),
+    );
+    let host = host_site.run().await;
+    hosting(&relay, 2.0, 1.0, 2.0).await;
+    let replica = host_site.run().await;
+    hosting(&relay, 3.0, 1.0, 3.0).await;
+
+    // The Tunnel stays connected until its last host leaves, whoever still calls.
+    host.signal("-TERM");
+    hosting(&relay, 2.0, 1.0, 3.0).await;
+    replica.signal("-TERM");
+    hosting(&relay, 1.0, 0.0, 3.0).await;
+    caller.signal("-TERM");
+    hosting(&relay, 0.0, 0.0, 3.0).await;
+}
+
+#[tokio::test]
+async fn relay_metrics_follow_a_role_that_comes_and_goes_on_one_connection() {
+    let (home, laptop) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[
+        (&home.endpoint_identity, &[&laptop.endpoint_identity]),
+        (&laptop.endpoint_identity, &[&home.endpoint_identity]),
+    ])
+    .await;
+    let calling = site_config(
+        &relay,
+        &format!(
+            "[[forward]]\nlisten = \"tcp://127.0.0.1:{}\"\ntarget = \"laptop/echo\"\n\n[peers]\nlaptop = \"{}\"\n",
+            free_port(),
+            laptop.endpoint_identity
+        ),
+    );
+    let hosting_too = format!(
+        "{calling}\n[[service]]\nname = \"echo\"\nbackend = \"tcp://{}\"\nallow-peers = [\"laptop\"]\n",
+        echo_backend().await
+    );
+    let site = Site::trusting(&home, &relay.certificate_pem, &calling);
+    let run = site.run().await;
+    hosting(&relay, 1.0, 0.0, 1.0).await;
+
+    for round in 0..3 {
+        for (change, config, tunnels) in [(0, &hosting_too, 1.0), (1, &calling, 0.0)] {
+            let outcome = run.reload(&site, config, round * 2 + change).await;
+            assert!(outcome.contains("outcome=applied"), "{outcome}");
+            hosting(&relay, 1.0, tunnels, 1.0).await;
+        }
+    }
+    run.signal("-TERM");
+    hosting(&relay, 0.0, 0.0, 1.0).await;
 }
 
 /// Wait for a connect child to exit, off the runtime its Relay runs on.

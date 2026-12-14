@@ -162,6 +162,58 @@ async fn losing_hosting_keeps_an_authorized_call_on_the_same_connection() {
 }
 
 #[tokio::test]
+async fn policy_changes_move_a_connection_in_and_out_of_the_connected_tunnels() {
+    use crate::metrics::test_support::sample;
+
+    let (dual, target) = (key(), key());
+    let policy = |dual_hosts: &[&GeneratedEndpointIdentity]| {
+        [
+            tunnel("dual", None, dual_hosts, Some(&[&target])),
+            tunnel("target", None, &[&target], Some(&[&dual])),
+        ]
+    };
+    let harness = Harness::new(&policy(&[&dual]));
+    let counts = async |connections: f64, tunnels: f64, dual_hosts: usize| {
+        timeout(STEP, async {
+            loop {
+                let text = harness.router.metrics().render();
+                let live = sample(&text, "runewarp_relay_tunnel_connections");
+                let connected = sample(&text, "runewarp_relay_tunnels_connected");
+                let reported = harness.router.reported_tunnel_connections().await;
+                if (live, connected) == (Some(connections), Some(tunnels))
+                    && reported[0] == ("dual".to_owned(), dual_hosts)
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "want {connections} live and {tunnels} connected:\n{}",
+                harness.router.metrics().render()
+            )
+        });
+    };
+    let dual_peer = harness.join(&dual, PEER).await;
+    counts(1.0, 1.0, 1).await;
+    for _ in 0..3 {
+        // Losing the grant to host leaves the same connection a caller.
+        harness.replace(&policy(&[])).await;
+        counts(1.0, 0.0, 0).await;
+        // Granted again, it hosts once it offers afresh.
+        harness.replace(&policy(&[&dual])).await;
+        counts(1.0, 0.0, 0).await;
+        let offered = dual_peer.tunnel.hosting().reoffer(PEER).await;
+        assert_eq!(offered.expect("answered"), PEER);
+        counts(1.0, 1.0, 1).await;
+    }
+    dual_peer.tunnel.close();
+    counts(0.0, 0.0, 0).await;
+}
+
+#[tokio::test]
 async fn revoking_one_callers_grant_leaves_the_host_and_other_callers() {
     let (host, first, second) = (key(), key(), key());
     let policy =

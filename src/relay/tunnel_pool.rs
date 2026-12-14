@@ -165,6 +165,8 @@ pub(crate) struct TunnelPool {
     next_member_id: Arc<AtomicU64>,
     next_round_robin_offset: Arc<AtomicU64>,
     max_members: usize,
+    /// Whether the members host for a Tunnel. The caller collection is no Tunnel's pool.
+    hosting: bool,
     admission: TunnelConnectionAdmission,
     metrics: RelayMetrics,
 }
@@ -230,6 +232,7 @@ impl TunnelPool {
             next_member_id: Arc::new(AtomicU64::new(1)),
             next_round_robin_offset: Arc::new(AtomicU64::new(0)),
             max_members: admission.max_per_tunnel(),
+            hosting: true,
             admission,
             metrics,
         }
@@ -240,7 +243,15 @@ impl TunnelPool {
     pub(crate) fn callers(admission: TunnelConnectionAdmission, metrics: RelayMetrics) -> Self {
         Self {
             max_members: usize::MAX,
+            hosting: false,
             ..Self::with_admission(admission, metrics)
+        }
+    }
+
+    /// Report a change in how many members there are. Callers never make a Tunnel connected.
+    fn resized(&self, before: usize, after: usize) {
+        if self.hosting {
+            self.metrics.tunnel_pool_resized(before, after);
         }
     }
 
@@ -252,23 +263,22 @@ impl TunnelPool {
         connection: Arc<RelayTunnel>,
         lifecycle: MemberLifecycle,
     ) -> AbortHandle {
-        let members = self.members.clone();
-        let metrics = self.metrics.clone();
+        let pool = self.clone();
         tokio::spawn(async move {
             let close_error = connection.closed().await;
             crate::relay_connection_log::sync_in_context(connection.log_context(), || {
                 runtime_log::relay_tunnel_connection_terminated(&endpoint_identity, &close_error);
             });
             if !lifecycle.close_counted.swap(true, Ordering::Relaxed) {
-                metrics.tunnel_connection_closed(
+                pool.metrics.tunnel_connection_closed(
                     lifecycle.close_reason(&close_error),
                     lifecycle.registered_at.elapsed(),
                 );
             }
-            let mut members_guard = members.write().await;
+            let mut members_guard = pool.members.write().await;
             let before = members_guard.len();
             members_guard.retain(|member| member.member_id != member_id);
-            metrics.tunnel_pool_resized(before, members_guard.len());
+            pool.resized(before, members_guard.len());
         })
         .abort_handle()
     }
@@ -373,8 +383,7 @@ impl TunnelPool {
             _admission_permit: admission_permit,
             lifecycle,
         });
-        self.metrics
-            .tunnel_pool_resized(before, members_guard.len());
+        self.resized(before, members_guard.len());
         drop(members_guard);
         crate::relay_connection_log::sync_in_context(log_context, || {
             runtime_log::relay_tunnel_connection_accepted(&endpoint_identity);
@@ -458,7 +467,7 @@ impl TunnelPool {
     /// prior pool list.
     pub(crate) async fn take_members(&self) -> Vec<TakenPoolMember> {
         let members = std::mem::take(&mut *self.members.write().await);
-        self.metrics.tunnel_pool_resized(members.len(), 0);
+        self.resized(members.len(), 0);
         members
             .into_iter()
             .map(|member| TakenPoolMember {
@@ -489,7 +498,7 @@ impl TunnelPool {
             .position(|member| Arc::ptr_eq(&member.connection, connection))?;
         let before = members.len();
         let member = members.remove(index);
-        self.metrics.tunnel_pool_resized(before, members.len());
+        self.resized(before, members.len());
         Some(TakenPoolMember {
             endpoint_identity: member.endpoint_identity,
             connection: member.connection,
@@ -567,7 +576,7 @@ impl TunnelPool {
             _admission_permit: admission_permit,
             lifecycle,
         });
-        self.metrics.tunnel_pool_resized(before, members.len());
+        self.resized(before, members.len());
     }
 
     #[cfg(test)]

@@ -18,7 +18,8 @@ use super::*;
 use crate::tunnel::config::{client_transport_config, server_transport_config};
 use crate::tunnel::datagrams::OpenContextError;
 use crate::tunnel::stream::RelayTunnelStream;
-use crate::tunnel::{OpenTunnelStreamError, WithdrawalOutcome};
+use crate::tunnel::{OpenTunnelStreamError, UnconfirmedDrain, WithdrawalOutcome};
+use crate::{OrderlyShutdown, endpoint::run_tunnel};
 
 /// How long an open may wait in these tests.
 const OPEN_DEADLINE: Duration = Duration::from_millis(200);
@@ -53,7 +54,7 @@ const PRODUCTION: Windows = Windows {
     visitors: 56,
 };
 
-async fn pair(windows: Windows) -> (Fixture, RelayTunnel, EndpointTunnel) {
+async fn pair(windows: Windows, timing: TunnelTiming) -> (Fixture, RelayTunnel, EndpointTunnel) {
     let reduce = |mut transport: quinn::TransportConfig| {
         transport.receive_window(windows.connection.into());
         transport.stream_receive_window(windows.stream.into());
@@ -70,15 +71,17 @@ async fn pair(windows: Windows) -> (Fixture, RelayTunnel, EndpointTunnel) {
         .expect("handshake");
     let hostname = relay_hostname();
     let (relay, endpoint) = tokio::join!(
-        RelayTunnel::establish(
+        RelayTunnel::establish_with_timing(
             relay_quic,
             relay_hostname(),
-            RelayRuntimeGeneration::generate()
+            RelayRuntimeGeneration::generate(),
+            timing,
         ),
-        EndpointTunnel::establish(
+        EndpointTunnel::establish_with_timing(
             endpoint_quic,
             &hostname,
-            Arc::new(Semaphore::new(windows.visitors + 8))
+            Arc::new(Semaphore::new(windows.visitors + 8)),
+            timing,
         ),
     );
     (
@@ -215,7 +218,7 @@ struct Recovery {
 }
 
 async fn stall_and_recover(direction: Stalled, windows: Windows) -> Recovery {
-    let (_fixture, relay, mut endpoint) = pair(windows).await;
+    let (_fixture, relay, mut endpoint) = pair(windows, TunnelTiming::default()).await;
     let (remote, mut local) = context(&relay, &endpoint).await;
     let (reverse, mut reverse_remote) = {
         let (remote, local) = context(&relay, &endpoint).await;
@@ -315,6 +318,83 @@ async fn opens_stay_bounded_and_resume_after_the_relay_stops_reading() {
     let recovery = stall_and_recover(Stalled::ToRelay, REDUCED).await;
     // A known limit: `withdraw` shares the full window, so it waits for credit like any stream.
     assert!(recovery.sealed_while_stalled.is_none(), "{recovery:?}");
+}
+
+/// Spend the whole window toward the Endpoint on Visitors the Relay has already finished, so only
+/// the Endpoint's unread bytes are left. Its accept queue holds them unread.
+async fn exhaust_with_finished_visitors(relay: &RelayTunnel, windows: Windows) {
+    let large = windows.stream as usize - 1024;
+    let mut sizes = vec![large; windows.connection as usize / windows.stream as usize];
+    // Small streams spend the rest. The one that blocks takes the last credit, and the few bytes
+    // its reset gives back stay below what Quinn announces.
+    sizes.resize(windows.visitors, 64);
+    for size in sizes {
+        let finished = timeout(Duration::from_millis(500), async {
+            let mut remote = relay.open_tunnel_stream(STEP).await.expect("Visitor");
+            remote.write_all(&vec![7; size]).await.expect("bytes");
+            remote.shutdown().await.expect("Visitor FIN");
+        });
+        if finished.await.is_err() {
+            return;
+        }
+    }
+    panic!("the shared window fills");
+}
+
+/// A pair whose window toward the Endpoint is full while the Relay has no Visitor work left.
+async fn pair_with_blocked_relay_writes() -> (Fixture, RelayTunnel, EndpointTunnel) {
+    let windows = Windows {
+        visitors: 120,
+        ..REDUCED
+    };
+    let (fixture, relay, endpoint) = pair(windows, fast_timing()).await;
+    exhaust_with_finished_visitors(&relay, windows).await;
+    (fixture, relay, endpoint)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_whose_drain_is_blocked_ends_unconfirmed() {
+    let (_fixture, _relay, mut endpoint) = pair_with_blocked_relay_writes().await;
+
+    // `withdraw` reaches the Relay, which is quiescent at once but can send neither `drain` nor
+    // its session close. Its backstop must still look like a lost connection to the Endpoint.
+    let shutdown = OrderlyShutdown::new(Duration::from_secs(60), Duration::ZERO);
+    shutdown.begin_graceful();
+    let mut unread = Vec::new();
+    let begun = Instant::now();
+    let outcome = timeout(
+        STEP,
+        run_tunnel(&mut endpoint, &shutdown, |_, stream| unread.push(stream)),
+    )
+    .await
+    .expect("the backstop bounds the withdrawal");
+
+    assert_eq!(
+        outcome.expect("shutdown ended the run"),
+        Some(WithdrawalOutcome::Unconfirmed(
+            UnconfirmedDrain::ConnectionLost
+        ))
+    );
+    let backstop = fast_timing().post_quiescence_close;
+    assert!(begun.elapsed() >= backstop, "{:?}", begun.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_relay_protocol_close_leaves_a_withdrawal_unconfirmed() {
+    let (_fixture, _relay, endpoint) = pair_with_blocked_relay_writes().await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+
+    // The Relay closes over the Endpoint's own violation. That is no Relay protocol failure.
+    let written = endpoint.write_control_for_test(b"{}\n").await;
+    written.expect("the Relay still reads");
+
+    assert_eq!(
+        timeout(STEP, withdrawal)
+            .await
+            .expect("the close is bounded")
+            .expect("withdrawal task"),
+        WithdrawalOutcome::Unconfirmed(UnconfirmedDrain::ConnectionLost)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

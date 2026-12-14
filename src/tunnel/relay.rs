@@ -589,10 +589,13 @@ async fn serve_connection(
     };
     // A closing session places nothing more, even while its close capsule is in flight.
     shared.seal();
-    // Every exit closes the session, so the control stream's FIN when the writer drops is moot.
     if let Some(reason) = protocol_error {
         session.close(CLOSE_PROTOCOL, reason);
     }
+    // The close capsule needs stream credit, but the FIN from dropping the writer does not. Hold
+    // the writer until the transport ends, or an Endpoint whose window is full sees the control
+    // stream end on a live session. `close` bounds the wait at three RTTs, at least 100 ms.
+    session.closed().await;
 }
 
 /// Write the first snapshot, then the latest snapshot after each change, then `drain` once

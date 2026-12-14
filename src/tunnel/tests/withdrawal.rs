@@ -299,6 +299,19 @@ async fn control_violations_during_withdrawal_are_protocol_failures() {
         .expect("Endpoint closes");
     assert_eq!(session_code(&closed), Some(1), "{closed:?}");
 
+    // Ending the control stream on a live session breaks it too.
+    let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
+    let withdrawal = tokio::spawn(endpoint.withdrawal());
+    assert_eq!(relay.control.read_message().await, ControlMessage::Withdraw);
+    relay.control.send.finish().expect("control FIN");
+    assert_eq!(
+        timeout(STEP, withdrawal)
+            .await
+            .expect("finishes")
+            .expect("task"),
+        WithdrawalOutcome::ProtocolFailure(ProtocolFailure::Relay("control-stream-ended"))
+    );
+
     // No peer acts on a received code: a Relay close with code 1 is connection loss.
     let (mut relay, endpoint) = endpoint_with_raw_relay(&fixture).await;
     let withdrawal = tokio::spawn(endpoint.withdrawal());

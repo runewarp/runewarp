@@ -56,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - `runewarp_relay_tunnels_connected` no longer counts an extra Tunnel while an Endpoint that only calls others is connected. It counts each Tunnel with a live hosting connection once. See [Metrics](docs/metrics.md#relay). ([#586](https://github.com/runewarp/runewarp/pull/586))
+- Graceful Endpoint shutdown no longer logs a Relay protocol failure and exits nonzero when unread Visitor data keeps the Relay from confirming a withdrawal. The withdrawal now ends as unconfirmed, with a warning. The fix is in the Relay. See [Placement withdrawal](docs/protocol.md#placement-withdrawal). ([#587](https://github.com/runewarp/runewarp/pull/587))
 
 ## [0.3.0] - 2026-12-06
 

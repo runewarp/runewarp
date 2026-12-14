@@ -31,9 +31,9 @@ This guide takes an operator from install to verified traffic. It starts with th
 
 ## Concepts
 
-- An **Endpoint** (`runewarp run`) runs next to your **Local backend** and keeps outbound QUIC **Tunnel connections** to one or more Relays. It needs no inbound ports.
-- A **Relay** (`runewarp relay`) runs on a public host. It accepts **Visitor** TLS on TCP 443, reads the SNI, and forwards the still-encrypted stream to an Endpoint authorized for that **Public hostname**.
-- A **Service** (`--service`, or `[[service]]` in `config.toml`) maps Public hostnames (`visitor-hostnames`) to a backend target, `tcp://HOST:PORT`. By default the Service passes the Visitor's TLS through to a backend that serves its own (**TLS passthrough**). `visitor-tls = "terminate"` makes the Endpoint terminate TLS and forward plaintext TCP (**Terminate mode**), for apps that speak plain HTTP.
+- An **Endpoint** can host Services, call another Endpoint's Services or do both. `runewarp run` maintains outbound QUIC **Tunnel connections** to its Relays. `runewarp connect` opens a separate connection for a single TCP flow.
+- A **Relay** (`runewarp relay`) runs on a public host. It routes **Visitor** TLS by Public hostname and forwards encrypted private traffic between authorized Endpoints by key.
+- A **Service** (`--service`, or `[[service]]` in `config.toml`) selects a local backend. Visitors reach a TCP target by Public hostname. Peers reach a TCP or UDP target by Service name. By default the Service passes the Visitor's TLS through to a backend that serves its own (**TLS passthrough**). `visitor-tls = "terminate"` makes the Endpoint terminate TLS and forward plaintext TCP (**Terminate mode**), for apps that speak plain HTTP.
 - A **Peer** is another Endpoint, reached by its exact key through a Relay. A **Forward** (`--forward`, or `[[forward]]`) is a local listener whose connections reach one Service on a peer, and `runewarp connect` carries one connection to it on stdin and stdout. The Relay forwards these flows encrypted and never sees which Service they reach.
 - An **Endpoint identity** is the fingerprint of the Endpoint's public key, `rw1` followed by 58 Bech32m characters. The matching private key stays on the Endpoint host in `identity.key`; the fingerprint is safe to share.
 
@@ -318,7 +318,7 @@ curl https://app.example.com/
 
 Two Endpoints can reach each other's private Services through a Relay without a Public hostname. Say `home` runs SSH and a game server, and `laptop` wants both.
 
-1. **Keys.** Run `runewarp identity show` on each host and note both fingerprints.
+1. **Keys.** Run [`runewarp identity init`](#create-the-endpoint-identity) on each new Endpoint or `runewarp identity show` for an existing key. Note both fingerprints.
 2. **Relay.** Grant `laptop` as a caller on `home`'s Tunnel, with `allow-peers` in `relay.toml` or `--tunnel "$HOME_KEY,allow-peers=$LAPTOP_KEY"`, and reload the Relay. In Managed mode, ask the Control operator to add the grant. `laptop` needs no Tunnel of its own to call.
 3. **Host.** On `home`, name the caller in `[peers]` and give each Service a `name` and its own `allow-peers`, as in [Peers and Forwards](configuration.md#peers-and-forwards). Reload `home`.
 4. **Caller.** On `laptop`, name `home` in `[peers]` (or ask Control to put it in your directory), then either open one connection on demand:
@@ -345,7 +345,7 @@ Things to know:
 - **Loopback listeners.** `localhost` and an omitted host bind both `127.0.0.1` and `[::1]`. Binding another address logs a warning: anyone who reaches that listener uses your Endpoint's rights.
 - **UDP.** A UDP Forward keeps one flow per source address and port and drops it after 60 seconds of silence. Its first message goes out 5 ms after the flow's setup, without waiting for the peer to confirm the flow. If the message still overtakes that setup on the way, the peer drops it, so the application must tolerate losing a first message, as UDP applications generally do. Messages sent before the flow is ready also drop. Nothing is replayed.
 - **Path size.** A link needs each Tunnel connection on its way to carry a 1,251-byte datagram payload whole: a 1,200-byte UDP message inside the link's own QUIC, padded to 1,247 bytes, plus up to 4 bytes of context. See [Path sizes](#path-sizes) for the outer path this takes. On a minimum 1,280-byte IPv6 path, peer links (even SSH-only ones) fail with `too_small` or a timeout while Visitor TCP over the same Tunnel connection keeps working. A link that loses that size later stops taking new flows at once and is retired within about eleven seconds unless the size comes back. See [Size checks](protocol.md#size-checks).
-- **Loss of a Relay.** A flow lives on one link through one Relay. If that Relay goes away, its flows end, and the next connection uses another Relay. Nothing is replayed. A Relay that stops gracefully says so, and new connections move at once. One that is killed or cut off says nothing: connections through a second Relay were answered again after 9 to 13 seconds in our measurements, and after up to 23 with 1% loss. Without a second Relay, and for Visitors on that Relay, it takes over a minute, because an Endpoint only gives up a silent Tunnel connection after 60 seconds.
+- **Loss of a Relay.** A flow lives on one link through one Relay. If that Relay goes away, its flows end, and the next connection uses another Relay. Nothing is replayed. A gracefully stopping Relay refuses new links. An existing link can still carry new flows until its Endpoints learn of the drain. One that is killed or cut off says nothing: connections through a second Relay were answered again after 9 to 13 seconds in our measurements, and after up to 23 with 1% loss. Without a second Relay, and for Visitors on that Relay, it takes over a minute, because an Endpoint only gives up a silent Tunnel connection after 60 seconds.
 - **Long and lossy paths.** Setting up a link takes several round trips. `connect` took about 0.6 seconds with 20 ms to the Relay and back on each side, and 4 to 5 seconds with 200 ms and 1% loss, where 8 of 20 calls missed the five-second limit. A Forward keeps its link, so only its first connection waits. Loss also limits one connection's throughput: to about 1 Mbit/s at 1% loss and 40 ms.
 
 ### Path sizes
@@ -691,7 +691,8 @@ Log lines start with `endpoint ` or `relay `, and most carry `key=value` fields.
 
 Endpoint lines to know:
 
-- `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`: each Service's resolved shape and TLS mode, one line per Service at startup
+- `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`: the route and TLS mode of each Visitor-facing Service at startup
+- `endpoint peers: services=<n> forwards=<n>` counts Services offered to peers and configured Forwards without listing private names, keys or addresses
 - `endpoint ready: relay-address=<addr>`: Static mode's first Tunnel connection is up
 - `endpoint assignment convergence: status=<unconverged|partially-converged|converged>`: Managed mode's progress toward a Tunnel connection to every assigned Relay
 - `endpoint tunnel candidate starting|joined|rejected ...` and `endpoint tunnel handed over: relay-address=<addr>`: replacement connections during Relay restarts or upgrades
@@ -713,7 +714,7 @@ If `readiness-listeners` is set in `relay.toml`, probe those TCP listeners for i
 
 ## Reload the Relay config
 
-On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working, and a removed identity's Tunnel connections close. Connections and Visitors that keep their authorization are untouched. Without `[acme]`, it also re-reads `cert-file` and `key-file`, so a renewed certificate serves new Tunnel handshakes. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`. The Endpoint has its own [reload](#reload-the-endpoint-config). See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes a Static Relay re-read `relay.toml` and apply `[[tunnel]]` changes without a restart: added Tunnels and identities start working. Removing a caller grant ends that caller's links to the affected hosts. The Relay closes a key's connections when the key loses its last role. Unrelated work continues. Without `[acme]`, it also re-reads `cert-file` and `key-file`, so a renewed certificate serves new Tunnel handshakes. Changes to any other key, or an invalid file, are rejected with a WARN line and the running config keeps serving. A Managed Relay ignores `SIGHUP`. The Endpoint has its own [reload](#reload-the-endpoint-config). See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <relay-pid>                     # any Unix host
@@ -743,7 +744,7 @@ The Relay process must be able to read both files. A key handed over with `LoadC
 
 ## Reload the Endpoint config
 
-On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` and `[peers]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors or peers, and a changed `backend`, TLS mode (`visitor-tls`), `visitor-tcp-proxy-protocol`, `cert-file` or `key-file` applies to new Visitor streams and flows. Dropping a caller from `allow-peers` or removing a Service ends its flows at once. Changing the key behind a `[peers]` name applies too, and closes old links first. Any change to `[[forward]]`, including a target, needs a restart and rejects the whole reload. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. With `[acme]`, a reload also starts issuance for a Terminate-mode Service hostname without its own files that it adds, and stops the renewal of one it removes; other hostnames keep their certificates. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams, or goes to the Catch-all Service if one is configured; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so Visitors on them can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
+On Unix, `SIGHUP` makes the Endpoint re-read `config.toml` and apply `[[service]]` and `[peers]` changes without a restart, in Static and Managed mode alike: added Services start receiving Visitors or peers, and a changed `backend` applies to new Visitor streams and peer flows. TLS settings, certificates and `visitor-tcp-proxy-protocol` apply only to Visitor traffic. Dropping a caller from `allow-peers` or removing a Service ends its flows at once. Changing the key behind a `[peers]` name applies too, and closes old links first. Any change to `[[forward]]`, including a target, needs a restart and rejects the whole reload. Every reload reads each Service's `cert-file` and `key-file` again, so renewed certificates at the same paths serve new streams. With `[acme]`, a reload also starts issuance for a Terminate-mode Service hostname without its own files that it adds, and stops the renewal of one it removes; other hostnames keep their certificates. Streams already open finish on the backend and certificate they started with. A removed hostname refuses new streams, or goes to the Catch-all Service if one is configured; its open streams finish. A Static Endpoint also applies `relays`: it dials an added Relay address, leaves a kept one's Tunnel connections alone, and withdraws a removed one's connections gracefully within `graceful-shutdown-duration` so existing Visitors and admitted flows can finish, then closes them. Other Tunnel connections stay up throughout. Changes to any other key, a certificate that fails to load or doesn't cover its Service's hostnames, or an invalid file are rejected with a WARN line, and the running Services keep serving. See [Config reload](configuration.md#config-reload) for what can change.
 
 ```bash
 kill -HUP <endpoint-pid>                  # any Unix host
@@ -761,9 +762,9 @@ An Endpoint in Docker reads a config file only when it is mounted, and Services 
 
 `SIGTERM` or the first `Ctrl-C` starts graceful shutdown; `SIGQUIT` on Unix or a second `Ctrl-C` closes immediately.
 
-- The Relay drops readiness at once, then lets in-flight Visitors finish.
-- The Endpoint withdraws every Tunnel connection from new placement and lets in-flight Visitors finish for up to `graceful-shutdown-duration` (default `60s`). It warns about any connection whose drain was not confirmed, and exits nonzero if a Relay breaks the withdrawal protocol.
-- Connections from peers finish under the same limit. A UDP conversation counts as open until 60 seconds after its last message, so an Endpoint that served one recently can take that long to stop.
+- The Relay drops readiness and stops placing new Visitors and links. Existing links can carry flows until they close or the Relay's grace period ends.
+- The Endpoint withdraws its connections, refuses new flows and closes empty links. It warns about an unconfirmed withdrawal and exits nonzero if a Relay breaks the withdrawal protocol.
+- Both roles give existing Visitors and flows up to `graceful-shutdown-duration` (default `60s`) to finish. A UDP conversation stays open until 60 seconds after its last message, so a recently active Endpoint can take that long to stop.
 
 ## Troubleshooting
 

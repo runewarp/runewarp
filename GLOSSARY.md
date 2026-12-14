@@ -1,6 +1,6 @@
 # Runewarp
 
-Runewarp is a private tunneling system for exposing operator-owned services without moving customer TLS termination onto the public edge. This glossary defines the canonical language for roles, routing, transport, trust, and lifecycle across Runewarp Core.
+Runewarp publishes local Services to Visitors and connects Endpoints privately over shared Tunnels. This glossary defines the canonical language for roles, routing, transport, trust, and lifecycle across Runewarp Core.
 
 ## Roles and components
 
@@ -9,7 +9,7 @@ The open-source Runewarp implementation, distinct from any compatible **Control*
 _Avoid_: control plane, managed service
 
 **Relay**:
-The public Runewarp component that accepts **Visitor** traffic, selects a **Tunnel**, and forwards that traffic, still encrypted, to an **Endpoint instance** over a **Tunnel connection**. It terminates Tunnel connections but never customer TLS.
+The Runewarp component that routes **Visitor** TLS by **Public hostname** and pairs **Tunnel connections** for private **Endpoint links** by identity. It terminates the Tunnel connections while the application traffic stays encrypted.
 _Avoid_: Server, edge proxy, gateway, node
 
 **Relay instance**:
@@ -47,7 +47,7 @@ The **Control**-owned opaque identifier for one **Tunnel** in **Managed mode**, 
 _Avoid_: tunnel UUID, ordinal, tunnel index
 
 **Tunnel pool**:
-The set of live **Tunnel connections** currently available for one **Tunnel** on one **Relay instance**, regardless of which authorized **Endpoint identity** each connection uses.
+The joined **Tunnel connections** hosting for one **Tunnel** on one **Relay instance**. Each member can host Visitors, links or both. A withdrawn member can remain in the pool until close. A caller-only connection never joins the pool.
 _Avoid_: Tunnel, cluster, active Endpoint pool
 
 **Visitor listener**:
@@ -87,7 +87,7 @@ A configured `*.parent.domain` grant that covers exactly one leftmost label unde
 _Avoid_: Catch-all, suffix match, multi-label wildcard
 
 **Authorization snapshot**:
-The immutable Relay-owned set of **Public hostname authorizations** and authorized **Endpoint identities** used together for routing and handshake admission.
+The immutable set of Public hostname, hosting and caller grants the Relay uses for handshake admission, routing and revocation.
 _Avoid_: Tunnel registry, handshake config, routing table
 
 **Relay-authoritative routing**:
@@ -125,7 +125,7 @@ A live authenticated session opened by one **Endpoint instance** to one **Relay 
 _Avoid_: Tunnel, route
 
 **Tunnel control stream**:
-The one stream inside a **Tunnel connection**'s WebTransport session that carries all Tunnel signaling: full state snapshots with the **Relay runtime generation** and any **Replacement hint**, and `drain`, from the **Relay instance**; **Placement withdrawal** from the **Endpoint instance**. The Endpoint opens it first, and the connection lives and dies with it. It never carries configuration.
+The first stream the **Endpoint instance** opens inside a **Tunnel connection**'s WebTransport session. It carries generation snapshots, replacement hints, joins, changes to hosting grants, link setup and retirement, placement withdrawal and drain. The connection lives and dies with this stream. Configuration travels separately.
 _Avoid_: Tunnel event stream, event subscription, association SSE, Managed session
 
 **Relay runtime generation**:
@@ -173,7 +173,7 @@ The per-**Service** option that writes a freshly encoded PROXY protocol v2 heade
 _Avoid_: forwarding the ingress header, global backend emission
 
 **Join**:
-The exchange after a **Tunnel connection**'s first snapshot where the **Endpoint instance** offers what it can host and the **Relay instance** acknowledges the part current grants allow. Nothing is placed on, counted or reported for a connection before it joins.
+The exchange after a **Tunnel connection**'s first snapshot where the **Endpoint instance** offers what it can host and the **Relay instance** acknowledges the part current grants allow. The Relay reserves capacity during admission. Placement and Managed coverage start only after the join.
 _Avoid_: registration, handshake
 
 **Availability**:
@@ -315,7 +315,7 @@ The Managed **Endpoint instance** lifecycle state for a connected **Relay addres
 _Avoid_: drain, local close, cancelled
 
 **Endpoint readiness**:
-The one-shot **Static mode** signal emitted when an **Endpoint instance** establishes its first authenticated **Tunnel connection** to a configured **Relay address**.
+The one-shot **Static mode** signal emitted when an **Endpoint instance** joins its first **Tunnel connection** to a configured **Relay address**.
 _Avoid_: Endpoint assignment convergence, Relay readiness
 
 **HTTP redirect listener**:
@@ -329,19 +329,19 @@ The externally observable ingress-admission signal for one **Relay instance**. W
 _Avoid_: Graceful shutdown, tunnel coverage, health
 
 **Placement withdrawal**:
-The terminal, Endpoint-initiated removal of one **Tunnel connection** from new **Visitor** placement during graceful Endpoint shutdown, or when a **Static mode** config reload removes the connection's **Relay address**. Already-committed **Visitor streams** may finish; it never withdraws the **Endpoint identity** or other connections. Unlike **Retiring**, it cannot be undone.
+The **Endpoint instance** permanently stops new placement on one **Tunnel connection** during graceful shutdown or Static removal of a **Relay address**. It refuses new **Flows**, closes empty **Endpoint links** and lets admitted Flows and committed **Visitor streams** finish within the deadline. Other connections keep their own grants.
 _Avoid_: drain, DRAIN_ACK, disconnect
 
 **Withdrawal quiescence**:
-The state of a withdrawn **Tunnel connection** with no committed **Visitor streams** remaining. Idle **Visitor credit** does not prevent it.
+The point when the **Relay instance** has no Visitor work, pending link reservations or committed link legs left on a withdrawn **Tunnel connection**. It sends `drain` even if the Endpoint still offers idle **Visitor credit**.
 _Avoid_: idle, drained, Reported quiescence
 
 **Managed drain**:
-The one-way, bounded drain **Control** requests from a running Managed **Relay instance**. The Relay instance drops **Relay readiness**, refuses new **Tunnel connections** and Visitor placement, drains in-flight Visitors within its shutdown budget, and keeps running and reporting until terminated.
+A **Control** request for a **Relay instance** to drop readiness and stop accepting new **Tunnel connections**, **Visitor streams** and **Endpoint links**. Existing work has one bounded grace period. The Relay keeps applying authorization and reporting until terminated. It cannot reopen.
 _Avoid_: shutdown, withdrawal, Retiring
 
 **Reported quiescence**:
-A live Managed **Relay instance**'s report in its **Managed state document** that it is in a **Managed drain** with zero in-flight **Visitors**. Open **Tunnel connections** do not prevent reported quiescence.
+A **Managed state document** with `draining: true` and `visitors: 0`. The count includes every in-flight TCP **Visitor** and each leg of every committed **Endpoint link** until retirement. No new work can commit after this report. Open **Tunnel connections** alone do not prevent it.
 _Avoid_: Zero Tunnels, readiness, rollout completion, Withdrawal quiescence
 
 **Infrastructure drain**:
@@ -349,7 +349,7 @@ Graceful process shutdown of a **Relay instance** or **Endpoint instance** initi
 _Avoid_: Retiring, authorization revocation, assignment removal
 
 **Graceful shutdown**:
-The bounded orderly-shutdown lifecycle where a **Relay instance** or **Endpoint instance** stops accepting new work and gives already-placed **Visitor streams** a bounded window to finish before exit.
+The bounded orderly-shutdown lifecycle where a **Relay instance** or **Endpoint instance** stops accepting new work and gives existing **Visitor streams** and **Endpoint links** a bounded window to finish before exit.
 _Avoid_: Crash, readiness, Fast shutdown
 
 **Fast shutdown**:
@@ -373,17 +373,17 @@ _Avoid_: Crash, Graceful shutdown
 - A **Tunnel** authorizes one or more **Endpoint identities**
 - A **Tunnel pool** belongs to exactly one **Tunnel** on one **Relay instance** and contains zero or more live **Tunnel connections** across any of that Tunnel's authorized **Endpoint identities**
 - An **Endpoint** can run as one or more **Endpoint instances**
-- An **Endpoint instance** uses exactly one **Endpoint identity** at a time, while one **Endpoint identity** may be shared by multiple **Endpoint instances** and is authorized by at most one **Tunnel**
-- An **Endpoint instance** dials one or more **Relay addresses** with one primary **Tunnel connection** per address, plus at most one **Candidate Tunnel connection** per address while a **Replacement hint** stands
-- Each **Tunnel connection** belongs to exactly one **Tunnel**, one **Endpoint instance**, and one **Relay instance**
+- An **Endpoint instance** uses one **Endpoint identity**. Several instances may share it. On a Relay the key can host for at most one **Tunnel** and call hosts on any number of Tunnels with explicit **Caller grants**
+- `runewarp run` maintains one primary **Tunnel connection** per assigned **Relay address**, plus at most one **Candidate Tunnel connection** per address during replacement. `runewarp connect` tries one address at a time
+- Each **Tunnel connection** connects one **Endpoint instance** to one **Relay instance**. Only hosting connections belong to a **Tunnel pool**
 - A **Visitor** reaches a **Local backend** only as a **Visitor stream** carried over a **Tunnel connection**
 - A **Peer** reaches a **Local backend** only as a **Flow** on an **Endpoint link**, which joins two **Tunnel connections** on one **Relay instance**
 - An **Endpoint link** reaches exactly one **Endpoint identity** and carries **Flows** for every **Service** of it that admits the caller
 - A **Forward** resolves its **Forward target** through a **Binding** and opens **Flows** to it
 - Every **Flow** needs a **Caller grant** on the host's **Tunnel** and the host **Service**'s own `allow-peers`
 - **Relay-authoritative routing** applies **Public hostname authorization** before **Service hostname matching**
-- A **Service** maps traffic from one or more **Public hostnames** (or, for the **Catch-all Service**, every admitted hostname no other Service matches) to one **Local backend**
-- A **Service** has exactly one **TLS mode**: **TLS passthrough** leaves TLS termination to the **Local backend**, while **Terminate mode** terminates TLS at the **Endpoint instance** using a **Service certificate**
+- A **Service** may serve **Visitors** by **Public hostname**, **Peers** by **Service name**, or both. It has at most one **Service target** per transport
+- A Visitor-facing **Service** has one **TLS mode**. **TLS passthrough** leaves TLS termination to the **Local backend**. **Terminate mode** terminates Visitor TLS at the **Endpoint instance**. Peer flows carry application bytes unchanged
 - Only a **Service** in **Terminate mode** has a **Service certificate**, from **Endpoint ACME** or from its own files
 - **Hostname mirroring** repeats one explicit set of **Public hostnames** across **Tunnels** and **Services**, without requiring one-to-one grouping
 - Every **Visitor stream** carries a **Canonical Visitor TCP tuple**, independent of **Visitor PROXY v2 ingress** and **Backend PROXY v2 emission**
@@ -400,7 +400,7 @@ _Avoid_: Crash, Graceful shutdown
 > **Domain expert:** "No. An **Endpoint** authenticates with an **Endpoint identity**. A party unauthenticated at **Relay** ingress reaching a **Public hostname** is a **Visitor**, even when it uses a local wrapper."
 >
 > **Dev:** "I started a second **Endpoint instance**. Did that create a second **Tunnel connection**?"
-> **Domain expert:** "Yes. Each **Endpoint instance** opens one primary **Tunnel connection** per configured **Relay address**."
+> **Domain expert:** "Yes. Each running daemon maintains its own primary **Tunnel connection** per configured **Relay address**."
 >
 > **Dev:** "Can `relay.example.com` also be a **Public hostname** for an app?"
 > **Domain expert:** "No. That is the **Relay hostname**. Application traffic uses separate **Public hostnames**."
@@ -421,7 +421,7 @@ _Avoid_: Crash, Graceful shutdown
 > **Domain expert:** "Yes. The **Endpoint identity** is the pinned public key. There is no certificate to renew; only key rotation changes it."
 >
 > **Dev:** "What is the difference between **Withdrawal quiescence** and **Reported quiescence**?"
-> **Domain expert:** "**Withdrawal quiescence** means one Endpoint-withdrawn **Tunnel connection** has no committed **Visitor streams** left. **Reported quiescence** means a **Relay instance** in a **Managed drain** reports zero in-flight Visitors in its **Managed state document**."
+> **Domain expert:** "Withdrawal quiescence lets the Relay confirm one connection has finished its Visitor and link work. Reported quiescence tells Control the entire draining Relay instance has reached zero Visitors and zero committed link legs."
 >
 > **Dev:** "If **Relay readiness** fails, did the **Relay instance** crash?"
 > **Domain expert:** "No. **Relay readiness** only controls whether new load-balanced ingress should land there. It drops during **Graceful shutdown**, **Managed drain**, and **Certificate maintenance**."
@@ -447,7 +447,7 @@ _Avoid_: Crash, Graceful shutdown
 - The Relay component and one running process were easy to blur, and "worker" or "node" drifted in for hosts and processes. Resolved: **Relay** is the component, **Relay instance** is one running process, and **Relay runtime generation** distinguishes overlapping incarnations behind one **Relay address**; use "host" for the machine running cooperating Relay instances.
 - The Endpoint component, one running process, and outside callers were easy to blur. Resolved: **Endpoint** is the authenticated Runewarp component carrying an **Endpoint identity**, **Endpoint instance** is one running process, and **Visitor** is an outside party unauthenticated at Relay ingress (including any local wrapper).
 - "Proxy" was overloaded across PROXY protocol v2 headers, live forwarded streams, and external load balancers. Resolved: use **Visitor PROXY v2 ingress** and **Backend PROXY v2 emission** for PROXY protocol v2, and **Visitor stream** instead of "proxy" for a live forwarded connection.
-- "Quiescent" stretched across Endpoint placement withdrawal and Relay Managed drain. Resolved: **Withdrawal quiescence** is per withdrawn **Tunnel connection**; **Reported quiescence** is a Managed **Relay instance** reporting draining with zero in-flight Visitors.
+- "Quiescent" stretched across Endpoint placement withdrawal and Relay Managed drain. Resolved: **Withdrawal quiescence** is per withdrawn **Tunnel connection**; **Reported quiescence** is a Managed **Relay instance** reporting `draining: true` and `visitors: 0` across Visitors and link legs.
 - "Tunnel" blurred the configured routing unit with a live session. Resolved: **Tunnel** is the configured unit, **Tunnel connection** is the live session, **Tunnel pool** is the set of live connections for one Tunnel on one Relay instance, and **Tunnel ID** is the Managed-mode continuity key.
 - "Relay hostname", "Relay address", and "Public hostname" were easy to blur. Resolved: **Relay hostname** names the Relay itself, **Relay address** is the Endpoint-dialed DNS hostname with an optional port (never an IP literal), and **Public hostname** names operator application traffic.
 - "Service" and "Local backend" were used interchangeably. Resolved: **Service** is the Endpoint routing rule in `[[service]]`; **Local backend** is the TCP target it dials.

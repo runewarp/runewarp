@@ -1,6 +1,8 @@
 # Upgrading from v0.3 to v0.4
 
-Runewarp v0.4 renames `runewarp serve` to `runewarp run`, renames each Service's `hostnames` to a required `visitor-hostnames` (`["*"]` for the Catch-all Service), makes `backend` a `tcp://` target URL and replaces `tls-mode` with `visitor-tls`, renames the Relay's `[[tunnel]]` keys and their Managed fields, gives every config key a flag and an environment variable, makes ACME `email` optional, requires fully qualified Public hostnames, writes identity fingerprints as `rw1` Bech32m values, requires hybrid post-quantum key exchange on Tunnel connections and Managed sessions, and adds private TCP and UDP between Endpoints, which changes the Tunnel and Managed contracts.
+Runewarp v0.4 adds private TCP and UDP between Endpoints. The Tunnel and Managed contracts change even if you only serve Visitors. Upgrade Control, Relays and Endpoints together.
+
+For existing public Services, move from `runewarp serve` to `runewarp run`, rename the hostname and TLS keys, and add `tcp://` to backend addresses. Relay grants now use `rw1` fingerprints. The [migration checklist](#migration-checklist) covers the CLI, configuration, identity and transport changes.
 
 This is a hard break. There are no CLI aliases or config compatibility shims. Old commands, flags, keys, and `rwid_` identity values are rejected. Identity keys, default paths, and ACME state carry over unchanged; each identity's fingerprint keeps its key but changes form.
 
@@ -64,7 +66,7 @@ Three `[[service]]` keys change:
 | `tls-mode = "passthrough"`, or no `tls-mode` | `visitor-tls = "passthrough"`, or no `visitor-tls` |
 | `tls-mode = "terminate"` | `visitor-tls = "terminate"` |
 
-So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys, and `visitor-hostnames` is required. A `backend` without a scheme fails with a hint to write `tcp://HOST:PORT`, and a Service that Visitors use accepts only `tcp://`. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
+So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys. Every migrated Visitor Service needs `visitor-hostnames` and a `tcp://` target. A Service that also admits peers can add a `udp://` target. A peer-only Service omits `visitor-hostnames` and needs `name` and `allow-peers`. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
 
 ### Tunnels (`relay.toml`)
 
@@ -75,7 +77,7 @@ Two `[[tunnel]]` keys are renamed:
 | `hostnames` | `visitor-hostnames` |
 | `authorized-identities` | `allow-hosts` |
 
-The old keys fail as unknown keys. Requiredness, validation, uniqueness across Tunnels, and live `SIGHUP` reload are unchanged, as are `http-redirect`, `visitor-networks`, and every other `relay.toml` key. `--tunnel` items and `RUNEWARP_RELAY_TUNNELS` keep their `HOST[,HOST...]=IDENTITY[,IDENTITY...]` shape: the hostnames are `visitor-hostnames` and the identities `allow-hosts`. `"*"` is rejected in both keys: `allow-hosts` must name each hosting identity, and `*` grants nothing on the Relay.
+The old keys fail as unknown keys. Every Tunnel needs `allow-hosts`. Keep `visitor-hostnames` for public ingress. A peer-only Tunnel omits it, requires `allow-peers` and cannot set `http-redirect` or `visitor-networks`. Hosting keys remain unique across Tunnels. A caller key can appear on several Tunnels. Grants reload on `SIGHUP`. Visitor-facing `--tunnel` items and `RUNEWARP_RELAY_TUNNELS` keep their `HOST[,HOST...]=IDENTITY[,IDENTITY...]` shape: the hostnames are `visitor-hostnames` and the identities `allow-hosts`. `"*"` is rejected in both keys: `allow-hosts` must name each hosting identity, and `*` grants nothing on the Relay.
 
 ### Fully qualified Public hostnames
 
@@ -128,8 +130,9 @@ Keys and default paths are unchanged. What changed is first start:
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
 - Control must check and send `runewarp-contract: 1` (see [Tunnel and Managed contracts](#tunnel-and-managed-contracts)), so one events endpoint cannot serve both versions.
-- Relay input fields are renamed in place within `/v1/`: `tunnels[].hostnames` to `tunnels[].visitor_hostnames` and `tunnels[].authorized_identities` to `tunnels[].allow_hosts`, with the same requiredness and caps. A v0.4 Relay skips the old names like any unknown field, so a snapshot with only them is `Rejected` as missing the new ones. `tunnels[].visitor_hostnames` may be left out of a Tunnel that has `allow_peers`, the new list of callers. Managed limit labels in logs follow: `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total`, and `allow-hosts-per-tunnel`, with the same numbers.
-- The Endpoint's state document changes shape. Each Relay address in `relays` now holds an object with `joined`, `visitor` and `peer` arrays instead of one array (see [Endpoint state](managed.md)).
+- In `/v1/` Relay input, rename `tunnels[].authorized_identities` to `tunnels[].allow_hosts` for every Tunnel and `tunnels[].hostnames` to `tunnels[].visitor_hostnames` for Visitor ingress. Only a Tunnel with `allow_peers` can omit `visitor_hostnames`. Core skips the old names as unknown fields. The [limits](managed.md#input-and-reporting-limits) on hostnames and hosting identities are unchanged. Log labels use `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total` and `allow-hosts-per-tunnel`.
+- The Endpoint's state document changes shape. Each Relay address in `relays` now holds an object with `joined`, `visitor` and `peer` arrays instead of one array (see [Managed state documents](managed.md#managed-state-documents)).
+- In Relay state, `tunnels` counts hosting members only. `visitors` counts TCP Visitors and both legs of each committed Endpoint link. Wait for `draining: true` and `visitors: 0` before treating a Relay as drained.
 - Endpoint input may carry `peers`, a directory of peer names. Control keeps several sessions under one identity apart by session ID, because each `runewarp connect` opens its own.
 - Relay input `visitor_hostnames` entries must be fully qualified. A single-label entry makes the input `Rejected`, and the Relay keeps its prior authorization.
 - Relay input `allow_hosts` entries must be `rw1` values. An `rwid_` entry makes the input `Rejected`. See [Identity fingerprints](#identity-fingerprints).
@@ -291,10 +294,10 @@ services:
 1. Stop every v0.3 Relay and Endpoint in the set. Check that none is left, including one that has lost its connection to Control: a v0.3 Relay that is still running keeps serving the last policy it got, and nothing you publish from v0.4 Control reaches it. If you can't reach a host, block its traffic.
 2. In Managed mode, review the hostnames, identities and caller grants Control will publish, then upgrade Control.
 3. Install v0.4 on all of them and start the Relays, then the Endpoints.
-4. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` line per Service (or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`), with the TLS mode you meant, and an `endpoint config: from environment: ...` line only if you meant to set variables.
+4. Check the Endpoint's startup log: one `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` line per Visitor-facing Service (or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`), with the TLS mode you meant, and an `endpoint config: from environment: ...` line only if you meant to set variables.
 5. Wait for `endpoint ready: relay-address=<addr>` (Static) or `endpoint assignment convergence: status=converged` (Managed).
-6. In Managed mode, check in Control that every Relay and Endpoint has a fresh session and reports the revision you published, and that each Tunnel reports at least one host. A `Rejected` snapshot means the participant still runs its earlier policy, so it never counts as a revocation.
-7. Send a request to each Public hostname, such as `curl https://app.example.com/`.
+6. In Managed mode, check in Control that every Relay and Endpoint has a fresh session and reports the revision you published, and that each Tunnel you expect to serve has a joined host for the intended role. Check `visitor` for public ingress and `peer` for private links. A caller-only `joined` report proves neither. A `Rejected` snapshot means the participant still runs its earlier policy, so it never counts as a revocation.
+7. Send a request to each Public hostname, such as `curl https://app.example.com/`. If you enabled private access, test it separately from an authorized caller using [Reach a peer](usage.md#reach-a-peer).
 
 ## Migration checklist
 
@@ -305,8 +308,8 @@ services:
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
 - [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`
 - [ ] `identity ... --key` replaced with `--identity-key`
-- [ ] Every `[[service]]` uses `visitor-hostnames` (`["*"]` for the Catch-all), its `backend` starts with `tcp://`, and `tls-mode = X` became `visitor-tls = X`; every `--service` item starts with hostnames or `*=`
-- [ ] Every `[[tunnel]]` uses `visitor-hostnames` and `allow-hosts`, and Control sends `tunnels[].visitor_hostnames` and `tunnels[].allow_hosts` (Managed mode)
+- [ ] Each migrated Visitor Service has `visitor-hostnames` (`["*"]` for the Catch-all), a `tcp://` target and `visitor-tls` in place of `tls-mode`
+- [ ] Every Tunnel has `allow-hosts` and at least one of `visitor-hostnames` and `allow-peers`. Control sends the corresponding `allow_hosts`, `visitor_hostnames` and `allow_peers` fields in Managed mode
 - [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels (the Catch-all `"*"` is not a Public hostname)
 - [ ] Every `rwid_` identity, in `relay.toml`, `--tunnel` items, `RUNEWARP_RELAY_TUNNELS`, and Control's Relay input, is replaced with its `rw1` value from `runewarp identity show`
 - [ ] No `email = ""` in `[acme]`; the host has a system CA bundle for Endpoint ACME

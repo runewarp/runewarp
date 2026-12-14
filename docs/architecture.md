@@ -7,11 +7,11 @@ Runewarp keeps public ingress simple: the Relay routes encrypted traffic to an E
 | Concern | Runewarp design |
 | --- | --- |
 | Public traffic | TLS passthrough by default; the public edge does not terminate customer TLS |
-| Visitor addresses | Direct sockets or trusted PROXY v2 ingress become one canonical TCP tuple carried on every Tunnel stream |
+| Visitor addresses | Direct sockets or trusted PROXY v2 ingress become one canonical TCP tuple carried on every Visitor stream |
 | Routing authority | The **Relay** selects the **Tunnel** from the current **Authorization snapshot** |
 | **Endpoint instance behavior** | The **Endpoint instance** selects a **Service** locally and either forwards TLS bytes to a TLS-terminating **Local backend** (**TLS passthrough**) or terminates TLS itself before proxying plaintext to the **Local backend** (**Terminate mode**) |
-| Private traffic | Forwards and `runewarp connect` carry TCP and UDP between two Endpoints inside an encrypted **Endpoint link** the Relay forwards but cannot read |
-| Tunnel transport | One long-lived HTTP/3 over QUIC/TLS **Tunnel connection** per effective **Relay address** |
+| Private traffic | A Forward carries TCP or UDP. `runewarp connect` carries one TCP flow. Both use an encrypted **Endpoint link** that hides the Service name and application bytes from the Relay |
+| Tunnel transport | One WebTransport session per **Tunnel connection**. A daemon maintains one primary connection per assigned **Relay address** |
 | Trust model | Relay certificate validation plus pinned **Endpoint identity** authentication |
 | Process lifecycle | Separate Endpoint and Relay role runtimes own preparation, static/Managed construction, ACME, shutdown, fatal propagation, and teardown |
 
@@ -94,7 +94,7 @@ In passthrough mode, the forwarded byte stream stays encrypted until the local b
 
 Runewarp keeps public routing authority on the Relay:
 
-- every static Relay `[[tunnel]]` entry lists explicit `visitor-hostnames`, each exact or a single-label wildcard such as `*.preview.example.com`; Managed mode receives the same authorization from Control
+- each Static Relay `[[tunnel]]` serving Visitors lists explicit `visitor-hostnames`, each exact or a single-label wildcard such as `*.preview.example.com`; Managed mode receives the same authorization from Control
 - the Relay routes only those hostnames into a **Tunnel**
 - the Endpoint does not register hostnames with the Relay
 - identical hostname entries are rejected within Relay **Tunnels** and within Endpoint **Services**; an exact entry under a wildcard is allowed and always wins, so every hostname still routes through exactly one Tunnel ([ADR 0012](adr/0012-single-label-wildcard-public-hostname-authorization.md))
@@ -109,7 +109,7 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 | **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with `visitor-hostnames = ["*"]` | One backend should receive every hostname the Relay already authorized for that Tunnel |
 | **Named Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with `visitor-hostnames = ["*"]` beside `[[service]]` blocks that list hostnames | Some hostnames need their own Services, and one passthrough backend should receive the rest |
 
-Every shape still uses Relay-authoritative routing for public ingress.
+These shapes describe public ingress. Peer-only Tunnels and Services can coexist with any of them and omit `visitor-hostnames`.
 
 ## Data path
 
@@ -120,7 +120,7 @@ Every shape still uses Relay-authoritative routing for public ingress.
 3. The Relay buffers enough of the ClientHello to extract SNI.
 4. The Relay rejects non-TLS traffic, missing-SNI traffic, and non-ACME application traffic addressed to the **Relay hostname**.
 5. The Relay selects a **Tunnel** by **Public hostname**, exact entry before wildcard. If no Tunnel owns it, or if the winning Tunnel sets **Visitor networks** and the canonical Visitor source IP does not match, the Relay sends a best-effort fatal TLS `unrecognized_name(112)` alert under the Visitor's pre-routing admission and a bounded deadline, then closes the connection, before checking for an active Tunnel connection.
-6. If that Tunnel has no active **Tunnel connection**, the Relay drops the connection.
+6. If that Tunnel has no joined connection eligible to host Visitors, the Relay drops the connection.
 7. Otherwise, one Tunnel-framing module writes the canonical Visitor tuple followed by the original encrypted bytes over the selected Tunnel connection.
 8. The receiving **Endpoint instance** crosses the same framing seam to validate and consume the tuple before re-reading the forwarded ClientHello, selecting a **Service**, and connecting to the **Local backend**.
 9. If no Endpoint Service matches, the Endpoint writes the same best-effort `unrecognized_name(112)` alert into the Tunnel stream and finishes it, and the Relay forwards it to the Visitor, so a Visitor sees the same rejection as in step 5.
@@ -142,15 +142,18 @@ Every Tunnel connection uses ordinary HTTP/3 with ALPN `h3`, required pinned-ide
 
 The `tunnel` module uses the published `web-transport-quinn` crate ([ADR 0017](adr/0017-web-transport-quinn-stack.md)), pinned exactly, on a caller-built `quinn::Connection`, so Runewarp keeps its own endpoint, socket, rustls configuration and credit controller. Core reads and paces the session's datagrams itself. The session carries Visitor bytes as raw bidirectional streams. Both peers bound CONNECT header sections at 16 KiB and use a 64 MiB connection receive window with a 1,250,000-byte stream receive window; see [security](security.md#tunnel-http3-boundary).
 
-Relay graceful shutdown seals placement on all connections and lets placed streams finish within the configured deadline. FIN maps to half-close; errors and aborted writes reset streams. No peer acts on a received close or reset code. Both peers require the in-session control stream; operators must upgrade Endpoints and Relays together. Old `runewarp/1` binaries remain incompatible.
+The Relay holds the establishment permit through CONNECT, the control stream, the first snapshot and the [join](protocol.md#joining). A joined connection consumes a session slot. Only a host enters its Tunnel pool. A caller-only connection can open links under its grants without receiving Visitor credit or hosting links.
 
-On the Relay, establishment accepts the CONNECT and the control stream under one deadline, after which the Relay registers the connection. One owned task per connection then writes the latest snapshot, reads the control stream, seals placement on shutdown, commits withdrawal, queues `drain` when local Visitor work ends, runs the withdrawal backstop close, and resets any later Endpoint stream. Pending Visitor opens and active Visitor streams count as local work. After `drain`, the Relay keeps the session until the Endpoint releases its remaining Visitor leases and closes the session: a locally enqueued FIN alone cannot prove that the Endpoint consumed the tail. Both phases share the original graceful deadline. Revocation and deadline expiry close the whole connection immediately.
+The Relay and Endpoint keep the control stream open for the connection's lifetime. A protocol error closes the session with code 1. The address worker handles reconnection. FIN on a Visitor stream ends one direction, while errors and aborted writes reset streams.
 
-On the Endpoint, owned tasks follow the control stream and jointly accept Visitors, read each stream's kind, replenish permit-backed credit and observe the session. A control-stream failure on either peer closes the whole connection with session code 1; the existing address worker owns reconnect.
+The two sides stop work differently.
 
-Graceful Endpoint shutdown runs the other direction. The Address controller shares one Endpoint-instance shutdown mode and deadline with every address worker. Each connection's run withdraws its connection by sending `withdraw` while still accepting Visitors the Relay committed first. The Relay serializes withdrawal with Visitor stream commitment, counts pending opens and active Visitor streams for quiescence, sends `drain` once they end, and owns a fixed backstop close. A withdrawal protocol failure becomes an address-worker failure, so the controller preserves the first one as the process error without escalating the other drains.
+- **Endpoint withdrawal** applies to one connection. The Endpoint refuses new flows, retires empty links and sends `withdraw`. The Relay seals placement and sends `drain` when Visitor work, pending link reservations and committed link legs have ended. All withdrawing connections share one shutdown deadline. A protocol failure on one connection leaves the others draining.
+- **Relay drain** seals new Visitor and link placement across the Relay. An existing link can still carry new flows until its Endpoints learn of the drain. The Relay sends `drain` separately as each connection finishes its work. The Endpoint waits for local Visitor leases so bytes in flight reach their handlers. The Relay enforces one deadline across all connections.
 
-A replacement hint moves an address to another Relay instance without migrating streams. The address worker keeps at most one candidate Tunnel connection beside the primary. The candidate binds a fresh QUIC socket and runs the production attempt, but the Endpoint side of the Tunnel module checks the first snapshot against the hinted generation, so a candidate that reached the wrong runtime closes before it holds credit. A validated candidate offers credit only once the worker starts its run, so one dropped at join time never holds a Visitor. It then joins as a second active connection. Nothing withdraws the old one: it leaves when its runtime drains it or the connection is lost, and the joined connection takes over as primary without a reconnect. The primary's hint watch stops when its control stream ends, so the worker needs no control-stream knowledge. Endpoint assignment convergence and Endpoint readiness stay per address and ignore candidates. [`protocol.md`](protocol.md#candidate-tunnel-connections) owns the full lifecycle.
+In either case, revoking a grant still ends the affected work immediately. See [placement withdrawal](protocol.md#placement-withdrawal) and [stream lifecycle](protocol.md#stream-lifecycle).
+
+A replacement hint moves an address to another Relay instance without migrating streams. The address worker keeps at most one candidate Tunnel connection beside the primary. The candidate binds a fresh QUIC socket and runs the production attempt, but the Endpoint side of the Tunnel module checks the first snapshot against the hinted generation, so a candidate that reached the wrong runtime closes before it holds credit. A validated candidate joins as a second active connection. It can offer Visitor credit only after the worker confirms the hint and the Relay grants the Visitor role. Nothing withdraws the old one: it leaves when its runtime drains it or the connection is lost, and the joined connection takes over as primary without a reconnect. The primary's hint watch stops when its control stream ends, so the worker needs no control-stream knowledge. Endpoint assignment convergence and Endpoint readiness stay per address and ignore candidates. [`protocol.md`](protocol.md#candidate-tunnel-connections) owns the full lifecycle.
 
 The credit controller serializes the target update `held → 0 → held` under its state mutex and restores the configured limit to active plus idle permits before returning. The temporary lower target forces Quinn's batched MAX_STREAMS advertisement without granting a target above held permits. Quinn's own locks are separate for each call, so transport completions can interleave. Previously sent credit is irrevocable; the Endpoint tries the budget once on an arrival without idle credit, then resets and stops it before handler work if exhausted. At budget exhaustion, a replacement can reach this guard while the previous handler still retains a finished stream, including under production scheduling. The two stream halves retain the permit until both transport handles drop, lowering the target before the final half releases its handles. [ADR 0007](adr/0007-webtransport-visitor-streams.md) records the API dependency and interleaving argument.
 
@@ -211,9 +214,9 @@ Links share the Tunnel connection with Visitors. Their packets are QUIC datagram
 
 The Endpoint validates the Relay certificate through typed system trust or an exclusive CA bundle. Exclusive-CA attempts do not load or combine system roots. The Relay authenticates a pinned **Endpoint identity** from the Endpoint's ECDSA P-256 public key alone. The Endpoint builds its certificate in memory from its one key file on each attempt, and the Relay ignores every certificate field except the public key ([ADR 0009](adr/0009-identity-is-a-pinned-public-key.md)).
 
-In **Static mode**, the Relay loads its **Authorization snapshot** from `[[tunnel]]` at startup and replaces it on each `SIGHUP` [config reload](configuration.md#config-reload), and the Endpoint starts one address worker per configured **Relay address**, with 1 to 256 addresses after CLI overrides. In **Managed mode**, Control replaces the same complete authorization or assignment inputs. Relay replacement commits routing and handshake admission together (see [Live authorization replacement](#live-authorization-replacement)); Endpoint replacement adds, Retires, or re-adopts address workers without duplicate dialing. Managed assignments allow 0 to 256 Relay addresses; the shared production ceiling bounds assigned-address fanout in both modes.
+In **Static mode**, the Relay loads its **Authorization snapshot** from `[[tunnel]]` at startup and replaces it on each `SIGHUP` [config reload](configuration.md#config-reload), and `runewarp run` starts one address worker per configured **Relay address**, with 1 to 256 addresses after CLI overrides. In **Managed mode**, Control replaces the same complete authorization or assignment inputs. Relay replacement commits routing and handshake admission together (see [Live authorization replacement](#live-authorization-replacement)); Endpoint replacement adds, Retires, or re-adopts address workers without duplicate dialing. Managed assignments allow 0 to 256 Relay addresses; the shared production ceiling bounds assigned-address fanout in both modes.
 
-Static and Managed Endpoint address workers cross the same production Tunnel-connection-attempt module. That module owns ordered DNS selection, per-attempt trust and Endpoint-identity reload, QUIC establishment, the WebTransport session and control-stream gate, typed attempt and connection-end classification, and lifecycle reporting context. DNS is its only internal seam: the runtime uses the system resolver and deterministic tests use scripted results. The Address worker remains the sole owner of retry jitter, delay reporting, waiting, and reset.
+Static and Managed Endpoint address workers cross the same production Tunnel-connection-attempt module. That module owns ordered DNS selection, per-attempt trust and Endpoint-identity reload, QUIC establishment, the WebTransport session and join, typed attempt and connection-end classification, and lifecycle reporting context. DNS is its only internal seam: the runtime uses the system resolver and deterministic tests use scripted results. The Address worker remains the sole owner of retry jitter, delay reporting, waiting, and reset.
 
 Each Managed runtime maintains one mutually authenticated HTTP/2 **Managed session**. Its successful downlink supplies a Control-issued UUIDv7 incarnation in `runewarp-session-id`, validated before snapshot acceptance and echoed on every state PUT. Reconnect replaces the incarnation while preserving last-applied input in memory. The full apply, readiness, convergence, Retiring, Control-loss, and drain contract is in [`managed.md`](managed.md).
 
@@ -223,7 +226,7 @@ A Managed apply and a Static config reload run one Relay commit. The candidate i
 
 - closes every Tunnel connection of an Endpoint identity that keeps no role, neither hosting nor calling, with `authorization revoked`; that identity's new handshakes are refused. An identity that keeps one role keeps its connections and loses only the other role's work
 - stops pending link setups and detaches committed links whose caller grant is gone, in the same step
-- rebuilds the Tunnel pools and moves every surviving connection into the pool its Endpoint identity maps to. Managed pools are rematched by **Tunnel ID**; Static Tunnels have no ID, so every Static pool is new. A moved connection keeps its live Visitors, load, admission permit and lifecycle, but its pool's round-robin position and member numbering restart
+- rebuilds the Tunnel pools and moves surviving hosts into the pools their Endpoint identities map to. Connections with only a caller grant stay outside the pools. Managed pools are rematched by **Tunnel ID**; Static Tunnels have no ID, so every Static pool is new. A moved connection keeps its live Visitors, load, admission permit and lifecycle, but its pool's round-robin position and member numbering restart
 - resets a placed Visitor stream only when its concrete Public hostname no longer maps to the Tunnel of the Endpoint identity serving it, or its canonical source falls outside that Tunnel's `visitor-networks`. Exact entries win over wildcards in both directions ([ADR 0012](adr/0012-single-label-wildcard-public-hostname-authorization.md)): adding an exact hostname under a wildcard moves only that hostname's streams, removing it moves them back to the wildcard's Tunnel, and an exact-match Tunnel with no live connection never falls back to the wildcard. A change to `http-redirect` alone touches no connection or stream
 - keeps a merged pool's connections even when they exceed the per-Tunnel connection limit; new registrations for that Tunnel are refused until it is back under the limit
 
@@ -237,13 +240,15 @@ Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and h
 
 - a stream open before the swap finishes on its old Service: its backend, TLS mode, `visitor-tcp-proxy-protocol` setting and Terminate-mode certificate
 - a stream accepted after the swap selects its Service from the new snapshot, so a removed hostname is rejected as `no_service`
-- a reload never resets a stream; Tunnel connections, their Visitor credit and the stream budget are untouched, except for Static Relay addresses as below
+- a Service reload lets existing Visitor streams finish. A change to the roles the Endpoint offers triggers a fresh join before the Relay places newly offered work
+
+Peer flows follow [Service access rules](configuration.md#endpoint-reload). Removing a caller, Service or transport ends affected flows immediately. Changing only a backend leaves established flows on the old backend.
 
 A Static Endpoint's reload also replaces its configured Relay addresses through the address controller, in the same apply as the Services snapshot. The controller adds and retires workers by address, as a Managed assignment does, but without its convergence acknowledgement:
 
 - a kept address keeps its worker and Tunnel connections
 - an added address starts a worker that dials it
-- a removed address's worker stops dialing and withdraws each live Tunnel connection from placement, as graceful shutdown does, under a deadline of `graceful-shutdown-duration` from the reload: the Relay places no new Visitors on it, Visitors it already placed finish, and the connection closes once they have or the deadline passes. A Fast shutdown during the withdrawal closes it at once
+- a removed address's worker stops dialing and withdraws each live Tunnel connection. Committed Visitors and admitted flows can finish within `graceful-shutdown-duration` from the reload. Fast shutdown closes the connections immediately
 - adding a removed address back while it is still withdrawing starts a fresh worker beside the withdrawing one, since a withdrawal cannot be undone
 
 A Managed Endpoint takes its Relay addresses from Control, so a reload never changes them.
@@ -259,16 +264,16 @@ Relay ACME installs ordinary-serving and TCP challenge resolver wrappers at init
 - Visitor intake, QUIC handshakes, Relay ACME challenge handshakes, stream opening, active streams, and Endpoint stream handlers are bounded; overload rejects the newest work
 - the Relay serves its Visitor and Tunnel listeners fairly, and its finished intake and handshake tasks are removed while it runs
 - each effective **Relay address** has an independent connection and retry lifecycle, so one failure does not tear down healthy connections to other addresses
-- an Endpoint resolves every address for each **Relay hostname**, deduplicates and interleaves address families starting with the first answer's family, rotates the start position within each family on retries, and races at most two QUIC handshakes at a time (250 ms stagger, 10 s overall budget) over family-specific UDP sockets (`IPV6_V6ONLY` on IPv6) with no cached family preference; Managed replacement candidates walk the candidate list in order through the generation check without racing
-- a **Tunnel** remains available while one authenticated **Tunnel connection** is live; pooled connections use least-active placement with round-robin tie-breaking
+- the daemon resolves every address for each **Relay hostname**, deduplicates and interleaves address families starting with the first answer's family, rotates the start position within each family on retries, and races at most two QUIC handshakes at a time (250 ms stagger, 10 s overall budget) over family-specific UDP sockets (`IPV6_V6ONLY` on IPv6) with no cached family preference; Managed replacement candidates walk the candidate list in order through the generation check without racing
+- availability depends on the requested work. Visitor placement needs a joined member accepting Visitors. Private calls need an eligible peer host for the exact key. A live caller-only connection provides neither
 - a placed stream stays on its selected **Tunnel connection** and is never migrated
 - Static and Managed modes are mutually exclusive startup shapes; switching requires configuration replacement and process restart
-- Static Endpoints emit a one-shot **Endpoint readiness** signal; Managed Endpoints report **Endpoint assignment convergence** instead
+- a Static daemon emits **Endpoint readiness** once, on its first join. A Managed daemon reports **Endpoint assignment convergence**. A managed `runewarp connect` reports its own session without waiting for convergence
 - optional **Relay readiness** reports ingress admission only, not Tunnel coverage or application health
 - optional Prometheus [metrics](metrics.md) are per runtime, read only atomics on scrape, and never gate serving: a metrics bind failure only disables metrics
 - optional OTLP [traces](traces.md) are per process: spans go to a bounded queue that drops when full, a background thread exports them, and the log formatter never sees them, so trace export never gates serving or changes text log lines; JSON lines inside a sampled span add only its `trace_id` and `span_id` (see [traces](traces.md#logs))
-- orderly shutdown stops new work before closing all active **Tunnel connections**; graceful shutdown offers a bounded opportunity for completion without guaranteeing it, while fast shutdown skips that longer window
-- TLS passthrough remains the default; plain HTTP backends require Terminate mode
+- graceful shutdown seals placement and gives existing work a bounded opportunity to finish. Fast shutdown closes the connections immediately
+- Visitor TLS passes through by default. Public ingress to plain HTTP backends requires Terminate mode
 - the opt-in HTTP redirect listener is the only plaintext Relay listener for Visitors; it redirects authorized Public hostnames whose Tunnel has `http-redirect` on to HTTPS from the current Authorization snapshot, never forwards through a Tunnel, and stops at once on shutdown or drain ([ADR 0013](adr/0013-relay-http-redirects-are-local-only.md))
 
 [`protocol.md`](protocol.md) is canonical for exact wire ordering, limits, deadlines, retry, placement, and shutdown behavior. [`managed.md`](managed.md) owns Managed-session limits and reconciliation behavior.

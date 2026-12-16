@@ -55,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `runewarp connect` no longer prints `runtime failure already logged` when SSH hangs up its `ProxyCommand`. ([#592](https://github.com/runewarp/runewarp/pull/592))
 - Endpoints reconnect to a Relay that was killed and restarted as soon as it answers, instead of waiting up to 60 seconds for the old Tunnel connection to time out. Each Relay now keeps its QUIC transport keys in `relay-transport.key` in its data directory, created on first start, and refuses to start when it can't read or create the file, so the data directory must be writable on first start. Never copy the file between Relays. Library embedders pass `RelayBindConfig` a `transport_keys`. See [Relay transport keys](docs/security.md#relay-transport-keys). ([#588](https://github.com/runewarp/runewarp/pull/588))
 - `runewarp_relay_tunnels_connected` no longer counts an extra Tunnel while an Endpoint that only calls others is connected. It counts each Tunnel with a live hosting connection once. See [Metrics](docs/metrics.md#relay). ([#586](https://github.com/runewarp/runewarp/pull/586))
 - Graceful Endpoint shutdown no longer logs a Relay protocol failure and exits nonzero when unread Visitor data keeps the Relay from confirming a withdrawal. The withdrawal now ends as unconfirmed, with a warning. The fix is in the Relay. See [Placement withdrawal](docs/protocol.md#placement-withdrawal). ([#587](https://github.com/runewarp/runewarp/pull/587))

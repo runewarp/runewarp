@@ -124,7 +124,7 @@ pub(crate) async fn connect(config: Option<PathBuf>, command: cli::ConnectArgs) 
                 runewarp::runtime_log::EventLevel::Info,
                 &error.to_string(),
             );
-            Box::new(LoggedRuntimeError).into()
+            Box::new(LoggedRuntimeError)
         }
         error => logged_runtime_failure(Box::new(error)),
     })

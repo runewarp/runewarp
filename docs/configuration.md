@@ -284,7 +284,7 @@ Each row lists the key's [flag and environment variable](#flags-and-environment-
 
 | Key | Flag | Environment | Required | Notes |
 | --- | --- | --- | --- | --- |
-| `log-level` | `--log-level` | `RUNEWARP_LOG_LEVEL` / `RUNEWARP_RELAY_LOG_LEVEL` | no | Runtime stderr log level: `off`, `error`, `warn`, `info`, `debug`, `trace`. Defaults to `"info"`. `trace` currently behaves the same as `debug`. |
+| `log-level` | `--log-level` | `RUNEWARP_LOG_LEVEL` / `RUNEWARP_RELAY_LOG_LEVEL` | no | Runtime stderr log level: `off`, `error`, `warn`, `info`, `debug`, `trace`. Defaults to `"info"` for `run` and `relay`, and `"error"` for `connect`. `trace` currently behaves the same as `debug`. |
 | `log-format` | `--log-format` | `RUNEWARP_LOG_FORMAT` / `RUNEWARP_RELAY_LOG_FORMAT` | no | Runtime stderr log line format: `text` or `json`. Defaults to `"text"`. |
 | `otlp-traces-endpoint` | `--otlp-traces-endpoint` | `RUNEWARP_OTLP_TRACES_ENDPOINT` / `RUNEWARP_RELAY_OTLP_TRACES_ENDPOINT` | no | OTLP/HTTP protobuf URL (`http` or `https`) for span export. Unset exports nothing. Empty or `/` path appends `/v1/traces`. Credentials in the URL are rejected. See [traces](traces.md). |
 | `trace-sample-ratio` | `--trace-sample-ratio` | `RUNEWARP_TRACE_SAMPLE_RATIO` / `RUNEWARP_RELAY_TRACE_SAMPLE_RATIO` | no | Parent-based sampling ratio in `0.0..=1.0`. Defaults to `1.0`. Requires `otlp-traces-endpoint`. |

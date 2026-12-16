@@ -243,7 +243,8 @@ class HomebrewTest < Minitest::Test
 
       assert_equal(:bootstrapped, result[:status])
       assert_equal("main", git_out(clone, "rev-parse", "--abbrev-ref", "HEAD"))
-      assert_equal("Runewarp Maintainers <maintainers@runewarp.com>", git_out(clone, "log", "-1", "--format=%an <%ae>"))
+      assert_equal("runewarp[bot] <365396603+runewarp[bot]@users.noreply.github.com>", git_out(clone, "log", "-1", "--format=%an <%ae>"))
+      assert_equal("runewarp[bot] <365396603+runewarp[bot]@users.noreply.github.com>", git_out(clone, "log", "-1", "--format=%cn <%ce>"))
       assert_equal(EXPECTED_STABLE_FORMULA, File.read(File.join(clone, "Formula", "runewarp.rb"), encoding: "utf-8"))
       assert(File.file?(File.join(clone, "README.md")))
       assert_equal(git_out(clone, "rev-parse", "HEAD"), git_out(bare, "rev-parse", "refs/heads/main"))
@@ -535,8 +536,8 @@ class HomebrewTest < Minitest::Test
       remote_sha = git_out(bare, "rev-parse", "refs/heads/main")
 
       File.write(File.join(clone, "README.md"), "# Local unpushed edit\n", encoding: "utf-8")
-      system("git", "-C", clone, "-c", "user.name=Runewarp Maintainers", "-c", "user.email=maintainers@runewarp.com", "add", "README.md", exception: true)
-      system("git", "-C", clone, "-c", "user.name=Runewarp Maintainers", "-c", "user.email=maintainers@runewarp.com", "commit", "-q", "-m", "Unrelated README edit", exception: true)
+      system("git", "-C", clone, "-c", "user.name=runewarp[bot]", "-c", "user.email=365396603+runewarp[bot]@users.noreply.github.com", "add", "README.md", exception: true)
+      system("git", "-C", clone, "-c", "user.name=runewarp[bot]", "-c", "user.email=365396603+runewarp[bot]@users.noreply.github.com", "commit", "-q", "-m", "Unrelated README edit", exception: true)
 
       result = run_command(
         ruby_script("scripts", "publish-homebrew-tap"),

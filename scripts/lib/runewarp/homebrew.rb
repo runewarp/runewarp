@@ -19,8 +19,8 @@ module Runewarp
     # it `serve`, so recovery renders for them leave the service out.
     SERVICE_SINCE = "0.4.0"
     FORMULA_REL_PATH = "Formula/runewarp.rb"
-    COMMIT_AUTHOR_NAME = "Runewarp Maintainers"
-    COMMIT_AUTHOR_EMAIL = "maintainers@runewarp.com"
+    COMMIT_AUTHOR_NAME = "runewarp[bot]"
+    COMMIT_AUTHOR_EMAIL = "365396603+runewarp[bot]@users.noreply.github.com"
     TAP_README = <<~MARKDOWN
       # Runewarp Homebrew Tap
 

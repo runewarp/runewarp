@@ -856,7 +856,7 @@ async fn a_call_leaves_no_session_on_the_relay_however_it_ends() {
     connections(1.0).await;
     // ssh hangs up on its ProxyCommand when it exits.
     for signal in ["-HUP", "-TERM", "-INT"] {
-        let mut child = site.spawn_connect(&["--log-level", "warn", "home/echo"], &[]);
+        let mut child = site.spawn_connect(&["home/echo"], &[]);
         let stdin = child.stdin.take().unwrap();
         connections(2.0).await;
         let sent = Command::new("kill")
@@ -967,7 +967,8 @@ async fn connect_dials_one_relay_at_a_time_in_configured_order() {
                 three.home.endpoint_identity
             ),
         );
-        site.connect(&["home/echo"], b"hello", &[]).await
+        site.connect(&["--log-level", "info", "home/echo"], b"hello", &[])
+            .await
     };
     let accepted = "runewarp_relay_tunnel_connections_accepted_total";
 
@@ -1058,6 +1059,11 @@ async fn a_managed_connect_follows_its_own_input_and_reports_its_one_relay() {
     let output = exited(child).await;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"echo:hello");
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     three.connections([1, 2, 2]).await;
     drop(laptop);
 }

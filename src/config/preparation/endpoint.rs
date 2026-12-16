@@ -166,8 +166,10 @@ pub(crate) fn prepare_selected_endpoint_config(
     let unknown_field_messages = collect_endpoint_unknown_field_messages(role, &document);
     let applied = apply_overrides(role, &mut document, &runtime.flags, &runtime.environment);
     let parse_path = path.clone().unwrap_or_else(|| PathBuf::from("."));
-    let raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
+    let mut raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
         .map_err(EndpointConfigResolutionError::ConfigFile)?;
+    raw.log_level
+        .get_or_insert_with(|| layer.default_log_level());
     let (pins, forwards) = (raw.peers.clone(), raw.forward.clone());
 
     // Without a file, report what is missing before anything else, with any bad values.

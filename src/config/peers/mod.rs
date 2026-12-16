@@ -25,8 +25,8 @@ use super::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServi
 use super::preparation::relay::PreparedRelayTunnelConfig;
 use super::service_target::{ByTransport, parse_backends, parse_listens};
 use super::{
-    ItemFields, RawUrls, ValidatedRelayTunnel, take_star, validate_endpoint_identity_list,
-    validate_prepared_relay_tunnel,
+    ItemFields, LogLevel, RawUrls, ValidatedRelayTunnel, take_star,
+    validate_endpoint_identity_list, validate_prepared_relay_tunnel,
 };
 use crate::EndpointIdentity;
 use crate::endpoint::peer::{
@@ -219,6 +219,14 @@ impl Layer {
         (self.command == EndpointCommand::Run && !hosts_or_listens).then_some(
             "--service or --forward (or RUNEWARP_SERVICES or RUNEWARP_FORWARDS) is required when no endpoint config is selected",
         )
+    }
+
+    /// Default stderr log level when neither file, environment nor flag sets `log-level`.
+    pub(super) fn default_log_level(&self) -> LogLevel {
+        match self.command {
+            EndpointCommand::Run => LogLevel::Info,
+            EndpointCommand::Connect(_) => LogLevel::Error,
+        }
     }
 
     /// Complete `prepared` with what the file had left after [`Self::take`].

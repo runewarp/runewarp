@@ -759,6 +759,24 @@ fn service_items_read_the_first_piece_before_options() {
 }
 
 #[test]
+fn connect_defaults_to_errors_and_respects_explicit_log_levels() {
+    use crate::config::LogLevel;
+
+    let site = Site::new();
+    let call = || connect("home/ssh");
+    let level = |args| site.resolve(args).expect("valid").log_level;
+    let write = |settings: &str| site.write(&format!("{settings}\n[peers]\nhome = \"{HOME}\""));
+    write("");
+    assert_eq!(level(call()), LogLevel::Error);
+
+    write("log-level = \"info\"");
+    assert_eq!(level(call()), LogLevel::Info);
+    let from_env = call().env("RUNEWARP_LOG_LEVEL", "warn");
+    assert_eq!(level(from_env.clone()), LogLevel::Warn);
+    assert_eq!(level(from_env.flag("log-level", "off")), LogLevel::Off);
+}
+
+#[test]
 fn connect_asks_for_one_destination_and_nothing_to_host_or_bind() {
     let site = Site::new();
     // The daemon's own file, with parts only the daemon can read.

@@ -856,7 +856,7 @@ async fn a_call_leaves_no_session_on_the_relay_however_it_ends() {
     connections(1.0).await;
     // ssh hangs up on its ProxyCommand when it exits.
     for signal in ["-HUP", "-TERM", "-INT"] {
-        let mut child = site.spawn_connect(&["home/echo"], &[]);
+        let mut child = site.spawn_connect(&["--log-level", "warn", "home/echo"], &[]);
         let stdin = child.stdin.take().unwrap();
         connections(2.0).await;
         let sent = Command::new("kill")
@@ -867,6 +867,11 @@ async fn a_call_leaves_no_session_on_the_relay_however_it_ends() {
         let output = exited(child).await;
         drop(stdin);
         assert!(!output.status.success(), "{signal}");
+        assert!(
+            output.stderr.is_empty(),
+            "{signal}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         connections(1.0).await;
     }
 }

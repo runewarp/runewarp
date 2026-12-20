@@ -671,14 +671,17 @@ async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker
     let rejected: Vec<Vec<String>> =
         serde_json::from_value(fixture["rejected"].clone()).expect("rejected markers");
     let control = Fixture::start(Control::New(vec![CONTRACT.to_owned()])).await;
-    let tls_material = tls::load_control_tls_material(&SessionMaterial {
-        control_hostname: "localhost".to_owned(),
-        trust: ControlTrust::CaFile(control.ca_path.clone()),
-        identity: ControlRoleIdentityMaterial {
-            role: IdentityRole::Endpoint,
-            key_path: control.key_path.clone(),
+    let tls_material = tls::load_control_tls_material(
+        &SessionMaterial {
+            control_hostname: "localhost".to_owned(),
+            trust: ControlTrust::CaFile(control.ca_path.clone()),
+            identity: ControlRoleIdentityMaterial {
+                role: IdentityRole::Endpoint,
+                key_path: control.key_path.clone(),
+            },
         },
-    })
+        None,
+    )
     .expect("tls material");
 
     for role in both_roles() {
@@ -760,14 +763,17 @@ async fn open_raw_h2(
     hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>,
     tokio::task::JoinHandle<Result<(), hyper::Error>>,
 ) {
-    let tls_material = tls::load_control_tls_material(&SessionMaterial {
-        control_hostname: "localhost".to_owned(),
-        trust: ControlTrust::CaFile(control.ca_path.clone()),
-        identity: ControlRoleIdentityMaterial {
-            role,
-            key_path: key_path.to_path_buf(),
+    let tls_material = tls::load_control_tls_material(
+        &SessionMaterial {
+            control_hostname: "localhost".to_owned(),
+            trust: ControlTrust::CaFile(control.ca_path.clone()),
+            identity: ControlRoleIdentityMaterial {
+                role,
+                key_path: key_path.to_path_buf(),
+            },
         },
-    })
+        None,
+    )
     .expect("tls material");
     let tcp = tokio::net::TcpStream::connect(("localhost", control.address.port()))
         .await

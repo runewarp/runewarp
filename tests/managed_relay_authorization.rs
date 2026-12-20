@@ -2,6 +2,8 @@
 //! and revocation/drain semantics (#156).
 
 mod common;
+#[path = "common/log_capture.rs"]
+mod log_capture;
 
 use std::convert::Infallible;
 use std::fs;
@@ -114,6 +116,7 @@ impl FixtureMetrics {
 
 struct ControlFixture {
     port: u16,
+    admission: PinnedSpkiAdmission,
     metrics: Arc<FixtureMetrics>,
     snapshot_tx: mpsc::UnboundedSender<String>,
     shutdown: Arc<tokio::sync::Notify>,
@@ -127,7 +130,8 @@ impl ControlFixture {
     ) -> Self {
         let listener = TcpListener::bind(localhost(0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let acceptor = build_control_acceptor(material);
+        let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
+        let acceptor = build_control_acceptor(material, &admission);
         let metrics = Arc::new(FixtureMetrics::with_contract_markers(contract_markers));
         let (snapshot_tx, snapshot_rx) = mpsc::unbounded_channel();
         let snapshot_rx = Arc::new(AsyncMutex::new(snapshot_rx));
@@ -178,6 +182,7 @@ impl ControlFixture {
 
         Self {
             port,
+            admission,
             metrics,
             snapshot_tx,
             shutdown,
@@ -2023,9 +2028,11 @@ impl Drop for SnapshotFeedStream {
     }
 }
 
-fn build_control_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
-    let endpoint_verifier =
-        PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]).verifier();
+fn build_control_acceptor(
+    material: &ControlMtlsMaterial,
+    admission: &PinnedSpkiAdmission,
+) -> TlsAcceptor {
+    let endpoint_verifier = admission.verifier();
     let control_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(material.control_cert_pem.as_bytes())
             .collect::<Result<_, _>>()
@@ -2933,5 +2940,156 @@ tunnel-listeners = ["127.0.0.1:0"]
 
     shutdown2.begin_fast();
     task2.await.unwrap().expect("runtime 2 exits cleanly");
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_relay_refuses_identity_change_on_reconnect_and_fresh_process_requires_fresh_input()
+{
+    let logs = log_capture::Logs::default();
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let material = generate_control_mtls_material("runewarp-relay-id-a");
+    let replacement_relay_key = runewarp::IdentityKey::generate().unwrap().to_pem();
+    let control =
+        ControlFixture::start_with_contract_markers(&material, vec!["2".to_owned()]).await;
+    control.admission.pin_key(&replacement_relay_key);
+
+    let relay_hostname = RelayHostname::try_from(RELAY_HOSTNAME).unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay-cert/relay.crt"),
+        &tempdir.path().join("relay-cert/relay.key"),
+        &relay_hostname,
+    )
+    .unwrap();
+    write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
+    let relay_identity_path = tempdir.path().join("relay-identity/identity.key");
+    write_control_endpoint_as_relay_identity(&relay_identity_path, &material);
+    let data_dir = tempdir.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        format!(
+            r#"
+control = "localhost:{}"
+ca-file = "control/ca.crt"
+hostname = "{RELAY_HOSTNAME}"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+identity-key = "relay-identity/identity.key"
+readiness-listeners = ["127.0.0.1:0"]
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+"#,
+            control.port
+        ),
+    )
+    .unwrap();
+    let settings1 = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+    let endpoint = generate_endpoint_identity().unwrap();
+    let endpoint_id = endpoint.endpoint_identity.to_string();
+
+    // 1. Running Managed Relay applies initial snapshot and becomes ready.
+    let gen1 = runewarp::RelayRuntimeGeneration::generate();
+    let runtime1 = runewarp::RelayRuntime::prepare(&settings1, localhost(0), localhost(0), gen1)
+        .await
+        .expect("runtime 1 prepares");
+    let readiness1 = runtime1.readiness_addr().expect("readiness listener");
+    let shutdown1 = runtime1.shutdown();
+    let task1 = tokio::spawn(runtime1.run());
+
+    control.push_snapshot(format!(
+        "event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{{\"tunnels\":[{{\"id\":\"t1\",\"visitor_hostnames\":[\"{APP_HOSTNAME}\"],\"allow_hosts\":[\"{endpoint_id}\"]}}]}}}}\n\n"
+    ));
+    wait_for_readiness_open(readiness1).await;
+    wait_for_state_revision(&control.metrics, "rev-1").await;
+    assert_eq!(control.metrics.tls_accepts.load(Ordering::SeqCst), 1);
+
+    // 2. Replace Relay identity key on disk under the running process and force reconnect.
+    let logged_before = logs.read().len();
+    fs::write(&relay_identity_path, &replacement_relay_key).unwrap();
+    control.push_snapshot("event: patch\ndata: {}\n\n".to_owned());
+
+    // Wait until the reconnect attempt actually runs and logs the actionable refusal diagnostic.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let captured = logs.read();
+            let after = &captured[logged_before..];
+            if after.contains("identity fingerprint changed")
+                && after.contains("restart the process")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "running Managed Relay must log an actionable restart-required refusal; got logs:\n{}",
+            logs.read()
+        )
+    });
+    assert_eq!(
+        control.metrics.tls_accepts.load(Ordering::SeqCst),
+        1,
+        "running Managed Relay must refuse changed identity and never open a new Control stream"
+    );
+    assert_eq!(
+        control
+            .metrics
+            .request_relay_generation_headers
+            .lock()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let _ = shutdown1.begin_fast();
+    let _ = timeout(Duration::from_secs(5), task1).await;
+
+    // 3. Fresh Managed Relay process with the replacement key must require fresh Control input
+    //    before opening readiness or admitting traffic.
+    let settings2 = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+    let gen2 = runewarp::RelayRuntimeGeneration::generate();
+    let runtime2 = runewarp::RelayRuntime::prepare(&settings2, localhost(0), localhost(0), gen2)
+        .await
+        .expect("runtime 2 prepares with replacement key");
+    let readiness2 = runtime2.readiness_addr().expect("readiness listener 2");
+    let shutdown2 = runtime2.shutdown();
+    let task2 = tokio::spawn(runtime2.run());
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control.metrics.tls_accepts.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fresh Relay process with replacement key must connect to Control");
+
+    assert!(
+        TcpStream::connect(readiness2).await.is_err(),
+        "fresh Relay process must stay unready until fresh Control input applies"
+    );
+
+    control.push_snapshot(format!(
+        "event: snapshot\ndata: {{\"revision\":\"rev-2\",\"input\":{{\"tunnels\":[{{\"id\":\"t1\",\"visitor_hostnames\":[\"{APP_HOSTNAME}\"],\"allow_hosts\":[\"{endpoint_id}\"]}}]}}}}\n\n"
+    ));
+    wait_for_readiness_open(readiness2).await;
+    wait_for_state_revision(&control.metrics, "rev-2").await;
+
+    let _ = shutdown2.begin_fast();
+    let _ = timeout(Duration::from_secs(5), task2).await;
     control.shutdown().await;
 }

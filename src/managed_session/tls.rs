@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use rustls::RootCertStore;
 
+use crate::identity::format_identity_change_error;
 use crate::tls_material::load_certificate_chain;
-use crate::{ControlTrust, IdentityKey, IdentityRole};
+use crate::{ControlTrust, EndpointIdentity, IdentityKey, IdentityRole};
 
 /// ALPN token for mandatory HTTP/2. HTTP/1.1 is never offered.
 pub(crate) const CONTROL_ALPN_H2: &[u8] = b"h2";
@@ -33,12 +34,18 @@ pub struct SessionMaterial {
 pub(crate) struct ControlTlsMaterial {
     pub client_config: Arc<rustls::ClientConfig>,
     pub server_name: String,
+    pub identity: EndpointIdentity,
 }
 
 #[derive(Debug)]
 pub enum ControlTlsMaterialError {
     Trust(TrustLoadError),
     Identity(String),
+    IdentityChanged {
+        role: IdentityRole,
+        expected: EndpointIdentity,
+        found: EndpointIdentity,
+    },
     ClientAuth(rustls::Error),
 }
 
@@ -47,6 +54,11 @@ impl fmt::Display for ControlTlsMaterialError {
         match self {
             Self::Trust(error) => write!(formatter, "{error}"),
             Self::Identity(error) => write!(formatter, "{error}"),
+            Self::IdentityChanged {
+                role,
+                expected,
+                found,
+            } => formatter.write_str(&format_identity_change_error(*role, expected, found)),
             Self::ClientAuth(error) => write!(formatter, "control client auth config: {error}"),
         }
     }
@@ -57,7 +69,7 @@ impl std::error::Error for ControlTlsMaterialError {
         match self {
             Self::Trust(error) => Some(error),
             Self::ClientAuth(error) => Some(error),
-            Self::Identity(_) => None,
+            Self::Identity(_) | Self::IdentityChanged { .. } => None,
         }
     }
 }
@@ -93,15 +105,28 @@ impl std::error::Error for TrustLoadError {
 
 /// Load Control trust roots and role identity for a new connection.
 ///
-/// Material is read from disk on every call so post-start replacements are
-/// picked up on reconnect. Failures are returned to the caller for in-process
-/// retry rather than process exit.
+/// Trust roots and the in-memory certificate are reloaded on every call so CA updates and
+/// same-SPKI certificate regeneration succeed without restart. When `expected_identity` is set,
+/// a key with a different SPKI fingerprint is refused so a running process never carries prior
+/// authorization onto another identity.
 pub(crate) fn load_control_tls_material(
     material: &SessionMaterial,
+    expected_identity: Option<&EndpointIdentity>,
 ) -> Result<ControlTlsMaterial, ControlTlsMaterialError> {
     let roots = load_control_root_store(&material.trust).map_err(ControlTlsMaterialError::Trust)?;
-    let credentials = IdentityKey::read(&material.identity.key_path)
-        .map_err(|error| ControlTlsMaterialError::Identity(error.to_string()))?
+    let key = IdentityKey::read(&material.identity.key_path)
+        .map_err(|error| ControlTlsMaterialError::Identity(error.to_string()))?;
+    let identity = key.endpoint_identity();
+    if let Some(expected) = expected_identity
+        && expected != &identity
+    {
+        return Err(ControlTlsMaterialError::IdentityChanged {
+            role: material.identity.role,
+            expected: expected.clone(),
+            found: identity,
+        });
+    }
+    let credentials = key
         .tls_credentials(material.identity.role)
         .map_err(|error| ControlTlsMaterialError::Identity(error.to_string()))?;
 
@@ -117,6 +142,7 @@ pub(crate) fn load_control_tls_material(
     Ok(ControlTlsMaterial {
         client_config: Arc::new(client_config),
         server_name: material.control_hostname.clone(),
+        identity,
     })
 }
 

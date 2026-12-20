@@ -97,6 +97,9 @@ pub async fn run_connect(
 ) -> Result<(), ConnectError> {
     let startup = |error: Box<dyn Error + Send + Sync>| ConnectError::Startup(error);
     let (one_shot, role) = OneShot::configured(config).ok_or(ConnectError::NoTarget)?;
+    let startup_identity = crate::IdentityKey::read(&config.identity_key)
+        .map_err(|e| startup(e.into()))?
+        .endpoint_identity();
     let (quic, _) = load_endpoint_quic_client_config(config).map_err(|e| startup(e.into()))?;
     let (chain, key) =
         load_endpoint_identity_material(&config.identity_key).map_err(|e| startup(e.into()))?;
@@ -118,6 +121,16 @@ pub async fn run_connect(
                 material,
             )
             .map_err(|e| startup(e.into()))?;
+            if session.process_identity() != &startup_identity {
+                return Err(startup(
+                    io::Error::other(crate::identity::format_identity_change_error(
+                        crate::IdentityRole::Endpoint,
+                        &startup_identity,
+                        session.process_identity(),
+                    ))
+                    .into(),
+                ));
+            }
             Some(tokio::spawn(async move {
                 let log = |event| async move {
                     crate::runtime_log::managed_session_event(ManagedSessionRole::Endpoint, &event);

@@ -109,11 +109,19 @@ impl RelayRuntime {
                 trust: control.trust.clone(),
                 identity: ControlRoleIdentityMaterial::relay(identity.key_path.clone()),
             };
-            Some(Box::new(ManagedSession::new(
+            let session = ManagedSession::new(
                 control.address.clone(),
                 ManagedSessionRole::Relay(generation),
                 material,
-            )?))
+            )?;
+            if session.process_identity().as_bytes() != identity.identity.as_bytes() {
+                return Err(Box::new(io::Error::other(format!(
+                    "managed relay identity fingerprint changed from {} to {}; restart the process to use a new identity",
+                    identity.identity,
+                    session.process_identity()
+                ))));
+            }
+            Some(Box::new(session))
         } else {
             None
         };

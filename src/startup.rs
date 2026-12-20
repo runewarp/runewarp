@@ -459,6 +459,7 @@ where
 /// identity material on each Tunnel connection attempt but share this state instead of
 /// rebuilding it; a config reload replaces the Services snapshot for all of them at once.
 pub struct EndpointInstancePrep {
+    process_identity: EndpointIdentity,
     services: LiveServices,
     /// What a config reload rebuilds the Services snapshot from.
     service_tls: ServiceTlsSources,
@@ -508,7 +509,8 @@ impl EndpointInstancePrep {
         } = load_termination_tls_configs(config)
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
-        let (chain, key) = load_endpoint_identity_material(&config.identity_key)?;
+        let (chain, key, process_identity) =
+            load_endpoint_identity_material_with_expected(&config.identity_key, None)?;
         let credentials = crate::endpoint::peer::Credentials { chain, key };
         let metrics = crate::metrics::EndpointMetrics::new(
             config.admission == crate::EndpointAdmission::Managed,
@@ -524,6 +526,7 @@ impl EndpointInstancePrep {
             .bind(&config.peers.forwards)
             .map_err(EndpointStartupError::ForwardBind)?;
         Ok(Arc::new(Self {
+            process_identity,
             peering,
             _forwards: forwards,
             services: LiveServices::new(ServicesSnapshot::new(services, configs)),
@@ -534,6 +537,11 @@ impl EndpointInstancePrep {
             )),
             acme: EndpointAcmeRuntimes::new(acme_runtimes),
         }))
+    }
+
+    /// Process identity SPKI fingerprint pinned at startup.
+    pub(crate) fn process_identity(&self) -> &EndpointIdentity {
+        &self.process_identity
     }
 
     /// How many hostnames Endpoint ACME manages now; a config reload adds and removes them.
@@ -554,6 +562,7 @@ impl EndpointInstancePrep {
         running: EndpointConfig,
     ) -> crate::endpoint::EndpointConfigReloader {
         crate::endpoint::EndpointConfigReloader::new(
+            self.process_identity.clone(),
             self.services.clone(),
             self.peering.forwarding.clone(),
             self.service_tls.clone(),
@@ -673,8 +682,16 @@ impl ServiceTlsSources {
 pub(crate) fn load_endpoint_quic_client_config(
     config: &EndpointConfig,
 ) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
+    load_endpoint_quic_client_config_for_identity(config, None)
+}
+
+fn load_endpoint_quic_client_config_for_identity(
+    config: &EndpointConfig,
+    expected_identity: Option<&EndpointIdentity>,
+) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
     let loaded_roots = load_root_store(&config.relay_trust)?;
-    let (cert_chain, private_key) = load_endpoint_identity_material(&config.identity_key)?;
+    let (cert_chain, private_key, _) =
+        load_endpoint_identity_material_with_expected(&config.identity_key, expected_identity)?;
     let quic_client_config =
         make_endpoint_tunnel_h3_config(loaded_roots.roots, cert_chain, private_key)
             .map_err(EndpointStartupError::QuicConfig)?;
@@ -795,8 +812,11 @@ impl PreparedEndpoint {
     where
         BindSocket: Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
     {
+        let expected_identity = (config.admission == crate::EndpointAdmission::Managed)
+            .then(|| instance.process_identity());
         let (quic_client_config, native_root_error_count) =
-            load_endpoint_quic_client_config(config).map_err(|e| (e, Vec::new()))?;
+            load_endpoint_quic_client_config_for_identity(config, expected_identity)
+                .map_err(|e| (e, Vec::new()))?;
         let hostname = relay_address.hostname().clone();
         let bind_socket = Arc::new(bind_socket);
 
@@ -921,8 +941,10 @@ impl PreparedEndpoint {
         relay_addr: SocketAddr,
         expected_generation: Option<crate::tunnel::RelayRuntimeGeneration>,
     ) -> Result<Self, EndpointStartupError> {
+        let expected_identity = (config.admission == crate::EndpointAdmission::Managed)
+            .then(|| instance.process_identity());
         let (quic_client_config, native_root_error_count) =
-            load_endpoint_quic_client_config(config)?;
+            load_endpoint_quic_client_config_for_identity(config, expected_identity)?;
         let endpoint =
             Endpoint::connect_with_services(crate::endpoint::RoutedEndpointConnectConfig {
                 local_bind_addr,
@@ -1305,19 +1327,45 @@ pub(crate) fn load_endpoint_identity_material(
     ),
     EndpointStartupError,
 > {
-    let credentials = crate::IdentityKey::read(identity_key)
-        .map_err(|error| {
-            EndpointStartupError::TlsMaterial(RelayStartupError::InvalidTlsMaterial(
-                error.to_string(),
-            ))
-        })?
+    let (cert_chain, private_key, _) =
+        load_endpoint_identity_material_with_expected(identity_key, None)?;
+    Ok((cert_chain, private_key))
+}
+
+fn load_endpoint_identity_material_with_expected(
+    identity_key: &std::path::Path,
+    expected_identity: Option<&EndpointIdentity>,
+) -> Result<
+    (
+        Vec<CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+        EndpointIdentity,
+    ),
+    EndpointStartupError,
+> {
+    let key = crate::IdentityKey::read(identity_key).map_err(|error| {
+        EndpointStartupError::TlsMaterial(RelayStartupError::InvalidTlsMaterial(error.to_string()))
+    })?;
+    let identity = key.endpoint_identity();
+    if let Some(expected) = expected_identity
+        && expected != &identity
+    {
+        return Err(EndpointStartupError::TlsMaterial(
+            RelayStartupError::InvalidTlsMaterial(crate::identity::format_identity_change_error(
+                crate::IdentityRole::Endpoint,
+                expected,
+                &identity,
+            )),
+        ));
+    }
+    let credentials = key
         .tls_credentials(crate::IdentityRole::Endpoint)
         .map_err(|error| {
             EndpointStartupError::TlsMaterial(RelayStartupError::InvalidTlsMaterial(
                 error.to_string(),
             ))
         })?;
-    Ok((credentials.cert_chain, credentials.private_key))
+    Ok((credentials.cert_chain, credentials.private_key, identity))
 }
 
 fn load_root_store_with(

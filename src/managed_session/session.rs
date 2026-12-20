@@ -10,8 +10,8 @@ use super::limits::ManagedSessionLimits;
 use super::reconcile::AppliedRevision;
 use super::role::ManagedSessionRole;
 use super::tls::{ControlTlsMaterialError, SessionMaterial, load_control_tls_material};
-use crate::ControlAddress;
 use crate::reconnect_policy::ReconnectPolicy;
+use crate::{ControlAddress, EndpointIdentity};
 
 /// Events emitted by the Managed-session engine for local observability.
 ///
@@ -38,6 +38,7 @@ pub struct ManagedSession {
     address: ControlAddress,
     role: ManagedSessionRole,
     material: SessionMaterial,
+    process_identity: EndpointIdentity,
     limits: ManagedSessionLimits,
     reconnect: ReconnectPolicy<StdRng>,
     applied: AppliedRevision,
@@ -58,18 +59,25 @@ impl ManagedSession {
         material: SessionMaterial,
         limits: ManagedSessionLimits,
     ) -> Result<Self, ControlTlsMaterialError> {
-        // Initial local material is a startup invariant. Later connection
-        // attempts reload the same paths so post-start replacement failures
-        // remain recoverable through the reconnect loop.
-        load_control_tls_material(&material)?;
+        // Initial local material is a startup invariant, and its SPKI fingerprint
+        // pins the process identity for the life of this Managed session. Later
+        // connection attempts reload trust roots and rebuild the in-memory cert
+        // while refusing any key whose fingerprint differs.
+        let initial = load_control_tls_material(&material, None)?;
         Ok(Self {
             address,
             role,
             material,
+            process_identity: initial.identity,
             limits,
             reconnect: ReconnectPolicy::new(),
             applied: AppliedRevision::new(),
         })
+    }
+
+    /// Process identity SPKI fingerprint pinned at startup.
+    pub(crate) fn process_identity(&self) -> &EndpointIdentity {
+        &self.process_identity
     }
 
     /// Runtime role for this Managed session.
@@ -136,7 +144,7 @@ impl ManagedSession {
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let tls = load_control_tls_material(&self.material)
+        let tls = load_control_tls_material(&self.material, Some(&self.process_identity))
             .map_err(ManagedSessionAttemptError::TlsMaterial)?;
         let lifecycle =
             ConnectionLifecycle::<A::Input>::connect(&self.address, &tls, self.role, self.limits)

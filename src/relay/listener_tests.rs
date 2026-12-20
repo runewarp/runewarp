@@ -464,23 +464,28 @@ async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_wh
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::managed_session::{RelayManagedInput, RoleAdapter as _};
 
+    // A refused IPv4 connection proves nothing when an unrelated listener may own the same port
+    // number on IPv4, so own the IPv4 side of the readiness port before the Relay binds.
+    let readiness_held = std::net::TcpListener::bind("0.0.0.0:0")?;
+    let v4_addr = readiness_held.local_addr()?;
+    let readiness_port = v4_addr.port();
+    let readiness_bind_addr = SocketAddr::from(([0u16; 8], readiness_port));
+
     let (relay, _) = fixture_with_listeners(
         vec!["[::]:0".parse()?],
         vec!["[::]:0".parse()?],
-        vec!["[::]:0".parse()?],
+        vec![readiness_bind_addr],
         Vec::new(),
         Vec::new(),
         RelayAdmission::Managed,
     )
     .await?;
-
-    let readiness_addr = relay.readiness_addr().expect("readiness bound");
-    let readiness_port = readiness_addr.port();
+    assert_eq!(relay.readiness_addr(), Some(readiness_bind_addr));
 
     // Before first Managed apply, readiness holds an unlistened reservation without SO_REUSEADDR,
     // so a competing reuse-enabled bind on the same address must fail.
     let competing_wildcard = crate::listener_socket::bind_tcp_listener(
-        SocketAddr::from(([0u16; 8], readiness_port)),
+        readiness_bind_addr,
         crate::listener_socket::DEFAULT_TCP_BACKLOG,
     );
     assert!(
@@ -489,7 +494,6 @@ async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_wh
     );
 
     let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], readiness_port));
-    let v4_addr = SocketAddr::from(([127, 0, 0, 1], readiness_port));
     assert!(
         !matches!(
             timeout(Duration::from_millis(200), TcpStream::connect(v6_addr)).await,
@@ -520,11 +524,16 @@ async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_wh
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    assert!(
-        timeout(Duration::from_secs(1), TcpStream::connect(v4_addr))
-            .await?
-            .is_err(),
-        "lone IPv6 managed readiness listener must refuse IPv4 on {v4_addr}"
-    );
+    // A dual-stack listener fails the Relay bind above on Linux. macOS allows that order but
+    // refuses a later IPv4 wildcard bind, so release and rebind the held port once listening.
+    drop(readiness_held);
+    let _ipv4_listener = std::net::TcpListener::bind(v4_addr).map_err(|err| {
+        format!("lone IPv6 managed readiness listener must not claim {v4_addr}: {err}")
+    })?;
+
+    let v6_stream = timeout(Duration::from_secs(2), TcpStream::connect(v6_addr))
+        .await?
+        .map_err(|err| format!("managed readiness listener should accept IPv6 {v6_addr}: {err}"))?;
+    drop(v6_stream);
     Ok(())
 }

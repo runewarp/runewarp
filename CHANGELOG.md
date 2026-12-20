@@ -60,6 +60,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `runewarp_relay_tunnels_connected` no longer counts an extra Tunnel while an Endpoint that only calls others is connected. It counts each Tunnel with a live hosting connection once. See [Metrics](docs/metrics.md#relay). ([#586](https://github.com/runewarp/runewarp/pull/586))
 - Graceful Endpoint shutdown no longer logs a Relay protocol failure and exits nonzero when unread Visitor data keeps the Relay from confirming a withdrawal. The withdrawal now ends as unconfirmed, with a warning. The fix is in the Relay. See [Placement withdrawal](docs/protocol.md#placement-withdrawal). ([#587](https://github.com/runewarp/runewarp/pull/587))
 
+### Security
+
+- Managed-session SSE parsing now accumulates `data:` lines into a single bounded buffer instead of one allocation per line, keeping event memory bounded to the 4 MiB snapshot limit even for events made of many empty or 1-byte `data:` lines. ([#645](https://github.com/runewarp/runewarp/pull/645))
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

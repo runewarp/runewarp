@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 338" role="img" aria-labelledby="title description">
+  <title id="title">Public HTTPS and private SSH through one Runewarp Relay</title>
+  <desc id="description">The Relay routes HTTPS by hostname and a private link by the home Endpoint's key. Both requests travel over the same outbound QUIC connection from the home server. The laptop requests home/ssh inside the private link.</desc>
+  <style>
+    svg { color: #182330; font: 600 21px system-ui, sans-serif; text-anchor: middle }
+    .canvas { fill: #fff }
+    .public { color: #1265b2 }
+    .private { color: #00786e }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #edf2f8 }
+      .canvas { fill: #0d1117 }
+      .public { color: #79bfff }
+      .private { color: #64d6c2 }
+    }
+    text { fill: currentColor }
+    .detail { font-size: 18px; font-weight: 450; opacity: .85 }
+    .address { font: 18px ui-monospace, monospace; opacity: .85 }
+    .frame { stroke: currentColor; stroke-opacity: .28; stroke-width: 1.4; fill: currentColor; fill-opacity: .03 }
+    .icon, .route { stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; fill: none }
+    .icon { stroke-width: 2 }
+    .route { stroke-width: 2.8 }
+  </style>
+  <defs>
+    <g id="endpoint" class="icon">
+      <rect x="-14" y="-11" width="28" height="19" rx="3"/>
+      <path d="M-6 12H6M0 8v4M-6 -5l3 3-3 3M0 2h5"/>
+    </g>
+  </defs>
+  <rect class="canvas" width="720" height="338" rx="16"/>
+  <g transform="translate(93 50)">
+    <g class="icon">
+      <rect x="-15" y="-12" width="30" height="24" rx="4"/>
+      <path d="M-15 -4H15M-10 -8h.4M-5 -8h.4"/>
+    </g>
+    <text y="40">Browser</text>
+    <text y="65" class="detail">Visitor</text>
+  </g>
+  <g transform="translate(93 214)">
+    <rect class="frame" x="-90" y="-30" width="180" height="149" rx="15"/>
+    <use href="#endpoint"/>
+    <text y="38">Endpoint</text>
+    <text y="63" class="detail">Laptop</text>
+    <text y="96" class="address">home/ssh</text>
+  </g>
+  <g transform="translate(360 169)">
+    <rect x="-103" y="-133" width="206" height="266" rx="18" fill="#378ADD" fill-opacity=".07" stroke="#378ADD" stroke-opacity=".68" stroke-width="1.5"/>
+    <text y="-97" class="public" font-size="19">Public hostname</text>
+    <text y="-73" class="detail">via TLS SNI</text>
+    <text y="-34" font-size="23">Relay</text>
+    <circle r="5" fill="#378ADD"/>
+    <text y="77" class="private" font-size="19">Endpoint key</text>
+    <text y="101" class="detail">Private link</text>
+  </g>
+  <g transform="translate(627 0)">
+    <rect class="frame" x="-90" y="5" width="180" height="328" rx="15"/>
+    <path stroke="currentColor" stroke-opacity=".25" d="M-75 105H75M-75 233H75"/>
+    <text y="50">Web app</text>
+    <text y="76" class="address">HTTP :8080</text>
+    <use href="#endpoint" y="142"/>
+    <text y="178">Endpoint</text>
+    <text y="203" class="detail">Home server</text>
+    <text y="276">SSH</text>
+    <text y="302" class="address">TCP :22</text>
+  </g>
+  <g class="public">
+    <text x="215" y="53" font-size="18">HTTPS</text>
+    <circle cx="161" cy="62" r="4" fill="currentColor"/>
+    <path class="route" d="M161 62C248 62 251 157 360 157S474 62 550 62M542 56l8 6-8 6"/>
+  </g>
+  <g class="private">
+    <text x="220" y="301" font-size="18">QUIC</text>
+    <circle cx="183" cy="276" r="4" fill="currentColor"/>
+    <path class="route" d="M183 276C254 276 256 181 360 181S470 276 550 276M542 270l8 6-8 6"/>
+  </g>
+  <text x="500" y="163" font-size="18">QUIC</text>
+  <text x="500" y="184" class="detail">tunnel</text>
+</svg>

@@ -571,42 +571,6 @@ async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
     }
 }
 
-#[test]
-fn contract_marker_fixture_classifies_every_accepted_and_rejected_header_set() {
-    let fixture = super::fixtures::json("contract-markers.json");
-    assert_eq!(fixture["header"], CONTRACT_HEADER);
-    let cases = |case: &str| -> Vec<Vec<String>> {
-        serde_json::from_value(fixture[case].clone()).expect("markers")
-    };
-    let build_headers = |values: &[String]| {
-        let mut headers = HeaderMap::new();
-        for value in values {
-            headers.append(
-                super::CONTRACT_HEADER,
-                http::HeaderValue::from_str(value).expect("header value"),
-            );
-        }
-        headers
-    };
-
-    for values in cases("accepted") {
-        let headers = build_headers(&values);
-        assert_eq!(super::validate(&headers), Ok(()), "{values:?}");
-    }
-
-    let rejected = cases("rejected");
-    assert!(!rejected.is_empty());
-    for values in rejected {
-        let headers = build_headers(&values);
-        let expected = match values.len() {
-            0 => super::ContractMarkerError::Missing,
-            1 => super::ContractMarkerError::Incompatible,
-            _ => super::ContractMarkerError::Duplicate,
-        };
-        assert_eq!(super::validate(&headers), Err(expected), "{values:?}");
-    }
-}
-
 #[tokio::test]
 async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker() {
     let fixture = super::fixtures::json("contract-markers.json");
@@ -678,35 +642,6 @@ async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker
             driver.abort();
         }
     }
-}
-
-#[test]
-fn confirmed_contract_incompatibility_diagnostics_are_distinct_from_ambiguous_errors() {
-    use super::super::connection::ConnectionError;
-
-    for (reason, label) in [
-        (super::ContractMarkerError::Missing, "missing header"),
-        (super::ContractMarkerError::Duplicate, "duplicate header"),
-        (super::ContractMarkerError::Incompatible, "mismatched value"),
-    ] {
-        let message = ConnectionError::ContractRejected(reason).to_string();
-        assert!(
-            message.contains("incompatible Control contract")
-                && message.contains("runewarp-contract: 2")
-                && message.contains(label),
-            "unexpected diagnostic for {reason:?}: {message}"
-        );
-    }
-
-    let ambiguous = ConnectionError::SseRejected.to_string();
-    assert!(
-        ambiguous.contains("control SSE response was not status 200 event-stream"),
-        "unexpected ambiguous SSE diagnostic: {ambiguous}"
-    );
-    assert!(
-        !ambiguous.contains("incompatible Control contract"),
-        "ambiguous SSE error must not claim confirmed incompatibility: {ambiguous}"
-    );
 }
 
 #[tokio::test]

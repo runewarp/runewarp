@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use super::contract::ContractMarkerError;
 use super::limits::ManagedSessionLimits;
 use super::role::{EndpointSessionRole, ManagedSessionRole, events_path, state_path};
-use super::state::{ManagedStateDocument, RoleState};
+use super::state::{HostedServicesState, ManagedStateDocument, RoleState};
 use super::status::{
     SseResponseClass, StateResponseClass, classify_sse_response, classify_state_incoming,
 };
@@ -197,6 +197,7 @@ impl ManagedSessionConnection {
     pub fn begin_put_state(
         &self,
         revision: String,
+        hosting_seq: Option<u64>,
         role_state: Option<Arc<dyn RoleState>>,
         limits: &ManagedSessionLimits,
     ) -> Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>> {
@@ -207,13 +208,25 @@ impl ManagedSessionConnection {
         let request_deadline = limits.state_request_deadline;
         let response_deadline = limits.state_response_deadline;
         Box::pin(async move {
-            let fields = match role_state {
-                Some(role_state) => role_state.fields().await,
-                None => Vec::new(),
+            let (fields, hosted_services) = match role_state {
+                Some(role_state) => {
+                    let fields = role_state.fields().await;
+                    let services = match hosting_seq {
+                        Some(_) => Some(role_state.hosted_services().await.unwrap_or_default()),
+                        None => None,
+                    };
+                    (fields, services)
+                }
+                None => (Vec::new(), hosting_seq.map(|_| Vec::new())),
+            };
+            let services = match (hosting_seq, hosted_services.as_deref()) {
+                (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
+                _ => None,
             };
             let payload = serde_json::to_vec(&ManagedStateDocument {
                 revision: &revision,
                 fields: &fields,
+                services,
             })
             .expect("a string revision and JSON values always serialize");
             put_applied_revision_on_sender(

@@ -1,7 +1,7 @@
 //! A Control server for black-box tests: one fixed snapshot per identity key, role-aware
 //! hosting-slot enforcement, and every state document it was sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
@@ -22,7 +22,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tokio_rustls::TlsAcceptor;
 
 use super::{CONTROL_ALPN_H2, ControlMtlsMaterial, PinnedSpkiAdmission};
@@ -33,34 +33,58 @@ pub struct Report {
     pub identity: EndpointIdentity,
     pub session: String,
     pub state: Value,
+    pub raw_body: String,
 }
 
-#[derive(Default)]
 struct ControlState {
     reports: Mutex<Vec<Report>>,
     hosting_slots: Mutex<HashMap<EndpointIdentity, String>>,
+    active_sessions: Mutex<HashSet<String>>,
     hosting_conflicts: AtomicUsize,
+    republish: broadcast::Sender<()>,
     end_downlinks: Notify,
 }
 
-struct HostingSlotGuard {
+impl Default for ControlState {
+    fn default() -> Self {
+        let (republish, _) = broadcast::channel(16);
+        Self {
+            reports: Mutex::default(),
+            hosting_slots: Mutex::default(),
+            active_sessions: Mutex::default(),
+            hosting_conflicts: AtomicUsize::default(),
+            republish,
+            end_downlinks: Notify::new(),
+        }
+    }
+}
+
+struct SessionGuard {
     state: Arc<ControlState>,
     identity: EndpointIdentity,
     session: String,
+    is_hosting: bool,
 }
 
-impl Drop for HostingSlotGuard {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
-        let mut slots = self.state.hosting_slots.lock().unwrap();
-        if slots.get(&self.identity).map(String::as_str) == Some(self.session.as_str()) {
-            slots.remove(&self.identity);
+        self.state
+            .active_sessions
+            .lock()
+            .unwrap()
+            .remove(&self.session);
+        if self.is_hosting {
+            let mut slots = self.state.hosting_slots.lock().unwrap();
+            if slots.get(&self.identity).map(String::as_str) == Some(self.session.as_str()) {
+                slots.remove(&self.identity);
+            }
         }
     }
 }
 
 struct GuardedStream<S> {
     inner: Pin<Box<S>>,
-    _guard: Option<HostingSlotGuard>,
+    _guard: Option<SessionGuard>,
 }
 
 impl<S> futures_util::Stream for GuardedStream<S>
@@ -161,9 +185,111 @@ impl FakeControl {
         self.state.hosting_conflicts.load(Ordering::SeqCst)
     }
 
+    /// Push the same `rev-1` snapshot event again to every open SSE downlink so connected
+    /// sessions emit a fresh state document without reconnecting.
+    pub fn republish_snapshot(&self) {
+        let _ = self.state.republish.send(());
+    }
+
     /// End every currently open SSE downlink so connected sessions reconnect.
     pub fn disconnect_all(&self) {
         self.state.end_downlinks.notify_waiters();
+    }
+
+    /// Open a live mTLS HTTP/2 caller session (`GET /v1/endpoint/events`), keeping its SSE
+    /// downlink active so tests can send `PUT /v1/endpoint/state` with both stale and valid
+    /// `runewarp-session-id` headers on the same admitted connection.
+    pub async fn open_caller_session(
+        &self,
+        material: &ControlMtlsMaterial,
+        identity_key_pem: &str,
+    ) -> ActiveControlSession {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(material.ca_cert_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let key = runewarp::IdentityKey::from_pem(identity_key_pem).unwrap();
+        let credentials = key
+            .tls_credentials(runewarp::IdentityRole::Endpoint)
+            .unwrap();
+        let mut client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
+            .unwrap();
+        client_config.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+        let tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
+            .await
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(conn);
+        let events_request = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{}{}",
+                self.port,
+                super::ENDPOINT_EVENTS_PATH
+            ))
+            .header("runewarp-contract", "2")
+            .header("runewarp-endpoint-role", "caller")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(events_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session_id = response.headers()["runewarp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        ActiveControlSession {
+            port: self.port,
+            session_id,
+            sender,
+            _events_body: response.into_body(),
+            driver,
+        }
+    }
+}
+
+/// An admitted HTTP/2 caller session against [`FakeControl`] with an open SSE downlink.
+pub struct ActiveControlSession {
+    port: u16,
+    pub session_id: String,
+    sender: hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>,
+    _events_body: Incoming,
+    driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
+
+impl Drop for ActiveControlSession {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl ActiveControlSession {
+    /// Send `PUT /v1/endpoint/state` on this active connection with an explicit
+    /// `runewarp-session-id` header and return the HTTP status code.
+    pub async fn put_state(&mut self, session_id: &str, body: &Value) -> StatusCode {
+        let request = Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "https://localhost:{}{}",
+                self.port,
+                super::ENDPOINT_STATE_PATH
+            ))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header("runewarp-session-id", session_id)
+            .body(http_body_util::Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        let response = self.sender.send_request(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty(), "expected empty body, got {bytes:?}");
+        status
     }
 }
 
@@ -196,13 +322,31 @@ async fn answer(
                         .unwrap());
                 }
                 slots.insert(identity.clone(), session.clone());
-                Some(HostingSlotGuard {
+                state
+                    .active_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(session.clone());
+                Some(SessionGuard {
                     state: state.clone(),
                     identity: identity.clone(),
                     session: session.clone(),
+                    is_hosting: true,
                 })
             }
-            ["caller"] => None,
+            ["caller"] => {
+                state
+                    .active_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(session.clone());
+                Some(SessionGuard {
+                    state: state.clone(),
+                    identity: identity.clone(),
+                    session: session.clone(),
+                    is_hosting: false,
+                })
+            }
             _ => {
                 return Ok(response
                     .status(StatusCode::BAD_REQUEST)
@@ -210,14 +354,27 @@ async fn answer(
                     .unwrap());
             }
         };
-        let snapshot =
-            format!("event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n");
-        let snapshot = futures_util::stream::iter([Ok(Frame::data(Bytes::from(snapshot)))]);
+        let snapshot_bytes = Bytes::from(format!(
+            "event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n"
+        ));
+        let first = futures_util::stream::iter([Ok(Frame::data(snapshot_bytes.clone()))]);
+        let republish_rx = state.republish.subscribe();
+        let repeated = futures_util::stream::unfold(
+            (republish_rx, snapshot_bytes),
+            |(mut rx, bytes)| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(()) => return Some((Ok(Frame::data(bytes.clone())), (rx, bytes))),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
         let end = state.clone();
-        let tail = futures_util::stream::pending()
-            .take_until(async move { end.end_downlinks.notified().await });
+        let tail = repeated.take_until(async move { end.end_downlinks.notified().await });
         let body = StreamBody::new(GuardedStream {
-            inner: Box::pin(snapshot.chain(tail)),
+            inner: Box::pin(first.chain(tail)),
             _guard: guard,
         });
         return Ok(response
@@ -229,12 +386,26 @@ async fn answer(
     }
     assert_eq!(request.uri().path(), super::ENDPOINT_STATE_PATH);
     assert!(request.headers().get(ENDPOINT_ROLE).is_none());
-    assert_eq!(request.headers()[SESSION], session.as_str());
+    let session_headers: Vec<&str> = request
+        .headers()
+        .get_all(SESSION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let active = state.active_sessions.lock().unwrap().contains(&session);
+    if !active || session_headers.as_slice() != [session.as_str()] {
+        return Ok(response
+            .status(StatusCode::CONFLICT)
+            .body(BoxBody::new(Empty::new()))
+            .unwrap());
+    }
     let body = request.collect().await?.to_bytes();
+    let raw_body = String::from_utf8(body.to_vec()).unwrap();
     state.reports.lock().unwrap().push(Report {
         identity,
         session,
-        state: serde_json::from_slice(&body).unwrap(),
+        state: serde_json::from_str(&raw_body).unwrap(),
+        raw_body,
     });
     Ok(response
         .status(StatusCode::NO_CONTENT)

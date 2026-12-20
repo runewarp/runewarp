@@ -32,7 +32,10 @@ pub use input::{
 pub use limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 pub use role::{EndpointSessionRole, ManagedSessionRole};
 pub use session::{ManagedSession, ManagedSessionEvent, ManagedSessionRunError};
-pub use state::{RoleState, StateFields};
+pub use state::{
+    HostedServiceInventoryLimitError, MAX_HOSTED_SERVICE_INVENTORY_BYTES, RoleState, StateFields,
+    hosted_service_inventory_max_encoded_bytes, validate_hosted_service_inventory,
+};
 pub(crate) use timing::FIRST_SNAPSHOT_DEADLINE;
 pub use tls::{
     ControlRoleIdentityMaterial, ControlTlsMaterialError, SessionMaterial, TrustLoadError,

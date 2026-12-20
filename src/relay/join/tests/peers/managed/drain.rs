@@ -87,13 +87,13 @@ async fn a_drain_ends_idle_connections_at_once_and_the_rest_at_its_one_deadline(
     let held = json!({"home": 1, "idle": 0});
     world.relay.reports(&drained, true, held, 2).await;
     let idle = json!({"revision": "rev-1", "relays": {"r.test:443": empty()}});
-    reports(&world.idle_control, 0, idle).await;
+    hosting_reports(&world.idle_control, 0, idle).await;
     assert!(started.elapsed() < Duration::from_secs(3));
     // Home is not told before its own work ends, so its link still takes flows.
     Echo::open(&world.to_ssh).await;
     let home = joined(&world.relay.harness, BOTH);
     let home = json!({"revision": "rev-1", "relays": {"r.test:443": home}});
-    reports(&world.home_control, 0, home).await;
+    hosting_reports(&world.home_control, 0, home).await;
 
     // Neither asking again nor an input without the drain moves the deadline or reopens.
     world.relay.drain(&world.policy).await;

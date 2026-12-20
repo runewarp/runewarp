@@ -1,4 +1,8 @@
 {
   "revision": "ep-8",
-  "relays": {}
+  "relays": {},
+  "services": {
+    "seq": 1,
+    "names": []
+  }
 }

@@ -1004,6 +1004,11 @@ pub(crate) fn validate_prepared_endpoint_config(
         ),
         None => peers::validate_visitor_services_only(services, error_detail, &mut messages),
     };
+    if let Err(error) = crate::managed_session::validate_hosted_service_inventory(
+        managed_services.keys().map(String::as_str),
+    ) {
+        messages.push(error.to_string());
+    }
     let validated_services = services
         .into_iter()
         .map(|service| {

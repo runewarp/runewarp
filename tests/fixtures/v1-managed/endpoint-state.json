@@ -16,5 +16,9 @@
       "peer": [],
       "visitor": []
     }
+  },
+  "services": {
+    "seq": 1,
+    "names": ["api", "web"]
   }
 }

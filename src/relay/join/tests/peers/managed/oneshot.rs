@@ -149,7 +149,7 @@ impl World {
             _home: (home, home_control),
             _backends: backends,
         };
-        reports(&world.control, 0, world.daemon_report("rev-1")).await;
+        hosting_reports(&world.control, 0, world.daemon_report("rev-1")).await;
         for relay in &world.relays {
             let tunnels = json!({"home": 1, "laptop": 1});
             relay.reports("rev-1", false, tunnels, 0).await;
@@ -203,7 +203,7 @@ async fn a_call_and_a_daemon_under_one_key_report_apart() {
     reports(&world.control, 1, body).await;
     let relays = json!({"b.test:443": joined(&b.harness, PEER), "new.test:443": empty()});
     let daemon = json!({"revision": revision, "relays": relays});
-    reports(&world.control, 0, daemon.clone()).await;
+    hosting_reports(&world.control, 0, daemon.clone()).await;
     assert_eq!(one_shot.dialed().len(), 2);
 
     drop(called);
@@ -214,7 +214,7 @@ async fn a_call_and_a_daemon_under_one_key_report_apart() {
     b.reports("rev-1", false, tunnels, 0).await;
 
     // The daemon's coverage never moved, and the two sessions never spoke for each other.
-    reports(&world.control, 0, daemon).await;
+    hosting_reports(&world.control, 0, daemon).await;
     let states = world.control.states();
     let daemon_session = states[0].session_id();
     for state in &states {

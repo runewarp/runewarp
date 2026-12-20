@@ -690,7 +690,10 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
 
     {
         let bodies = fixture.metrics.state_raw_bodies.lock().unwrap();
-        assert_eq!(bodies[0], Bytes::from_static(br#"{"revision":"rev-1"}"#));
+        assert_eq!(
+            bodies[0],
+            Bytes::from_static(br#"{"revision":"rev-1","services":{"seq":1,"names":[]}}"#)
+        );
         let statuses = fixture.metrics.state_statuses.lock().unwrap();
         assert_eq!(statuses[0], 204);
         let paths = fixture.metrics.request_paths.lock().unwrap();
@@ -762,9 +765,26 @@ async fn applied_revision_is_not_repeated_without_another_snapshot() {
     let after_immediate = metrics.state_bodies.lock().unwrap().len();
     assert_eq!(after_immediate, 1);
 
-    tokio::time::advance(Duration::from_secs(40)).await;
+    tokio::time::advance(Duration::from_secs(29)).await;
     yield_tasks().await;
-    assert_eq!(metrics.state_bodies.lock().unwrap().len(), after_immediate);
+    assert_eq!(
+        metrics.state_bodies.lock().unwrap().len(),
+        after_immediate,
+        "hosting session must not refresh before the 30s interval"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    yield_tasks().await;
+    let bodies = metrics.state_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        after_immediate + 1,
+        "hosting session must refresh once after the 30s interval"
+    );
+    assert_eq!(
+        bodies[1],
+        serde_json::json!({"revision":"rev-1","services":{"seq":2,"names":[]}})
+    );
 
     let _ = stop_tx.send(());
     let _ = runner.await;
@@ -1222,9 +1242,11 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
             let ready = {
                 let bodies = fixture.metrics.state_bodies.lock().unwrap();
                 bodies.len() > reports_before
-                    && bodies
-                        .iter()
-                        .any(|body| body == &serde_json::json!({"revision":"rev-1"}))
+                    && bodies.last().is_some_and(|body| {
+                        body["revision"] == serde_json::json!("rev-1")
+                            && body["services"]["names"] == serde_json::json!([])
+                            && body["services"]["seq"].as_u64().is_some_and(|seq| seq >= 2)
+                    })
             };
             if ready {
                 break;
@@ -1562,7 +1584,10 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
 
     {
         let bodies = fixture.metrics.state_bodies.lock().unwrap();
-        assert_eq!(bodies[0], serde_json::json!({"revision":"rev-1"}));
+        assert_eq!(
+            bodies[0],
+            serde_json::json!({"revision":"rev-1","services":{"seq":1,"names":[]}})
+        );
     }
 
     let _ = stop_tx.send(());
@@ -2724,6 +2749,7 @@ async fn wait_for_event(
 /// Reports fixed role facts, in wire order, in every state document.
 struct FixedRoleState {
     fields: StateFields,
+    hosted_services: Option<Vec<String>>,
     changed: Notify,
 }
 
@@ -2736,6 +2762,11 @@ impl RoleState for FixedRoleState {
     fn changed(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.changed.notified())
     }
+
+    fn hosted_services(&self) -> BoxFuture<'_, Option<Vec<String>>> {
+        let services = self.hosted_services.clone();
+        Box::pin(async move { services })
+    }
 }
 
 /// Accepts any valid input for its role and reports [`FixedRoleState`].
@@ -2746,9 +2777,14 @@ struct FixedStateAdapter<I> {
 
 impl<I> FixedStateAdapter<I> {
     fn new(fields: StateFields) -> Self {
+        Self::with_hosted_services(fields, None)
+    }
+
+    fn with_hosted_services(fields: StateFields, hosted_services: Option<Vec<String>>) -> Self {
         Self {
             state: Arc::new(FixedRoleState {
                 fields,
+                hosted_services,
                 changed: Notify::new(),
             }),
             applied: Arc::new(Mutex::new(Vec::new())),
@@ -2895,18 +2931,41 @@ async fn relay_sessions_use_relay_paths_and_send_fixture_state_documents() {
 
 #[tokio::test]
 async fn endpoint_sessions_use_endpoint_paths_and_send_fixture_state_documents() {
-    for (snapshot, state) in [
-        ("endpoint-snapshot.json", "endpoint-state.json"),
-        ("endpoint-snapshot-empty.json", "endpoint-state-empty.json"),
+    for (role, snapshot, state) in [
+        (
+            runewarp::EndpointSessionRole::Hosting,
+            "endpoint-snapshot.json",
+            "endpoint-state.json",
+        ),
+        (
+            runewarp::EndpointSessionRole::Hosting,
+            "endpoint-snapshot-empty.json",
+            "endpoint-state-empty.json",
+        ),
+        (
+            runewarp::EndpointSessionRole::Caller,
+            "endpoint-snapshot.json",
+            "endpoint-state-one-shot.json",
+        ),
     ] {
-        let adapter =
-            FixedStateAdapter::<EndpointManagedInput>::new(fixture_facts(state, ENDPOINT_FACTS));
-        let (exchange, adapter) = exchange_fixture(
-            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
-            snapshot,
-            adapter,
-        )
-        .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compact_fixture(state)).expect("valid fixture JSON");
+        let hosted_services = parsed
+            .get("services")
+            .and_then(|services| services.get("names"))
+            .and_then(|names| names.as_array())
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().expect("string service name").to_owned())
+                    .collect::<Vec<_>>()
+            });
+        let adapter = FixedStateAdapter::<EndpointManagedInput>::with_hosted_services(
+            fixture_facts(state, ENDPOINT_FACTS),
+            hosted_services,
+        );
+        let (exchange, adapter) =
+            exchange_fixture(ManagedSessionRole::Endpoint(role), snapshot, adapter).await;
         assert_eq!(
             exchange.request_paths,
             ["GET /v1/endpoint/events", "PUT /v1/endpoint/state"],
@@ -3148,4 +3207,143 @@ async fn reject_with_session<A: RoleAdapter + Send + 'static>(
     };
     let _ = tokio::join!(run, watch);
     fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn hosting_session_periodically_refreshes_with_monotonic_seq_and_caller_and_relay_do_not() {
+    assert_eq!(
+        runewarp::ManagedSessionLimits::default().hosting_state_refresh_interval,
+        Duration::from_secs(30),
+        "default hosting state refresh interval must be 30s"
+    );
+
+    let short_limits = runewarp::ManagedSessionLimits {
+        hosting_state_refresh_interval: Duration::from_millis(1100),
+        ..runewarp::ManagedSessionLimits::default()
+    };
+
+    // 1. Hosting session periodically refreshes with strictly monotonic `seq` while `revision` is
+    //    unchanged.
+    let material = generate_control_mtls_material("runewarp-periodic-refresh");
+    let endpoint_snapshot = snapshot_sse("rev-1", &json!({"relays": []}).to_string());
+    let fixture = ControlFixture::start(&material, vec![endpoint_snapshot.clone()]).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let mut session = ManagedSession::with_limits(
+        fixture.control_address(),
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+        short_limits,
+    )
+    .unwrap();
+    let mut adapter = FixedStateAdapter::<EndpointManagedInput>::with_hosted_services(
+        vec![("relays", json!({}))],
+        Some(vec!["api".to_owned(), "web".to_owned()]),
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        let _ = session
+            .run(&mut adapter, |_| async {}, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    wait_for_state_bodies(&fixture.metrics, 3).await;
+    let _ = stop_tx.send(());
+    runner.await.unwrap();
+    let bodies = fixture.metrics.state_bodies.lock().unwrap().clone();
+    assert!(bodies.len() >= 3);
+    for (idx, expected_seq) in [(0, 1u64), (1, 2u64), (2, 3u64)] {
+        assert_eq!(bodies[idx]["revision"], json!("rev-1"));
+        assert_eq!(bodies[idx]["relays"], json!({}));
+        assert_eq!(
+            bodies[idx]["services"],
+            json!({"seq": expected_seq, "names": ["api", "web"]}),
+            "body {idx}: {}",
+            bodies[idx]
+        );
+    }
+    fixture.shutdown().await;
+
+    // 2. Caller session with the same short refresh interval sends only the initial report,
+    //    never refreshes periodically, and omits `services`.
+    let caller_fixture = ControlFixture::start(&material, vec![endpoint_snapshot]).await;
+    let mut caller_session = ManagedSession::with_limits(
+        caller_fixture.control_address(),
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Caller),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+        short_limits,
+    )
+    .unwrap();
+    let mut caller_adapter = FixedStateAdapter::<EndpointManagedInput>::with_hosted_services(
+        vec![("relays", json!({}))],
+        Some(vec!["must-not-leak".to_owned()]),
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let caller_runner = tokio::spawn(async move {
+        let _ = caller_session
+            .run(&mut caller_adapter, |_| async {}, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    wait_for_state_bodies(&caller_fixture.metrics, 1).await;
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    let _ = stop_tx.send(());
+    caller_runner.await.unwrap();
+    let caller_bodies = caller_fixture.metrics.state_bodies.lock().unwrap().clone();
+    assert_eq!(
+        caller_bodies.len(),
+        1,
+        "caller must not run periodic refresh: {caller_bodies:?}"
+    );
+    assert!(
+        caller_bodies[0].get("services").is_none(),
+        "caller must omit services: {}",
+        caller_bodies[0]
+    );
+    caller_fixture.shutdown().await;
+
+    // 3. Relay session with the same short refresh interval sends only the initial report,
+    //    never refreshes periodically, and omits `services`.
+    let relay_snapshot = snapshot_sse("rly-1", &json!({"tunnels": []}).to_string());
+    let relay_fixture = ControlFixture::start(&material, vec![relay_snapshot]).await;
+    let mut relay_session = ManagedSession::with_limits(
+        relay_fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+        short_limits,
+    )
+    .unwrap();
+    let mut relay_adapter = FixedStateAdapter::<RelayManagedInput>::new(vec![
+        ("generation", json!("01928f3e-7b6a-7c3d-8e4f-0123456789ab")),
+        ("draining", json!(false)),
+        ("tunnels", json!({})),
+        ("visitors", json!(0)),
+    ]);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_runner = tokio::spawn(async move {
+        let _ = relay_session
+            .run(&mut relay_adapter, |_| async {}, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    wait_for_state_bodies(&relay_fixture.metrics, 1).await;
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    let _ = stop_tx.send(());
+    relay_runner.await.unwrap();
+    let relay_bodies = relay_fixture.metrics.state_bodies.lock().unwrap().clone();
+    assert_eq!(
+        relay_bodies.len(),
+        1,
+        "relay must not run periodic refresh: {relay_bodies:?}"
+    );
+    assert!(
+        relay_bodies[0].get("services").is_none(),
+        "relay must omit services: {}",
+        relay_bodies[0]
+    );
+    relay_fixture.shutdown().await;
 }

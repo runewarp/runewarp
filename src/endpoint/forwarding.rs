@@ -24,6 +24,8 @@ use crate::{EndpointConfig, EndpointIdentity, OrderlyShutdown, RelayAddress};
 pub(crate) struct LocalConfig {
     pub(crate) pins: Vec<(String, EndpointIdentity)>,
     pub(crate) services: Vec<ServiceConfig>,
+    /// Sorted opted-in managed Service names (`service[].managed-hostnames = true`).
+    pub(crate) managed_services: Vec<String>,
     /// Whether any Service takes Visitors.
     pub(crate) visitors: bool,
 }
@@ -33,6 +35,7 @@ impl LocalConfig {
         Self {
             pins: config.peers.pins.clone(),
             services: config.peers.services.clone(),
+            managed_services: config.managed_services.keys().cloned().collect(),
             visitors: !config.services.is_empty(),
         }
     }
@@ -159,7 +162,9 @@ impl Forwarding {
     /// process hosts now.
     pub(crate) fn reload(&self, config: LocalConfig) -> Result<(), ReloadError> {
         let offer = config.offer();
+        let managed_services = config.managed_services;
         self.bindings.reload(config.pins, config.services)?;
+        self.relays.set_managed_services(managed_services);
         self.offer
             .send_if_modified(|current| std::mem::replace(current, offer) != offer);
         Ok(())

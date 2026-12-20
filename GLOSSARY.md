@@ -103,7 +103,7 @@ The URL that names a **Service**'s **Local backend** and the transport used to r
 _Avoid_: Backend address, tls://, Forward target
 
 **Managed hostname opt-in**:
-The operator's permission for a named **Service** on a **Managed** Endpoint to receive assigned **Public hostnames**. It grants neither **Public hostname authorization** nor **Peer** access.
+The operator's permission for a named **Service** on a **Managed** Endpoint to receive assigned **Public hostnames** and appear by name in the hosting session's **Managed state document** (`services.names`). It grants neither **Public hostname authorization** nor **Peer** access, and never exposes backends, paths, keys, or policies.
 
 **Service hostname matching**:
 The Endpoint-side rule that selects a **Service** from its configured **Public hostnames**, exact before **Wildcard Public hostname**, then the **Catch-all Service** if one is configured, after traffic has already been admitted into a **Tunnel**.
@@ -306,7 +306,7 @@ The **Control**-owned opaque identifier for one complete **Managed mode** input 
 _Avoid_: version number, sequence number, generation
 
 **Managed state document**:
-The complete current state a Managed **Relay instance** or **Endpoint instance** sends to **Control**, carrying its applied **Revision** and current role facts with no deltas.
+The complete current state a Managed **Relay instance** or **Endpoint instance** sends to **Control**, carrying its applied **Revision** and current role facts with no deltas. Hosting **Endpoint instances** also include their loaded opted-in **Service** inventory (`services`, distinct from Relay coverage in `relays`), while **Peer** caller sessions (`runewarp connect`) and **Relays** omit it.
 _Avoid_: State document, acknowledgment, heartbeat, status report
 
 **Endpoint assignment convergence**:

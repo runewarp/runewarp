@@ -1528,7 +1528,8 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
         child.wait_with_output().unwrap()
     });
 
-    // Wait for the competing host's first 409 Conflict, then finish caller A during retries.
+    // Wait for the competing host's first 409 Conflict, then let it exhaust all 5 bounded
+    // attempts while both caller sessions stay open simultaneously.
     {
         let deadline = Instant::now() + STEP;
         while control.hosting_conflicts() < 1 {
@@ -1536,20 +1537,6 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    std::io::Write::write_all(&mut caller_a_stdin, b"caller-a").unwrap();
-    drop(caller_a_stdin);
-    let caller_a_out = exited(caller_a).await;
-    assert!(
-        caller_a_out.status.success(),
-        "caller-a failed during conflict: {}",
-        String::from_utf8_lossy(&caller_a_out.stderr)
-    );
-    assert_eq!(caller_a_out.stdout, b"managed:caller-a");
-    assert!(
-        caller_a_out.stderr.is_empty(),
-        "caller-a stderr: {}",
-        String::from_utf8_lossy(&caller_a_out.stderr)
-    );
 
     // Competing host exhausts its 5 bounded attempts and exits nonzero without displacing incumbent.
     let competing_output = competing_task.await.unwrap();
@@ -1568,21 +1555,28 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
         "competing host must stop after the bounded 5 attempts"
     );
 
-    // Caller B, held open across the entire conflict and exit, finishes cleanly.
+    // Both callers, held open across the entire conflict and exit, finish independently.
+    std::io::Write::write_all(&mut caller_a_stdin, b"caller-a").unwrap();
+    drop(caller_a_stdin);
     std::io::Write::write_all(&mut caller_b_stdin, b"caller-b").unwrap();
     drop(caller_b_stdin);
-    let caller_b_out = exited(caller_b).await;
-    assert!(
-        caller_b_out.status.success(),
-        "caller-b failed after conflict exhaustion: {}",
-        String::from_utf8_lossy(&caller_b_out.stderr)
-    );
-    assert_eq!(caller_b_out.stdout, b"managed:caller-b");
-    assert!(
-        caller_b_out.stderr.is_empty(),
-        "caller-b stderr: {}",
-        String::from_utf8_lossy(&caller_b_out.stderr)
-    );
+    let (caller_a_out, caller_b_out) = tokio::join!(exited(caller_a), exited(caller_b));
+    for (label, output, expected) in [
+        ("caller-a", caller_a_out, b"managed:caller-a".as_slice()),
+        ("caller-b", caller_b_out, b"managed:caller-b".as_slice()),
+    ] {
+        assert!(
+            output.status.success(),
+            "{label} failed after conflict exhaustion: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected);
+        assert!(
+            output.stderr.is_empty(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     // Incumbent hosting process was never displaced and still serves fresh calls.
     let after_conflict = managed_site

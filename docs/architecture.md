@@ -186,7 +186,7 @@ flowchart LR
     S --> B
 ```
 
-1. The target `PEER/SERVICE` resolves to one exact Endpoint identity, from local `[peers]` first and then Control's directory.
+1. The target `PEER/SERVICE` resolves to one exact Endpoint identity: from a literal `rw1` key or local `[peers]` only for persistent Forwards, and from local `[peers]` ahead of Control's directory for one-shot `runewarp connect`.
 2. The caller reuses a proven link to that key, or asks a joined Relay for one. `run` keeps a Tunnel connection to every assigned address and tries them in order. `connect` dials one address at a time and stops at the first that works.
 3. The Relay checks the caller grant, offers the link to one joined connection of the exact key, and pairs one datagram context on each side. From then on it only changes the context ID on each packet.
 4. The two Endpoints run QUIC with TLS 1.3 inside that pair. Each pins the other's exact key. Both then prove that a full-size packet crosses in their direction before any flow opens, and keep proving it while flows run.

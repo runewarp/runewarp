@@ -1,7 +1,10 @@
-//! Forwards that name a peer by alias, while local pins and the Managed directory change.
+//! Persistent Forwards (`Bindings`) resolve literal keys and local `[peers]` only. One-shot
+//! `runewarp connect` (`OneShotBinding`) resolves local `[peers]` ahead of Control's directory.
 
 use super::*;
-use crate::endpoint::peer::{Bindings, PeerName, ReloadError, Retire, Selected, ServiceConfig};
+use crate::endpoint::peer::{
+    Bindings, OneShotBinding, PeerName, ReloadError, Retire, Selected, ServiceConfig,
+};
 
 fn alias(name: &str) -> PeerName {
     PeerName::Alias(name.to_owned())
@@ -69,17 +72,12 @@ impl World {
         }
     }
 
-    /// Laptop's bindings: `local` pins, the Managed directory `managed`, and Forwards to `home`
+    /// Laptop's persistent Forward bindings: local `[peers]` pins only, and Forwards to `home`
     /// and `quiet`.
-    fn bindings(
-        &self,
-        local: Vec<(String, EndpointIdentity)>,
-        managed: Vec<(String, EndpointIdentity)>,
-    ) -> Bindings {
+    fn bindings(&self, local: Vec<(String, EndpointIdentity)>) -> Bindings {
         let links: Arc<dyn Retire> = self.laptop.links.clone();
         Bindings::start(
             local,
-            managed,
             &[alias("home"), alias("quiet")],
             self.laptop.services.clone(),
             links,
@@ -101,12 +99,12 @@ impl World {
 }
 
 #[tokio::test]
-async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
+async fn removing_a_pin_stops_the_forward_and_retires_its_links_until_explicit_local_rebind() {
     let world = World::start().await;
-    let bindings = world.bindings(
-        vec![pin("home", &world.pinned), pin("quiet", &world.silent)],
-        vec![pin("home", &world.shadowed), pin("quiet", &world.shadowed)],
-    );
+    let bindings = world.bindings(vec![
+        pin("home", &world.pinned),
+        pin("quiet", &world.silent),
+    ]);
     bindings
         .reload(
             vec![pin("home", &world.pinned), pin("quiet", &world.silent)],
@@ -174,19 +172,17 @@ async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
             .services
             .admits(&world.shadowed.endpoint_identity)
     );
-    Echo::connect(&to_home).await.refuses().await;
-
-    // Another snapshot naming the hidden key does not bring the Forward back.
-    bindings.apply_managed(vec![pin("home", &world.shadowed)]);
+    let home_target = bindings.target(&alias("home"), "ssh").expect("configured");
+    assert_eq!(*home_target.binding.borrow(), Selected::Unresolved);
     Echo::connect(&to_home).await.refuses().await;
     assert_eq!(
         world.shadowed_ssh.accepted(),
         0,
-        "nothing reached the hidden key"
+        "nothing reached the unpinned key"
     );
     assert_eq!(world.pinned_ssh.accepted(), 1);
 
-    // An explicit local pin does.
+    // An explicit local pin rebinds it.
     bindings
         .reload(vec![pin("home", &world.shadowed)], vec![by_key()])
         .expect("valid");
@@ -195,23 +191,27 @@ async fn removing_a_pin_that_hides_a_directory_key_disables_the_forward() {
 }
 
 #[tokio::test]
-async fn a_fresh_start_resolves_from_its_own_inputs() {
+async fn a_fresh_start_without_a_local_pin_leaves_persistent_forwards_unresolved() {
     let world = World::start().await;
-    // What a restarted process sees after the pin was removed.
-    let bindings = world.bindings(Vec::new(), vec![pin("home", &world.shadowed)]);
+    // A fresh start (such as after restart) with no local `[peers]` entry leaves Forwards
+    // unresolved and refuses traffic.
+    let bindings = world.bindings(Vec::new());
     let to_home = world.forward(&bindings, "home", "ssh").await;
 
-    Echo::connect(&to_home).await.round(b"fresh").await;
+    Echo::connect(&to_home).await.refuses().await;
 
-    assert_eq!(world.shadowed_ssh.accepted(), 1);
-    let quiet = bindings.target(&alias("quiet"), "ssh").expect("configured");
-    assert_eq!(*quiet.binding.borrow(), Selected::Unresolved);
+    assert_eq!(world.pinned_ssh.accepted(), 0);
+    assert_eq!(world.shadowed_ssh.accepted(), 0);
+    for name in ["home", "quiet"] {
+        let target = bindings.target(&alias(name), "ssh").expect("configured");
+        assert_eq!(*target.binding.borrow(), Selected::Unresolved);
+    }
 }
 
 #[tokio::test]
 async fn a_rebound_pin_ends_old_flows_before_new_ones_use_the_new_key() {
     let world = World::start().await;
-    let bindings = world.bindings(vec![pin("home", &world.pinned)], Vec::new());
+    let bindings = world.bindings(vec![pin("home", &world.pinned)]);
     let to_home = world.forward(&bindings, "home", "ssh").await;
     let mut before = Echo::connect(&to_home).await;
     before.round(b"old key").await;
@@ -228,40 +228,64 @@ async fn a_rebound_pin_ends_old_flows_before_new_ones_use_the_new_key() {
     );
 }
 
-#[tokio::test]
-async fn a_directory_change_moves_a_forward_no_pin_covers() {
-    let world = World::start().await;
-    let bindings = world.bindings(Vec::new(), vec![pin("home", &world.pinned)]);
-    let to_home = world.forward(&bindings, "home", "ssh").await;
-    let mut before = Echo::connect(&to_home).await;
-    before.round(b"first directory key").await;
+#[test]
+fn one_shot_binding_resolves_local_pins_ahead_of_control_and_follows_directory_when_unpinned() {
+    let (pinned, first, second) = (key(), key(), key());
 
-    bindings.apply_managed(vec![pin("home", &world.shadowed)]);
-
-    before.refuses().await;
-    Echo::connect(&to_home).await.round(b"second").await;
+    // Unpinned one-shot call follows Control's directory updates.
+    let unpinned = OneShotBinding::start(Vec::new(), vec![pin("home", &first)], alias("home"));
+    let watch = unpinned.binding();
     assert_eq!(
-        (world.pinned_ssh.accepted(), world.shadowed_ssh.accepted()),
-        (1, 1)
+        *watch.borrow(),
+        Selected::Key(first.endpoint_identity.clone())
     );
-    // Removed from the directory: nothing to reach until it returns.
-    bindings.apply_managed(Vec::new());
-    Echo::connect(&to_home).await.refuses().await;
-    bindings.apply_managed(vec![pin("home", &world.shadowed)]);
-    Echo::connect(&to_home).await.round(b"back").await;
+
+    unpinned.apply_managed(vec![pin("home", &second)]);
+    assert_eq!(
+        *watch.borrow(),
+        Selected::Key(second.endpoint_identity.clone())
+    );
+
+    unpinned.apply_managed(Vec::new());
+    assert_eq!(*watch.borrow(), Selected::Unresolved);
+
+    unpinned.apply_managed(vec![pin("home", &second)]);
+    assert_eq!(
+        *watch.borrow(),
+        Selected::Key(second.endpoint_identity.clone())
+    );
+
+    // Pinned one-shot call stays strictly on the local `[peers]` pin regardless of Control.
+    let local_pinned = OneShotBinding::start(
+        vec![pin("home", &pinned)],
+        vec![pin("home", &first)],
+        alias("home"),
+    );
+    let pinned_watch = local_pinned.binding();
+    assert_eq!(
+        *pinned_watch.borrow(),
+        Selected::Key(pinned.endpoint_identity.clone())
+    );
+
+    local_pinned.apply_managed(vec![pin("home", &second)]);
+    assert_eq!(
+        *pinned_watch.borrow(),
+        Selected::Key(pinned.endpoint_identity.clone())
+    );
+
+    local_pinned.apply_managed(Vec::new());
+    assert_eq!(
+        *pinned_watch.borrow(),
+        Selected::Key(pinned.endpoint_identity.clone())
+    );
 }
 
 #[test]
 fn names_that_local_pins_shadow_are_counted_in_a_warning_and_never_written() {
-    struct NoLinks;
-    impl Retire for NoLinks {
-        fn retire(&self, _key: &EndpointIdentity) {}
-    }
     let (mine, theirs) = (key(), key());
-    let services = Services::new(Vec::new(), Arc::new(Semaphore::new(1)));
-    let mut bindings = None;
-    let mut warned = |action: &mut dyn FnMut(&mut Option<Bindings>)| {
-        let logs = crate::quic::tests::capture_logs(|| action(&mut bindings));
+    let mut binding = None;
+    let mut warned = |action: &mut dyn FnMut(&mut Option<OneShotBinding>)| {
+        let logs = crate::quic::tests::capture_logs(|| action(&mut binding));
         let secrets = [
             "home".to_owned(),
             "office".to_owned(),
@@ -280,21 +304,19 @@ fn names_that_local_pins_shadow_are_counted_in_a_warning_and_never_written() {
     let managed = vec![pin("home", &theirs), pin("office", &mine)];
     // `office` is the same key either way, so there is nothing to choose between.
     assert_eq!(
-        warned(&mut |bindings| {
-            *bindings = Some(Bindings::start(
+        warned(&mut |binding| {
+            *binding = Some(OneShotBinding::start(
                 local.clone(),
                 managed.clone(),
-                &[],
-                services.clone(),
-                Arc::new(NoLinks),
+                alias("home"),
             ));
         }),
         ["1"]
     );
     let apply = |managed: Vec<(String, EndpointIdentity)>| {
-        move |bindings: &mut Option<Bindings>| {
-            let bindings = bindings.as_ref().expect("started");
-            bindings.apply_managed(managed.clone());
+        move |binding: &mut Option<OneShotBinding>| {
+            let binding = binding.as_ref().expect("started");
+            binding.apply_managed(managed.clone());
         }
     };
     let silent = Vec::<String>::new();
@@ -307,11 +329,4 @@ fn names_that_local_pins_shadow_are_counted_in_a_warning_and_never_written() {
     assert_eq!(warned(&mut apply(both.clone())), ["2"]);
     assert_eq!(warned(&mut apply(Vec::new())), silent);
     assert_eq!(warned(&mut apply(both)), ["2"]);
-    let mut unpinned = |bindings: &mut Option<Bindings>| {
-        let bindings = bindings.as_ref().expect("started");
-        bindings
-            .reload(vec![pin("office", &mine)], Vec::new())
-            .expect("valid");
-    };
-    assert_eq!(warned(&mut unpinned), ["1"]);
 }

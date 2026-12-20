@@ -487,7 +487,7 @@ async fn a_changed_pin_ends_the_call_without_another_dial() {
     let (pin, pinned) = watch::channel(Selected::Key(world.home.endpoint_identity.clone()));
     let change = async {
         sleep(Duration::from_millis(200)).await;
-        pin.send_replace(Selected::Disabled);
+        pin.send_replace(Selected::Unresolved);
     };
 
     let (changed, ()) = tokio::join!(

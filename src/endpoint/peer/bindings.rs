@@ -1,16 +1,17 @@
-//! Which key each Forward reaches, and which callers each Service admits, as local pins and the
-//! Managed directory change while the process runs.
+//! Which key each persistent Forward reaches, which callers each Service admits, and which key a
+//! one-shot `runewarp connect` call targets.
 //!
-//! A Forward names a peer by a canonical key or by an alias. Local `[peers]` pins resolve an alias
-//! ahead of the Managed directory, and only local pins name inbound callers. A Forward follows
-//! deliberate changes: a new local pin for its alias, or a new directory entry while no local pin
-//! covers it. It never falls through from a removed pin to the directory: once its pin goes, the
-//! Forward is disabled until a local pin names a key again or the process restarts, unless the
-//! directory names the very same key. Whenever a Forward
-//! leaves a key, its flows to that key end, and so do the links and setups no Forward still needs.
+//! Persistent Forwards ([`Bindings`]) resolve literal `rw1` keys and local `[peers]` pins only,
+//! never Control's Managed peer directory — not at startup, not on directory updates, not on
+//! reload, and not across process restart. Removing a local pin transitions its Forwards to
+//! [`Selected::Unresolved`] and retires the old key's links and setups immediately, even if
+//! Control's directory names the same key. Only an explicit local rebind (`[peers]` entry or
+//! literal `rw1` key) selects a key again. Inbound `allow-peers` also resolves local `[peers]`
+//! pins only.
 //!
-//! A pin that overrides a different key from the directory is warned about by count. Nothing here
-//! logs aliases or keys.
+//! One-shot `runewarp connect` ([`OneShotBinding`]) resolves literal `rw1` keys, then local
+//! `[peers]` pins, then Control's Managed peer directory. A local pin that overrides a different
+//! key from Control's directory is warned about by count. Nothing here logs aliases or keys.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,26 +53,24 @@ impl std::fmt::Display for ReloadError {
 
 impl std::error::Error for ReloadError {}
 
-/// Where one Forward leads now.
+/// Where one Forward or one-shot call leads now.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Selected {
     Key(EndpointIdentity),
-    /// No pin or directory entry names its alias yet.
+    /// No local pin (or, for one-shot `connect`, directory entry) names its alias.
     Unresolved,
-    /// Its local pin went away. Only a new local pin or a restart brings it back.
-    Disabled,
 }
 
 impl Selected {
     pub(crate) fn key(&self) -> Option<&EndpointIdentity> {
         match self {
             Self::Key(key) => Some(key),
-            Self::Unresolved | Self::Disabled => None,
+            Self::Unresolved => None,
         }
     }
 }
 
-/// What a Forward follows to find its key.
+/// What a Forward or one-shot call follows to find its key.
 pub(crate) type Binding = watch::Receiver<Selected>;
 
 /// Ends links and setups to a key that no Forward selects any more.
@@ -79,7 +78,10 @@ pub(crate) trait Retire: Send + Sync {
     fn retire(&self, key: &EndpointIdentity);
 }
 
-/// The bindings of one process.
+/// Persistent Forward and inbound Service bindings of one `runewarp run` process.
+///
+/// Resolves literal `rw1` keys and local `[peers]` pins only; never consults Control's peer
+/// directory.
 pub(crate) struct Bindings {
     state: Mutex<State>,
     services: Arc<Services>,
@@ -88,42 +90,26 @@ pub(crate) struct Bindings {
 
 struct State {
     local: HashMap<String, EndpointIdentity>,
-    managed: HashMap<String, EndpointIdentity>,
-    forwards: HashMap<PeerName, Forward>,
-    /// The names already warned about because their pins override another key.
-    shadowed: HashSet<String>,
-}
-
-struct Forward {
-    selected: watch::Sender<Selected>,
-    /// The key came from a local pin.
-    pinned: bool,
+    forwards: HashMap<PeerName, watch::Sender<Selected>>,
 }
 
 impl Bindings {
-    /// Resolve every Forward from this process's own inputs: a fresh start, which may select a
-    /// directory key that an earlier process never used.
+    /// Resolve every persistent Forward from local `[peers]` pins and literal `rw1` keys only.
     pub(crate) fn start(
         local: Vec<(String, EndpointIdentity)>,
-        managed: Vec<(String, EndpointIdentity)>,
         forwards: &[PeerName],
         services: Arc<Services>,
         links: Arc<dyn Retire>,
     ) -> Self {
         let mut state = State {
             local: local.into_iter().collect(),
-            managed: managed.into_iter().collect(),
             forwards: HashMap::new(),
-            shadowed: HashSet::new(),
         };
-        state.warn_shadowed();
         for name in forwards {
-            let (selected, pinned) = state.resolve(name);
-            let forward = Forward {
-                selected: watch::Sender::new(selected),
-                pinned,
-            };
-            state.forwards.insert(name.clone(), forward);
+            let selected = state.resolve(name);
+            state
+                .forwards
+                .insert(name.clone(), watch::Sender::new(selected));
         }
         Self {
             state: Mutex::new(state),
@@ -138,7 +124,7 @@ impl Bindings {
 
     /// What a configured Forward to `peer` reaches, and follows.
     pub(crate) fn target(&self, peer: &PeerName, service: &str) -> Option<ForwardTarget> {
-        let binding = self.lock().forwards.get(peer)?.selected.subscribe();
+        let binding = self.lock().forwards.get(peer)?.subscribe();
         Some(ForwardTarget {
             binding,
             service: service.to_owned(),
@@ -155,64 +141,20 @@ impl Bindings {
         let services = inbound(services, &local)?;
         let mut state = self.lock();
         let before = state.selected_keys();
-        let previous = std::mem::replace(&mut state.local, local);
-        state.warn_shadowed();
+        state.local = local;
         let names: Vec<PeerName> = state.forwards.keys().cloned().collect();
         for name in names {
-            let PeerName::Alias(alias) = &name else {
+            if matches!(name, PeerName::Key(_)) {
                 continue;
-            };
-            let now = state.local.get(alias).cloned();
-            let forward = &state.forwards[&name];
-            let next = match (now, forward.pinned) {
-                // An explicit local rebind, or the same pin kept: either way the pin decides.
-                (Some(key), _) => Some((Selected::Key(key), true)),
-                // The pin went. Falling through to the directory, now or on a later snapshot,
-                // could send this Forward's traffic to a key the operator never chose for it.
-                (None, true) => match (state.managed.get(alias), previous.get(alias)) {
-                    (Some(key), Some(pinned)) if key == pinned => {
-                        Some((Selected::Key(key.clone()), false))
-                    }
-                    _ => Some((Selected::Disabled, false)),
-                },
-                (None, false) => None,
-            };
-            if let Some((selected, pinned)) = next {
-                state.select(&name, selected, pinned);
             }
+            let selected = state.resolve(&name);
+            state.select(&name, selected);
         }
         let retired = state.retired_since(&before);
         drop(state);
         self.services.replace(services);
         self.retire(retired);
         Ok(())
-    }
-
-    /// Apply a complete Managed directory. It moves only Forwards that no local pin covers and
-    /// that are not disabled.
-    pub(crate) fn apply_managed(&self, managed: Vec<(String, EndpointIdentity)>) {
-        let mut state = self.lock();
-        let before = state.selected_keys();
-        state.managed = managed.into_iter().collect();
-        state.warn_shadowed();
-        let names: Vec<PeerName> = state.forwards.keys().cloned().collect();
-        for name in names {
-            let PeerName::Alias(alias) = &name else {
-                continue;
-            };
-            let forward = &state.forwards[&name];
-            if forward.pinned || *forward.selected.borrow() == Selected::Disabled {
-                continue;
-            }
-            let selected = match state.managed.get(alias) {
-                Some(key) => Selected::Key(key.clone()),
-                None => Selected::Unresolved,
-            };
-            state.select(&name, selected, false);
-        }
-        let retired = state.retired_since(&before);
-        drop(state);
-        self.retire(retired);
     }
 
     fn retire(&self, keys: Vec<EndpointIdentity>) {
@@ -223,8 +165,100 @@ impl Bindings {
 }
 
 impl State {
-    /// Warn when the pins that override a different key from the directory change. A pin for the
-    /// very same key overrides nothing: it only confirms what Control says.
+    fn resolve(&self, name: &PeerName) -> Selected {
+        match name {
+            PeerName::Key(key) => Selected::Key(key.clone()),
+            PeerName::Alias(alias) => match self.local.get(alias) {
+                Some(key) => Selected::Key(key.clone()),
+                None => Selected::Unresolved,
+            },
+        }
+    }
+
+    fn select(&mut self, name: &PeerName, selected: Selected) {
+        if let Some(forward) = self.forwards.get_mut(name) {
+            forward.send_if_modified(|current| {
+                std::mem::replace(current, selected.clone()) != selected
+            });
+        }
+    }
+
+    fn selected_keys(&self) -> HashSet<EndpointIdentity> {
+        self.forwards
+            .values()
+            .filter_map(|forward| forward.borrow().key().cloned())
+            .collect()
+    }
+
+    /// Keys selected before that no Forward selects now.
+    fn retired_since(&self, before: &HashSet<EndpointIdentity>) -> Vec<EndpointIdentity> {
+        let now = self.selected_keys();
+        before.difference(&now).cloned().collect()
+    }
+}
+
+/// Binding for a one-shot `runewarp connect` call: literal `rw1` key, then local `[peers]` pin,
+/// then Control's Managed peer directory.
+pub(crate) struct OneShotBinding {
+    state: Mutex<OneShotState>,
+}
+
+struct OneShotState {
+    local: HashMap<String, EndpointIdentity>,
+    managed: HashMap<String, EndpointIdentity>,
+    target: PeerName,
+    selected: watch::Sender<Selected>,
+    /// The names already warned about because their local pins override another key from Control.
+    shadowed: HashSet<String>,
+}
+
+impl OneShotBinding {
+    /// Resolve `target` from `local` pins ahead of Control's `managed` directory.
+    pub(crate) fn start(
+        local: Vec<(String, EndpointIdentity)>,
+        managed: Vec<(String, EndpointIdentity)>,
+        target: PeerName,
+    ) -> Self {
+        let mut state = OneShotState {
+            local: local.into_iter().collect(),
+            managed: managed.into_iter().collect(),
+            target,
+            selected: watch::Sender::new(Selected::Unresolved),
+            shadowed: HashSet::new(),
+        };
+        state.warn_shadowed();
+        let selected = state.resolve();
+        state.selected.send_replace(selected);
+        Self {
+            state: Mutex::new(state),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, OneShotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Watch handle for the resolved key of this call.
+    pub(crate) fn binding(&self) -> Binding {
+        self.lock().selected.subscribe()
+    }
+
+    /// Apply a complete Managed peer directory. Local `[peers]` pins stay strictly ahead of
+    /// Control; an unpinned alias follows Control's directory.
+    pub(crate) fn apply_managed(&self, managed: Vec<(String, EndpointIdentity)>) {
+        let mut state = self.lock();
+        state.managed = managed.into_iter().collect();
+        state.warn_shadowed();
+        let selected = state.resolve();
+        state
+            .selected
+            .send_if_modified(|current| std::mem::replace(current, selected.clone()) != selected);
+    }
+}
+
+impl OneShotState {
+    /// Warn when the local pins that override a different key from Control's directory change. A
+    /// pin for the very same key overrides nothing: it only confirms what Control says.
     fn warn_shadowed(&mut self) {
         let shadowed: HashSet<String> = self
             .local
@@ -238,37 +272,14 @@ impl State {
         self.shadowed = shadowed;
     }
 
-    fn resolve(&self, name: &PeerName) -> (Selected, bool) {
-        match name {
-            PeerName::Key(key) => (Selected::Key(key.clone()), true),
+    fn resolve(&self) -> Selected {
+        match &self.target {
+            PeerName::Key(key) => Selected::Key(key.clone()),
             PeerName::Alias(alias) => match (self.local.get(alias), self.managed.get(alias)) {
-                (Some(key), _) => (Selected::Key(key.clone()), true),
-                (None, Some(key)) => (Selected::Key(key.clone()), false),
-                (None, None) => (Selected::Unresolved, false),
+                (Some(key), _) | (None, Some(key)) => Selected::Key(key.clone()),
+                (None, None) => Selected::Unresolved,
             },
         }
-    }
-
-    fn select(&mut self, name: &PeerName, selected: Selected, pinned: bool) {
-        if let Some(forward) = self.forwards.get_mut(name) {
-            forward.pinned = pinned;
-            forward.selected.send_if_modified(|current| {
-                std::mem::replace(current, selected.clone()) != selected
-            });
-        }
-    }
-
-    fn selected_keys(&self) -> HashSet<EndpointIdentity> {
-        self.forwards
-            .values()
-            .filter_map(|forward| forward.selected.borrow().key().cloned())
-            .collect()
-    }
-
-    /// Keys selected before that no Forward selects now.
-    fn retired_since(&self, before: &HashSet<EndpointIdentity>) -> Vec<EndpointIdentity> {
-        let now = self.selected_keys();
-        before.difference(&now).cloned().collect()
     }
 }
 

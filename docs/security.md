@@ -104,8 +104,10 @@ The hook is process-wide, so only the binary installs it. The library installs n
 
 - two independent checks authorize every flow: the Relay's caller grant for the host's Tunnel, and the host Service's `allow-peers`; neither implies the other, and a link one way grants nothing the other way
 - a link reaches one exact key. The caller ends the call if any other key answers, and never retries a mismatch on another Relay
-- peer names are local shorthand. Control's directory can supply names for outbound calls only, so in Managed mode without a local pin the caller trusts Control for the key behind a name. Pin keys in `[peers]` when that matters
-- a Forward never switches to another key silently: removing a local pin that masked a different Control key stops the Forwards that use it
+- peer names are local shorthand. Persistent TCP and UDP Forwards resolve only exact `rw1` keys and local `[peers]` pins, never Control's directory, across reloads and restarts. Compare the remote Endpoint's fingerprint (`runewarp identity show`) out of band and pin it manually in `[peers]`
+- Control's peer directory applies only to one-shot `runewarp connect` calls, where local `[peers]` pins still take precedence. An unpinned Managed `runewarp connect` trusts Control for the key behind the name; pin the key locally or pass a literal `rw1` key when that matters
+- removing a local `[peers]` pin stops the Forwards using it immediately and retires their links, even when Control's directory carries the same key. Neither a directory update nor a process restart selects a replacement; only an explicit local rebind does ([ADR 0023](adr/0023-persistent-forwards-require-local-pins.md))
+- restricted inbound `[[service]]` `allow-peers` accepts only exact `rw1` keys and local `[peers]` pins, never Control's directory. Explicit `allow-peers = ["*"]` delegates caller admission for that Service to the Relay (and Control in Managed mode), admitting present and future Relay-authorized callers without a host reload; omission disables peer ingress and `[]` denies all
 - the Relay answers an unknown, denied and offline destination the same way, and a host answers an unknown Service, a denied caller and a missing transport the same way
 - dropping a grant or a caller, or removing a Service, ends the affected links or flows at once
 - a Service shared by Visitors and peers cannot use `visitor-tcp-proxy-protocol`, because a peer flow has no address metadata and its bytes would otherwise be read as a forged header

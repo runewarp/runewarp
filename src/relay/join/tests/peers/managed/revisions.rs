@@ -28,7 +28,8 @@ impl World {
         laptop_control.publish(&assigned(&["r.test"], &[("home", &home_key)]).to_string());
         let hosting = Local::hosting(vec![offered("ssh", &ssh, &[&laptop_key])], true);
         let home = Daemon::start(&home_key, &home_control, &network, hosting).await;
-        let calling = Local::calling(&["home"]);
+        let mut calling = Local::calling(&["home"]);
+        calling.pins = vec![("home".to_owned(), home_key.endpoint_identity.clone())];
         let laptop = Daemon::start(&laptop_key, &laptop_control, &network, calling).await;
         let to_ssh = laptop.forward("home", "ssh").await;
         let world = Self {
@@ -140,11 +141,11 @@ async fn a_bad_revision_changes_nothing_and_never_undoes_a_revocation() {
 }
 
 #[tokio::test]
-async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory() {
+async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory_changes_never_move_a_forward() {
     let world = World::start().await;
     let mut echo = Echo::open(&world.to_ssh).await;
     let other = key();
-    // The directory moves home to another key, but the address beside it is invalid.
+    // Invalid Relay address beside a directory change: rejected, keeping the running assignment.
     let bad = world
         .laptop_control
         .publish(&assigned(&["not an address"], &[("home", &other)]).to_string());
@@ -153,13 +154,13 @@ async fn a_bad_endpoint_revision_keeps_the_assignment_and_directory() {
     Echo::open(&world.to_ssh).await;
     world.laptop_reports("rev-1").await;
 
-    // Valid, the same move ends the flow at once and leaves home's key alone from then on.
+    // A valid revision that moves `home` in Control's directory never moves a persistent Forward.
     let moved = world
         .laptop_control
         .publish(&assigned(&["r.test"], &[("home", &other)]).to_string());
     world.laptop.session().applied(&moved).await;
-    echo.ends().await;
-    Echo::connect(&world.to_ssh).await.refuses().await;
+    echo.round(b"still pinned").await;
+    Echo::open(&world.to_ssh).await;
     world.laptop_reports(&moved).await;
 }
 

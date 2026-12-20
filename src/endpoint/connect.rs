@@ -17,8 +17,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::links::{Authenticate, AuthenticateError, reported_relays};
 use super::peer::{
-    Bindings, FlowError, PeerAuthenticator, PeerLink, Retire, Selected, Services, TargetName,
-    TcpFlow,
+    FlowError, OneShotBinding, PeerAuthenticator, PeerLink, Selected, TargetName, TcpFlow,
 };
 use crate::managed_session::{
     ApplyError, EndpointManagedInput, FIRST_SNAPSHOT_DEADLINE, InputError, ManagedSessionLimits,
@@ -171,18 +170,11 @@ impl RoleState for CallRelays {
     }
 }
 
-/// Nothing a one-shot call holds outlives it, so leaving a key ends no other links.
-struct NoLinks;
-
-impl Retire for NoLinks {
-    fn retire(&self, _key: &EndpointIdentity) {}
-}
-
 /// The Managed role of a `runewarp connect` process: each revision assigns its Relay addresses and
 /// directory, and it reports its own call alone.
 pub(crate) struct CallRole {
     relays: Arc<CallRelays>,
-    bindings: Arc<Bindings>,
+    binding: Arc<OneShotBinding>,
     /// Set by the first revision this process applied.
     fresh: watch::Sender<bool>,
 }
@@ -199,7 +191,7 @@ impl RoleAdapter for CallRole {
 
     async fn apply(&mut self, input: EndpointManagedInput) -> Result<(), ApplyError> {
         self.relays.assign(input.relays);
-        self.bindings.apply_managed(input.peers);
+        self.binding.apply_managed(input.peers);
         self.fresh.send_replace(true);
         Ok(())
     }
@@ -214,7 +206,7 @@ impl RoleAdapter for CallRole {
 pub(crate) struct OneShot {
     target: TargetName,
     relays: Arc<CallRelays>,
-    bindings: Arc<Bindings>,
+    binding: Arc<OneShotBinding>,
     fresh: watch::Receiver<bool>,
 }
 
@@ -243,24 +235,17 @@ impl OneShot {
         relays: Vec<RelayAddress>,
         managed: bool,
     ) -> (Self, Option<CallRole>) {
-        let services = Services::new(Vec::new(), Arc::new(tokio::sync::Semaphore::new(1)));
-        let bindings = Bindings::start(
-            pins,
-            Vec::new(),
-            std::slice::from_ref(&target.peer),
-            services,
-            Arc::new(NoLinks),
-        );
+        let binding = OneShotBinding::start(pins, Vec::new(), target.peer.clone());
         let (applied, fresh) = watch::channel(!managed);
         let one_shot = Self {
             target,
             relays: CallRelays::new(relays),
-            bindings: Arc::new(bindings),
+            binding: Arc::new(binding),
             fresh,
         };
         let role = managed.then(|| CallRole {
             relays: one_shot.relays.clone(),
-            bindings: one_shot.bindings.clone(),
+            binding: one_shot.binding.clone(),
             fresh: applied,
         });
         (one_shot, role)
@@ -277,15 +262,10 @@ impl OneShot {
         if !matches!(input, Ok(Ok(_))) {
             return Err(CallError::NoInput);
         }
-        let TargetName { peer, service } = &self.target;
-        let pin = self
-            .bindings
-            .target(peer, service)
-            .ok_or(CallError::Unresolved)?;
         call(
             self.relays.clone(),
-            pin.binding,
-            service,
+            self.binding.binding(),
+            &self.target.service,
             dial,
             authenticator,
         )

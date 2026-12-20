@@ -751,3 +751,110 @@ mod capacity_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod metrics_listener_tests {
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    use super::EndpointRuntime;
+
+    fn endpoint_settings(
+        dir: &std::path::Path,
+        metrics_bind_addresses: Vec<SocketAddr>,
+    ) -> crate::EndpointConfig {
+        std::fs::write(
+            dir.join("endpoint.key"),
+            crate::IdentityKey::generate().expect("key").to_pem(),
+        )
+        .expect("identity key");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "relays = [\"relay.example.test\"]\nidentity-key = \"endpoint.key\"\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n",
+        )
+        .expect("config");
+        let mut settings = crate::load_endpoint_config(&path).expect("valid settings");
+        settings.metrics_bind_addresses = metrics_bind_addresses;
+        settings
+    }
+
+    async fn scrape_status(address: SocketAddr) -> io::Result<String> {
+        let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(address))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n")
+            .await?;
+        let mut response = String::new();
+        timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read timed out"))??;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn ipv4_and_ipv6_wildcard_metrics_listeners_bind_on_same_port()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut last_bound = Vec::new();
+        for _ in 0..5 {
+            let probe = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+            let port = probe.local_addr()?.port();
+            drop(probe);
+            let expected = vec![
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+            ];
+            let settings = endpoint_settings(directory.path(), expected.clone());
+            let runtime =
+                EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                    .await?;
+            let bound = runtime.metrics_addrs();
+            if bound == expected {
+                return Ok(());
+            }
+            last_bound = bound;
+        }
+        Err(format!("expected both wildcard metrics listeners to bind, got {last_bound:?}").into())
+    }
+
+    #[tokio::test]
+    async fn lone_ipv6_metrics_listener_leaves_ipv4_free_and_serves_ipv6()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Hold the IPv4 side before Endpoint binds, then release and rebind it so parallel tests
+        // cannot claim the port and both Linux (early bind failure) and macOS (rebind failure)
+        // catch a dual-stack socket.
+        let ipv4_held = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let v4_addr = ipv4_held.local_addr()?;
+        let v6_bind = SocketAddr::from((Ipv6Addr::UNSPECIFIED, v4_addr.port()));
+
+        let directory = tempfile::tempdir()?;
+        let settings = endpoint_settings(directory.path(), vec![v6_bind]);
+        let runtime =
+            EndpointRuntime::prepare(&settings, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        assert_eq!(runtime.metrics_addrs(), vec![v6_bind]);
+
+        drop(ipv4_held);
+        let _ipv4_listener = std::net::TcpListener::bind(v4_addr).map_err(|err| {
+            format!("lone IPv6 endpoint metrics listener must not claim {v4_addr}: {err}")
+        })?;
+
+        let v6_loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, v4_addr.port()));
+        let response = scrape_status(v6_loopback).await?;
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected metrics response: {response}"
+        );
+        assert!(
+            response.contains("runewarp_endpoint_tunnel_connections"),
+            "missing endpoint metric in response: {response}"
+        );
+        Ok(())
+    }
+}

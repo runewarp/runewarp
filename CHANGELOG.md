@@ -62,6 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Endpoint `metrics-listeners` now bind IPv6 addresses with `IPV6_V6ONLY`, matching Relay metrics and other Runewarp listeners, so a lone `[::]` listener no longer exposes unauthenticated metrics over IPv4 or conflicts with an IPv4 listener on the same port. ([#647](https://github.com/runewarp/runewarp/pull/647))
 - Managed-session SSE parsing now accumulates `data:` lines into a single bounded buffer instead of one allocation per line, keeping event memory bounded to the 4 MiB snapshot limit even for events made of many empty or 1-byte `data:` lines. ([#645](https://github.com/runewarp/runewarp/pull/645))
 
 ## [0.3.0] - 2026-12-06

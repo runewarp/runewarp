@@ -18,6 +18,7 @@ Runewarp makes no outbound calls for metrics. Any collector that scrapes Prometh
 - At most 4 scrape connections are open at once. Further connections close immediately.
 - Each connection serves one request and closes. A connection still open after 5 seconds is closed.
 - The listener has no authentication or TLS. Bind it to loopback or a private network.
+- IPv6 listeners set `IPV6_V6ONLY`, so IPv4 and IPv6 wildcard addresses can share a port and a lone IPv6 listener never accepts IPv4 or IPv4-mapped peers.
 - A bind failure never stops the runtime. It logs `ERROR <role> metrics listener disabled: config-key=metrics-listeners bind-address=<address>: bind failed: <error>` (where `<role>` is `relay` or `endpoint`) and disables only that listener, leaving any other configured metrics listeners and the runtime running. A successful bind logs `INFO <role> metrics listener enabled: bind-address=<address>`.
 - The Relay keeps the listener open through graceful shutdown and Managed drain. A Managed Relay runtime keeps it open after a drain completes, while it keeps reporting, and closes it when the runtime returns.
 

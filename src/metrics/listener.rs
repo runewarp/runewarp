@@ -32,26 +32,10 @@ pub(crate) struct MetricsListener {
 }
 
 impl MetricsListener {
-    /// Bind and serve `collector`. Metrics never gate serving: a bind failure logs an error
-    /// naming `config_key` and returns `None`, and the runtime continues without metrics.
+    /// Bind and serve `collector`, setting `IPV6_V6ONLY` on IPv6 addresses. Metrics never gate
+    /// serving: a bind failure logs an error naming `config_key` and returns `None`, and the
+    /// runtime continues without metrics.
     pub(crate) async fn bind(
-        role: &'static str,
-        config_key: &'static str,
-        bind_addr: SocketAddr,
-        collector: Arc<dyn Collector>,
-    ) -> Option<Self> {
-        let listener = match TcpListener::bind(bind_addr).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                runtime_log::metrics_listener_bind_failed(role, config_key, bind_addr, &error);
-                return None;
-            }
-        };
-        Self::from_listener(role, config_key, bind_addr, listener, collector)
-    }
-
-    /// Like [`Self::bind`], but binds IPv6 addresses with `IPV6_V6ONLY` (used by the Relay).
-    pub(crate) async fn bind_ipv6_only(
         role: &'static str,
         config_key: &'static str,
         bind_addr: SocketAddr,
@@ -67,16 +51,6 @@ impl MetricsListener {
                 return None;
             }
         };
-        Self::from_listener(role, config_key, bind_addr, listener, collector)
-    }
-
-    fn from_listener(
-        role: &'static str,
-        config_key: &'static str,
-        bind_addr: SocketAddr,
-        listener: TcpListener,
-        collector: Arc<dyn Collector>,
-    ) -> Option<Self> {
         let local_addr = match listener.local_addr() {
             Ok(address) => address,
             Err(error) => {

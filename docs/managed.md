@@ -14,7 +14,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 - **Audience:** Control implementers and Core runtime integrators
 - **Session:** one mutually authenticated HTTP/2 connection per Relay or Endpoint runtime
 - **Downlink:** one role-specific SSE stream carrying versioned full snapshots, with one required `runewarp-session-id` response header echoed on every state PUT
-- **Contract marker:** exactly one `runewarp-contract: 1` header on the events request and on its success response, required both ways before admission or apply
+- **Contract marker:** exactly one `runewarp-contract: 2` header on the events request and on its success response, required both ways before admission or apply
 - **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; no periodic heartbeat
 - **Role inputs:** Relay authorization (hosting and caller grants) and Endpoint Relay-address assignment with an optional peer directory use separate schemas
 - **Sessions per key:** Control must accept several simultaneous sessions under one identity, such as a daemon and each `runewarp connect`, and keep their reports apart by session ID
@@ -90,8 +90,8 @@ Each Managed session:
 
 1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control's TLS terminator must support it. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 2. Presents a certificate built in memory from the role identity key and validates Control through the configured trust mode.
-3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 1` header.
-4. Validates exactly one `runewarp-contract: 1` and exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.
+3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 2` header.
+4. Validates exactly one `runewarp-contract: 2` and exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.
 5. Sends every state document with that exact ID on additional HTTP/2 streams of the same connection.
 6. On any downlink or state-document failure, closes the entire HTTP/2 connection before reconnecting.
 
@@ -101,7 +101,7 @@ Core does not follow redirects, honor `Retry-After`, or attach runtime-instance 
 
 | Role | Method | Path | Success | Notes |
 | --- | --- | --- | --- | --- |
-| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 1` | Core sends `Accept: text/event-stream`, which Control ignores, and one `runewarp-contract: 1`; empty body |
+| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 2` | Core sends `Accept: text/event-stream`, which Control ignores, and one `runewarp-contract: 2`; empty body |
 | Endpoint | `GET` | `/v1/endpoint/events` | same | same |
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
@@ -112,7 +112,7 @@ SSE status `204`, redirects, other non-success statuses, missing `Content-Type`,
 
 ## Contract marker
 
-`runewarp-contract: 1` names the Managed contract both sides implement. Core sends exactly one on every events request. Control must check it before admitting the session and must send exactly one on the success response. Core checks the response before it reads a snapshot. An absent value, a repeated header, a comma-joined list or any other value fails the session on either side. The marker carries no authority and negotiates nothing: each side accepts exactly one value. State PUTs carry no marker, because the session ID already ties them to the admitted downlink. The executable cases are in [`contract-markers.json`](../tests/fixtures/v1-managed/contract-markers.json).
+`runewarp-contract: 2` names the Managed contract both sides implement. Core sends exactly one on every events request. Control must check it before admitting the session or allocating a session ID, and must send exactly one on the success response. Core checks the response before it reads a snapshot. An absent value, a repeated header, a comma-joined list or any other value fails the session on either side. Core distinguishes confirmed contract incompatibility on a `200` event-stream response (missing, duplicate, or mismatched header) from ambiguous transport or non-`200` server errors in its failure diagnostic without logging the received header value, and never negotiates or falls back to marker `1`. The marker carries no authority and negotiates nothing: each side accepts exactly one value. State PUTs carry no marker, because the session ID already ties them to the admitted downlink. The executable fixture cases are in [`contract-markers.json`](../tests/fixtures/v1-managed/contract-markers.json); fixture tests verify Core's wire behavior against stand-in servers, separate from live Control verification.
 
 ## Session incarnation
 
@@ -145,7 +145,7 @@ Every v1 data event must be `event: snapshot`. The first data event on every con
 
 Unknown JSON fields in a known v1 snapshot are ignored. A known field repeated in one `input` object or Tunnel entry is rejected. Every field the contract requires must be present.
 
-Version policy: within one contract marker, Control may add only fields an older Core can safely ignore, and Core adds fields per [Mirroring Static config](#mirroring-static-config). An incompatible change is a coordinated cutover. It needs its own explicit decision, changes the contract marker before either side accepts the new form, and upgrades Control, Relays and Endpoints together. The paths stay `/v1/`. Marker `1` was the first such cutover. It broke the earlier promise that every `/v1/` change stays additive, in place, with no compatibility mode ([ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md)). That exception authorizes no later break.
+Version policy: within one contract marker, Control may add only fields an older Core can safely ignore, and Core adds fields per [Mirroring Static config](#mirroring-static-config). An incompatible change is a coordinated cutover. It needs its own explicit decision, changes the contract marker before either side accepts the new form, and upgrades Control, Relays and Endpoints together. The paths stay `/v1/`. Marker `1` was the first such cutover ([ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md)), and marker `2` is the current cutover ([ADR 0022](adr/0022-managed-contract-marker-2.md)). Neither decision authorizes a later break.
 
 ### Relay `input`
 
@@ -514,7 +514,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Terminate TLS 1.3 with the X25519MLKEM768 key exchange group; Core offers no other group or version. Upgrade the TLS terminator before upgrading Relays and Endpoints
 - [ ] Require TLS client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
-- [ ] Require exactly one `runewarp-contract: 1` on every events request before admitting the session, and send exactly one on the success response
+- [ ] Require exactly one `runewarp-contract: 2` on every events request before admitting the session, and send exactly one on the success response
 - [ ] Accept several simultaneous sessions under one identity and keep each session's reports separate
 - [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`
 - [ ] Accept exactly one SSE downlink per connection for the matching role path
@@ -545,7 +545,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 ### Core does
 
 - [ ] Open one Managed session per runtime, including each `runewarp connect`, with one SSE downlink and full state documents
-- [ ] Require exactly one `runewarp-contract: 1` on the events response before reading any snapshot
+- [ ] Require exactly one `runewarp-contract: 2` on the events response before reading any snapshot
 - [ ] Validate one canonical response incarnation before snapshot acceptance and echo that downlink's ID on every state report, including after reconnect
 - [ ] Fail the session on malformed/unknown SSE events, size/cardinality limit violations, and reconnect with the shared backoff policy
 - [ ] Ignore unknown JSON fields in known v1 snapshots

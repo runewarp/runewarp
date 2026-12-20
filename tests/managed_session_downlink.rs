@@ -385,7 +385,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -405,7 +405,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -417,7 +417,7 @@ async fn handle_request(
             .status(StatusCode::FOUND)
             .header(LOCATION, REDIRECT_TARGET)
             .header(CONTENT_TYPE, "text/event-stream")
-            .header("runewarp-contract", "1")
+            .header("runewarp-contract", "2")
             .header(
                 "runewarp-session-id",
                 "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -439,7 +439,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -458,7 +458,7 @@ async fn handle_request(
             let mut response = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1");
+                .header("runewarp-contract", "2");
             let ids = match behavior {
                 SseBehavior::SessionHeaders(ids) => ids,
                 _ => &["01928f3e-7b6a-7c3d-8e4f-0123456789ab"][..],

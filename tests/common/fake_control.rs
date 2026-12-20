@@ -124,14 +124,14 @@ async fn answer(
     const SESSION: &str = "runewarp-session-id";
     let response = Response::builder();
     if request.uri().path() == super::ENDPOINT_EVENTS_PATH {
-        assert_eq!(request.headers()["runewarp-contract"], "1");
+        assert_eq!(request.headers()["runewarp-contract"], "2");
         let snapshot =
             format!("event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n");
         let snapshot = futures_util::stream::iter([Ok(Frame::data(Bytes::from(snapshot)))]);
         let body = StreamBody::new(snapshot.chain(futures_util::stream::pending()));
         return Ok(response
             .header("content-type", "text/event-stream")
-            .header("runewarp-contract", "1")
+            .header("runewarp-contract", "2")
             .header(SESSION, session)
             .body(BoxBody::new(body))
             .unwrap());

@@ -62,6 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Rejected Endpoint config reloads no longer log TOML parse snippets, unknown field names, raw `--peer`/`RUNEWARP_PEERS`, `--forward`/`RUNEWARP_FORWARDS`, or `--service`/`RUNEWARP_SERVICES` items, peer names or keys, peer Service names, or peer Service and Forward local addresses; they log field or position labels instead, while startup errors keep naming the invalid setting. Reload parse failures on Relays also omit raw TOML snippets. ([#648](https://github.com/runewarp/runewarp/pull/648))
 - Endpoint `metrics-listeners` now bind IPv6 addresses with `IPV6_V6ONLY`, matching Relay metrics and other Runewarp listeners, so a lone `[::]` listener no longer exposes unauthenticated metrics over IPv4 or conflicts with an IPv4 listener on the same port. ([#647](https://github.com/runewarp/runewarp/pull/647))
 - Managed-session SSE parsing now accumulates `data:` lines into a single bounded buffer instead of one allocation per line, keeping event memory bounded to the 4 MiB snapshot limit even for events made of many empty or 1-byte `data:` lines. ([#645](https://github.com/runewarp/runewarp/pull/645))
 

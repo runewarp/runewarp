@@ -13,9 +13,9 @@ use crate::config::preparation::{
 };
 use crate::config::service_item::parse_service_item;
 use crate::config::{
-    ConfigEnvironment, ConfigFileError, LogFormat, LogLevel, RawEndpointConfig, RawServiceConfig,
-    RawUrls, collect_endpoint_unknown_field_messages, deserialize_document, load_config_document,
-    parse_trace_export_config,
+    ConfigEnvironment, ConfigErrorDetail, ConfigFileError, LogFormat, LogLevel, RawEndpointConfig,
+    RawServiceConfig, RawUrls, collect_endpoint_unknown_field_messages, deserialize_document,
+    load_config_document, parse_trace_export_config,
 };
 use crate::{
     XdgPathError, default_config_path, default_endpoint_acme_state_dir,
@@ -59,6 +59,7 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
     pub(crate) extra_messages: Vec<String>,
+    pub(crate) error_detail: ConfigErrorDetail,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,9 +100,14 @@ pub(crate) fn prepare_endpoint_config_from_cli(
     selected_config: SelectedEndpointConfig,
     config_from_environment: bool,
     runtime: &EndpointRuntimeArgs,
+    error_detail: ConfigErrorDetail,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
-    let mut prepared =
-        prepare_selected_endpoint_config(selected_config, runtime, &default_identity_key_path)?;
+    let mut prepared = prepare_selected_endpoint_config(
+        selected_config,
+        runtime,
+        &default_identity_key_path,
+        error_detail,
+    )?;
     if config_from_environment {
         prepared.overrides.environment_keys.insert(
             0,
@@ -125,8 +131,11 @@ pub(crate) fn prepare_endpoint_config_from_path(
     path: &Path,
 ) -> Result<PreparedEndpointConfig, ConfigFileError> {
     let document = load_config_document(path, "endpoint")?;
-    let unknown_field_messages =
-        collect_endpoint_unknown_field_messages(ConfigRole::Endpoint, &document);
+    let unknown_field_messages = collect_endpoint_unknown_field_messages(
+        ConfigRole::Endpoint,
+        &document,
+        ConfigErrorDetail::Detailed,
+    );
     let raw = deserialize_document::<RawEndpointConfig>(path, "endpoint", &document)?;
     Ok(prepare_raw_endpoint_config(
         Some(path.to_path_buf()),
@@ -142,6 +151,7 @@ pub(crate) fn prepare_selected_endpoint_config(
     selected_config: SelectedEndpointConfig,
     runtime: &EndpointRuntimeArgs,
     default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
+    error_detail: ConfigErrorDetail,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
     let (path, mut document) = match selected_config {
         SelectedEndpointConfig::None => (None, toml::Table::new()),
@@ -152,7 +162,7 @@ pub(crate) fn prepare_selected_endpoint_config(
         }
     };
     let role = runtime.role();
-    let (runtime, layer) = crate::config::peers::Layer::take(&mut document, runtime);
+    let (runtime, layer) = crate::config::peers::Layer::take(&mut document, runtime, error_detail);
     let runtime = &runtime;
     // `--service` or `RUNEWARP_SERVICES` replaces the file's Services before any check, so the
     // shadowed list is never validated, even when it would not deserialize.
@@ -162,8 +172,10 @@ pub(crate) fn prepare_selected_endpoint_config(
         &mut document,
         &runtime.services,
         &runtime.environment,
+        error_detail,
     );
-    let unknown_field_messages = collect_endpoint_unknown_field_messages(role, &document);
+    let unknown_field_messages =
+        collect_endpoint_unknown_field_messages(role, &document, error_detail);
     let applied = apply_overrides(role, &mut document, &runtime.flags, &runtime.environment);
     let parse_path = path.clone().unwrap_or_else(|| PathBuf::from("."));
     let mut raw = deserialize_document::<RawEndpointConfig>(&parse_path, "endpoint", &document)
@@ -199,9 +211,10 @@ pub(crate) fn prepare_selected_endpoint_config(
     );
     prepared.overrides = applied.report;
     prepared.override_sources = applied.sources;
+    prepared.error_detail = error_detail;
     if let Some(services) = services {
         services.record(&mut prepared.overrides);
-        apply_service_items(role, &mut prepared, services.items);
+        apply_service_items(role, &mut prepared, services.items, error_detail);
     }
     layer.apply(&mut prepared, pins, forwards);
     prepared.create_missing_identity_key = true;
@@ -215,6 +228,7 @@ fn apply_service_items(
     role: ConfigRole,
     prepared: &mut PreparedEndpointConfig,
     items: Vec<LabeledItem>,
+    error_detail: ConfigErrorDetail,
 ) {
     prepared.services_from_items = true;
     prepared.services = items
@@ -233,7 +247,11 @@ fn apply_service_items(
                     item_label: Some(label),
                 }),
                 Err(error) => {
-                    prepared.extra_messages.push(format!("{label}: {error}"));
+                    let message = match error_detail {
+                        ConfigErrorDetail::Detailed => format!("{label}: {error}"),
+                        ConfigErrorDetail::Redacted => format!("{label}: invalid service entry"),
+                    };
+                    prepared.extra_messages.push(message);
                     None
                 }
             },
@@ -333,6 +351,7 @@ fn prepare_raw_endpoint_config_with_defaults(
         unknown_field_messages,
         control: raw.control,
         extra_messages,
+        error_detail: ConfigErrorDetail::Detailed,
     }
 }
 
@@ -388,8 +407,11 @@ fn default_identity_key_path() -> Result<PathBuf, XdgPathError> {
 
 fn load_raw_endpoint_document(path: &Path) -> Result<RawEndpointConfig, ConfigFileError> {
     let document = load_config_document(path, "endpoint")?;
-    let unknown_field_messages =
-        collect_endpoint_unknown_field_messages(ConfigRole::Endpoint, &document);
+    let unknown_field_messages = collect_endpoint_unknown_field_messages(
+        ConfigRole::Endpoint,
+        &document,
+        ConfigErrorDetail::Detailed,
+    );
     if !unknown_field_messages.is_empty() {
         return Err(ConfigFileError::Validation {
             path: path.to_path_buf(),
@@ -503,6 +525,7 @@ mod tests {
                 .flag("ca-file", "relay.crt")
                 .service("*=tcp://backend.internal:443"),
             &|| Ok(identity_key.clone()),
+            super::ConfigErrorDetail::Detailed,
         )?;
 
         assert_eq!(prepared.selected_path, None);

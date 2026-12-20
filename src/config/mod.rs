@@ -53,6 +53,15 @@ pub use self::reload::{
 
 pub use crate::trust::ControlTrust;
 
+/// Whether config errors keep raw setting names and values (startup) or omit private peer
+/// details (runtime config reload).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ConfigErrorDetail {
+    #[default]
+    Detailed,
+    Redacted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlConfig {
     pub address: ControlAddress,
@@ -897,6 +906,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         unknown_field_messages,
         control,
         extra_messages,
+        error_detail,
         ..
     } = prepared;
     let mut messages = unknown_field_messages;
@@ -991,6 +1001,7 @@ pub(crate) fn validate_prepared_endpoint_config(
             services,
             services_from_items,
             managed,
+            error_detail,
             &mut messages,
         ),
         None => (services, peers::EndpointPeers::default()),
@@ -1003,6 +1014,7 @@ pub(crate) fn validate_prepared_endpoint_config(
                 service,
                 acme_present,
                 check_service_tls_material,
+                error_detail,
                 &mut messages,
             )
         })
@@ -1466,6 +1478,7 @@ fn validate_prepared_endpoint_service(
     raw: PreparedEndpointServiceConfig,
     acme_present: bool,
     check_tls_material: bool,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> ValidatedEndpointService {
     let fields = ItemFields {
@@ -1485,7 +1498,13 @@ fn validate_prepared_endpoint_service(
         Some(backend) => match backend.parse_one() {
             Ok(address) => Some(address),
             Err(error) => {
-                messages.push(format!("{} {error}", fields.field("backend")));
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => format!("{} {error}", fields.field("backend")),
+                    ConfigErrorDetail::Redacted => {
+                        format!("{} is invalid", fields.field("backend"))
+                    }
+                };
+                messages.push(message);
                 None
             }
         },
@@ -2085,11 +2104,13 @@ pub(crate) fn collect_relay_unknown_field_messages(
 pub(crate) fn collect_endpoint_unknown_field_messages(
     role: ConfigRole,
     endpoint: &toml::Table,
+    error_detail: ConfigErrorDetail,
 ) -> Vec<String> {
     let mut messages = Vec::new();
-    let endpoint = &peers::known_tables(role, endpoint, &mut messages);
+    let endpoint = &peers::known_tables(role, endpoint, error_detail, &mut messages);
 
-    push_unknown_table_fields(
+    push_unknown_table_fields_in(
+        "endpoint config",
         endpoint,
         &[
             "log-level",
@@ -2106,17 +2127,24 @@ pub(crate) fn collect_endpoint_unknown_field_messages(
             "acme",
             "service",
         ],
+        error_detail,
         &mut messages,
     );
 
     if let Some(acme) = endpoint.get("acme").and_then(toml::Value::as_table) {
-        push_unknown_table_fields(acme, ACME_FIELDS, &mut messages);
+        push_unknown_table_fields_in("[acme]", acme, ACME_FIELDS, error_detail, &mut messages);
     }
 
     if let Some(services) = endpoint.get("service").and_then(toml::Value::as_array) {
         for service in services {
             if let Some(service) = service.as_table() {
-                push_unknown_table_fields(service, role.items().fields, &mut messages);
+                push_unknown_table_fields_in(
+                    "[[service]]",
+                    service,
+                    role.items().fields,
+                    error_detail,
+                    &mut messages,
+                );
             }
         }
     }
@@ -2132,9 +2160,31 @@ fn push_unknown_table_fields(
     known_fields: &[&str],
     messages: &mut Vec<String>,
 ) {
+    push_unknown_table_fields_in(
+        "config",
+        table,
+        known_fields,
+        ConfigErrorDetail::Detailed,
+        messages,
+    );
+}
+
+fn push_unknown_table_fields_in(
+    scope: &str,
+    table: &toml::Table,
+    known_fields: &[&str],
+    error_detail: ConfigErrorDetail,
+    messages: &mut Vec<String>,
+) {
     for field in table.keys() {
         if !known_fields.contains(&field.as_str()) {
-            messages.push(format!("unknown field `{field}`"));
+            let message = match error_detail {
+                ConfigErrorDetail::Detailed => format!("unknown field `{field}`"),
+                ConfigErrorDetail::Redacted => format!("unknown field in {scope}"),
+            };
+            if error_detail == ConfigErrorDetail::Detailed || !messages.contains(&message) {
+                messages.push(message);
+            }
         }
     }
 }

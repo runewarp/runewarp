@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use super::ConfigErrorDetail;
 use super::compact_item::split_items;
 use super::environment::{ConfigEnvironment, UnknownVariable};
 use super::keys::{ConfigKey, ConfigRole, ItemTable, KeyKind};
@@ -248,12 +249,13 @@ pub(crate) fn take_items_override(
     document: &mut toml::Table,
     flags: &[String],
     environment: &ConfigEnvironment,
+    error_detail: ConfigErrorDetail,
 ) -> Option<ItemsOverride> {
     let variable = table.env_var(role);
     let (items, source) = if !flags.is_empty() {
-        (flag_items(table, flags), Source::Flag)
+        (flag_items(table, flags, error_detail), Source::Flag)
     } else {
-        let items = environment_items(&variable, environment);
+        let items = environment_items(&variable, environment, error_detail);
         if items.is_empty() {
             return None;
         }
@@ -282,12 +284,20 @@ pub(crate) fn take_items_override(
 }
 
 /// `table`'s repeated flag, one item each.
-pub(crate) fn flag_items(table: &ItemTable, flags: &[String]) -> Vec<LabeledItem> {
+pub(crate) fn flag_items(
+    table: &ItemTable,
+    flags: &[String],
+    error_detail: ConfigErrorDetail,
+) -> Vec<LabeledItem> {
     flags
         .iter()
-        .map(|item| LabeledItem {
+        .enumerate()
+        .map(|(index, item)| LabeledItem {
             item: item.clone(),
-            label: format!("--{} {item:?}", table.flag()),
+            label: match error_detail {
+                ConfigErrorDetail::Detailed => format!("--{} {item:?}", table.flag()),
+                ConfigErrorDetail::Redacted => format!("--{} item {}", table.flag(), index + 1),
+            },
         })
         .collect()
 }
@@ -296,11 +306,16 @@ pub(crate) fn flag_items(table: &ItemTable, flags: &[String]) -> Vec<LabeledItem
 pub(crate) fn environment_items(
     variable: &str,
     environment: &ConfigEnvironment,
+    error_detail: ConfigErrorDetail,
 ) -> Vec<LabeledItem> {
     split_items(environment.get(variable).unwrap_or_default())
         .into_iter()
-        .map(|item| LabeledItem {
-            label: format!("{variable} item {item:?}"),
+        .enumerate()
+        .map(|(index, item)| LabeledItem {
+            label: match error_detail {
+                ConfigErrorDetail::Detailed => format!("{variable} item {item:?}"),
+                ConfigErrorDetail::Redacted => format!("{variable} item {}", index + 1),
+            },
             item,
         })
         .collect()

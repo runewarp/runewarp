@@ -25,7 +25,7 @@ use super::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServi
 use super::preparation::relay::PreparedRelayTunnelConfig;
 use super::service_target::{ByTransport, parse_backends, parse_listens};
 use super::{
-    ItemFields, LogLevel, RawUrls, ValidatedRelayTunnel, take_star,
+    ConfigErrorDetail, ItemFields, LogLevel, RawUrls, ValidatedRelayTunnel, take_star,
     validate_endpoint_identity_list, validate_prepared_relay_tunnel,
 };
 use crate::EndpointIdentity;
@@ -157,6 +157,7 @@ struct PreparedForward {
 pub(super) fn known_tables(
     role: ConfigRole,
     endpoint: &toml::Table,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> toml::Table {
     let mut endpoint = endpoint.clone();
@@ -165,7 +166,13 @@ pub(super) fn known_tables(
     let forwards = endpoint.remove(FORWARD_ITEMS.key);
     for forward in forwards.iter().filter_map(toml::Value::as_array).flatten() {
         if let Some(forward) = forward.as_table() {
-            super::push_unknown_table_fields(forward, FORWARD_ITEMS.fields, messages);
+            super::push_unknown_table_fields_in(
+                "[[forward]]",
+                forward,
+                FORWARD_ITEMS.fields,
+                error_detail,
+                messages,
+            );
         }
     }
     endpoint
@@ -177,6 +184,7 @@ pub(super) struct Layer {
     pins: MergedPins,
     forwards: Option<ItemsOverride>,
     messages: Vec<String>,
+    error_detail: ConfigErrorDetail,
 }
 
 impl Layer {
@@ -185,6 +193,7 @@ impl Layer {
     pub(super) fn take(
         document: &mut toml::Table,
         runtime: &EndpointRuntimeArgs,
+        error_detail: ConfigErrorDetail,
     ) -> (EndpointRuntimeArgs, Self) {
         let mut runtime = runtime.clone();
         let command = match runtime.call.take() {
@@ -196,19 +205,21 @@ impl Layer {
             keep_call_inputs(document, &mut runtime, &mut messages);
         }
         let peers = std::mem::take(&mut runtime.peers);
-        let pins = merge_pins(document, &peers, &runtime, &mut messages);
+        let pins = merge_pins(document, &peers, &runtime, error_detail, &mut messages);
         let forwards = take_items_override(
             runtime.role(),
             &FORWARD_ITEMS,
             document,
             &std::mem::take(&mut runtime.forwards),
             &runtime.environment,
+            error_detail,
         );
         let layer = Self {
             command,
             pins,
             forwards,
             messages,
+            error_detail,
         };
         (runtime, layer)
     }
@@ -242,7 +253,7 @@ impl Layer {
                 replacing.record(&mut prepared.overrides);
                 let items = replacing.items.into_iter();
                 items
-                    .filter_map(|item| forward_item(item, &mut self.messages))
+                    .filter_map(|item| forward_item(item, self.error_detail, &mut self.messages))
                     .collect()
             }
             None => forwards
@@ -318,20 +329,22 @@ fn merge_pins(
     document: &mut toml::Table,
     flags: &[String],
     runtime: &EndpointRuntimeArgs,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> MergedPins {
     let variable = PEER_ITEMS.env_var(runtime.role());
-    let from_variable = environment_items(&variable, &runtime.environment);
+    let from_variable = environment_items(&variable, &runtime.environment, error_detail);
     let layers = [
         (from_variable, variable.as_str()),
-        (flag_items(&PEER_ITEMS, flags), "--peer"),
+        (flag_items(&PEER_ITEMS, flags, error_detail), "--peer"),
     ];
     let mut labels = HashMap::new();
     // Each pin the variable decides, and whether the file has that name too.
     let mut decided = HashMap::new();
     for (items, source) in layers {
         let mut seen = HashSet::new();
-        for LabeledItem { item, label } in items {
+        for (index, LabeledItem { item, label }) in items.into_iter().enumerate() {
+            let position = index + 1;
             let (name, key) = match single_pair(&item, PEER_SHAPE) {
                 Ok((mut names, key)) if names.len() == 1 => (names.remove(0), key),
                 Ok(_) => {
@@ -339,12 +352,22 @@ fn merge_pins(
                     continue;
                 }
                 Err(error) => {
-                    messages.push(format!("{label}: {error}"));
+                    let message = match error_detail {
+                        ConfigErrorDetail::Detailed => format!("{label}: {error}"),
+                        ConfigErrorDetail::Redacted => format!("{label}: invalid peer entry"),
+                    };
+                    messages.push(message);
                     continue;
                 }
             };
             if !seen.insert(name.clone()) {
-                messages.push(format!("{source} {name}: given twice"));
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => format!("{source} {name}: given twice"),
+                    ConfigErrorDetail::Redacted => {
+                        format!("{source} item {position}: given twice")
+                    }
+                };
+                messages.push(message);
                 continue;
             }
             let pins = document
@@ -395,6 +418,7 @@ fn single_pair(item: &str, shape: ItemShape) -> Result<(Vec<String>, String), St
 
 fn forward_item(
     LabeledItem { item, label }: LabeledItem,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> Option<PreparedForward> {
     match single_pair(&item, FORWARD_SHAPE) {
@@ -404,7 +428,11 @@ fn forward_item(
             item_label: Some(label),
         }),
         Err(error) => {
-            messages.push(format!("{label}: {error}"));
+            let message = match error_detail {
+                ConfigErrorDetail::Detailed => format!("{label}: {error}"),
+                ConfigErrorDetail::Redacted => format!("{label}: invalid forward entry"),
+            };
+            messages.push(message);
             None
         }
     }
@@ -417,6 +445,7 @@ pub(super) fn validate(
     services: Vec<PreparedEndpointServiceConfig>,
     services_from_items: bool,
     managed: bool,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Vec<PreparedEndpointServiceConfig>, EndpointPeers) {
     let PreparedPeers {
@@ -429,7 +458,10 @@ pub(super) fn validate(
     let mut peers = EndpointPeers {
         pins: pins
             .into_iter()
-            .filter_map(|(name, pin)| validate_pin(name, pin, messages))
+            .enumerate()
+            .filter_map(|(index, (name, pin))| {
+                validate_pin(index + 1, name, pin, error_detail, messages)
+            })
             .collect(),
         ..EndpointPeers::default()
     };
@@ -437,9 +469,15 @@ pub(super) fn validate(
         match TargetName::parse(&target) {
             Ok(target) => {
                 if let Some(alias) = unpinned(&target, &known).filter(|_| !managed) {
-                    messages.push(format!(
-                        "connect target is invalid: `{alias}` is not in [peers]"
-                    ));
+                    let message = match error_detail {
+                        ConfigErrorDetail::Detailed => {
+                            format!("connect target is invalid: `{alias}` is not in [peers]")
+                        }
+                        ConfigErrorDetail::Redacted => {
+                            "connect target is invalid: a peer alias is not in [peers]".to_owned()
+                        }
+                    };
+                    messages.push(message);
                 }
                 peers.call = Some(target);
             }
@@ -454,9 +492,10 @@ pub(super) fn validate(
 
     let mut visitors = Vec::new();
     let mut names = HashSet::new();
-    for service in services {
+    for (index, service) in services.into_iter().enumerate() {
+        let position = index + 1;
         let item_label = service.item_label.clone();
-        let (visitor, offered) = validate_service(service, &known, messages);
+        let (visitor, offered) = validate_service(service, &known, error_detail, messages);
         visitors.extend(visitor);
         let Some(offered) = offered else { continue };
         if !names.insert(offered.name.clone()) {
@@ -464,21 +503,29 @@ pub(super) fn validate(
                 table: "service",
                 item_label: item_label.as_deref(),
             };
-            messages.push(format!(
-                "{} `{}` is used by another Service",
-                fields.field("name"),
-                offered.name
-            ));
+            let message = match error_detail {
+                ConfigErrorDetail::Detailed => format!(
+                    "{} `{}` is used by another Service",
+                    fields.field("name"),
+                    offered.name
+                ),
+                ConfigErrorDetail::Redacted => match item_label {
+                    Some(_) => format!("{} is used by another Service", fields.field("name")),
+                    None => format!("Service {position} name is used by another Service"),
+                },
+            };
+            messages.push(message);
         }
         peers.services.push(offered);
     }
 
     let mut bound = HashSet::new();
     for (index, forward) in forwards.into_iter().enumerate() {
-        let Some(forward) = validate_forward(forward, &mut bound, messages) else {
+        let position = index + 1;
+        let Some(forward) = validate_forward(position, forward, &mut bound, error_detail, messages)
+        else {
             continue;
         };
-        let position = index + 1;
         for (transport, listen) in forward.listens() {
             if !listen.is_loopback() {
                 peers.warnings.push(format!(
@@ -498,15 +545,26 @@ pub(super) fn validate(
 }
 
 fn validate_pin(
+    position: usize,
     name: String,
     pin: PreparedPin,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> Option<(String, EndpointIdentity)> {
-    let subject = pin.item_label.unwrap_or_else(|| format!("peers.{name}"));
+    let subject = pin.item_label.unwrap_or_else(|| match error_detail {
+        ConfigErrorDetail::Detailed => format!("peers.{name}"),
+        ConfigErrorDetail::Redacted => format!("peers entry {position}"),
+    });
     if !valid_alias(&name) {
-        messages.push(format!(
-            "{subject}: `{name}` is not a valid peer name; use 1-63 lowercase letters, digits or interior hyphens, not starting with `rw1`"
-        ));
+        let message = match error_detail {
+            ConfigErrorDetail::Detailed => format!(
+                "{subject}: `{name}` is not a valid peer name; use 1-63 lowercase letters, digits or interior hyphens, not starting with `rw1`"
+            ),
+            ConfigErrorDetail::Redacted => format!(
+                "{subject}: invalid peer name; use 1-63 lowercase letters, digits or interior hyphens, not starting with `rw1`"
+            ),
+        };
+        messages.push(message);
         return None;
     }
     match pin.key.parse() {
@@ -529,6 +587,7 @@ fn unpinned<'a>(target: &'a TargetName, known: &HashSet<String>) -> Option<&'a s
 fn validate_service(
     service: PreparedEndpointServiceConfig,
     known: &HashSet<String>,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Option<PreparedEndpointServiceConfig>, Option<ServiceConfig>) {
     let label = service.item_label.clone();
@@ -576,7 +635,10 @@ fn validate_service(
     }
 
     let backends = match &service.backend {
-        Some(backend) => parse_backends(backend.all()).map_err(|error| format!(" {error}")),
+        Some(backend) => parse_backends(backend.all()).map_err(|error| match error_detail {
+            ConfigErrorDetail::Detailed => format!(" {error}"),
+            ConfigErrorDetail::Redacted => " is invalid".to_owned(),
+        }),
         None => Err(" is required".to_owned()),
     };
     let backends = backends.and_then(|backends| {
@@ -603,7 +665,7 @@ fn validate_service(
     let allow = service
         .allow_peers
         .as_ref()
-        .map(|callers| validate_callers(&fields, callers, known, messages));
+        .map(|callers| validate_callers(&fields, callers, known, error_detail, messages));
 
     let offered = match (&service.name, allow, &backends) {
         (Some(name), Some(allow), Some(ByTransport { tcp, udp })) if messages.len() == before => {
@@ -649,6 +711,7 @@ fn validate_callers(
     fields: &ItemFields<'_>,
     callers: &[String],
     known: &HashSet<String>,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> Option<Vec<PeerName>> {
     let field = fields.field("allow-peers");
@@ -662,7 +725,13 @@ fn validate_callers(
     for caller in callers {
         match PeerName::parse(caller) {
             Ok(PeerName::Alias(alias)) if !known.contains(&alias) => {
-                messages.push(format!("{field}: `{alias}` is not in [peers]"));
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => format!("{field}: `{alias}` is not in [peers]"),
+                    ConfigErrorDetail::Redacted => {
+                        format!("{field}: a peer alias is not in [peers]")
+                    }
+                };
+                messages.push(message);
             }
             Ok(peer) if allowed.contains(&peer) => {}
             Ok(peer) => allowed.push(peer),
@@ -674,15 +743,24 @@ fn validate_callers(
 
 /// Validates one Forward. `bound` holds every address that earlier ones bind.
 fn validate_forward(
+    position: usize,
     forward: PreparedForward,
     bound: &mut HashSet<(&'static str, SocketAddr)>,
+    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> Option<ForwardConfig> {
     let fields = ItemFields {
         table: "forward",
         item_label: forward.item_label.as_deref(),
     };
-    let listen = fields.field("listen");
+    let listen = match (error_detail, forward.item_label.as_deref()) {
+        (ConfigErrorDetail::Redacted, None) => format!("Forward {position} listen"),
+        _ => fields.field("listen"),
+    };
+    let target_field = match (error_detail, forward.item_label.as_deref()) {
+        (ConfigErrorDetail::Redacted, None) => format!("Forward {position} target"),
+        _ => fields.field("target"),
+    };
     let listens = match forward
         .listen
         .as_ref()
@@ -690,7 +768,11 @@ fn validate_forward(
     {
         Some(Ok(listens)) => Some(listens),
         Some(Err(error)) => {
-            messages.push(format!("{listen} {error}"));
+            let message = match error_detail {
+                ConfigErrorDetail::Detailed => format!("{listen} {error}"),
+                ConfigErrorDetail::Redacted => format!("{listen} is invalid"),
+            };
+            messages.push(message);
             None
         }
         None => {
@@ -701,11 +783,11 @@ fn validate_forward(
     let target = match forward.target.as_deref().map(TargetName::parse) {
         Some(Ok(target)) => Some(target),
         Some(Err(error)) => {
-            messages.push(format!("{} is invalid: {error}", fields.field("target")));
+            messages.push(format!("{target_field} is invalid: {error}"));
             None
         }
         None => {
-            messages.push(format!("{} is required", fields.field("target")));
+            messages.push(format!("{target_field} is required"));
             None
         }
     };
@@ -718,9 +800,15 @@ fn validate_forward(
     for (transport, listens) in forward.listens() {
         for ListenerBindTarget { address, .. } in listens.addresses() {
             if !bound.insert((transport, address)) {
-                messages.push(format!(
-                    "{listen}: another Forward already listens on {transport}://{address}"
-                ));
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => format!(
+                        "{listen}: another Forward already listens on {transport}://{address}"
+                    ),
+                    ConfigErrorDetail::Redacted => {
+                        format!("{listen} duplicates another Forward's {transport} address")
+                    }
+                };
+                messages.push(message);
             }
         }
     }

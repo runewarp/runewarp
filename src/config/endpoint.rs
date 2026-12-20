@@ -187,8 +187,12 @@ pub fn resolve_selected_endpoint_config(
     defaults: &EndpointConfigResolutionDefaults,
 ) -> Result<EndpointConfig, EndpointConfigResolutionError> {
     let default_identity_key = || Ok(defaults.identity_key.clone());
-    let prepared =
-        prepare_selected_endpoint_config(selected_config, runtime, &default_identity_key)?;
+    let prepared = prepare_selected_endpoint_config(
+        selected_config,
+        runtime,
+        &default_identity_key,
+        super::ConfigErrorDetail::Detailed,
+    )?;
     validate_resolved_endpoint_config(prepared)
 }
 

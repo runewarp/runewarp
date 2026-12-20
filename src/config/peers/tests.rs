@@ -917,7 +917,11 @@ fn a_reload_moves_names_but_never_forwards() {
     let Err(ConfigReloadRejection::Invalid(reason)) = source.reload_candidate(&running) else {
         panic!("must be rejected");
     };
-    assert!(reason.contains("`home` is not in [peers]"), "{reason}");
+    assert!(
+        reason.contains("a peer alias is not in [peers]"),
+        "{reason}"
+    );
+    assert!(!reason.contains("home"), "{reason}");
 }
 
 #[test]

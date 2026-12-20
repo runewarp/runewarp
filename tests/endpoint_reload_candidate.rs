@@ -1,5 +1,6 @@
 //! Building an Endpoint reload candidate from the config source pinned at startup.
 
+use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -376,4 +377,373 @@ ca-file = "relay-ca.crt"
 
     let keys = restart_keys(deployment.reload(&config_toml("", APP_PASSTHROUGH)));
     assert_eq!(keys, ["control"]);
+}
+
+#[test]
+fn malformed_toml_reload_omits_peer_and_forward_lines_while_startup_keeps_details() {
+    const PEER_KEY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+    const PEER_NAME: &str = "secretbox";
+    const SERVICE_NAME: &str = "vaultdb";
+    const FORWARD_ADDR: &str = "10.77.88.99:2222";
+    const BACKEND_ADDR: &str = "10.66.55.44:5432";
+
+    let deployment = Deployment::start(
+        &config_toml("", APP_PASSTHROUGH),
+        EndpointRuntimeArgs::default(),
+    );
+
+    let cases = [
+        config_toml(
+            &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}"),
+            APP_PASSTHROUGH,
+        ),
+        config_toml(
+            "",
+            &format!(
+                "[[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}"
+            ),
+        ),
+        config_toml(
+            "",
+            &format!(
+                "[[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"tcp://{BACKEND_ADDR}"
+            ),
+        ),
+        config_toml(&format!("peers = \"{PEER_KEY}\""), APP_PASSTHROUGH),
+    ];
+
+    let forbidden = [
+        PEER_KEY,
+        PEER_NAME,
+        SERVICE_NAME,
+        FORWARD_ADDR,
+        BACKEND_ADDR,
+    ];
+
+    for bad_toml in cases {
+        let message = invalid(deployment.reload(&bad_toml));
+        assert!(!message.contains('\n'), "{message}");
+        assert!(
+            message.contains("failed to parse endpoint config"),
+            "{message}"
+        );
+        for secret in forbidden {
+            assert!(!message.contains(secret), "leaked {secret:?} in {message}");
+        }
+
+        let startup_path = deployment.path("startup.toml");
+        fs::write(&startup_path, &bad_toml).unwrap();
+        let startup_error =
+            EndpointConfigSource::from_cli(Some(startup_path), EndpointRuntimeArgs::default())
+                .unwrap()
+                .resolve()
+                .expect_err("malformed TOML must fail startup");
+        assert!(
+            startup_error.source().is_some(),
+            "startup error should keep TOML parse source: {startup_error}"
+        );
+    }
+}
+
+#[test]
+fn peer_pin_and_override_reload_rejections_omit_names_and_keys_while_startup_keeps_them() {
+    const PEER_KEY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+    const BAD_KEY: &str = "rw1notavalidkey";
+    const BAD_NAME: &str = "SecretPeer";
+    const PEER_NAME: &str = "secretbox";
+
+    let deployment = Deployment::start(
+        &config_toml("", APP_PASSTHROUGH),
+        EndpointRuntimeArgs::default(),
+    );
+
+    // File [peers]: invalid name and invalid key
+    let file_cases = [
+        (
+            format!("[peers]\n{BAD_NAME} = \"{PEER_KEY}\"\n"),
+            format!("peers.{BAD_NAME}"),
+        ),
+        (
+            format!("[peers]\n{PEER_NAME} = \"{BAD_KEY}\"\n"),
+            format!("peers.{PEER_NAME}"),
+        ),
+    ];
+    for (peers_toml, startup_needle) in file_cases {
+        let toml = config_toml(&peers_toml, APP_PASSTHROUGH);
+        let reload_msg = invalid(deployment.reload(&toml));
+        assert!(reload_msg.contains("peers entry 1"), "{reload_msg}");
+        for secret in [BAD_NAME, PEER_NAME, PEER_KEY, BAD_KEY] {
+            assert!(
+                !reload_msg.contains(secret),
+                "leaked {secret:?} in {reload_msg}"
+            );
+        }
+
+        let startup_path = deployment.path("startup.toml");
+        fs::write(&startup_path, &toml).unwrap();
+        let startup_err =
+            EndpointConfigSource::from_cli(Some(startup_path), EndpointRuntimeArgs::default())
+                .unwrap()
+                .resolve()
+                .expect_err("invalid peer pin must fail startup")
+                .to_string();
+        assert!(
+            startup_err.contains(&startup_needle),
+            "startup error missing {startup_needle:?}: {startup_err}"
+        );
+    }
+
+    // Override items: --peer and RUNEWARP_PEERS (malformed, duplicate name, bad name, bad key)
+    let override_cases = [
+        (
+            EndpointRuntimeArgs::default().peer(format!("{PEER_NAME}={BAD_KEY}")),
+            format!("--peer \"{PEER_NAME}={BAD_KEY}\""),
+            "--peer item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default().peer(format!("{PEER_NAME}=bad=extra{PEER_KEY}")),
+            format!("--peer \"{PEER_NAME}=bad=extra{PEER_KEY}\""),
+            "--peer item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default()
+                .peer(format!("{PEER_NAME}={PEER_KEY}"))
+                .peer(format!("{PEER_NAME}={PEER_KEY}")),
+            format!("--peer {PEER_NAME}: given twice"),
+            "--peer item 2: given twice",
+        ),
+        (
+            EndpointRuntimeArgs::default().env("RUNEWARP_PEERS", format!("{BAD_NAME}={PEER_KEY}")),
+            format!("RUNEWARP_PEERS item \"{BAD_NAME}={PEER_KEY}\""),
+            "RUNEWARP_PEERS item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default()
+                .env("RUNEWARP_PEERS", format!("{PEER_NAME}=bad=extra{PEER_KEY}")),
+            format!("RUNEWARP_PEERS item \"{PEER_NAME}=bad=extra{PEER_KEY}\""),
+            "RUNEWARP_PEERS item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default().env(
+                "RUNEWARP_PEERS",
+                format!("{PEER_NAME}={PEER_KEY} {PEER_NAME}={PEER_KEY}"),
+            ),
+            format!("RUNEWARP_PEERS {PEER_NAME}: given twice"),
+            "RUNEWARP_PEERS item 2: given twice",
+        ),
+    ];
+
+    for (runtime, startup_needle, reload_needle) in override_cases {
+        let source =
+            EndpointConfigSource::from_cli(Some(deployment.path("config.toml")), runtime).unwrap();
+        let reload_msg = invalid(source.reload_candidate(&deployment.running));
+        assert!(
+            reload_msg.contains(reload_needle),
+            "expected {reload_needle:?} in {reload_msg}"
+        );
+        for secret in [BAD_NAME, PEER_NAME, PEER_KEY, BAD_KEY] {
+            assert!(
+                !reload_msg.contains(secret),
+                "leaked {secret:?} in {reload_msg}"
+            );
+        }
+
+        let startup_err = source
+            .resolve()
+            .expect_err("invalid peer override must fail startup")
+            .to_string();
+        assert!(
+            startup_err.contains(&startup_needle),
+            "startup error missing {startup_needle:?}: {startup_err}"
+        );
+    }
+}
+
+#[test]
+fn peer_service_forward_and_unknown_field_reloads_omit_private_details_while_startup_keeps_them() {
+    const PEER_KEY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+    const PEER_NAME: &str = "secretbox";
+    const SERVICE_NAME: &str = "vaultdb";
+    const FORWARD_ADDR: &str = "10.77.88.99:2222";
+    const BACKEND_ADDR: &str = "10.66.55.44:5432";
+
+    let deployment = Deployment::start(
+        &config_toml("", APP_PASSTHROUGH),
+        EndpointRuntimeArgs::default(),
+    );
+
+    let file_cases = [
+        // Duplicate peer Service name
+        (
+            config_toml(
+                &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}\"\n"),
+                &format!(
+                    "[[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n\
+                     [[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            format!("`{SERVICE_NAME}` is used by another Service"),
+            "Service 2 name is used by another Service",
+        ),
+        // Unknown peer alias in service[].allow-peers
+        (
+            config_toml(
+                "",
+                &format!(
+                    "[[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            format!("`{PEER_NAME}` is not in [peers]"),
+            "service[].allow-peers: a peer alias is not in [peers]",
+        ),
+        // Invalid peer Service backend address
+        (
+            config_toml(
+                &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}\"\n"),
+                &format!(
+                    "[[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"http://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            BACKEND_ADDR.to_owned(),
+            "service[].backend is invalid",
+        ),
+        // Invalid [[forward]] listen address
+        (
+            config_toml(
+                &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}\"\n"),
+                &format!(
+                    "[[forward]]\nlisten = \"http://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n"
+                ),
+            ),
+            FORWARD_ADDR.to_owned(),
+            "Forward 1 listen is invalid",
+        ),
+        // Duplicate [[forward]] listen address
+        (
+            config_toml(
+                &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}\"\n"),
+                &format!(
+                    "[[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n\
+                     [[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n"
+                ),
+            ),
+            FORWARD_ADDR.to_owned(),
+            "Forward 2 listen duplicates another Forward's tcp address",
+        ),
+        // Unknown root field (e.g. deleted [peers] header)
+        (
+            config_toml(&format!("{PEER_NAME} = \"{PEER_KEY}\"\n"), APP_PASSTHROUGH),
+            format!("unknown field `{PEER_NAME}`"),
+            "unknown field in endpoint config",
+        ),
+        // Unknown [[forward]] field
+        (
+            config_toml(
+                &format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}\"\n"),
+                &format!(
+                    "[[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n\"{FORWARD_ADDR}\" = \"{PEER_KEY}\"\n"
+                ),
+            ),
+            format!("unknown field `{FORWARD_ADDR}`"),
+            "unknown field in [[forward]]",
+        ),
+    ];
+
+    let forbidden = [
+        PEER_KEY,
+        PEER_NAME,
+        SERVICE_NAME,
+        FORWARD_ADDR,
+        BACKEND_ADDR,
+    ];
+
+    for (toml, startup_needle, reload_needle) in file_cases {
+        let reload_msg = invalid(deployment.reload(&toml));
+        assert!(
+            reload_msg.contains(reload_needle),
+            "expected {reload_needle:?} in {reload_msg}"
+        );
+        for secret in forbidden {
+            assert!(
+                !reload_msg.contains(secret),
+                "leaked {secret:?} in {reload_msg}"
+            );
+        }
+
+        let startup_path = deployment.path("startup.toml");
+        fs::write(&startup_path, &toml).unwrap();
+        let startup_err =
+            EndpointConfigSource::from_cli(Some(startup_path), EndpointRuntimeArgs::default())
+                .unwrap()
+                .resolve()
+                .expect_err("invalid config must fail startup")
+                .to_string();
+        assert!(
+            startup_err.contains(&startup_needle),
+            "startup error missing {startup_needle:?}: {startup_err}"
+        );
+    }
+
+    // Override items: --forward, RUNEWARP_FORWARDS, --service, RUNEWARP_SERVICES
+    let override_cases = [
+        (
+            EndpointRuntimeArgs::default().forward(format!(
+                "tcp://{FORWARD_ADDR}={PEER_NAME}/{SERVICE_NAME}=extra"
+            )),
+            format!("--forward \"tcp://{FORWARD_ADDR}={PEER_NAME}/{SERVICE_NAME}=extra\""),
+            "--forward item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default().env(
+                "RUNEWARP_FORWARDS",
+                format!("http://{FORWARD_ADDR}={PEER_NAME}/{SERVICE_NAME}"),
+            ),
+            format!("RUNEWARP_FORWARDS item \"http://{FORWARD_ADDR}={PEER_NAME}/{SERVICE_NAME}\""),
+            "RUNEWARP_FORWARDS item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default().service(format!(
+                "tcp://{BACKEND_ADDR},name={SERVICE_NAME},allow-peers={PEER_NAME},bad=extra"
+            )),
+            format!(
+                "--service \"tcp://{BACKEND_ADDR},name={SERVICE_NAME},allow-peers={PEER_NAME},bad=extra\""
+            ),
+            "--service item 1",
+        ),
+        (
+            EndpointRuntimeArgs::default().env(
+                "RUNEWARP_SERVICES",
+                format!("http://{BACKEND_ADDR},name={SERVICE_NAME},allow-peers={PEER_NAME}"),
+            ),
+            format!(
+                "RUNEWARP_SERVICES item \"http://{BACKEND_ADDR},name={SERVICE_NAME},allow-peers={PEER_NAME}\""
+            ),
+            "RUNEWARP_SERVICES item 1",
+        ),
+    ];
+
+    for (runtime, startup_needle, reload_needle) in override_cases {
+        let source =
+            EndpointConfigSource::from_cli(Some(deployment.path("config.toml")), runtime).unwrap();
+        let reload_msg = invalid(source.reload_candidate(&deployment.running));
+        assert!(
+            reload_msg.contains(reload_needle),
+            "expected {reload_needle:?} in {reload_msg}"
+        );
+        for secret in forbidden {
+            assert!(
+                !reload_msg.contains(secret),
+                "leaked {secret:?} in {reload_msg}"
+            );
+        }
+
+        let startup_err = source
+            .resolve()
+            .expect_err("invalid override must fail startup")
+            .to_string();
+        assert!(
+            startup_err.contains(&startup_needle),
+            "startup error missing {startup_needle:?}: {startup_err}"
+        );
+    }
 }

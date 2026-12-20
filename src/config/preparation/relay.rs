@@ -214,6 +214,7 @@ pub(crate) fn prepare_relay_config_from_cli(
         &mut document,
         &runtime.tunnels,
         &runtime.environment,
+        crate::config::ConfigErrorDetail::Detailed,
     );
     let unknown_field_messages = collect_relay_unknown_field_messages(role, &document);
     let applied = apply_overrides(role, &mut document, &runtime.flags, &runtime.environment);

@@ -495,7 +495,7 @@ Each reload logs one line and counts one `runewarp_endpoint_config_reloads_total
 
 - `endpoint config reload: outcome=applied services-added=<n> services-removed=<n> services-changed=<n> certificates-replaced=<n> relays-added=<n> relays-removed=<n> acme-hostnames-added=<n> acme-hostnames-removed=<n>` at INFO. A Service is matched by its `visitor-hostnames`, so changing a Service's hostnames counts one removed and one added. `services-changed` counts kept Services with a new backend, TLS mode, `visitor-tcp-proxy-protocol`, certificate path or certificate; `certificates-replaced` counts those now serving a different certificate chain. The relay counts are Static Relay addresses and stay `0` in Managed mode. The ACME counts are hostnames that gained or lost an Endpoint ACME runtime.
 - `endpoint config reload: outcome=unchanged` at INFO: the file is valid and its Services, certificate chains, ACME hostnames and Static Relay addresses match the running ones, so nothing was touched.
-- `endpoint config reload: outcome=rejected: <reason>` at WARN.
+- `endpoint config reload: outcome=rejected: <reason>` at WARN. Rejection reasons omit TOML parse snippets, unknown field names, raw `--peer`/`RUNEWARP_PEERS`, `--forward`/`RUNEWARP_FORWARDS`, and `--service`/`RUNEWARP_SERVICES` items, peer names and keys, peer Service names, and peer Service or Forward local addresses, using field or position labels instead; startup errors still quote the invalid setting.
 
 What an applied reload does to live Visitor streams and Tunnel connections is described in [architecture](architecture.md#live-service-replacement).
 

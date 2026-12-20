@@ -985,4 +985,92 @@ identity-key = "identity.key"
             Some("127.0.0.1:7443")
         );
     }
+
+    #[tokio::test]
+    async fn rejected_reload_logs_omit_peer_names_keys_service_names_and_addresses() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+            type Writer = Writer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                Writer(self.0.clone())
+            }
+        }
+
+        const PEER_KEY: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+        const BAD_KEY: &str = "rw1notavalidkey";
+        const PEER_NAME: &str = "secretbox";
+        const BAD_NAME: &str = "SecretPeer";
+        const SERVICE_NAME: &str = "vaultdb";
+        const FORWARD_ADDR: &str = "10.77.88.99:2222";
+        const BACKEND_ADDR: &str = "10.66.55.44:5432";
+
+        let mut fixture = Fixture::new(&passthrough("app.example.test", 8443)).await;
+        let cases = [
+            // Malformed TOML near [peers]
+            config_toml(&format!("[peers]\n{PEER_NAME} = \"{PEER_KEY}")),
+            // Invalid peer name and key
+            config_toml(&format!(
+                "[peers]\n{BAD_NAME} = \"{PEER_KEY}\"\n{PEER_NAME} = \"{BAD_KEY}\"\n"
+            )),
+            // Unknown peer alias, duplicate peer Service name, bad backend, duplicate Forward listen
+            config_toml(&format!(
+                "[[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"http://{BACKEND_ADDR}\"\n\
+                 [[service]]\nname = \"{SERVICE_NAME}\"\nallow-peers = [\"{PEER_NAME}\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n\
+                 [[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n\
+                 [[forward]]\nlisten = \"tcp://{FORWARD_ADDR}\"\ntarget = \"{PEER_NAME}/{SERVICE_NAME}\"\n"
+            )),
+        ];
+        let forbidden = [
+            PEER_KEY,
+            BAD_KEY,
+            PEER_NAME,
+            BAD_NAME,
+            SERVICE_NAME,
+            FORWARD_ADDR,
+            BACKEND_ADDR,
+        ];
+
+        for bad_config in cases {
+            fixture.write(&bad_config);
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(buffer.clone())
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let outcome = fixture.reload().with_subscriber(subscriber).await;
+            assert_eq!(outcome, Some(ConfigReloadOutcome::Rejected));
+            let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                logged.contains("endpoint config reload") && logged.contains("outcome=rejected"),
+                "expected rejection log, got: {logged}"
+            );
+            for secret in forbidden {
+                assert!(!logged.contains(secret), "leaked {secret:?} in: {logged}");
+            }
+        }
+    }
 }

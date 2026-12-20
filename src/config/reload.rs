@@ -19,9 +19,9 @@ use super::preparation::relay::{
     PreparedRelayConfig, prepare_relay_config_from_cli, select_relay_config,
 };
 use super::{
-    ConfigFileError, ConfigRole, EndpointConfig, EnvironmentKey, RelayCertificateConfig,
-    RelayConfig, RelayConfigResolutionError, RelayRuntimeArgs, SelectedRelayConfig,
-    resolve_selected_relay_config, validate_prepared_relay_config,
+    ConfigErrorDetail, ConfigFileError, ConfigRole, EndpointConfig, EnvironmentKey,
+    RelayCertificateConfig, RelayConfig, RelayConfigResolutionError, RelayRuntimeArgs,
+    SelectedRelayConfig, resolve_selected_relay_config, validate_prepared_relay_config,
 };
 use crate::tls_material::{LeafTlsMaterial, TlsMaterialError};
 
@@ -52,10 +52,8 @@ impl ConfigReloadRejection {
         let mut message = error.to_string().replace("\n- ", " ").replace('\n', " ");
         match error {
             ConfigFileError::Read { source, .. } => message.push_str(&format!(": {source}")),
-            ConfigFileError::Parse { source, .. } => {
-                message.push_str(&format!(": {}", one_line(&source.to_string())));
-            }
-            ConfigFileError::Validation { .. } => {}
+            // Parse errors can quote raw TOML lines (peer keys, names, addresses).
+            ConfigFileError::Parse { .. } | ConfigFileError::Validation { .. } => {}
         }
         Self::Invalid(message)
     }
@@ -387,14 +385,18 @@ impl EndpointConfigSource {
 
     /// Resolve and fully validate the startup config.
     pub fn resolve(&self) -> Result<EndpointConfig, EndpointConfigResolutionError> {
-        validate_resolved_endpoint_config(self.prepare()?)
+        validate_resolved_endpoint_config(self.prepare(ConfigErrorDetail::Detailed)?)
     }
 
-    fn prepare(&self) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
+    fn prepare(
+        &self,
+        error_detail: ConfigErrorDetail,
+    ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
         prepare_endpoint_config_from_cli(
             self.selected.clone(),
             self.config_from_environment,
             &self.runtime,
+            error_detail,
         )
     }
 
@@ -408,7 +410,7 @@ impl EndpointConfigSource {
         running: &EndpointConfig,
     ) -> Result<EndpointReloadCandidate, ConfigReloadRejection> {
         let mut prepared = self
-            .prepare()
+            .prepare(ConfigErrorDetail::Redacted)
             .map_err(ConfigReloadRejection::endpoint_resolution)?;
         prepared.create_missing_identity_key = false;
         prepared.check_service_tls_material = false;

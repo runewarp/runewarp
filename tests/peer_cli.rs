@@ -1747,7 +1747,9 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
     };
 
     // 3. Rejected SIGHUP reload (invalid config + oversized >64 KiB inventory) preserves prior
-    //    accepted inventory and does not mutate or report invalid state.
+    //    accepted inventory and does not mutate or report invalid state. Force a fresh same-
+    //    revision state PUT after rejection to prove on the wire that `["alpha", "zebra"]` is
+    //    still intact with an incremented `seq`.
     let reports_before_reject = control.reports().len();
     let mut oversized_config = header.clone();
     for index in 0..1_050 {
@@ -1773,13 +1775,39 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
         rejected_invalid.contains("outcome=rejected"),
         "{rejected_invalid}"
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let reports_after_reject = control.reports();
     assert_eq!(
-        reports_after_reject.len(),
+        control.reports().len(),
         reports_before_reject,
         "rejected SIGHUP reloads must not trigger invalid state reports"
     );
+    control.republish_snapshot();
+    let seq_after_reject_recheck = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().rev().find(|r| {
+                r.session == host_session
+                    && r.state["services"]["seq"]
+                        .as_u64()
+                        .is_some_and(|seq| seq > seq_after_opt_in)
+            }) {
+                assert_eq!(report.state["revision"], json!("rev-1"));
+                assert_eq!(
+                    report.state["services"]["names"],
+                    json!(["alpha", "zebra"]),
+                    "wire report after rejected reloads must preserve accepted inventory: {}",
+                    report.raw_body
+                );
+                break report.state["services"]["seq"].as_u64().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "post-rejection confirmation report did not arrive: {:?}",
+                control.reports()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(seq_after_reject_recheck > seq_after_opt_in);
 
     // 4. Concurrent `runewarp connect` caller churn omits `services` and never replaces host
     //    inventory.
@@ -1812,13 +1840,16 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
         );
     }
 
-    // 5. Stale `runewarp-session-id` PUT returns 409 Conflict without mutating incumbent state.
+    // 5. Stale `runewarp-session-id` PUT on an admitted active HTTP/2 session returns 409 Conflict
+    //    without mutating incumbent state, while the same active connection's own admitted ID
+    //    succeeds with 204 No Content.
+    let mut active_session = control
+        .open_caller_session(&material, &home.private_key_pem)
+        .await;
     let reports_before_stale = control.reports().len();
     let stale_id = uuid::Uuid::now_v7().to_string();
-    let stale_status = control
-        .put_state_with_session_id(
-            &material,
-            &home.private_key_pem,
+    let stale_status = active_session
+        .put_state(
             &stale_id,
             &json!({
                 "revision": "rev-1",
@@ -1833,6 +1864,13 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
         reports_before_stale,
         "stale session-ID PUT must not record or mutate incumbent state"
     );
+    let active_id = active_session.session_id.clone();
+    let valid_status = active_session
+        .put_state(&active_id, &json!({"revision": "rev-1", "relays": {}}))
+        .await;
+    assert_eq!(valid_status, http::StatusCode::NO_CONTENT);
+    assert_eq!(control.reports().len(), reports_before_stale + 1);
+    drop(active_session);
 
     // 6. SIGHUP opt-out / removal returns to explicit `names: []` with strictly higher `seq`.
     let opt_out_outcome = run.reload(&site, &initial_config, 3).await;
@@ -1847,7 +1885,7 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
                 r.session == host_session
                     && r.state["services"]["seq"]
                         .as_u64()
-                        .is_some_and(|seq| seq > seq_after_opt_in)
+                        .is_some_and(|seq| seq > seq_after_reject_recheck)
             }) {
                 assert_eq!(report.state["services"]["names"], json!([]));
                 assert!(report.raw_body.contains(r#""names":[]"#));
@@ -1861,7 +1899,7 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    assert!(seq_after_opt_out > seq_after_opt_in);
+    assert!(seq_after_opt_out > seq_after_reject_recheck);
 
     // 7. Re-enable one opted-in Service (`alpha`), then force disconnect and reconnect:
     //    new `runewarp-session-id` resets `seq` to 1 and sends complete current inventory
@@ -1922,14 +1960,19 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
         reconnected_report.raw_body
     );
 
-    // Stale PUT with the pre-reconnect hosting session ID is also rejected with 409.
-    let stale_old_host_status = control
-        .put_state_with_session_id(
-            &material,
-            &home.private_key_pem,
+    // Stale PUT with the pre-reconnect hosting session ID on an active connection is also
+    // rejected with 409 without mutating the reconnected host's state.
+    let mut post_reconnect_session = control
+        .open_caller_session(&material, &home.private_key_pem)
+        .await;
+    let reports_before_old_host_put = control.reports().len();
+    let stale_old_host_status = post_reconnect_session
+        .put_state(
             &host_session,
             &json!({"revision": "rev-1", "relays": {}, "services": {"seq": 99, "names": []}}),
         )
         .await;
     assert_eq!(stale_old_host_status, http::StatusCode::CONFLICT);
+    assert_eq!(control.reports().len(), reports_before_old_host_put);
+    drop(post_reconnect_session);
 }

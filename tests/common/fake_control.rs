@@ -22,7 +22,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tokio_rustls::TlsAcceptor;
 
 use super::{CONTROL_ALPN_H2, ControlMtlsMaterial, PinnedSpkiAdmission};
@@ -36,13 +36,27 @@ pub struct Report {
     pub raw_body: String,
 }
 
-#[derive(Default)]
 struct ControlState {
     reports: Mutex<Vec<Report>>,
     hosting_slots: Mutex<HashMap<EndpointIdentity, String>>,
     active_sessions: Mutex<HashSet<String>>,
     hosting_conflicts: AtomicUsize,
+    republish: broadcast::Sender<()>,
     end_downlinks: Notify,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        let (republish, _) = broadcast::channel(16);
+        Self {
+            reports: Mutex::default(),
+            hosting_slots: Mutex::default(),
+            active_sessions: Mutex::default(),
+            hosting_conflicts: AtomicUsize::default(),
+            republish,
+            end_downlinks: Notify::new(),
+        }
+    }
 }
 
 struct SessionGuard {
@@ -171,21 +185,25 @@ impl FakeControl {
         self.state.hosting_conflicts.load(Ordering::SeqCst)
     }
 
+    /// Push the same `rev-1` snapshot event again to every open SSE downlink so connected
+    /// sessions emit a fresh state document without reconnecting.
+    pub fn republish_snapshot(&self) {
+        let _ = self.state.republish.send(());
+    }
+
     /// End every currently open SSE downlink so connected sessions reconnect.
     pub fn disconnect_all(&self) {
         self.state.end_downlinks.notify_waiters();
     }
 
-    /// Send a raw HTTP/2 `PUT /v1/endpoint/state` using `identity_key_pem` and an explicit
-    /// `runewarp-session-id` header, returning the HTTP status code. Used to verify stale
-    /// session-ID rejection (`409 Conflict`) without mutating incumbent state.
-    pub async fn put_state_with_session_id(
+    /// Open a live mTLS HTTP/2 caller session (`GET /v1/endpoint/events`), keeping its SSE
+    /// downlink active so tests can send `PUT /v1/endpoint/state` with both stale and valid
+    /// `runewarp-session-id` headers on the same admitted connection.
+    pub async fn open_caller_session(
         &self,
         material: &ControlMtlsMaterial,
         identity_key_pem: &str,
-        session_id: &str,
-        body: &Value,
-    ) -> StatusCode {
+    ) -> ActiveControlSession {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(material.ca_cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
@@ -210,6 +228,52 @@ impl FakeControl {
                 .await
                 .unwrap();
         let driver = tokio::spawn(conn);
+        let events_request = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{}{}",
+                self.port,
+                super::ENDPOINT_EVENTS_PATH
+            ))
+            .header("runewarp-contract", "2")
+            .header("runewarp-endpoint-role", "caller")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(events_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session_id = response.headers()["runewarp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        ActiveControlSession {
+            port: self.port,
+            session_id,
+            sender,
+            _events_body: response.into_body(),
+            driver,
+        }
+    }
+}
+
+/// An admitted HTTP/2 caller session against [`FakeControl`] with an open SSE downlink.
+pub struct ActiveControlSession {
+    port: u16,
+    pub session_id: String,
+    sender: hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>,
+    _events_body: Incoming,
+    driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
+
+impl Drop for ActiveControlSession {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl ActiveControlSession {
+    /// Send `PUT /v1/endpoint/state` on this active connection with an explicit
+    /// `runewarp-session-id` header and return the HTTP status code.
+    pub async fn put_state(&mut self, session_id: &str, body: &Value) -> StatusCode {
         let request = Request::builder()
             .method("PUT")
             .uri(format!(
@@ -221,11 +285,10 @@ impl FakeControl {
             .header("runewarp-session-id", session_id)
             .body(http_body_util::Full::new(Bytes::from(body.to_string())))
             .unwrap();
-        let response = sender.send_request(request).await.unwrap();
+        let response = self.sender.send_request(request).await.unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.is_empty(), "expected empty body, got {bytes:?}");
-        driver.abort();
         status
     }
 }
@@ -291,14 +354,27 @@ async fn answer(
                     .unwrap());
             }
         };
-        let snapshot =
-            format!("event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n");
-        let snapshot = futures_util::stream::iter([Ok(Frame::data(Bytes::from(snapshot)))]);
+        let snapshot_bytes = Bytes::from(format!(
+            "event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n"
+        ));
+        let first = futures_util::stream::iter([Ok(Frame::data(snapshot_bytes.clone()))]);
+        let republish_rx = state.republish.subscribe();
+        let repeated = futures_util::stream::unfold(
+            (republish_rx, snapshot_bytes),
+            |(mut rx, bytes)| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(()) => return Some((Ok(Frame::data(bytes.clone())), (rx, bytes))),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
         let end = state.clone();
-        let tail = futures_util::stream::pending()
-            .take_until(async move { end.end_downlinks.notified().await });
+        let tail = repeated.take_until(async move { end.end_downlinks.notified().await });
         let body = StreamBody::new(GuardedStream {
-            inner: Box::pin(snapshot.chain(tail)),
+            inner: Box::pin(first.chain(tail)),
             _guard: guard,
         });
         return Ok(response

@@ -96,9 +96,10 @@ pub use identity::{
 pub(crate) use identity::{GeneratedEndpointIdentity, generate_endpoint_identity};
 pub use managed_session::{
     ApplyError, ControlRoleIdentityMaterial, ControlTlsMaterialError, EndpointManagedInput,
-    InputError, ManagedSession, ManagedSessionEvent, ManagedSessionLimitKind, ManagedSessionLimits,
-    ManagedSessionRole, RelayManagedInput, RoleAdapter, RoleState, SessionMaterial, StateFields,
-    TrustLoadError, parse_endpoint_input, parse_relay_input,
+    EndpointSessionRole, InputError, ManagedSession, ManagedSessionEvent, ManagedSessionLimitKind,
+    ManagedSessionLimits, ManagedSessionRole, ManagedSessionRunError, RelayManagedInput,
+    RoleAdapter, RoleState, SessionMaterial, StateFields, TrustLoadError, parse_endpoint_input,
+    parse_relay_input,
 };
 pub use opaque_control_token::OpaqueControlTokenError;
 pub use paths::{

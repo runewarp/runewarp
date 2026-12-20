@@ -25,7 +25,9 @@ impl OneShot {
     ) -> Self {
         let target = TargetName::parse(target).expect("target");
         let (call, role) = connect::OneShot::new(target, Vec::new(), Vec::new(), true);
-        let session = control.session(ManagedSessionRole::Endpoint);
+        let session = control.session(ManagedSessionRole::Endpoint(
+            crate::EndpointSessionRole::Caller,
+        ));
         let role = role.expect("a Managed call has a role");
         Self::with(key, network, call, Some(Session::start(session, role)))
     }

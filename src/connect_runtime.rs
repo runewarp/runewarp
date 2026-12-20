@@ -30,8 +30,8 @@ use crate::startup::{
 };
 use crate::tunnel::{Availability, EndpointTunnel, LinkRefusal};
 use crate::{
-    Endpoint, EndpointConfig, EndpointConnectError, HANDSHAKE_TIMEOUT, ManagedSessionRole,
-    RelayAddress,
+    Endpoint, EndpointConfig, EndpointConnectError, EndpointSessionRole, HANDSHAKE_TIMEOUT,
+    ManagedSessionRole, RelayAddress,
 };
 
 /// Why `runewarp connect` exits nonzero.
@@ -117,7 +117,7 @@ pub async fn run_connect(
             };
             let mut session = crate::ManagedSession::new(
                 control.address.clone(),
-                ManagedSessionRole::Endpoint,
+                ManagedSessionRole::Endpoint(EndpointSessionRole::Caller),
                 material,
             )
             .map_err(|e| startup(e.into()))?;
@@ -133,9 +133,12 @@ pub async fn run_connect(
             }
             Some(tokio::spawn(async move {
                 let log = |event| async move {
-                    crate::runtime_log::managed_session_event(ManagedSessionRole::Endpoint, &event);
+                    crate::runtime_log::managed_session_event(
+                        ManagedSessionRole::Endpoint(EndpointSessionRole::Caller),
+                        &event,
+                    );
                 };
-                session.run(&mut role, log, stopped).await
+                let _ = session.run(&mut role, log, stopped).await;
             }))
         }
         _ => None,

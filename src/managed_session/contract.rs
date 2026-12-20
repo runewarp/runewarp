@@ -16,6 +16,11 @@ pub(super) const CONTRACT: HeaderValue = HeaderValue::from_static("2");
 pub(super) const RELAY_GENERATION_HEADER: HeaderName =
     HeaderName::from_static("runewarp-relay-generation");
 
+/// Carried on Endpoint events requests (`/v1/endpoint/events`) to declare whether the session
+/// is a hosting daemon (`hosting`) or an independent caller (`caller`).
+pub(super) const ENDPOINT_ROLE_HEADER: HeaderName =
+    HeaderName::from_static("runewarp-endpoint-role");
+
 /// Why a successful SSE response failed contract-marker validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContractMarkerError {

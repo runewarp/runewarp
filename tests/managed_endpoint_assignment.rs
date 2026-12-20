@@ -287,7 +287,7 @@ impl ManagedEndpointHarness {
         };
         let mut session = ManagedSession::new(
             ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
-            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
             session_material,
         )
         .unwrap();
@@ -801,7 +801,7 @@ async fn managed_endpoint_fatal_worker_exits_the_runtime() {
     let (_stop_tx, stop_rx) = oneshot::channel::<()>();
     let mut session = ManagedSession::new(
         ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         SessionMaterial {
             control_hostname: "localhost".to_owned(),
             trust: ControlTrust::CaFile(control_paths.ca_cert),
@@ -1479,5 +1479,98 @@ backend = "tcp://{}"
 
     relay_task.abort();
     control.shutdown().await;
+    backend.1.abort();
+}
+
+#[tokio::test]
+async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retiring_on_one_session()
+{
+    let (backend_cert, backend_key) = make_self_signed_cert(APP_HOSTNAME);
+    let backend = spawn_tls_backend(&backend_cert, &backend_key, *b"pong").await;
+    let mut harness = ManagedEndpointHarness::start(backend.0, backend_cert.clone()).await;
+    let relay_a = harness.spawn_relay_instance().await;
+    let addr_a = format!("localhost:{}", relay_a.tunnel_addr.port());
+
+    // 1. Initial empty assignment: converged with zero Relay dials and complete empty state.
+    harness.push_assignment("rev-empty-1", &[]);
+    wait_for_applied(&mut harness.event_rx, "rev-empty-1").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-empty-1").await;
+    assert_eq!(
+        harness.convergence(),
+        EndpointAssignmentConvergence::Converged
+    );
+    assert_eq!(
+        harness.worker_count(),
+        0,
+        "initial empty assignment must make zero Relay dials"
+    );
+    assert_eq!(
+        harness
+            .control
+            .metrics
+            .state_bodies
+            .lock()
+            .unwrap()
+            .last()
+            .cloned(),
+        Some(json!({"revision": "rev-empty-1", "relays": {}}))
+    );
+    assert_eq!(
+        harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
+        1
+    );
+
+    // 2. Transition to active assignment on the same hosting session: traffic flows.
+    harness.push_assignment("rev-active", &[&addr_a]);
+    wait_for_applied(&mut harness.event_rx, "rev-active").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-active").await;
+    wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
+    wait_until(|| harness.convergence() == EndpointAssignmentConvergence::Converged).await;
+    assert_eq!(harness.worker_count(), 1);
+    assert_eq!(
+        harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
+        1
+    );
+
+    // 3. Return to empty assignment on the same session: converged with zero new dials,
+    //    complete empty relays map reported, and live Retiring connection still serves traffic.
+    harness.push_assignment("rev-empty-2", &[]);
+    wait_for_applied(&mut harness.event_rx, "rev-empty-2").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-empty-2").await;
+    assert_eq!(
+        harness.convergence(),
+        EndpointAssignmentConvergence::Converged
+    );
+    assert_eq!(
+        harness.worker_count(),
+        1,
+        "returning to empty must preserve the Retiring connection without new dials"
+    );
+    assert_eq!(
+        harness
+            .control
+            .metrics
+            .state_bodies
+            .lock()
+            .unwrap()
+            .last()
+            .cloned(),
+        Some(json!({"revision": "rev-empty-2", "relays": {}}))
+    );
+    wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
+    assert_eq!(
+        harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
+        1
+    );
+
+    // 4. Remote Relay closure ends the Retiring connection cleanly without reconnecting.
+    relay_a.close_remotely().await;
+    wait_until(|| harness.worker_count() == 0).await;
+    assert_eq!(
+        harness.convergence(),
+        EndpointAssignmentConvergence::Converged
+    );
+
+    harness.shutdown().await;
     backend.1.abort();
 }

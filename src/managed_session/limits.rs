@@ -50,6 +50,8 @@ pub struct ManagedSessionLimits {
     pub state_request_deadline: Duration,
     /// Deadline for classifying an applied-state response body.
     pub state_response_deadline: Duration,
+    /// Maximum consecutive `409 Conflict` attempts for a hosting Endpoint session before exiting.
+    pub max_hosting_conflict_attempts: usize,
 }
 
 impl Default for ManagedSessionLimits {
@@ -73,6 +75,7 @@ impl Default for ManagedSessionLimits {
             max_peers: 4_096,
             state_request_deadline: Duration::from_secs(5),
             state_response_deadline: Duration::from_secs(5),
+            max_hosting_conflict_attempts: 5,
         }
     }
 }

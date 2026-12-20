@@ -311,7 +311,7 @@ where
     };
     let mut session = crate::ManagedSession::new(
         control.address.clone(),
-        crate::ManagedSessionRole::Endpoint,
+        crate::ManagedSessionRole::Endpoint(crate::EndpointSessionRole::Hosting),
         material,
     )?;
     if session.process_identity() != instance.process_identity() {
@@ -328,7 +328,10 @@ where
     let session_runtime = session.run(
         &mut adapter,
         |event| async move {
-            crate::runtime_log::managed_session_event(crate::ManagedSessionRole::Endpoint, &event);
+            crate::runtime_log::managed_session_event(
+                crate::ManagedSessionRole::Endpoint(crate::EndpointSessionRole::Hosting),
+                &event,
+            );
         },
         async move {
             tokio::select! {
@@ -364,7 +367,7 @@ async fn coordinate_managed_endpoint<Controller, Session, Escalation>(
 ) -> Result<(), Box<dyn Error>>
 where
     Controller: Future<Output = Result<(), String>>,
-    Session: Future<Output = EndpointSessionCompletion>,
+    Session: Future<Output = Result<EndpointSessionCompletion, crate::ManagedSessionRunError>>,
     Escalation: Future<Output = ()>,
 {
     tokio::pin!(controller);
@@ -377,7 +380,7 @@ where
         }
         completion = &mut session => {
             match completion {
-                EndpointSessionCompletion::ShutdownSignal(signal_result) => {
+                Ok(EndpointSessionCompletion::ShutdownSignal(signal_result)) => {
                     begin_shutdown(&shutdown, signal_result.as_ref().ok().copied());
                     let runtime_result = finish_with_escalation(controller, escalation, &shutdown)
                         .await
@@ -386,12 +389,17 @@ where
                     runtime_result?;
                     Ok(())
                 }
-                EndpointSessionCompletion::ControllerStopped => {
+                Ok(EndpointSessionCompletion::ControllerStopped) => {
                     shutdown.request();
                     let _ = controller.await;
                     Err(Box::new(io::Error::other(
                         "managed Endpoint session stopped unexpectedly",
                     )))
+                }
+                Err(session_error) => {
+                    shutdown.clone().request();
+                    let _ = finish_with_escalation(controller, escalation, &shutdown).await;
+                    Err(Box::new(session_error))
                 }
             }
         }
@@ -441,7 +449,7 @@ mod tests {
             async move {
                 let _ = stop_rx.await;
                 observed_finished.store(true, Ordering::SeqCst);
-                EndpointSessionCompletion::ControllerStopped
+                Ok(EndpointSessionCompletion::ControllerStopped)
             },
             shutdown,
             stop_tx,
@@ -451,6 +459,34 @@ mod tests {
 
         assert_eq!(result.unwrap_err().to_string(), "controller failed");
         assert!(session_finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn hosting_conflict_exit_shuts_down_controller_and_returns_actionable_error() {
+        let (mut controller, _adapter) =
+            AddressController::for_managed(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        let shutdown = controller.shutdown_handle();
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let controller_stopped = Arc::new(AtomicBool::new(false));
+        let observed_stopped = Arc::clone(&controller_stopped);
+
+        let result = coordinate_managed_endpoint(
+            async move {
+                controller.run().await?;
+                observed_stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            async { Err(crate::ManagedSessionRunError::HostingSlotOccupied { attempts: 5 }) },
+            shutdown,
+            stop_tx,
+            std::future::pending(),
+        )
+        .await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("409 Conflict"), "{message}");
+        assert!(message.contains("5"), "{message}");
+        assert!(controller_stopped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

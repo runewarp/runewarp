@@ -16,6 +16,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 - **Downlink:** one role-specific SSE stream carrying versioned full snapshots, with one required `runewarp-session-id` response header echoed on every state PUT
 - **Contract marker:** exactly one `runewarp-contract: 2` header on the events request and on its success response, required both ways before admission or apply
 - **Relay runtime generation:** exactly one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` header on `GET /v1/relay/events`, binding the running Relay instance before Control allocates a session or sends authorization; kept identical across reconnects within one process, fresh on restart, and omitted on Endpoint events and state PUTs
+- **Endpoint session role:** exactly one `runewarp-endpoint-role` header (`hosting` for `runewarp run`, `caller` for `runewarp connect`) on `GET /v1/endpoint/events`, omitted on Relay events and state PUTs; an occupied hosting slot returns `409`, which Core retries up to a bounded consecutive attempt limit before exiting cleanly without displacing the incumbent
 - **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; no periodic heartbeat
 - **Role inputs:** Relay authorization (hosting and caller grants) and Endpoint Relay-address assignment with an optional peer directory use separate schemas
 - **Sessions per key:** Control must accept several simultaneous sessions under one identity, such as a daemon and each `runewarp connect`, and keep their reports apart by session ID
@@ -91,7 +92,7 @@ Each Managed session:
 
 1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control's TLS terminator must support it. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 2. Presents a certificate built in memory from the role identity key and validates Control through the configured trust mode.
-3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 2` header. A Relay also sends exactly one canonical UUIDv7 `runewarp-relay-generation` header; an Endpoint sends none.
+3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 2` header. A Relay also sends exactly one canonical UUIDv7 `runewarp-relay-generation` header (and no `runewarp-endpoint-role`); an Endpoint sends exactly one `runewarp-endpoint-role` header (`hosting` or `caller`, and no `runewarp-relay-generation`).
 4. Validates exactly one `runewarp-contract: 2` and exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.
 5. Sends every state document with that exact ID on additional HTTP/2 streams of the same connection.
 6. On any downlink or state-document failure, closes the entire HTTP/2 connection before reconnecting.
@@ -102,8 +103,8 @@ Core does not follow redirects, honor `Retry-After`, or attach hostname selector
 
 | Role | Method | Path | Success | Notes |
 | --- | --- | --- | --- | --- |
-| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 2` | Core sends `Accept: text/event-stream`, which Control ignores, one `runewarp-contract: 2`, and one canonical UUIDv7 `runewarp-relay-generation`; empty body |
-| Endpoint | `GET` | `/v1/endpoint/events` | same | Core sends `Accept: text/event-stream`, which Control ignores, and one `runewarp-contract: 2` (no `runewarp-relay-generation`); empty body |
+| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 2` | Core sends `Accept: text/event-stream`, which Control ignores, one `runewarp-contract: 2`, and one canonical UUIDv7 `runewarp-relay-generation` (no `runewarp-endpoint-role`); empty body |
+| Endpoint | `GET` | `/v1/endpoint/events` | same | Core sends `Accept: text/event-stream`, which Control ignores, one `runewarp-contract: 2`, and one `runewarp-endpoint-role` (`hosting` or `caller`, no `runewarp-relay-generation`); empty body |
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
 
@@ -126,6 +127,19 @@ A Managed Relay binds its **Relay runtime generation** when it opens `GET /v1/re
 - `runewarp-relay-generation`, `runewarp-contract: 2`, mTLS identity, the original HTTP/2 connection, and `runewarp-session-id` are distinct. The generation grants no authentication or authorization authority and is never substituted for session incarnation binding.
 
 The executable header fixture cases are in [`relay-generation-headers.json`](../tests/fixtures/v1-managed/relay-generation-headers.json). Fixture tests verify Core and stand-in Control behavior against those cases, separate from live Control verification.
+
+## Endpoint session role declaration
+
+A Managed Endpoint declares whether it is opening a hosting daemon session or an independent caller session when it opens `GET /v1/endpoint/events`, so Control can enforce one active hosting slot per Endpoint identity while admitting concurrent caller sessions under the same identity key.
+
+- Core sends exactly one `runewarp-endpoint-role` header on every `GET /v1/endpoint/events` request: `hosting` from `runewarp run`, and `caller` from `runewarp connect`.
+- Core never sends `runewarp-endpoint-role` on `GET /v1/relay/events` or on `PUT .../state`. State PUTs stay bound to the admitted downlink via `runewarp-session-id`.
+- Control must validate `runewarp-endpoint-role` on `GET /v1/endpoint/events` before admitting the session, allocating a `runewarp-session-id`, or sending the first snapshot. Missing, duplicate, comma-joined, uppercase, whitespace-padded, or unknown values must be rejected with an empty `400`.
+- Control may allow at most one live `hosting` session per Endpoint identity while allowing any number of simultaneous `caller` sessions under that same identity. When a `hosting` slot is already occupied, Control rejects the competing `hosting` events request with an empty `409` without displacing the incumbent session or allocating a session ID.
+- On `GET /v1/endpoint/events` for a `hosting` session, Core distinguishes `409 Conflict` from generic retryable failures. Core retries with the standard reconnect backoff up to a finite consecutive attempt limit (5 consecutive attempts by default; the counter resets once a session is admitted). Once the limit is exhausted, `runewarp run` shuts down cleanly and exits nonzero with an actionable error instead of retrying forever. `runewarp connect` (`caller`) and `runewarp relay` keep generic retryable handling for `409`.
+- `runewarp-endpoint-role` grants no authentication or authorization authority. Static-mode `runewarp run` processes open no Managed session and remain usable alongside Managed sessions.
+
+The executable header fixture cases are in [`endpoint-role-headers.json`](../tests/fixtures/v1-managed/endpoint-role-headers.json). Fixture tests and black-box process tests against stand-in Control servers verify Core's wire behavior and concurrency handling, separate from live Control verification.
 
 ## Session incarnation
 
@@ -422,6 +436,7 @@ Service selection, Services, Forwards, Local backends, and TLS mode remain Endpo
 | --- | --- |
 | Invalid local config / missing or invalid initial identity key / listener bind failure | Exit nonzero at startup |
 | SSE / invalid session-incarnation header / silence / first-snapshot / malformed or unknown event / connection loss | Close HTTP/2 connection; reconnect in-process |
+| Occupied hosting slot (`409 Conflict` on `GET /v1/endpoint/events` with `runewarp-endpoint-role: hosting`) | Retry with bounded backoff up to 5 consecutive attempts (reset once admitted), then exit nonzero with an actionable error without displacing the incumbent |
 | Invalid snapshot input or apply error | `Rejected`; SSE stays open; prior live state retained |
 | State `PUT` failure | Close HTTP/2 connection; reconnect in-process; report the new connection's first snapshot |
 | Post-start TLS material reload failure (missing/unreadable CA or key) | Recoverable in-process via reconnect |
@@ -496,6 +511,8 @@ Successful response: `204` with an empty body.
 | Snapshot over 4 MiB | Session failure → reconnect, before any parsing | Unit coverage in `src/managed_session/snapshot.rs` |
 | Identity key replaced with a different SPKI fingerprint under a running Managed process | Refused before opening a new Control TLS/HTTP/2 stream or Tunnel dial, logging an actionable restart requirement; same-SPKI cert regeneration and CA updates continue to succeed | `tests/managed_session_downlink.rs`, `tests/managed_relay_authorization.rs`, `tests/managed_endpoint_assignment.rs` |
 | Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
+| Competing hosting `runewarp run` receiving `409 Conflict` while an incumbent host and concurrent `runewarp connect` callers share the key | Competing host exits nonzero after 5 bounded attempts; incumbent host and callers keep serving | `src/managed_session/contract/tests.rs`, `tests/peer_cli.rs` |
+| Endpoint `empty -> active -> empty` assignment on one hosting session | Zero Relay dials on empty, converged empty state `{"revision":...,"relays":{}}`, active traffic, and preserved `Retiring` connection until remote close | `tests/managed_endpoint_assignment.rs` |
 
 Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
 
@@ -507,6 +524,7 @@ Canonical JSON for each role and direction lives in [`tests/fixtures/v1-managed/
 | --- | --- | --- |
 | `contract-markers.json` | Both events headers | The one accepted `runewarp-contract` value and the rejected absent, repeated, joined and other values |
 | `relay-generation-headers.json` | `GET /v1/relay/events` header | The canonical UUIDv7 `runewarp-relay-generation` form and the rejected absent, malformed, non-UUIDv7, repeated and joined values |
+| `endpoint-role-headers.json` | `GET /v1/endpoint/events` header | The accepted `hosting` and `caller` values for `runewarp-endpoint-role` and the rejected absent, empty, uppercase, unknown, whitespace, repeated and joined values |
 | `relay-snapshot.json` | `GET /v1/relay/events` snapshot | Visitor-only, mixed and peer-only Tunnels, `allow_peers` omitted, populated and `[]`, `http_redirect`, `visitor_networks` and `replacement_generation` |
 | `relay-snapshot-drain.json` | `GET /v1/relay/events` snapshot | A peer-only Tunnel with `drain: true` |
 | `relay-snapshot-empty.json` | `GET /v1/relay/events` snapshot | Empty `tunnels` |
@@ -532,6 +550,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
 - [ ] Require exactly one `runewarp-contract: 2` on every events request before admitting the session, and send exactly one on the success response
 - [ ] Require exactly one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` on `GET /v1/relay/events` before admitting the session, allocating a session ID, or sending a snapshot; reject missing or invalid values with empty `400` and conflicting generation identities with empty `409`, and keep session incarnation distinct from Relay runtime generation
+- [ ] Require exactly one `runewarp-endpoint-role` (`hosting` or `caller`) on `GET /v1/endpoint/events` before admitting the session, allocating a session ID, or sending a snapshot; reject missing or invalid values with empty `400`, reject a competing `hosting` session on an occupied slot with empty `409` without displacing the incumbent, and allow concurrent `caller` sessions alongside the hosting session under the same identity
 - [ ] Accept several simultaneous sessions under one identity and keep each session's reports separate
 - [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`
 - [ ] Accept exactly one SSE downlink per connection for the matching role path
@@ -564,6 +583,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Open one Managed session per runtime, including each `runewarp connect`, with one SSE downlink and full state documents
 - [ ] Require exactly one `runewarp-contract: 2` on the events response before reading any snapshot
 - [ ] Send exactly one canonical UUIDv7 `runewarp-relay-generation` on `GET /v1/relay/events`, identical across reconnects within one running Relay process and fresh on restart, and omit it on Endpoint events and state PUTs
+- [ ] Send exactly one `runewarp-endpoint-role` (`hosting` for `runewarp run`, `caller` for `runewarp connect`) on `GET /v1/endpoint/events`, omit it on Relay events and state PUTs, and retry `409 Conflict` on a `hosting` session with bounded backoff up to 5 consecutive attempts (reset once admitted) before exiting cleanly without displacing the incumbent
 - [ ] Validate one canonical response incarnation before snapshot acceptance and echo that downlink's ID on every state report, including after reconnect
 - [ ] Fail the session on malformed/unknown SSE events, size/cardinality limit violations, and reconnect with the shared backoff policy
 - [ ] Ignore unknown JSON fields in known v1 snapshots

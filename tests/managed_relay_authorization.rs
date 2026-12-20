@@ -337,7 +337,7 @@ tunnel-listeners = ["127.0.0.1:0"]
         // close it immediately on Fast shutdown (or escalation to Fast).
         let shutdown_for_session = shutdown.clone();
         let session_task = tokio::spawn(async move {
-            session
+            let _ = session
                 .run(
                     &mut adapter,
                     move |event| {

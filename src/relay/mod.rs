@@ -642,13 +642,9 @@ impl Relay {
         // each metrics listener binds independently and a failure disables only that listener.
         let mut metrics_listeners = Vec::new();
         for bind_addr in config.metrics_bind_addrs {
-            if let Some(listener) = MetricsListener::bind_ipv6_only(
-                "relay",
-                "metrics-listeners",
-                bind_addr,
-                metrics.collector(),
-            )
-            .await
+            if let Some(listener) =
+                MetricsListener::bind("relay", "metrics-listeners", bind_addr, metrics.collector())
+                    .await
             {
                 metrics_listeners.push(listener);
             }

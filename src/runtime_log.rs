@@ -1307,7 +1307,7 @@ pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &s
 pub fn managed_session_event(role: ManagedSessionRole, event: &ManagedSessionEvent) {
     let role = match role {
         ManagedSessionRole::Relay(_) => "relay",
-        ManagedSessionRole::Endpoint => "endpoint",
+        ManagedSessionRole::Endpoint(_) => "endpoint",
     };
     match event {
         ManagedSessionEvent::Snapshot { revision: _ } => emit(
@@ -2981,7 +2981,7 @@ mod tests {
     fn managed_session_snapshot_logs_role_without_opaque_revision() {
         let output = capture(LogLevel::Info, || {
             managed_session_event(
-                ManagedSessionRole::Endpoint,
+                ManagedSessionRole::Endpoint(crate::EndpointSessionRole::Hosting),
                 &ManagedSessionEvent::Snapshot {
                     revision: "control-supplied-secret".to_owned(),
                 },

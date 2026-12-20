@@ -323,7 +323,7 @@ impl Running {
                 let _ = event.send(next);
                 std::future::ready(())
             };
-            session.run(&mut adapter, record, stopped).await.ok();
+            let _ = session.run(&mut adapter, record, stopped).await;
         });
         Self {
             control,
@@ -392,7 +392,7 @@ async fn a_rejected_input_leaves_its_session_open_for_the_next() {
     )
     .await;
     check(
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
         Endpoints,
         ["endpoint-snapshot.json", "endpoint-snapshot-empty.json"],
         "endpoint-inputs-rejected.json",
@@ -413,7 +413,12 @@ async fn each_endpoint_limit_ends_the_session_alone() {
     let spread = |value: &Value| serde_json::to_string_pretty(value).expect("JSON");
     let full = spread(&directory(4_096));
     assert!(full.len() < SNAPSHOT && full.lines().all(|line| line.len() < LINE));
-    let mut running = Running::start(ManagedSessionRole::Endpoint, Endpoints, &full).await;
+    let mut running = Running::start(
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
+        Endpoints,
+        &full,
+    )
+    .await;
     assert!(matches!(
         running.outcome().await,
         ManagedSessionEvent::Applied { .. }

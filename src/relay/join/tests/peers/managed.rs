@@ -61,7 +61,7 @@ impl Session {
                     std::future::ready(())
                 };
                 let never = std::future::pending::<()>();
-                session.run(&mut adapter, record, never).await;
+                let _ = session.run(&mut adapter, record, never).await;
             }
         });
         Self { events, task }
@@ -475,7 +475,9 @@ impl Daemon {
         local: Local,
     ) -> Self {
         let (mut daemon, role) = Self::unassigned(key, network, local);
-        let session = control.session(ManagedSessionRole::Endpoint);
+        let session = control.session(ManagedSessionRole::Endpoint(
+            crate::EndpointSessionRole::Hosting,
+        ));
         daemon.session = Some(Session::start(session, role));
         daemon
     }

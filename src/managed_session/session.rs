@@ -5,6 +5,7 @@ use std::future::Future;
 use rand::rngs::StdRng;
 
 use super::adapter::RoleAdapter;
+use super::connection::ConnectionError;
 use super::lifecycle::{ConnectionLifecycle, ManagedSessionError};
 use super::limits::ManagedSessionLimits;
 use super::reconcile::AppliedRevision;
@@ -32,6 +33,26 @@ pub enum ManagedSessionEvent {
     /// The session is waiting before replacing a failed connection.
     Reconnecting { display_delay_secs: u64 },
 }
+
+/// Terminal error returned when a Managed session stops retrying on its own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedSessionRunError {
+    /// A hosting Endpoint session received consecutive `409 Conflict` responses up to its bound.
+    HostingSlotOccupied { attempts: usize },
+}
+
+impl std::fmt::Display for ManagedSessionRunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostingSlotOccupied { attempts } => write!(
+                formatter,
+                "managed hosting session rejected with 409 Conflict after {attempts} consecutive attempts: another hosting Endpoint instance already occupies this identity's hosting slot; stop the existing hosting process or use a separate identity"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ManagedSessionRunError {}
 
 /// Role-neutral Managed-session engine.
 pub struct ManagedSession {
@@ -95,13 +116,13 @@ impl ManagedSession {
         self.limits
     }
 
-    /// Run until `shutdown` completes, driving the role adapter and acknowledgments.
+    /// Run until `shutdown` completes or a terminal session error stops retries.
     pub async fn run<A, F, Fut, S, Shut>(
         &mut self,
         adapter: &mut A,
         mut on_event: F,
         shutdown: S,
-    ) -> Shut
+    ) -> Result<Shut, ManagedSessionRunError>
     where
         A: RoleAdapter,
         F: FnMut(ManagedSessionEvent) -> Fut,
@@ -109,15 +130,36 @@ impl ManagedSession {
         S: Future<Output = Shut>,
     {
         tokio::pin!(shutdown);
+        let max_hosting_conflicts = self.limits.max_hosting_conflict_attempts.max(1);
+        let mut consecutive_hosting_conflicts = 0usize;
         loop {
             let outcome = tokio::select! {
                 biased;
-                shutdown_result = &mut shutdown => return shutdown_result,
+                shutdown_result = &mut shutdown => return Ok(shutdown_result),
                 outcome = self.run_one_connection(adapter, &mut on_event) => outcome,
             };
 
-            if let Err(error) = outcome {
-                tracing::warn!(error = %error, "managed session failed");
+            if outcome.admitted {
+                consecutive_hosting_conflicts = 0;
+            }
+
+            if let Err(error) = outcome.result {
+                if error.is_hosting_slot_occupied() {
+                    consecutive_hosting_conflicts += 1;
+                    tracing::warn!(
+                        attempt = consecutive_hosting_conflicts,
+                        max_attempts = max_hosting_conflicts,
+                        error = %error,
+                        "managed hosting session slot occupied"
+                    );
+                    if consecutive_hosting_conflicts >= max_hosting_conflicts {
+                        return Err(ManagedSessionRunError::HostingSlotOccupied {
+                            attempts: consecutive_hosting_conflicts,
+                        });
+                    }
+                } else {
+                    tracing::warn!(error = %error, "managed session failed");
+                }
             }
 
             let retry = self.reconnect.next_retry();
@@ -128,7 +170,7 @@ impl ManagedSession {
 
             tokio::select! {
                 biased;
-                shutdown_result = &mut shutdown => return shutdown_result,
+                shutdown_result = &mut shutdown => return Ok(shutdown_result),
                 _ = tokio::time::sleep(retry.delay) => {}
             }
         }
@@ -138,32 +180,70 @@ impl ManagedSession {
         &mut self,
         adapter: &mut A,
         on_event: &mut F,
-    ) -> Result<(), ManagedSessionAttemptError>
+    ) -> ConnectionAttemptOutcome
     where
         A: RoleAdapter,
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let tls = load_control_tls_material(&self.material, Some(&self.process_identity))
-            .map_err(ManagedSessionAttemptError::TlsMaterial)?;
-        let lifecycle =
-            ConnectionLifecycle::<A::Input>::connect(&self.address, &tls, self.role, self.limits)
-                .await
-                .map_err(ManagedSessionAttemptError::Lifecycle)?;
+        let tls = match load_control_tls_material(&self.material, Some(&self.process_identity)) {
+            Ok(tls) => tls,
+            Err(error) => {
+                return ConnectionAttemptOutcome {
+                    admitted: false,
+                    result: Err(ManagedSessionAttemptError::TlsMaterial(error)),
+                };
+            }
+        };
+        let lifecycle = match ConnectionLifecycle::<A::Input>::connect(
+            &self.address,
+            &tls,
+            self.role,
+            self.limits,
+        )
+        .await
+        {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => {
+                return ConnectionAttemptOutcome {
+                    admitted: false,
+                    result: Err(ManagedSessionAttemptError::Lifecycle(error)),
+                };
+            }
+        };
         let outcome = lifecycle.run(adapter, &mut self.applied, on_event).await;
         if outcome.received_valid_snapshot {
             self.reconnect.reset();
         }
-        outcome
-            .result
-            .map_err(ManagedSessionAttemptError::Lifecycle)
+        ConnectionAttemptOutcome {
+            admitted: true,
+            result: outcome
+                .result
+                .map_err(ManagedSessionAttemptError::Lifecycle),
+        }
     }
+}
+
+struct ConnectionAttemptOutcome {
+    admitted: bool,
+    result: Result<(), ManagedSessionAttemptError>,
 }
 
 #[derive(Debug)]
 enum ManagedSessionAttemptError {
     TlsMaterial(ControlTlsMaterialError),
     Lifecycle(ManagedSessionError),
+}
+
+impl ManagedSessionAttemptError {
+    fn is_hosting_slot_occupied(&self) -> bool {
+        matches!(
+            self,
+            Self::Lifecycle(ManagedSessionError::Connection(
+                ConnectionError::HostingSlotOccupied
+            ))
+        )
+    }
 }
 
 impl std::fmt::Display for ManagedSessionAttemptError {

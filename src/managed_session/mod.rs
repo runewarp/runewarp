@@ -30,8 +30,8 @@ pub use input::{
     EndpointManagedInput, InputError, RelayManagedInput, parse_endpoint_input, parse_relay_input,
 };
 pub use limits::{ManagedSessionLimitKind, ManagedSessionLimits};
-pub use role::ManagedSessionRole;
-pub use session::{ManagedSession, ManagedSessionEvent};
+pub use role::{EndpointSessionRole, ManagedSessionRole};
+pub use session::{ManagedSession, ManagedSessionEvent, ManagedSessionRunError};
 pub use state::{RoleState, StateFields};
 pub(crate) use timing::FIRST_SNAPSHOT_DEADLINE;
 pub use tls::{

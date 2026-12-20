@@ -9,6 +9,8 @@ use hyper::body::Incoming;
 pub(crate) enum SseResponseClass {
     /// Exact status 200 with an event-stream media type.
     Success,
+    /// Status 409 Conflict (for example, an occupied hosting slot or conflicting Relay generation).
+    Conflict,
     /// Any other outcome: retry by replacing the Managed session.
     RetryableFailure,
 }
@@ -23,8 +25,12 @@ pub(crate) enum StateResponseClass {
 }
 
 /// Classify an SSE response. Redirects, 204, other non-success statuses, and
-/// wrong media types are all retryable session failures.
+/// wrong media types are retryable session failures; 409 Conflict is surfaced
+/// separately so hosting Endpoint sessions can apply bounded retry.
 pub(crate) fn classify_sse_response(status: StatusCode, headers: &HeaderMap) -> SseResponseClass {
+    if status == StatusCode::CONFLICT {
+        return SseResponseClass::Conflict;
+    }
     if status.is_redirection() {
         return SseResponseClass::RetryableFailure;
     }
@@ -167,6 +173,10 @@ mod tests {
                 &headers_with_content_type("text/event-stream")
             ),
             SseResponseClass::RetryableFailure
+        );
+        assert_eq!(
+            classify_sse_response(StatusCode::CONFLICT, &HeaderMap::new()),
+            SseResponseClass::Conflict
         );
     }
 

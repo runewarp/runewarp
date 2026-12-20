@@ -1,0 +1,17 @@
+{
+  "header": "runewarp-endpoint-role",
+  "accepted": [["hosting"], ["caller"]],
+  "rejected": [
+    [],
+    [""],
+    ["HOSTING"],
+    ["CALLER"],
+    ["host"],
+    ["relay"],
+    ["hosting "],
+    [" hosting"],
+    ["hosting", "hosting"],
+    ["hosting", "caller"],
+    ["hosting, caller"]
+  ]
+}

@@ -179,7 +179,7 @@ impl<I> ConnectionLifecycle<I> {
                 runewarp.outcome = tracing::field::Empty,
                 runewarp.role = match self.role {
                     ManagedSessionRole::Relay(_) => "relay",
-                    ManagedSessionRole::Endpoint => "endpoint",
+                    ManagedSessionRole::Endpoint(_) => "endpoint",
                 },
                 runewarp.revision = tracing::field::display(&revision),
             ));

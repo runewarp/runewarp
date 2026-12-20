@@ -605,7 +605,12 @@ async fn spawn_endpoint_session(
     address: ControlAddress,
     material: SessionMaterial,
 ) -> SessionHandle {
-    let mut session = ManagedSession::new(address, ManagedSessionRole::Endpoint, material).unwrap();
+    let mut session = ManagedSession::new(
+        address,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+        material,
+    )
+    .unwrap();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -712,7 +717,12 @@ fn invalid_initial_tls_material_fails_session_construction() {
     let address = ControlAddress::parse("localhost:443").unwrap();
 
     assert!(
-        ManagedSession::new(address, ManagedSessionRole::Endpoint, material).is_err(),
+        ManagedSession::new(
+            address,
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+            material
+        )
+        .is_err(),
         "invalid local material must fail initial startup"
     );
 }
@@ -724,8 +734,12 @@ async fn session_returns_shutdown_result_to_runtime() {
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let address = ControlAddress::parse("localhost:443").unwrap();
-    let mut session =
-        ManagedSession::new(address, ManagedSessionRole::Endpoint, session_material).unwrap();
+    let mut session = ManagedSession::new(
+        address,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+        session_material,
+    )
+    .unwrap();
 
     let result = session
         .run(&mut AcceptingEndpointAdapter, |_event| async {}, async {
@@ -733,7 +747,10 @@ async fn session_returns_shutdown_result_to_runtime() {
         })
         .await;
 
-    assert_eq!(result.unwrap_err().to_string(), "shutdown unavailable");
+    assert_eq!(
+        result.unwrap().unwrap_err().to_string(),
+        "shutdown unavailable"
+    );
 }
 
 #[tokio::test]
@@ -965,13 +982,13 @@ async fn response_header_stall_reconnects_after_first_snapshot_deadline() {
     let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut AcceptingEndpointAdapter,
                 move |event| {
@@ -1005,13 +1022,13 @@ async fn delayed_headers_and_snapshot_share_one_first_snapshot_deadline() {
     let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut AcceptingEndpointAdapter,
                 move |event| {
@@ -1075,13 +1092,13 @@ async fn snapshot_ready_at_first_snapshot_deadline_loses_to_timeout() {
     let session_material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut AcceptingEndpointAdapter,
                 move |event| {
@@ -1202,7 +1219,7 @@ async fn changed_identity_key_is_refused_on_live_reconnect_for_both_roles() {
     );
 
     for role in [
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
     ] {
         let material_a = generate_control_mtls_material("runewarp-role-a");
@@ -1309,7 +1326,7 @@ async fn changed_identity_key_is_refused_on_live_reconnect_for_both_roles() {
 #[tokio::test]
 async fn control_ca_update_succeeds_on_reconnect_without_restart_for_both_roles() {
     for role in [
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
     ] {
         let material_a = generate_control_mtls_material("runewarp-ca-a");
@@ -1367,7 +1384,7 @@ async fn control_ca_update_succeeds_on_reconnect_without_restart_for_both_roles(
 #[tokio::test]
 async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_roles() {
     for role in [
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
     ] {
         for headers in [
@@ -1390,7 +1407,7 @@ async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_rol
             let paths = write_control_ca_and_certs(dir.path(), &material);
             let material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
             let mut handle = match role {
-                ManagedSessionRole::Endpoint => {
+                ManagedSessionRole::Endpoint(_) => {
                     spawn_endpoint_session(fixture.control_address(), material).await
                 }
                 ManagedSessionRole::Relay(generation) => {
@@ -1441,7 +1458,7 @@ async fn spawn_role_session(
     paths: &common::ControlMtlsPaths,
 ) -> SessionHandle {
     match role {
-        ManagedSessionRole::Endpoint => {
+        ManagedSessionRole::Endpoint(_) => {
             let material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
             spawn_endpoint_session(address, material).await
         }
@@ -1455,7 +1472,7 @@ async fn spawn_role_session(
 #[tokio::test]
 async fn both_roles_negotiate_hybrid_key_exchange_with_control() {
     for role in [
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
     ] {
         let material = generate_control_mtls_material("runewarp-participant");
@@ -1496,7 +1513,7 @@ async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
 
     for tls in [ControlTls::ClassicalOnly, ControlTls::Tls12Only] {
         for role in [
-            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
             ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         ] {
             let material = generate_control_mtls_material("runewarp-participant");
@@ -1581,7 +1598,7 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
             "incompatible Control contract: control SSE response requires exactly one `runewarp-contract: 2` header ({expected_reason}); upgrade Control, Relays and Endpoints together"
         );
         for role in [
-            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
             ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         ] {
             let material = generate_control_mtls_material("runewarp-participant");
@@ -1628,7 +1645,7 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
     let confirmed_prefix = "incompatible Control contract";
     for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
         for role in [
-            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
             ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         ] {
             let material = generate_control_mtls_material("runewarp-participant");

@@ -577,7 +577,7 @@ async fn state_documents_carry_role_facts_and_coalesce_changes_to_one_per_second
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(&mut adapter, |_| async {}, async {
                 let _ = stop_rx.await;
             })
@@ -640,7 +640,7 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -648,7 +648,7 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -730,7 +730,7 @@ async fn applied_revision_is_not_repeated_without_another_snapshot() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -738,7 +738,7 @@ async fn applied_revision_is_not_repeated_without_another_snapshot() {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let metrics = fixture.metrics.clone();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(&mut adapter, |_event| async {}, async {
                 let _ = stop_rx.await;
             })
@@ -782,7 +782,7 @@ async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -791,7 +791,7 @@ async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let metrics = fixture.metrics.clone();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -874,7 +874,7 @@ async fn state_acknowledgment_timeout_reconnects_session() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -882,7 +882,7 @@ async fn state_acknowledgment_timeout_reconnects_session() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -954,7 +954,7 @@ async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -962,7 +962,7 @@ async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1032,7 +1032,7 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1040,7 +1040,7 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1161,7 +1161,7 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1169,7 +1169,7 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1264,7 +1264,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1272,7 +1272,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1348,7 +1348,7 @@ async fn mid_apply_collapses_to_newest() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1360,7 +1360,7 @@ async fn mid_apply_collapses_to_newest() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1488,7 +1488,7 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1496,7 +1496,7 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1581,7 +1581,7 @@ async fn body_bearing_204_reconnects_session() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1589,7 +1589,7 @@ async fn body_bearing_204_reconnects_session() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1656,7 +1656,7 @@ async fn cardinality_limit_violation_replaces_session() {
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
         limits,
     )
@@ -1665,7 +1665,7 @@ async fn cardinality_limit_violation_replaces_session() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1716,7 +1716,7 @@ async fn reporting_coalesces_to_latest_pending_revision() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -1724,7 +1724,7 @@ async fn reporting_coalesces_to_latest_pending_revision() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1831,7 +1831,7 @@ async fn fragmented_sse_line_limit_replaces_session() {
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
         limits,
     )
@@ -1840,7 +1840,7 @@ async fn fragmented_sse_line_limit_replaces_session() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -1914,7 +1914,7 @@ async fn snapshot_byte_limit_replaces_session() {
     };
     let mut session = ManagedSession::with_limits(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
         limits,
     )
@@ -1923,7 +1923,7 @@ async fn snapshot_byte_limit_replaces_session() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -2056,7 +2056,7 @@ async fn snapshot_at_every_cardinality_maximum_with_longest_values_applies() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut adapter,
                 move |event| {
@@ -2160,14 +2160,14 @@ async fn applies_export_managed_apply_spans_with_role_revision_and_outcome() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut EmptyOnlyAdapter,
                 move |event| {
@@ -2288,7 +2288,7 @@ async fn shutdown_during_the_rejection_callback_keeps_the_rejected_error_span() 
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         session_material,
     )
     .unwrap();
@@ -2296,7 +2296,7 @@ async fn shutdown_during_the_rejection_callback_keeps_the_rejected_error_span() 
     let rejected_tx = Arc::new(Mutex::new(Some(rejected_tx)));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut EmptyOnlyAdapter,
                 move |event| {
@@ -2429,7 +2429,7 @@ async fn relay_managed_apply_spans_export_with_the_runtime_generation_resource()
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut EmptyOnlyAdapter,
                 move |event| {
@@ -2605,7 +2605,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(
                 &mut EmptyOnlyAdapter,
                 move |event| {
@@ -2843,7 +2843,7 @@ where
     .unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
-        session
+        let _ = session
             .run(&mut adapter, |_| async {}, async {
                 let _ = stop_rx.await;
             })
@@ -2901,8 +2901,12 @@ async fn endpoint_sessions_use_endpoint_paths_and_send_fixture_state_documents()
     ] {
         let adapter =
             FixedStateAdapter::<EndpointManagedInput>::new(fixture_facts(state, ENDPOINT_FACTS));
-        let (exchange, adapter) =
-            exchange_fixture(ManagedSessionRole::Endpoint, snapshot, adapter).await;
+        let (exchange, adapter) = exchange_fixture(
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+            snapshot,
+            adapter,
+        )
+        .await;
         assert_eq!(
             exchange.request_paths,
             ["GET /v1/endpoint/events", "PUT /v1/endpoint/state"],
@@ -3074,7 +3078,7 @@ async fn reject_inputs_with_logs(json: bool) {
     ];
     reject_with_session(
         "runewarp-endpoint-a",
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
         &mut AcceptingEndpointAdapter,
         endpoint_inputs
             .iter()
@@ -3142,6 +3146,6 @@ async fn reject_with_session<A: RoleAdapter + Send + 'static>(
         .expect("every input is rejected");
         let _ = stop_tx.send(());
     };
-    tokio::join!(run, watch);
+    let _ = tokio::join!(run, watch);
     fixture.shutdown().await;
 }

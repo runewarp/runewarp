@@ -266,27 +266,31 @@ async fn run_managed(
     let shutdown_for_session = shutdown.clone();
     let metrics = relay.metrics();
     let role = session.role();
-    let session_runtime = session.run(
-        adapter,
-        |event| {
-            metrics.managed_session_event(&event);
-            async move {
-                crate::runtime_log::managed_session_event(role, &event);
-            }
-        },
-        async move {
-            tokio::select! {
-                biased;
-                _ = session_stop_rx => {}
-                _ = async {
-                    match shutdown_for_session.wait_started().await {
-                        ShutdownMode::Fast => {}
-                        ShutdownMode::Graceful => shutdown_for_session.wait_for_fast().await,
+    let session_runtime = async {
+        let _ = session
+            .run(
+                adapter,
+                |event| {
+                    metrics.managed_session_event(&event);
+                    async move {
+                        crate::runtime_log::managed_session_event(role, &event);
                     }
-                } => {}
-            }
-        },
-    );
+                },
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = session_stop_rx => {}
+                        _ = async {
+                            match shutdown_for_session.wait_started().await {
+                                ShutdownMode::Fast => {}
+                                ShutdownMode::Graceful => shutdown_for_session.wait_for_fast().await,
+                            }
+                        } => {}
+                    }
+                },
+            )
+            .await;
+    };
     let relay_runtime = relay.run_with_shutdown(&shutdown);
     coordinate_managed_relay(relay_runtime, session_runtime, &shutdown, session_stop_tx).await
 }

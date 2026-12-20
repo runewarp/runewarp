@@ -31,10 +31,11 @@ const SESSION_HEADER: &str = "runewarp-session-id";
 const CONTRACT_HEADER: &str = "runewarp-contract";
 const CONTRACT: &str = "2";
 const RELAY_GENERATION_HEADER: &str = "runewarp-relay-generation";
+const ENDPOINT_ROLE_HEADER: &str = "runewarp-endpoint-role";
 
 fn both_roles() -> [ManagedSessionRole; 2] {
     [
-        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
         ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
     ]
 }
@@ -50,6 +51,8 @@ enum Control {
     Old,
     /// Answers the events request with a non-200 status (ambiguous server error).
     Status(StatusCode),
+    /// Pops a scripted status override per events request; `None` admits normally with marker 2.
+    StatusSequence(Arc<Mutex<std::collections::VecDeque<Option<StatusCode>>>>),
 }
 
 #[derive(Clone, Debug)]
@@ -298,7 +301,15 @@ impl Fixture {
     }
 
     pub(crate) fn session(&self, role: ManagedSessionRole) -> ManagedSession {
-        ManagedSession::new(
+        self.session_with_limits(role, ManagedSessionLimits::default())
+    }
+
+    pub(crate) fn session_with_limits(
+        &self,
+        role: ManagedSessionRole,
+        limits: ManagedSessionLimits,
+    ) -> ManagedSession {
+        ManagedSession::with_limits(
             self.address.clone(),
             role,
             SessionMaterial {
@@ -307,11 +318,12 @@ impl Fixture {
                 identity: ControlRoleIdentityMaterial {
                     role: match role {
                         ManagedSessionRole::Relay(_) => IdentityRole::Relay,
-                        ManagedSessionRole::Endpoint => IdentityRole::Endpoint,
+                        ManagedSessionRole::Endpoint(_) => IdentityRole::Endpoint,
                     },
                     key_path: self.key_path.clone(),
                 },
             },
+            limits,
         )
         .expect("session material")
     }
@@ -363,6 +375,20 @@ fn parse_relay_generation_header(headers: &HeaderMap) -> Option<RelayRuntimeGene
     RelayRuntimeGeneration::parse(text)
 }
 
+/// Parse exactly one valid `runewarp-endpoint-role` header (`hosting` or `caller`).
+fn parse_endpoint_role_header(headers: &HeaderMap) -> Option<EndpointSessionRole> {
+    let mut values = headers.get_all(ENDPOINT_ROLE_HEADER).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    match first.to_str().ok()? {
+        "hosting" => Some(EndpointSessionRole::Hosting),
+        "caller" => Some(EndpointSessionRole::Caller),
+        _ => None,
+    }
+}
+
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Every downlink delivers a valid snapshot at once, so only the contract can hold it back.
@@ -409,9 +435,26 @@ fn respond(
     match control {
         Control::Old => {}
         Control::Status(status) => return empty(*status),
+        Control::StatusSequence(sequence) => {
+            if let Some(Some(status)) = sequence.lock().expect("sequence").pop_front() {
+                return empty(status);
+            }
+            if !marked(&request.headers) {
+                return empty(StatusCode::BAD_REQUEST);
+            }
+            if request.path == "/v1/endpoint/events"
+                && parse_endpoint_role_header(&request.headers).is_none()
+            {
+                return empty(StatusCode::BAD_REQUEST);
+            }
+            response = response.header(CONTRACT_HEADER, CONTRACT);
+        }
         _ if !marked(&request.headers) => return empty(StatusCode::BAD_REQUEST),
         Control::New(markers) => {
             if request.path == "/v1/relay/events" {
+                if request.headers.contains_key(ENDPOINT_ROLE_HEADER) {
+                    return empty(StatusCode::BAD_REQUEST);
+                }
                 let Some(generation) = parse_relay_generation_header(&request.headers) else {
                     return empty(StatusCode::BAD_REQUEST);
                 };
@@ -423,8 +466,13 @@ fn respond(
                 }
                 script.relay_generations.insert(generation, peer_identity);
                 bound_relay_generation = Some(generation);
-            } else if request.headers.contains_key(RELAY_GENERATION_HEADER) {
-                return empty(StatusCode::BAD_REQUEST);
+            } else {
+                if request.headers.contains_key(RELAY_GENERATION_HEADER) {
+                    return empty(StatusCode::BAD_REQUEST);
+                }
+                if parse_endpoint_role_header(&request.headers).is_none() {
+                    return empty(StatusCode::BAD_REQUEST);
+                }
             }
             for marker in markers {
                 response = response.header(CONTRACT_HEADER, marker);
@@ -630,7 +678,7 @@ async fn the_marker_does_not_replace_the_session_id() {
     ] {
         let case = format!("{ids:?}");
         let fixture = Fixture::start(Control::NewWithSessionIds(ids)).await;
-        Running::start(fixture.session(ManagedSessionRole::Endpoint))
+        Running::start(fixture.session(ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting)))
             .is_refused(&fixture, &case)
             .await;
     }
@@ -840,7 +888,9 @@ async fn relay_events_open_binds_generation_before_first_snapshot_and_keeps_it_d
 
     // Endpoint events must never carry runewarp-relay-generation.
     let endpoint_fixture = Fixture::speaking().await;
-    let _endpoint = Running::start(endpoint_fixture.session(ManagedSessionRole::Endpoint));
+    let _endpoint = Running::start(
+        endpoint_fixture.session(ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting)),
+    );
     endpoint_fixture.wait_for(Method::PUT, 1).await;
     let endpoint_events = endpoint_fixture.seen(Method::GET);
     assert!(
@@ -1076,4 +1126,278 @@ async fn control_fixture_rejects_superseded_session_reports_without_disturbing_a
 
     driver1.abort();
     driver2.abort();
+}
+
+#[tokio::test]
+async fn endpoint_events_open_declares_hosting_or_caller_and_omits_it_elsewhere() {
+    for (endpoint_role, expected_value) in [
+        (EndpointSessionRole::Hosting, "hosting"),
+        (EndpointSessionRole::Caller, "caller"),
+    ] {
+        let fixture = Fixture::speaking().await;
+        let _running = Running::start(fixture.session(ManagedSessionRole::Endpoint(endpoint_role)));
+
+        let puts = fixture.wait_for(Method::PUT, 1).await;
+        let events = fixture.seen(Method::GET);
+        assert_eq!(events.len(), 1);
+        let role_headers: Vec<_> = events[0]
+            .headers
+            .get_all(ENDPOINT_ROLE_HEADER)
+            .iter()
+            .collect();
+        assert_eq!(role_headers, [expected_value]);
+        assert!(marked(&events[0].headers));
+        assert!(events[0].headers.get(RELAY_GENERATION_HEADER).is_none());
+        assert!(
+            puts[0].headers.get(ENDPOINT_ROLE_HEADER).is_none(),
+            "state PUTs must not carry runewarp-endpoint-role"
+        );
+        assert!(puts[0].headers.get(CONTRACT_HEADER).is_none());
+    }
+
+    // Relay events must never carry runewarp-endpoint-role.
+    let relay_fixture = Fixture::speaking().await;
+    let _relay = Running::start(
+        relay_fixture.session(ManagedSessionRole::Relay(RelayRuntimeGeneration::generate())),
+    );
+    let relay_puts = relay_fixture.wait_for(Method::PUT, 1).await;
+    let relay_events = relay_fixture.seen(Method::GET);
+    assert!(
+        relay_events
+            .iter()
+            .all(|event| event.headers.get(ENDPOINT_ROLE_HEADER).is_none()),
+        "Relay events must not send runewarp-endpoint-role"
+    );
+    assert!(relay_puts[0].headers.get(ENDPOINT_ROLE_HEADER).is_none());
+}
+
+#[tokio::test]
+async fn control_fixture_rejects_missing_and_invalid_endpoint_role_at_stream_open() {
+    let fixture_json = super::fixtures::json("endpoint-role-headers.json");
+    assert_eq!(fixture_json["header"], ENDPOINT_ROLE_HEADER);
+    let accepted: Vec<Vec<String>> =
+        serde_json::from_value(fixture_json["accepted"].clone()).expect("accepted");
+    let rejected: Vec<Vec<String>> =
+        serde_json::from_value(fixture_json["rejected"].clone()).expect("rejected");
+    assert_eq!(accepted, vec![vec!["hosting"], vec!["caller"]]);
+    assert!(!rejected.is_empty());
+
+    let control = Fixture::speaking().await;
+
+    for values in &rejected {
+        let (mut sender, driver) =
+            open_raw_h2(&control, &control.key_path, IdentityRole::Endpoint).await;
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://localhost:{}/v1/endpoint/events",
+                control.address.port()
+            ))
+            .header(http::header::ACCEPT, "text/event-stream")
+            .header(CONTRACT_HEADER, CONTRACT);
+        for value in values {
+            request = request.header(ENDPOINT_ROLE_HEADER, value);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{values:?}");
+        assert!(
+            response.headers().get(SESSION_HEADER).is_none(),
+            "{values:?}: must not allocate a session ID"
+        );
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(body.is_empty(), "{values:?}: must stream no data");
+        driver.abort();
+    }
+
+    for values in &accepted {
+        let (mut sender, driver) =
+            open_raw_h2(&control, &control.key_path, IdentityRole::Endpoint).await;
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://localhost:{}/v1/endpoint/events",
+                control.address.port()
+            ))
+            .header(http::header::ACCEPT, "text/event-stream")
+            .header(CONTRACT_HEADER, CONTRACT);
+        for value in values {
+            request = request.header(ENDPOINT_ROLE_HEADER, value);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{values:?}");
+        assert!(response.headers().get(SESSION_HEADER).is_some());
+        driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn hosting_409_conflict_exits_after_bounded_retries_and_keeps_relay_and_caller_retrying() {
+    let limits = ManagedSessionLimits {
+        max_hosting_conflict_attempts: 2,
+        ..ManagedSessionLimits::default()
+    };
+
+    // Hosting session exits after 2 consecutive 409 attempts with 1 reconnect wait between them.
+    let hosting_fixture = Fixture::start(Control::Status(StatusCode::CONFLICT)).await;
+    let mut hosting_session = hosting_fixture.session_with_limits(
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
+        limits,
+    );
+    let (apply_tx, _apply_rx) = mpsc::unbounded_channel();
+    let mut observed = Vec::new();
+    let error = timeout(
+        STEP,
+        hosting_session.run(
+            &mut Applies(apply_tx),
+            |event| {
+                observed.push(event);
+                std::future::ready(())
+            },
+            std::future::pending::<()>(),
+        ),
+    )
+    .await
+    .expect("hosting session exits within bound")
+    .expect_err("hosting session must exit with HostingSlotOccupied");
+    assert_eq!(
+        error,
+        ManagedSessionRunError::HostingSlotOccupied { attempts: 2 }
+    );
+    assert_eq!(observed.len(), 1);
+    assert!(matches!(
+        observed[0],
+        ManagedSessionEvent::Reconnecting { .. }
+    ));
+    let hosting_gets = hosting_fixture.seen(Method::GET);
+    assert_eq!(hosting_gets.len(), 2);
+    assert!(
+        hosting_gets
+            .iter()
+            .all(|req| req.headers.get(ENDPOINT_ROLE_HEADER)
+                == Some(&http::HeaderValue::from_static("hosting")))
+    );
+
+    // Caller and Relay sessions keep retrying past the hosting conflict bound.
+    for role in [
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Caller),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ] {
+        let fixture = Fixture::start(Control::Status(StatusCode::CONFLICT)).await;
+        let mut running = Running::start(fixture.session_with_limits(role, limits));
+        for attempt in 0..3 {
+            let event = running.next_event().await;
+            assert!(
+                matches!(event, ManagedSessionEvent::Reconnecting { .. }),
+                "{role:?} attempt {attempt}: {event:?}"
+            );
+        }
+        assert!(fixture.seen(Method::GET).len() >= 3);
+    }
+}
+
+#[tokio::test]
+async fn hosting_409_consecutive_counter_resets_after_session_admission() {
+    let sequence = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Some(StatusCode::CONFLICT),
+        None,
+        Some(StatusCode::CONFLICT),
+        Some(StatusCode::CONFLICT),
+    ])));
+    let fixture = Fixture::start(Control::StatusSequence(sequence)).await;
+    let limits = ManagedSessionLimits {
+        max_hosting_conflict_attempts: 2,
+        ..ManagedSessionLimits::default()
+    };
+    let mut session = fixture.session_with_limits(
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
+        limits,
+    );
+    let (apply_tx, _apply_rx) = mpsc::unbounded_channel();
+    let end_downlinks = fixture.end_downlinks.clone();
+    let error = timeout(
+        STEP,
+        session.run(
+            &mut Applies(apply_tx),
+            |event| {
+                let end_downlinks = end_downlinks.clone();
+                async move {
+                    if matches!(event, ManagedSessionEvent::Applied { .. }) {
+                        // Drop the admitted session so subsequent 409s start a fresh streak.
+                        end_downlinks.notify_waiters();
+                    }
+                }
+            },
+            std::future::pending::<()>(),
+        ),
+    )
+    .await
+    .expect("hosting session exits after second conflict streak")
+    .expect_err("hosting session must exit with HostingSlotOccupied");
+    assert_eq!(
+        error,
+        ManagedSessionRunError::HostingSlotOccupied { attempts: 2 }
+    );
+    assert_eq!(
+        fixture.seen(Method::GET).len(),
+        4,
+        "1st 409 + 1 admitted session + 2 consecutive 409s after reconnect"
+    );
+}
+
+#[tokio::test]
+async fn hosting_409_conflict_budget_does_not_reset_on_pre_admission_errors() {
+    let sequence = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Some(StatusCode::CONFLICT),
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        Some(StatusCode::CONFLICT),
+    ])));
+    let fixture = Fixture::start(Control::StatusSequence(sequence)).await;
+    let limits = ManagedSessionLimits {
+        max_hosting_conflict_attempts: 2,
+        ..ManagedSessionLimits::default()
+    };
+    let mut session = fixture.session_with_limits(
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
+        limits,
+    );
+    let (apply_tx, _apply_rx) = mpsc::unbounded_channel();
+    let error = timeout(
+        STEP,
+        session.run(
+            &mut Applies(apply_tx),
+            |_| std::future::ready(()),
+            std::future::pending::<()>(),
+        ),
+    )
+    .await
+    .expect("hosting session exits after second 409 despite intervening 503")
+    .expect_err("hosting session must exit with HostingSlotOccupied");
+    assert_eq!(
+        error,
+        ManagedSessionRunError::HostingSlotOccupied { attempts: 2 }
+    );
+    assert_eq!(
+        fixture.seen(Method::GET).len(),
+        3,
+        "409 -> 503 -> 409 must not reset the hosting conflict budget before admission"
+    );
 }

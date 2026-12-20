@@ -20,7 +20,7 @@ use tokio_rustls::TlsConnector;
 
 use super::contract::ContractMarkerError;
 use super::limits::ManagedSessionLimits;
-use super::role::{ManagedSessionRole, events_path, state_path};
+use super::role::{EndpointSessionRole, ManagedSessionRole, events_path, state_path};
 use super::state::{ManagedStateDocument, RoleState};
 use super::status::{
     SseResponseClass, StateResponseClass, classify_sse_response, classify_state_incoming,
@@ -38,6 +38,7 @@ pub(crate) enum ConnectionError {
     ServerName(String),
     Http(hyper::Error),
     SseRejected,
+    HostingSlotOccupied,
     SessionIdRejected,
     ContractRejected(ContractMarkerError),
     StateRejected,
@@ -63,6 +64,9 @@ impl fmt::Display for ConnectionError {
             Self::SseRejected => {
                 formatter.write_str("control SSE response was not status 200 event-stream")
             }
+            Self::HostingSlotOccupied => formatter.write_str(
+                "control rejected hosting session with 409 Conflict: another hosting Endpoint instance already occupies this identity's hosting slot",
+            ),
             Self::SessionIdRejected => {
                 formatter.write_str("control SSE response requires one canonical UUIDv7 session ID")
             }
@@ -100,6 +104,7 @@ impl std::error::Error for ConnectionError {
             Self::Alpn
             | Self::ServerName(_)
             | Self::SseRejected
+            | Self::HostingSlotOccupied
             | Self::SessionIdRejected
             | Self::StateRejected
             | Self::StateRequestTimeout
@@ -301,11 +306,19 @@ where
         .uri(uri)
         .header(http::header::ACCEPT, "text/event-stream")
         .header(super::contract::CONTRACT_HEADER, super::contract::CONTRACT);
-    if let ManagedSessionRole::Relay(generation) = role {
-        request = request.header(
-            super::contract::RELAY_GENERATION_HEADER,
-            generation.to_string(),
-        );
+    match role {
+        ManagedSessionRole::Relay(generation) => {
+            request = request.header(
+                super::contract::RELAY_GENERATION_HEADER,
+                generation.to_string(),
+            );
+        }
+        ManagedSessionRole::Endpoint(endpoint_role) => {
+            request = request.header(
+                super::contract::ENDPOINT_ROLE_HEADER,
+                endpoint_role.as_header_value(),
+            );
+        }
     }
     let request = request
         .body(Full::new(Bytes::new()))
@@ -316,10 +329,25 @@ where
         .await
         .map_err(ConnectionError::Http)?;
 
-    if classify_sse_response(response.status(), response.headers()) != SseResponseClass::Success {
-        // Aborting the connection driver closes the entire HTTP/2 session.
-        conn_handle.abort();
-        return Err(ConnectionError::SseRejected);
+    match classify_sse_response(response.status(), response.headers()) {
+        SseResponseClass::Success => {}
+        SseResponseClass::Conflict => {
+            conn_handle.abort();
+            return Err(match role {
+                ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting) => {
+                    ConnectionError::HostingSlotOccupied
+                }
+                ManagedSessionRole::Relay(_)
+                | ManagedSessionRole::Endpoint(EndpointSessionRole::Caller) => {
+                    ConnectionError::SseRejected
+                }
+            });
+        }
+        SseResponseClass::RetryableFailure => {
+            // Aborting the connection driver closes the entire HTTP/2 session.
+            conn_handle.abort();
+            return Err(ConnectionError::SseRejected);
+        }
     }
 
     if let Err(reason) = super::contract::validate(response.headers()) {

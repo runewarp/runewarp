@@ -1380,3 +1380,239 @@ async fn most_conversations_of_one_message_get_their_answer() {
         "{answered} of {CONVERSATIONS}"
     );
 }
+
+#[tokio::test]
+async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_never_displaces_incumbent()
+ {
+    let (home, static_host, static_caller) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+    let relay = start_relay(&[
+        (&home.endpoint_identity, &[&home.endpoint_identity]),
+        (
+            &static_host.endpoint_identity,
+            &[&static_caller.endpoint_identity],
+        ),
+    ])
+    .await;
+    let relay_addr = address(&relay);
+    let managed_backend = tagged_backend("managed").await;
+    let static_backend = tagged_backend("static").await;
+
+    let material = generate_control_mtls_material("home");
+    let control = FakeControl::start(
+        &material,
+        &[(
+            &home.private_key_pem,
+            json!({
+                "relays": [&relay_addr],
+                "peers": {"self-peer": home.endpoint_identity.to_string()},
+            }),
+        )],
+    )
+    .await;
+
+    let ca_bundle = format!("{}{}", relay.certificate_pem, material.ca_cert_pem);
+    let managed_site = Site::trusting(
+        &home,
+        &ca_bundle,
+        &format!(
+            "control = \"localhost:{}\"\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n[[service]]\nname = \"echo\"\nbackend = \"tcp://localhost:{}\"\nallow-peers = [\"*\"]\n",
+            control.port,
+            managed_backend.port()
+        ),
+    );
+
+    // 1. Incumbent Managed hosting `runewarp run` connects and converges.
+    let _incumbent = managed_site.run_until("status=converged").await;
+    let initial_host_session = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().find(|report| {
+                report.identity == home.endpoint_identity
+                    && report.state["revision"] == json!("rev-1")
+                    && report.state["relays"][&relay_addr]["peer"]
+                        .as_array()
+                        .is_some_and(|peers| !peers.is_empty())
+            }) {
+                break report.session;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "incumbent hosting report did not arrive: {:?}",
+                control.reports()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // 2. An independent Static-mode `runewarp run` remains usable alongside Managed sessions.
+    let static_host_site = Site::new(
+        &static_host,
+        &relay,
+        &format!(
+            "[[service]]\nname = \"echo\"\nbackend = \"tcp://localhost:{}\"\nallow-peers = [\"*\"]\n",
+            static_backend.port()
+        ),
+    );
+    let _static_daemon = static_host_site.run().await;
+    let static_caller_site = Site::new(
+        &static_caller,
+        &relay,
+        &format!(
+            "[peers]\nstatic-host = \"{}\"\n",
+            static_host.endpoint_identity
+        ),
+    );
+    let static_out = static_caller_site
+        .connect(&["static-host/echo"], b"ping", &[])
+        .await;
+    assert!(
+        static_out.status.success(),
+        "static connect failed: {}",
+        String::from_utf8_lossy(&static_out.stderr)
+    );
+    assert_eq!(static_out.stdout, b"static:ping");
+
+    // 3. Open two simultaneous `runewarp connect` callers sharing the same Endpoint identity key
+    //    and hold both caller sessions open while a competing hosting `runewarp run` receives
+    //    409 Conflict and exhausts its bounded retries.
+    let mut caller_a = managed_site.spawn_connect(&["self-peer/echo"], &[]);
+    let mut caller_b = managed_site.spawn_connect(&["self-peer/echo"], &[]);
+    let mut caller_a_stdin = caller_a.stdin.take().unwrap();
+    let mut caller_b_stdin = caller_b.stdin.take().unwrap();
+    // Wait until both caller sessions have reported on Control alongside the incumbent host.
+    {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let distinct_sessions: std::collections::HashSet<String> = control
+                .reports()
+                .into_iter()
+                .filter(|report| report.identity == home.endpoint_identity)
+                .map(|report| report.session)
+                .collect();
+            if distinct_sessions.len() >= 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected 3 distinct sessions (1 host + 2 callers), got: {distinct_sessions:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // 4. Start the competing hosting `runewarp run` while both callers remain open.
+    let competing = managed_site
+        .command(&["run", "--config", "config.toml"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let competing_task = tokio::task::spawn_blocking(move || {
+        let mut child = competing;
+        // 5 attempts with jittered backoff [1, 2, 3, 5]s takes at most 11s.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!(
+                    "competing hosting process did not exit after bounded 409 retries: {:?}",
+                    child.wait_with_output()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        child.wait_with_output().unwrap()
+    });
+
+    // Wait for the competing host's first 409 Conflict, then let it exhaust all 5 bounded
+    // attempts while both caller sessions stay open simultaneously.
+    {
+        let deadline = Instant::now() + STEP;
+        while control.hosting_conflicts() < 1 {
+            assert!(Instant::now() < deadline, "expected first 409 Conflict");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Competing host exhausts its 5 bounded attempts and exits nonzero without displacing incumbent.
+    let competing_output = competing_task.await.unwrap();
+    assert!(
+        !competing_output.status.success(),
+        "competing hosting process must exit nonzero"
+    );
+    let competing_stderr = String::from_utf8_lossy(&competing_output.stderr);
+    assert!(
+        competing_stderr.contains("409 Conflict"),
+        "expected actionable 409 Conflict error, got:\n{competing_stderr}"
+    );
+    assert_eq!(
+        control.hosting_conflicts(),
+        5,
+        "competing host must stop after the bounded 5 attempts"
+    );
+
+    // Both callers, held open across the entire conflict and exit, finish independently.
+    std::io::Write::write_all(&mut caller_a_stdin, b"caller-a").unwrap();
+    drop(caller_a_stdin);
+    std::io::Write::write_all(&mut caller_b_stdin, b"caller-b").unwrap();
+    drop(caller_b_stdin);
+    let (caller_a_out, caller_b_out) = tokio::join!(exited(caller_a), exited(caller_b));
+    for (label, output, expected) in [
+        ("caller-a", caller_a_out, b"managed:caller-a".as_slice()),
+        ("caller-b", caller_b_out, b"managed:caller-b".as_slice()),
+    ] {
+        assert!(
+            output.status.success(),
+            "{label} failed after conflict exhaustion: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected);
+        assert!(
+            output.stderr.is_empty(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Incumbent hosting process was never displaced and still serves fresh calls.
+    let after_conflict = managed_site
+        .connect(&["self-peer/echo"], b"still-alive", &[])
+        .await;
+    assert!(after_conflict.status.success());
+    assert_eq!(after_conflict.stdout, b"managed:still-alive");
+
+    // 5. Force Control downlink disconnect: incumbent reconnects with a fresh session ID and
+    //    sends a fresh complete state report even though `revision` ("rev-1") repeats.
+    let known_sessions: std::collections::HashSet<String> = control
+        .reports()
+        .into_iter()
+        .map(|report| report.session)
+        .collect();
+    control.disconnect_all();
+    let reconnected_report = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().find(|report| {
+                report.identity == home.endpoint_identity
+                    && !known_sessions.contains(&report.session)
+                    && report.state["revision"] == json!("rev-1")
+                    && report.state["relays"][&relay_addr]["peer"]
+                        .as_array()
+                        .is_some_and(|peers| !peers.is_empty())
+            }) {
+                break report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fresh complete state report after reconnect did not arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert_ne!(reconnected_report.session, initial_host_session);
+    assert_eq!(reconnected_report.state["revision"], json!("rev-1"));
+}

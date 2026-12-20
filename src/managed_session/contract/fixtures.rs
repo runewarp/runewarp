@@ -10,7 +10,7 @@ use super::super::input::{
     EndpointManagedInput, RelayManagedInput, parse_endpoint_input, parse_relay_input,
 };
 use super::super::snapshot::parse_snapshot_event;
-use super::super::state::ManagedStateDocument;
+use super::super::state::{HostedServicesState, ManagedStateDocument};
 use super::super::*;
 use super::tests::Fixture;
 use crate::endpoint::connect::CallRelays;
@@ -59,10 +59,15 @@ fn read<T>(
 }
 
 /// Write a whole state document the way a session does.
-fn written(revision: &str, fields: StateFields) -> Value {
+fn written(
+    revision: &str,
+    fields: StateFields,
+    services: Option<HostedServicesState<'_>>,
+) -> Value {
     let document = ManagedStateDocument {
         revision,
         fields: &fields,
+        services,
     };
     let text = serde_json::to_string(&document).expect("document");
     assert!(text.starts_with(r#"{"revision":"#), "{text}");
@@ -241,13 +246,25 @@ fn endpoint_state_lists_each_role_of_each_address() {
         (&retired, other, hosts(true, true)),
     ];
     let relays = reported_relays(&assigned, joined.into_iter());
+    let names = vec!["api".to_owned(), "web".to_owned()];
     assert_eq!(
-        written("ep-7", vec![("relays", relays)]),
+        written(
+            "ep-7",
+            vec![("relays", relays)],
+            Some(HostedServicesState {
+                seq: 1,
+                names: &names,
+            }),
+        ),
         json("endpoint-state.json")
     );
     let relays = reported_relays(&[], std::iter::empty());
     assert_eq!(
-        written("ep-8", vec![("relays", relays)]),
+        written(
+            "ep-8",
+            vec![("relays", relays)],
+            Some(HostedServicesState { seq: 1, names: &[] }),
+        ),
         json("endpoint-state-empty.json")
     );
 }
@@ -266,10 +283,17 @@ async fn a_one_shot_reports_all_addresses_and_only_its_current_connection() {
         generation("01928f3e-7b6a-7c3d-8e4f-0123456789ab"),
     )));
     relays.set_current(Some((assigned[1].clone(), second)));
-    assert_eq!(
-        written("ep-7", relays.fields().await),
-        json("endpoint-state-one-shot.json")
+    let one_shot = written("ep-7", relays.fields().await, None);
+    let expected = json("endpoint-state-one-shot.json");
+    assert!(
+        expected.get("services").is_none(),
+        "one-shot fixture must omit services"
     );
+    assert!(
+        one_shot.get("services").is_none(),
+        "caller state document must omit services"
+    );
+    assert_eq!(one_shot, expected);
 }
 
 /// Reads inputs with a role's parser and applies them all.

@@ -17,7 +17,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 - **Contract marker:** exactly one `runewarp-contract: 2` header on the events request and on its success response, required both ways before admission or apply
 - **Relay runtime generation:** exactly one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` header on `GET /v1/relay/events`, binding the running Relay instance before Control allocates a session or sends authorization; kept identical across reconnects within one process, fresh on restart, and omitted on Endpoint events and state PUTs
 - **Endpoint session role:** exactly one `runewarp-endpoint-role` header (`hosting` for `runewarp run`, `caller` for `runewarp connect`) on `GET /v1/endpoint/events`, omitted on Relay events and state PUTs; an occupied hosting slot returns `409`, which Core retries up to a bounded consecutive attempt limit before exiting cleanly without displacing the incumbent
-- **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; no periodic heartbeat
+- **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; live hosting Endpoint sessions also carry the complete opted-in Service inventory (`services`) and refresh every 30 s by default while Relay and caller sessions send no periodic refresh
 - **Role inputs:** Relay authorization (hosting and caller grants) and Endpoint Relay-address assignment with an optional peer directory use separate schemas
 - **Sessions per key:** Control must accept several simultaneous sessions under one identity, such as a daemon and each `runewarp connect`, and keep their reports apart by session ID
 - **Failure model:** protocol or reporting failure replaces the session; reconnect retains last-applied in-memory state after the first successful apply
@@ -302,34 +302,40 @@ Relay document:
 - `visitors` counts in-flight work placed on this Relay instance: each TCP Visitor, plus one per leg of each committed Endpoint link, the caller-only leg included, until that leg retires. Flows are not counted separately. Pending link setups are reserved against withdrawal, and both legs are sealed against late commits before a drained `0` is reported.
 - **Reported quiescence** is `draining` with `visitors` equal to `0`.
 
-Endpoint document:
+Endpoint document (hosting session, `runewarp run`):
 
 ```json
-{"revision":"ep-7","relays":{"tunnel-a.example.com:443":{"joined":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],"peer":[],"visitor":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}}
+{"revision":"ep-7","relays":{"tunnel-a.example.com:443":{"joined":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],"peer":[],"visitor":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}},"services":{"seq":1,"names":["api","web"]}}
 ```
 
 - `relays` maps every assigned **Relay address**, written as normalized `host:port` with the port always present, to an object of three sorted, duplicate-free arrays of **Relay runtime generations**. All three are required. An assigned address with no joined connection reports three empty arrays, and an empty assignment reports `{}`. Retiring addresses are not assigned and are not reported.
   - `joined` lists every joined connection on that address, caller-only connections and a validated candidate included. An unvalidated candidate never appears.
   - `visitor` lists the joined connections that can receive Visitor TCP streams, and `peer` those that can receive links from other Endpoints, as acknowledged by `joined` or later narrowed by `grants`. A withdrawing connection stays in `joined` until it closes but leaves both hosting arrays. Outstanding Visitor credit does not matter. A connection that loses a role leaves that array.
+- `services` is present on every `PUT /v1/endpoint/state` sent by a `hosting` session (`runewarp run`) and omitted on every `caller` session (`runewarp connect`) and Relay session. It reports the Endpoint's **loaded opted-in Services**, distinct from **observed reachability / Relay coverage** in `relays`: a Service listed in `services.names` is locally loaded with `managed-hostnames = true` even when `relays` has no joined connections yet, and joining a Relay never adds a Service to `services.names`.
+  - `seq` is a strictly monotonic positive integer (`1, 2, 3, ...`) scoped to the live hosting session (`runewarp-session-id`), incremented on each state PUT initiated on that connection, independent of `revision`, and reset to `1` on reconnect.
+  - `names` is the complete, sorted, duplicate-free list of local Service names with `managed-hostnames = true`, with an explicit empty array `[]` when no Services opt in. Private-only Visitor or Peer Services, Local backends, file paths, keys, and `allow-peers` policies are never included.
+  - Core enforces a **64 KiB** (`65,536` bytes) pre-activation limit on the worst-case JSON-encoded size of the `services` object (measured at `seq = u64::MAX` so an accepted config can never outgrow the cap as `seq` increases). Oversized inventories are rejected cleanly before activation without truncation, preserving the prior accepted inventory on `SIGHUP` reload.
+  - Freshness TTL policy and inventory persistence stay on Control; Core keeps no freshness policy or disk state.
 - `runewarp run` counts each assigned address with a joined generation once toward **Endpoint assignment convergence**.
-- `runewarp connect` reports every assigned address too, with a `joined` generation only for the Relay it is joined to now and empty arrays everywhere else. Its `visitor` and `peer` arrays are always empty, and it does not wait for convergence. For example:
+- `runewarp connect` reports every assigned address too, with a `joined` generation only for the Relay it is joined to now and empty arrays everywhere else. Its `visitor` and `peer` arrays are always empty, it omits `services` completely (so a caller can never send or replace host inventory), and it does not wait for convergence. For example:
 
 ```json
 {"revision":"ep-7","relays":{"relay.example.com:443":{"joined":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],"peer":[],"visitor":[]}}}
 ```
 
-Control must keep simultaneous sessions under one identity apart by session ID. A daemon and each `runewarp connect` report on their own sessions. A report never replaces another live session's report because the key matches, and only the disconnected session's report goes away. Caller-only reports contribute no hosting coverage.
+Control must keep simultaneous sessions under one identity apart by session ID. A daemon and each `runewarp connect` report on their own sessions. A report never replaces another live session's report because the key matches, and only the disconnected session's report goes away. Caller-only reports contribute no hosting coverage and carry no `services` inventory.
 
-Both documents put `revision` first, then the role facts in the order shown. Their size is bounded by the existing Authorization and assignment limits. Control must ignore unknown fields: later `/v1/` versions may add facts.
+Both documents put `revision` first, then the role facts in the order shown (with `services` last on hosting Endpoint sessions, `seq` before `names`). Their size is bounded by the existing Authorization, assignment, and 64 KiB Service-inventory limits. Control must ignore unknown fields: later `/v1/` versions may add facts.
 
 Sending rules:
 
-1. Echo the current downlink's `runewarp-session-id` on every request. Send a document after each valid snapshot envelope whose revision is newly applied or already matches the applied revision, and whenever a reported fact changes. Before a connection reports its first revision, fact changes send nothing; that connection's first snapshot sends the full document.
-2. Every document is complete, so the first request on every new session gives Control the full current facts without polling.
-3. Keep at most one request in flight and at most one pending. The pending document is rendered when its request starts, so a newer change replaces an unsent one.
-4. Start at most one request per second on a connection. Bursts of fact changes coalesce into the next request.
-5. Treat exact `204` with an already-ended empty body as success. Non-204 and body-bearing responses are rejected without collecting an unbounded body.
-6. On any state-write failure or deadline miss, replace the whole Managed session while retaining the latest successfully applied revision in memory for reporting after reconnect.
+1. Echo the current downlink's `runewarp-session-id` on every request. Send a document after each valid snapshot envelope whose revision is newly applied or already matches the applied revision, and whenever a reported fact changes (including when a `SIGHUP` reload changes the opted-in Service name list; backend-only or private-only changes do not trigger a report). Before a connection reports its first revision, fact changes send nothing; that connection's first snapshot sends the full document.
+2. Live `hosting` Endpoint sessions also schedule a periodic state refresh **30 s** after the last state PUT started whenever a revision has been applied, no report is pending, and no PUT is in flight (resetting whenever any PUT starts, still subject to the 1-second spacing and 1-in-flight rules). Each periodic refresh increments `services.seq` even when `revision` is unchanged. Relay and `caller` sessions never run this periodic refresh.
+3. Every document is complete, so the first request on every new session gives Control the full current facts without polling.
+4. Keep at most one request in flight and at most one pending. The pending document is rendered when its request starts, so a newer change replaces an unsent one.
+5. Start at most one request per second on a connection. Bursts of fact changes coalesce into the next request.
+6. Treat exact `204` with an already-ended empty body as success. Non-204 and body-bearing responses are rejected without collecting an unbounded body.
+7. On any state-write failure or deadline miss, replace the whole Managed session while retaining the latest successfully applied revision in memory for reporting after reconnect.
 
 Rejected and superseded revisions are never reported. Documents never include desired revision, **Relay readiness**, the **Endpoint assignment convergence** aggregate, or rejection reasons. Control health and staleness classification remain outside this protocol. SSE reads, snapshot application, silence/first-snapshot timers, and Authorization revocations stay responsive while a state request is slow or failed.
 
@@ -348,6 +354,7 @@ Core enforces fixed production limits (injectable smaller values in tests only; 
 | Caller grants, `allow_peers` (total / per Tunnel) | **16,384 / 256** |
 | Endpoint `peers` directory entries | **4,096** |
 | Relay addresses | **256** |
+| Hosted Service inventory (`services` object, worst-case at `seq = u64::MAX`) | **64 KiB** (`65,536` bytes), enforced pre-activation without truncation |
 | State request deadline (through response headers) | **5 s** |
 | State response deadline (ended body) | **5 s** |
 
@@ -367,6 +374,7 @@ Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event
 | Silence timeout | **60 s** without any SSE bytes | Per the [SSE profile](sse.md#timing) |
 | State request deadline | **5 s** | Bounds `PUT .../state` through response headers |
 | State request spacing | **1 s** | Minimum time between the starts of two state requests on one connection |
+| Hosting state refresh interval | **30 s** | Periodic reobservation on idle live `hosting` Endpoint sessions (`last_started + 30 s`); never runs on Relay or `caller` sessions |
 | State response deadline | **5 s** | Bounds classifying an already-ended bodyless `204` |
 | Control keepalive cadence | Less than **60 s** between SSE bytes | Per the [SSE profile](sse.md#timing); **20 s** is recommended, not required |
 | Reconnect backoff | `1, 2, 3, 5, 8, 12, 18, 27, 41, 60` s | Full jitter over `0..window`; same policy as Tunnel reconnect |
@@ -491,7 +499,7 @@ Host: control.example.com
 runewarp-session-id: 01928f3e-7b6a-7c3d-8e4f-0123456789ab
 Content-Type: application/json
 
-{"revision":"ep-7","relays":{"tunnel.example.com:443":{"joined":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],"peer":[],"visitor":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}}}
+{"revision":"ep-7","relays":{"tunnel.example.com:443":{"joined":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"],"peer":[],"visitor":["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]}},"services":{"seq":1,"names":["api","web"]}}
 ```
 
 Successful response: `204` with an empty body.
@@ -512,13 +520,14 @@ Successful response: `204` with an empty body.
 | Identity key replaced with a different SPKI fingerprint under a running Managed process | Refused before opening a new Control TLS/HTTP/2 stream or Tunnel dial, logging an actionable restart requirement; same-SPKI cert regeneration and CA updates continue to succeed | `tests/managed_session_downlink.rs`, `tests/managed_relay_authorization.rs`, `tests/managed_endpoint_assignment.rs` |
 | Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
 | Competing hosting `runewarp run` receiving `409 Conflict` while an incumbent host and concurrent `runewarp connect` callers share the key | Competing host exits nonzero after 5 bounded attempts; incumbent host and callers keep serving | `src/managed_session/contract/tests.rs`, `tests/peer_cli.rs` |
-| Endpoint `empty -> active -> empty` assignment on one hosting session | Zero Relay dials on empty, converged empty state `{"revision":...,"relays":{}}`, active traffic, and preserved `Retiring` connection until remote close | `tests/managed_endpoint_assignment.rs` |
+| Endpoint `empty -> active -> empty` assignment on one hosting session | Zero Relay dials on empty, converged empty state `{"revision":...,"relays":{},"services":{"seq":...,"names":[]}}`, active traffic, and preserved `Retiring` connection until remote close | `tests/managed_endpoint_assignment.rs` |
+| Hosting Service inventory across `SIGHUP` opt-in, rejected/oversized reload, caller churn, stale session PUT (`409`), opt-out, periodic refresh, and reconnect | Sorted opted-in names only (never private Services, backends, paths, keys, or policies), 64 KiB pre-activation cap without truncation, monotonic per-session `seq` reset to `1` on reconnect, caller omission | `src/managed_session/state.rs`, `src/endpoint/config_reload.rs`, `tests/managed_session_apply.rs`, `tests/peer_cli.rs` |
 
 Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
 
 ### Wire fixtures
 
-Canonical JSON for each role and direction lives in [`tests/fixtures/v1-managed/`](../tests/fixtures/v1-managed/), and Core's parsing, validation and serialization tests run against every file. Control implementers can use the same files as conformance fixtures. Object keys in state documents appear in the order Core writes them.
+Canonical JSON for each role and direction lives in [`tests/fixtures/v1-managed/`](../tests/fixtures/v1-managed/), and Core's parsing, validation and serialization tests run against every file. Control implementers can use the same files as conformance fixtures. Object keys in state documents appear in the order Core writes them. Fixture tests and black-box tests against stand-in Control servers verify Core's wire behavior, separate from live Control verification.
 
 | Fixture | Direction | Covers |
 | --- | --- | --- |
@@ -534,9 +543,9 @@ Canonical JSON for each role and direction lives in [`tests/fixtures/v1-managed/
 | `endpoint-snapshot.json` | `GET /v1/endpoint/events` snapshot | Unsorted `relays` with default and explicit ports, and a `peers` directory |
 | `endpoint-snapshot-empty.json` | `GET /v1/endpoint/events` snapshot | Empty `relays` with the directory omitted |
 | `endpoint-inputs-rejected.json` | `GET /v1/endpoint/events` inputs | Named Endpoint inputs Core rejects, such as invalid peer names, keys and directory shapes |
-| `endpoint-state.json` | `PUT /v1/endpoint/state` body | Hosting and validated replacement generations split across `joined`, `visitor` and `peer`, a caller-only join and an unjoined Relay |
-| `endpoint-state-one-shot.json` | `PUT /v1/endpoint/state` body | A `runewarp connect` session joined to one of three assigned Relays |
-| `endpoint-state-empty.json` | `PUT /v1/endpoint/state` body | Empty `relays` map |
+| `endpoint-state.json` | `PUT /v1/endpoint/state` body | Hosting and validated replacement generations split across `joined`, `visitor` and `peer`, a caller-only join, an unjoined Relay, and hosting `services` (`seq` and sorted `names`) |
+| `endpoint-state-one-shot.json` | `PUT /v1/endpoint/state` body | A `runewarp connect` caller session joined to one of three assigned Relays, omitting `services` |
+| `endpoint-state-empty.json` | `PUT /v1/endpoint/state` body | Hosting session with empty `relays` map and explicit empty `services.names` (`[]`) |
 
 ## Interoperability checklist for Control
 
@@ -574,7 +583,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Accept state `PUT` only after the matching downlink is active on that connection
 - [ ] Respond to successful state writes with exact `204` and an already-ended empty body
 - [ ] Keep snapshots within Core's documented size and cardinality limits ([SSE profile](sse.md#limits) 4 KiB line and 64 B event type, 4 MiB snapshot / event data, 4,096 tunnels, 4,096/256 Public hostnames, 4,096/64 Endpoint identities, 16,384/64 Visitor networks, 16,384/256 caller grants, 256 Relay addresses, 4,096 peer names)
-- [ ] Accept the Relay and Endpoint state documents shown above, and ignore unknown fields
+- [ ] Accept the Relay and Endpoint state documents shown above (including hosting `services` with per-session monotonic `seq` and sorted `names`, and its absence on `caller` sessions), own any inventory freshness/storage policy on Control, and ignore unknown fields
 - [ ] Do not rely on Core following redirects or honoring `Retry-After`
 - [ ] Do not rely on SSE `id` / `retry` / Last-Event-ID replay
 
@@ -591,7 +600,8 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Collapse mid-apply snapshots to the newest candidate
 - [ ] Report only successfully applied revisions
 - [ ] Send a state document when a reported fact changes, keeping one request in flight, one pending, and at most one start per second, off the reconciliation critical path
-- [ ] Send no periodic state heartbeat
+- [ ] Include `services` (`{"seq": <u64>, "names": [...]}` with explicit `[]` when empty) on every `hosting` Endpoint state PUT with per-session monotonic `seq` reset to `1` on reconnect, enforce the 64 KiB pre-activation encoded cap without truncation, and omit `services` on every `caller` and Relay state PUT
+- [ ] Refresh idle live `hosting` Endpoint state every 30 s by default (resetting whenever any PUT starts); send no periodic refresh on Relay or `caller` sessions
 - [ ] Gate managed Relay readiness on the first successful apply; retain authorization through later Control loss
 - [ ] Keep **Relay readiness** available for a valid empty Tunnel collection while authorizing no work
 - [ ] Maintain managed Endpoint assignments independently per address; Retire removals without local close; re-adopt on re-add

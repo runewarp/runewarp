@@ -492,6 +492,10 @@ impl EndpointInstancePrep {
     ) -> Result<Arc<Self>, EndpointStartupError> {
         let services = validate_services(&config.services)
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
+        crate::managed_session::validate_hosted_service_inventory(
+            config.managed_services.keys().map(String::as_str),
+        )
+        .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         prepare_endpoint_acme_state_dir(config)?;
 
         let LoadedTerminationTls {

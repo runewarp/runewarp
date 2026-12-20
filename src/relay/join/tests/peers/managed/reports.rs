@@ -47,7 +47,7 @@ impl World {
 
     async fn home_reports(&self, relay: Value) {
         let body = json!({"revision": "rev-1", "relays": {"r.test:443": relay}});
-        reports(&self.home_control, 0, body).await;
+        hosting_reports(&self.home_control, 0, body).await;
     }
 }
 
@@ -125,7 +125,7 @@ async fn a_replacement_overlaps_the_draining_relay_until_that_closes() {
     world.home_reports(overlap).await;
     let both = json!({"joined": generations, "visitor": [], "peer": []});
     let relays = json!({"r.test:443": both});
-    reports(
+    hosting_reports(
         &world.laptop_control,
         0,
         json!({"revision": "rev-1", "relays": relays}),
@@ -250,7 +250,7 @@ async fn each_address_reports_the_roles_its_own_relay_grants() {
         "p.test:443": joined(&called.harness, PEER),
         "v.test:443": joined(&visited.harness, VISITOR),
     });
-    reports(&control, 0, json!({"revision": "rev-1", "relays": relays})).await;
+    hosting_reports(&control, 0, json!({"revision": "rev-1", "relays": relays})).await;
     assert_eq!(
         daemon.view.assignment_convergence(),
         crate::EndpointAssignmentConvergence::PartiallyConverged

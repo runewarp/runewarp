@@ -56,13 +56,13 @@ impl World {
     async fn home_reports(&self, revision: &str, hosts: Availability) {
         let relays = json!({"r.test:443": joined(&self.relay.harness, hosts)});
         let body = json!({"revision": revision, "relays": relays});
-        reports(&self.home_control, 0, body).await;
+        hosting_reports(&self.home_control, 0, body).await;
     }
 
     async fn laptop_reports(&self, revision: &str) {
         let relays = json!({"r.test:443": joined(&self.relay.harness, NONE)});
         let body = json!({"revision": revision, "relays": relays});
-        reports(&self.laptop_control, 0, body).await;
+        hosting_reports(&self.laptop_control, 0, body).await;
     }
 }
 
@@ -91,7 +91,7 @@ async fn revisions_set_up_a_call_and_every_role_reports_it() {
     let revision = world
         .laptop_control
         .publish(&assigned(&[], &[("home", &world.home_key)]).to_string());
-    reports(
+    hosting_reports(
         &world.laptop_control,
         0,
         json!({"revision": revision, "relays": {}}),
@@ -262,10 +262,10 @@ async fn an_outage_keeps_the_last_policy_and_each_new_session_reports_for_itself
     report(&world.relay.control, 1, |state| state["tunnels"] == tunnels).await;
     let relays = json!({"r.test:443": joined(&world.relay.harness, BOTH)});
     let body = json!({"revision": "rev-1", "relays": relays});
-    reports(&world.home_control, 1, body).await;
+    hosting_reports(&world.home_control, 1, body).await;
     let relays = json!({"r.test:443": joined(&world.relay.harness, NONE)});
     let body = json!({"revision": "rev-1", "relays": relays});
-    reports(&world.laptop_control, 1, body).await;
+    hosting_reports(&world.laptop_control, 1, body).await;
     for (control, before) in controls.iter().zip(before) {
         let states = control.states();
         let old = states[0].session_id().expect("a session ID").to_owned();

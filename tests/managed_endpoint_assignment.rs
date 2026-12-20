@@ -581,12 +581,9 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
 
     harness.push_assignment("cli-7", &[&addr_a, &addr_fail]);
     wait_for_applied(&mut harness.event_rx, "cli-7").await;
-    let expected = json!({
-        "revision": "cli-7",
-        "relays": {
-            addr_a.clone(): {"joined": [generation_a], "visitor": [generation_a], "peer": []},
-            addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
-        },
+    let expected_relays = json!({
+        addr_a.clone(): {"joined": [generation_a], "visitor": [generation_a], "peer": []},
+        addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
     });
     wait_until(|| {
         harness
@@ -596,19 +593,21 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
             .lock()
             .unwrap()
             .iter()
-            .any(|body| body == &expected)
+            .any(|body| {
+                body["revision"] == json!("cli-7")
+                    && body["relays"] == expected_relays
+                    && body["services"]["names"] == json!([])
+                    && body["services"]["seq"].as_u64().is_some_and(|seq| seq >= 1)
+            })
     })
     .await;
 
     // Losing the connection is a fact change: a later document drops its generation.
     let before_close = harness.control.metrics.state_bodies.lock().unwrap().len();
     relay_a.close_remotely().await;
-    let disconnected = json!({
-        "revision": "cli-7",
-        "relays": {
-            addr_a.clone(): {"joined": [], "visitor": [], "peer": []},
-            addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
-        },
+    let disconnected_relays = json!({
+        addr_a.clone(): {"joined": [], "visitor": [], "peer": []},
+        addr_fail.clone(): {"joined": [], "visitor": [], "peer": []},
     });
     wait_until(|| {
         harness
@@ -619,7 +618,12 @@ async fn managed_endpoint_state_document_reports_generations_per_assigned_addres
             .unwrap()
             .iter()
             .skip(before_close)
-            .any(|body| body == &disconnected)
+            .any(|body| {
+                body["revision"] == json!("cli-7")
+                    && body["relays"] == disconnected_relays
+                    && body["services"]["names"] == json!([])
+                    && body["services"]["seq"].as_u64().is_some_and(|seq| seq >= 2)
+            })
     })
     .await;
 
@@ -1594,7 +1598,11 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
             .unwrap()
             .last()
             .cloned(),
-        Some(json!({"revision": "rev-empty-1", "relays": {}}))
+        Some(json!({
+            "revision": "rev-empty-1",
+            "relays": {},
+            "services": {"seq": 1, "names": []},
+        }))
     );
     assert_eq!(
         harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
@@ -1649,16 +1657,23 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
         dials_after_active,
         "returning to empty must make zero new Relay dials"
     );
-    assert_eq!(
-        harness
-            .control
-            .metrics
-            .state_bodies
-            .lock()
-            .unwrap()
-            .last()
-            .cloned(),
-        Some(json!({"revision": "rev-empty-2", "relays": {}}))
+    let last_empty_state = harness
+        .control
+        .metrics
+        .state_bodies
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("empty state body");
+    assert_eq!(last_empty_state["revision"], json!("rev-empty-2"));
+    assert_eq!(last_empty_state["relays"], json!({}));
+    assert_eq!(last_empty_state["services"]["names"], json!([]));
+    assert!(
+        last_empty_state["services"]["seq"]
+            .as_u64()
+            .is_some_and(|seq| seq >= 2),
+        "expected monotonic seq >= 2, got {last_empty_state}"
     );
     live_visitor.write_all(b"ping").await.unwrap();
     live_visitor.read_exact(&mut response).await.unwrap();

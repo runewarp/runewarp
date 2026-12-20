@@ -52,6 +52,8 @@ pub struct ManagedSessionLimits {
     pub state_response_deadline: Duration,
     /// Maximum consecutive `409 Conflict` attempts for a hosting Endpoint session before exiting.
     pub max_hosting_conflict_attempts: usize,
+    /// Periodic state reobservation interval on live hosting Endpoint sessions.
+    pub hosting_state_refresh_interval: Duration,
 }
 
 impl Default for ManagedSessionLimits {
@@ -76,6 +78,7 @@ impl Default for ManagedSessionLimits {
             state_request_deadline: Duration::from_secs(5),
             state_response_deadline: Duration::from_secs(5),
             max_hosting_conflict_attempts: 5,
+            hosting_state_refresh_interval: Duration::from_secs(30),
         }
     }
 }

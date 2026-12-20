@@ -103,6 +103,8 @@ struct Relays {
     assigned: Vec<RelayAddress>,
     /// In join order, so an address's primary comes before its replacement.
     joined: Vec<JoinedRelay>,
+    /// Sorted opted-in managed Service names currently loaded.
+    managed_services: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -123,6 +125,22 @@ impl JoinedRelays {
     pub(crate) fn assign(&self, addresses: Vec<RelayAddress>) {
         self.lock().assigned = addresses;
         self.changed.notify_one();
+    }
+
+    /// Replace the sorted opted-in managed Service names. Notifies waiters only when the list
+    /// actually changes.
+    pub(crate) fn set_managed_services(&self, names: Vec<String>) {
+        let mut relays = self.lock();
+        if relays.managed_services != names {
+            relays.managed_services = names;
+            drop(relays);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Sorted opted-in managed Service names currently loaded.
+    pub(crate) fn managed_services(&self) -> Vec<String> {
+        self.lock().managed_services.clone()
     }
 
     /// Offer a joined connection for links until the guard drops. `availability` follows what it
@@ -212,6 +230,10 @@ impl RoleState for JoinedRelays {
 
     fn changed(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.changed.notified())
+    }
+
+    fn hosted_services(&self) -> BoxFuture<'_, Option<Vec<String>>> {
+        Box::pin(std::future::ready(Some(self.managed_services())))
     }
 }
 

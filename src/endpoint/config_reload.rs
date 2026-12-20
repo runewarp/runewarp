@@ -175,6 +175,11 @@ impl EndpointConfigReloader {
             Ok(services) => services,
             Err(error) => return Some(self.reject(&error.to_string())),
         };
+        if let Err(error) = crate::managed_session::validate_hosted_service_inventory(
+            candidate.config.managed_services.keys().map(String::as_str),
+        ) {
+            return Some(self.reject(&error.to_string()));
+        }
         let acme_hostnames_added = acme_added.len();
         let prepared = match self.prepare_acme(&candidate.config, acme_added).await {
             Ok(prepared) => prepared,
@@ -1246,5 +1251,196 @@ identity-key = "identity.key"
                 "expected idle warning on last removal, got: {logged}"
             );
         }
+    }
+
+    fn managed_inventory_names_of_exact_bytes(target_bytes: usize) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut index = 0usize;
+        loop {
+            let current = crate::managed_session::hosted_service_inventory_max_encoded_bytes(
+                names.iter().map(String::as_str),
+            );
+            let remaining = target_bytes - current;
+            let overhead = if names.is_empty() { 2 } else { 3 };
+            if remaining <= 63 + overhead {
+                let len = remaining - overhead;
+                let prefix = format!("z{index:04}-");
+                names.push(format!("{prefix}{}", "a".repeat(len - prefix.len())));
+                break;
+            }
+            let prefix = format!("s{index:04}-");
+            names.push(format!("{prefix}{}", "a".repeat(63 - prefix.len())));
+            index += 1;
+        }
+        assert_eq!(
+            crate::managed_session::hosted_service_inventory_max_encoded_bytes(
+                names.iter().map(String::as_str)
+            ),
+            target_bytes
+        );
+        names
+    }
+
+    #[tokio::test]
+    async fn managed_service_inventory_enforces_64_kib_limit_and_notifies_only_on_name_changes() {
+        use crate::managed_session::{MAX_HOSTED_SERVICE_INVENTORY_BYTES, RoleState as _};
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity_key = dir.path().join("identity.key");
+        crate::init_identity_key(&identity_key).unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let render = |services: &str| {
+            format!(
+                "control = \"control.example.test\"\nidentity-key = \"{}\"\n{services}",
+                identity_key.display()
+            )
+        };
+        let render_managed_names = |names: &[String]| {
+            let mut body = String::new();
+            for name in names {
+                let _ = writeln!(
+                    body,
+                    "[[service]]\nname = \"{name}\"\nbackend = \"tcp://127.0.0.1:8443\"\nmanaged-hostnames = true\n"
+                );
+            }
+            render(&body)
+        };
+
+        // 1. Exact 64 KiB managed inventory is accepted by EndpointInstancePrep, and
+        //    64 KiB + 1 is rejected without truncation.
+        let initial = render(
+            "[[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:8443\"\nmanaged-hostnames = true\n",
+        );
+        fs::write(&config_path, &initial).unwrap();
+        let base_config = EndpointConfigSource::from_cli(
+            Some(config_path.clone()),
+            EndpointRuntimeArgs::default(),
+        )
+        .unwrap()
+        .resolve()
+        .expect("initial managed config must pass startup config validation");
+
+        let exact_names =
+            managed_inventory_names_of_exact_bytes(MAX_HOSTED_SERVICE_INVENTORY_BYTES);
+        let mut direct_exact = base_config.clone();
+        direct_exact.managed_services = exact_names
+            .iter()
+            .map(|name| (name.clone(), "127.0.0.1:8443".to_owned()))
+            .collect();
+        let exact_instance = EndpointInstancePrep::prepare(&direct_exact)
+            .await
+            .expect("exact 64 KiB inventory must pass EndpointInstancePrep");
+        assert_eq!(
+            exact_instance.forwarding().relays.managed_services().len(),
+            exact_names.len()
+        );
+
+        let oversized_names =
+            managed_inventory_names_of_exact_bytes(MAX_HOSTED_SERVICE_INVENTORY_BYTES + 1);
+        let mut direct_oversized = base_config.clone();
+        direct_oversized.managed_services = oversized_names
+            .iter()
+            .map(|name| (name.clone(), "127.0.0.1:8443".to_owned()))
+            .collect();
+        let prep_err = EndpointInstancePrep::prepare(&direct_oversized)
+            .await
+            .err()
+            .expect("64 KiB + 1 inventory must fail EndpointInstancePrep directly");
+        assert!(
+            prep_err
+                .to_string()
+                .contains("exceeds limit of 65536 bytes"),
+            "unexpected error: {prep_err}"
+        );
+
+        // Startup config validation also enforces the 64 KiB cap alongside the Service count
+        // limit when oversized inventory is written to config.toml.
+        fs::write(&config_path, render_managed_names(&oversized_names)).unwrap();
+        let err = EndpointConfigSource::from_cli(
+            Some(config_path.clone()),
+            EndpointRuntimeArgs::default(),
+        )
+        .unwrap()
+        .resolve()
+        .expect_err("64 KiB + 1 inventory must fail startup config validation");
+        assert!(
+            err.to_string().contains("exceeds limit of 65536 bytes"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Reloading a running Managed Endpoint: name changes notify RoleState::changed,
+        //    backend-only or private-only changes do not, and an oversized reload is rejected
+        //    without truncating or mutating prior accepted inventory.
+        fs::write(&config_path, &initial).unwrap();
+        let source = EndpointConfigSource::from_cli(
+            Some(config_path.clone()),
+            EndpointRuntimeArgs::default(),
+        )
+        .unwrap();
+        let running = source.resolve().unwrap();
+        let instance = EndpointInstancePrep::prepare(&running).await.unwrap();
+        let relays = instance.forwarding().relays.clone();
+        assert_eq!(relays.managed_services(), vec!["alpha".to_owned()]);
+        // Consume the initial startup notification.
+        relays.changed().await;
+
+        let mut reloader = instance.config_reloader(source, running);
+        let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+
+        // Backend-only change on opted-in Service + adding private-only Visitor Service:
+        // applied, but opted-in name list is unchanged so RoleState::changed does NOT fire.
+        let same_names = render(
+            "[[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:9443\"\nmanaged-hostnames = true\n\
+                 [[service]]\nname = \"priv\"\nvisitor-hostnames = [\"priv.example.test\"]\nbackend = \"tcp://127.0.0.1:9444\"\n",
+        );
+        fs::write(&config_path, &same_names).unwrap();
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Applied)
+        );
+        assert_eq!(relays.managed_services(), vec!["alpha".to_owned()]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), relays.changed())
+                .await
+                .is_err(),
+            "changing only backend or private-only Service must not notify RoleState::changed"
+        );
+
+        // Adding a second opted-in Service notifies RoleState::changed with sorted names.
+        let two_names = render(
+            "[[service]]\nname = \"zebra\"\nbackend = \"tcp://127.0.0.1:9445\"\nmanaged-hostnames = true\n\
+                 [[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:9443\"\nmanaged-hostnames = true\n",
+        );
+        fs::write(&config_path, &two_names).unwrap();
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Applied)
+        );
+        tokio::time::timeout(Duration::from_millis(200), relays.changed())
+            .await
+            .expect("opted-in name list change must notify RoleState::changed");
+        assert_eq!(
+            relays.managed_services(),
+            vec!["alpha".to_owned(), "zebra".to_owned()]
+        );
+
+        // Oversized reload is rejected whole and preserves prior accepted inventory.
+        fs::write(&config_path, render_managed_names(&oversized_names)).unwrap();
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Rejected)
+        );
+        assert_eq!(
+            relays.managed_services(),
+            vec!["alpha".to_owned(), "zebra".to_owned()]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), relays.changed())
+                .await
+                .is_err(),
+            "rejected reload must not notify RoleState::changed"
+        );
     }
 }

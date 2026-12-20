@@ -120,6 +120,28 @@ async fn reports(control: &Fixture, session: usize, body: Value) {
     report(control, session, |latest| *latest == body).await;
 }
 
+/// Wait until the last hosting Endpoint report on connection `session` matches `body`'s `revision`
+/// and `relays`, with an explicit empty `services.names` array and a positive `services.seq`.
+async fn hosting_reports(control: &Fixture, session: usize, body: Value) {
+    report(control, session, |latest| {
+        latest.get("revision") == body.get("revision")
+            && latest.get("relays") == body.get("relays")
+            && latest
+                .get("services")
+                .and_then(Value::as_object)
+                .is_some_and(|services| {
+                    services.len() == 2
+                        && services.get("names") == Some(&json!([]))
+                        && services
+                            .get("seq")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|seq| seq >= 1)
+                })
+            && latest.as_object().is_some_and(|obj| obj.len() == 3)
+    })
+    .await;
+}
+
 /// One Tunnel in a Relay's input. Peer-only without a `hostname`, closed to peers without
 /// `callers`.
 fn granted(
@@ -399,6 +421,7 @@ impl Local {
         let LocalConfig {
             pins,
             services,
+            managed_services: _,
             visitors,
         } = LocalConfig::of(config);
         Self {
@@ -414,6 +437,7 @@ impl Local {
         LocalConfig {
             pins: self.pins.clone(),
             services: self.services.clone(),
+            managed_services: Vec::new(),
             visitors: self.visitors,
         }
     }

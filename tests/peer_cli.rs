@@ -1616,3 +1616,320 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
     assert_ne!(reconnected_report.session, initial_host_session);
     assert_eq!(reconnected_report.state["revision"], json!("rev-1"));
 }
+
+#[tokio::test]
+async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_callers_and_reconnect() {
+    use std::fmt::Write as _;
+
+    let home = generate_endpoint_identity().unwrap();
+    let relay = start_relay(&[(&home.endpoint_identity, &[&home.endpoint_identity])]).await;
+    let relay_addr = address(&relay);
+    let backend = tagged_backend("inv").await;
+
+    let material = generate_control_mtls_material("inventory-host");
+    let control = FakeControl::start(
+        &material,
+        &[(
+            &home.private_key_pem,
+            json!({
+                "relays": [&relay_addr],
+                "peers": {"self-peer": home.endpoint_identity.to_string()},
+            }),
+        )],
+    )
+    .await;
+
+    let ca_bundle = format!("{}{}", relay.certificate_pem, material.ca_cert_pem);
+    let header = format!(
+        "control = \"localhost:{}\"\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n",
+        control.port
+    );
+    let base_peer_service = format!(
+        "[[service]]\nname = \"private-peer\"\nbackend = \"tcp://localhost:{}\"\nallow-peers = [\"*\"]\n",
+        backend.port()
+    );
+    let initial_config = format!("{header}{base_peer_service}");
+    let site = Site::trusting(&home, &ca_bundle, &initial_config);
+
+    // 1. Start with no opted-in Services: initial state PUT reports explicit empty `names: []`
+    //    and strictly monotonic `seq` starting at 1.
+    let run = site.run_until("status=converged").await;
+    let (host_session, seq_after_start) = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let reports = control.reports();
+            let host_reports: Vec<_> = reports
+                .iter()
+                .filter(|r| r.identity == home.endpoint_identity)
+                .collect();
+            if let Some(last) = host_reports.last()
+                && last.state["relays"][&relay_addr]["peer"]
+                    .as_array()
+                    .is_some_and(|peers| !peers.is_empty())
+            {
+                assert_eq!(host_reports[0].state["services"]["seq"], json!(1));
+                let mut prev_seq = 0u64;
+                for report in &host_reports {
+                    assert_eq!(report.state["services"]["names"], json!([]));
+                    let seq = report.state["services"]["seq"].as_u64().unwrap();
+                    assert!(
+                        seq > prev_seq,
+                        "seq must be strictly monotonic: {reports:?}"
+                    );
+                    prev_seq = seq;
+                }
+                break (last.session.clone(), prev_seq);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "initial hosting report did not arrive: {reports:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // 2. SIGHUP opt-in (`zebra`, `alpha`) alongside private-only Visitor and Peer Services.
+    //    Inspect raw wire JSON to verify ONLY sorted opted-in names appear and no private names,
+    //    backends, paths, keys, or policies leak.
+    let opted_in_config = format!(
+        "{header}\
+         {base_peer_service}\
+         [[service]]\nname = \"private-web\"\nvisitor-hostnames = [\"private-web.example.test\"]\nbackend = \"tcp://127.0.0.1:19991\"\n\
+         [[service]]\nname = \"zebra\"\nbackend = \"tcp://127.0.0.1:19992\"\nmanaged-hostnames = true\n\
+         [[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:19993\"\nmanaged-hostnames = true\n"
+    );
+    let outcome = run.reload(&site, &opted_in_config, 0).await;
+    assert!(outcome.contains("outcome=applied"), "{outcome}");
+    let seq_after_opt_in = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().rev().find(|r| {
+                r.session == host_session
+                    && r.state["services"]["names"] == json!(["alpha", "zebra"])
+            }) {
+                let seq = report.state["services"]["seq"].as_u64().unwrap();
+                assert!(seq > seq_after_start);
+                assert!(
+                    report.raw_body.contains(&format!(
+                        r#""services":{{"seq":{seq},"names":["alpha","zebra"]}}"#
+                    )),
+                    "raw wire JSON must carry exact services object: {}",
+                    report.raw_body
+                );
+                for forbidden in [
+                    "private-peer",
+                    "private-web",
+                    "private-web.example.test",
+                    "19991",
+                    "19992",
+                    "19993",
+                    "127.0.0.1",
+                    "identity.key",
+                    "relay-ca.pem",
+                    "allow-peers",
+                    "rw1",
+                ] {
+                    assert!(
+                        !report.raw_body.contains(forbidden),
+                        "forbidden token `{forbidden}` leaked into wire JSON: {}",
+                        report.raw_body
+                    );
+                }
+                break seq;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "opted-in inventory report did not arrive: {:?}",
+                control.reports()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // 3. Rejected SIGHUP reload (invalid config + oversized >64 KiB inventory) preserves prior
+    //    accepted inventory and does not mutate or report invalid state.
+    let reports_before_reject = control.reports().len();
+    let mut oversized_config = header.clone();
+    for index in 0..1_050 {
+        let _ = writeln!(
+            oversized_config,
+            "[[service]]\nname = \"svc-{index:04}-{}\"\nbackend = \"tcp://127.0.0.1:19994\"\nmanaged-hostnames = true\n",
+            "a".repeat(54)
+        );
+    }
+    let rejected_oversized = run.reload(&site, &oversized_config, 1).await;
+    assert!(
+        rejected_oversized.contains("outcome=rejected"),
+        "{rejected_oversized}"
+    );
+    let rejected_invalid = run
+        .reload(
+            &site,
+            &format!("{header}[[service]]\nname = \"bad\"\nmanaged-hostnames = true\n"),
+            2,
+        )
+        .await;
+    assert!(
+        rejected_invalid.contains("outcome=rejected"),
+        "{rejected_invalid}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reports_after_reject = control.reports();
+    assert_eq!(
+        reports_after_reject.len(),
+        reports_before_reject,
+        "rejected SIGHUP reloads must not trigger invalid state reports"
+    );
+
+    // 4. Concurrent `runewarp connect` caller churn omits `services` and never replaces host
+    //    inventory.
+    let caller_out = site.connect(&["self-peer/private-peer"], b"hi", &[]).await;
+    assert!(
+        caller_out.status.success(),
+        "caller failed: {}",
+        String::from_utf8_lossy(&caller_out.stderr)
+    );
+    assert_eq!(caller_out.stdout, b"inv:hi");
+    let caller_reports: Vec<_> = control
+        .reports()
+        .into_iter()
+        .filter(|r| r.identity == home.endpoint_identity && r.session != host_session)
+        .collect();
+    assert!(
+        !caller_reports.is_empty(),
+        "expected caller state report on its own session"
+    );
+    for report in &caller_reports {
+        assert!(
+            report.state.get("services").is_none(),
+            "caller state report must omit services: {}",
+            report.raw_body
+        );
+        assert!(
+            !report.raw_body.contains(r#""services""#),
+            "caller raw JSON must omit services: {}",
+            report.raw_body
+        );
+    }
+
+    // 5. Stale `runewarp-session-id` PUT returns 409 Conflict without mutating incumbent state.
+    let reports_before_stale = control.reports().len();
+    let stale_id = uuid::Uuid::now_v7().to_string();
+    let stale_status = control
+        .put_state_with_session_id(
+            &material,
+            &home.private_key_pem,
+            &stale_id,
+            &json!({
+                "revision": "rev-1",
+                "relays": {},
+                "services": {"seq": 999, "names": ["spoofed"]},
+            }),
+        )
+        .await;
+    assert_eq!(stale_status, http::StatusCode::CONFLICT);
+    assert_eq!(
+        control.reports().len(),
+        reports_before_stale,
+        "stale session-ID PUT must not record or mutate incumbent state"
+    );
+
+    // 6. SIGHUP opt-out / removal returns to explicit `names: []` with strictly higher `seq`.
+    let opt_out_outcome = run.reload(&site, &initial_config, 3).await;
+    assert!(
+        opt_out_outcome.contains("outcome=applied"),
+        "{opt_out_outcome}"
+    );
+    let seq_after_opt_out = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().rev().find(|r| {
+                r.session == host_session
+                    && r.state["services"]["seq"]
+                        .as_u64()
+                        .is_some_and(|seq| seq > seq_after_opt_in)
+            }) {
+                assert_eq!(report.state["services"]["names"], json!([]));
+                assert!(report.raw_body.contains(r#""names":[]"#));
+                break report.state["services"]["seq"].as_u64().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "opt-out empty inventory report did not arrive: {:?}",
+                control.reports()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(seq_after_opt_out > seq_after_opt_in);
+
+    // 7. Re-enable one opted-in Service (`alpha`), then force disconnect and reconnect:
+    //    new `runewarp-session-id` resets `seq` to 1 and sends complete current inventory
+    //    `["alpha"]` even when `revision` ("rev-1") repeats.
+    let single_opted_in = format!(
+        "{header}{base_peer_service}\
+         [[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:19993\"\nmanaged-hostnames = true\n"
+    );
+    let re_enable_outcome = run.reload(&site, &single_opted_in, 4).await;
+    assert!(
+        re_enable_outcome.contains("outcome=applied"),
+        "{re_enable_outcome}"
+    );
+    {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if control.reports().into_iter().any(|r| {
+                r.session == host_session
+                    && r.state["services"]["seq"]
+                        .as_u64()
+                        .is_some_and(|seq| seq > seq_after_opt_out)
+                    && r.state["services"]["names"] == json!(["alpha"])
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "re-enabled inventory report did not arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    let known_sessions: std::collections::HashSet<String> =
+        control.reports().into_iter().map(|r| r.session).collect();
+    control.disconnect_all();
+    let reconnected_report = {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(report) = control.reports().into_iter().find(|r| {
+                r.identity == home.endpoint_identity && !known_sessions.contains(&r.session)
+            }) {
+                break report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reconnected hosting report did not arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert_ne!(reconnected_report.session, host_session);
+    assert_eq!(reconnected_report.state["revision"], json!("rev-1"));
+    assert_eq!(
+        reconnected_report.state["services"],
+        json!({"seq": 1, "names": ["alpha"]}),
+        "reconnect must reset seq to 1 and send complete current inventory: {}",
+        reconnected_report.raw_body
+    );
+
+    // Stale PUT with the pre-reconnect hosting session ID is also rejected with 409.
+    let stale_old_host_status = control
+        .put_state_with_session_id(
+            &material,
+            &home.private_key_pem,
+            &host_session,
+            &json!({"revision": "rev-1", "relays": {}, "services": {"seq": 99, "names": []}}),
+        )
+        .await;
+    assert_eq!(stale_old_host_status, http::StatusCode::CONFLICT);
+}

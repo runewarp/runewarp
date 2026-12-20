@@ -17,7 +17,7 @@ use super::connection::{ConnectionError, ManagedSessionConnection};
 use super::input::InputError;
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 use super::reconcile::{AppliedRevision, QueuedSnapshot, SnapshotQueue};
-use super::role::ManagedSessionRole;
+use super::role::{EndpointSessionRole, ManagedSessionRole};
 use super::session::ManagedSessionEvent;
 use super::snapshot::{SnapshotEnvelope, SnapshotError, parse_snapshot_event};
 use super::state::RoleState;
@@ -258,6 +258,9 @@ impl<I> ConnectionLifecycle<I> {
 
             let wait = next_wait(&self.deadlines, Instant::now());
             let spacing_wait = self.report.spacing_wait();
+            let refresh_wait = self
+                .report
+                .refresh_wait(self.role, self.limits.hosting_state_refresh_interval);
             let role_state = self.role_state.clone();
             tokio::select! {
                 biased;
@@ -284,6 +287,13 @@ impl<I> ConnectionLifecycle<I> {
                         tokio::time::sleep_until(start_at).await;
                     }
                 }, if spacing_wait.is_some() => {}
+                _ = async {
+                    if let Some(refresh_at) = refresh_wait {
+                        tokio::time::sleep_until(refresh_at).await;
+                    }
+                }, if refresh_wait.is_some() => {
+                    self.report.pending = true;
+                }
                 _ = async {
                     if let Some(role_state) = &role_state {
                         role_state.changed().await;
@@ -446,8 +456,17 @@ impl<I> ConnectionLifecycle<I> {
         }
         self.report.pending = false;
         self.report.last_started = Some(now);
+        let hosting_seq = match self.role {
+            ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting) => {
+                self.report.next_seq = self.report.next_seq.saturating_add(1);
+                Some(self.report.next_seq)
+            }
+            ManagedSessionRole::Relay(_)
+            | ManagedSessionRole::Endpoint(EndpointSessionRole::Caller) => None,
+        };
         self.report.in_flight = Some(self.connection.begin_put_state(
             revision,
+            hosting_seq,
             self.role_state.clone(),
             &self.limits,
         ));
@@ -495,6 +514,8 @@ struct ReportState {
     /// Revision this connection last scheduled; every document reports it.
     revision: Option<String>,
     last_started: Option<Instant>,
+    /// Per-connection monotonic sequence number for hosting Endpoint state reports.
+    next_seq: u64,
 }
 
 impl ReportState {
@@ -508,6 +529,18 @@ impl ReportState {
         (self.pending && self.in_flight.is_none() && self.revision.is_some())
             .then(|| self.next_start_at())
             .flatten()
+    }
+
+    /// When a hosting session has reported a revision and is idle, the instant to re-report
+    /// its full state document. Never runs on Relay or Caller sessions.
+    fn refresh_wait(&self, role: ManagedSessionRole, interval: Duration) -> Option<Instant> {
+        if role != ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting) {
+            return None;
+        }
+        if self.pending || self.in_flight.is_some() || self.revision.is_none() {
+            return None;
+        }
+        self.last_started.map(|started| started + interval)
     }
 }
 

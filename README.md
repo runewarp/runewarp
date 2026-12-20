@@ -8,7 +8,7 @@
   <p><strong>Secure tunnels for public and private services.</strong></p>
 </div>
 
-Runewarp is an open-source tool for publishing web apps on your domain and reaching private TCP and UDP services across networks. A single server can host a public website and accept SSH connections only from your laptop.
+Runewarp is an open-source tunneling tool. Publish services that use TLS over TCP, or give selected machines private access to TCP and UDP services across networks.
 
 One binary runs both roles. An **Endpoint** on your machine connects out to a **Relay** you can host yourself. The Endpoint works behind NAT without port forwarding or a public IP.
 
@@ -20,17 +20,18 @@ One binary runs both roles. An **Endpoint** on your machine connects out to a **
 ## Use cases
 
 - Publish a website from behind CGNAT. Visitors only need a browser.
+- Publish an MQTT broker and a website through one Relay using separate hostnames.
 - SSH into your home server without exposing port 22 to the internet.
 - Connect an app to a database at another provider through a local TCP port.
 - Let friends reach a private game server over UDP from machines you approve.
 
 ## Security and privacy
 
-**Public HTTPS.** TLS ends at your app by default. For plain HTTP apps, the [Endpoint can terminate TLS](docs/usage.md#terminate-tls-on-the-endpoint). Your app handles sign-in.
+**Public access.** Clients must start with a TLS handshake that includes the hostname (SNI). TLS ends at your application by default. The [Endpoint can terminate TLS](docs/usage.md#terminate-tls-on-the-endpoint) for a plaintext TCP backend. Your application handles authentication.
 
 **Private access.** The Relay checks the caller's Endpoint key. The host checks it independently against the Service's allowlist. The Relay can't add keys to that list.
 
-**Relay visibility.** The Relay sees public hostnames, IP addresses, Endpoint identities, timing and traffic volume. HTTPS content stays encrypted. Private links encrypt both the Service name and traffic between Endpoints.
+**Relay visibility.** The Relay sees public hostnames, IP addresses, Endpoint identities, timing and traffic volume. Application data stays encrypted through the Relay. Private links also encrypt the Service name.
 
 See [Security](docs/security.md) for key management, [hybrid post-quantum key exchange](docs/security.md#crypto-provider-and-key-exchange) and trust boundaries.
 
@@ -40,7 +41,7 @@ See [Security](docs/security.md) for key management, [hybrid post-quantum key ex
 
 Both Endpoints dial out to the Relay over QUIC. The arrows show requests. Both paths share the home server's connection.
 
-- For **HTTPS**, the Relay reads the hostname from the TLS handshake (SNI). Here the home Endpoint terminates TLS and forwards HTTP to port 8080.
+- For **HTTPS**, the Relay routes by hostname. Here the home Endpoint terminates TLS and forwards HTTP to port 8080.
 - For **`home/ssh`**, the laptop resolves `home` to a pinned key. The Relay pairs the Endpoints, and the host authorizes `ssh` before connecting to port 22.
 
 In **Static mode** you configure both roles. In [Managed mode](docs/usage.md#managed-mode-connect-to-a-control) a Control server assigns Relays and supplies routing rules. You still choose which services to offer.
@@ -171,7 +172,7 @@ After `endpoint acme certificate issued` or `endpoint acme cached certificate re
 curl https://app.example.com/
 ```
 
-Already serving TLS? Omit `--acme` on the Endpoint, remove `,visitor-tls=terminate` and use the app's TLS port.
+For TLS passthrough to a web server, MQTT broker or other TLS service, omit `--acme` on the Endpoint, remove `,visitor-tls=terminate` and use the service's TLS port.
 
 ### Reach a private SSH server
 

@@ -898,7 +898,6 @@ pub(crate) fn validate_prepared_endpoint_config(
         ca_file,
         identity_key,
         services,
-        services_from_items,
         mut overrides,
         override_sources,
         identity_key_defaulted,
@@ -992,14 +991,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         .map(|service| service.item_label.clone())
         .collect::<Vec<_>>();
     let (services, peers) = match prepared_peers {
-        Some(prepared) => peers::validate(
-            prepared,
-            services,
-            services_from_items,
-            managed,
-            error_detail,
-            &mut messages,
-        ),
+        Some(prepared) => peers::validate(prepared, services, managed, error_detail, &mut messages),
         None => peers::validate_visitor_services_only(services, error_detail, &mut messages),
     };
     let validated_services = services

@@ -117,7 +117,7 @@ Most home-lab apps, such as Jellyfin, Home Assistant, or Grafana, speak plain HT
 
 ```bash
 runewarp run --relays relay.example.com --acme \
-  --service jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate
+  --service jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate
 ```
 
 `visitor-tls=terminate` puts the Service in Terminate mode: the Endpoint terminates Visitor TLS with an ACME certificate and forwards plaintext TCP to the app. Terminate mode adds no HTTP forwarding headers such as `X-Forwarded-For` or `X-Forwarded-Proto`, and the app sees connections from the Endpoint unless the Service adds `visitor-tcp-proxy-protocol=v2`, so configure the app's public URL (`https://jellyfin.example.com`) if it builds absolute links or redirects. An app that serves its own TLS drops `visitor-tls=terminate` and keeps the default, TLS passthrough. Repeat `--service` for more apps; see [Services from flags](#services-from-flags) for the full grammar.
@@ -146,7 +146,7 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
 
    ```bash
    runewarp run --relays relay.example.com --acme \
-     --service jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate
+     --service jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate
    ```
 
 5. **Verify.** After `endpoint acme certificate issued: public-hostname=jellyfin.example.com`, run `curl https://jellyfin.example.com/`.
@@ -160,7 +160,7 @@ You need a Relay set up as in [Static mode](#static-mode-run-your-own-relay), th
 
    ```bash
    runewarp run --control control.example.com --acme \
-     --service jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate
+     --service jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate
    ```
 
 5. **Verify.** After `endpoint assignment convergence: status=converged` and `endpoint acme certificate issued: public-hostname=jellyfin.example.com`, run `curl https://jellyfin.example.com/`.
@@ -375,6 +375,7 @@ Choose a certificate source per Service; one Endpoint can mix both:
 
 ```toml
 [[service]]
+name = "admin"
 visitor-hostnames = ["admin.example.com"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -386,7 +387,7 @@ The same Service from a flag, with paths relative to the working directory:
 
 ```bash
 runewarp run --relays relay.example.com \
-  --service admin.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate,cert-file=admin.example.com.crt,key-file=admin.example.com.key
+  --service admin.example.com=tcp://127.0.0.1:8080,name=admin,visitor-tls=terminate,cert-file=admin.example.com.crt,key-file=admin.example.com.key
 ```
 
 A Terminate-mode Service with neither its own files nor `[acme]` fails validation, and the error names both fixes. With `[acme]` set but every Terminate-mode Service using its own files, the Endpoint logs a warning and runs no ACME.
@@ -454,7 +455,7 @@ On an IPv6-only host at `2001:db8::10`:
 
    ```bash
    runewarp run --relays relay.example.com --acme \
-     --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
+     --service app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
    ```
 
 ### No purchased domain with deSEC
@@ -482,7 +483,7 @@ Runewarp forbids using the Relay `hostname` as a Public hostname in `[[tunnel]]`
 
    ```bash
    runewarp run --relays relay.myhome.dedyn.io --acme \
-     --service app.myhome.dedyn.io=tcp://127.0.0.1:8080,visitor-tls=terminate
+     --service app.myhome.dedyn.io=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
    ```
 
 ### Account-free setup with `sslip.io`

@@ -138,8 +138,6 @@ pub(crate) struct PreparedPeers {
     command: EndpointCommand,
     pins: BTreeMap<String, PreparedPin>,
     forwards: Vec<PreparedForward>,
-    /// Whether `forwards` came from items, whose own errors are already reported.
-    forwards_from_items: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,7 +240,6 @@ impl Layer {
         pins: BTreeMap<String, String>,
         forwards: Vec<RawForwardConfig>,
     ) {
-        let forwards_from_items = self.forwards.is_some();
         let forwards = match self.forwards {
             Some(replacing) => {
                 replacing.record(&mut prepared.overrides);
@@ -271,7 +268,6 @@ impl Layer {
             command: self.command,
             pins,
             forwards,
-            forwards_from_items,
         });
         prepared
             .overrides
@@ -480,34 +476,26 @@ fn check_service_name(
         table: "service",
         item_label,
     };
+    let subject = match (item_label, error_detail) {
+        (Some(label), _) => format!("{label}: name"),
+        (None, ConfigErrorDetail::Detailed) => {
+            format!("Service {position} (service[{index}].name)")
+        }
+        (None, ConfigErrorDetail::Redacted) => format!("Service {position} name"),
+    };
     let Some(name) = name else {
-        let message = match (item_label, error_detail) {
-            (Some(label), _) => format!(
-                "{label}: name is required; add ,name=<name> using 1-63 lowercase ASCII letters, digits or interior hyphens"
-            ),
-            (None, ConfigErrorDetail::Detailed) => format!(
-                "Service {position} (service[{index}].name) is required; set name = \"<name>\" using 1-63 lowercase ASCII letters, digits or interior hyphens"
-            ),
-            (None, ConfigErrorDetail::Redacted) => format!(
-                "Service {position} name is required; set name to 1-63 lowercase ASCII letters, digits or interior hyphens"
-            ),
+        let remedy = match (item_label, error_detail) {
+            (Some(_), _) => "add ,name=<name>",
+            (None, ConfigErrorDetail::Detailed) => "set name = \"<name>\"",
+            (None, ConfigErrorDetail::Redacted) => "set name",
         };
-        messages.push(message);
+        messages.push(format!(
+            "{subject} is required; {remedy} ({INVALID_SERVICE_NAME})"
+        ));
         return;
     };
     if !valid_name(name) {
-        let message = match (item_label, error_detail) {
-            (Some(label), _) => format!("{label}: name is invalid: {INVALID_SERVICE_NAME}"),
-            (None, ConfigErrorDetail::Detailed) => {
-                format!(
-                    "Service {position} (service[{index}].name) is invalid: {INVALID_SERVICE_NAME}"
-                )
-            }
-            (None, ConfigErrorDetail::Redacted) => {
-                format!("Service {position} name is invalid: {INVALID_SERVICE_NAME}")
-            }
-        };
-        messages.push(message);
+        messages.push(format!("{subject} is invalid: {INVALID_SERVICE_NAME}"));
         return;
     }
     if !seen.insert(name.to_owned()) {
@@ -532,7 +520,6 @@ fn check_service_name(
 pub(super) fn validate(
     prepared: PreparedPeers,
     services: Vec<PreparedEndpointServiceConfig>,
-    _services_from_items: bool,
     managed: bool,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
@@ -541,7 +528,6 @@ pub(super) fn validate(
         command,
         pins,
         forwards,
-        forwards_from_items: _,
     } = prepared;
     let known: HashSet<String> = pins.keys().cloned().collect();
     let mut peers = EndpointPeers {

@@ -47,9 +47,6 @@ pub(crate) struct PreparedEndpointConfig {
     /// them once afterwards, so the files it checks are the files it serves.
     pub(crate) check_service_tls_material: bool,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
-    /// Whether `services` came from `--service` or `RUNEWARP_SERVICES` items rather than the
-    /// config file.
-    pub(crate) services_from_items: bool,
     /// What flags and the environment changed, for startup logs.
     pub(crate) overrides: ConfigOverrideReport,
     /// Overridden keys and how to name their source in validation errors.
@@ -226,7 +223,6 @@ fn apply_service_items(
     items: Vec<LabeledItem>,
     error_detail: ConfigErrorDetail,
 ) {
-    prepared.services_from_items = true;
     prepared.services = items
         .into_iter()
         .filter_map(
@@ -337,7 +333,6 @@ fn prepare_raw_endpoint_config_with_defaults(
             .into_iter()
             .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
-        services_from_items: false,
         overrides: ConfigOverrideReport::default(),
         override_sources: Vec::new(),
         acme_present,
